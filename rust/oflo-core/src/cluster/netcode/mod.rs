@@ -158,12 +158,21 @@ impl NetcodeCoordinator {
         let mut step_counter = 0u64;
 
         // Track in-flight Saguaro background tasks from the previous verification step.
+        // Wrapped in an abort-on-drop guard so early returns or cancellation never leak tasks.
         type InflightPrespec = (
             PrefixCommitmentHash,
             String,
             tokio::task::JoinHandle<Result<DraftChain, NetcodeError>>,
         );
-        let mut inflight_prespec: Vec<InflightPrespec> = Vec::new();
+        struct InflightPrespecGuard(Vec<InflightPrespec>);
+        impl Drop for InflightPrespecGuard {
+            fn drop(&mut self) {
+                for (_, _, h) in self.0.drain(..) {
+                    h.abort();
+                }
+            }
+        }
+        let mut inflight_prespec = InflightPrespecGuard(Vec::new());
 
         // 2. Main strictly lossless speculative verification & rollback loop
         while !eog_hit && generated_tokens.len() < self.cfg.max_new_tokens {
@@ -173,7 +182,7 @@ impl NetcodeCoordinator {
 
             let healthy_helpers: Vec<Arc<dyn DraftBackend>> = helpers
                 .iter()
-                .filter(|h| h.is_healthy() && breaker.allow_request(h.helper_id(), now))
+                .filter(|h| h.is_healthy() && breaker.can_attempt(h.helper_id(), now))
                 .cloned()
                 .collect();
             telemetry.active_helper_nodes = healthy_helpers.len();
@@ -211,7 +220,7 @@ impl NetcodeCoordinator {
                 if self.cfg.enable_saguaro_prespec {
                     // Drain finished in-flight tasks into PreSpecCache first.
                     let mut still_running = Vec::new();
-                    for (ph, hid, handle) in inflight_prespec.drain(..) {
+                    for (ph, hid, handle) in inflight_prespec.0.drain(..) {
                         if handle.is_finished() {
                             match handle.await {
                                 Ok(Ok(chain)) => {
@@ -230,7 +239,9 @@ impl NetcodeCoordinator {
                                         telemetry.helper_timeouts += 1;
                                     }
                                 }
-                                Err(_) => {}
+                                Err(_) => {
+                                    breaker.cancel_probe(&hid);
+                                }
                             }
                         } else {
                             still_running.push((ph, hid, handle));
@@ -246,8 +257,9 @@ impl NetcodeCoordinator {
                         prespec_hit = true;
                         active_chain = Some(cached);
                         // Abort stale sibling branches now that the true branch is known
-                        for (_, _, h) in still_running {
+                        for (_, hid, h) in still_running {
                             h.abort();
+                            breaker.cancel_probe(&hid);
                         }
                     } else {
                         // Check if an in-flight Saguaro branch matches our exact prefix_hash!
@@ -260,11 +272,15 @@ impl NetcodeCoordinator {
                                 matching = Some((hid, h));
                             } else {
                                 h.abort();
+                                breaker.cancel_probe(&hid);
                             }
                         }
-                        if let Some((hid, handle)) = matching {
-                            match tokio::time::timeout(Duration::from_millis(timeout_ms), handle)
-                                .await
+                        if let Some((hid, mut handle)) = matching {
+                            match tokio::time::timeout(
+                                Duration::from_millis(timeout_ms),
+                                &mut handle,
+                            )
+                            .await
                             {
                                 Ok(Ok(Ok(chain))) => {
                                     breaker.record_success(&hid);
@@ -288,12 +304,15 @@ impl NetcodeCoordinator {
                                     }
                                 }
                                 Err(_) => {
+                                    handle.abort();
                                     telemetry.helper_timeouts += 1;
                                     if breaker.record_failure(&hid, true, Instant::now()) {
                                         telemetry.helper_failovers += 1;
                                     }
                                 }
-                                Ok(Err(_)) => {}
+                                Ok(Err(_)) => {
+                                    breaker.cancel_probe(&hid);
+                                }
                             }
                         }
                         if !prespec_hit && step_counter > 1 {
@@ -304,8 +323,9 @@ impl NetcodeCoordinator {
                         }
                     }
                 } else {
-                    for (_, _, h) in inflight_prespec.drain(..) {
+                    for (_, hid, h) in inflight_prespec.0.drain(..) {
                         h.abort();
+                        breaker.cancel_probe(&hid);
                     }
                 }
 
@@ -328,6 +348,9 @@ impl NetcodeCoordinator {
                         for offset in 0..healthy_helpers.len() {
                             let helper = &healthy_helpers[(start + offset) % healthy_helpers.len()];
                             let hid = helper.helper_id().to_string();
+                            if !breaker.allow_request(&hid, Instant::now()) {
+                                continue;
+                            }
                             match tokio::time::timeout(
                                 Duration::from_millis(timeout_ms),
                                 helper.draft_speculate(req.clone()),
@@ -396,7 +419,7 @@ impl NetcodeCoordinator {
             if self.cfg.enable_saguaro_prespec && !draft_tokens.is_empty() {
                 let live_helpers: Vec<Arc<dyn DraftBackend>> = helpers
                     .iter()
-                    .filter(|h| h.is_healthy() && breaker.allow_request(h.helper_id(), Instant::now()))
+                    .filter(|h| h.is_healthy() && breaker.can_attempt(h.helper_id(), Instant::now()))
                     .cloned()
                     .collect();
                 if !live_helpers.is_empty() {
@@ -421,6 +444,9 @@ impl NetcodeCoordinator {
                     for (helper_idx, target) in plan {
                         let helper = Arc::clone(&live_helpers[helper_idx]);
                         let hid = helper.helper_id().to_string();
+                        if !breaker.allow_request(&hid, Instant::now()) {
+                            continue;
+                        }
                         let ph = target.prefix_hash;
                         let req = DraftRequest {
                             prefix_tokens: target.prefix_tokens,
@@ -433,7 +459,7 @@ impl NetcodeCoordinator {
                                 .wrapping_add(target.priority_rank as u64),
                         };
                         let handle = tokio::spawn(async move { helper.draft_speculate(req).await });
-                        inflight_prespec.push((ph, hid, handle));
+                        inflight_prespec.0.push((ph, hid, handle));
                     }
                 }
             }
@@ -506,10 +532,8 @@ impl NetcodeCoordinator {
             }
         }
 
-        // Clean up any remaining in-flight background pre-spec tasks.
-        for (_, _, h) in inflight_prespec {
-            h.abort();
-        }
+        // Clean up any remaining in-flight background pre-spec tasks (also enforced on Drop).
+        drop(inflight_prespec);
 
         let elapsed_ms = session_start.elapsed().as_secs_f64() * 1000.0;
         let tps = if elapsed_ms > 0.0 {

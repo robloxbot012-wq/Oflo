@@ -320,16 +320,21 @@ Write-Host ("  Protected LoRA Weights  : {0} ({1} files, {2} bytes)" -f ($preLor
 $stateDir = Join-Path $resolvedLocalAide 'state'
 $engineDir = Join-Path $resolvedLocalAide 'engine'
 $activeShardsPath = Normalize-PathString -PathValue (Join-Path $engineDir 'active-shards')
+$activeShardsPrevPath = Normalize-PathString -PathValue (Join-Path $engineDir 'active-shards.prev')
 
 $deletionCandidates = New-Object 'System.Collections.Generic.List[string]'
 $staticCandidates = @(
     (Join-Path $resolvedLocalAide 'config.json'),
     (Join-Path $resolvedLocalAide 'swarm-config.json'),
     (Join-Path $engineDir 'engine-config.json'),
+    (Join-Path $engineDir 'engine-config.json.bak'),
     $activeShardsPath,
+    $activeShardsPrevPath,
     (Join-Path $engineDir 'active-shards.manifest.json'),
+    (Join-Path $engineDir 'active-shards.manifest.json.bak'),
     (Join-Path $resolvedLocalAide 'monitor'),
     (Join-Path $stateDir 'oflo-config.json'),
+    (Join-Path $stateDir 'oflo-config.json.bak'),
     (Join-Path $stateDir 'oflo-secrets.bin'),
     (Join-Path $stateDir 'paired-clients.json'),
     (Join-Path $stateDir 'resolved-endpoint.json'),
@@ -345,10 +350,20 @@ $staticCandidates = @(
 foreach ($sc in $staticCandidates) {
     $deletionCandidates.Add((Normalize-PathString -PathValue $sc))
 }
+if (Test-Path -LiteralPath $engineDir) {
+    foreach ($pat in @('engine-config.json.corrupt-*', 'active-shards.manifest.json.corrupt-*')) {
+        $corruptMatches = @(Get-ChildItem -LiteralPath $engineDir -Filter $pat -File -Force -ErrorAction SilentlyContinue)
+        foreach ($cm in $corruptMatches) {
+            $deletionCandidates.Add((Normalize-PathString -PathValue $cm.FullName))
+        }
+    }
+}
 if (Test-Path -LiteralPath $stateDir) {
-    $cbMatches = @(Get-ChildItem -LiteralPath $stateDir -Filter 'circuit-breaker*.json' -File -Force -ErrorAction SilentlyContinue)
-    foreach ($cb in $cbMatches) {
-        $deletionCandidates.Add((Normalize-PathString -PathValue $cb.FullName))
+    foreach ($pat in @('circuit-breaker*.json', 'oflo-config.json.corrupt-*')) {
+        $cbMatches = @(Get-ChildItem -LiteralPath $stateDir -Filter $pat -File -Force -ErrorAction SilentlyContinue)
+        foreach ($cb in $cbMatches) {
+            $deletionCandidates.Add((Normalize-PathString -PathValue $cb.FullName))
+        }
     }
 }
 
@@ -379,7 +394,7 @@ foreach ($cand in $deletionCandidates) {
     if (Test-Path -LiteralPath $cand) {
         $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
         if ($null -ne $candItem -and $candItem.PSIsContainer) {
-            $isActiveShards = ($cand -ieq $activeShardsPath)
+            $isActiveShards = ($cand -ieq $activeShardsPath) -or ($cand -ieq $activeShardsPrevPath)
             # Check descendant reparse points (junctions/symlinks nested inside candidate dir)
             $descendants = @(Get-ChildItem -LiteralPath $cand -Recurse -Force -ErrorAction SilentlyContinue)
             foreach ($desc in $descendants) {
@@ -465,8 +480,13 @@ if ($activeSmStatePath) {
     if ($smScript) {
         if ($PSCmdlet.ShouldProcess("$smScript (StateDir=$foundSmStateDir, Phase=$activeSmPhase)", 'Restore Desktop from Server Mode')) {
             Write-Host "  Server Mode active ($activeSmPhase). Restoring Desktop before removing tasks..." -ForegroundColor Yellow
+            $global:LASTEXITCODE = 0
             & $smScript -Action Restore -Scope All -StateDir $foundSmStateDir
-            $serverModeRestored = $true
+            if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -eq 0) {
+                $serverModeRestored = $true
+            } else {
+                Write-Warning "Server Mode restore exited with code $LASTEXITCODE; continuing cleanup."
+            }
         }
     } else {
         Write-Warning "Server Mode state at '$activeSmStatePath' is active ($activeSmPhase), but server-mode.ps1 was not found."
@@ -588,19 +608,31 @@ if (-not $SkipSystemHooks) {
 }
 
 # 3d. Remove ONLY allowlisted backend config/runtime files & folders
+if ($stoppedProcesses -gt 0) {
+    Start-Sleep -Milliseconds 300
+}
 foreach ($cand in $deletionCandidates) {
     if (-not (Test-Path -LiteralPath $cand)) { continue }
     $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
     if ($null -eq $candItem) { continue }
 
     if ($PSCmdlet.ShouldProcess($cand, 'Remove allowlisted backend runtime path')) {
-        # For a directory junction/symlink itself (unlikely since guard checked target, still safe): unlink without traversing
-        if ($candItem.PSIsContainer -and (($candItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            [System.IO.Directory]::Delete($cand, $false)
-        } elseif ($candItem.PSIsContainer) {
-            Remove-Item -LiteralPath $cand -Recurse -Force -ErrorAction Stop
-        } else {
-            Remove-Item -LiteralPath $cand -Force -ErrorAction Stop
+        $maxRemoveAttempts = 5
+        for ($attempt = 1; $attempt -le $maxRemoveAttempts; $attempt++) {
+            try {
+                # For a directory junction/symlink itself (unlikely since guard checked target, still safe): unlink without traversing
+                if ($candItem.PSIsContainer -and (($candItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    [System.IO.Directory]::Delete($cand, $false)
+                } elseif ($candItem.PSIsContainer) {
+                    Remove-Item -LiteralPath $cand -Recurse -Force -ErrorAction Stop
+                } else {
+                    Remove-Item -LiteralPath $cand -Force -ErrorAction Stop
+                }
+                break
+            } catch {
+                if ($attempt -eq $maxRemoveAttempts) { throw }
+                Start-Sleep -Milliseconds (150 * $attempt)
+            }
         }
         $removedPaths++
         Write-Host "  Removed: $cand" -ForegroundColor Yellow

@@ -5,10 +5,28 @@ use crate::models::{
 };
 use crate::tailer::IncrementalTailer;
 use crate::transcript::{extract_hhmmss, push_bounded_log, truncate_str, ChatTranscriptState};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+type MetaKey = (SystemTime, u64);
+
+#[derive(Clone)]
+struct CachedCircuit {
+    key: MetaKey,
+    valid_json: bool,
+    open_until_ms: i64,
+    consecutive_failures: u32,
+    last_error: String,
+}
+
+#[derive(Clone)]
+struct CachedActiveModel {
+    key: MetaKey,
+    value: (String, String, String),
+}
 
 pub struct TelemetryEngine {
     cfg: TelemetryConfig,
@@ -19,7 +37,16 @@ pub struct TelemetryEngine {
     last_hook_unix_ms: i64,
     zero_llm: ZeroLlmRollupDto,
     fleet_logs: VecDeque<TerminalLogDto>,
+    fleet_logs_dirty: bool,
+    cached_fleet_logs: Vec<TerminalLogDto>,
+    cached_fleet_logs_cap: usize,
     chat_transcripts: FxHashMap<String, ChatTranscriptState>,
+    circuit_cache: Option<CachedCircuit>,
+    active_model_cache: Option<CachedActiveModel>,
+    tool_cache_mtime: Option<SystemTime>,
+    tool_cache_stats: (u64, u64),
+    agent_cache: FxHashMap<PathBuf, (MetaKey, LocalAgentFileDto)>,
+    graphify_session_cache: FxHashMap<PathBuf, (MetaKey, GraphifySessionDto)>,
 }
 
 impl TelemetryEngine {
@@ -33,7 +60,16 @@ impl TelemetryEngine {
             last_hook_unix_ms: 0,
             zero_llm: ZeroLlmRollupDto::default(),
             fleet_logs: VecDeque::new(),
+            fleet_logs_dirty: false,
+            cached_fleet_logs: Vec::new(),
+            cached_fleet_logs_cap: 0,
             chat_transcripts: FxHashMap::default(),
+            circuit_cache: None,
+            active_model_cache: None,
+            tool_cache_mtime: None,
+            tool_cache_stats: (0, 0),
+            agent_cache: FxHashMap::default(),
+            graphify_session_cache: FxHashMap::default(),
         }
     }
 
@@ -70,29 +106,39 @@ impl TelemetryEngine {
         zero_llm_out.graphify_full_reads = full_reads_sum;
         zero_llm_out.hook_offloads = self.total_hook_blocks;
 
-        let mut sessions_by_conv: FxHashMap<String, GraphifySessionDto> = FxHashMap::default();
+        let mut sessions_by_conv: FxHashMap<&str, &GraphifySessionDto> = FxHashMap::default();
         for s in &graphify_sessions {
             if !s.conversation_id.is_empty() {
                 sessions_by_conv
-                    .entry(s.conversation_id.clone())
+                    .entry(s.conversation_id.as_str())
                     .and_modify(|cur| {
                         if s.updated_at > cur.updated_at {
-                            *cur = s.clone();
+                            *cur = s;
                         }
                     })
-                    .or_insert_with(|| s.clone());
+                    .or_insert(s);
             }
         }
 
         let mut per_chat: Vec<PerChatTelemetryDto> = Vec::with_capacity(req.chats.len());
-        let mut active_chat_ids: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        let mut active_chat_ids: FxHashSet<&str> = FxHashSet::default();
+        let mut active_tailer_paths: FxHashSet<PathBuf> = FxHashSet::default();
+        if !self.cfg.local_aide_state_dir.is_empty() {
+            let state_dir = Path::new(&self.cfg.local_aide_state_dir);
+            active_tailer_paths.insert(state_dir.join("hook-blocks.jsonl"));
+            active_tailer_paths.insert(state_dir.join("telemetry.jsonl"));
+        }
 
         for chat in &req.chats {
-            active_chat_ids.insert(chat.chat_id.clone());
-            let state = self
-                .chat_transcripts
-                .entry(chat.chat_id.clone())
-                .or_default();
+            active_chat_ids.insert(chat.chat_id.as_str());
+            let state = if let Some(existing) = self.chat_transcripts.get_mut(chat.chat_id.as_str())
+            {
+                existing
+            } else {
+                self.chat_transcripts
+                    .entry(chat.chat_id.clone())
+                    .or_default()
+            };
 
             let transcript_path = if !chat.transcript_path.trim().is_empty() {
                 PathBuf::from(chat.transcript_path.trim())
@@ -108,23 +154,27 @@ impl TelemetryEngine {
                 PathBuf::new()
             };
 
-            if !transcript_path.as_os_str().is_empty() && transcript_path.is_file() {
-                state.ingest_transcript_file(
-                    &mut self.tailer,
-                    &transcript_path,
-                    &chat.chat_id,
-                    &chat.host,
-                    max_logs,
-                );
+            if !transcript_path.as_os_str().is_empty() {
+                if transcript_path.is_file() {
+                    state.ingest_transcript_file(
+                        &mut self.tailer,
+                        &transcript_path,
+                        &chat.chat_id,
+                        &chat.host,
+                        max_logs,
+                    );
+                }
+                active_tailer_paths.insert(transcript_path);
             }
 
-            let gf_session = sessions_by_conv.get(&chat.chat_id).cloned();
+            let gf_session = sessions_by_conv.get(chat.chat_id.as_str()).copied().cloned();
             per_chat.push(state.to_dto(&chat.chat_id, &chat.host, gf_session));
         }
 
-        // Immediately drop transcript state for archived chats removed from discovery.
+        // Immediately drop transcript and tailer state for archived chats removed from discovery.
         self.chat_transcripts
-            .retain(|k, _| active_chat_ids.contains(k));
+            .retain(|k, _| active_chat_ids.contains(k.as_str()));
+        self.tailer.retain_paths(&active_tailer_paths);
 
         let last_hook_age_sec = if self.last_hook_unix_ms > 0 && now_ms >= self.last_hook_unix_ms {
             (now_ms - self.last_hook_unix_ms) / 1000
@@ -146,9 +196,14 @@ impl TelemetryEngine {
             slot_locks_active,
         };
 
-        let mut merged_logs: Vec<TerminalLogDto> = self.fleet_logs.iter().cloned().collect();
-        merged_logs.sort_by(|a, b| b.ts_utc.cmp(&a.ts_utc));
-        merged_logs.truncate(max_logs);
+        if self.fleet_logs_dirty || self.cached_fleet_logs_cap != max_logs {
+            let mut merged_logs: Vec<TerminalLogDto> = self.fleet_logs.iter().cloned().collect();
+            merged_logs.sort_by(|a, b| b.ts_utc.cmp(&a.ts_utc));
+            merged_logs.truncate(max_logs);
+            self.cached_fleet_logs = merged_logs;
+            self.cached_fleet_logs_cap = max_logs;
+            self.fleet_logs_dirty = false;
+        }
 
         TelemetryRollupDto {
             ok: true,
@@ -158,7 +213,7 @@ impl TelemetryEngine {
             local_agents,
             graphify_sessions,
             per_chat,
-            fleet_logs: merged_logs,
+            fleet_logs: self.cached_fleet_logs.clone(),
         }
     }
 
@@ -173,6 +228,10 @@ impl TelemetryEngine {
             self.total_hook_blocks = 0;
             self.last_hook_block = None;
             self.last_hook_unix_ms = 0;
+            self.fleet_logs_dirty = true;
+        }
+        if !lines.is_empty() {
+            self.fleet_logs_dirty = true;
         }
         for line in lines {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -235,6 +294,10 @@ impl TelemetryEngine {
         let (lines, was_reset) = self.tailer.read_new_lines(&path, 1024 * 1024);
         if was_reset {
             self.zero_llm = ZeroLlmRollupDto::default();
+            self.fleet_logs_dirty = true;
+        }
+        if !lines.is_empty() {
+            self.fleet_logs_dirty = true;
         }
         for line in lines {
             let trimmed = line.trim_start_matches('\u{feff}').trim();
@@ -359,61 +422,101 @@ impl TelemetryEngine {
         }
     }
 
-    fn read_local_aide_circuit(&self, now_ms: i64) -> CircuitBreakerDto {
+    fn read_local_aide_circuit(&mut self, now_ms: i64) -> CircuitBreakerDto {
         let path = Path::new(&self.cfg.local_aide_state_dir).join("circuit-breaker.json");
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.circuit_cache = None;
             return CircuitBreakerDto {
                 state: "closed".to_string(),
                 ..Default::default()
             };
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        let key = file_meta_key(&meta);
+        if let (Some(k), Some(cached)) = (key, self.circuit_cache.as_ref()) {
+            if cached.key == k {
+                return build_circuit_dto(cached, now_ms);
+            }
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.circuit_cache = None;
             return CircuitBreakerDto {
-                state: "unknown".to_string(),
+                state: "closed".to_string(),
                 ..Default::default()
             };
         };
-        let open_until = v.get("openUntilMs").and_then(Value::as_i64).unwrap_or(0);
-        let failures = v
-            .get("consecutiveFailures")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        let last_err = str_field(&v, "lastError");
-        let is_open = open_until > now_ms;
-        CircuitBreakerDto {
-            state: if is_open {
-                "open".to_string()
-            } else {
-                "closed".to_string()
+        let parsed = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => CachedCircuit {
+                key: key.unwrap_or((SystemTime::UNIX_EPOCH, 0)),
+                valid_json: true,
+                open_until_ms: v.get("openUntilMs").and_then(Value::as_i64).unwrap_or(0),
+                consecutive_failures: v
+                    .get("consecutiveFailures")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+                last_error: str_field(&v, "lastError"),
             },
-            consecutive_failures: failures,
-            remaining_sec: if is_open {
-                (open_until - now_ms) / 1000
-            } else {
-                0
+            Err(_) => CachedCircuit {
+                key: key.unwrap_or((SystemTime::UNIX_EPOCH, 0)),
+                valid_json: false,
+                open_until_ms: 0,
+                consecutive_failures: 0,
+                last_error: String::new(),
             },
-            last_error: last_err,
-        }
+        };
+        let dto = build_circuit_dto(&parsed, now_ms);
+        self.circuit_cache = if key.is_some() { Some(parsed) } else { None };
+        dto
     }
 
-    fn read_active_model(&self) -> (String, String, String) {
+    fn read_active_model(&mut self) -> (String, String, String) {
         let path = Path::new(&self.cfg.local_aide_state_dir).join("active-model.json");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.active_model_cache = None;
+            return (String::new(), String::new(), String::new());
+        };
+        let key = file_meta_key(&meta);
+        if let (Some(k), Some(cached)) = (key, self.active_model_cache.as_ref()) {
+            if cached.key == k {
+                return cached.value.clone();
+            }
+        }
         let Ok(bytes) = std::fs::read(&path) else {
+            self.active_model_cache = None;
             return (String::new(), String::new(), String::new());
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-            return (String::new(), String::new(), String::new());
+        let value = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => (
+                str_field(&v, "version"),
+                str_field(&v, "model"),
+                str_field(&v, "digest"),
+            ),
+            Err(_) => (String::new(), String::new(), String::new()),
         };
-        (
-            str_field(&v, "version"),
-            str_field(&v, "model"),
-            str_field(&v, "digest"),
-        )
+        if let Some(k) = key {
+            self.active_model_cache = Some(CachedActiveModel {
+                key: k,
+                value: value.clone(),
+            });
+        } else {
+            self.active_model_cache = None;
+        }
+        value
     }
 
-    fn scan_tool_cache(&self) -> (u64, u64) {
+    fn scan_tool_cache(&mut self) -> (u64, u64) {
         let dir = Path::new(&self.cfg.local_aide_state_dir).join("tool-cache");
+        let Ok(dir_meta) = std::fs::metadata(&dir) else {
+            self.tool_cache_mtime = None;
+            self.tool_cache_stats = (0, 0);
+            return (0, 0);
+        };
+        let dir_mtime = dir_meta.modified().ok();
+        if dir_mtime.is_some() && dir_mtime == self.tool_cache_mtime {
+            return self.tool_cache_stats;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            self.tool_cache_mtime = None;
+            self.tool_cache_stats = (0, 0);
             return (0, 0);
         };
         let mut count = 0u64;
@@ -426,6 +529,8 @@ impl TelemetryEngine {
                 }
             }
         }
+        self.tool_cache_mtime = dir_mtime;
+        self.tool_cache_stats = (count, bytes);
         (count, bytes)
     }
 
@@ -440,32 +545,42 @@ impl TelemetryEngine {
         out
     }
 
-    fn scan_local_agents(&self) -> Vec<LocalAgentFileDto> {
+    fn scan_local_agents(&mut self) -> Vec<LocalAgentFileDto> {
         let dir = Path::new(&self.cfg.local_aide_state_dir).join("agents");
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            self.agent_cache.clear();
             return Vec::new();
         };
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        let mut files: Vec<(SystemTime, Option<MetaKey>, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            files.push((mtime, p));
+            let meta = entry.metadata().ok();
+            let key = meta.as_ref().and_then(file_meta_key);
+            let mtime = key.map(|(t, _)| t).unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((mtime, key, p));
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         files.truncate(24);
 
         let mut agents = Vec::with_capacity(files.len());
-        for (_, path) in files {
-            let Ok(bytes) = std::fs::read(&path) else {
+        for (_, key, path) in &files {
+            if let Some(k) = *key {
+                if let Some((cached_key, cached_dto)) = self.agent_cache.get(path) {
+                    if *cached_key == k {
+                        agents.push(cached_dto.clone());
+                        continue;
+                    }
+                }
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                self.agent_cache.remove(path);
                 continue;
             };
             let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                self.agent_cache.remove(path);
                 continue;
             };
             let recent_actions = v
@@ -488,7 +603,7 @@ impl TelemetryEngine {
                         .collect()
                 })
                 .unwrap_or_default();
-            agents.push(LocalAgentFileDto {
+            let dto = LocalAgentFileDto {
                 job_id: str_field(&v, "jobId"),
                 label: str_field(&v, "label"),
                 name: str_field(&v, "name"),
@@ -508,27 +623,43 @@ impl TelemetryEngine {
                 error: str_field(&v, "error"),
                 created_at: str_field(&v, "createdAt"),
                 updated_at: str_field(&v, "updatedAt"),
-            });
+            };
+            if let Some(k) = *key {
+                self.agent_cache.insert(path.clone(), (k, dto.clone()));
+            }
+            agents.push(dto);
         }
+        self.agent_cache
+            .retain(|p, _| files.iter().any(|(_, _, fp)| fp == p));
         agents
     }
 
-    fn scan_graphify_sessions(&self) -> Vec<GraphifySessionDto> {
+    fn scan_graphify_sessions(&mut self) -> Vec<GraphifySessionDto> {
         if self.cfg.graphify_home_dir.is_empty() {
+            self.graphify_session_cache.clear();
             return Vec::new();
         }
         let sessions_root = Path::new(&self.cfg.graphify_home_dir).join("sessions");
-        let Ok(hosts) = std::fs::read_dir(&sessions_root) else {
+        let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+            self.graphify_session_cache.clear();
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for host_ent in hosts.flatten() {
-            let host_path = host_ent.path();
-            if !host_path.is_dir() {
+
+        let mut candidates: Vec<(PathBuf, String, Option<MetaKey>)> = Vec::new();
+        for top_ent in entries.flatten() {
+            let top_path = top_ent.path();
+            if top_path.is_file() {
+                if top_path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let key = top_ent.metadata().ok().as_ref().and_then(file_meta_key);
+                    candidates.push((top_path, String::new(), key));
+                }
                 continue;
             }
-            let host_name = host_ent.file_name().to_string_lossy().to_ascii_lowercase();
-            let Ok(projs) = std::fs::read_dir(&host_path) else {
+            if !top_path.is_dir() {
+                continue;
+            }
+            let host_name = top_ent.file_name().to_string_lossy().to_ascii_lowercase();
+            let Ok(projs) = std::fs::read_dir(&top_path) else {
                 continue;
             };
             for proj_ent in projs.flatten() {
@@ -544,52 +675,103 @@ impl TelemetryEngine {
                     if fp.extension().and_then(|e| e.to_str()) != Some("json") {
                         continue;
                     }
-                    let Ok(bytes) = std::fs::read(&fp) else {
-                        continue;
-                    };
-                    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-                        continue;
-                    };
-                    let turn_graph_queried = match v.get("turn_graph_queried") {
-                        Some(Value::Bool(b)) => *b,
-                        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
-                        _ => false,
-                    };
-                    out.push(GraphifySessionDto {
-                        host: {
-                            let h = str_field(&v, "host");
-                            if h.is_empty() {
-                                host_name.clone()
-                            } else {
-                                h.to_ascii_lowercase()
-                            }
-                        },
-                        conversation_id: str_field(&v, "conversation_id"),
-                        repo_root: str_field(&v, "repo_root"),
-                        seed_injected: v
-                            .get("seed_injected")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        last_seen_revision: v
-                            .get("last_seen_revision")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        turn_full_code_reads: v
-                            .get("turn_full_code_reads")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        turn_graph_queried,
-                        updated_at: v.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0),
-                    });
+                    let key = file_ent.metadata().ok().as_ref().and_then(file_meta_key);
+                    candidates.push((fp, host_name.clone(), key));
                 }
             }
         }
+
+        let mut out = Vec::with_capacity(candidates.len());
+        let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+        for (fp, fallback_host, key) in candidates {
+            seen.insert(fp.clone());
+            if let Some(k) = key {
+                if let Some((cached_key, cached_dto)) = self.graphify_session_cache.get(&fp) {
+                    if *cached_key == k {
+                        out.push(cached_dto.clone());
+                        continue;
+                    }
+                }
+            }
+            let Ok(bytes) = std::fs::read(&fp) else {
+                self.graphify_session_cache.remove(&fp);
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                self.graphify_session_cache.remove(&fp);
+                continue;
+            };
+            let turn_graph_queried = match v.get("turn_graph_queried") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+                _ => false,
+            };
+            let dto = GraphifySessionDto {
+                host: {
+                    let h = str_field(&v, "host");
+                    if h.is_empty() {
+                        fallback_host
+                    } else {
+                        h.to_ascii_lowercase()
+                    }
+                },
+                conversation_id: str_field(&v, "conversation_id"),
+                repo_root: str_field(&v, "repo_root"),
+                seed_injected: v
+                    .get("seed_injected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                last_seen_revision: v
+                    .get("last_seen_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                turn_full_code_reads: v
+                    .get("turn_full_code_reads")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                turn_graph_queried,
+                updated_at: v.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0),
+            };
+            if let Some(k) = key {
+                self.graphify_session_cache.insert(fp, (k, dto.clone()));
+            }
+            out.push(dto);
+        }
+        self.graphify_session_cache.retain(|p, _| seen.contains(p));
         out.sort_by(|a, b| {
             b.updated_at
                 .partial_cmp(&a.updated_at)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         out
+    }
+}
+
+fn file_meta_key(meta: &std::fs::Metadata) -> Option<MetaKey> {
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn build_circuit_dto(c: &CachedCircuit, now_ms: i64) -> CircuitBreakerDto {
+    if !c.valid_json {
+        return CircuitBreakerDto {
+            state: "unknown".to_string(),
+            ..Default::default()
+        };
+    }
+    let is_open = c.open_until_ms > now_ms;
+    CircuitBreakerDto {
+        state: if is_open {
+            "open".to_string()
+        } else {
+            "closed".to_string()
+        },
+        consecutive_failures: c.consecutive_failures,
+        remaining_sec: if is_open {
+            (c.open_until_ms - now_ms) / 1000
+        } else {
+            0
+        },
+        last_error: c.last_error.clone(),
     }
 }
 
@@ -630,15 +812,15 @@ fn now_unix_ms() -> i64 {
 
 /// Minimal ISO-8601 UTC parser (`YYYY-MM-DDTHH:MM:SS(.fff)Z`) with zero external chrono dep.
 fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
-    if s.len() < 19 {
+    if !s.is_ascii() || s.len() < 19 {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
     Some(secs * 1000)
@@ -651,4 +833,131 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ActiveChatInput;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root() -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "jstack_correlator_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn test_cfg(state_dir: String, gf_home: String) -> TelemetryConfig {
+        TelemetryConfig {
+            local_aide_state_dir: state_dir,
+            graphify_home_dir: gf_home,
+            antigravity_brain_dir: String::new(),
+            max_log_lines: 64,
+            window_minutes: 60,
+        }
+    }
+
+    #[test]
+    fn parse_iso8601_rejects_non_ascii_without_panic() {
+        assert!(parse_iso8601_utc_ms("2026-01-01T00:00:00Z").is_some());
+        assert_eq!(parse_iso8601_utc_ms("🚀🚀🚀🚀🚀🚀🚀🚀"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-01-01T🚀0:00:00Z"), None);
+        assert_eq!(parse_iso8601_utc_ms("short"), None);
+    }
+
+    #[test]
+    fn graphify_sessions_flat_and_nested_numeric_truthy_and_sorted() {
+        let root = temp_root();
+        let gf_home = root.join("gf");
+        let sessions = gf_home.join("sessions");
+        let nested = sessions.join("Claude").join("proj-a");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(
+            sessions.join("flat.json"),
+            r#"{"host":"Cursor","conversation_id":"c-flat","turn_graph_queried":true,"updated_at":100.0}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join("nested.json"),
+            r#"{"conversation_id":"c-nested","turn_graph_queried":2,"updated_at":250.5}"#,
+        )
+        .unwrap();
+
+        let mut engine = TelemetryEngine::new(test_cfg(
+            String::new(),
+            gf_home.to_string_lossy().to_string(),
+        ));
+        let res = engine.poll(&TelemetryPollRequest {
+            now_unix_ms: 1_700_000_000_000,
+            chats: Vec::new(),
+        });
+        assert_eq!(res.graphify_sessions.len(), 2);
+        assert_eq!(res.graphify_sessions[0].conversation_id, "c-nested");
+        assert_eq!(res.graphify_sessions[0].host, "claude");
+        assert!(res.graphify_sessions[0].turn_graph_queried);
+        assert_eq!(res.graphify_sessions[1].conversation_id, "c-flat");
+        assert_eq!(res.graphify_sessions[1].host, "cursor");
+        assert_eq!(engine.graphify_session_cache.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn circuit_cache_updates_remaining_sec_and_evicts_archived_chat_tailer() {
+        let root = temp_root();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("circuit-breaker.json"),
+            r#"{"openUntilMs":10000,"consecutiveFailures":3,"lastError":"boom"}"#,
+        )
+        .unwrap();
+        let tr_path = root.join("chat1.jsonl");
+        std::fs::write(
+            &tr_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:00Z\",\"output_tokens\":5}\n",
+        )
+        .unwrap();
+
+        let mut engine = TelemetryEngine::new(test_cfg(
+            state_dir.to_string_lossy().to_string(),
+            String::new(),
+        ));
+
+        let r1 = engine.poll(&TelemetryPollRequest {
+            now_unix_ms: 5_000,
+            chats: vec![ActiveChatInput {
+                chat_id: "chat1".to_string(),
+                host: "antigravity".to_string(),
+                title: String::new(),
+                workspace_root: String::new(),
+                transcript_path: tr_path.to_string_lossy().to_string(),
+                is_active: true,
+                last_modified_ms: 0,
+            }],
+        });
+        assert_eq!(r1.supervisor.local_aide_circuit.state, "open");
+        assert_eq!(r1.supervisor.local_aide_circuit.remaining_sec, 5);
+        assert!(engine.circuit_cache.is_some());
+        assert_eq!(engine.chat_transcripts.len(), 1);
+
+        // Clean tick with later now_ms recomputes remaining_sec from cached circuit & transitions closed
+        let r2 = engine.poll(&TelemetryPollRequest {
+            now_unix_ms: 12_000,
+            chats: Vec::new(),
+        });
+        assert_eq!(r2.supervisor.local_aide_circuit.state, "closed");
+        assert_eq!(r2.supervisor.local_aide_circuit.remaining_sec, 0);
+        assert_eq!(engine.chat_transcripts.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

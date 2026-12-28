@@ -189,11 +189,24 @@ public partial class NetworkClusterSettingsPanel : UserControl
         {
             if (_suppressUiEvents) return;
             var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+            var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+            bool hasPairedPeers = cfg.LanHost != null
+                || (cluster.ManualPeerIps is { Count: > 0 })
+                || (cluster.PeerOverrides is { Count: > 0 })
+                || (_lastStatus?.Peers is { Count: >= 2 })
+                || (_pairingManager?.GetPairedClients().Count > 0);
             _suppressUiEvents = true;
             try
             {
                 SyncContextWindowFromConfig(cfg);
                 UpdateRoleAndLinkToggleVisuals(cfg, cluster);
+                UpdateClusterTrainingSummaryPill(cfg, cluster);
+                if (ContainerTrainingEngineBox != null)
+                    ContainerTrainingEngineBox.IsChecked = trainCfg.ContainerEngine;
+                SelectTrainerBackendInCombo(trainCfg.TrainerBackend);
+                if (ClusterRequireClusterBox != null)
+                    ClusterRequireClusterBox.IsChecked = trainCfg.EffectiveRequireCluster(hasPairedPeers);
+                UpdateContainerEngineStatusPill(_lastStatus, trainCfg);
                 ApplyViewState(cfg);
                 UpdateTradeoffBanners(cfg);
             }
@@ -615,6 +628,31 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 {
                     _ = Dispatcher.BeginInvoke(() => UpdateClusterErrorsBanner(_lastStatus, errMsg));
                 }
+            });
+        }
+
+        if (nextCluster.Training != curTrain
+            && OfloConfigStore.UsesRemoteServerEngine(cur)
+            && OfloConfigStore.ResolveEngineTargetMode(cur) == EngineTargetMode.ClientPaired)
+        {
+            var trainToPush = nextCluster.Training;
+            var storeRef = _configStore;
+            var clientRef = _controlClient;
+            _ = Task.Run(async () =>
+            {
+                OfloControlClient? owned = null;
+                try
+                {
+                    var client = clientRef ?? (owned = new OfloControlClient(storeRef));
+                    var remoteCfg = await client.ApplyClusterTrainingConfigAsync(trainToPush, CancellationToken.None).ConfigureAwait(false);
+                    if (remoteCfg != null)
+                    {
+                        var merged = OfloConfigStore.MergeRemoteHostConfig(storeRef.Load(), remoteCfg);
+                        storeRef.SaveConfig(merged, projectCompatFiles: true);
+                    }
+                }
+                catch { }
+                finally { owned?.Dispose(); }
             });
         }
         return changed ? saved : cur;

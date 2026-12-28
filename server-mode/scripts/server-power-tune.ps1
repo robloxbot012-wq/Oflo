@@ -60,6 +60,15 @@ function Find-SchemeByName {
 }
 
 function Get-CurrentActiveScheme {
+    try {
+        $snap = Get-ActivePowerSchemeSnapshot
+        if ($null -ne $snap -and -not [string]::IsNullOrWhiteSpace([string]$snap['activeSchemeGuid'])) {
+            return [pscustomobject]@{
+                Guid = [string]$snap['activeSchemeGuid']
+                Name = [string]$snap['activeSchemeName']
+            }
+        }
+    } catch {}
     $res = Invoke-PowerCfgChecked -Arguments @('/getactivescheme')
     $parsed = Parse-PowerCfgActiveGuid -PowerCfgText $res.Output
     if ($null -eq $parsed) {
@@ -70,19 +79,16 @@ function Get-CurrentActiveScheme {
 }
 
 if ($StatusOnly) {
-    $active = Get-CurrentActiveScheme
-    $sleepVal = Parse-PowerCfgAcIndex (Invoke-PowerCfgChecked -Arguments @('/query', 'SCHEME_CURRENT', 'SUB_SLEEP', 'STANDBYIDLE')).Output
-    $hibVal = Parse-PowerCfgAcIndex (Invoke-PowerCfgChecked -Arguments @('/query', 'SCHEME_CURRENT', 'SUB_SLEEP', 'HIBERNATEIDLE')).Output
-    $aspmVal = Parse-PowerCfgAcIndex (Invoke-PowerCfgChecked -Arguments @('/query', 'SCHEME_CURRENT', 'SUB_PCIEXPRESS', 'ASPM')).Output
+    $snap = Get-ActivePowerSchemeSnapshot
     $prioVal = $null
     try { $prioVal = (Get-ItemProperty -Path $priorityRegPath -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation } catch {}
     return [ordered]@{
         isAdmin                 = $isAdmin
-        activeSchemeGuid        = if ($active) { $active.Guid } else { $null }
-        activeSchemeName        = if ($active) { $active.Name } else { 'Unknown' }
-        acSleepSec              = $sleepVal
-        acHibernateSec          = $hibVal
-        acPcieAspm              = $aspmVal
+        activeSchemeGuid        = $snap['activeSchemeGuid']
+        activeSchemeName        = $snap['activeSchemeName']
+        acSleepSec              = $snap['acSleepSec']
+        acHibernateSec          = $snap['acHibernateSec']
+        acPcieAspm              = $snap['acPcieAspm']
         win32PrioritySeparation = $prioVal
     }
 }
@@ -93,15 +99,15 @@ if (-not $Apply -and -not $Restore -and -not $BoostInferencePriority) {
 }
 
 $changes = 0
-$errors = @()
-$warnings = @()
+$errors = New-Object 'System.Collections.Generic.List[string]'
+$warnings = New-Object 'System.Collections.Generic.List[string]'
 $baseline = Read-BaselineSnapshot -StateDir $StateDir
 $baselineDirty = $false
 
 if ($Apply) {
     if (-not $isAdmin -and -not $simOnly) {
-        $errors += 'Administrator privileges required to apply power and scheduler tuning.'
-        return [ordered]@{ status = 'Failed'; changes = 0; errors = $errors; warnings = $warnings }
+        $errors.Add('Administrator privileges required to apply power and scheduler tuning.')
+        return [ordered]@{ status = 'Failed'; changes = 0; errors = @($errors.ToArray()); warnings = @($warnings.ToArray()) }
     }
 
     $active = Get-CurrentActiveScheme
@@ -126,8 +132,10 @@ if ($Apply) {
             $managedGuid = '00000000-0000-0000-0000-000000000000'
             $changes++
         } else {
-            $templateCandidates = @($ultimateTemplateGuid, $highPerfTemplateGuid)
-            if ($active) { $templateCandidates += $active.Guid }
+            $templateCandidates = New-Object 'System.Collections.Generic.List[string]'
+            $templateCandidates.Add($ultimateTemplateGuid)
+            $templateCandidates.Add($highPerfTemplateGuid)
+            if ($active) { $templateCandidates.Add($active.Guid) }
             foreach ($tpl in $templateCandidates) {
                 $dup = Invoke-PowerCfgChecked -Arguments @('/duplicatescheme', $tpl)
                 if ($dup.ExitCode -eq 0 -and $dup.Output -match '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
@@ -137,8 +145,8 @@ if ($Apply) {
                 }
             }
             if (-not $managedGuid) {
-                $errors += 'Failed to create dedicated JStack Server Mode power scheme.'
-                return [ordered]@{ status = 'Failed'; changes = $changes; errors = $errors; warnings = $warnings }
+                $errors.Add('Failed to create dedicated JStack Server Mode power scheme.')
+                return [ordered]@{ status = 'Failed'; changes = $changes; errors = @($errors.ToArray()); warnings = @($warnings.ToArray()) }
             }
             $baseline['power']['managedServerSchemeGuid'] = $managedGuid
             $baselineDirty = $true
@@ -148,23 +156,28 @@ if ($Apply) {
         if (Save-BaselineKeyOnce -Baseline $baseline -PathSegments @('power', 'managedServerSchemeGuid') -Value $managedGuid) { $baselineDirty = $true }
     }
 
-    $acSettings = @(
+    $acSettings = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($item in @(
         @{ Sub = 'SUB_SLEEP';      Set = 'STANDBYIDLE';   Val = '0';                                Label = 'AC Standby Idle' },
         @{ Sub = 'SUB_SLEEP';      Set = 'HIBERNATEIDLE'; Val = '0';                                Label = 'AC Hibernate Idle' },
         @{ Sub = 'SUB_SLEEP';      Set = 'HYBRIDSLEEP';   Val = '0';                                Label = 'AC Hybrid Sleep' },
         @{ Sub = 'SUB_DISK';       Set = 'DISKIDLE';      Val = '0';                                Label = 'AC Disk Spindown' },
         @{ Sub = 'SUB_VIDEO';      Set = 'VIDEOIDLE';     Val = [string]$cfg['videoIdleSecAc'];     Label = 'AC Monitor Timeout' },
         @{ Sub = 'SUB_PCIEXPRESS'; Set = 'ASPM';          Val = '0';                                Label = 'PCIe ASPM' }
-    )
+    )) {
+        $acSettings.Add($item)
+    }
     if ($resolvedLevel -in @('Medium', 'Aggressive')) {
-        $acSettings += @(
+        foreach ($item in @(
             @{ Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; Set = '48e6b7a6-50f5-4782-a5d4-53f8827e2261'; Val = '0'; Label = 'USB Selective Suspend' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMINCORES';    Val = '100';                              Label = 'CPU Core Parking Min Cores' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMAXCORES';    Val = '100';                              Label = 'CPU Core Parking Max Cores' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PERFBOOSTMODE'; Val = '2';                                Label = 'CPU Perf Boost Mode' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMIN'; Val = [string]$cfg['cpuMinStateAcPct']; Label = 'CPU Min Processor State' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMAX'; Val = '100';                            Label = 'CPU Max Processor State' }
-        )
+        )) {
+            $acSettings.Add($item)
+        }
     }
 
     foreach ($s in $acSettings) {
@@ -177,7 +190,7 @@ if ($Apply) {
         if ($r.ExitCode -eq 0) {
             $changes++
         } else {
-            $warnings += "Optional power setting $($s.Label) ($($s.Set)) returned exit $($r.ExitCode)"
+            $warnings.Add("Optional power setting $($s.Label) ($($s.Set)) returned exit $($r.ExitCode)")
         }
     }
 
@@ -187,7 +200,7 @@ if ($Apply) {
     } else {
         $act = Invoke-PowerCfgChecked -Arguments @('/setactive', $managedGuid)
         if ($act.ExitCode -ne 0) {
-            $errors += "Failed to activate scheme ${managedGuid}: $($act.Output)"
+            $errors.Add("Failed to activate scheme ${managedGuid}: $($act.Output)")
         } else {
             $changes++
         }
@@ -219,18 +232,23 @@ if ($Apply -or $BoostInferencePriority) {
     foreach ($pname in @($cfg['inference']['priorityProcesses'])) {
         $procs = @(Get-Process -Name $pname -ErrorAction SilentlyContinue)
         foreach ($proc in $procs) {
-            if ($simOnly) {
-                Write-Host "[DryRun] Would set $($proc.Name) (PID $($proc.Id)) PriorityClass = $prioClass" -ForegroundColor Cyan
-                $changes++
-            } else {
-                try {
-                    if ($proc.PriorityClass.ToString() -ne $prioClass) {
-                        $proc.PriorityClass = $prioClass
-                        $changes++
+            if ($null -eq $proc) { continue }
+            try {
+                if ($simOnly) {
+                    Write-Host "[DryRun] Would set $($proc.Name) (PID $($proc.Id)) PriorityClass = $prioClass" -ForegroundColor Cyan
+                    $changes++
+                } else {
+                    try {
+                        if ($proc.PriorityClass.ToString() -ne $prioClass) {
+                            $proc.PriorityClass = $prioClass
+                            $changes++
+                        }
+                    } catch {
+                        $warnings.Add("Could not adjust priority for $($proc.Name) (PID $($proc.Id)): $_")
                     }
-                } catch {
-                    $warnings += "Could not adjust priority for $($proc.Name) (PID $($proc.Id)): $_"
                 }
+            } finally {
+                $proc.Dispose()
             }
         }
     }
@@ -238,8 +256,8 @@ if ($Apply -or $BoostInferencePriority) {
 
 if ($Restore) {
     if (-not $isAdmin -and -not $simOnly) {
-        $errors += 'Administrator privileges required to restore power and scheduler settings.'
-        return [ordered]@{ status = 'Failed'; changes = 0; errors = $errors; warnings = $warnings }
+        $errors.Add('Administrator privileges required to restore power and scheduler settings.')
+        return [ordered]@{ status = 'Failed'; changes = 0; errors = @($errors.ToArray()); warnings = @($warnings.ToArray()) }
     }
 
     $origGuid = $null
@@ -252,10 +270,10 @@ if ($Restore) {
             $changes++
         } else {
             $r = Invoke-PowerCfgChecked -Arguments @('/setactive', $origGuid)
-            if ($r.ExitCode -eq 0) { $changes++ } else { $errors += "Failed to reactivate original scheme ${origGuid}: $($r.Output)" }
+            if ($r.ExitCode -eq 0) { $changes++ } else { $errors.Add("Failed to reactivate original scheme ${origGuid}: $($r.Output)") }
         }
     } else {
-        $warnings += 'No originalSchemeGuid recorded in baseline; skipping power plan restore.'
+        $warnings.Add('No originalSchemeGuid recorded in baseline; skipping power plan restore.')
     }
 
     if ($null -ne $baseline['win32PrioritySeparation']) {
@@ -282,6 +300,6 @@ $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Appli
 return [ordered]@{
     status   = $status
     changes  = $changes
-    warnings = $warnings
-    errors   = $errors
+    warnings = @($warnings.ToArray())
+    errors   = @($errors.ToArray())
 }

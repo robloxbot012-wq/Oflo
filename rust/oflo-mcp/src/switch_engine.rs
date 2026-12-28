@@ -1,10 +1,10 @@
 use oflo_core::engine::{
     build_engine_plan_with_options, start_engine_stack, stop_engine_stack, switch_engine_atomic,
-    switch_engine_atomic_with_starter, EnginePlanOptions, EngineRuntimePlan,
+    switch_engine_atomic_with_recovery, EnginePlanOptions, EngineRuntimePlan,
 };
 use oflo_core::{
-    ActiveModelSelection, ContextWindowMode, OfloConfigStore, OllamaCatalogService,
-    SlotAllocationMode,
+    ActiveModelSelection, ContextWindowMode, EngineKind, HotLayerPriority, ModelTier,
+    OfloConfigStore, OllamaCatalogService, SlotAllocationMode, TieredOffloadPolicy,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -15,6 +15,11 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct SwitchEngineOptions {
     pub model_tag: String,
+    pub engine_kind: Option<EngineKind>,
+    pub tier: Option<ModelTier>,
+    pub tiered_policy: Option<TieredOffloadPolicy>,
+    pub hot_layer_priority: Option<HotLayerPriority>,
+    pub ram_mb_override: Option<u64>,
     pub slot_mode: Option<SlotAllocationMode>,
     pub manual_slots: Option<i32>,
     pub kv_cache_type: Option<String>,
@@ -32,6 +37,11 @@ pub fn parse_engine_args(
     usage: &str,
 ) -> Result<SwitchEngineOptions, String> {
     let mut model_tag = String::new();
+    let mut engine_kind: Option<EngineKind> = None;
+    let mut tier: Option<ModelTier> = None;
+    let mut tiered_policy: Option<TieredOffloadPolicy> = None;
+    let mut hot_layer_priority: Option<HotLayerPriority> = None;
+    let mut ram_mb_override: Option<u64> = None;
     let mut slot_mode: Option<SlotAllocationMode> = None;
     let mut manual_slots: Option<i32> = None;
     let mut kv_cache_type: Option<String> = None;
@@ -46,6 +56,36 @@ pub fn parse_engine_args(
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--engine" | "-e" => {
+                i += 1;
+                if i < args.len() {
+                    engine_kind = Some(EngineKind::parse_loose(&args[i]));
+                }
+            }
+            "--tier" => {
+                i += 1;
+                if i < args.len() {
+                    tier = Some(ModelTier::parse_loose(&args[i]));
+                }
+            }
+            "--policy" => {
+                i += 1;
+                if i < args.len() {
+                    tiered_policy = Some(TieredOffloadPolicy::parse_loose(&args[i]));
+                }
+            }
+            "--priority" => {
+                i += 1;
+                if i < args.len() {
+                    hot_layer_priority = Some(HotLayerPriority::parse_loose(&args[i]));
+                }
+            }
+            "--ram-mb" => {
+                i += 1;
+                if i < args.len() {
+                    ram_mb_override = args[i].trim().parse::<u64>().ok();
+                }
+            }
             "--model" | "-m" => {
                 i += 1;
                 if i < args.len() {
@@ -125,6 +165,22 @@ pub fn parse_engine_args(
                     models_dir_override = Some(PathBuf::from(v));
                 }
             }
+            other if other.starts_with("--engine=") => {
+                engine_kind = Some(EngineKind::parse_loose(&other["--engine=".len()..]));
+            }
+            other if other.starts_with("--tier=") => {
+                tier = Some(ModelTier::parse_loose(&other["--tier=".len()..]));
+            }
+            other if other.starts_with("--policy=") => {
+                tiered_policy = Some(TieredOffloadPolicy::parse_loose(&other["--policy=".len()..]));
+            }
+            other if other.starts_with("--priority=") => {
+                hot_layer_priority =
+                    Some(HotLayerPriority::parse_loose(&other["--priority=".len()..]));
+            }
+            other if other.starts_with("--ram-mb=") => {
+                ram_mb_override = other["--ram-mb=".len()..].trim().parse::<u64>().ok();
+            }
             other if other.starts_with("--vram-mb=") => {
                 vram_mb_override = other["--vram-mb=".len()..].trim().parse::<i64>().ok();
             }
@@ -142,6 +198,11 @@ pub fn parse_engine_args(
 
     Ok(SwitchEngineOptions {
         model_tag,
+        engine_kind,
+        tier,
+        tiered_policy,
+        hot_layer_priority,
+        ram_mb_override,
         slot_mode,
         manual_slots,
         kv_cache_type,
@@ -219,6 +280,12 @@ fn to_engine_plan_options(store: &OfloConfigStore, opts: &SwitchEngineOptions) -
         kv_cache_type_override: opts.kv_cache_type.clone(),
         context_mode_override: opts.context_mode,
         manual_context_tokens_override: opts.manual_context_tokens,
+        slot_mode_override: opts.slot_mode,
+        engine_kind_override: opts.engine_kind,
+        tier_override: opts.tier,
+        tiered_policy_override: opts.tiered_policy,
+        hot_layer_priority_override: opts.hot_layer_priority.clone(),
+        ram_mb_override: opts.ram_mb_override,
         dry_run: opts.dry_run,
     }
 }
@@ -288,6 +355,7 @@ fn plan_to_dry_run_json(plan: &EngineRuntimePlan) -> Value {
         "engineExe": plan.engine_exe,
         "routerExe": plan.router_exe,
         "llamaServerArgs": plan.llama_server_args,
+        "tieredOffload": plan.tiered_offload,
     })
 }
 
@@ -322,11 +390,15 @@ pub async fn run_cli(args: &[String]) -> i32 {
     }
 
     let catalog = OllamaCatalogService::new(Arc::clone(&store));
+
     let has_extended_overrides = opts.models_dir_override.is_some()
         || opts.vram_mb_override.is_some()
         || opts.kv_cache_type.is_some()
         || opts.context_mode.is_some()
-        || opts.manual_context_tokens.is_some();
+        || opts.manual_context_tokens.is_some()
+        || opts.engine_kind.is_some()
+        || opts.tier.is_some()
+        || opts.slot_mode == Some(SlotAllocationMode::Auto);
 
     let outcome_res = if !has_extended_overrides {
         switch_engine_atomic(
@@ -343,7 +415,8 @@ pub async fn run_cli(args: &[String]) -> i32 {
             ..to_engine_plan_options(&store, &opts)
         };
         let state_dir = store.state_dir().to_path_buf();
-        switch_engine_atomic_with_starter(
+        let recovery_state_dir = state_dir.clone();
+        switch_engine_atomic_with_recovery(
             &store,
             &opts.model_tag,
             opts.manual_slots,
@@ -357,6 +430,14 @@ pub async fn run_cli(args: &[String]) -> i32 {
                     start_engine_stack(&sd, &plan.engine_dir, &plan).await
                 }
             },
+            Some(move |prior_plan: EngineRuntimePlan| {
+                let sd = recovery_state_dir.clone();
+                async move {
+                    stop_engine_stack();
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    start_engine_stack(&sd, &prior_plan.engine_dir, &prior_plan).await
+                }
+            }),
         )
         .await
     };

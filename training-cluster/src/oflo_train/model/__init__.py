@@ -16,9 +16,11 @@ from oflo_train.model.calibrator import (
 from oflo_train.model.introspect import (
     LayerCallSpec,
     ModelArchitectureSpec,
+    ResolvedModelSource,
     compute_model_parity_digest,
     inspect_hf_config,
     inspect_hf_model,
+    resolve_model_source,
 )
 from oflo_train.model.stage_loader import (
     PipelineStageModule,
@@ -34,6 +36,8 @@ from oflo_train.model.stage_loader import (
 __all__ = [
     "LayerCallSpec",
     "ModelArchitectureSpec",
+    "ResolvedModelSource",
+    "resolve_model_source",
     "inspect_hf_config",
     "inspect_hf_model",
     "compute_model_parity_digest",

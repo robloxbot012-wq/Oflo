@@ -7,10 +7,18 @@ advanced past. An on-demand caller can claim that range exactly once via
 from __future__ import annotations
 
 import os
+import random
+import secrets
 import time
 from pathlib import Path
 
-from graphify.auto.config import graphify_out_dir, load_auto_config, read_json_resilient, write_json_atomic_stdlib
+from graphify.auto.config import (
+    _WIN_RETRY_ERRNOS,
+    graphify_out_dir,
+    load_auto_config,
+    read_json_resilient,
+    write_json_atomic_stdlib,
+)
 from graphify.auto.delta import fold_revisions
 from graphify.auto.guardrails import evaluate_repo
 from graphify.auto.models import HostKind, parse_host
@@ -32,8 +40,14 @@ def record_pending_delta(
     path = pending_delta_path(repo_root, host)
     prev = read_json_resilient(path)
     if prev:
-        from_rev = min(from_rev, int(prev.get("from_rev") or 0))
-        to_rev = max(to_rev, int(prev.get("to_rev") or 0))
+        try:
+            prev_from = int(prev.get("from_rev") or 0)
+            prev_to = int(prev.get("to_rev") or 0)
+        except (ValueError, TypeError):
+            prev_from = from_rev
+            prev_to = to_rev
+        from_rev = min(from_rev, prev_from)
+        to_rev = max(to_rev, prev_to)
         epoch_mismatch = (
             epoch_mismatch
             or bool(prev.get("epoch_mismatch"))
@@ -55,10 +69,26 @@ def record_pending_delta(
 def consume_pending_delta(repo_root: str, host: HostKind, *, budget: int) -> str:
     """Atomically claim the stashed range and fold it; a second caller gets ""."""
     path = pending_delta_path(repo_root, host)
-    claim = path.with_name(f"{path.name}.{os.getpid()}.claim")
-    try:
-        os.replace(path, claim)
-    except OSError:
+    claim = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.claim")
+    delay = 0.015
+    claimed = False
+    for attempt in range(6):
+        try:
+            os.replace(path, claim)
+            claimed = True
+            break
+        except FileNotFoundError:
+            return ""
+        except PermissionError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if os.name == "nt" and winerr in _WIN_RETRY_ERRNOS and attempt < 5:
+                time.sleep(delay + random.uniform(0, 0.008))
+                delay = min(delay * 1.5, 0.08)
+                continue
+            return ""
+        except OSError:
+            return ""
+    if not claimed:
         return ""
     try:
         pending = read_json_resilient(claim) or {}
@@ -67,14 +97,21 @@ def consume_pending_delta(repo_root: str, host: HostKind, *, budget: int) -> str
             claim.unlink()
         except OSError:
             pass
+    try:
+        from_rev = int(pending.get("from_rev") or 0)
+        to_rev = int(pending.get("to_rev") or 0)
+    except (ValueError, TypeError):
+        return ""
     state = read_json_resilient(graphify_out_dir(repo_root) / "auto_state.json") or {}
     epoch_changed = str(pending.get("epoch_id") or "") != str(state.get("epoch_id") or "")
+    revs_raw = state.get("revisions")
+    revs_list = list(revs_raw) if isinstance(revs_raw, (list, tuple)) else []
     return fold_revisions(
-        list(state.get("revisions") or ()),
-        int(pending.get("from_rev") or 0),
-        int(pending.get("to_rev") or 0),
+        revs_list,
+        from_rev,
+        to_rev,
         epoch_mismatch=bool(pending.get("epoch_mismatch")) or epoch_changed,
-        stats=state.get("stats"),
+        stats=state.get("stats") if isinstance(state.get("stats"), dict) else None,
         budget=budget,
     )
 

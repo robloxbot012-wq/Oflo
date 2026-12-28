@@ -81,15 +81,18 @@ EMBEDDED_MONITOR_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Oflo Cluster Training <span id="stateBadge" class="badge">idle</span> <span id="modeBadge" class="badge">solo</span></h1>
+  <h1>Oflo Cluster Training <span id="stateBadge" class="badge">idle</span> <span id="modeBadge" class="badge">solo</span> <span id="healthBadge" class="badge">healthy</span></h1>
   <div id="errorBanner" class="banner"></div>
   <div id="degradedBanner" class="banner warn"></div>
+  <div id="pauseBanner" class="banner warn"></div>
   <div class="grid">
     <div class="card"><div class="label">Step</div><div id="stepVal" class="val">0 / 0</div></div>
-    <div class="card"><div class="label">Loss</div><div id="lossVal" class="val">-</div></div>
+    <div class="card"><div class="label">Round / Completed</div><div id="roundVal" class="val">0 / 0</div></div>
+    <div class="card"><div class="label">Loss / Best Eval</div><div id="lossVal" class="val">-</div></div>
     <div class="card"><div class="label">Tokens / sec</div><div id="tpsVal" class="val">0.0</div></div>
     <div class="card"><div class="label">Workload / Backend</div><div id="workloadVal" class="val">sft / native</div></div>
     <div class="card"><div class="label">Grad Norm</div><div id="gradVal" class="val">-</div></div>
+    <div class="card"><div class="label">Rollbacks / Fail / Rej</div><div id="guardVal" class="val">0 / 0 / 0</div></div>
     <div class="card"><div class="label">GRPO Reward / DPO Margin</div><div id="rlVal" class="val">-</div></div>
   </div>
   <table>
@@ -102,11 +105,14 @@ EMBEDDED_MONITOR_HTML = """<!DOCTYPE html>
   function render(s) {
     document.getElementById("stateBadge").textContent = s.state || "idle";
     document.getElementById("modeBadge").textContent = s.parallelism_mode || "solo";
+    document.getElementById("healthBadge").textContent = s.loop_health || "healthy";
     document.getElementById("stepVal").textContent = (s.step || 0) + " / " + (s.total_steps || 0);
-    document.getElementById("lossVal").textContent = fmt(s.loss, 4);
+    document.getElementById("roundVal").textContent = (s.round || 0) + " / " + (s.completed_rounds || 0);
+    document.getElementById("lossVal").textContent = fmt(s.loss, 4) + (s.best_eval_loss != null ? (" / " + fmt(s.best_eval_loss, 4)) : "");
     document.getElementById("tpsVal").textContent = fmt(s.tokens_per_sec, 1);
     document.getElementById("workloadVal").textContent = (s.workload || "sft") + " / " + (s.trainer_backend || "native");
     document.getElementById("gradVal").textContent = fmt(s.grad_norm, 3);
+    document.getElementById("guardVal").textContent = (s.rollback_count || 0) + " / " + (s.consecutive_failures || 0) + " / " + (s.consecutive_rejections || 0);
     var wm = s.workload_metrics || {};
     var rl = wm.grpo_mean_reward != null ? ("R=" + fmt(wm.grpo_mean_reward, 3)) :
              (wm.dpo_reward_margin != null ? ("M=" + fmt(wm.dpo_reward_margin, 3)) : "-");
@@ -119,6 +125,10 @@ EMBEDDED_MONITOR_HTML = """<!DOCTYPE html>
     var db = document.getElementById("degradedBanner");
     if (s.degraded_solo_reason) { db.style.display = "block"; db.textContent = "DEGRADED SOLO: " + s.degraded_solo_reason; }
     else { db.style.display = "none"; }
+
+    var pb = document.getElementById("pauseBanner");
+    if (s.pause_reason) { pb.style.display = "block"; pb.textContent = "PAUSED: " + s.pause_reason; }
+    else { pb.style.display = "none"; }
 
     var body = document.getElementById("nodesBody");
     var nodes = s.nodes || [];
@@ -177,6 +187,7 @@ class TelemetryHub:
             "trainer_backend": "native",
             "step": 0,
             "total_steps": 0,
+            "sync_round": 0,
             "loss": None,
             "eval_loss": None,
             "grad_norm": None,
@@ -193,6 +204,17 @@ class TelemetryHub:
             "cluster_error": None,
             "degraded_solo_reason": None,
             "host_pid": None,
+            "continuous_enabled": False,
+            "round": 0,
+            "completed_rounds": 0,
+            "loop_health": "healthy",
+            "pause_reason": None,
+            "best_eval_loss": None,
+            "best_adapter_version": None,
+            "rollback_count": 0,
+            "consecutive_failures": 0,
+            "consecutive_rejections": 0,
+            "promoted_count": 0,
         }
         self._sync_subs: List[queue.Queue[Optional[str]]] = []
         self._async_subs: List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Optional[str]]]] = []
@@ -253,7 +275,14 @@ class TelemetryHub:
                 pass
         return snapshot_copy
 
-    def emit_error(self, message: str, *, code: str = "CLUSTER_ERROR") -> Dict[str, Any]:
+    def emit_error(
+        self,
+        message: str,
+        *,
+        code: str = "CLUSTER_ERROR",
+        loop_health: Optional[str] = None,
+        consecutive_failures: Optional[int] = None,
+    ) -> Dict[str, Any]:
         err_payload = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "run_id": self.run_id,
@@ -263,7 +292,12 @@ class TelemetryHub:
         with self._lock:
             self._seq += 1
             self._broadcast_locked(format_sse_event("error", err_payload, self._seq))
-        return self.update_status({"state": "failed", "cluster_error": message})
+        update: Dict[str, Any] = {"state": "failed", "cluster_error": message}
+        if loop_health is not None:
+            update["loop_health"] = loop_health
+        if consecutive_failures is not None:
+            update["consecutive_failures"] = int(consecutive_failures)
+        return self.update_status(update)
 
     def verify_bearer(self, authorization: Optional[str]) -> bool:
         if not self._auth_token:

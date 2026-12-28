@@ -63,14 +63,14 @@ class DiLoCoRoundResult:
 
 
 def _extract_trainable_state_f32(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Extract all trainable parameters (e.g., LoRA weights) as cloned FP32 CPU tensors."""
+    """Extract all trainable parameters (e.g., LoRA weights) as detached FP32 CPU tensors."""
     if isinstance(model, PipelineStageModule):
         return {
-            k: v.detach().to(device="cpu", dtype=torch.float32).clone()
+            k: v.to(dtype=torch.float32)
             for k, v in model.adapter_state_dict(canonical_peft_keys=True, detach_cpu=True).items()
         }
     return {
-        name: param.detach().to(device="cpu", dtype=torch.float32).clone()
+        name: param.detach().to(device="cpu", dtype=torch.float32, copy=True)
         for name, param in sorted(model.named_parameters())
         if param.requires_grad
     }
@@ -122,12 +122,14 @@ class WeightedDiLoCoEngine:
         scheduler: Any | None = None,
         backend: DeviceBackend | None = None,
         oom_controller: OomRecoveryController | None = None,
+        nan_guard: Any | None = None,
         device: torch.device | str | None = None,
     ) -> None:
         self.model = model
         self.transport = transport
         self.backend = backend
         self.oom_controller = oom_controller
+        self.nan_guard = nan_guard
         self.h_sync = max(1, int(h_sync))
         self.micro_batch_size = max(1, int(micro_batch_size))
         self.grad_accum_steps = max(1, int(grad_accum_steps))
@@ -201,7 +203,9 @@ class WeightedDiLoCoEngine:
             codec="fp32_raw",
             device="cpu",
         )
-        self._anchor_state = {k: v.detach().float().clone() for k, v in synced.items()}
+        self._anchor_state = {
+            k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in synced.items()
+        }
         if self.model is not None:
             _load_trainable_state(self.model, self._anchor_state)
         return dict(self._anchor_state)
@@ -209,18 +213,21 @@ class WeightedDiLoCoEngine:
     def _apply_codec_with_error_feedback(
         self,
         raw_deltas: Mapping[str, torch.Tensor],
+        *,
+        dst_rank: int = 0,
     ) -> tuple[dict[str, torch.Tensor], float]:
         """Compute `delta_corr = delta_raw + e_i`, quantize via `coll_codec`, update `e_i = delta_corr - hat_delta`."""
         quantized_for_wire: dict[str, torch.Tensor] = {}
         residual_sq_sum = 0.0
+        # dst_rank never crosses the wire in gather_state_dict; skip lossy quantization to prevent bias/double-counting
+        skip_wire_quant = self.coll_codec == "fp32_raw" or self.transport.rank == dst_rank
 
         for key in sorted(raw_deltas.keys()):
             raw_d = raw_deltas[key].detach().to(device="cpu", dtype=torch.float32)
             prev_e = self._error_feedback.get(key)
             corr = raw_d + prev_e if prev_e is not None else raw_d
 
-            if self.coll_codec == "fp32_raw":
-                hat_d = corr
+            if skip_wire_quant:
                 new_e = torch.zeros_like(corr)
             else:
                 enc = encode_tensor(corr, self.coll_codec)
@@ -255,7 +262,9 @@ class WeightedDiLoCoEngine:
             raw_deltas[key] = a_f32 - u_f32
 
         # Local error-feedback residual e_i
-        corrected_deltas, residual_norm = self._apply_codec_with_error_feedback(raw_deltas)
+        corrected_deltas, residual_norm = self._apply_codec_with_error_feedback(
+            raw_deltas, dst_rank=0
+        )
 
         # Pack local token weight as a scalar metadata tensor inside the gathered state dict
         token_weight = float(max(1, int(local_tokens)))
@@ -296,7 +305,7 @@ class WeightedDiLoCoEngine:
 
                 v_prev = self._outer_velocity.get(key)
                 if v_prev is None:
-                    v_new = g_outer.clone()
+                    v_new = g_outer
                 else:
                     v_new = self.outer_momentum * v_prev + g_outer
                 self._outer_velocity[key] = v_new
@@ -336,7 +345,9 @@ class WeightedDiLoCoEngine:
             tag="diloco_outer_norm",
         )
 
-        self._anchor_state = {k: v.detach().float().clone() for k, v in synced_state.items()}
+        self._anchor_state = {
+            k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in synced_state.items()
+        }
         self._rounds_completed += 1
         sync_ms = (time.perf_counter() - t_sync) * 1000.0
         return DiLoCoSyncResult(
@@ -371,6 +382,8 @@ class WeightedDiLoCoEngine:
         loss_fn: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, int]] | None = None,
     ) -> tuple[float, float, int]:
         assert self.model is not None and self.optimizer is not None
+        if self.nan_guard is not None:
+            self.nan_guard.capture_pre_step_snapshot(self.model)
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -466,12 +479,22 @@ class WeightedDiLoCoEngine:
             if trainable
             else 0.0
         )
+        mean_loss = loss_acc / float(max(1, toks_acc))
+        if self.nan_guard is not None:
+            ng_res = self.nan_guard.inspect_before_step(
+                model=self.model,
+                optimizer=self.optimizer,
+                loss=mean_loss,
+                grad_norm=grad_norm,
+                step_id=self._rounds_completed,
+            )
+            if not ng_res.ok:
+                return mean_loss, grad_norm, toks_acc
         self.optimizer.step()
         if self.scheduler is not None:
             self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
 
-        mean_loss = loss_acc / float(max(1, toks_acc))
         return mean_loss, grad_norm, toks_acc
 
     def run_round(
@@ -505,8 +528,12 @@ class WeightedDiLoCoEngine:
                 batch = batches[batch_cursor % n_batches]
                 batch_cursor += 1
                 res = step_fn(self.model, batch, self.optimizer)
-                losses.append(float(res.get("loss", 0.0)))
-                grad_norms.append(float(res.get("grad_norm", 0.0)))
+                s_loss = float(res.get("loss", 0.0))
+                s_gn = float(res.get("grad_norm", 0.0))
+                if math.isfinite(s_loss):
+                    losses.append(s_loss)
+                if math.isfinite(s_gn):
+                    grad_norms.append(s_gn)
                 local_tokens += int(res.get("tokens", 0))
                 wm = res.get("workload_metrics")
                 if isinstance(wm, Mapping):
@@ -516,9 +543,13 @@ class WeightedDiLoCoEngine:
                 ga = self.grad_accum_steps
                 mbs = [batches[(batch_cursor + j) % n_batches] for j in range(ga)]
                 batch_cursor += ga
+                prev_rb = self.nan_guard.rollback_count if self.nan_guard is not None else 0
                 step_loss, step_gn, step_toks = self._run_default_inner_step(mbs, loss_fn=loss_fn)
-                losses.append(step_loss)
-                grad_norms.append(step_gn)
+                rolled_back = self.nan_guard is not None and self.nan_guard.rollback_count > prev_rb
+                if not rolled_back and math.isfinite(step_loss):
+                    losses.append(step_loss)
+                if not rolled_back and math.isfinite(step_gn):
+                    grad_norms.append(step_gn)
                 local_tokens += step_toks
 
         updated_state = _extract_trainable_state_f32(self.model)

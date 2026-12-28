@@ -50,29 +50,12 @@ CONTAINER_BRIDGE_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
 )
 
 _CONTAINER_BRIDGE_NIC_RE = re.compile(
-    r"^(?:"
-    r"docker\d*"
-    r"|br-[0-9a-f]+"
-    r"|veth[\w-]*"
-    r"|cni\d*"
-    r"|flannel[\w.-]*"
-    r"|podman\d*"
-    r"|virbr\d*"
-    r"|lxcbr\d*"
-    r"|kube-[\w-]*"
-    r"|cali[\w-]*"
-    r"|cilium[\w-]*"
-    r"|wsl[\w-]*"
-    r"|vethernet\s*\((?:wsl|default\s+switch|nat|docker)[^)]*\)"
-    r"|tailscale\d*"
-    r"|wg\d*"
-    r"|utun\d*"
-    r"|tun\d*"
-    r"|tap\d*"
-    r"|zt[\w]*"
-    r"|vboxnet\d*"
-    r"|vmnet\d*"
-    r")$",
+    r"(?:"
+    r"^(?:docker\d*|br-[0-9a-f]+|veth[\w-]*|cni\d*|flannel[\w.-]*|podman\d*"
+    r"|virbr\d*|lxcbr\d*|kube-[\w-]*|cali[\w-]*|cilium[\w-]*|wsl[\w-]*"
+    r"|tailscale\d*|wg\d*|utun\d*|tun\d*|tap\d*|zt[\w]*|vboxnet\d*|vmnet\d*|lo)$"
+    r"|vethernet\b|hyper-?v\b|loopback\b|pseudo-interface|bluetooth|wireguard|openvpn|tailscale|zerotier|hamachi|teredo|isatap|wintun"
+    r")",
     re.IGNORECASE,
 )
 
@@ -445,7 +428,10 @@ def classify_link_class(
         addr = ipaddress.ip_address(ip_str.strip())
     except ValueError:
         return "lan_ethernet"
-    if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("169.254.0.0/16"):
+    if isinstance(addr, ipaddress.IPv4Address) and (
+        addr in ipaddress.ip_network("169.254.0.0/16")
+        or addr in ipaddress.ip_network("192.168.137.0/24")
+    ):
         return "direct_ethernet"
     if link_speed_mbps is not None and link_speed_mbps >= 2000.0:
         return "direct_ethernet"

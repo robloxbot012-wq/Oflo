@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import random
 import time
@@ -9,6 +10,7 @@ from typing import Any
 from graphify.auto.config import (
     graphify_out_dir,
     read_json_resilient,
+    validate_auto_state,
     write_json_atomic_stdlib,
 )
 from graphify.auto.git_exclude import resolve_git_dirs
@@ -18,6 +20,7 @@ from graphify.auto.models import DirtyResult
 _LOCK_OFFSET = 4096
 _MTIME_EPSILON = 1e-3
 _MAX_IGNORED_CANDIDATES = 500
+_WIN_LOCK_CONTENDED_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
 
 
 def pending_dir(out_dir: Path) -> Path:
@@ -63,17 +66,78 @@ def has_pending_drops(out_dir: Path) -> bool:
     return False
 
 
-def is_rebuild_locked(out_dir: Path) -> bool:
-    """Non-blocking probe matching upstream graphify.watch._rebuild_lock (offset 4096 on Win32)."""
-    lock_file = out_dir / ".rebuild.lock"
-    if not lock_file.exists():
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given PID appears alive."""
+    if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
-        fh = open(lock_file, "a+b")
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
     except PermissionError:
         return True
     except OSError:
         return False
+
+
+def _lock_payload_is_stale(fh: Any) -> bool:
+    """Inspect byte 0 of an already-locked .rebuild.lock and report True if empty or dead PID."""
+    try:
+        fh.seek(0)
+        raw = fh.read(64).strip()
+    except OSError:
+        return False
+    if not raw:
+        return True
+    try:
+        first_line = raw.decode("ascii", errors="ignore").splitlines()[0].strip()
+        pid = int(first_line)
+    except (ValueError, IndexError):
+        return True
+    return not _is_pid_alive(pid)
+
+
+def is_rebuild_locked(out_dir: Path) -> bool:
+    """Non-blocking probe matching upstream graphify.watch._rebuild_lock (offset 4096 on Win32)."""
+    lock_file = out_dir / ".rebuild.lock"
+    try:
+        fh = open(lock_file, "r+b")
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    stale = False
     try:
         if os.name == "nt":
             import msvcrt
@@ -81,31 +145,47 @@ def is_rebuild_locked(out_dir: Path) -> bool:
             fh.seek(_LOCK_OFFSET)
             try:
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                return True
+            except OSError as exc:
+                return exc.errno in _WIN_LOCK_CONTENDED_ERRNOS
+            stale = _lock_payload_is_stale(fh)
             try:
                 fh.seek(_LOCK_OFFSET)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
+            fh.close()
+            if stale:
+                try:
+                    lock_file.unlink()
+                except OSError:
+                    pass
             return False
         else:
             import fcntl
 
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            except BlockingIOError:
                 return True
+            except OSError as exc:
+                return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+            stale = _lock_payload_is_stale(fh)
+            if stale:
+                try:
+                    lock_file.unlink()
+                except OSError:
+                    pass
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
             return False
     finally:
-        try:
-            fh.close()
-        except OSError:
-            pass
+        if not fh.closed:
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 def collect_git_fingerprint(repo_root: str | Path) -> dict[str, Any]:
@@ -164,30 +244,61 @@ def collect_ignore_mtimes(repo_root: str | Path) -> dict[str, int]:
     return out
 
 
-def collect_dir_mtimes(repo_root: str | Path) -> dict[str, int]:
-    root = Path(repo_root)
+def collect_dir_mtimes_and_ignored(
+    repo_root: str | Path,
+    manifest_keys: set[str] | None = None,
+) -> tuple[dict[str, int], list[str]]:
+    """Single-pass walk collecting directory mtime_ns and optional ignored code candidates."""
+    root_str = str(repo_root)
     result: dict[str, int] = {}
-    stack: list[tuple[Path, str]] = [(root, ".")]
+    ignored: list[str] = []
+    collect_ignored = manifest_keys is not None
+    is_nt = os.name == "nt"
+    if collect_ignored:
+        manifest_norm = {k.replace("\\", "/").lstrip("./") for k in manifest_keys}
+        manifest_cmp = {k.lower() for k in manifest_norm} if is_nt else manifest_norm
+    else:
+        manifest_cmp = set()
+
+    try:
+        result["."] = os.stat(root_str).st_mtime_ns
+    except OSError:
+        return result, ignored
+
+    stack: list[tuple[str, str]] = [(root_str, ".")]
     while stack:
-        cur, rel = stack.pop()
+        cur_path, rel = stack.pop()
         try:
-            result[rel] = cur.stat().st_mtime_ns
-        except OSError:
-            continue
-        try:
-            with os.scandir(cur) as it:
+            with os.scandir(cur_path) as it:
                 for entry in it:
+                    name = entry.name
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if is_skipped_dir_name(entry.name):
+                            if is_skipped_dir_name(name):
                                 continue
-                            child_rel = entry.name if rel == "." else f"{rel}/{entry.name}"
-                            stack.append((Path(entry.path), child_rel))
+                            child_rel = name if rel == "." else f"{rel}/{name}"
+                            result[child_rel] = entry.stat(follow_symlinks=False).st_mtime_ns
+                            stack.append((entry.path, child_rel))
+                        elif (
+                            collect_ignored
+                            and len(ignored) < _MAX_IGNORED_CANDIDATES
+                            and is_code_extension(name)
+                            and entry.is_file(follow_symlinks=False)
+                        ):
+                            rel_file = name if rel == "." else f"{rel}/{name}"
+                            cmp_key = rel_file.lower() if is_nt else rel_file
+                            if cmp_key not in manifest_cmp:
+                                ignored.append(rel_file)
                     except OSError:
                         continue
         except OSError:
             continue
-    return result
+    return result, ignored
+
+
+def collect_dir_mtimes(repo_root: str | Path) -> dict[str, int]:
+    dir_mtimes, _ = collect_dir_mtimes_and_ignored(repo_root, None)
+    return dir_mtimes
 
 
 def scan_ignored_candidates(
@@ -231,13 +342,17 @@ def check_dirty(repo_root: str | Path, auto_state: dict[str, Any] | None) -> Dir
     graph_path = out_dir / "graph.json"
     manifest_path = out_dir / "manifest.json"
 
-    if not graph_path.is_file() or not manifest_path.is_file() or not auto_state:
+    if not graph_path.is_file() or not manifest_path.is_file() or auto_state is None:
         return DirtyResult(dirty=True, reason="cold")
+
+    valid_state = validate_auto_state(auto_state)
+    if valid_state is None:
+        return DirtyResult(dirty=True, reason="corrupt_state")
 
     if has_pending_drops(out_dir):
         return DirtyResult(dirty=True, reason="queue")
 
-    prev_git = auto_state.get("git_fingerprint") or {}
+    prev_git = valid_state.get("git_fingerprint") or {}
     cur_git = collect_git_fingerprint(root)
     if cur_git != prev_git:
         return DirtyResult(dirty=True, reason="git")
@@ -270,7 +385,7 @@ def check_dirty(repo_root: str | Path, auto_state: dict[str, Any] | None) -> Dir
     if changed:
         return DirtyResult(dirty=True, reason="modified_or_deleted", changed_paths=tuple(changed[:50]))
 
-    prev_ignore = auto_state.get("ignore_mtimes") or {}
+    prev_ignore = valid_state.get("ignore_mtimes") or {}
     cur_ignore = collect_ignore_mtimes(root)
     ignore_changed = cur_ignore != prev_ignore
     ignored_set = (
@@ -278,11 +393,12 @@ def check_dirty(repo_root: str | Path, auto_state: dict[str, Any] | None) -> Dir
         if ignore_changed
         else {
             (p.lower() if os.name == "nt" else p)
-            for p in (auto_state.get("ignored_candidates") or ())
+            for p in (valid_state.get("ignored_candidates") or ())
+            if isinstance(p, str)
         }
     )
 
-    dir_mtimes: dict[str, int] = auto_state.get("dir_mtimes") or {}
+    dir_mtimes: dict[str, int] = valid_state.get("dir_mtimes") or {}
     known_dirs = {
         (k.lower() if os.name == "nt" else k)
         for k in dir_mtimes.keys()

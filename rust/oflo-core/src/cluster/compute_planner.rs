@@ -3017,6 +3017,12 @@ pub fn plan_inference_pool_with_options(
         weight: primary_weight,
         auth_token: String::new(),
         link_class: primary_node.link_class,
+        engine_kind: crate::models::EngineKind::LlamaServer,
+        model_id: model_tag.to_string(),
+        tier: crate::army::ModelTier::Auto,
+        mgpu_device_count: 1,
+        kv_occupancy_pct: 0.0,
+        vram_free_mb: Some(primary_node.vram_free_mb),
     };
 
     let build_standby_activity = |w: &ClusterNodeCapability, reason_text: String| -> NodeActivitySummary {
@@ -3175,7 +3181,9 @@ pub fn plan_inference_pool_with_options(
                         coordinator_ip: coordinator_ip.to_string(),
                     },
                 });
-            } else if draft_assignment.is_none()
+            } else if rpc_endpoints.is_empty()
+                && fits_primary_solo
+                && draft_assignment.is_none()
                 && !opts.draft_demoted
                 && speculative_draft_beats_solo(model_tag, opts)
                 && w.llama_cpp_ready
@@ -3256,18 +3264,30 @@ pub fn plan_inference_pool_with_options(
                     (0.12 * link_mult).min(0.14)
                 };
                 let gpu_layers = if can_full_gpu { 99 } else { 32 };
+                let worker_slots = if can_full_gpu { slots } else { slots.clamp(1, 2) };
+                let worker_tier = if can_full_gpu {
+                    crate::army::ModelTier::Fast
+                } else {
+                    crate::army::ModelTier::Heavy
+                };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
-                    max_slots: slots,
+                    max_slots: worker_slots,
                     weight,
                     auth_token: auth_token.to_string(),
                     link_class: w.link_class,
+                    engine_kind: crate::models::EngineKind::LlamaServer,
+                    model_id: model_tag.to_string(),
+                    tier: worker_tier,
+                    mgpu_device_count: 1,
+                    kv_occupancy_pct: 0.0,
+                    vram_free_mb: Some(w.vram_free_mb),
                 });
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
                     role: InferenceRole::SlotWorker,
-                    max_slots: slots,
+                    max_slots: worker_slots,
                     weight,
                     gpu_layers,
                     work_unit: WorkUnitSpec::SlotWorker {
@@ -3275,11 +3295,13 @@ pub fn plan_inference_pool_with_options(
                         model_digest: model_digest.to_string(),
                         slot_guard_port: slot_port,
                         local_llama_port: 11436,
-                        parallel_slots: slots,
+                        parallel_slots: worker_slots,
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
                         kv_cache_type: effective_kv.to_string(),
+                        engine_kind: crate::models::EngineKind::LlamaServer,
+                        tier: worker_tier,
                     },
                 });
                 let alloc = needed_mb_u64.min(w.vram_total_mb);
@@ -3434,18 +3456,30 @@ pub fn plan_inference_pool_with_options(
                 } else {
                     (0.12 * link_mult).min(0.14)
                 };
+                let worker_slots = if can_full_gpu { slots } else { slots.clamp(1, 2) };
+                let worker_tier = if can_full_gpu {
+                    crate::army::ModelTier::Fast
+                } else {
+                    crate::army::ModelTier::Heavy
+                };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
-                    max_slots: slots,
+                    max_slots: worker_slots,
                     weight,
                     auth_token: auth_token.to_string(),
                     link_class: w.link_class,
+                    engine_kind: crate::models::EngineKind::LlamaServer,
+                    model_id: model_tag.to_string(),
+                    tier: worker_tier,
+                    mgpu_device_count: 1,
+                    kv_occupancy_pct: 0.0,
+                    vram_free_mb: Some(w.vram_free_mb),
                 });
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
                     role: InferenceRole::SlotWorker,
-                    max_slots: slots,
+                    max_slots: worker_slots,
                     weight,
                     gpu_layers,
                     work_unit: WorkUnitSpec::SlotWorker {
@@ -3453,11 +3487,13 @@ pub fn plan_inference_pool_with_options(
                         model_digest: model_digest.to_string(),
                         slot_guard_port: slot_port,
                         local_llama_port: 11436,
-                        parallel_slots: slots,
+                        parallel_slots: worker_slots,
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
                         kv_cache_type: effective_kv.to_string(),
+                        engine_kind: crate::models::EngineKind::LlamaServer,
+                        tier: worker_tier,
                     },
                 });
                 let alloc = if can_full_gpu {
@@ -3530,21 +3566,39 @@ pub fn plan_inference_pool_with_options(
 
     if !rpc_endpoints.is_empty() {
         split_mode = Some("layer".to_string());
-        device_order.push("CUDA0".to_string());
+        let local_cuda_gpus = crate::slots::query_all_nvidia_gpus();
+        let local_cuda_count = local_cuda_gpus.len().max(1);
+        for idx in 0..local_cuda_count {
+            device_order.push(format!("CUDA{idx}"));
+        }
         for idx in 0..rpc_endpoints.len() {
             device_order.push(format!("RPC{idx}"));
         }
 
         // Reserve fixed CUDA0 primary overhead (token embeddings, output head, cuBLAS workspace,
         // and compute scratch buffers) before computing layer-split ratios so CUDA0 never OOMs
-        // while remote RPC GPUs sit with spare VRAM.
+        // while secondary local CUDA GPUs or remote RPC GPUs sit with spare VRAM.
         const PRIMARY_CUDA0_FIXED_OVERHEAD_MB: u64 = 3_584;
         let primary_layer_budget = primary_usable_mb
             .saturating_sub(PRIMARY_CUDA0_FIXED_OVERHEAD_MB)
             .max(primary_usable_mb / 2)
             .max(1024);
-        let mut usable_list: Vec<u64> = Vec::with_capacity(1 + rpc_workers.len());
-        usable_list.push(primary_layer_budget);
+        let mut usable_list: Vec<u64> = Vec::with_capacity(local_cuda_count + rpc_workers.len());
+        if local_cuda_count == 1 {
+            usable_list.push(primary_layer_budget);
+        } else {
+            for (idx, g) in local_cuda_gpus.iter().enumerate() {
+                let u = if idx == 0 {
+                    g.vram_total_mb
+                        .saturating_sub(PRIMARY_CUDA0_FIXED_OVERHEAD_MB)
+                        .max(g.vram_total_mb / 2)
+                        .max(1024)
+                } else {
+                    g.vram_total_mb.saturating_sub(1024).max(1024)
+                };
+                usable_list.push(u);
+            }
+        }
         for w in &rpc_workers {
             usable_list.push(safe_usable_vram_mb(w).max(1024));
             if w.link_class.priority_rank() < slowest_rpc_link_class.priority_rank() {
@@ -3557,12 +3611,18 @@ pub fn plan_inference_pool_with_options(
             tensor_split.push(frac.max(0.05));
         }
 
-        // Map contiguous layer ranges [layer_start..layer_end) across primary + RPC stages
+        // Map contiguous layer ranges [layer_start..layer_end) across primary CUDA GPUs + RPC stages
+        let local_usable_sum: u64 = usable_list[..local_cuda_count].iter().sum();
         let total_stages = (1 + rpc_workers.len()) as u32;
         let mut cursor = 0u32;
         for stage_idx in 0..total_stages {
             let is_rpc = stage_idx > 0;
-            let frac = usable_list[stage_idx as usize] as f64 / total_usable;
+            let stage_usable = if is_rpc {
+                usable_list[local_cuda_count + (stage_idx - 1) as usize]
+            } else {
+                local_usable_sum
+            };
+            let frac = stage_usable as f64 / total_usable;
             let layer_count = if stage_idx + 1 == total_stages {
                 total_layers.saturating_sub(cursor)
             } else {
@@ -3587,13 +3647,23 @@ pub fn plan_inference_pool_with_options(
             } else {
                 primary_node
             };
-            let dev_label = device_order[stage_idx as usize].clone();
+            let dev_label = if is_rpc {
+                device_order[local_cuda_count + (stage_idx - 1) as usize].clone()
+            } else if local_cuda_count == 1 {
+                device_order[0].clone()
+            } else {
+                device_order[..local_cuda_count].join(",")
+            };
             let ep = if is_rpc {
                 Some(rpc_endpoints[(stage_idx - 1) as usize].clone())
             } else {
                 None
             };
-            let weight_val = tensor_split[stage_idx as usize];
+            let weight_val = if is_rpc {
+                tensor_split[local_cuda_count + (stage_idx - 1) as usize]
+            } else {
+                tensor_split[..local_cuda_count].iter().sum()
+            };
             per_node_layers.push(PipelineInferenceStage {
                 stage_index: stage_idx,
                 node_id: node_ref.node_id.clone(),

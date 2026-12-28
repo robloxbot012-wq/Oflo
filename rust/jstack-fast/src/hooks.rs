@@ -4,23 +4,26 @@ use crate::dialect::{
     read_stdin_all, session_key, HostId, NormalizedEvent,
 };
 use crate::runtime::{
-    build_live_runtime_health, check_and_record_optout, fetch_router_status_fast, file_mtime_ms,
+    build_live_runtime_health_and_status, check_and_record_optout, file_mtime_ms,
     get_guard_bypass_reason, is_test_isolated, jexec_script_path,
     load_model_capability_profile, load_routing_config, local_git_script_path, log_hook_block,
     now_unix_ms, resolve_node_exe, resolve_state_dir, runtime_health_from_status, RouterStatusFast,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use memchr::memchr_iter;
 use oflo_core::{
     classify_swarm_brief, decide_route_v2, derive_escalation_key, is_destructive_or_force_git,
-    is_git_zero_llm_only, is_high_risk_path, is_routine_git_push_or_commit, CalibrationStore,
-    EscalationTracker, GraphCueReader, HookAction, ModelCapabilityProfile, RouteDecision,
-    RouteTarget, RoutingConfig, RoutingMode, RuntimeHealth, SwarmTaskClass, TaskClass, TaskTier,
-    ToolCallContext,
+    is_git_zero_llm_only, is_high_risk_path, is_routine_git_push_or_commit, write_atomic_file,
+    CalibrationStore, EscalationTracker, GraphCueReader, HookAction, ModelCapabilityProfile,
+    RouteDecision, RouteTarget, RoutingConfig, RoutingMode, RuntimeHealth, SwarmTaskClass,
+    TaskClass, TaskTier, ToolCallContext,
 };
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
@@ -64,6 +67,8 @@ struct HookPolicyContext<'a> {
     /// `None` => lazily probe live router only when a redirect/deny needs GPU availability.
     /// `Some(stub)` => deterministic offline/online status for fast in-process unit tests.
     router_status_override: Option<Option<RouterStatusFast>>,
+    /// Memoized `(repo_root, Option<GraphCueReader>)` to avoid re-opening `cues.gidx` repeatedly.
+    graph_cache: RefCell<Option<(PathBuf, Option<GraphCueReader>)>>,
 }
 
 impl<'a> HookPolicyContext<'a> {
@@ -73,20 +78,17 @@ impl<'a> HookPolicyContext<'a> {
             routing: load_routing_config(state_dir),
             tracker,
             router_status_override: None,
+            graph_cache: RefCell::new(None),
         }
     }
 
-    fn probe_router_status(&self) -> Option<RouterStatusFast> {
+    fn live_health_and_status(&self) -> (RuntimeHealth, Option<RouterStatusFast>) {
         match &self.router_status_override {
-            Some(stub) => stub.clone(),
-            None => fetch_router_status_fast(),
-        }
-    }
-
-    fn live_health(&self) -> RuntimeHealth {
-        match &self.router_status_override {
-            Some(stub) => runtime_health_from_status(stub.as_ref(), false, false),
-            None => build_live_runtime_health(self.state_dir),
+            Some(stub) => (
+                runtime_health_from_status(stub.as_ref(), false, false),
+                stub.clone(),
+            ),
+            None => build_live_runtime_health_and_status(self.state_dir),
         }
     }
 
@@ -106,7 +108,16 @@ impl<'a> HookPolicyContext<'a> {
         let mut cur = target.parent().unwrap_or(target.as_path());
         for _ in 0..10 {
             if cur.join("graphify-out").join("cues.gidx").is_file() {
-                let reader = GraphCueReader::open(cur).ok()?;
+                let mut cache = self.graph_cache.borrow_mut();
+                let need_open = match cache.as_ref() {
+                    Some((cached_root, _)) => cached_root != cur,
+                    None => true,
+                };
+                if need_open {
+                    let reader = GraphCueReader::open_file_dir_only(cur, false).ok();
+                    *cache = Some((cur.to_path_buf(), reader));
+                }
+                let reader = cache.as_ref().and_then(|(_, r)| r.as_ref())?;
                 let rel = target.strip_prefix(cur).ok()?.to_string_lossy().replace('\\', "/");
                 let cent = reader.file_centrality(&rel)?;
                 return Some(cent.in_degree.saturating_add(cent.out_degree));
@@ -122,21 +133,26 @@ impl<'a> HookPolicyContext<'a> {
         None
     }
 
-    fn decide_v2(&self, ctx: &ToolCallContext, cwd: &str) -> (RouteDecision, RuntimeHealth) {
-        let health = self.live_health();
+    fn decide_v2(
+        &self,
+        ctx: &ToolCallContext,
+        cwd: &str,
+    ) -> (RouteDecision, RuntimeHealth, Option<RouterStatusFast>) {
+        let (health, status) = self.live_health_and_status();
         let profile = self.model_profile(&health);
         let calibration = CalibrationStore::new(self.state_dir);
         let graph_degree = self.lookup_graph_degree(cwd, ctx.file_path.as_deref());
+        let tracker_opt = self.tracker.file_path().is_file().then_some(self.tracker);
         let decision = decide_route_v2(
             &self.routing,
             ctx,
             &profile,
             &health,
-            Some(self.tracker),
+            tracker_opt,
             Some(&calibration),
             graph_degree,
         );
-        (decision, health)
+        (decision, health, status)
     }
 
     fn is_kv_exceeded(&self, decision: &RouteDecision) -> bool {
@@ -169,30 +185,18 @@ fn event_chat_id(ev: &NormalizedEvent) -> String {
     }
 }
 
-fn is_key_escalated(
-    routing: &RoutingConfig,
-    tracker: &EscalationTracker,
-    ev: &NormalizedEvent,
-    key: &str,
-) -> bool {
-    if !routing.auto_escalate_on_failure || key.trim().is_empty() {
-        return false;
-    }
-    let now = Utc::now();
-    let max_retries = routing.max_local_retries;
-    let chat = event_chat_id(ev);
-    if tracker.is_escalated_with_threshold(&chat, key, max_retries, now) {
-        return true;
-    }
-    if let Some(sk) = session_key(ev) {
-        if tracker.is_escalated_with_threshold(&sk, key, max_retries, now) {
-            return true;
-        }
-    }
-    if chat != "global" && tracker.is_escalated_with_threshold("global", key, max_retries, now) {
-        return true;
-    }
-    false
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EscalationEntryLite {
+    failures: u32,
+    expires_at_utc: DateTime<Utc>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct EscalationStoreLite {
+    #[serde(default)]
+    entries: HashMap<String, EscalationEntryLite>,
 }
 
 fn apply_escalation_flags(
@@ -202,18 +206,60 @@ fn apply_escalation_flags(
     ctx: &mut ToolCallContext,
     extra_keys: &[String],
 ) {
-    if ctx.is_retry_or_escalated {
+    if ctx.is_retry_or_escalated || !routing.auto_escalate_on_failure {
         return;
     }
+    let path = tracker.file_path();
+    if !path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(store) = serde_json::from_str::<EscalationStoreLite>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return;
+    };
+    if store.entries.is_empty() {
+        return;
+    }
+
+    let now = Utc::now();
+    let threshold = u32::from(routing.max_local_retries.max(1));
+
+    let chat_norm = event_chat_id(ev).trim().to_ascii_lowercase();
+    let mut chats: Vec<String> = Vec::with_capacity(3);
+    chats.push(if chat_norm.is_empty() {
+        "global".to_string()
+    } else {
+        chat_norm
+    });
+    if let Some(sk) = session_key(ev) {
+        let sk_norm = sk.trim().to_ascii_lowercase();
+        if !sk_norm.is_empty() && !chats.iter().any(|c| c == &sk_norm) {
+            chats.push(sk_norm);
+        }
+    }
+    if !chats.iter().any(|c| c == "global") {
+        chats.push("global".to_string());
+    }
+
     let primary = derive_escalation_key(ctx);
-    if is_key_escalated(routing, tracker, ev, &primary) {
-        ctx.is_retry_or_escalated = true;
-        return;
-    }
-    for k in extra_keys {
-        if is_key_escalated(routing, tracker, ev, k) {
-            ctx.is_retry_or_escalated = true;
-            return;
+    for key in std::iter::once(primary.as_str()).chain(extra_keys.iter().map(String::as_str)) {
+        let norm_key = key.trim().replace('\\', "/").to_ascii_lowercase();
+        if norm_key.is_empty() {
+            continue;
+        }
+        for chat in &chats {
+            let composite = format!("{chat}::{norm_key}");
+            if store
+                .entries
+                .get(&composite)
+                .is_some_and(|e| e.expires_at_utc > now && e.failures >= threshold)
+            {
+                ctx.is_retry_or_escalated = true;
+                return;
+            }
         }
     }
 }
@@ -326,48 +372,51 @@ impl Default for PathPolicy {
     }
 }
 
-fn load_path_policy() -> PathPolicy {
-    let mut pol = PathPolicy::default();
-    let target = env::var("LOCAL_AIDE_PATH_POLICY_FILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| find_jstack_root().join("local-aide").join("path-policy.json"));
-    let Ok(raw) = fs::read_to_string(&target) else {
-        return pol;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
-        return pol;
-    };
-    let norm_vec = |key: &str| -> Option<Vec<String>> {
-        let arr = v.get(key)?.as_array()?;
-        let out: Vec<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase().replace('\\', "/"))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if out.is_empty() { None } else { Some(out) }
-    };
-    if let Some(a) = norm_vec("alwaysExemptSubtrees") {
-        pol.always_exempt_subtrees = a;
-    }
-    if let Some(a) = norm_vec("forceGuardPrefixes") {
-        pol.force_guard_prefixes = a;
-    }
-    if let Some(a) = norm_vec("exemptSubtrees") {
-        pol.exempt_subtrees = a;
-    }
-    if let Some(a) = norm_vec("exemptFilenames") {
-        pol.exempt_filenames = a.into_iter().collect();
-    }
-    if let Some(a) = norm_vec("exemptFilenamePrefixes") {
-        pol.exempt_filename_prefixes = a;
-    }
-    if let Some(a) = norm_vec("exemptExtensions") {
-        pol.exempt_extensions = a.into_iter().collect();
-    }
-    pol
+fn load_path_policy() -> &'static PathPolicy {
+    static POLICY: OnceLock<PathPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let mut pol = PathPolicy::default();
+        let target = env::var("LOCAL_AIDE_PATH_POLICY_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| find_jstack_root().join("local-aide").join("path-policy.json"));
+        let Ok(raw) = fs::read_to_string(&target) else {
+            return pol;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+            return pol;
+        };
+        let norm_vec = |key: &str| -> Option<Vec<String>> {
+            let arr = v.get(key)?.as_array()?;
+            let out: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if out.is_empty() { None } else { Some(out) }
+        };
+        if let Some(a) = norm_vec("alwaysExemptSubtrees") {
+            pol.always_exempt_subtrees = a;
+        }
+        if let Some(a) = norm_vec("forceGuardPrefixes") {
+            pol.force_guard_prefixes = a;
+        }
+        if let Some(a) = norm_vec("exemptSubtrees") {
+            pol.exempt_subtrees = a;
+        }
+        if let Some(a) = norm_vec("exemptFilenames") {
+            pol.exempt_filenames = a.into_iter().collect();
+        }
+        if let Some(a) = norm_vec("exemptFilenamePrefixes") {
+            pol.exempt_filename_prefixes = a;
+        }
+        if let Some(a) = norm_vec("exemptExtensions") {
+            pol.exempt_extensions = a.into_iter().collect();
+        }
+        pol
+    })
 }
 
 fn normalize_policy_path(path: &str) -> String {
@@ -665,7 +714,7 @@ fn evaluate_command_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) 
             ..Default::default()
         };
         apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &[]);
-        let (decision, health) = policy.decide_v2(&ctx, &ev.cwd);
+        let (decision, health, _) = policy.decide_v2(&ctx, &ev.cwd);
         if decision.escalated
             || decision.tier == TaskTier::Hard
             || decision.explain.as_ref().is_some_and(|e| e.hard_safety_locked)
@@ -710,41 +759,6 @@ fn evaluate_command_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) 
             return HookOutcome::Allow;
         }
 
-        let mut ctx = ToolCallContext {
-            tool_name: "run_command".into(),
-            command: Some(cmd_line.clone()),
-            chat_id: Some(event_chat_id(ev)),
-            ..Default::default()
-        };
-        apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &[]);
-        let (decision, health) = policy.decide_v2(&ctx, &ev.cwd);
-        if decision.escalated
-            || decision.tier == TaskTier::Hard
-            || decision.explain.as_ref().is_some_and(|e| e.hard_safety_locked)
-        {
-            return HookOutcome::Allow;
-        }
-
-        // Routine non-force git commit / push / add+commit+push routes cleanly to local_execute(mode="git") across ALL modes
-        let is_routine_git = decision.explain.as_ref().is_some_and(|e| e.routine_git_local)
-            || is_routine_git_push_or_commit(&cmd_line);
-        if is_routine_git {
-            if mode == RoutingMode::Low {
-                return HookOutcome::SoftHint(
-                    "Oflo tip: routine non-force git commit/push can run locally via local_execute(mode=\"git\", repoDir=..., action=\"commit_and_push\"|\"commit\"|\"push\") with zero cloud tokens.".into(),
-                );
-            }
-            if is_git_zero_llm_only(&cmd_line) || health.gpu_available() {
-                let lg = local_git_script_path();
-                let reason = format!(
-                    "Routed routine non-force git commit/push to local_execute(mode=\"git\", repoDir=..., action=\"commit_and_push\"|\"commit\"|\"push\") (fallback: node \"{lg}\" --repo \"<repoDir>\" --action commit_and_push) so commits and pushes execute locally with zero cloud tokens."
-                );
-                log_hook_block("command", ev.host.as_str(), tool, &cmd_line, &reason);
-                return HookOutcome::Deny(reason);
-            }
-            return HookOutcome::Allow;
-        }
-
         let exempt_rx = EXEMPT_CMD_RX.get_or_init(|| {
             Regex::new(r"(?i)local-aide\.ps1|local-aide-mcp\.mjs|local-git\.mjs|graphify\.auto\.worker|jstack-fast|oflo-mcp").unwrap()
         });
@@ -769,7 +783,84 @@ fn evaluate_command_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) 
         });
 
         let segments = split_shell_segments(&cmd_line);
+        let is_bg = ev.input.get("is_background").and_then(Value::as_bool).unwrap_or(false)
+            || ev.input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+        let is_routine_git_whole = is_routine_git_push_or_commit(&cmd_line);
+
+        // Fast-path exempt & non-matching commands BEFORE decide_v2 / EscalationTracker / router probe!
         let mut all_exempt = !segments.is_empty();
+        let mut any_rule_match = is_routine_git_whole;
+        for (seg, _) in &segments {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || exempt_rx.is_match(trimmed) {
+                continue;
+            }
+            all_exempt = false;
+            if !any_rule_match {
+                let is_verbose = verbose_rx.is_match(trimmed)
+                    || (git_log_rx.is_match(trimmed) && git_log_p_rx.is_match(trimmed))
+                    || (git_show_rx.is_match(trimmed) && !git_show_ok_rx.is_match(trimmed));
+                let is_agg_broad = mode == RoutingMode::Aggressive
+                    && (agg_broad_rx.is_match(trimmed)
+                        || (git_log_rx.is_match(trimmed) && !git_log_capped_rx.is_match(trimmed)));
+                if search_rx.is_match(trimmed)
+                    || (git_diff_rx.is_match(trimmed) && !git_stat_rx.is_match(trimmed))
+                    || is_routine_git_push_or_commit(trimmed)
+                    || build_rx.is_match(trimmed)
+                    || rewrite_segment_with_cap(seg).is_some_and(|(allow_direct, _, _)| !allow_direct)
+                    || is_verbose
+                    || is_agg_broad
+                {
+                    any_rule_match = true;
+                }
+            }
+        }
+
+        if !is_routine_git_whole && all_exempt {
+            return HookOutcome::Allow;
+        }
+        let needs_wrap_or_agg = mode != RoutingMode::Low
+            && !is_trivial_or_stateful_cmd(&cmd_line)
+            && ((ev.host.wraps_shell() && !is_bg) || mode == RoutingMode::Aggressive);
+        if !any_rule_match && !needs_wrap_or_agg {
+            return HookOutcome::Allow;
+        }
+
+        let mut ctx = ToolCallContext {
+            tool_name: "run_command".into(),
+            command: Some(cmd_line.clone()),
+            chat_id: Some(event_chat_id(ev)),
+            ..Default::default()
+        };
+        apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &[]);
+        let (decision, health, _) = policy.decide_v2(&ctx, &ev.cwd);
+        if decision.escalated
+            || decision.tier == TaskTier::Hard
+            || decision.explain.as_ref().is_some_and(|e| e.hard_safety_locked)
+        {
+            return HookOutcome::Allow;
+        }
+
+        // Routine non-force git commit / push / add+commit+push routes cleanly to local_execute(mode="git") across ALL modes
+        let is_routine_git = decision.explain.as_ref().is_some_and(|e| e.routine_git_local)
+            || is_routine_git_whole;
+        if is_routine_git {
+            if mode == RoutingMode::Low {
+                return HookOutcome::SoftHint(
+                    "Oflo tip: routine non-force git commit/push can run locally via local_execute(mode=\"git\", repoDir=..., action=\"commit_and_push\"|\"commit\"|\"push\") with zero cloud tokens.".into(),
+                );
+            }
+            if is_git_zero_llm_only(&cmd_line) || health.gpu_available() {
+                let lg = local_git_script_path();
+                let reason = format!(
+                    "Routed routine non-force git commit/push to local_execute(mode=\"git\", repoDir=..., action=\"commit_and_push\"|\"commit\"|\"push\") (fallback: node \"{lg}\" --repo \"<repoDir>\" --action commit_and_push) so commits and pushes execute locally with zero cloud tokens."
+                );
+                log_hook_block("command", ev.host.as_str(), tool, &cmd_line, &reason);
+                return HookOutcome::Deny(reason);
+            }
+            return HookOutcome::Allow;
+        }
+
         let mut rewritten_parts: Vec<(String, String)> = Vec::with_capacity(segments.len());
         let mut any_rewritten = false;
         let mut cap_reason_acc = String::new();
@@ -785,7 +876,6 @@ fn evaluate_command_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) 
                 rewritten_parts.push((seg.clone(), sep.clone()));
                 continue;
             }
-            all_exempt = false;
 
             if search_rx.is_match(trimmed) {
                 if mode == RoutingMode::Low {
@@ -920,8 +1010,6 @@ fn evaluate_command_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) 
             };
         }
 
-        let is_bg = ev.input.get("is_background").and_then(Value::as_bool).unwrap_or(false)
-            || ev.input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
         if ev.host.wraps_shell() && !is_bg && !is_trivial_or_stateful_cmd(&cmd_line) {
             let mut patch = HashMap::new();
             patch.insert(cmd_key.to_string(), Value::String(jexec_command(ev.host, &cmd_line)));
@@ -998,25 +1086,28 @@ fn run_read_guard(ev: &NormalizedEvent, mode: &str) {
     emit_outcome(ev, outcome);
 }
 
-fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> HookOutcome {
-    let tool = if ev.tool_name.is_empty() { "read_file" } else { &ev.tool_name };
-    let mut fp = String::new();
+fn extract_read_path(input: &serde_json::Map<String, Value>) -> &str {
     for k in ["Path", "AbsolutePath", "path", "file_path", "target_file"] {
-        if let Some(s) = ev.input.get(k).and_then(Value::as_str) {
+        if let Some(s) = input.get(k).and_then(Value::as_str) {
             if !s.is_empty() {
-                fp = s.to_string();
-                break;
+                return s;
             }
         }
     }
+    ""
+}
+
+fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> HookOutcome {
+    let tool = if ev.tool_name.is_empty() { "read_file" } else { &ev.tool_name };
+    let fp = extract_read_path(&ev.input);
     if fp.is_empty() {
         return HookOutcome::Allow;
     }
 
-    let full = if Path::new(&fp).is_absolute() {
-        PathBuf::from(&fp)
+    let full = if Path::new(fp).is_absolute() {
+        PathBuf::from(fp)
     } else {
-        Path::new(&ev.cwd).join(&fp)
+        Path::new(&ev.cwd).join(fp)
     };
     let meta = match fs::metadata(&full) {
         Ok(m) if m.is_file() => m,
@@ -1072,11 +1163,45 @@ fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> 
     let is_narrow = (start_line > 0 && end_line >= start_line && (end_line - start_line + 1) as usize <= range_cap)
         || (limit > 0 && (limit as usize) <= range_cap);
 
-    let line_count = if meta.len() <= 5 * 1024 * 1024 {
+    let state_dir = policy.state_dir;
+    let ck = session_key(ev);
+
+    // Fast-path narrow reads when Low mode, no session key, or recent local call — skip fs::read + decide_v2!
+    if is_narrow
+        && (route_mode == RoutingMode::Low
+            || ck.is_none()
+            || has_recent_local_call(state_dir, ck.as_deref()))
+    {
+        return HookOutcome::Allow;
+    }
+
+    // Fast-path hosts that strip read ranges (Cursor) when recent local call exists on non-massive files
+    if ev.host.strips_read_range()
+        && start_line == 0
+        && end_line == 0
+        && limit == 0
+        && meta.len() <= MAX_FILE_BYTES
+        && route_mode != RoutingMode::Low
+        && has_recent_local_call(state_dir, ck.as_deref())
+    {
+        return HookOutcome::Allow;
+    }
+
+    // Short-circuit massive files (>512KB) without reading 5MB from disk; exact line count only for <=512KB
+    let line_count = if meta.len() <= MAX_FILE_BYTES {
         fs::read(&full).map(|b| fast_count_lines(&b)).unwrap_or(full_cap + 1)
     } else {
         (meta.len() / 45).max((full_cap + 1) as u64) as usize
     };
+
+    // Fast-path small files (line_count <= full_cap) BEFORE decide_v2 / lookup_graph_degree / router probe!
+    if meta.len() <= MAX_FILE_BYTES
+        && line_count <= full_cap
+        && (route_mode != RoutingMode::Aggressive || meta.len() <= 24_576)
+        && (route_mode != RoutingMode::Low || meta.len() <= 256 * 1024)
+    {
+        return HookOutcome::Allow;
+    }
 
     let mut ctx = ToolCallContext {
         tool_name: "read_file".into(),
@@ -1088,9 +1213,9 @@ fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> 
         is_small_targeted_read: is_narrow,
         ..Default::default()
     };
-    let extra_keys = if fp != norm { vec![fp.clone()] } else { Vec::new() };
+    let extra_keys = if fp != norm { vec![fp.to_string()] } else { Vec::new() };
     apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &extra_keys);
-    let (decision, health) = policy.decide_v2(&ctx, &ev.cwd);
+    let (decision, health, _) = policy.decide_v2(&ctx, &ev.cwd);
     if decision.escalated
         || decision.tier == TaskTier::Hard
         || decision.explain.as_ref().is_some_and(|e| e.hard_safety_locked)
@@ -1125,17 +1250,7 @@ fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> 
         return HookOutcome::Deny(reason);
     }
 
-    if line_count <= full_cap && (route_mode != RoutingMode::Aggressive || meta.len() <= 24_576) {
-        return HookOutcome::Allow;
-    }
-
-    let state_dir = policy.state_dir;
-    let ck = session_key(ev);
-
     if is_narrow {
-        if ck.is_none() || has_recent_local_call(state_dir, ck.as_deref()) {
-            return HookOutcome::Allow;
-        }
         if !health.gpu_available() || kv_exceeded {
             return HookOutcome::Allow;
         }
@@ -1167,17 +1282,10 @@ fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> 
         }
         count += 1;
         files.insert(fkey, json!(prev + 1));
-        let _ = fs::create_dir_all(&sessions_dir);
-        let _ = fs::write(&tracker_path, json!({"count": count, "files": files, "updatedAt": now}).to_string());
-        return HookOutcome::Allow;
-    }
-
-    if ev.host.strips_read_range()
-        && start_line == 0
-        && end_line == 0
-        && limit == 0
-        && has_recent_local_call(state_dir, ck.as_deref())
-    {
+        let _ = write_atomic_file(
+            &tracker_path,
+            &json!({"count": count, "files": files, "updatedAt": now}).to_string(),
+        );
         return HookOutcome::Allow;
     }
 
@@ -1331,6 +1439,23 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
     };
 
     let affected_files = target_paths.len().max(1);
+    let route_mode = policy.routing.mode;
+
+    // Cheap allow fast-paths BEFORE decide_v2 / lookup_graph_degree / EscalationTracker / router probe!
+    if route_mode == RoutingMode::Low && lines <= 300 {
+        return HookOutcome::Allow;
+    }
+    if route_mode == RoutingMode::Medium && lines <= LARGE_WRITE_CAP_LINES {
+        return HookOutcome::Allow;
+    }
+    let is_tiny_surgical = is_edit
+        && affected_files <= 1
+        && lines <= AGG_WRITE_TINY_LINES
+        && byte_len <= AGG_WRITE_TINY_BYTES;
+    if route_mode == RoutingMode::Aggressive && is_tiny_surgical {
+        return HookOutcome::Allow;
+    }
+
     let primary_path = target_paths
         .iter()
         .find(|p| is_high_risk_path(p))
@@ -1355,7 +1480,7 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
         ..Default::default()
     };
     apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &target_paths);
-    let (decision, health) = policy.decide_v2(&ctx, &ev.cwd);
+    let (decision, health, router_status) = policy.decide_v2(&ctx, &ev.cwd);
     if decision.escalated
         || decision.tier == TaskTier::Hard
         || decision.explain.as_ref().is_some_and(|e| e.hard_safety_locked)
@@ -1363,16 +1488,11 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
         return HookOutcome::Allow;
     }
 
-    let route_mode = policy.routing.mode;
-
     // Low mode (Cloud-First): NEVER hard-deny edits or writes!
     if route_mode == RoutingMode::Low {
-        if lines > 300 {
-            return HookOutcome::SoftHint(format!(
-                "Oflo Low mode tip: large write ({lines} lines) on \"{target_label}\"; consider local_execute(mode=\"write_file\"|\"apply_patch\", ...) to save cloud output tokens."
-            ));
-        }
-        return HookOutcome::Allow;
+        return HookOutcome::SoftHint(format!(
+            "Oflo Low mode tip: large write ({lines} lines) on \"{target_label}\"; consider local_execute(mode=\"write_file\"|\"apply_patch\", ...) to save cloud output tokens."
+        ));
     }
 
     // Fail-open immediately if local GPU is unavailable, KV cap exceeded (e.g. 4K KV), or RouteLLM v2 kept task on Cloud
@@ -1385,14 +1505,10 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
 
     // Aggressive mode (Max Offload): redirect non-hard multi-file edits & >30L writes/edits locally on #1
     if route_mode == RoutingMode::Aggressive {
-        let is_tiny_surgical = is_edit
-            && affected_files <= 1
-            && lines <= AGG_WRITE_TINY_LINES
-            && byte_len <= AGG_WRITE_TINY_BYTES;
-        if is_tiny_surgical || decision.hook_action != HookAction::RedirectLocal {
+        if decision.hook_action != HookAction::RedirectLocal {
             return HookOutcome::Allow;
         }
-        let Some(status) = policy.probe_router_status() else {
+        let Some(status) = router_status else {
             return HookOutcome::Allow;
         };
         if status.locked || !status.backend_ready || status.circuit_open || status.free_slots == 0 {
@@ -1407,10 +1523,6 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
     }
 
     // Medium mode (Recommended Default): Soft-Nudge-Then-Cap (100% parity with existing contract tests)
-    if lines <= LARGE_WRITE_CAP_LINES {
-        return HookOutcome::Allow;
-    }
-
     let state_dir = policy.state_dir;
     let sessions_dir = state_dir.join("sessions");
     let ck = session_key(ev).unwrap_or_else(|| "global".into());
@@ -1431,16 +1543,15 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
 
     if timestamps.len() < WRITE_SOFT_NUDGE_ALLOW {
         timestamps.push(now);
-        let _ = fs::create_dir_all(&sessions_dir);
-        let _ = fs::write(
+        let _ = write_atomic_file(
             &tracker_path,
-            json!({ "timestamps": timestamps, "updatedAt": now }).to_string(),
+            &json!({ "timestamps": timestamps, "updatedAt": now }).to_string(),
         );
         return HookOutcome::Allow;
     }
 
     // #3+ large (>80L) write within 10m -> cap ONLY when local AI host is unlocked and has freeSlots > 0
-    let Some(status) = policy.probe_router_status() else {
+    let Some(status) = router_status else {
         return HookOutcome::Allow;
     };
     if status.locked || !status.backend_ready || status.circuit_open || status.free_slots == 0 {
@@ -1801,7 +1912,7 @@ fn evaluate_swarm_guard(
         extra_keys.push(wname.trim().to_ascii_lowercase());
     }
     apply_escalation_flags(&policy.routing, policy.tracker, ev, &mut ctx, &extra_keys);
-    let (decision, health) = policy.decide_v2(&ctx, &ev.cwd);
+    let (decision, health, router_status) = policy.decide_v2(&ctx, &ev.cwd);
 
     // Escalated after local failure OR Hard reasoning (architecture/deadlock/security/auth/crypto/migrations) -> ALWAYS Cloud!
     if decision.escalated
@@ -1827,7 +1938,7 @@ fn evaluate_swarm_guard(
         if !health.gpu_available() || policy.is_kv_exceeded(&decision) {
             return allow_with_model(rewrite_model);
         }
-        let Some(status) = policy.probe_router_status() else {
+        let Some(status) = router_status else {
             return allow_with_model(rewrite_model);
         };
         if status.locked || !status.backend_ready || status.circuit_open || status.free_slots == 0 {
@@ -2063,6 +2174,38 @@ fn is_local_mcp_tool(lower_tool: &str) -> bool {
         || lower_tool.contains("local-aide")
 }
 
+fn is_post_compress_exempt_read(ev: &NormalizedEvent) -> bool {
+    let raw_fp = extract_read_path(&ev.input);
+    if !raw_fp.is_empty() {
+        let norm = if Path::new(raw_fp).is_absolute() || ev.cwd.is_empty() {
+            raw_fp.replace('\\', "/")
+        } else {
+            Path::new(&ev.cwd)
+                .join(raw_fp)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        if is_path_exempt_by_policy(&norm, true) {
+            return true;
+        }
+    }
+    // Check requested narrow range <= 120L
+    let num_at = |keys: &[&str]| -> i64 {
+        for k in keys {
+            if let Some(v) = ev.input.get(*k) {
+                if let Some(n) = v.as_i64() { return n; }
+                if let Some(f) = v.as_f64() { return f as i64; }
+            }
+        }
+        0
+    };
+    let start_line = num_at(&["StartLine", "offset", "start_line_one_indexed"]);
+    let end_line = num_at(&["EndLine", "end_line_one_indexed"]);
+    let limit = num_at(&["limit"]);
+    (start_line > 0 && end_line >= start_line && (end_line - start_line + 1) as usize <= POST_COMPRESS_EXEMPT_READ_LINES)
+        || (limit > 0 && (limit as usize) <= POST_COMPRESS_EXEMPT_READ_LINES)
+}
+
 fn run_post_compress(ev: &NormalizedEvent) {
     if env::var("LOCAL_AIDE_DISABLE_POST_COMPRESS").map(|v| v == "1").unwrap_or(false) {
         return;
@@ -2084,37 +2227,8 @@ fn run_post_compress(ev: &NormalizedEvent) {
     }
 
     let is_read_tool = matches!(lower_tool.as_str(), "read_file" | "view_file" | "read");
-    if is_read_tool {
-        let fp = ev
-            .input
-            .get("Path")
-            .or_else(|| ev.input.get("path"))
-            .or_else(|| ev.input.get("file_path"))
-            .or_else(|| ev.input.get("target_file"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .replace('\\', "/");
-        if is_path_exempt_by_policy(&fp, true) {
-            return;
-        }
-        // Check requested narrow range <= 120L
-        let num_at = |keys: &[&str]| -> i64 {
-            for k in keys {
-                if let Some(v) = ev.input.get(*k) {
-                    if let Some(n) = v.as_i64() { return n; }
-                    if let Some(f) = v.as_f64() { return f as i64; }
-                }
-            }
-            0
-        };
-        let start_line = num_at(&["StartLine", "offset", "start_line_one_indexed"]);
-        let end_line = num_at(&["EndLine", "end_line_one_indexed"]);
-        let limit = num_at(&["limit"]);
-        if (start_line > 0 && end_line >= start_line && (end_line - start_line + 1) as usize <= POST_COMPRESS_EXEMPT_READ_LINES)
-            || (limit > 0 && (limit as usize) <= POST_COMPRESS_EXEMPT_READ_LINES)
-        {
-            return;
-        }
+    if is_read_tool && is_post_compress_exempt_read(ev) {
+        return;
     }
 
     let raw_text = match output_text(&ev.output) {
@@ -2197,6 +2311,14 @@ fn infer_track_task_class(is_ma: bool, is_me: bool, is_mg: bool, mode: &str, act
     None
 }
 
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn classify_post_tool_outcome(ev: &NormalizedEvent) -> (bool, bool) {
     let raw_err = ev
         .raw
@@ -2207,8 +2329,9 @@ fn classify_post_tool_outcome(ev: &NormalizedEvent) -> (bool, bool) {
     let bool_err = ev.raw.get("is_error").and_then(Value::as_bool).unwrap_or(false)
         || ev.raw.get("isError").and_then(Value::as_bool).unwrap_or(false)
         || ev.raw.get("toolError").and_then(Value::as_bool).unwrap_or(false);
-    let out_str = output_text(&ev.raw).unwrap_or_default();
-    let sample = format!("{raw_err} {}", &out_str[..out_str.len().min(512)]).to_ascii_lowercase();
+    let out_str = output_text(&ev.output).unwrap_or(Cow::Borrowed(""));
+    let out_prefix = utf8_prefix(out_str.as_ref(), 512);
+    let sample = format!("{raw_err} {out_prefix}").to_ascii_lowercase();
 
     let is_transport = [
         "econnrefused",
@@ -2236,8 +2359,10 @@ fn classify_post_tool_outcome(ev: &NormalizedEvent) -> (bool, bool) {
     if bool_err || !raw_err.trim().is_empty() {
         return (false, false);
     }
-    let out_low = out_str.trim_start().to_ascii_lowercase();
-    if out_low.starts_with("error:") || out_low.starts_with("[error]") {
+    let trimmed = out_str.trim_start();
+    if trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:"))
+        || trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("[error]"))
+    {
         return (false, false);
     }
     (true, false)
@@ -2525,6 +2650,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Low),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
 
@@ -2625,6 +2751,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Medium),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
 
@@ -2700,6 +2827,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
 
@@ -2813,6 +2941,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
 
@@ -2864,6 +2993,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
             tracker: &reloaded,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
         assert_eq!(evaluate_read_guard(&ev_read, &policy_after), HookOutcome::Allow);
@@ -2895,6 +3025,7 @@ mod tests {
                 state_dir: &state_dir,
                 routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
                 tracker: &tracker,
+                graph_cache: RefCell::new(None),
                 router_status_override: Some(stub),
             };
             let ev_read = parse_normalized_event(
@@ -2958,6 +3089,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(RouterStatusFast {
                 slot_ctx_cap: Some(4096),
                 ..online_router_stub()
@@ -2996,6 +3128,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Medium),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(None),
         };
 
@@ -3065,6 +3198,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Medium),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(None),
         };
         for cmd in [
@@ -3085,6 +3219,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Low),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
         assert!(matches!(
@@ -3097,6 +3232,7 @@ mod tests {
             state_dir: &state_dir,
             routing: RoutingConfig::with_mode(RoutingMode::Aggressive),
             tracker: &tracker,
+            graph_cache: RefCell::new(None),
             router_status_override: Some(Some(online_router_stub())),
         };
         for dangerous in [
@@ -3164,5 +3300,101 @@ mod tests {
         assert!((mu2 - mu1).abs() < 1e-12);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classify_post_tool_outcome_uses_output_only_and_handles_multibyte_utf8() {
+        // A06-01: transport-error keywords in tool_input must NOT poison calibration when toolOutput succeeded.
+        let ev_clean = parse_normalized_event(
+            &json!({
+                "toolCall": {
+                    "name": "local_analyze",
+                    "args": { "prompt": "debug ECONNREFUSED timeout 503 service unavailable" }
+                },
+                "toolOutput": "analysis complete: 0 issues"
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert_eq!(classify_post_tool_outcome(&ev_clean), (true, false));
+
+        // Multibyte UTF-8 straddling byte index 512 must NOT panic.
+        let mut multibyte = "a".repeat(510);
+        multibyte.push_str("🦀🦀—日本語 ok");
+        let ev_utf8 = parse_normalized_event(
+            &json!({
+                "toolCall": { "name": "local_analyze", "args": {} },
+                "toolOutput": multibyte
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert_eq!(classify_post_tool_outcome(&ev_utf8), (true, false));
+
+        // Explicit "ERROR:" prefix in output still classifies as capability failure, not transport.
+        let ev_err = parse_normalized_event(
+            &json!({
+                "toolCall": { "name": "local_execute", "args": {} },
+                "toolOutput": "   ERROR: compiler rejected patch"
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert_eq!(classify_post_tool_outcome(&ev_err), (false, false));
+
+        // Transport error inside toolOutput classifies as transport error.
+        let ev_transport = parse_normalized_event(
+            &json!({
+                "toolCall": { "name": "local_execute", "args": {} },
+                "toolOutput": "dial tcp 127.0.0.1:11434: ECONNREFUSED"
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert_eq!(classify_post_tool_outcome(&ev_transport), (false, true));
+    }
+
+    #[test]
+    fn post_compress_exempts_antigravity_view_file_absolute_path() {
+        // A06-07: Antigravity view_file sends AbsolutePath; exempt brain/artifact reads must never be compressed.
+        let ev_exempt = parse_normalized_event(
+            &json!({
+                "toolCall": {
+                    "name": "view_file",
+                    "args": {
+                        "AbsolutePath": "C:\\Users\\Jaydon\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
+                    }
+                },
+                "toolOutput": "line\n".repeat(300)
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert_eq!(
+            extract_read_path(&ev_exempt.input),
+            "C:\\Users\\Jaydon\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
+        );
+        assert!(is_post_compress_exempt_read(&ev_exempt));
+
+        let ev_code = parse_normalized_event(
+            &json!({
+                "toolCall": {
+                    "name": "view_file",
+                    "args": {
+                        "AbsolutePath": "C:\\Users\\Jaydon\\.gemini\\antigravity\\scratch\\Offload\\src\\engine.rs"
+                    }
+                },
+                "toolOutput": "fn f() {}\n".repeat(300)
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "post_tool",
+        );
+        assert!(!is_post_compress_exempt_read(&ev_code));
     }
 }

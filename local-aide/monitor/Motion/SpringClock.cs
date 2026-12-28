@@ -17,10 +17,25 @@ public sealed class SpringClock
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private TimeSpan _lastFrameTime;
     private bool _hooked;
+    private bool _justHooked;
+
+    // Cap per-frame integration so a heavy content slide measuring for 100-300ms
+    // never teleports a spring pill past its visible glide on Frame 1.
+    public const double MaxFrameStepSeconds = 1.0 / 60.0;
+    public const double FirstFrameStepSeconds = 1.0 / 120.0;
 
     public static SpringClock Instance { get; } = new();
 
     public bool IsRunning => _hooked;
+
+    public static double ClampFrameDelta(double rawDtSeconds, bool isFirstFrameAfterHook)
+    {
+        if (isFirstFrameAfterHook)
+            return FirstFrameStepSeconds;
+        if (rawDtSeconds <= 0.0 || double.IsNaN(rawDtSeconds) || double.IsInfinity(rawDtSeconds))
+            return MaxFrameStepSeconds;
+        return Math.Clamp(rawDtSeconds, 1.0 / 240.0, MaxFrameStepSeconds);
+    }
 
     public void Activate(ISpringTickable channel)
     {
@@ -30,6 +45,7 @@ public sealed class SpringClock
         if (!_hooked)
         {
             _lastFrameTime = _clock.Elapsed;
+            _justHooked = true;
             CompositionTarget.Rendering += OnRendering;
             _hooked = true;
         }
@@ -42,15 +58,17 @@ public sealed class SpringClock
         {
             CompositionTarget.Rendering -= OnRendering;
             _hooked = false;
+            _justHooked = false;
         }
     }
 
     private void OnRendering(object? sender, EventArgs e)
     {
         var now = _clock.Elapsed;
-        double dt = (now - _lastFrameTime).TotalSeconds;
+        double rawDt = (now - _lastFrameTime).TotalSeconds;
         _lastFrameTime = now;
-        if (dt <= 0.0) dt = 1.0 / 60.0;
+        double dt = ClampFrameDelta(rawDt, _justHooked);
+        _justHooked = false;
 
         _scratch.Clear();
         _scratch.AddRange(_active);

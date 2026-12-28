@@ -422,26 +422,74 @@ public partial class TrainingSettingsPanel : UserControl
 
     private void PersistClusterTrainingSettingsImmediate()
     {
+        _ = PersistClusterTrainingSettingsImmediateAsync();
+    }
+
+    private async Task PersistClusterTrainingSettingsImmediateAsync()
+    {
         var store = ResolveConfigStore();
         var cur = store?.Load() ?? OfloConfig.Default;
-        var previewCluster = (cur.Cluster ?? ClusterConfigDto.Default) with
+        var prevTrain = cur.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
+        var nextTrain = prevTrain with
         {
-            Training = (cur.Cluster?.Training ?? ClusterTrainingConfigDto.Default) with
-            {
-                Enabled = _clusterTrainEnabled,
-                SyncStrategy = _clusterSyncStrategy,
-                SyncEverySteps = _clusterSyncEverySteps,
-                IncludeContributingHost = cur.Cluster?.ContributeHostHardware ?? true
-            }
+            Enabled = _clusterTrainEnabled,
+            SyncStrategy = _clusterSyncStrategy,
+            SyncEverySteps = _clusterSyncEverySteps,
+            IncludeContributingHost = cur.Cluster?.ContributeHostHardware ?? true
         };
+        var previewCluster = (cur.Cluster ?? ClusterConfigDto.Default) with { Training = nextTrain };
         var previewCfg = cur with { Cluster = previewCluster };
         UpdateClusterTrainingVisuals(previewCfg);
 
         if (store == null) return;
-        var (saved, changed) = store.SaveConfig(previewCfg, projectCompatFiles: true);
+
+        bool isPairedRemote = OfloConfigStore.UsesRemoteServerEngine(cur)
+            && OfloConfigStore.ResolveEngineTargetMode(cur) == EngineTargetMode.ClientPaired;
+
+        if (isPairedRemote)
+        {
+            SetFeedback("Syncing cluster training settings to Main Server PC...", "TextSecondary");
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = ResolveControlClient() ?? (owned = new OfloControlClient(store));
+                var remoteCfg = await client.ApplyClusterTrainingConfigAsync(nextTrain, CancellationToken.None);
+                if (remoteCfg == null)
+                {
+                    RevertClusterTrainingToggle(cur, prevTrain, "ERROR: Main Server PC rejected cluster training update — reverted.");
+                    return;
+                }
+
+                var merged = OfloConfigStore.MergeRemoteHostConfig(store.Load(), remoteCfg);
+                var (saved, _) = store.SaveConfig(merged, projectCompatFiles: true);
+                ConfigUpdated?.Invoke(saved);
+                _ = App.Instance?.StatsPoller?.PushLocalClusterConfigAsync(saved);
+
+                string stratName = (saved.Cluster?.Training?.SyncStrategy ?? _clusterSyncStrategy).ToDisplayLabel();
+                int syncSteps = saved.Cluster?.Training?.SyncEverySteps ?? _clusterSyncEverySteps;
+                bool effEnabled = saved.Cluster?.Training?.Enabled ?? _clusterTrainEnabled;
+                SetFeedback(
+                    effEnabled
+                        ? $"Cluster multi-GPU training ON ({stratName}, every {syncSteps} steps) · synced to Main Server PC"
+                        : "Cluster multi-GPU training OFF (single-GPU local training) · synced to Main Server PC",
+                    effEnabled ? "SignalLocal" : "TextSecondary");
+            }
+            catch (Exception ex)
+            {
+                RevertClusterTrainingToggle(cur, prevTrain, $"ERROR: Could not sync cluster training to Main Server PC ({ex.Message}) — reverted.");
+            }
+            finally
+            {
+                owned?.Dispose();
+            }
+            return;
+        }
+
+        var (localSaved, changed) = store.SaveConfig(previewCfg, projectCompatFiles: true);
         if (changed)
         {
-            ConfigUpdated?.Invoke(saved);
+            ConfigUpdated?.Invoke(localSaved);
+            _ = App.Instance?.StatsPoller?.PushLocalClusterConfigAsync(localSaved);
             string stratName = _clusterSyncStrategy.ToDisplayLabel();
             SetFeedback(
                 _clusterTrainEnabled
@@ -449,6 +497,24 @@ public partial class TrainingSettingsPanel : UserControl
                     : "Cluster multi-GPU training OFF (single-GPU local training)",
                 _clusterTrainEnabled ? "SignalLocal" : "TextSecondary");
         }
+    }
+
+    private void RevertClusterTrainingToggle(OfloConfig fallbackCfg, ClusterTrainingConfigDto prevTrain, string errorMessage)
+    {
+        _suppressEvents = true;
+        try
+        {
+            _clusterTrainEnabled = prevTrain.Enabled;
+            _clusterSyncStrategy = prevTrain.SyncStrategy;
+            _clusterSyncEverySteps = Math.Clamp(prevTrain.SyncEverySteps > 0 ? prevTrain.SyncEverySteps : 8, 1, 256);
+            SelectSyncCadenceInCombo(_clusterSyncEverySteps);
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+        UpdateClusterTrainingVisuals(fallbackCfg);
+        SetFeedback(errorMessage, "SignalDanger");
     }
 
     private void UpdateClusterTrainingVisuals(OfloConfig cfg)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -18,14 +19,24 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
 
 try:
-    from status_writer import file_lock as _sw_file_lock
+    from status_writer import (
+        _backup_path_for as _sw_backup_path_for,
+        _replace_with_retry as _sw_replace_with_retry,
+        file_lock as _sw_file_lock,
+        read_json_backup as _sw_read_json_backup,
+        rotate_validated_json_backup as _sw_rotate_validated_json_backup,
+    )
 except ImportError:  # pragma: no cover - fallback when imported out of package root
-    import sys
-
     _HERE = str(Path(__file__).resolve().parent)
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
-    from status_writer import file_lock as _sw_file_lock
+    from status_writer import (
+        _backup_path_for as _sw_backup_path_for,
+        _replace_with_retry as _sw_replace_with_retry,
+        file_lock as _sw_file_lock,
+        read_json_backup as _sw_read_json_backup,
+        rotate_validated_json_backup as _sw_rotate_validated_json_backup,
+    )
 
 CURSOR_SCHEMA_VERSION = 2
 MAX_RECENT_HASHES = 20000
@@ -97,7 +108,7 @@ def _append_bounded_unique(
 
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    """Atomically write UTF-8 LF JSON via `<name>.<pid>.<uuid8>.tmp` + fsync + os.replace."""
+    """Atomically write UTF-8 LF JSON via `<name>.<pid>.<uuid8>.tmp` + fsync + validated `.bak` + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     tmp_path = path.parent / f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -106,14 +117,8 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(str(tmp_path), str(path))
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.03 * (attempt + 1))
+        _sw_rotate_validated_json_backup(path)
+        _sw_replace_with_retry(tmp_path, path, attempts=8, base_delay=0.03)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -123,7 +128,7 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
 
 
 def atomic_write_text(path: Path | str, content: str) -> None:
-    """Atomically write UTF-8 LF text via `<name>.<pid>.<uuid8>.tmp` + fsync + os.replace."""
+    """Atomically write UTF-8 LF text via `<name>.<pid>.<uuid8>.tmp` + fsync + Windows-safe os.replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -132,14 +137,7 @@ def atomic_write_text(path: Path | str, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(str(tmp_path), str(target))
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.03 * (attempt + 1))
+        _sw_replace_with_retry(tmp_path, target, attempts=8, base_delay=0.03)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -151,19 +149,36 @@ def atomic_write_text(path: Path | str, content: str) -> None:
 def _read_json_dict(path: Path, retries: int = 5) -> Optional[Dict[str, Any]]:
     if not path.is_file():
         return None
+    corrupt_reason: Optional[str] = None
     for attempt in range(max(1, retries)):
         try:
             text = path.read_text(encoding="utf-8-sig")
             if not text.strip():
-                return None
+                corrupt_reason = "empty_file"
+                break
             obj = json.loads(text)
-            return obj if isinstance(obj, dict) else None
-        except (PermissionError, json.JSONDecodeError):
+            if isinstance(obj, dict):
+                return obj
+            corrupt_reason = f"expected_dict_got_{type(obj).__name__}"
+            break
+        except (PermissionError, json.JSONDecodeError) as exc:
+            corrupt_reason = str(exc)
             if attempt + 1 >= retries:
-                return None
+                break
             time.sleep(0.02 * (attempt + 1))
-        except OSError:
-            return None
+        except OSError as exc:
+            corrupt_reason = str(exc)
+            break
+
+    recovered, bak_obj = _sw_read_json_backup(path, expected_dict=True)
+    if recovered and isinstance(bak_obj, dict):
+        bak_path = _sw_backup_path_for(path)
+        print(
+            f"[dataset_cursor] WARN: corrupt JSON at {path} ({corrupt_reason}); recovered from {bak_path}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return bak_obj
     return None
 
 

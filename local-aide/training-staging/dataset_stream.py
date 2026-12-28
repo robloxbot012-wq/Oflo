@@ -88,6 +88,23 @@ REDACT_PATTERNS = [
     re.compile(r"(?i)\b(password|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
 ]
 
+_REDACT_COMBINED_RE = re.compile(
+    "|".join(
+        (
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+            r"\bsk-ant-[A-Za-z0-9_-]{12,}\b",
+            r"\bsk-[A-Za-z0-9_-]{16,}\b",
+            r"\bAIza[0-9A-Za-z_-]{20,}\b",
+            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b",
+            r"\bAKIA[0-9A-Z]{16}\b",
+            r"(?i:\bbearer\s+[A-Za-z0-9._-]{16,})",
+            r"(?i:\b(?:password|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,})",
+        )
+    )
+)
+
+_PACK_ID_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
+
 
 def log(msg: str) -> None:
     print(f"[dataset_stream] {msg}", flush=True)
@@ -98,15 +115,15 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Dict[str, Any]:
 
 
 def normalize_prompt_hash(text: str) -> str:
-    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    norm = " ".join((text or "").lower().split())
     return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
 def redact_text(text: str) -> str:
-    out = text or ""
-    for pat in REDACT_PATTERNS:
-        out = pat.sub("[REDACTED]", out)
-    return out
+    raw = text or ""
+    if not raw:
+        return ""
+    return _REDACT_COMBINED_RE.sub("[REDACTED]", raw)
 
 
 def is_clean_pair(user_text: str, assistant_text: str, min_chars: int = 80, max_chars: int = 3200) -> bool:
@@ -383,7 +400,7 @@ def append_to_local_buffer(
     """Persist curated rows opportunistically to ``local_buffer/<pack_id>.jsonl`` (deduped, capped)."""
     if not rows:
         return 0
-    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    clean_pack = _PACK_ID_CLEAN_RE.sub("_", (pack_id or "general").strip().lower()) or "general"
     buffer_dir.mkdir(parents=True, exist_ok=True)
     buf_path = buffer_dir / f"{clean_pack}.jsonl"
     cap = max(1, int(max_rows))
@@ -435,7 +452,7 @@ def load_local_buffer(
     excl = exclude_hashes or set()
     targets: List[Path]
     if pack_id:
-        clean_pack = re.sub(r"[^a-z0-9_-]+", "_", pack_id.strip().lower()) or "general"
+        clean_pack = _PACK_ID_CLEAN_RE.sub("_", pack_id.strip().lower()) or "general"
         p = buffer_dir / f"{clean_pack}.jsonl"
         targets = [p] if p.is_file() else []
     else:

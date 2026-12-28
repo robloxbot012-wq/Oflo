@@ -34,44 +34,8 @@ $simOnly = [bool]($DryRun -or $WhatIfPreference)
 $dgPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
 $hvciPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
 
-function Get-KernelLiveCheck {
-    $vbsStatus = $null
-    $secServices = @()
-    try {
-        $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace 'root\Microsoft\Windows\DeviceGuard' -ErrorAction Stop
-        $vbsStatus = [int]$dg.VirtualizationBasedSecurityStatus
-        if ($dg.SecurityServicesRunning) { $secServices = @($dg.SecurityServicesRunning) }
-    } catch {}
-
-    $memComp = $null
-    $appPrefetch = $null
-    $appPreLaunch = $null
-    try {
-        $mm = Get-MMAgent -ErrorAction Stop
-        $memComp = [bool]$mm.MemoryCompression
-        $appPrefetch = [bool]$mm.ApplicationLaunchPrefetching
-        $appPreLaunch = [bool]$mm.ApplicationPreLaunch
-    } catch {}
-
-    $hasLockPriv = $false
-    try {
-        $privOut = (& whoami /priv 2>&1) -join "`n"
-        $hasLockPriv = ($privOut -match 'SeLockMemoryPrivilege')
-    } catch {}
-
-    return [ordered]@{
-        vbsStatus                    = $vbsStatus
-        hvciRunning                  = ($secServices -contains 2)
-        disableHypervisorLaunch      = [bool]$cfg['disableHypervisorLaunch']
-        memoryCompression            = $memComp
-        applicationLaunchPrefetching = $appPrefetch
-        applicationPreLaunch         = $appPreLaunch
-        hasLockMemoryPrivilege       = $hasLockPriv
-    }
-}
-
 if ($VerifyLive) {
-    return Get-KernelLiveCheck
+    return Get-KernelLiveCheck -Config $cfg
 }
 
 if (-not $Apply -and -not $Restore) {
@@ -156,9 +120,9 @@ $baseline = Read-BaselineSnapshot -StateDir $StateDir
 $baselineDirty = $false
 $changes = 0
 $rebootRequired = $false
-$rebootReasons = @()
-$warnings = @()
-$errors = @()
+$rebootReasons = New-Object 'System.Collections.Generic.List[string]'
+$warnings = New-Object 'System.Collections.Generic.List[string]'
+$errors = New-Object 'System.Collections.Generic.List[string]'
 
 if ($Apply) {
     # 1. MMAgent: disable MemoryCompression, ApplicationLaunchPrefetching, ApplicationPreLaunch
@@ -178,21 +142,21 @@ if ($Apply) {
                 Write-Host '[DryRun] Would disable MMAgent MemoryCompression, ApplicationLaunchPrefetching, ApplicationPreLaunch' -ForegroundColor Cyan
                 $changes++
                 $rebootRequired = $true
-                $rebootReasons += 'MMAgent MemoryCompression disabled'
+                $rebootReasons.Add('MMAgent MemoryCompression disabled')
             } else {
                 Disable-MMAgent -MemoryCompression -ApplicationLaunchPrefetching -ApplicationPreLaunch -ErrorAction SilentlyContinue
                 $changes++
                 $rebootRequired = $true
-                $rebootReasons += 'MMAgent MemoryCompression disabled'
+                $rebootReasons.Add('MMAgent MemoryCompression disabled')
             }
         }
     } catch {
-        $errors += "MMAgent tuning failed: $_"
+        $errors.Add("MMAgent tuning failed: $_")
     }
 
     # 2. SeLockMemoryPrivilege for target user SID
     try {
-        $liveBeforePriv = Get-KernelLiveCheck
+        $liveBeforePriv = Get-KernelLiveCheck -Config $cfg
         if ($liveBeforePriv.hasLockMemoryPrivilege) {
             # Already active in live token; idempotent no-op
         } elseif ($simOnly) {
@@ -201,21 +165,24 @@ if ($Apply) {
         } else {
             $grantedNow = Invoke-SecEditLockPages -Sid $TargetUserSid -Mode Add
             if ($grantedNow) {
-                $existingSids = @()
+                $existingSids = New-Object 'System.Collections.Generic.List[string]'
                 if ($baseline['kernelMemory'] -is [System.Collections.IDictionary] -and $baseline['kernelMemory'].Contains('seLockMemoryAddedSids')) {
-                    $existingSids = @($baseline['kernelMemory']['seLockMemoryAddedSids'])
+                    foreach ($s in @($baseline['kernelMemory']['seLockMemoryAddedSids'])) {
+                        if ($s) { $existingSids.Add([string]$s) }
+                    }
                 }
-                if ($existingSids -notcontains $TargetUserSid) {
-                    $baseline['kernelMemory']['seLockMemoryAddedSids'] = @($existingSids + $TargetUserSid)
+                if (-not $existingSids.Contains($TargetUserSid)) {
+                    $existingSids.Add($TargetUserSid)
+                    $baseline['kernelMemory']['seLockMemoryAddedSids'] = @($existingSids.ToArray())
                     $baselineDirty = $true
                 }
                 $changes++
                 $rebootRequired = $true
-                $rebootReasons += 'SeLockMemoryPrivilege granted'
+                $rebootReasons.Add('SeLockMemoryPrivilege granted')
             }
         }
     } catch {
-        $errors += "SeLockMemoryPrivilege grant failed: $_"
+        $errors.Add("SeLockMemoryPrivilege grant failed: $_")
     }
 
     # 3. VBS / HVCI (Core Isolation - Memory Integrity) via DeviceGuard registry keys
@@ -230,7 +197,7 @@ if ($Apply) {
         }
         if (Save-BaselineKeyOnce -Baseline $baseline -PathSegments @('kernelMemory', 'vbsHvci') -Value $origVbs) { $baselineDirty = $true }
 
-        $live = Get-KernelLiveCheck
+        $live = Get-KernelLiveCheck -Config $cfg
         $regAlreadyZero = ($origEnableVbs.existed -and [int]$origEnableVbs.value -eq 0) -and ($origHvci.existed -and [int]$origHvci.value -eq 0)
         $needsVbsWrite = (-not $regAlreadyZero) -or ([bool]$live.hvciRunning) -or ([bool]$cfg['disableHypervisorLaunch'] -and $live.vbsStatus -ne 0)
         if ($needsVbsWrite) {
@@ -238,7 +205,7 @@ if ($Apply) {
                 Write-Host '[DryRun] Would set DeviceGuard EnableVirtualizationBasedSecurity=0 and HVCI Enabled=0' -ForegroundColor Cyan
                 $changes++
                 $rebootRequired = $true
-                $rebootReasons += 'VBS/HVCI disabled'
+                $rebootReasons.Add('VBS/HVCI disabled')
             } else {
                 if (-not (Test-Path -LiteralPath $dgPath)) { New-Item -Path $dgPath -Force | Out-Null }
                 if (-not (Test-Path -LiteralPath $hvciPath)) { New-Item -Path $hvciPath -Force | Out-Null }
@@ -246,14 +213,14 @@ if ($Apply) {
                 Set-ItemProperty -LiteralPath $hvciPath -Name 'Enabled' -Value 0 -Type DWord -Force
                 $changes++
                 $rebootRequired = $true
-                $rebootReasons += 'VBS/HVCI disabled'
+                $rebootReasons.Add('VBS/HVCI disabled')
             }
         }
 
         # Opt-in bcdedit hypervisorlaunchtype off (default false to preserve WSL2; BitLocker guarded)
         if ([bool]$cfg['disableHypervisorLaunch']) {
             if (Test-BitLockerActive) {
-                $warnings += 'Skipped bcdedit hypervisorlaunchtype change because BitLocker protection is active.'
+                $warnings.Add('Skipped bcdedit hypervisorlaunchtype change because BitLocker protection is active.')
             } else {
                 $bcdRes = Invoke-NativeQuiet -Exe 'bcdedit' -Arguments @('/enum', '{current}')
                 $origHyper = if ($bcdRes.Output -match 'hypervisorlaunchtype\s+(\S+)') { $Matches[1] } else { 'Auto' }
@@ -263,22 +230,22 @@ if ($Apply) {
                         Write-Host '[DryRun] Would run bcdedit /set hypervisorlaunchtype off' -ForegroundColor Cyan
                         $changes++
                         $rebootRequired = $true
-                        $rebootReasons += 'hypervisorlaunchtype=off'
+                        $rebootReasons.Add('hypervisorlaunchtype=off')
                     } else {
                         $bSet = Invoke-NativeQuiet -Exe 'bcdedit' -Arguments @('/set', 'hypervisorlaunchtype', 'off')
                         if ($bSet.ExitCode -eq 0) {
                             $changes++
                             $rebootRequired = $true
-                            $rebootReasons += 'hypervisorlaunchtype=off'
+                            $rebootReasons.Add('hypervisorlaunchtype=off')
                         } else {
-                            $warnings += "bcdedit /set hypervisorlaunchtype off returned exit $($bSet.ExitCode)"
+                            $warnings.Add("bcdedit /set hypervisorlaunchtype off returned exit $($bSet.ExitCode)")
                         }
                     }
                 }
             }
         }
     } catch {
-        $errors += "VBS/HVCI tuning failed: $_"
+        $errors.Add("VBS/HVCI tuning failed: $_")
     }
 }
 
@@ -298,9 +265,9 @@ if ($Restore) {
                     if ([bool]$om['applicationPreLaunch']) { Enable-MMAgent -ApplicationPreLaunch -ErrorAction Stop }
                     $changes++
                     $rebootRequired = $true
-                    $rebootReasons += 'MMAgent restored'
+                    $rebootReasons.Add('MMAgent restored')
                 } catch {
-                    $errors += "MMAgent restore failed: $_"
+                    $errors.Add("MMAgent restore failed: $_")
                 }
             }
         }
@@ -316,10 +283,10 @@ if ($Restore) {
                         if (Invoke-SecEditLockPages -Sid ([string]$sid) -Mode Remove) {
                             $changes++
                             $rebootRequired = $true
-                            $rebootReasons += 'SeLockMemoryPrivilege revoked'
+                            $rebootReasons.Add('SeLockMemoryPrivilege revoked')
                         }
                     } catch {
-                        $errors += "SeLockMemoryPrivilege revoke failed: $_"
+                        $errors.Add("SeLockMemoryPrivilege revoke failed: $_")
                     }
                 }
             }
@@ -338,9 +305,9 @@ if ($Restore) {
                     Restore-RegValueState -Path $hvciPath -Name 'WasEnabledBy' -Orig $ov['wasEnabledBy']
                     $changes++
                     $rebootRequired = $true
-                    $rebootReasons += 'VBS/HVCI restored'
+                    $rebootReasons.Add('VBS/HVCI restored')
                 } catch {
-                    $errors += "VBS/HVCI restore failed: $_"
+                    $errors.Add("VBS/HVCI restore failed: $_")
                 }
             }
         }
@@ -353,7 +320,7 @@ if ($Restore) {
                 $rebootRequired = $true
             } else {
                 $bRest = Invoke-NativeQuiet -Exe 'bcdedit' -Arguments @('/set', 'hypervisorlaunchtype', $origH)
-                if ($bRest.ExitCode -eq 0) { $changes++; $rebootRequired = $true; $rebootReasons += "hypervisorlaunchtype=$origH" }
+                if ($bRest.ExitCode -eq 0) { $changes++; $rebootRequired = $true; $rebootReasons.Add("hypervisorlaunchtype=$origH") }
             }
         }
     }
@@ -368,7 +335,7 @@ return [ordered]@{
     status         = $status
     changes        = $changes
     rebootRequired = $rebootRequired
-    rebootReasons  = $rebootReasons
-    warnings       = $warnings
-    errors         = $errors
+    rebootReasons  = @($rebootReasons.ToArray())
+    warnings       = @($warnings.ToArray())
+    errors         = @($errors.ToArray())
 }

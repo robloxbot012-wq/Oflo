@@ -8,6 +8,9 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::Path;
 
+const MAX_TOUCHED_FILES: usize = 512;
+const MAX_JOB_IDS: usize = 128;
+
 #[derive(Debug, Default)]
 pub struct ChatTranscriptState {
     pub model_id: String,
@@ -26,6 +29,10 @@ pub struct ChatTranscriptState {
     pub touched_files: FxHashMap<String, &'static str>,
     pub referenced_job_ids: FxHashSet<String>,
     pub logs: VecDeque<TerminalLogDto>,
+    dirty: bool,
+    cached_touched_files: Vec<TouchedFileInput>,
+    cached_job_ids: Vec<String>,
+    cached_session_logs: Vec<TerminalLogDto>,
 }
 
 impl ChatTranscriptState {
@@ -44,13 +51,40 @@ impl ChatTranscriptState {
         let (lines, was_reset) = tailer.read_new_lines(path, 2 * 1024 * 1024);
         if was_reset {
             self.reset();
+            self.dirty = true;
         }
-        for line in lines {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            self.ingest_entry(&v, chat_id, host, max_logs);
+        if !lines.is_empty() {
+            for line in lines {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                self.ingest_entry(&v, chat_id, host, max_logs);
+            }
+            self.dirty = true;
         }
+        if self.dirty {
+            self.rebuild_caches();
+            self.dirty = false;
+        }
+    }
+
+    fn rebuild_caches(&mut self) {
+        let mut touched_files: Vec<TouchedFileInput> = self
+            .touched_files
+            .iter()
+            .map(|(p, k)| TouchedFileInput {
+                path: p.clone(),
+                kind: (*k).to_string(),
+            })
+            .collect();
+        touched_files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.cached_touched_files = touched_files;
+
+        let mut job_ids: Vec<String> = self.referenced_job_ids.iter().cloned().collect();
+        job_ids.sort();
+        self.cached_job_ids = job_ids;
+
+        self.cached_session_logs = self.logs.iter().cloned().collect();
     }
 
     fn ingest_entry(&mut self, v: &Value, chat_id: &str, host: &str, max_logs: usize) {
@@ -238,15 +272,15 @@ impl ChatTranscriptState {
                 .and_then(extract_unquoted_string)
                 .unwrap_or_default();
             if let Some(args_obj) = args {
-                extract_paths_from_args(args_obj, "read", &mut self.touched_files);
-                if name_lower.contains("local_execute")
+                let touch_kind = if name_lower.contains("local_execute")
                     && matches!(mode.as_str(), "write_file" | "edit_file" | "apply_patch")
                 {
-                    extract_paths_from_args(args_obj, "edit", &mut self.touched_files);
-                }
-                if let Ok(s) = serde_json::to_string(args_obj) {
-                    extract_job_ids(&s, &mut self.referenced_job_ids);
-                }
+                    "edit"
+                } else {
+                    "read"
+                };
+                extract_paths_from_args(args_obj, touch_kind, &mut self.touched_files);
+                extract_job_ids_from_value(args_obj, &mut self.referenced_job_ids);
             }
             let tier = if matches!(mode.as_str(), "repomap" | "skeleton") {
                 "0-LLM"
@@ -296,19 +330,6 @@ impl ChatTranscriptState {
         host: &str,
         graphify_session: Option<GraphifySessionDto>,
     ) -> PerChatTelemetryDto {
-        let mut touched_files: Vec<TouchedFileInput> = self
-            .touched_files
-            .iter()
-            .map(|(p, k)| TouchedFileInput {
-                path: p.clone(),
-                kind: (*k).to_string(),
-            })
-            .collect();
-        touched_files.sort_by(|a, b| a.path.cmp(&b.path));
-
-        let mut job_ids: Vec<String> = self.referenced_job_ids.iter().cloned().collect();
-        job_ids.sort();
-
         PerChatTelemetryDto {
             chat_id: chat_id.to_string(),
             host: host.to_string(),
@@ -325,10 +346,10 @@ impl ChatTranscriptState {
             cloud_subagent_calls: self.cloud_subagent_calls,
             compressed_outputs: self.compressed_outputs,
             last_activity_utc: self.last_activity_utc.clone(),
-            touched_files,
+            touched_files: self.cached_touched_files.clone(),
             graphify_session,
-            referenced_job_ids: job_ids,
-            session_logs: self.logs.iter().cloned().collect(),
+            referenced_job_ids: self.cached_job_ids.clone(),
+            session_logs: self.cached_session_logs.clone(),
         }
     }
 }
@@ -366,13 +387,13 @@ fn record_touched(out: &mut FxHashMap<String, &'static str>, raw: &str, kind: &'
     if norm.is_empty() || norm.len() > 360 {
         return;
     }
-    out.entry(norm)
-        .and_modify(|cur| {
-            if touch_rank(kind) > touch_rank(cur) {
-                *cur = kind;
-            }
-        })
-        .or_insert(kind);
+    if let Some(cur) = out.get_mut(&norm) {
+        if touch_rank(kind) > touch_rank(cur) {
+            *cur = kind;
+        }
+    } else if out.len() < MAX_TOUCHED_FILES {
+        out.insert(norm, kind);
+    }
 }
 
 fn touch_rank(k: &str) -> u8 {
@@ -422,7 +443,36 @@ fn parse_steps_value(val: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+fn extract_job_ids_from_value(val: &Value, out: &mut FxHashSet<String>) {
+    if out.len() >= MAX_JOB_IDS {
+        return;
+    }
+    match val {
+        Value::String(s) => extract_job_ids(s, out),
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= MAX_JOB_IDS {
+                    break;
+                }
+                extract_job_ids_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                if out.len() >= MAX_JOB_IDS {
+                    break;
+                }
+                extract_job_ids_from_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_job_ids(text: &str, out: &mut FxHashSet<String>) {
+    if out.len() >= MAX_JOB_IDS {
+        return;
+    }
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 6 < bytes.len() {
@@ -435,6 +485,9 @@ fn extract_job_ids(text: &str, out: &mut FxHashSet<String>) {
             }
             if j - i >= 10 && j - i <= 40 {
                 if let Ok(s) = std::str::from_utf8(&bytes[i..j]) {
+                    if !out.contains(s) && out.len() >= MAX_JOB_IDS {
+                        return;
+                    }
                     out.insert(s.to_string());
                 }
             }
@@ -453,13 +506,16 @@ pub fn extract_hhmmss(ts: &str) -> String {
             .to_string();
     }
     if let Some(t_idx) = ts.find('T') {
-        let rest = &ts[t_idx + 1..];
-        if rest.len() >= 8 {
-            return rest[..8].to_string();
+        if let Some(hhmmss) = ts
+            .get(t_idx + 1..)
+            .and_then(|rest| rest.get(..8))
+            .filter(|s| s.is_ascii())
+        {
+            return hhmmss.to_string();
         }
     }
-    if ts.len() >= 19 {
-        return ts[11..19].to_string();
+    if let Some(hhmmss) = ts.get(11..19).filter(|s| s.is_ascii()) {
+        return hhmmss.to_string();
     }
     "--:--:--".to_string()
 }
@@ -503,5 +559,46 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_strings_never_panic_in_slicers() {
+        assert_eq!(extract_hhmmss("2026-01-01T12345🚀"), "--:--:--");
+        assert_eq!(extract_hhmmss("2026-01-01T🚀12345"), "--:--:--");
+        assert_eq!(extract_hhmmss("🚀🚀🚀🚀🚀🚀"), "--:--:--");
+        assert_eq!(short_id("🚀🚀🚀abcdefghi"), "🚀🚀🚀abcde");
+        assert_eq!(
+            short_model("模型名稱測試超級長的字符串超過十八個字元"),
+            "模型名稱測試超級長的字符串超過十八個"
+        );
+    }
+
+    #[test]
+    fn touched_files_and_job_ids_enforce_caps_and_recursive_visitor() {
+        let mut files = FxHashMap::default();
+        for i in 0..(MAX_TOUCHED_FILES + 50) {
+            record_touched(&mut files, &format!("src/file_{i}.rs"), "read");
+        }
+        assert_eq!(files.len(), MAX_TOUCHED_FILES);
+        record_touched(&mut files, "src/file_0.rs", "edit");
+        assert_eq!(files.get("src/file_0.rs"), Some(&"edit"));
+
+        let mut jobs = FxHashSet::default();
+        let nested = serde_json::json!({
+            "a": "la-1234567890",
+            "b": ["nested la-abcdefghij", {"c": "la-9999999999"}]
+        });
+        extract_job_ids_from_value(&nested, &mut jobs);
+        assert_eq!(jobs.len(), 3);
+
+        for i in 0..(MAX_JOB_IDS + 40) {
+            extract_job_ids(&format!("la-jobid_{i:06}"), &mut jobs);
+        }
+        assert_eq!(jobs.len(), MAX_JOB_IDS);
     }
 }

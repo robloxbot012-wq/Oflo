@@ -29,6 +29,7 @@ public sealed class LanDiscoveryService : IDisposable
     public static readonly TimeSpan BeaconInterval = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan HostExpiry = TimeSpan.FromSeconds(12);
     private const int MaxDatagramBytes = 4096;
+    private const int SioUdpConnReset = unchecked((int)0x9800000C); // -1744830452 (Windows UDP ICMP port-unreachable reset suppression)
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -40,6 +41,7 @@ public sealed class LanDiscoveryService : IDisposable
     private readonly int _port;
     private readonly object _lifecycleLock = new();
     private readonly ConcurrentDictionary<string, DiscoveredLanHost> _discovered = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HttpClient _probeHttp;
 
     private CancellationTokenSource? _hostCts;
     private CancellationTokenSource? _clientCts;
@@ -47,13 +49,43 @@ public sealed class LanDiscoveryService : IDisposable
 
     public event Action<IReadOnlyList<DiscoveredLanHost>>? HostsChanged;
 
-    public bool IsHostBeaconing => _hostCts != null && !_hostCts.IsCancellationRequested;
-    public bool IsClientListening => _clientCts != null && !_clientCts.IsCancellationRequested;
+    public bool IsHostBeaconing
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return !_disposed && _hostCts != null && !_hostCts.IsCancellationRequested;
+            }
+        }
+    }
+
+    public bool IsClientListening
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return !_disposed && _clientCts != null && !_clientCts.IsCancellationRequested;
+            }
+        }
+    }
+
     public int Port => _port;
 
     public LanDiscoveryService(int port = DiscoveryPort)
     {
         _port = port > 0 ? port : DiscoveryPort;
+        var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(750),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+        };
+        _probeHttp = new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromMilliseconds(1200)
+        };
     }
 
     /// <summary>
@@ -376,11 +408,15 @@ public sealed class LanDiscoveryService : IDisposable
             // 2. Active UDP probe per matching local interface (broadcast + unicast to ARP neighbors)
             foreach (var iface in ifaces)
             {
+                UdpClient? probe = null;
+                bool tracked = false;
                 try
                 {
-                    var probe = new UdpClient(new IPEndPoint(iface.Address, 0));
+                    probe = new UdpClient(new IPEndPoint(iface.Address, 0));
+                    TryDisableUdpConnReset(probe);
                     probe.EnableBroadcast = true;
                     probeSockets.Add(probe);
+                    tracked = true;
 
                     await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(iface.Broadcast, _port));
                     if (iface.LinkClass == ClusterLinkClass.WiredEthernet && !iface.Broadcast.Equals(IPAddress.Broadcast))
@@ -399,7 +435,13 @@ public sealed class LanDiscoveryService : IDisposable
                         RecordHost,
                         scanCts.Token));
                 }
-                catch { }
+                catch
+                {
+                    if (!tracked && probe != null)
+                    {
+                        try { probe.Dispose(); } catch { }
+                    }
+                }
             }
 
             // 3. Parallel TCP/HTTP :11435 /oflo/info probe across ARP neighbors & wired peer hints
@@ -442,20 +484,19 @@ public sealed class LanDiscoveryService : IDisposable
         return snapshot;
     }
 
-    private static async Task ProbeHttpInfoNeighborsAsync(
+    private async Task ProbeHttpInfoNeighborsAsync(
         IReadOnlyList<IPAddress> candidateIps,
         Action<DiscoveredLanHost> onHost,
         CancellationToken ct)
     {
-        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(750) };
-        using var http = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromMilliseconds(1200) };
+        if (Volatile.Read(ref _disposed)) return;
 
         var probeTasks = candidateIps.Select(async ip =>
         {
             string ipStr = ip.ToString();
             try
             {
-                using var resp = await http.GetAsync($"http://{ipStr}:{LanStatsServer.DefaultPort}/oflo/info", ct).ConfigureAwait(false);
+                using var resp = await _probeHttp.GetAsync($"http://{ipStr}:{LanStatsServer.DefaultPort}/oflo/info", ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) return;
                 string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var info = JsonSerializer.Deserialize<OfloHostInfo>(body, JsonOpts);
@@ -510,6 +551,7 @@ public sealed class LanDiscoveryService : IDisposable
                         if (payload.Length > MaxDatagramBytes) continue;
 
                         using var sender = new UdpClient(new IPEndPoint(iface.Address, 0));
+                        TryDisableUdpConnReset(sender);
                         sender.EnableBroadcast = true;
                         await sender.SendAsync(payload, payload.Length, new IPEndPoint(iface.Broadcast, _port));
                         if (iface.LinkClass == ClusterLinkClass.WiredEthernet && !iface.Broadcast.Equals(IPAddress.Broadcast))
@@ -536,11 +578,13 @@ public sealed class LanDiscoveryService : IDisposable
         using var listener = TryCreateSharedListener(_port);
         if (listener == null) return;
 
+        int backoffMs = 0;
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 var result = await listener.ReceiveAsync(ct);
+                backoffMs = 0;
                 var remoteIp = result.RemoteEndPoint.Address;
                 var (allowLl, ethOnly) = linkPolicyProvider();
                 bool includeLl = allowLl || ethOnly;
@@ -577,7 +621,20 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 break;
             }
-            catch { }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested) break;
+                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                try { await Task.Delay(backoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+            }
+            catch
+            {
+                if (ct.IsCancellationRequested) break;
+                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                try { await Task.Delay(backoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+            }
         }
     }
 
@@ -596,11 +653,13 @@ public sealed class LanDiscoveryService : IDisposable
         Action<DiscoveredLanHost>? onHost,
         CancellationToken ct)
     {
+        int backoffMs = 0;
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 var result = await socket.ReceiveAsync(ct);
+                backoffMs = 0;
                 var (allowLl, ethOnly) = linkPolicyProvider();
                 if (TryParseBeaconDatagram(
                         result.Buffer,
@@ -636,15 +695,39 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 break;
             }
-            catch { }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested) break;
+                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                try { await Task.Delay(backoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+            }
+            catch
+            {
+                if (ct.IsCancellationRequested) break;
+                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                try { await Task.Delay(backoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+            }
         }
+    }
+
+    private static void TryDisableUdpConnReset(UdpClient udp)
+    {
+        try
+        {
+            udp.Client.IOControl((IOControlCode)SioUdpConnReset, new byte[] { 0 }, null);
+        }
+        catch { }
     }
 
     private static UdpClient? TryCreateSharedListener(int port)
     {
+        UdpClient? udp = null;
         try
         {
-            var udp = new UdpClient();
+            udp = new UdpClient();
+            TryDisableUdpConnReset(udp);
             udp.ExclusiveAddressUse = false;
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, port));
@@ -652,6 +735,7 @@ public sealed class LanDiscoveryService : IDisposable
         }
         catch
         {
+            try { udp?.Dispose(); } catch { }
             return null;
         }
     }
@@ -700,21 +784,23 @@ public sealed class LanDiscoveryService : IDisposable
 
     private void StopHostBeaconUnsafe()
     {
-        if (_hostCts != null)
+        var cts = _hostCts;
+        _hostCts = null;
+        if (cts != null)
         {
-            try { _hostCts.Cancel(); } catch { }
-            try { _hostCts.Dispose(); } catch { }
-            _hostCts = null;
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
         }
     }
 
     private void StopClientListenerUnsafe()
     {
-        if (_clientCts != null)
+        var cts = _clientCts;
+        _clientCts = null;
+        if (cts != null)
         {
-            try { _clientCts.Cancel(); } catch { }
-            try { _clientCts.Dispose(); } catch { }
-            _clientCts = null;
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
         }
     }
 
@@ -732,9 +818,10 @@ public sealed class LanDiscoveryService : IDisposable
         lock (_lifecycleLock)
         {
             if (_disposed) return;
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
             StopHostBeaconUnsafe();
             StopClientListenerUnsafe();
         }
+        try { _probeHttp.Dispose(); } catch { }
     }
 }

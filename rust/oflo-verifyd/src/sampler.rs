@@ -184,8 +184,163 @@ pub struct DraftDistObject {
 }
 
 impl DraftProbInput {
+    /// Returns `q_j(draft_token)` directly without materializing a dense full-vocab vector.
+    /// Matches `to_full_vocab_probs(vocab_size, draft_token)[draft_token]` identically.
+    pub fn prob_of(&self, vocab_size: usize, draft_token: i32) -> f64 {
+        if draft_token < 0 || (draft_token as usize) >= vocab_size {
+            return 0.0;
+        }
+        let dt = draft_token as usize;
+        match self {
+            DraftProbInput::SparsePairs(pairs) => {
+                let mut q_d = 0.0_f64;
+                for &(tok, prob) in pairs {
+                    if tok == draft_token && prob.is_finite() && prob > 0.0 {
+                        q_d = prob as f64;
+                    }
+                }
+                q_d
+            }
+            DraftProbInput::Structured(obj) => {
+                let mut q_d = 0.0_f64;
+                for &(tok, prob) in &obj.entries {
+                    if tok == draft_token && prob.is_finite() && prob > 0.0 {
+                        q_d = prob as f64;
+                    }
+                }
+                if q_d == 0.0 {
+                    if let Some(tp) = obj.token_prob {
+                        if tp.is_finite() && tp > 0.0 {
+                            q_d = tp as f64;
+                        }
+                    }
+                }
+                q_d
+            }
+            DraftProbInput::Dense(dense) => {
+                if dt < dense.len() {
+                    let prob = dense[dt];
+                    if prob.is_finite() && prob > 0.0 {
+                        return prob as f64;
+                    }
+                }
+                0.0
+            }
+            DraftProbInput::Scalar(prob) => {
+                if prob.is_finite() && *prob > 0.0 {
+                    *prob as f64
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Computes exact unnormalized full-vocabulary residual `r(v) = max(0, p(v) - q(v))`
+    /// directly into `residual` without allocating a dense `q_j` vector for sparse/scalar inputs.
+    /// Returns the total residual mass `Z = sum_v r(v)`.
+    fn fill_residual_into(
+        &self,
+        target_probs: &[f64],
+        draft_token: i32,
+        residual: &mut Vec<f64>,
+    ) -> f64 {
+        let vocab_size = target_probs.len();
+        residual.resize(vocab_size, 0.0);
+        match self {
+            DraftProbInput::Dense(dense) => {
+                let mut z = 0.0_f64;
+                let limit = dense.len().min(vocab_size);
+                for v in 0..limit {
+                    let raw_q = dense[v];
+                    let q_v = if raw_q.is_finite() && raw_q > 0.0 {
+                        raw_q as f64
+                    } else {
+                        0.0
+                    };
+                    let r = (target_probs[v].max(0.0) - q_v).max(0.0);
+                    residual[v] = r;
+                    z += r;
+                }
+                for v in limit..vocab_size {
+                    let r = target_probs[v].max(0.0);
+                    residual[v] = r;
+                    z += r;
+                }
+                z
+            }
+            DraftProbInput::SparsePairs(pairs) => {
+                for (dst, &p) in residual.iter_mut().zip(target_probs.iter()) {
+                    *dst = p.max(0.0);
+                }
+                for &(tok, prob) in pairs {
+                    if tok >= 0 && (tok as usize) < vocab_size && prob.is_finite() && prob > 0.0 {
+                        let idx = tok as usize;
+                        residual[idx] = (target_probs[idx].max(0.0) - (prob as f64)).max(0.0);
+                    }
+                }
+                let mut z = 0.0_f64;
+                for &r in residual.iter() {
+                    z += r;
+                }
+                z
+            }
+            DraftProbInput::Structured(obj) => {
+                for (dst, &p) in residual.iter_mut().zip(target_probs.iter()) {
+                    *dst = p.max(0.0);
+                }
+                let mut draft_entry_present = false;
+                for &(tok, prob) in &obj.entries {
+                    if tok >= 0 && (tok as usize) < vocab_size && prob.is_finite() && prob > 0.0 {
+                        let idx = tok as usize;
+                        if tok == draft_token {
+                            draft_entry_present = true;
+                        }
+                        residual[idx] = (target_probs[idx].max(0.0) - (prob as f64)).max(0.0);
+                    }
+                }
+                if !draft_entry_present {
+                    if let Some(tp) = obj.token_prob {
+                        if draft_token >= 0
+                            && (draft_token as usize) < vocab_size
+                            && tp.is_finite()
+                            && tp > 0.0
+                        {
+                            let idx = draft_token as usize;
+                            residual[idx] = (target_probs[idx].max(0.0) - (tp as f64)).max(0.0);
+                        }
+                    }
+                }
+                let mut z = 0.0_f64;
+                for &r in residual.iter() {
+                    z += r;
+                }
+                z
+            }
+            DraftProbInput::Scalar(prob) => {
+                for (dst, &p) in residual.iter_mut().zip(target_probs.iter()) {
+                    *dst = p.max(0.0);
+                }
+                if draft_token >= 0
+                    && (draft_token as usize) < vocab_size
+                    && prob.is_finite()
+                    && *prob > 0.0
+                {
+                    let idx = draft_token as usize;
+                    residual[idx] = (target_probs[idx].max(0.0) - (*prob as f64)).max(0.0);
+                }
+                let mut z = 0.0_f64;
+                for &r in residual.iter() {
+                    z += r;
+                }
+                z
+            }
+        }
+    }
+
     /// Materializes `q_j` into a full-vocabulary `f64` probability vector of length `vocab_size`.
     /// Non-finite or negative values are clamped to `0.0`.
+    #[allow(dead_code)]
     pub fn to_full_vocab_probs(&self, vocab_size: usize, draft_token: i32) -> Vec<f64> {
         let mut q = vec![0.0_f64; vocab_size];
         match self {
@@ -262,7 +417,32 @@ pub fn greedy_argmax(logits: &[f32]) -> i32 {
     best_idx as i32
 }
 
-/// Computes exact full-vocabulary post-sampling target distribution `p(v)` in `f64`.
+/// Pre-allocated reusable scratch buffers for zero-allocation full-vocabulary
+/// target probability computation and speculative rejection/residual sampling.
+#[derive(Debug, Default)]
+pub struct SamplerScratch {
+    work: Vec<f32>,
+    probs: Vec<f64>,
+    ranked_f32: Vec<(usize, f32)>,
+    active_f64: Vec<(usize, f64)>,
+    residual: Vec<f64>,
+}
+
+impl SamplerScratch {
+    /// Pre-allocates core buffers for a vocabulary of size `vocab_size`.
+    pub fn new(vocab_size: usize) -> Self {
+        Self {
+            work: Vec::with_capacity(vocab_size),
+            probs: Vec::with_capacity(vocab_size),
+            ranked_f32: Vec::new(),
+            active_f64: Vec::new(),
+            residual: Vec::with_capacity(vocab_size),
+        }
+    }
+}
+
+/// Computes exact full-vocabulary post-sampling target distribution `p(v)` in `f64`
+/// using reusable `SamplerScratch` buffers with zero intermediate mask/nucleus allocations.
 ///
 /// Order of transforms:
 /// 1. `repeat_penalty` / `frequency_penalty` / `presence_penalty` from `ActiveSamplerState`
@@ -270,49 +450,50 @@ pub fn greedy_argmax(logits: &[f32]) -> i32 {
 /// 3. Temperature scaling + numerically stable `f64` softmax
 /// 4. Optional `min_p` filter + renormalization
 /// 5. Optional `top_p` nucleus filter + renormalization
-pub fn compute_target_probs(
+pub fn compute_target_probs_into<'a>(
     raw_logits: &[f32],
     state: &ActiveSamplerState,
     cfg: &SamplerConfig,
-) -> Vec<f64> {
+    scratch: &'a mut SamplerScratch,
+) -> &'a [f64] {
     let vocab_size = raw_logits.len();
     assert!(vocab_size > 0, "logits cannot be empty");
 
-    let mut work: Vec<f32> = raw_logits
-        .iter()
-        .map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v })
-        .collect();
-    state.apply_penalties(&mut work, cfg);
+    scratch.work.clear();
+    scratch.work.extend(
+        raw_logits
+            .iter()
+            .map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v }),
+    );
+    state.apply_penalties(&mut scratch.work, cfg);
 
     if cfg.is_greedy() {
-        let best = greedy_argmax(&work) as usize;
-        let mut probs = vec![0.0_f64; vocab_size];
-        probs[best] = 1.0;
-        return probs;
+        let best = greedy_argmax(&scratch.work) as usize;
+        scratch.probs.clear();
+        scratch.probs.resize(vocab_size, 0.0);
+        scratch.probs[best] = 1.0;
+        return &scratch.probs;
     }
 
     // Apply top_k strictly when top_k > 0; top_k == 0 retains the entire vocabulary.
-    // Uses O(V) selection instead of O(V log V) full sort (15x faster on 248K vocab).
+    // Uses O(V) selection and masks dropped indices directly from `ranked_f32[kth..]` (no `Vec<bool>`).
     if cfg.top_k > 0 && cfg.top_k < vocab_size {
-        let mut ranked: Vec<(usize, f32)> = work.iter().copied().enumerate().collect();
+        scratch.ranked_f32.clear();
+        scratch
+            .ranked_f32
+            .extend(scratch.work.iter().copied().enumerate());
         let kth = cfg.top_k;
-        ranked.select_nth_unstable_by(kth, |a, b| {
+        scratch.ranked_f32.select_nth_unstable_by(kth, |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
-        let mut keep = vec![false; vocab_size];
-        for &(idx, _) in ranked.iter().take(kth) {
-            keep[idx] = true;
-        }
-        for (idx, val) in work.iter_mut().enumerate() {
-            if !keep[idx] {
-                *val = f32::NEG_INFINITY;
-            }
+        for &(idx, _) in &scratch.ranked_f32[kth..] {
+            scratch.work[idx] = f32::NEG_INFINITY;
         }
     }
 
     let inv_temp = 1.0_f64 / (cfg.temperature as f64);
     let mut max_scaled = f64::NEG_INFINITY;
-    for &l in &work {
+    for &l in &scratch.work {
         if l.is_finite() {
             let s = (l as f64) * inv_temp;
             if s > max_scaled {
@@ -322,28 +503,31 @@ pub fn compute_target_probs(
     }
 
     if !max_scaled.is_finite() {
-        let mut probs = vec![0.0_f64; vocab_size];
-        probs[0] = 1.0;
-        return probs;
+        scratch.probs.clear();
+        scratch.probs.resize(vocab_size, 0.0);
+        scratch.probs[0] = 1.0;
+        return &scratch.probs;
     }
 
-    let mut probs = vec![0.0_f64; vocab_size];
+    scratch.probs.resize(vocab_size, 0.0);
     let mut sum = 0.0_f64;
-    for (idx, &l) in work.iter().enumerate() {
+    for (p_slot, &l) in scratch.probs.iter_mut().zip(scratch.work.iter()) {
         if l.is_finite() {
             let w = ((l as f64) * inv_temp - max_scaled).exp();
-            probs[idx] = w;
+            *p_slot = w;
             sum += w;
+        } else {
+            *p_slot = 0.0;
         }
     }
 
     if sum <= 0.0 || !sum.is_finite() {
-        let best = greedy_argmax(&work) as usize;
-        probs.fill(0.0);
-        probs[best] = 1.0;
-        return probs;
+        let best = greedy_argmax(&scratch.work) as usize;
+        scratch.probs.fill(0.0);
+        scratch.probs[best] = 1.0;
+        return &scratch.probs;
     }
-    for p in &mut probs {
+    for p in &mut scratch.probs {
         *p /= sum;
     }
 
@@ -351,7 +535,7 @@ pub fn compute_target_probs(
     if cfg.min_p.is_finite() && cfg.min_p > 0.0 && cfg.min_p < 1.0 {
         let mut p_max = 0.0_f64;
         let mut argmax = 0usize;
-        for (idx, &p) in probs.iter().enumerate() {
+        for (idx, &p) in scratch.probs.iter().enumerate() {
             if p > p_max {
                 p_max = p;
                 argmax = idx;
@@ -359,7 +543,7 @@ pub fn compute_target_probs(
         }
         let thresh = p_max * (cfg.min_p as f64);
         let mut new_sum = 0.0_f64;
-        for (idx, p) in probs.iter_mut().enumerate() {
+        for (idx, p) in scratch.probs.iter_mut().enumerate() {
             if idx != argmax && *p < thresh {
                 *p = 0.0;
             } else {
@@ -367,50 +551,72 @@ pub fn compute_target_probs(
             }
         }
         if new_sum > 0.0 {
-            for p in &mut probs {
+            for p in &mut scratch.probs {
                 *p /= new_sum;
             }
         }
     }
 
-    // Optional top_p nucleus filter (always retains top-1 token).
+    // Optional top_p nucleus filter (always retains top-1 token), mutating `scratch.probs`
+    // in-place without allocating a second `Vec<f64>`.
     if cfg.top_p.is_finite() && cfg.top_p > 0.0 && cfg.top_p < 1.0 {
-        let mut active: Vec<(usize, f64)> = probs
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, p)| p > 0.0)
-            .collect();
-        active.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        scratch.active_f64.clear();
+        scratch.active_f64.extend(
+            scratch
+                .probs
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, p)| p > 0.0),
+        );
+        scratch
+            .active_f64
+            .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let target_p = cfg.top_p as f64;
         let mut cum = 0.0_f64;
         let mut keep_count = 0usize;
-        for &(_, p) in &active {
+        for &(_, p) in &scratch.active_f64 {
             cum += p;
             keep_count += 1;
             if cum >= target_p {
                 break;
             }
         }
-        keep_count = keep_count.max(1);
-        let mut new_probs = vec![0.0_f64; vocab_size];
+        keep_count = keep_count.max(1).min(scratch.active_f64.len());
         let mut new_sum = 0.0_f64;
-        for &(idx, p) in active.iter().take(keep_count) {
-            new_probs[idx] = p;
+        for &(_, p) in &scratch.active_f64[..keep_count] {
             new_sum += p;
         }
         if new_sum > 0.0 {
-            for p in &mut new_probs {
-                *p /= new_sum;
+            for &(idx, _) in &scratch.active_f64[keep_count..] {
+                scratch.probs[idx] = 0.0;
             }
-            probs = new_probs;
+            for &(idx, p) in &scratch.active_f64[..keep_count] {
+                scratch.probs[idx] = p / new_sum;
+            }
         }
     }
 
-    probs
+    &scratch.probs
+}
+
+/// Computes exact full-vocabulary post-sampling target distribution `p(v)` in `f64`.
+///
+/// Order of transforms:
+/// 1. `repeat_penalty` / `frequency_penalty` / `presence_penalty` from `ActiveSamplerState`
+/// 2. Optional `top_k` (when `top_k > 0`; `top_k == 0` preserves ALL `V` tokens)
+/// 3. Temperature scaling + numerically stable `f64` softmax
+/// 4. Optional `min_p` filter + renormalization
+/// 5. Optional `top_p` nucleus filter + renormalization
+#[allow(dead_code)]
+pub fn compute_target_probs(
+    raw_logits: &[f32],
+    state: &ActiveSamplerState,
+    cfg: &SamplerConfig,
+) -> Vec<f64> {
+    let mut scratch = SamplerScratch::new(raw_logits.len());
+    compute_target_probs_into(raw_logits, state, cfg, &mut scratch);
+    scratch.probs
 }
 
 /// Samples a single token from a normalized `f64` distribution using `rng`.
@@ -430,33 +636,49 @@ pub fn sample_from_probs(probs: &[f64], rng: &mut StdRng) -> i32 {
     last_nonzero as i32
 }
 
+/// Samples a single token directly from raw target logits using reusable `SamplerScratch`.
+pub fn sample_single_token_with_scratch(
+    raw_logits: &[f32],
+    state: &ActiveSamplerState,
+    cfg: &SamplerConfig,
+    seed: u64,
+    scratch: &mut SamplerScratch,
+) -> i32 {
+    if cfg.is_greedy() {
+        if !cfg.has_penalties() {
+            return greedy_argmax(raw_logits);
+        }
+        scratch.work.clear();
+        scratch.work.extend_from_slice(raw_logits);
+        state.apply_penalties(&mut scratch.work, cfg);
+        return greedy_argmax(&scratch.work);
+    }
+    let probs = compute_target_probs_into(raw_logits, state, cfg, scratch);
+    let mut rng = StdRng::seed_from_u64(seed);
+    sample_from_probs(probs, &mut rng)
+}
+
 /// Samples a single token directly from raw target logits using `state`, `cfg`, and `seed`.
+#[allow(dead_code)]
 pub fn sample_single_token(
     raw_logits: &[f32],
     state: &ActiveSamplerState,
     cfg: &SamplerConfig,
     seed: u64,
 ) -> i32 {
-    if cfg.is_greedy() {
-        let mut work = raw_logits.to_vec();
-        state.apply_penalties(&mut work, cfg);
-        return greedy_argmax(&work);
-    }
-    let probs = compute_target_probs(raw_logits, state, cfg);
-    let mut rng = StdRng::seed_from_u64(seed);
-    sample_from_probs(&probs, &mut rng)
+    let mut scratch = SamplerScratch::default();
+    sample_single_token_with_scratch(raw_logits, state, cfg, seed, &mut scratch)
 }
 
-/// Exact Leviathan/Chen single-step rejection + residual decision with explicit
-/// `p_j == 0` and `q_j == 0` guards over the full vocabulary.
-///
-/// Returns `Ok(())` if `draft_token` is accepted, or `Err(bonus_token)` sampled
-/// from the exact normalized residual distribution `max(0, p(v) - q(v)) / Z`.
-pub fn rejection_step(
+/// Exact Leviathan/Chen single-step rejection + residual decision against a dense `draft_probs`
+/// slice, reusing `scratch.residual`.
+#[allow(dead_code)]
+pub fn rejection_step_with_scratch(
     target_probs: &[f64],
     draft_probs: &[f64],
     draft_token: i32,
     rng: &mut StdRng,
+    scratch: &mut SamplerScratch,
 ) -> Result<(), i32> {
     let vocab_size = target_probs.len();
     let p_d = if draft_token >= 0 && (draft_token as usize) < vocab_size {
@@ -486,7 +708,7 @@ pub fn rejection_step(
     }
 
     // Exact full-vocabulary residual distribution: r(v) = max(0, p(v) - q(v)).
-    let mut residual = vec![0.0_f64; vocab_size];
+    scratch.residual.resize(vocab_size, 0.0);
     let mut z = 0.0_f64;
     for v in 0..vocab_size {
         let q_v = if v < draft_probs.len() {
@@ -495,7 +717,7 @@ pub fn rejection_step(
             0.0
         };
         let r = (target_probs[v].max(0.0) - q_v).max(0.0);
-        residual[v] = r;
+        scratch.residual[v] = r;
         z += r;
     }
 
@@ -505,23 +727,75 @@ pub fn rejection_step(
         return Err(sample_from_probs(target_probs, rng));
     }
 
-    for r in &mut residual {
+    for r in &mut scratch.residual {
         *r /= z;
     }
-    Err(sample_from_probs(&residual, rng))
+    Err(sample_from_probs(&scratch.residual, rng))
+}
+
+/// Exact Leviathan/Chen single-step rejection + residual decision directly against a
+/// `DraftProbInput` using `scratch` (never allocates a dense `q_j` vector for sparse/scalar inputs).
+pub fn rejection_step_draft_input(
+    target_probs: &[f64],
+    draft_input: &DraftProbInput,
+    draft_token: i32,
+    rng: &mut StdRng,
+    residual_buf: &mut Vec<f64>,
+) -> Result<(), i32> {
+    let vocab_size = target_probs.len();
+    let p_d = if draft_token >= 0 && (draft_token as usize) < vocab_size {
+        target_probs[draft_token as usize].max(0.0)
+    } else {
+        0.0
+    };
+    let q_d = draft_input.prob_of(vocab_size, draft_token);
+
+    let accept_prob = if p_d <= 0.0 {
+        0.0_f64
+    } else if q_d <= 0.0 {
+        1.0_f64
+    } else {
+        (p_d / q_d).min(1.0_f64)
+    };
+
+    let u: f64 = rng.gen::<f64>();
+    if u < accept_prob {
+        return Ok(());
+    }
+
+    let z = draft_input.fill_residual_into(target_probs, draft_token, residual_buf);
+    if z <= 1e-15 || !z.is_finite() {
+        return Err(sample_from_probs(target_probs, rng));
+    }
+    for r in residual_buf.iter_mut() {
+        *r /= z;
+    }
+    Err(sample_from_probs(residual_buf, rng))
+}
+
+/// Exact Leviathan/Chen single-step rejection + residual decision with explicit
+/// `p_j == 0` and `q_j == 0` guards over the full vocabulary.
+///
+/// Returns `Ok(())` if `draft_token` is accepted, or `Err(bonus_token)` sampled
+/// from the exact normalized residual distribution `max(0, p(v) - q(v)) / Z`.
+#[allow(dead_code)]
+pub fn rejection_step(
+    target_probs: &[f64],
+    draft_probs: &[f64],
+    draft_token: i32,
+    rng: &mut StdRng,
+) -> Result<(), i32> {
+    let mut scratch = SamplerScratch::default();
+    rejection_step_with_scratch(target_probs, draft_probs, draft_token, rng, &mut scratch)
 }
 
 /// Runs full-vocabulary lossless speculative verification over 1-pass target logits
-/// `[logits_0, ..., logits_k]` (corresponding to `[anchor_token, d_1, ..., d_k]`),
-/// enforcing:
-/// - Exact per-position `ActiveSamplerState` intra-chunk penalty alignment
-/// - Bit-exact greedy argmax when `temperature <= 0.0`
-/// - Exact full-vocab Leviathan/Chen rejection + residual sampling when `temperature > 0.0`
-/// - Ordered left-to-right EOG and stop-string truncation with exact KV rollback count
+/// `[logits_0, ..., logits_k]` (borrowed or owned slices) reusing `SamplerScratch` across
+/// positions and batches with zero per-position dense `q_j` or `Vec<bool>`/`new_probs` allocations.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_speculative_batch<FEog, FPiece>(
+pub fn verify_speculative_batch_with_scratch<T, FEog, FPiece>(
     kv_pos: usize,
-    batch_logits: &[Vec<f32>],
+    batch_logits: &[T],
     draft_tokens: &[i32],
     draft_probs: &[DraftProbInput],
     initial_history: &[i32],
@@ -530,8 +804,10 @@ pub fn verify_speculative_batch<FEog, FPiece>(
     prior_text_tail: &str,
     mut is_eog: FEog,
     mut token_to_piece: FPiece,
+    scratch: &mut SamplerScratch,
 ) -> Result<SpecVerifyOutcome, String>
 where
+    T: AsRef<[f32]>,
     FEog: FnMut(i32) -> bool,
     FPiece: FnMut(i32) -> Option<String>,
 {
@@ -544,7 +820,7 @@ where
             batch_logits.len()
         ));
     }
-    if batch_logits.iter().any(|l| l.is_empty()) {
+    if batch_logits.iter().any(|l| l.as_ref().is_empty()) {
         return Err("empty logits vector in batch".to_string());
     }
     if !cfg.is_greedy() && draft_probs.len() < k {
@@ -554,7 +830,6 @@ where
         ));
     }
 
-    let vocab_size = batch_logits[0].len();
     let mut state = ActiveSamplerState::new(cfg.repeat_last_n, initial_history);
     let mut rng = StdRng::seed_from_u64(seed);
 
@@ -562,13 +837,11 @@ where
     let mut bonus_token: Option<i32> = None;
 
     if cfg.is_greedy() {
-        let has_penalties = (cfg.repeat_penalty - 1.0).abs() > 1e-6
-            || cfg.frequency_penalty.abs() > 1e-6
-            || cfg.presence_penalty.abs() > 1e-6;
+        let has_penalties = cfg.has_penalties();
         if !has_penalties {
             // Zero-allocation fast path: scan raw 248K logits in-place without cloning Vec<f32>.
             for (j, &draft_tok) in draft_tokens.iter().enumerate() {
-                let target_tok = greedy_argmax(&batch_logits[j]);
+                let target_tok = greedy_argmax(batch_logits[j].as_ref());
                 if draft_tok == target_tok {
                     accepted_len += 1;
                     state.push_token(draft_tok);
@@ -578,13 +851,14 @@ where
                 }
             }
             if bonus_token.is_none() {
-                bonus_token = Some(greedy_argmax(&batch_logits[k]));
+                bonus_token = Some(greedy_argmax(batch_logits[k].as_ref()));
             }
         } else {
             for (j, &draft_tok) in draft_tokens.iter().enumerate() {
-                let mut work = batch_logits[j].clone();
-                state.apply_penalties(&mut work, cfg);
-                let target_tok = greedy_argmax(&work);
+                scratch.work.clear();
+                scratch.work.extend_from_slice(batch_logits[j].as_ref());
+                state.apply_penalties(&mut scratch.work, cfg);
+                let target_tok = greedy_argmax(&scratch.work);
                 if draft_tok == target_tok {
                     accepted_len += 1;
                     state.push_token(draft_tok);
@@ -594,16 +868,22 @@ where
                 }
             }
             if bonus_token.is_none() {
-                let mut work = batch_logits[k].clone();
-                state.apply_penalties(&mut work, cfg);
-                bonus_token = Some(greedy_argmax(&work));
+                scratch.work.clear();
+                scratch.work.extend_from_slice(batch_logits[k].as_ref());
+                state.apply_penalties(&mut scratch.work, cfg);
+                bonus_token = Some(greedy_argmax(&scratch.work));
             }
         }
     } else {
         for (j, &draft_tok) in draft_tokens.iter().enumerate() {
-            let p_j = compute_target_probs(&batch_logits[j], &state, cfg);
-            let q_j = draft_probs[j].to_full_vocab_probs(vocab_size, draft_tok);
-            match rejection_step(&p_j, &q_j, draft_tok, &mut rng) {
+            compute_target_probs_into(batch_logits[j].as_ref(), &state, cfg, scratch);
+            match rejection_step_draft_input(
+                &scratch.probs,
+                &draft_probs[j],
+                draft_tok,
+                &mut rng,
+                &mut scratch.residual,
+            ) {
                 Ok(()) => {
                     accepted_len += 1;
                     state.push_token(draft_tok);
@@ -615,8 +895,8 @@ where
             }
         }
         if bonus_token.is_none() {
-            let p_last = compute_target_probs(&batch_logits[k], &state, cfg);
-            bonus_token = Some(sample_from_probs(&p_last, &mut rng));
+            let p_last = compute_target_probs_into(batch_logits[k].as_ref(), &state, cfg, scratch);
+            bonus_token = Some(sample_from_probs(p_last, &mut rng));
         }
     }
 
@@ -684,6 +964,47 @@ where
         eog_hit,
         stop_reason,
     })
+}
+
+/// Runs full-vocabulary lossless speculative verification over 1-pass target logits
+/// `[logits_0, ..., logits_k]` (corresponding to `[anchor_token, d_1, ..., d_k]`),
+/// enforcing:
+/// - Exact per-position `ActiveSamplerState` intra-chunk penalty alignment
+/// - Bit-exact greedy argmax when `temperature <= 0.0`
+/// - Exact full-vocab Leviathan/Chen rejection + residual sampling when `temperature > 0.0`
+/// - Ordered left-to-right EOG and stop-string truncation with exact KV rollback count
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn verify_speculative_batch<FEog, FPiece>(
+    kv_pos: usize,
+    batch_logits: &[Vec<f32>],
+    draft_tokens: &[i32],
+    draft_probs: &[DraftProbInput],
+    initial_history: &[i32],
+    cfg: &SamplerConfig,
+    seed: u64,
+    prior_text_tail: &str,
+    is_eog: FEog,
+    token_to_piece: FPiece,
+) -> Result<SpecVerifyOutcome, String>
+where
+    FEog: FnMut(i32) -> bool,
+    FPiece: FnMut(i32) -> Option<String>,
+{
+    let vocab_size = batch_logits.first().map_or(0, Vec::len);
+    let mut scratch = SamplerScratch::new(vocab_size);
+    verify_speculative_batch_with_scratch(
+        kv_pos,
+        batch_logits,
+        draft_tokens,
+        draft_probs,
+        initial_history,
+        cfg,
+        seed,
+        prior_text_tail,
+        is_eog,
+        token_to_piece,
+        &mut scratch,
+    )
 }
 
 #[cfg(test)]
@@ -1039,5 +1360,128 @@ mod tests {
         // Distinct seeds explore different paths over multiple trials.
         let distinct = (1..20).any(|s| run(s) != run(12345));
         assert!(distinct);
+    }
+
+    #[test]
+    fn sampler_scratch_and_sparse_residual_match_dense_reference_exactly() {
+        let vocab = 128usize;
+        let logits_a: Vec<f32> = (0..vocab)
+            .map(|i| ((i as f32 * 0.37).sin() * 3.5) + if i % 17 == 0 { 1.2 } else { 0.0 })
+            .collect();
+        let logits_b: Vec<f32> = (0..vocab)
+            .map(|i| ((i as f32 * 0.19).cos() * 2.8) - (i as f32) * 0.01)
+            .collect();
+        let logits_c: Vec<f32> = (0..vocab)
+            .map(|i| if i == 5 { f32::NAN } else { ((i as f32) * 0.11).sin() * 4.0 })
+            .collect();
+        let state = ActiveSamplerState::new(32, &[1, 3, 7, 7, 19]);
+        let cfg = SamplerConfig {
+            temperature: 0.75,
+            top_k: 24,
+            top_p: 0.85,
+            min_p: 0.02,
+            repeat_penalty: 1.15,
+            repeat_last_n: 32,
+            frequency_penalty: 0.05,
+            presence_penalty: 0.1,
+            ..Default::default()
+        };
+
+        let mut scratch = SamplerScratch::new(vocab);
+        for logits in [&logits_a, &logits_b, &logits_c] {
+            assert_eq!(
+                sample_single_token(logits, &state, &cfg, 777),
+                sample_single_token_with_scratch(logits, &state, &cfg, 777, &mut scratch)
+            );
+            let fresh = compute_target_probs(logits, &state, &cfg);
+            let reused = compute_target_probs_into(logits, &state, &cfg, &mut scratch);
+            assert_eq!(fresh.len(), reused.len());
+            for (f, r) in fresh.iter().zip(reused.iter()) {
+                assert!((f - r).abs() <= 1e-15, "prob mismatch: fresh={f} reused={r}");
+            }
+            let sum: f64 = reused.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-12);
+        }
+
+        // Verify sparse residual matches dense `to_full_vocab_probs` + `rejection_step` bit-for-bit
+        // across SparsePairs (including duplicate token override), Structured (with token_prob),
+        // Scalar, and Dense draft inputs.
+        let p = compute_target_probs(&logits_a, &state, &cfg);
+        let draft_cases = vec![
+            (
+                3i32,
+                DraftProbInput::SparsePairs(vec![(3, 0.25), (10, 0.4), (3, 0.9), (999, 0.5)]),
+            ),
+            (
+                7i32,
+                DraftProbInput::Structured(DraftDistObject {
+                    entries: vec![(1, 0.35), (2, 0.2)],
+                    token_prob: Some(0.85),
+                    total_mass: Some(1.0),
+                }),
+            ),
+            (17i32, DraftProbInput::Scalar(0.95)),
+            (
+                2i32,
+                DraftProbInput::Dense((0..vocab).map(|i| if i == 2 { 0.8 } else { 0.001 }).collect()),
+            ),
+        ];
+
+        for (draft_tok, draft_input) in &draft_cases {
+            let dense_q = draft_input.to_full_vocab_probs(vocab, *draft_tok);
+            assert_eq!(
+                draft_input.prob_of(vocab, *draft_tok),
+                dense_q[*draft_tok as usize]
+            );
+            for seed in 0..50u64 {
+                let mut rng_ref = StdRng::seed_from_u64(seed);
+                let mut rng_sparse = StdRng::seed_from_u64(seed);
+                let expected = rejection_step(&p, &dense_q, *draft_tok, &mut rng_ref);
+                let actual = rejection_step_draft_input(
+                    &p,
+                    draft_input,
+                    *draft_tok,
+                    &mut rng_sparse,
+                    &mut scratch.residual,
+                );
+                assert_eq!(expected, actual, "mismatch for draft_tok={draft_tok}, seed={seed}");
+            }
+        }
+
+        // Verify borrowed slices `&[&[f32]]` + reused scratch match owned `verify_speculative_batch`.
+        let batch_owned = vec![logits_a.clone(), logits_b.clone(), logits_c.clone()];
+        let batch_slices: Vec<&[f32]> = batch_owned.iter().map(Vec::as_slice).collect();
+        let draft_toks = [3i32, 7i32];
+        let drafts = [draft_cases[0].1.clone(), draft_cases[1].1.clone()];
+        for seed in 100..115u64 {
+            let owned_out = verify_speculative_batch(
+                5,
+                &batch_owned,
+                &draft_toks,
+                &drafts,
+                &[1, 3, 7],
+                &cfg,
+                seed,
+                "",
+                |_| false,
+                |_| None,
+            )
+            .expect("owned verify");
+            let borrowed_out = verify_speculative_batch_with_scratch(
+                5,
+                &batch_slices,
+                &draft_toks,
+                &drafts,
+                &[1, 3, 7],
+                &cfg,
+                seed,
+                "",
+                |_| false,
+                |_| None,
+                &mut scratch,
+            )
+            .expect("borrowed verify");
+            assert_eq!(owned_out, borrowed_out, "batch mismatch for seed={seed}");
+        }
     }
 }

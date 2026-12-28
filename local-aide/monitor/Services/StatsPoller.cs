@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.NetworkInformation;
@@ -22,7 +23,12 @@ public sealed class StatsPoller : IDisposable
     private readonly HttpClient _syncHttp;
     private readonly HttpClient _routerHttp;
     private readonly CancellationTokenSource _cts = new();
+    private readonly object _hostServerLock = new();
     private LanStatsServer? _hostServer;
+    private int _disposed;
+    private readonly PeerCircuitBreaker _peerBreaker = new();
+    private static readonly ThrottledTraceLogger StaticLog = new("StatsPoller");
+    private readonly ThrottledTraceLogger _log = new("StatsPoller");
     private DateTime _lastLossSyncUtc = DateTime.MinValue;
     private RouterStatusSnapshot? _latestRouterStatus;
     private volatile string _activeServerHost = "";
@@ -45,7 +51,7 @@ public sealed class StatsPoller : IDisposable
         "local-aide", "state", "active-model.json");
     private static readonly object PrefsLock = new();
     private static bool? _cachedPersistedContinuous;
-    private static string _lastSyncedModelDigest = "";
+    private string _lastSyncedModelDigest = "";
     private readonly string _localTelemetryPath;
     private readonly string _configPath;
     private long _lastSyncedFileLen = -1;
@@ -87,12 +93,13 @@ public sealed class StatsPoller : IDisposable
     internal Func<long>? LocalRamMbProbeOverride { get; set; }
     internal Func<string, int, string?, CancellationToken, Task<StatsSnapshot?>>? RemoteStatsFetcherOverride { get; set; }
     internal Func<string, int, string?, CancellationToken, Task<int?>>? RemotePairStatusCheckerOverride { get; set; }
-    public bool IsServerHostMode => _hostServer != null;
+    internal PeerCircuitBreaker PeerBreaker => _peerBreaker;
+    public bool IsServerHostMode => Volatile.Read(ref _hostServer) != null;
     public OfloConfigStore OfloConfigStore => _ofloStore;
-    public LanStatsServer? HostServer => _hostServer;
+    public LanStatsServer? HostServer => Volatile.Read(ref _hostServer);
     public OfloControlClient ControlClient => _controlClient;
-    public LanPairingManager? PairingManager => _pairingManager ?? _hostServer?.PairingManager;
-    public LossHistoryStore LossHistory => _hostServer?.LossHistory ?? _lossHistory;
+    public LanPairingManager? PairingManager => _pairingManager ?? Volatile.Read(ref _hostServer)?.PairingManager;
+    public LossHistoryStore LossHistory => Volatile.Read(ref _hostServer)?.LossHistory ?? _lossHistory;
     public StatsSnapshot Latest { get; private set; } = new();
     public RouterStatusSnapshot? LatestRouterStatus => _latestRouterStatus;
     public string ActiveServerHost => _activeServerHost;
@@ -112,7 +119,7 @@ public sealed class StatsPoller : IDisposable
         if (trainingApplyOverride != null) _trainingApplyOverride = trainingApplyOverride;
         if (autoUpdateService != null) _autoUpdateService = autoUpdateService;
 
-        ApplyHostServicesToServer(_hostServer);
+        ApplyHostServicesToServer(Volatile.Read(ref _hostServer));
     }
 
     private void ApplyHostServicesToServer(LanStatsServer? srv)
@@ -132,8 +139,9 @@ public sealed class StatsPoller : IDisposable
 
     public async Task<SavedLossHistory> SyncLossHistoryAsync()
     {
-        if (_hostServer != null)
-            return _hostServer.LossHistory.GetSnapshot();
+        var hostSrv = Volatile.Read(ref _hostServer);
+        if (hostSrv != null)
+            return hostSrv.LossHistory.GetSnapshot();
 
         RefreshRemoteConfigIfNeeded();
         var hosts = _remoteHosts;
@@ -151,7 +159,10 @@ public sealed class StatsPoller : IDisposable
                     return _lossHistory.GetSnapshot();
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!_cts.IsCancellationRequested) _log.Log("SyncLossHistory.Lan", ex, host);
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(_remoteGatewayUrl))
@@ -173,16 +184,20 @@ public sealed class StatsPoller : IDisposable
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!_cts.IsCancellationRequested) _log.Log("SyncLossHistory.Gateway", ex);
+            }
         }
         return _lossHistory.GetSnapshot();
     }
 
     public async Task<(bool RemoteReset, string? Error)> ResetLossHistoryAsync()
     {
-        if (_hostServer != null)
+        var hostSrv = Volatile.Read(ref _hostServer);
+        if (hostSrv != null)
         {
-            _hostServer.HandleTrainLossHistoryReset();
+            hostSrv.HandleTrainLossHistoryReset();
             await PollOnceAsync();
             return (true, null);
         }
@@ -241,7 +256,7 @@ public sealed class StatsPoller : IDisposable
 
         try { _localStore.RecordFinish(ev, persistToDisk: false); } catch { }
 
-        if (_hostServer != null)
+        if (Volatile.Read(ref _hostServer) != null)
             return true;
 
         RefreshRemoteConfigIfNeeded();
@@ -259,7 +274,10 @@ public sealed class StatsPoller : IDisposable
                 if (resp.IsSuccessStatusCode)
                     return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested) _log.Log("ReportLocalAgentFinish", ex, host);
+            }
         }
         return false;
     }
@@ -267,10 +285,11 @@ public sealed class StatsPoller : IDisposable
     public bool TryLocalHostTrainAction(bool start, bool forceStop, out string error)
     {
         error = "";
-        if (_hostServer == null) return false;
+        var hostSrv = Volatile.Read(ref _hostServer);
+        if (hostSrv == null) return false;
         var (status, body) = start
-            ? _hostServer.HandleTrainStart()
-            : _hostServer.HandleTrainStop(forceStop);
+            ? hostSrv.HandleTrainStart()
+            : hostSrv.HandleTrainStop(forceStop);
         if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
             return true;
         error = ExtractActionErrorDetail(status, body);
@@ -628,9 +647,39 @@ public sealed class StatsPoller : IDisposable
         }
         TryAdd(_activeServerHost);
 
-        // Alternate Server PC endpoints reported by Rust cluster daemon (e.g. Wi-Fi 192.168.1.29)
+        // Alternate Server PC endpoints reported by Rust cluster daemon: rank Direct Ethernet & wired
+        // Ethernet strictly ahead of Wi-Fi unless the user explicitly pinned WifiLan.
+        bool wifiOnly = (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode == ClusterTransportMode.WifiLan;
+        var extraCandidates = new List<(string Ip, int Rank)>();
+        void CollectExtra(string? raw, string? linkHint = null)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            if (!Domain.LanAddressPolicy.TryValidateClusterLanIp(raw.Trim(), allowEthernetDirectLinkLocal: true, out var norm, out _))
+                return;
+            int rank = 1;
+            if (System.Net.IPAddress.TryParse(norm, out var parsedIp))
+            {
+                if (Domain.LanAddressPolicy.IsApipaLinkLocal(parsedIp) || Domain.LanAddressPolicy.IsIcsDirectEthernet(parsedIp))
+                    rank = wifiOnly ? 0 : 3;
+            }
+            string lh = (linkHint ?? "").Trim().ToLowerInvariant();
+            if (lh.Contains("ethernet") || lh.Contains("wired"))
+                rank = Math.Max(rank, wifiOnly ? 0 : 2);
+            else if (lh.Contains("wifi"))
+                rank = wifiOnly ? 3 : Math.Min(rank, 1);
+            extraCandidates.Add((norm, rank));
+        }
+
         foreach (var st in new[] { LatestClusterStatus, LatestLocalClusterStatus })
         {
+            if (st?.BoundCoordinatorEndpoints is { Count: > 0 })
+            {
+                foreach (var ep in st.BoundCoordinatorEndpoints)
+                {
+                    if (ep == null) continue;
+                    CollectExtra(ep.LocalIp, ep.WireLinkClass ?? ep.LinkClass);
+                }
+            }
             if (st?.Peers is { Count: > 0 })
             {
                 foreach (var p in st.Peers)
@@ -640,9 +689,9 @@ public sealed class StatsPoller : IDisposable
                         || string.Equals(p.Role, "server", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(p.NodeMode, "server", StringComparison.OrdinalIgnoreCase);
                     if (!isServerPeer) continue;
-                    TryAdd(p.LanIp);
-                    TryAdd(p.CoordinatorRouteIp);
-                    TryAdd(p.ObservedPeerIp);
+                    CollectExtra(p.LanIp, p.LinkClass.ToString());
+                    CollectExtra(p.CoordinatorRouteIp, p.LinkClass.ToString());
+                    CollectExtra(p.ObservedPeerIp, p.LinkClass.ToString());
                 }
             }
             if (st?.Leases is { Count: > 0 })
@@ -651,10 +700,12 @@ public sealed class StatsPoller : IDisposable
                 {
                     var cap = l?.Capability;
                     if (cap == null || !string.Equals(cap.Role, "server", StringComparison.OrdinalIgnoreCase)) continue;
-                    TryAdd(cap.PreferredIp);
+                    CollectExtra(cap.PreferredIp, cap.LinkClass.ToString());
                 }
             }
         }
+        foreach (var c in extraCandidates.OrderByDescending(x => x.Rank))
+            TryAdd(c.Ip);
 
         foreach (var h in _remoteHosts)
             TryAdd(h);
@@ -696,31 +747,60 @@ public sealed class StatsPoller : IDisposable
                             if (localStatus != null)
                                 LatestLocalClusterStatus = localStatus;
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            if (!_cts.IsCancellationRequested) _log.Log("RefreshLiveClusterStatus.LocalDaemon", ex);
+                        }
                     }
 
                     OfloApiResult<ClusterStatusSnapshot>? res = null;
                     string? lastErr = null;
                     string bearer = ResolveFreshRemoteToken() ?? "";
-                    foreach (var ip in candidates)
+                    int clusterMonitorPort = cfg.LanHost.MonitorPort is >= 1 and <= 65535
+                        ? cfg.LanHost.MonitorPort
+                        : LanStatsServer.DefaultPort;
+                    var (planned, allOpen) = SelectPeersWithCircuitBreaker(candidates, _ => clusterMonitorPort);
+                    foreach (var (ip, port) in planned)
                     {
+                        bool isProbe = false;
+                        if (!allOpen && !_peerBreaker.TryEnter(ip, port, out isProbe))
+                            continue;
+                        bool outcomeRecorded = false;
                         try
                         {
                             using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                             statusCts.CancelAfter(TimeSpan.FromMilliseconds(3500));
                             var attempt = await _controlClient.GetClusterStatusAsync(
                                 hostIp: ip,
-                                monitorPort: cfg.LanHost.MonitorPort,
+                                monitorPort: port,
                                 bearerToken: bearer,
                                 ct: statusCts.Token).ConfigureAwait(false);
                             res = attempt;
                             lastErr = attempt.Error;
                             if (attempt.Ok && attempt.Data != null)
+                            {
+                                _peerBreaker.RecordSuccess(ip, port);
+                                outcomeRecorded = true;
                                 break;
+                            }
+                            _peerBreaker.RecordFailure(ip, port, attempt.StatusCode);
+                            outcomeRecorded = true;
+                        }
+                        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+                        {
+                            break;
                         }
                         catch (Exception ex)
                         {
+                            _peerBreaker.RecordFailure(ip, port, null);
+                            outcomeRecorded = true;
                             lastErr = ex.Message;
+                            _log.Log("RefreshLiveClusterStatus.Remote", ex, ip);
+                        }
+                        finally
+                        {
+                            if (isProbe && !outcomeRecorded)
+                                _peerBreaker.ReleaseHalfOpenProbe(ip, port);
                         }
                     }
 
@@ -810,9 +890,10 @@ public sealed class StatsPoller : IDisposable
         // because the Host PC manages its own local Windows Server Mode).
         // Pure Client PCs NEVER invoke local Server Mode against themselves;
         // they forward strictly to the paired Host over authenticated LAN HTTP (:11435).
-        if (_hostServer != null)
+        var hostSrv = Volatile.Read(ref _hostServer);
+        if (hostSrv != null)
         {
-            var res = await _hostServer.HandleServerModeActionAsync(action, ct);
+            var res = await hostSrv.HandleServerModeActionAsync(action, ct);
             _ = PollOnceAsync();
             return res;
         }
@@ -1008,7 +1089,12 @@ public sealed class StatsPoller : IDisposable
         try
         {
             var ifaces = Domain.LanAddressPolicy.GetLocalClusterInterfaces();
-            bool preferWired = (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+            var clusterCfg = cfg.Cluster ?? ClusterConfigDto.Default;
+            // Always prefer fastest wired Ethernet (Direct Ethernet > Wired Switch > Wi-Fi)
+            // unless the user explicitly pinned WifiLan mode.
+            bool wifiOnly = clusterCfg.TransportMode == ClusterTransportMode.WifiLan
+                || clusterCfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+            bool preferWired = !wifiOnly;
 
             string targetRaw = (cfg.LanHost?.Ip ?? "").Trim();
             if (!string.IsNullOrEmpty(targetRaw) && System.Net.IPAddress.TryParse(targetRaw, out var targetIp))
@@ -1030,7 +1116,18 @@ public sealed class StatsPoller : IDisposable
 
                 if (Domain.LanAddressPolicy.IsRfc1918Lan(targetIp))
                 {
-                    // Match RFC1918 subnet class ONLY (never report an APIPA 169.254.x.x NIC to an RFC1918 Server!).
+                    // First match the exact same /24 subnet as the Server PC (ifaces is already sorted
+                    // DirectEthernet > WiredEthernet > Wifi, fastest speed first).
+                    var tb = targetIp.GetAddressBytes();
+                    foreach (var iface in ifaces)
+                    {
+                        if (iface.IsLinkLocal) continue;
+                        if (wifiOnly && iface.LinkClass != ClusterLinkClass.Wifi) continue;
+                        var ab = iface.Address.GetAddressBytes();
+                        if (ab.Length == 4 && tb.Length == 4 && ab[0] == tb[0] && ab[1] == tb[1] && ab[2] == tb[2])
+                            return iface.Address.ToString();
+                    }
+                    // Otherwise pick fastest wired Ethernet NIC in RFC1918 space.
                     if (preferWired)
                     {
                         foreach (var iface in ifaces)
@@ -1053,6 +1150,11 @@ public sealed class StatsPoller : IDisposable
                 foreach (var iface in ifaces)
                 {
                     if (!iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
+                        return iface.Address.ToString();
+                }
+                foreach (var iface in ifaces)
+                {
+                    if (iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
                         return iface.Address.ToString();
                 }
             }
@@ -1326,19 +1428,66 @@ public sealed class StatsPoller : IDisposable
         return true;
     }
 
+    private void TeardownHostServer()
+    {
+        LanStatsServer? old;
+        lock (_hostServerLock)
+        {
+            old = Interlocked.Exchange(ref _hostServer, null);
+        }
+        if (old != null)
+        {
+            try { old.Dispose(); }
+            catch (Exception ex) { _log.Log("TeardownHostServer.Dispose", ex); }
+        }
+    }
+
+    private (List<(string Host, int Port)> Candidates, bool AllOpen) SelectPeersWithCircuitBreaker(
+        IReadOnlyList<string> candidates,
+        Func<string, int> portResolver)
+    {
+        var eligible = new List<(string Host, int Port)>();
+        var skipped = new List<(string Host, int Port, DateTimeOffset OpenUntilUtc)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in candidates)
+        {
+            string host = (raw ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(host)) continue;
+            int port = portResolver(host);
+            string dedupeKey = $"{host}:{port}";
+            if (!seen.Add(dedupeKey)) continue;
+
+            if (!_peerBreaker.IsOpen(host, port))
+            {
+                eligible.Add((host, port));
+            }
+            else
+            {
+                skipped.Add((host, port, _peerBreaker.GetOpenUntilUtc(host, port)));
+            }
+        }
+
+        if (eligible.Count > 0)
+            return (eligible, false);
+
+        // All candidates are currently open: allow fallback attempts ordered by earliest backoff expiry.
+        skipped.Sort(static (a, b) => a.OpenUntilUtc.CompareTo(b.OpenUntilUtc));
+        var fallback = new List<(string Host, int Port)>(skipped.Count);
+        foreach (var item in skipped)
+            fallback.Add((item.Host, item.Port));
+        return (fallback, true);
+    }
+
     public void ReloadOfloConfig()
     {
         _lastConfigLoadUtc = DateTime.MinValue;
+        _peerBreaker.ResetAll();
         RefreshRemoteConfigIfNeeded();
         var cfg = _ofloStore.Load();
         if (OfloConfigStore.UsesRemoteServerEngine(cfg))
         {
-            if (_hostServer != null)
-            {
-                var old = _hostServer;
-                _hostServer = null;
-                try { old.Dispose(); } catch { }
-            }
+            TeardownHostServer();
             _activeServerHost = "";
             _lastRemoteSnap = null;
             _lastRemoteSnapUtc = DateTime.MinValue;
@@ -1348,7 +1497,7 @@ public sealed class StatsPoller : IDisposable
         }
 
         bool isServerCoordinator = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
-        if (isServerCoordinator && _hostServer == null)
+        if (isServerCoordinator && Volatile.Read(ref _hostServer) == null)
         {
             PromoteToHostMode();
         }
@@ -1375,7 +1524,8 @@ public sealed class StatsPoller : IDisposable
 
     private void OnNetworkChanged(object? sender, EventArgs e)
     {
-        if (_cts.IsCancellationRequested) return;
+        if (_cts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+        _peerBreaker.ResetAll();
         _ = Task.Run(async () =>
         {
             try
@@ -1383,7 +1533,8 @@ public sealed class StatsPoller : IDisposable
                 await Task.Delay(500, _cts.Token);
                 await PollOnceAsync();
             }
-            catch { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+            catch (Exception ex) { _log.Log("OnNetworkChanged", ex); }
         });
     }
 
@@ -1394,18 +1545,35 @@ public sealed class StatsPoller : IDisposable
             if (_cachedPersistedContinuous.HasValue) return _cachedPersistedContinuous.Value;
             try
             {
-                if (File.Exists(PrefsPath))
+                if (AtomicFileStore.TryReadJsonDocumentWithRecovery(
+                        PrefsPath,
+                        out var doc,
+                        out bool recoveredFromBackup,
+                        out string? err)
+                    && doc != null)
                 {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(PrefsPath, Encoding.UTF8));
-                    if (doc.RootElement.TryGetProperty("continuousEnabled", out var ce)
-                        && (ce.ValueKind == JsonValueKind.True || ce.ValueKind == JsonValueKind.False))
+                    using (doc)
                     {
-                        _cachedPersistedContinuous = ce.GetBoolean();
-                        return _cachedPersistedContinuous.Value;
+                        if (recoveredFromBackup)
+                            StaticLog.Log("LoadPersistedContinuousMode", null, $"Recovered monitor-prefs.json from .bak ({PrefsPath})");
+
+                        if (doc.RootElement.TryGetProperty("continuousEnabled", out var ce)
+                            && (ce.ValueKind == JsonValueKind.True || ce.ValueKind == JsonValueKind.False))
+                        {
+                            _cachedPersistedContinuous = ce.GetBoolean();
+                            return _cachedPersistedContinuous.Value;
+                        }
                     }
                 }
+                else if (!string.IsNullOrWhiteSpace(err))
+                {
+                    StaticLog.Log("LoadPersistedContinuousMode", null, err);
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                StaticLog.Log("LoadPersistedContinuousMode", ex);
+            }
             _cachedPersistedContinuous = false;
             return false;
         }
@@ -1419,18 +1587,17 @@ public sealed class StatsPoller : IDisposable
             _cachedPersistedContinuous = enabled;
             try
             {
-                var dir = Path.GetDirectoryName(PrefsPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var json = JsonSerializer.Serialize(new
                 {
                     continuousEnabled = enabled,
                     updatedUtc = DateTimeOffset.UtcNow.ToString("o")
                 });
-                var tmp = PrefsPath + ".tmp";
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                File.Move(tmp, PrefsPath, overwrite: true);
+                AtomicFileStore.WriteTextAtomic(PrefsPath, json, AtomicFileStore.IsValidJson);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                StaticLog.Log("SavePersistedContinuousMode", ex);
+            }
         }
     }
 
@@ -1444,11 +1611,14 @@ public sealed class StatsPoller : IDisposable
         try
         {
             string existing = "";
-            if (File.Exists(ClientActiveModelPath))
+            if (AtomicFileStore.TryReadJsonDocumentWithRecovery(ClientActiveModelPath, out var doc, out _, out _)
+                && doc != null)
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(ClientActiveModelPath, Encoding.UTF8));
-                if (doc.RootElement.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String)
-                    existing = (d.GetString() ?? "").Trim();
+                using (doc)
+                {
+                    if (doc.RootElement.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String)
+                        existing = (d.GetString() ?? "").Trim();
+                }
             }
             _lastSyncedModelDigest = digest;
             if (string.Equals(existing, digest, StringComparison.Ordinal)) return;
@@ -1458,20 +1628,19 @@ public sealed class StatsPoller : IDisposable
                 ? activeTag
                 : (!string.IsNullOrWhiteSpace(ts.BaseModelTag) ? ts.BaseModelTag : "");
 
-            var dir = Path.GetDirectoryName(ClientActiveModelPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var payload = JsonSerializer.Serialize(new
             {
                 model = modelTag,
                 version = string.IsNullOrWhiteSpace(ts.ActiveVersion) ? "base" : ts.ActiveVersion,
                 digest,
                 syncedUtc = DateTimeOffset.UtcNow.ToString("o")
-            }, new JsonSerializerOptions { WriteIndented = true });
-            var tmp = ClientActiveModelPath + ".tmp";
-            File.WriteAllText(tmp, payload, new UTF8Encoding(false));
-            File.Move(tmp, ClientActiveModelPath, overwrite: true);
+            }, AtomicFileStore.IndentedJsonOptions);
+            AtomicFileStore.WriteTextAtomic(ClientActiveModelPath, payload, AtomicFileStore.IsValidJson);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            _log.Log("SyncActiveModelCache", ex);
+        }
     }
 
     internal static bool IsRouterHealthServerResponse(string? json)
@@ -1513,25 +1682,37 @@ public sealed class StatsPoller : IDisposable
 
     private void PromoteToHostMode()
     {
-        if (_hostServer != null) return;
-        try
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _hostServer) != null) return;
+        lock (_hostServerLock)
         {
-            var pairing = _pairingManager ?? new LanPairingManager(_ofloStore);
-            _pairingManager = pairing;
-            var srv = new LanStatsServer(
-                _localStore,
-                LanStatsServer.DefaultPort,
-                enableBackgroundServices: true,
-                lossHistoryOverride: null,
-                ofloConfigStore: _ofloStore,
-                pairingManager: pairing,
-                ollamaCatalog: _ollamaCatalog,
-                engineOrchestrator: _engineOrchestrator);
-            ApplyHostServicesToServer(srv);
-            srv.Start();
-            _hostServer = srv;
+            if (Volatile.Read(ref _disposed) != 0 || _hostServer != null) return;
+            LanStatsServer? srv = null;
+            try
+            {
+                var pairing = _pairingManager ?? new LanPairingManager(_ofloStore);
+                _pairingManager = pairing;
+                srv = new LanStatsServer(
+                    _localStore,
+                    LanStatsServer.DefaultPort,
+                    enableBackgroundServices: true,
+                    lossHistoryOverride: null,
+                    ofloConfigStore: _ofloStore,
+                    pairingManager: pairing,
+                    ollamaCatalog: _ollamaCatalog,
+                    engineOrchestrator: _engineOrchestrator);
+                ApplyHostServicesToServer(srv);
+                srv.Start();
+                Interlocked.Exchange(ref _hostServer, srv);
+            }
+            catch (Exception ex)
+            {
+                if (srv != null)
+                {
+                    try { srv.Dispose(); } catch { }
+                }
+                _log.Log("PromoteToHostMode", ex);
+            }
         }
-        catch { }
     }
 
     private async Task TryPromoteToHostModeAsync(CancellationToken ct)
@@ -1539,15 +1720,10 @@ public sealed class StatsPoller : IDisposable
         var cfg = _ofloStore.Load();
         if (OfloConfigStore.UsesRemoteServerEngine(cfg))
         {
-            if (_hostServer != null)
-            {
-                var old = _hostServer;
-                _hostServer = null;
-                try { old.Dispose(); } catch { }
-            }
+            TeardownHostServer();
             return;
         }
-        if (_hostServer != null) return;
+        if (Volatile.Read(ref _hostServer) != null) return;
         if (cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg))
         {
             PromoteToHostMode();
@@ -1618,9 +1794,9 @@ public sealed class StatsPoller : IDisposable
             ? remote.ConfigVersion
             : expectedMinVersion;
 
-        if (localIsNewer && local.Role == OfloRole.Client)
+        if (localIsNewer && OfloConfigStore.UsesRemoteServerEngine(local))
         {
-            // Push locally saved Client settings that were changed while Host was unreachable
+            // Push locally saved Client / Cluster Host settings that were changed while Server PC was unreachable
             _ = Task.Run(async () =>
             {
                 try
@@ -1629,6 +1805,20 @@ public sealed class StatsPoller : IDisposable
                         await _controlClient.SetRoutingModeAsync(local.Routing, hostIp, monitorPort, _remoteGatewayToken, ct).ConfigureAwait(false);
                     if (local.Training != null)
                         await _controlClient.ApplyTrainingConfigAsync(local.Training, hostIp, monitorPort, _remoteGatewayToken, ct).ConfigureAwait(false);
+                    if (local.Cluster?.Training != null)
+                    {
+                        var updatedRemote = await _controlClient.ApplyClusterTrainingConfigAsync(
+                            local.Cluster.Training, hostIp, monitorPort, _remoteGatewayToken, ct).ConfigureAwait(false);
+                        if (updatedRemote != null)
+                        {
+                            var latestLocal = _ofloStore.Load();
+                            var reconciled = OfloConfigStore.MergeRemoteHostConfig(latestLocal, updatedRemote);
+                            var (reconciledSaved, _) = _ofloStore.SaveConfig(reconciled, projectCompatFiles: true);
+                            if (updatedRemote.ConfigVersion > 0)
+                                _lastSyncedRemoteConfigVersion = updatedRemote.ConfigVersion;
+                            RemoteConfigSynced?.Invoke(reconciledSaved);
+                        }
+                    }
                 }
                 catch { }
             }, ct);
@@ -1660,6 +1850,7 @@ public sealed class StatsPoller : IDisposable
     {
         if (forceRefresh)
         {
+            _peerBreaker.ResetAll();
             Interlocked.Exchange(ref _syncForcePending, 1);
             _lastConfigLoadUtc = DateTime.MinValue;
             _lastLossSyncUtc = DateTime.MinValue;
@@ -1672,7 +1863,7 @@ public sealed class StatsPoller : IDisposable
             while (Volatile.Read(ref _pollInFlight) != 0 && !_cts.IsCancellationRequested)
             {
                 try { await Task.Delay(15, _cts.Token); }
-                catch { break; }
+                catch (OperationCanceledException) { break; }
             }
             return Latest;
         }
@@ -1728,9 +1919,10 @@ public sealed class StatsPoller : IDisposable
         await TryPromoteToHostModeAsync(_cts.Token);
 
         StatsSnapshot snap;
-        if (_hostServer != null)
+        var hostSrv = Volatile.Read(ref _hostServer);
+        if (hostSrv != null)
         {
-            snap = _hostServer.GetSnapshot();
+            snap = hostSrv.GetSnapshot();
             snap.SourceKind = SnapshotSourceKind.Local;
             _activeServerHost = "127.0.0.1";
         }
@@ -1783,8 +1975,21 @@ public sealed class StatsPoller : IDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await PollOnceAsync(); } catch { }
-            try { await Task.Delay(1000, ct); } catch { break; }
+            try
+            {
+                await PollOnceAsync();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _log.Log("PollLoop", ex);
+            }
+
+            try { await Task.Delay(1000, ct); }
+            catch (OperationCanceledException) { break; }
         }
     }
 
@@ -1793,7 +1998,7 @@ public sealed class StatsPoller : IDisposable
         var candidates = new List<string>();
         var cfg = _ofloStore.Load();
         bool usesRemote = OfloConfigStore.UsesRemoteServerEngine(cfg);
-        if (_hostServer != null)
+        if (Volatile.Read(ref _hostServer) != null)
         {
             candidates.Add("127.0.0.1");
         }
@@ -1810,22 +2015,46 @@ public sealed class StatsPoller : IDisposable
                 candidates.RemoveAll(h => string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
         }
 
-        foreach (var host in candidates)
+        var (planned, allOpen) = SelectPeersWithCircuitBreaker(candidates, _ => 11434);
+        foreach (var (host, port) in planned)
         {
+            bool isProbe = false;
+            if (!allOpen && !_peerBreaker.TryEnter(host, port, out isProbe))
+                continue;
+            bool outcomeRecorded = false;
             try
             {
-                using var resp = await _routerHttp.GetAsync($"http://{host}:11434/router/status", _cts.Token);
-                if (!resp.IsSuccessStatusCode) continue;
+                using var resp = await _routerHttp.GetAsync($"http://{host}:{port}/router/status", _cts.Token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    _peerBreaker.RecordFailure(host, port, (int)resp.StatusCode);
+                    outcomeRecorded = true;
+                    continue;
+                }
                 var json = await resp.Content.ReadAsStringAsync(_cts.Token);
                 var parsed = JsonSerializer.Deserialize<RouterStatusSnapshot>(json);
                 if (parsed != null && parsed.MaxSlots > 0)
                 {
+                    _peerBreaker.RecordSuccess(host, port);
+                    outcomeRecorded = true;
                     _activeServerHost = host;
                     return parsed;
                 }
             }
-            catch
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
             {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _peerBreaker.RecordFailure(host, port, null);
+                outcomeRecorded = true;
+                _log.Log("ProbeRouterStatus", ex, host);
+            }
+            finally
+            {
+                if (isProbe && !outcomeRecorded)
+                    _peerBreaker.ReleaseHalfOpenProbe(host, port);
             }
         }
         return null;
@@ -2020,32 +2249,45 @@ public sealed class StatsPoller : IDisposable
 
     private async Task<StatsSnapshot?> FetchRemoteStatsSnapshotAsync(string host, int monitorPort)
     {
+        var (snap, _) = await FetchRemoteStatsSnapshotWithStatusAsync(host, monitorPort).ConfigureAwait(false);
+        return snap;
+    }
+
+    private async Task<(StatsSnapshot? Snapshot, int StatusCode)> FetchRemoteStatsSnapshotWithStatusAsync(string host, int monitorPort)
+    {
         if (RemoteStatsFetcherOverride != null)
-            return await RemoteStatsFetcherOverride(host, monitorPort, _remoteGatewayToken, _cts.Token);
+        {
+            var custom = await RemoteStatsFetcherOverride(host, monitorPort, _remoteGatewayToken, _cts.Token).ConfigureAwait(false);
+            return (custom, custom != null ? 200 : 0);
+        }
 
         using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{host}:{monitorPort}/stats");
         if (!string.IsNullOrWhiteSpace(_remoteGatewayToken))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
-        using var resp = await _http.SendAsync(req, _cts.Token);
-        if (!resp.IsSuccessStatusCode) return null;
-        var json = await resp.Content.ReadAsStringAsync(_cts.Token);
-        var snap = JsonSerializer.Deserialize<StatsSnapshot>(json);
-        if (snap?.TrainingStatus != null)
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, _cts.Token).ConfigureAwait(false);
+        int statusCode = (int)resp.StatusCode;
+        if (!resp.IsSuccessStatusCode)
+            return (null, statusCode);
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: _cts.Token).ConfigureAwait(false);
+        var snap = JsonSerializer.Deserialize<StatsSnapshot>(doc.RootElement);
+        if (snap?.TrainingStatus != null
+            && doc.RootElement.TryGetProperty("trainingStatus", out var tsEl)
+            && tsEl.ValueKind == JsonValueKind.Object)
         {
             try
             {
-                using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("trainingStatus", out var tsEl)
-                    && tsEl.ValueKind == JsonValueKind.Object)
-                {
-                    var telemetry = ClusterTrainingTelemetryStore.TryParseFromJsonElement(tsEl);
-                    if (telemetry != null)
-                        ClusterTrainingTelemetryStore.Attach(snap.TrainingStatus, telemetry);
-                }
+                var telemetry = ClusterTrainingTelemetryStore.TryParseFromJsonElement(tsEl);
+                if (telemetry != null)
+                    ClusterTrainingTelemetryStore.Attach(snap.TrainingStatus, telemetry);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                _log.Log("FetchRemoteStats.Telemetry", ex, host);
+            }
         }
-        return snap;
+        return (snap, statusCode);
     }
 
     private async Task<StatsSnapshot> FetchFromHostOrFallbackAsync()
@@ -2076,7 +2318,10 @@ public sealed class StatsPoller : IDisposable
                 {
                     await NotifyHostContributionChangedAsync(ofloCfg, _cts.Token);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (!_cts.IsCancellationRequested) _log.Log("FetchFromHost.NotifyContribution", ex);
+                }
             }
             else if (contributeHost && secsSinceReport >= 2.0)
             {
@@ -2099,14 +2344,20 @@ public sealed class StatsPoller : IDisposable
                 return BuildDisconnectedClusterHostSnapshot(unpairedCfg, "Unpaired by Main Server PC");
             }
 
-            foreach (var candidateIp in candidateIps)
+            var (plannedCluster, allClusterOpen) = SelectPeersWithCircuitBreaker(candidateIps, ResolveMonitorPortForHost);
+            foreach (var (candidateIp, monitorPort) in plannedCluster)
             {
-                int monitorPort = ResolveMonitorPortForHost(candidateIp);
+                bool isProbe = false;
+                if (!allClusterOpen && !_peerBreaker.TryEnter(candidateIp, monitorPort, out isProbe))
+                    continue;
+                bool outcomeRecorded = false;
                 try
                 {
-                    var remote = await FetchRemoteStatsSnapshotAsync(candidateIp, monitorPort);
+                    var (remote, statusCode) = await FetchRemoteStatsSnapshotWithStatusAsync(candidateIp, monitorPort);
                     if (remote != null)
                     {
+                        _peerBreaker.RecordSuccess(candidateIp, monitorPort);
+                        outcomeRecorded = true;
                         _consecutiveRemoteFailures = 0;
                         _firstRemoteFailureUtc = DateTime.MinValue;
                         _lastRemoteHostIp = candidateIp;
@@ -2119,8 +2370,24 @@ public sealed class StatsPoller : IDisposable
                         TriggerBackgroundTelemetrySync(candidateIp);
                         return remote;
                     }
+                    _peerBreaker.RecordFailure(candidateIp, monitorPort, statusCode > 0 ? statusCode : null);
+                    outcomeRecorded = true;
                 }
-                catch { }
+                catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _peerBreaker.RecordFailure(candidateIp, monitorPort, null);
+                    outcomeRecorded = true;
+                    _log.Log("FetchFromHost.ClusterPeer", ex, $"{candidateIp}:{monitorPort}");
+                }
+                finally
+                {
+                    if (isProbe && !outcomeRecorded)
+                        _peerBreaker.ReleaseHalfOpenProbe(candidateIp, monitorPort);
+                }
             }
 
             if (_consecutiveRemoteFailures == 0)
@@ -2148,14 +2415,20 @@ public sealed class StatsPoller : IDisposable
                 return BuildDisconnectedClusterHostSnapshot(_ofloStore.Load(), "Unpaired by GPU Server");
             }
         }
-        foreach (var host in hosts)
+        var (plannedHosts, allHostsOpen) = SelectPeersWithCircuitBreaker(hosts, ResolveMonitorPortForHost);
+        foreach (var (host, monitorPort) in plannedHosts)
         {
+            bool isProbe = false;
+            if (!allHostsOpen && !_peerBreaker.TryEnter(host, monitorPort, out isProbe))
+                continue;
+            bool outcomeRecorded = false;
             try
             {
-                int monitorPort = ResolveMonitorPortForHost(host);
-                var remote = await FetchRemoteStatsSnapshotAsync(host, monitorPort);
+                var (remote, statusCode) = await FetchRemoteStatsSnapshotWithStatusAsync(host, monitorPort);
                 if (remote != null)
                 {
+                    _peerBreaker.RecordSuccess(host, monitorPort);
+                    outcomeRecorded = true;
                     _consecutiveRemoteFailures = 0;
                     _lastRemoteHostIp = host;
                     _activeServerHost = host;
@@ -2166,8 +2439,24 @@ public sealed class StatsPoller : IDisposable
                     TriggerBackgroundTelemetrySync(host);
                     return remote;
                 }
+                _peerBreaker.RecordFailure(host, monitorPort, statusCode > 0 ? statusCode : null);
+                outcomeRecorded = true;
             }
-            catch { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _peerBreaker.RecordFailure(host, monitorPort, null);
+                outcomeRecorded = true;
+                _log.Log("FetchFromHost.LanPeer", ex, $"{host}:{monitorPort}");
+            }
+            finally
+            {
+                if (isProbe && !outcomeRecorded)
+                    _peerBreaker.ReleaseHalfOpenProbe(host, monitorPort);
+            }
         }
 
         // Optional HTTPS cloud gateway fallback (when off-LAN)
@@ -2178,10 +2467,10 @@ public sealed class StatsPoller : IDisposable
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{_remoteGatewayUrl}/stats");
                 if (!string.IsNullOrWhiteSpace(_remoteGatewayToken))
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
-                using var resp = await _http.SendAsync(req);
+                using var resp = await _http.SendAsync(req, _cts.Token);
                 if (resp.IsSuccessStatusCode)
                 {
-                    var json = await resp.Content.ReadAsStringAsync();
+                    var json = await resp.Content.ReadAsStringAsync(_cts.Token);
                     var remote = JsonSerializer.Deserialize<StatsSnapshot>(json);
                     if (remote != null)
                     {
@@ -2194,7 +2483,11 @@ public sealed class StatsPoller : IDisposable
                     }
                 }
             }
-            catch { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                _log.Log("FetchFromHost.Gateway", ex);
+            }
         }
 
         _consecutiveRemoteFailures++;
@@ -2207,17 +2500,38 @@ public sealed class StatsPoller : IDisposable
         bool ollamaUp = false;
         string activeHost = hosts.Length > 0 ? hosts[0] : "127.0.0.1";
         var models = new List<OllamaModelInfo>();
-        foreach (var host in hosts)
+        var (plannedOllama, allOllamaOpen) = SelectPeersWithCircuitBreaker(hosts, _ => 11434);
+        foreach (var (host, port) in plannedOllama)
         {
+            bool isProbe = false;
+            if (!allOllamaOpen && !_peerBreaker.TryEnter(host, port, out isProbe))
+                continue;
+            bool outcomeRecorded = false;
             try
             {
-                var psJson = await _http.GetStringAsync($"http://{host}:11434/api/ps");
+                var psJson = await _http.GetStringAsync($"http://{host}:{port}/api/ps", _cts.Token);
+                _peerBreaker.RecordSuccess(host, port);
+                outcomeRecorded = true;
                 ollamaUp = true;
                 activeHost = host;
                 models = LanStatsServer.ParseOllamaPs(psJson);
                 break;
             }
-            catch { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _peerBreaker.RecordFailure(host, port, null);
+                outcomeRecorded = true;
+                _log.Log("FetchFromHost.OllamaFallback", ex, host);
+            }
+            finally
+            {
+                if (isProbe && !outcomeRecorded)
+                    _peerBreaker.ReleaseHalfOpenProbe(host, port);
+            }
         }
         _localStore.SampleTick(new GpuInfo());
         var fallback = _localStore.BuildSnapshot($"local-fallback ({activeHost})", activeHost, ollamaUp, new GpuInfo(), models);
@@ -2231,7 +2545,10 @@ public sealed class StatsPoller : IDisposable
         _ = Task.Run(async () =>
         {
             try { await SyncUnsentLocalTelemetryAsync(host); }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!_cts.IsCancellationRequested) _log.Log("TriggerBackgroundTelemetrySync", ex, host);
+            }
             finally { Interlocked.Exchange(ref _syncInFlight, 0); }
         });
     }
@@ -2263,25 +2580,34 @@ public sealed class StatsPoller : IDisposable
                 var line = TelemetryStore.StripUtf8Bom(lines[i]).Trim();
                 if (string.IsNullOrEmpty(line)) continue;
                 using var body = new StringContent(line, Encoding.UTF8, "application/json");
-                using var resp = await _syncHttp.PostAsync($"http://{host}:{monitorPort}/ingest/finish", body);
+                using var resp = await _syncHttp.PostAsync($"http://{host}:{monitorPort}/ingest/finish", body, _cts.Token);
                 if (!resp.IsSuccessStatusCode) return;
                 _syncedLineCount = i + 1;
             }
             _lastSyncedFileLen = len;
         }
-        catch { }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _log.Log("SyncUnsentLocalTelemetry", ex, host);
+        }
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
-        _cts.Cancel();
-        _hostServer?.Dispose();
-        if (_ownsControlClient) _controlClient.Dispose();
-        _http.Dispose();
-        _syncHttp.Dispose();
-        _routerHttp.Dispose();
-        _cts.Dispose();
+        try { _cts.Cancel(); } catch { }
+        TeardownHostServer();
+        if (_ownsControlClient)
+        {
+            try { _controlClient.Dispose(); } catch { }
+        }
+        try { _http.Dispose(); } catch { }
+        try { _syncHttp.Dispose(); } catch { }
+        try { _routerHttp.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 }

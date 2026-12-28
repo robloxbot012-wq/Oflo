@@ -23,7 +23,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -144,13 +143,34 @@ def os_replace_with_fallback(src: "str | Path", dst: "str | Path") -> None:
     final rename fails, the backup is renamed straight back so a mid-swap
     failure leaves the original in place rather than leaving ``dst`` missing.
     """
-    try:
-        os.replace(src, dst)
-        return
-    except OSError as exc:
-        if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) != 17:
-            raise
+    _WIN_TRANSIENT_ERRORS = (5, 32, 33)
+    _MAX_RETRIES = 7
+    last_exc: OSError | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_exc = exc
+            winerr = getattr(exc, "winerror", None)
+            if isinstance(exc, PermissionError) and winerr in _WIN_TRANSIENT_ERRORS:
+                if attempt < _MAX_RETRIES:
+                    import random
+                    import time
+
+                    # Jittered exponential backoff in [10ms, 80ms] to ride out
+                    # transient Windows AV / indexer / concurrent-reader locks.
+                    base = min(0.080, 0.010 * (1.4 ** attempt))
+                    delay = max(0.010, min(0.080, base * random.uniform(0.75, 1.0)))
+                    time.sleep(delay)
+                    continue
+                break
+            if not isinstance(exc, PermissionError) and winerr != 17:
+                raise
+            break
+    assert last_exc is not None
     import shutil
+    import tempfile
     dst = os.fspath(dst)
     if os.path.normcase(os.path.abspath(os.fspath(src))) == os.path.normcase(os.path.abspath(dst)):
         # Replacing a path with itself needs no swap at all; the rename-aside-
@@ -211,6 +231,7 @@ def _atomic_replace(path: "str | Path", write_fn) -> None:
     # atomic rename) and the replace writes through the link, not over it.
     real = Path(os.path.realpath(str(path)))
     real.parent.mkdir(parents=True, exist_ok=True)
+    import tempfile
     fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=".gfy-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -842,3 +863,20 @@ def resolve_cached(path: "Path | str") -> Path:
     """
     path_str = str(path)
     return _cached_realpath(path_str, _memo_cwd(path_str))
+
+
+def _is_file_node_label(label: "str | None", source_file: "str | None") -> bool:
+    """Whether *label* is a file node's label for *source_file* — the bare
+    basename, OR a directory-qualified suffix produced by disambiguation (#2032).
+
+    Lives in ``graphify.paths`` (pure-string helper with zero heavy deps) so
+    both ``graphify.build`` and ``graphify.ruby_resolution`` can share it
+    without dragging ``networkx`` into ``import graphify.extract``.
+    """
+    if not label or not source_file:
+        return False
+    sf = str(source_file).replace("\\", "/")
+    lbl = str(label)
+    if lbl == sf.rsplit("/", 1)[-1]:
+        return True
+    return "/" in lbl and (sf == lbl or sf.endswith("/" + lbl))

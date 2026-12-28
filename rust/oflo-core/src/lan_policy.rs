@@ -118,23 +118,28 @@ pub fn resolve_cluster_bind_ips(
     // and Router/Wi-Fi LAN NICs; ordering still honors `mode` & `preferred_nic_name`.
     let ifaces = get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name);
     let mut ordered = ifaces;
-    if mode == ClusterTransportMode::EthernetDirect {
-        ordered.sort_by(|a, b| {
-            let a_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(a.iface.address), a.iface.link_class);
-            let b_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(b.iface.address), b.iface.link_class);
-            b_direct
-                .cmp(&a_direct)
-                .then_with(|| b.iface.link_class.priority_rank().cmp(&a.iface.link_class.priority_rank()))
-                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
-                .then_with(|| a.iface.address.cmp(&b.iface.address))
-        });
-    } else if mode == ClusterTransportMode::WifiLan {
+    if mode == ClusterTransportMode::WifiLan {
         ordered.sort_by(|a, b| {
             let a_wifi = a.iface.link_class == LinkClass::Wifi && !a.is_link_local;
             let b_wifi = b.iface.link_class == LinkClass::Wifi && !b.is_link_local;
             b_wifi
                 .cmp(&a_wifi)
                 .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+                .then_with(|| a.iface.address.cmp(&b.iface.address))
+        });
+    } else {
+        // Always prioritize fastest wired Ethernet (Direct Ethernet > Switch Ethernet > Wi-Fi)
+        // in Auto, EthernetDirect, EthernetSwitch, and MixedLan modes.
+        ordered.sort_by(|a, b| {
+            let a_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(a.iface.address), a.iface.link_class);
+            let b_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(b.iface.address), b.iface.link_class);
+            b.iface
+                .link_class
+                .priority_rank()
+                .cmp(&a.iface.link_class.priority_rank())
+                .then_with(|| b_direct.cmp(&a_direct))
+                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+                .then_with(|| a.is_link_local.cmp(&b.is_link_local))
                 .then_with(|| a.iface.address.cmp(&b.iface.address))
         });
     }
@@ -848,22 +853,27 @@ pub fn get_local_cluster_interfaces(
         }
     });
 
-    if mode == ClusterTransportMode::EthernetDirect {
-        list.sort_by(|a, b| {
-            let a_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(a.iface.address), a.iface.link_class);
-            let b_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(b.iface.address), b.iface.link_class);
-            b_direct
-                .cmp(&a_direct)
-                .then_with(|| {
-                    b.iface
-                        .link_class
-                        .priority_rank()
-                        .cmp(&a.iface.link_class.priority_rank())
-                })
-                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
-                .then_with(|| a.iface.address.cmp(&b.iface.address))
-        });
-    }
+    // Always sort interfaces fastest-wired-first (`DirectEthernet > WiredEthernet > Wifi`,
+    // highest link speed first) in Auto, MixedLan, EthernetDirect, and EthernetSwitch modes.
+    list.sort_by(|a, b| {
+        if mode == ClusterTransportMode::WifiLan {
+            return b
+                .iface
+                .link_speed_mbps
+                .cmp(&a.iface.link_speed_mbps)
+                .then_with(|| a.iface.address.cmp(&b.iface.address));
+        }
+        let a_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(a.iface.address), a.iface.link_class);
+        let b_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(b.iface.address), b.iface.link_class);
+        b.iface
+            .link_class
+            .priority_rank()
+            .cmp(&a.iface.link_class.priority_rank())
+            .then_with(|| b_direct.cmp(&a_direct))
+            .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.iface.address.cmp(&b.iface.address))
+    });
 
     if let Some(pref) = preferred_nic.map(str::trim).filter(|s| !s.is_empty()) {
         let pref_l = pref.to_ascii_lowercase();

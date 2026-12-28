@@ -4,7 +4,9 @@ using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
@@ -17,6 +19,7 @@ public partial class LocalInferenceView : UserControl
     private StatsSnapshot _lastSnap = new();
     private string _lastActiveTasksFingerprint = "";
     private string _lastRecentJobsFingerprint = "";
+    private string _lastWorkerCardsFingerprint = "";
 
     public event Action<string, int>? StopJobRequested;
     public event Action? StopAllJobsRequested;
@@ -32,6 +35,7 @@ public partial class LocalInferenceView : UserControl
     {
         _lastActiveTasksFingerprint = "";
         _lastRecentJobsFingerprint = "";
+        _lastWorkerCardsFingerprint = "";
         Render(_lastSnap);
     }
 
@@ -52,11 +56,11 @@ public partial class LocalInferenceView : UserControl
         if (KpiGpuTitle != null)
         {
             KpiGpuTitle.Text = contribNodes.Count > 1
-                ? "CLUSTER GPU POOL"
+                ? "Cluster GPU Pool"
                 : (contribNodes.Count == 1
                    && string.Equals(contribNodes[0].Role, "server", StringComparison.OrdinalIgnoreCase)
                    && !contribNodes[0].IsLocalMachine
-                    ? "SERVER GPU"
+                    ? "Server GPU"
                     : "Host GPU");
         }
         SetText(KpiGpu, s.Gpu.Available ? $"{s.Gpu.UtilizationPct}%" : "—");
@@ -189,63 +193,283 @@ public partial class LocalInferenceView : UserControl
         return $"{node.MachineName} [{roleTag}] · {phaseTag}{linkPart} · GPU {node.UtilPct}% · VRAM {vram}{tps}";
     }
 
+    private static string FormatCleanRolePill(ContributingGpuNodeDto node)
+    {
+        if (!string.IsNullOrWhiteSpace(node.AssignedInferenceRole))
+        {
+            string raw = ClusterTelemetryFormatter.FormatInferenceRoleBadge(node.AssignedInferenceRole);
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                return raw.ToUpperInvariant() switch
+                {
+                    "MAIN" => "Main",
+                    "BACKBONE" => "Backbone",
+                    "DRAFT" => "Draft",
+                    "HELPER" => "Helper",
+                    "SOLO" => "Solo",
+                    _ => raw.Length > 1 ? char.ToUpperInvariant(raw[0]) + raw[1..].ToLowerInvariant() : raw
+                };
+            }
+        }
+
+        return (node.Role ?? "server").Trim().ToLowerInvariant() switch
+        {
+            "host" => "Host",
+            "node" => "Node",
+            _ => "Server"
+        };
+    }
+
+    private static string FormatCleanPhaseLabel(string? workerPhase)
+    {
+        if (string.IsNullOrWhiteSpace(workerPhase)) return "";
+        string raw = ClusterTelemetryFormatter.FormatWorkerPhase(workerPhase);
+        if (string.IsNullOrWhiteSpace(raw) || raw.Equals("STANDBY", StringComparison.OrdinalIgnoreCase)) return "Standby";
+        if (raw.Equals("IDLE", StringComparison.OrdinalIgnoreCase)) return "Idle";
+        if (raw.Equals("ACTIVE", StringComparison.OrdinalIgnoreCase) || raw.Equals("INFERRING", StringComparison.OrdinalIgnoreCase)) return "Active";
+        if (raw.Equals("TRAINING", StringComparison.OrdinalIgnoreCase)) return "Training";
+        if (raw.Equals("ERROR", StringComparison.OrdinalIgnoreCase)) return "Error";
+        return raw.Length > 1 ? char.ToUpperInvariant(raw[0]) + raw[1..].ToLowerInvariant() : raw;
+    }
+
+    private static string FormatCleanLinkLabel(ContributingGpuNodeDto node)
+    {
+        string raw = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        return raw
+            .Replace("ETH", "Eth", StringComparison.OrdinalIgnoreCase)
+            .Replace("WI-FI", "Wi-Fi", StringComparison.OrdinalIgnoreCase)
+            .Replace("WIFI", "Wi-Fi", StringComparison.OrdinalIgnoreCase)
+            .Replace("DIRECT", "Direct", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string CompactGpuDisplayName(string? gpuName)
+    {
+        if (string.IsNullOrWhiteSpace(gpuName)) return "GPU";
+        return gpuName.Trim()
+            .Replace("NVIDIA GeForce ", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("AMD Radeon ", "Radeon ", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void RenderInferenceWorkerCardsAndErrors(IReadOnlyList<ContributingGpuNodeDto> contribNodes, NetcodeTelemetryDto? cluster)
     {
         if (ClusterInferenceWorkerCards != null)
         {
-            ClusterInferenceWorkerCards.Children.Clear();
-            bool hasTelemetryNodes = contribNodes.Any(n =>
-                !string.IsNullOrWhiteSpace(n.WorkerPhase)
-                || !string.IsNullOrWhiteSpace(n.AssignedInferenceRole)
-                || !string.IsNullOrWhiteSpace(n.LinkClass)
-                || !string.IsNullOrWhiteSpace(n.WorkerError));
-            if (hasTelemetryNodes && contribNodes.Count > 0)
+            if (contribNodes.Count > 0)
             {
-                ClusterInferenceWorkerCards.Visibility = Visibility.Visible;
-                foreach (var n in contribNodes)
+                string fp = string.Join("|", contribNodes.Select(n =>
+                    $"{n.MachineName}:{n.Role}:{n.GpuName}:{n.UtilPct}:{n.VramUsedMb}:{n.VramTotalMb}:{n.Online}:{n.IsLocalMachine}:{n.WorkerPhase}:{n.AssignedInferenceRole}:{n.LinkClass}:{n.ThroughputMetric:0.0}:{n.WorkerError}"));
+                if (fp != _lastWorkerCardsFingerprint)
                 {
-                    bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
-                        || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
-                    var card = new Border
-                    {
-                        BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(8),
-                        Padding = new Thickness(8, 4, 8, 4),
-                        Margin = new Thickness(0, 0, 6, 4)
-                    };
-                    card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-                    card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+                    _lastWorkerCardsFingerprint = fp;
+                    ClusterInferenceWorkerCards.Children.Clear();
+                    ClusterInferenceWorkerCards.Columns = Math.Clamp(contribNodes.Count, 1, 4);
+                    ClusterInferenceWorkerCards.Visibility = Visibility.Visible;
 
-                    var stack = new StackPanel();
-                    var line = new TextBlock
+                    var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? FontFamily;
+                    foreach (var n in contribNodes)
                     {
-                        Text = FormatInferenceWorkerCardLine(n),
-                        FontFamily = (FontFamily)FindResource("MonoFontFamily"),
-                        FontSize = 9.5
-                    };
-                    line.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
-                    stack.Children.Add(line);
+                        bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
+                            || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                        double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
+                        bool vramTight = !isErr && vramPct >= 90.0;
 
-                    double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
-                    var bar = new ProgressBar
-                    {
-                        Minimum = 0,
-                        Maximum = 100,
-                        Value = vramPct,
-                        Height = 3,
-                        Margin = new Thickness(0, 2, 0, 0),
-                        BorderThickness = new Thickness(0)
-                    };
-                    bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
-                    bar.SetResourceReference(ProgressBar.ForegroundProperty, isErr ? "SignalDanger" : "SignalLocal");
-                    stack.Children.Add(bar);
+                        var card = new Border
+                        {
+                            BorderThickness = new Thickness(1),
+                            CornerRadius = new CornerRadius(12),
+                            Padding = new Thickness(14, 11, 14, 11),
+                            Margin = new Thickness(5, 0, 5, 6),
+                            SnapsToDevicePixels = true,
+                            ToolTip = string.IsNullOrWhiteSpace(n.WorkerError)
+                                ? FormatInferenceWorkerCardLine(n)
+                                : $"{FormatInferenceWorkerCardLine(n)}\nError: {n.WorkerError}"
+                        };
+                        card.SetResourceReference(Border.BackgroundProperty, isErr ? "TintDangerBg" : "SurfaceWindow");
+                        card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : "GlassCardBorder");
 
-                    card.Child = stack;
-                    ClusterInferenceWorkerCards.Children.Add(card);
+                        var root = new StackPanel();
+
+                        // Row 1: Status dot + Machine Name | Clean Borderless Role Chip
+                        var row1 = new Grid();
+                        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        var nameGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                        var statusDot = new Ellipse
+                        {
+                            Width = 6,
+                            Height = 6,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(0, 1, 7, 0)
+                        };
+                        statusDot.SetResourceReference(Shape.FillProperty, isErr ? "SignalDanger" : (n.Online ? "SignalLocal" : "TextTertiary"));
+                        nameGroup.Children.Add(statusDot);
+
+                        string machineLabel = string.IsNullOrWhiteSpace(n.MachineName) ? "GPU Node" : n.MachineName.Trim();
+                        var nameText = new TextBlock
+                        {
+                            Text = machineLabel,
+                            FontFamily = uiFont,
+                            FontSize = 13,
+                            FontWeight = FontWeights.SemiBold,
+                            TextTrimming = TextTrimming.CharacterEllipsis,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        nameText.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
+                        nameGroup.Children.Add(nameText);
+                        Grid.SetColumn(nameGroup, 0);
+                        row1.Children.Add(nameGroup);
+
+                        var roleChip = new Border
+                        {
+                            CornerRadius = new CornerRadius(6),
+                            Padding = new Thickness(7, 2, 7, 2),
+                            Margin = new Thickness(8, 0, 0, 0),
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        roleChip.SetResourceReference(Border.BackgroundProperty, n.IsLocalMachine && !isErr ? "TintLocalBg" : "SurfaceControl");
+                        var roleText = new TextBlock
+                        {
+                            Text = FormatCleanRolePill(n),
+                            FontFamily = uiFont,
+                            FontSize = 10.5,
+                            FontWeight = FontWeights.SemiBold
+                        };
+                        roleText.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "TextSecondary"));
+                        roleChip.Child = roleText;
+                        Grid.SetColumn(roleChip, 1);
+                        row1.Children.Add(roleChip);
+                        root.Children.Add(row1);
+
+                        // Row 2: GPU Name | Phase · Link
+                        var row2 = new Grid { Margin = new Thickness(0, 4, 0, 10) };
+                        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        var gpuText = new TextBlock
+                        {
+                            Text = CompactGpuDisplayName(n.GpuName),
+                            FontFamily = uiFont,
+                            FontSize = 11.5,
+                            FontWeight = FontWeights.Normal,
+                            TextTrimming = TextTrimming.CharacterEllipsis,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        gpuText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+                        Grid.SetColumn(gpuText, 0);
+                        row2.Children.Add(gpuText);
+
+                        var metaParts = new List<string>(2);
+                        string phaseLbl = FormatCleanPhaseLabel(n.WorkerPhase);
+                        if (!string.IsNullOrEmpty(phaseLbl)) metaParts.Add(phaseLbl);
+                        string linkLbl = FormatCleanLinkLabel(n);
+                        if (!string.IsNullOrEmpty(linkLbl)) metaParts.Add(linkLbl);
+                        if (metaParts.Count > 0)
+                        {
+                            var metaText = new TextBlock
+                            {
+                                Text = string.Join(" · ", metaParts),
+                                FontFamily = uiFont,
+                                FontSize = 10.5,
+                                FontWeight = FontWeights.Medium,
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Margin = new Thickness(8, 0, 0, 0)
+                            };
+                            metaText.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextTertiary");
+                            Grid.SetColumn(metaText, 1);
+                            row2.Children.Add(metaText);
+                        }
+                        root.Children.Add(row2);
+
+                        // Row 3: Sleek Rounded 5px VRAM Progress Bar (Grid-proportioned, zero jagged WPF ProgressBar)
+                        var barTrack = new Border
+                        {
+                            Height = 5,
+                            CornerRadius = new CornerRadius(2.5),
+                            ClipToBounds = true
+                        };
+                        barTrack.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+                        var barGrid = new Grid();
+                        double fillPct = Math.Clamp(vramPct, 0.0, 100.0);
+                        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(fillPct, 0.0001), GridUnitType.Star) });
+                        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(100.0 - fillPct, 0.0001), GridUnitType.Star) });
+                        if (fillPct > 0.2)
+                        {
+                            var barFill = new Border { CornerRadius = new CornerRadius(2.5) };
+                            barFill.SetResourceReference(Border.BackgroundProperty, isErr ? "SignalDanger" : (vramTight ? "SignalWarning" : "SignalLocal"));
+                            Grid.SetColumn(barFill, 0);
+                            barGrid.Children.Add(barFill);
+                        }
+                        barTrack.Child = barGrid;
+                        root.Children.Add(barTrack);
+
+                        // Row 4: Orthographic Telemetry Footer (GPU % + tok/s left | VRAM GB right)
+                        var row4 = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+                        row4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        row4.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        var utilPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                        var utilText = new TextBlock
+                        {
+                            Text = $"GPU {n.UtilPct}%",
+                            FontFamily = uiFont,
+                            FontSize = 11.5,
+                            FontWeight = FontWeights.SemiBold,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        Typography.SetNumeralAlignment(utilText, FontNumeralAlignment.Tabular);
+                        utilText.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
+                        utilPanel.Children.Add(utilText);
+
+                        if (n.ThroughputMetric > 0.05)
+                        {
+                            var tpsText = new TextBlock
+                            {
+                                Text = string.Create(CultureInfo.InvariantCulture, $" · {n.ThroughputMetric:0.0} tok/s"),
+                                FontFamily = uiFont,
+                                FontSize = 11.5,
+                                FontWeight = FontWeights.Medium,
+                                VerticalAlignment = VerticalAlignment.Center
+                            };
+                            Typography.SetNumeralAlignment(tpsText, FontNumeralAlignment.Tabular);
+                            tpsText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                            utilPanel.Children.Add(tpsText);
+                        }
+                        Grid.SetColumn(utilPanel, 0);
+                        row4.Children.Add(utilPanel);
+
+                        string vramLabel = n.VramTotalMb > 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"{n.VramUsedMb / 1024.0:0.0} / {n.VramTotalMb / 1024.0:0.0} GB")
+                            : "—";
+                        var vramText = new TextBlock
+                        {
+                            Text = vramLabel,
+                            FontFamily = uiFont,
+                            FontSize = 11.5,
+                            FontWeight = FontWeights.Medium,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(8, 0, 0, 0)
+                        };
+                        Typography.SetNumeralAlignment(vramText, FontNumeralAlignment.Tabular);
+                        vramText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+                        Grid.SetColumn(vramText, 1);
+                        row4.Children.Add(vramText);
+                        root.Children.Add(row4);
+
+                        card.Child = root;
+                        ClusterInferenceWorkerCards.Children.Add(card);
+                    }
+                }
+                else
+                {
+                    ClusterInferenceWorkerCards.Visibility = Visibility.Visible;
                 }
             }
             else
             {
+                _lastWorkerCardsFingerprint = "";
+                ClusterInferenceWorkerCards.Children.Clear();
                 ClusterInferenceWorkerCards.Visibility = Visibility.Collapsed;
             }
         }
@@ -257,7 +481,7 @@ public partial class LocalInferenceView : UserControl
                 !string.IsNullOrWhiteSpace(cluster?.DegradedReason) ? new[] { cluster!.DegradedReason! } : null);
             if (!string.IsNullOrEmpty(errBanner))
             {
-                SetText(ClusterInferenceErrorText, $"CLUSTER WORKER ERROR: {errBanner}");
+                SetText(ClusterInferenceErrorText, $"Cluster Worker Error: {errBanner}");
                 ClusterInferenceErrorBanner.Visibility = Visibility.Visible;
             }
             else
@@ -290,14 +514,15 @@ public partial class LocalInferenceView : UserControl
         if (meshActive && cluster != null)
         {
             bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
-            ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, degraded ? "SignalDanger" : "SignalLocal");
-            ClusterMeshHeadlineText.Text = degraded
-                ? $"LAN Cluster Mesh · Epoch {cluster.ClusterEpoch} · Degraded"
-                : $"LAN Cluster Mesh · Epoch {cluster.ClusterEpoch} · {cluster.Phase}";
-            ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
+            ClusterStatusDot.SetResourceReference(Shape.FillProperty, degraded ? "SignalDanger" : "SignalLocal");
+            ClusterMeshHeadlineText.Text = "LAN Cluster Mesh";
+            ClusterMeshSubtitleText.Text = degraded
+                ? $"Epoch {cluster.ClusterEpoch} · Degraded"
+                : $"Epoch {cluster.ClusterEpoch} · {cluster.Phase}";
             ClusterVerifyBadgeText.Text = string.IsNullOrWhiteSpace(cluster.VerifyBackend) ? "oflo-verifyd" : cluster.VerifyBackend;
-            string contribSuffix = hasContrib ? $" • {FormatContributingNodesSummary(contribNodes, s.Gpu)}" : "";
-            SetText(ClusterMeshMetricsText, FormatClusterTelemetrySummary(cluster) + contribSuffix);
+            ClusterVerifyBadgeText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
+            SetText(ClusterMeshMetricsText, FormatClusterTelemetrySummary(cluster));
+            ClusterMeshMetricsText.Visibility = Visibility.Visible;
 
             if (degraded)
             {
@@ -314,29 +539,57 @@ public partial class LocalInferenceView : UserControl
 
         if (hasContrib)
         {
-            ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
-            ClusterMeshHeadlineText.Text = contribNodes.Count > 1
-                ? $"Cluster Contributing GPU Pool · {contribNodes.Count} GPUs Pooled"
-                : (contribNodes[0].IsLocalMachine
-                    ? "Cluster GPU Pool · 1 Active GPU"
-                    : "Cluster Server GPU · Server + Nodes Only");
-            ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            long sumVramMb = contribNodes.Sum(n => Math.Max(0L, n.VramTotalMb));
+            var onlineNodes = contribNodes.Where(n => n.Online).ToList();
+            bool poolOnline = s.ServerOnline && onlineNodes.Count > 0;
+            bool anyErr = hasNodeErrors;
+            if (!poolOnline)
+            {
+                ClusterStatusDot.SetResourceReference(Shape.FillProperty, anyErr ? "SignalDanger" : "SignalWarning");
+                ClusterMeshHeadlineText.Text = contribNodes.Count > 1
+                    ? "Cluster Contributing GPU Pool"
+                    : "Cluster GPU Pool";
+                ClusterMeshSubtitleText.Text = !s.ServerOnline
+                    ? "Server Offline"
+                    : "0 GPUs Online";
+                ClusterVerifyBadgeText.Text = "Offline";
+                ClusterVerifyBadgeText.SetResourceReference(TextBlock.ForegroundProperty, anyErr ? "SignalDanger" : "SignalWarning");
+                SetText(ClusterMeshMetricsText, "");
+                ClusterMeshMetricsText.Visibility = Visibility.Collapsed;
+                ClusterMeshDegradedText.Text = "";
+                ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            ClusterStatusDot.SetResourceReference(Shape.FillProperty, anyErr ? "SignalDanger" : "SignalLocal");
+            ClusterMeshHeadlineText.Text = onlineNodes.Count > 1
+                ? "Cluster Contributing GPU Pool"
+                : (onlineNodes[0].IsLocalMachine
+                    ? "Cluster GPU Pool"
+                    : "Cluster Server GPU");
+            ClusterMeshSubtitleText.Text = onlineNodes.Count > 1
+                ? $"{onlineNodes.Count} GPUs Pooled"
+                : (onlineNodes[0].IsLocalMachine ? "1 Active GPU" : "Server + Nodes Only");
+            long sumVramMb = onlineNodes.Sum(n => Math.Max(0L, n.VramTotalMb));
             ClusterVerifyBadgeText.Text = sumVramMb > 0
                 ? string.Create(CultureInfo.InvariantCulture, $"{sumVramMb / 1024.0:0.0} GB VRAM")
-                : $"{contribNodes.Count} GPU";
-            SetText(ClusterMeshMetricsText, FormatContributingNodesSummary(contribNodes, s.Gpu));
+                : $"{onlineNodes.Count} GPU";
+            ClusterVerifyBadgeText.SetResourceReference(TextBlock.ForegroundProperty, anyErr ? "SignalDanger" : "SignalLocal");
+            SetText(ClusterMeshMetricsText, "");
+            ClusterMeshMetricsText.Visibility = Visibility.Collapsed;
             ClusterMeshDegradedText.Text = "";
             ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
             return;
         }
 
         // Unpaired / offline Cluster Host waiting for Main Server PC (zero local PC GPU leak)
-        ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-        ClusterMeshHeadlineText.Text = "Cluster Host · Waiting for Main Server";
-        ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-        ClusterVerifyBadgeText.Text = "OFFLINE";
-        SetText(ClusterMeshMetricsText, FormatContributingNodesSummary(contribNodes, s.Gpu));
+        ClusterStatusDot.SetResourceReference(Shape.FillProperty, "SignalWarning");
+        ClusterMeshHeadlineText.Text = "Cluster Host";
+        ClusterMeshSubtitleText.Text = "Waiting for Main Server";
+        ClusterVerifyBadgeText.Text = "Offline";
+        ClusterVerifyBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+        string offlineMsg = FormatContributingNodesSummary(contribNodes, s.Gpu);
+        SetText(ClusterMeshMetricsText, offlineMsg);
+        ClusterMeshMetricsText.Visibility = string.IsNullOrWhiteSpace(offlineMsg) ? Visibility.Collapsed : Visibility.Visible;
         ClusterMeshDegradedText.Text = "";
         ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
     }
@@ -366,7 +619,8 @@ public partial class LocalInferenceView : UserControl
         var jobs = s.ActiveJobs ?? new List<ActiveJob>();
         var ts = s.TrainingStatus;
         var trainState = (ts?.State ?? "idle").Trim().ToLowerInvariant();
-        bool isTraining = trainState == "running" || trainState == "evaluating";
+        bool isTraining = s.ServerOnline
+            && (s.PidAlive || s.ActiveLocked || (ts?.ClusterTrainingActive == true && (trainState == "running" || trainState == "evaluating")));
 
         int taskCount = jobs.Count + (isTraining ? 1 : 0);
         StopAllTasksBtn.Visibility = jobs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -382,7 +636,7 @@ public partial class LocalInferenceView : UserControl
             CurrentTasksBadge.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
 
-        string activeFp = $"{trainState}|{ts?.Stage}|{ts?.ElapsedSec}|{(isTraining ? s.Gpu.UtilizationPct : 0)}|" +
+        string activeFp = $"{trainState}|{ts?.Stage}|{ts?.ElapsedSec}|{s.MaxSlots}|{(isTraining ? s.Gpu.UtilizationPct : 0)}|" +
             string.Join(";", jobs.Select(j => $"{j.JobId}:{j.LiveTps:0.0}:{j.ElapsedSec}:{j.Summary}"));
         if (activeFp == _lastActiveTasksFingerprint && ActiveTasksPanel.Children.Count > 0) return;
         _lastActiveTasksFingerprint = activeFp;

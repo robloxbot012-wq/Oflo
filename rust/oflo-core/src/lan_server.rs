@@ -23,12 +23,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Local, NaiveDateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -301,6 +301,19 @@ impl LanServerState {
         }
 
         let container_active = self.cluster_supervisor.is_container_training_active();
+        let container_paused = self
+            .cluster_supervisor
+            .container_orchestrator
+            .is_paused();
+        if container_paused {
+            return TrainingLockState {
+                active_locked: false,
+                pid_alive: false,
+                live_pid: 0,
+                paused_for_query: true,
+                reason: "paused_for_query".to_string(),
+            };
+        }
         if live_pid == 0 && container_active {
             live_pid = std::process::id();
         }
@@ -508,7 +521,82 @@ pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
         .merge(cluster_router)
 }
 
-/// Starts the `axum` LAN server on `0.0.0.0:<port>` (pass `0` for an OS-assigned test port).
+/// Starts the `axum` LAN server across explicit private/loopback bind IPs.
+/// Returns `(bound_addrs, shutdown_tx, join_handle)`.
+pub async fn start_lan_server_on_ips(
+    state: Arc<LanServerState>,
+    bind_ips: &[IpAddr],
+    port: u16,
+) -> std::io::Result<(
+    Vec<SocketAddr>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let mut listeners = Vec::new();
+    let mut addrs = Vec::new();
+
+    for &ip in bind_ips {
+        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+            Ok(l) => {
+                addrs.push(l.local_addr()?);
+                listeners.push(l);
+            }
+            Err(_) if !lan_policy::is_loopback(ip) => {
+                // Non-fatal if a secondary LAN IP disappears transiently; loopback stays bound.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if listeners.is_empty() {
+        let l = tokio::net::TcpListener::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        ))
+        .await?;
+        addrs.push(l.local_addr()?);
+        listeners.push(l);
+    }
+
+    if let Some(first) = addrs.first() {
+        *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = first.port();
+    }
+
+    let router = build_lan_router(state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_driver = Arc::clone(&shutdown_notify);
+    tokio::spawn(async move {
+        let _ = rx.await;
+        notify_driver.notify_waiters();
+    });
+
+    let handle = tokio::spawn(async move {
+        let mut serve_handles = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            let app = router
+                .clone()
+                .into_make_service_with_connect_info::<SocketAddr>();
+            let notify = Arc::clone(&shutdown_notify);
+            serve_handles.push(tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        notify.notified().await;
+                    })
+                    .await;
+            }));
+        }
+        for h in serve_handles {
+            let _ = h.await;
+        }
+    });
+
+    Ok((addrs, tx, handle))
+}
+
+/// Starts the `axum` LAN server on explicit private LAN + loopback sockets resolved via
+/// [`lan_policy::resolve_cluster_bind_ips`] (never `0.0.0.0`, excluding Tailscale/public NICs).
+/// Passing `port == 0` binds an ephemeral loopback (`127.0.0.1:0`) listener for deterministic tests.
 /// Returns `(bound_addr, shutdown_tx, join_handle)`.
 pub async fn start_lan_server(
     state: Arc<LanServerState>,
@@ -518,20 +606,23 @@ pub async fn start_lan_server(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 )> {
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
-    let local_addr = listener.local_addr()?;
-    *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = local_addr.port();
-
-    let app = build_lan_router(state).into_make_service_with_connect_info::<SocketAddr>();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-    });
-    Ok((local_addr, tx, handle))
+    let bind_ips = if port == 0 {
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    } else {
+        let cfg = state.config_store.load();
+        lan_policy::resolve_cluster_bind_ips(
+            cfg.cluster.transport_mode,
+            cfg.cluster.preferred_nic_name.as_deref(),
+        )
+    };
+    let (addrs, tx, handle) = start_lan_server_on_ips(state, &bind_ips, port).await?;
+    let primary_addr = addrs
+        .iter()
+        .copied()
+        .find(|a| lan_policy::is_loopback(a.ip()))
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| std::io::Error::other("no LAN listener bound"))?;
+    Ok((primary_addr, tx, handle))
 }
 
 // ============================================================================
@@ -566,12 +657,11 @@ pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), Response> {
     Ok(())
 }
 
-pub fn check_strict_oflo_auth(
+fn verify_loopback_or_bearer(
     remote_ip: IpAddr,
     headers: &HeaderMap,
     expected_token: Option<&str>,
 ) -> Result<(), Response> {
-    check_lan_boundary(remote_ip)?;
     if lan_policy::is_loopback(remote_ip) {
         return Ok(());
     }
@@ -599,6 +689,15 @@ pub fn check_strict_oflo_auth(
             .into_response());
     }
     Ok(())
+}
+
+pub fn check_strict_oflo_auth(
+    remote_ip: IpAddr,
+    headers: &HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), Response> {
+    check_lan_boundary(remote_ip)?;
+    verify_loopback_or_bearer(remote_ip, headers, expected_token)
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -624,33 +723,15 @@ fn check_strict_oflo_or_cluster_auth(
     expected_token: Option<&str>,
 ) -> Result<(), Response> {
     check_lan_or_cluster_pairing_boundary(st, remote_ip)?;
-    if lan_policy::is_loopback(remote_ip) {
-        return Ok(());
-    }
-    let expected = expected_token.unwrap_or("").trim();
-    if expected.len() < 24 {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "host_token_not_configured" })),
-        )
-            .into_response());
-    }
-    let provided = extract_bearer_token(headers).unwrap_or_default();
-    if provided.is_empty() {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "bearer_token_required" })),
-        )
-            .into_response());
-    }
-    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
-        )
-            .into_response());
-    }
-    Ok(())
+    verify_loopback_or_bearer(remote_ip, headers, expected_token)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsResponseWithContributing<'a> {
+    #[serde(flatten)]
+    snapshot: &'a StatsSnapshot,
+    contributing_nodes: &'a [ContributingGpuNode],
 }
 
 async fn handle_stats(
@@ -663,28 +744,41 @@ async fn handle_stats(
         return resp;
     }
     let (snap, contributing_opt) = st.build_stats_snapshot_with_contributing();
-    if let Some(contributing) = contributing_opt {
-        if let Ok(mut val) = serde_json::to_value(&snap) {
-            if let Some(obj) = val.as_object_mut() {
-                if let Ok(nodes_val) = serde_json::to_value(&contributing) {
-                    obj.insert("contributingNodes".to_string(), nodes_val);
-                }
-            }
-            return Json(val).into_response();
-        }
+    if let Some(ref contributing) = contributing_opt {
+        return Json(StatsResponseWithContributing {
+            snapshot: &snap,
+            contributing_nodes: contributing,
+        })
+        .into_response();
     }
     Json(snap).into_response()
 }
 
 fn check_lan_or_cluster_pairing_boundary(st: &LanServerState, remote_ip: IpAddr) -> Result<(), Response> {
-    if check_lan_boundary(remote_ip).is_ok() {
+    let norm = lan_policy::normalize_ip(remote_ip);
+    // Fail-fast BEFORE touching config_store or enumerating NICs for Tailscale CGNAT and public IPs!
+    if lan_policy::is_tailscale_cgnat(norm) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response());
+    }
+    if lan_policy::is_trusted_lan_or_loopback(norm) {
         return Ok(());
+    }
+    if !lan_policy::is_rfc3927_link_local(norm) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response());
     }
     let cfg = st.config_store.load();
     if (cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled)
         && cfg.cluster.transport_mode.allows_wired_link_local()
         && st.cluster_supervisor.has_physical_wired_link_local_nic()
-        && lan_policy::is_trusted_cluster_lan_ip(remote_ip, crate::cluster::models::LinkClass::WiredEthernet)
+        && lan_policy::is_trusted_cluster_lan_ip(norm, crate::cluster::models::LinkClass::WiredEthernet)
     {
         return Ok(());
     }
@@ -1318,7 +1412,7 @@ async fn handle_train_start(
         return resp;
     }
     let lock = st.evaluate_training_lock_state();
-    if lock.pid_alive {
+    if lock.pid_alive || st.cluster_supervisor.is_container_training_active() {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Training already running", "pid": lock.live_pid })),
@@ -1354,11 +1448,12 @@ async fn handle_train_start(
         plan_req.container_engine = Some(true);
         return match st.cluster_supervisor.start_container_training(&plan_req).await {
             Ok(action) => {
-                let host_pid = std::process::id();
-                *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = host_pid;
+                // Do NOT write std::process::id() into launched_train_pid: evaluate_training_lock_state()
+                // already derives active state from cluster_supervisor.is_container_training_active(),
+                // and storing our own PID would permanently lock training as alive even after exit/stop.
                 Json(json!({
                     "ok": true,
-                    "pid": host_pid,
+                    "pid": 0,
                     "state": "running",
                     "containerEngine": true,
                     "message": action.message,
@@ -1480,6 +1575,11 @@ async fn handle_train_stop(
             .await;
         stopped_container = was_active;
         *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    } else {
+        let mut guard = st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == std::process::id() {
+            *guard = 0;
+        }
     }
 
     let lock = st.evaluate_training_lock_state();
@@ -1531,14 +1631,21 @@ async fn handle_train_pause_for_query(
     if let Ok(json) = serde_json::to_string_pretty(&pause) {
         let _ = write_atomic(&state_dir.join("pause-for-query.json"), &(json + "\n"));
     }
+    let container_active = st.cluster_supervisor.is_container_training_active();
     let lock = st.evaluate_training_lock_state();
-    if lock.pid_alive {
+    if container_active {
+        // ContainerTrainOrchestrator's host-side pause-for-query.json watcher coordinates
+        // pause + InferenceDrainGuard restore WITHOUT terminating the continuous run!
+        st.cluster_supervisor
+            .container_orchestrator
+            .notify_pause_file_changed();
+    } else if lock.pid_alive {
         let _ = write_atomic(&state_dir.join("stop-requested.flag"), &now_iso);
     }
     Json(json!({
         "ok": true,
-        "pausing": lock.pid_alive,
-        "pausedForQuery": !lock.pid_alive,
+        "pausing": lock.pid_alive || (container_active && !st.cluster_supervisor.container_orchestrator.is_paused()),
+        "pausedForQuery": st.cluster_supervisor.container_orchestrator.is_paused() || !lock.pid_alive,
         "activeLocked": lock.active_locked,
         "pidAlive": lock.pid_alive,
         "idleResumeSecs": idle_secs,
@@ -1583,6 +1690,18 @@ async fn handle_train_resume(
     let state_dir = st.effective_training_state_dir();
     let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
     let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
+    if st.cluster_supervisor.is_container_training_active() {
+        st.cluster_supervisor
+            .container_orchestrator
+            .notify_pause_file_changed();
+        return Json(json!({
+            "ok": true,
+            "resumed": true,
+            "containerEngine": true,
+            "state": st.cluster_supervisor.container_orchestrator.snapshot().state.as_str(),
+        }))
+        .into_response();
+    }
     handle_train_start(
         ConnectInfo(addr),
         headers,
@@ -1595,10 +1714,13 @@ async fn handle_train_resume(
 
 async fn handle_ingest_start(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     st.store.record_start(ev);
@@ -1607,10 +1729,13 @@ async fn handle_ingest_start(
 
 async fn handle_ingest_tick(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     st.store.record_tick(ev);
@@ -1619,10 +1744,13 @@ async fn handle_ingest_tick(
 
 async fn handle_ingest_finish(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     st.store.record_finish(ev, true);
@@ -1631,10 +1759,13 @@ async fn handle_ingest_finish(
 
 async fn handle_ingest_sample(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<LanServerState>>,
     body: String,
 ) -> Response {
-    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     if body.len() > MAX_SAMPLE_BODY_BYTES {
@@ -1689,28 +1820,8 @@ fn read_training_status(path: &PathBuf) -> TrainingStatus {
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return false;
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return false;
-    }
-    let mut exit_code: u32 = 0;
-    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
-    unsafe { CloseHandle(handle) };
-    ok != 0 && exit_code == STILL_ACTIVE as u32
-}
-
-#[cfg(not(windows))]
-pub fn is_process_alive(pid: u32) -> bool {
-    pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    crate::resilience::is_pid_alive(pid)
 }
 
 #[cfg(test)]
@@ -1741,7 +1852,10 @@ mod container_route_tests {
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
-        let cfg_store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg_store = Arc::new(OfloConfigStore::new(
+            &state_dir,
+            Some(tmp.path().to_path_buf()),
+        ));
         let mut cfg = cfg_store.load();
         cfg.training_dir = tmp.path().join("training").to_string_lossy().into_owned();
         cfg.cluster.training.container_engine = true;
@@ -1804,6 +1918,72 @@ mod container_route_tests {
         assert!(lan_state.cluster_supervisor.is_container_training_active());
         assert!(lan_state.evaluate_training_lock_state().active_locked);
 
+        // Pause-for-query must NOT write stop-requested.flag when continuous container training is active,
+        // and must release the training lock so live inference immediately reclaims the GPU!
+        let pause_val: Value = client
+            .post(format!("{base}/train/pause-for-query"))
+            .json(&json!({ "reason": "user_query_test", "idleResumeSecs": 60 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pause_val["ok"], true);
+        assert!(
+            !lan_state
+                .effective_training_state_dir()
+                .join("stop-requested.flag")
+                .exists(),
+            "pause-for-query must not kill continuous container run via stop-requested.flag"
+        );
+        let pause_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < pause_deadline {
+            if lan_state
+                .cluster_supervisor
+                .container_orchestrator
+                .is_paused()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(lan_state
+            .cluster_supervisor
+            .container_orchestrator
+            .is_paused());
+        let paused_lock = lan_state.evaluate_training_lock_state();
+        assert!(!paused_lock.active_locked);
+        assert!(paused_lock.paused_for_query);
+
+        // Resume clears pause-for-query.json and unpauses cleanly without 409 Conflict
+        let resume_val: Value = client
+            .post(format!("{base}/train/resume"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resume_val["ok"], true);
+        assert_eq!(resume_val["resumed"], true);
+        let resume_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < resume_deadline {
+            if !lan_state
+                .cluster_supervisor
+                .container_orchestrator
+                .is_paused()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!lan_state
+            .cluster_supervisor
+            .container_orchestrator
+            .is_paused());
+        assert!(lan_state.evaluate_training_lock_state().active_locked);
+
         let stop_val: Value = client
             .post(format!("{base}/train/stop"))
             .send()
@@ -1818,5 +1998,26 @@ mod container_route_tests {
 
         let _ = tx.send(());
         let _ = handle.await;
+    }
+
+    #[test]
+    fn boundary_fail_fast_rejects_tailscale_and_public_ips_and_allows_private_lan() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let st = LanServerState::new(
+            Arc::new(TelemetryStore::new(&state_dir, None)),
+            Arc::clone(&cfg_store),
+            Arc::new(LanPairingManager::new(Arc::clone(&cfg_store))),
+            Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store))),
+            Arc::new(ServerModeController::new(None, Some(state_dir))),
+        );
+
+        assert!(check_lan_or_cluster_pairing_boundary(&st, "127.0.0.1".parse().unwrap()).is_ok());
+        assert!(check_lan_or_cluster_pairing_boundary(&st, "192.168.1.50".parse().unwrap()).is_ok());
+        assert!(check_lan_or_cluster_pairing_boundary(&st, "100.64.12.34".parse().unwrap()).is_err());
+        assert!(check_lan_or_cluster_pairing_boundary(&st, "100.127.255.1".parse().unwrap()).is_err());
+        assert!(check_lan_or_cluster_pairing_boundary(&st, "8.8.8.8".parse().unwrap()).is_err());
     }
 }

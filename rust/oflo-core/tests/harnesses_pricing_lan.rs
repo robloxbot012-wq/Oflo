@@ -353,7 +353,10 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
 
     // 2. Pairing Manager unit checks: Tailscale 403, wrong PIN 5x revocation, rate limit 429
     let tmp = TempDir::new().unwrap();
-    let cfg_store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+    let cfg_store = Arc::new(OfloConfigStore::new(
+        tmp.path().join("state"),
+        Some(tmp.path().to_path_buf()),
+    ));
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
     let started = pairing.start_pairing(11434, 11435);
     assert_eq!(started.pin.len(), 6);
@@ -407,7 +410,10 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
     // Start pairing on host and claim via OfloControlClient into a separate Client store
     let pair_pin = pairing.start_pairing(11434, port).pin;
     let client_tmp = TempDir::new().unwrap();
-    let client_store = Arc::new(OfloConfigStore::new(client_tmp.path().join("state"), None));
+    let client_store = Arc::new(OfloConfigStore::new(
+        client_tmp.path().join("state"),
+        Some(client_tmp.path().to_path_buf()),
+    ));
     let authed_client = OfloControlClient::new(Some(Arc::clone(&client_store)));
     let claimed = authed_client
         .claim_pair("127.0.0.1", &pair_pin, Some("ClientLaptop"), port, true)
@@ -455,7 +461,11 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
         store,
         cfg_store,
         pairing,
-        OllamaCatalogService::new(Arc::new(OfloConfigStore::new(tmp.path().join("s2"), None))).into(),
+        OllamaCatalogService::new(Arc::new(OfloConfigStore::new(
+            tmp.path().join("s2"),
+            Some(tmp.path().to_path_buf()),
+        )))
+        .into(),
         Arc::new(ServerModeController::new(None, None)),
     );
     reaper_state.training_state_dir_override = Some(dead_dir.clone());

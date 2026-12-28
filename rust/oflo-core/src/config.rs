@@ -8,6 +8,7 @@ use crate::lan_policy;
 use crate::models::{
     ConfigSaveResult, EngineTargetMode, LanHostBinding, OfloConfig, OfloRole, OfloSecrets,
 };
+use crate::resilience::{self, CachedJsonFile};
 use chrono::Utc;
 use rand::RngCore;
 use serde_json::{Map, Value};
@@ -17,9 +18,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
-
-type CachedConfigEntry = (Option<SystemTime>, u64, OfloConfig);
 
 /// Single authoritative configuration store for Oflo (`oflo-config.json` + DPAPI `oflo-secrets.bin`).
 ///
@@ -34,7 +32,7 @@ type CachedConfigEntry = (Option<SystemTime>, u64, OfloConfig);
 /// - Client-safe remote merge (`merge_remote_host_config`) preserving Client-local settings.
 pub struct OfloConfigStore {
     gate: Mutex<()>,
-    config_cache: Mutex<Option<CachedConfigEntry>>,
+    config_cache: CachedJsonFile<OfloConfig>,
     state_dir: PathBuf,
     config_path: PathBuf,
     secrets_path: PathBuf,
@@ -48,7 +46,7 @@ impl OfloConfigStore {
         let secrets_path = state_dir.join("oflo-secrets.bin");
         Self {
             gate: Mutex::new(()),
-            config_cache: Mutex::new(None),
+            config_cache: CachedJsonFile::new(&config_path),
             state_dir,
             config_path,
             secrets_path,
@@ -172,25 +170,8 @@ impl OfloConfigStore {
     }
 
     fn load_unlocked(&self) -> Option<OfloConfig> {
-        let meta = fs::metadata(&self.config_path).ok()?;
-        let mtime = meta.modified().ok();
-        let len = meta.len();
-        {
-            let guard = self.config_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cm, cl, ref cfg)) = *guard {
-                if cm == mtime && cl == len {
-                    return Some(cfg.clone());
-                }
-            }
-        }
-        let raw = fs::read_to_string(&self.config_path).ok()?;
-        let cleaned = raw.trim_start_matches('\u{feff}');
-        let loaded: OfloConfig = serde_json::from_str(cleaned).ok()?;
-        let sanitized = Self::sanitize(loaded, None);
-        if let Ok(mut guard) = self.config_cache.lock() {
-            *guard = Some((mtime, len, sanitized.clone()));
-        }
-        Some(sanitized)
+        self.config_cache
+            .load_or_restore_with(|loaded| Self::sanitize(loaded, None))
     }
 
     fn bootstrap_default_config(&self) -> OfloConfig {
@@ -236,16 +217,7 @@ impl OfloConfigStore {
         candidate.updated_utc = Utc::now();
 
         fs::create_dir_all(&self.state_dir)?;
-        let json = serde_json::to_string_pretty(&candidate)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        write_atomic(&self.config_path, &(json + "\n"))?;
-        if let Ok(meta) = fs::metadata(&self.config_path) {
-            if let Ok(mut guard) = self.config_cache.lock() {
-                *guard = Some((meta.modified().ok(), meta.len(), candidate.clone()));
-            }
-        } else if let Ok(mut guard) = self.config_cache.lock() {
-            *guard = None;
-        }
+        self.config_cache.save_with_backup(&candidate)?;
 
         if project_compat_files {
             self.project_compatibility_files_unlocked(&candidate);
@@ -715,6 +687,34 @@ impl OfloConfigStore {
                     "includeContributingHost".to_string(),
                     Value::Bool(cfg.cluster.training.include_contributing_host),
                 );
+                ct_obj.insert(
+                    "continuous".to_string(),
+                    Value::Bool(cfg.cluster.training.continuous),
+                );
+                ct_obj.insert(
+                    "stepsPerRound".to_string(),
+                    Value::from(cfg.cluster.training.steps_per_round),
+                );
+                ct_obj.insert(
+                    "maxRounds".to_string(),
+                    Value::from(cfg.cluster.training.max_rounds),
+                );
+                ct_obj.insert(
+                    "maxConsecutiveRestarts".to_string(),
+                    Value::from(cfg.cluster.training.max_consecutive_restarts),
+                );
+                ct_obj.insert(
+                    "restartBackoffBaseMs".to_string(),
+                    Value::from(cfg.cluster.training.restart_backoff_base_ms),
+                );
+                ct_obj.insert(
+                    "restartBackoffMaxMs".to_string(),
+                    Value::from(cfg.cluster.training.restart_backoff_max_ms),
+                );
+                ct_obj.insert(
+                    "rollbackEvalTolerance".to_string(),
+                    Value::from(cfg.cluster.training.rollback_eval_tolerance),
+                );
                 obj.insert("clusterTraining".to_string(), Value::Object(ct_obj));
                 obj.insert("clusterNodeMode".to_string(), Value::String(node_mode_str));
                 obj.insert(
@@ -733,6 +733,8 @@ impl OfloConfigStore {
     fn sanitize(mut cfg: OfloConfig, prev: Option<&OfloConfig>) -> OfloConfig {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
+        cfg.army = cfg.army.sanitized();
+        cfg.tiered_offload = cfg.tiered_offload.sanitized();
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
         cfg.routing.safe_kv_percent = if cfg.routing.safe_kv_percent == 0 {
             80
@@ -836,6 +838,42 @@ impl OfloConfigStore {
         } else {
             cfg.cluster.training.outer_momentum =
                 cfg.cluster.training.outer_momentum.clamp(0.0, 0.999);
+        }
+        if cfg.cluster.training.steps_per_round == 0 {
+            cfg.cluster.training.steps_per_round = 20;
+        } else {
+            cfg.cluster.training.steps_per_round =
+                cfg.cluster.training.steps_per_round.clamp(1, 100_000);
+        }
+        if cfg.cluster.training.max_consecutive_restarts == 0 {
+            cfg.cluster.training.max_consecutive_restarts = 5;
+        } else {
+            cfg.cluster.training.max_consecutive_restarts =
+                cfg.cluster.training.max_consecutive_restarts.clamp(1, 100);
+        }
+        if cfg.cluster.training.restart_backoff_base_ms == 0 {
+            cfg.cluster.training.restart_backoff_base_ms = 2000;
+        } else {
+            cfg.cluster.training.restart_backoff_base_ms =
+                cfg.cluster.training.restart_backoff_base_ms.clamp(50, 300_000);
+        }
+        if cfg.cluster.training.restart_backoff_max_ms == 0 {
+            cfg.cluster.training.restart_backoff_max_ms = 30_000;
+        }
+        let base_ms = cfg.cluster.training.restart_backoff_base_ms;
+        cfg.cluster.training.restart_backoff_max_ms = cfg
+            .cluster
+            .training
+            .restart_backoff_max_ms
+            .max(base_ms)
+            .clamp(base_ms, 600_000);
+        if !cfg.cluster.training.rollback_eval_tolerance.is_finite()
+            || cfg.cluster.training.rollback_eval_tolerance < 0.0
+        {
+            cfg.cluster.training.rollback_eval_tolerance = 0.05;
+        } else {
+            cfg.cluster.training.rollback_eval_tolerance =
+                cfg.cluster.training.rollback_eval_tolerance.clamp(0.0, 2.0);
         }
 
         let allow_cluster_ll = allows_wired_link_local(&cfg);
@@ -1044,6 +1082,7 @@ pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> Oflo
     merged.active_model = remote.active_model.clone();
     merged.slots = remote.slots.clone();
     merged.training = remote.training.clone();
+    merged.cluster.training = remote.cluster.training.clone();
     merged.routing = remote.routing.clone();
     merged.config_version = local.config_version.max(remote.config_version);
     merged.connected_harnesses = local.connected_harnesses.clone();
@@ -1151,103 +1190,19 @@ fn write_json_atomic(path: &Path, val: &Value) -> io::Result<()> {
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!(
-        "{}.{}.{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("oflo"),
-        std::process::id(),
-        seq
-    ));
-    fs::write(&tmp, content.as_bytes())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    resilience::write_atomic_str_safe(path, content)
 }
 
-/// Public atomic file writer wrapping `write_atomic` with stringified errors for cross-crate callers.
+/// Public atomic file writer wrapping `resilience::write_atomic_str_safe` with stringified errors
+/// for cross-crate callers.
 pub fn write_atomic_file(path: &Path, contents: &str) -> Result<(), String> {
-    write_atomic(path, contents).map_err(|e| e.to_string())
+    resilience::write_atomic_str_safe(path, contents).map_err(|e| e.to_string())
 }
 
-/// Windows-safe cross-process advisory lockfile guard using `create_new(true)`.
-///
-/// - Backoffs briefly when contested by another hook/process.
-/// - Reaps stale lockfiles older than 15 seconds (e.g. crashed process).
-/// - Guarantees lockfile removal on normal return or panic via RAII `Drop`.
-/// - Fails open after bounded wait (~2s) so interactive hooks never deadlock.
+/// Windows-safe cross-process advisory lockfile guard delegating to
+/// [`crate::resilience::with_file_lock`] (PID-liveness-verified stale lock reaping).
 pub fn with_file_lock<T>(lock_path: &Path, f: impl FnOnce() -> T) -> T {
-    use std::io::Write;
-    use std::time::{Duration, Instant, SystemTime};
-
-    struct LockGuard<'a> {
-        path: &'a Path,
-        acquired: bool,
-    }
-    impl Drop for LockGuard<'_> {
-        fn drop(&mut self) {
-            if self.acquired {
-                let _ = fs::remove_file(self.path);
-            }
-        }
-    }
-
-    const STALE_LOCK_SECS: u64 = 15;
-    const MAX_WAIT_MS: u64 = 2000;
-
-    if let Some(parent) = lock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(MAX_WAIT_MS);
-    let mut backoff_ms: u64 = 5;
-    let mut acquired = false;
-
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(file, "pid={}", std::process::id());
-                acquired = true;
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let is_stale = fs::metadata(lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-                    .is_some_and(|age| age > Duration::from_secs(STALE_LOCK_SECS));
-                if is_stale {
-                    let _ = fs::remove_file(lock_path);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms + 5).min(40);
-            }
-            Err(_) => {
-                break;
-            }
-        }
-    }
-
-    let _guard = LockGuard {
-        path: lock_path,
-        acquired,
-    };
-    f()
+    resilience::with_file_lock(lock_path, f)
 }
 
 fn dedup_paths<const N: usize>(paths: [PathBuf; N]) -> Vec<PathBuf> {
@@ -1432,7 +1387,7 @@ mod cluster_config_tests {
         use crate::cluster::models::ClusterTrainSyncStrategy;
 
         let tmp = TempDir::new().unwrap();
-        let store = OfloConfigStore::new(tmp.path().join("state"), None);
+        let store = OfloConfigStore::new(tmp.path().join("state"), Some(tmp.path().to_path_buf()));
 
         // 1. Setting node_mode = Host syncs is_coordinator = false; Ethernet syncs EthernetDirect
         let mut cfg = OfloConfig::default();
@@ -1745,7 +1700,7 @@ mod cluster_config_tests {
         )
         .unwrap();
 
-        let store = OfloConfigStore::new(&state_dir, None);
+        let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
 
         // Legacy JSON missing new fields deserializes with containerEngine=true, trainerBackend="native"
         let legacy_json = r#"{"schemaVersion":2,"role":"Cluster","cluster":{"enabled":true,"training":{"enabled":true}}}"#;

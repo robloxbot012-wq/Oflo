@@ -32,6 +32,7 @@ from pathlib import Path
 import networkx as nx
 from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
+from .paths import _is_file_node_label
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
 from .validate import VALID_CONFIDENCES, validate_extraction
@@ -951,7 +952,12 @@ def _repair_extraction_field_types(extraction: dict) -> None:
         )
 
 
-def _norm_source_file(p: str | None, root: str | None = None) -> str | None:
+def _norm_source_file(
+    p: str | None,
+    root: str | None = None,
+    *,
+    _resolved_root: Path | None = None,
+) -> str | None:
     """Normalize path separators and relativize absolute paths.
 
     Converts backslashes to forward slashes (Windows compatibility) and, when
@@ -972,10 +978,31 @@ def _norm_source_file(p: str | None, root: str | None = None) -> str | None:
             # matching. Only the slow path resolves, so the common lexical match
             # stays filesystem-free.
             try:
-                p = Path(p).resolve().relative_to(Path(root).resolve()).as_posix()
+                rr = _resolved_root if _resolved_root is not None else Path(root).resolve()
+                p = Path(p).resolve().relative_to(rr).as_posix()
             except (ValueError, OSError):
                 pass
     return p
+
+
+def _make_norm_source_file(root: str | None):
+    """Return a per-call memoized ``_norm_source_file`` bound to ``root``."""
+    resolved_root: Path | None = None
+    if root:
+        try:
+            resolved_root = Path(root).resolve()
+        except OSError:
+            resolved_root = None
+    memo: dict[str | None, str | None] = {}
+
+    def _norm(p: str | None) -> str | None:
+        if p in memo:
+            return memo[p]
+        res = _norm_source_file(p, root, _resolved_root=resolved_root)
+        memo[p] = res
+        return res
+
+    return _norm
 
 
 def _abs_identity(p: str | None, root: str | None = None) -> str | None:
@@ -1001,7 +1028,12 @@ def _abs_identity(p: str | None, root: str | None = None) -> str | None:
         return pp.as_posix()
 
 
-def _prune_identity(p: str | None, root: str | None = None) -> str | None:
+def _prune_identity(
+    p: str | None,
+    root: str | None = None,
+    *,
+    _resolved_root: Path | None = None,
+) -> str | None:
     """Match corpus paths without resolving aliases *inside* the scan root.
 
     A scan-root symlink is an alternate spelling of the same corpus. A source
@@ -1013,7 +1045,7 @@ def _prune_identity(p: str | None, root: str | None = None) -> str | None:
     q = p.replace("\\", "/")
     path = Path(q)
     if root:
-        base = Path(root).resolve()
+        base = _resolved_root if _resolved_root is not None else Path(root).resolve()
         if not _is_abs(q):
             path = base / path
         else:
@@ -1036,18 +1068,19 @@ def _prune_identity(p: str | None, root: str | None = None) -> str | None:
     return os.path.normpath(str(path)).replace("\\", "/")
 
 
-def _is_file_node_label(label: "str | None", source_file: "str | None") -> bool:
-    """Whether *label* is a file node's label for *source_file* — the bare
-    basename, OR a directory-qualified suffix produced by the disambiguation pass
-    below (#2032). Used both to recognize file nodes when relabeling and by the
-    downstream file-node predicates (analyze/tree/serve)."""
-    if not label or not source_file:
-        return False
-    sf = str(source_file).replace("\\", "/")
-    lbl = str(label)
-    if lbl == sf.rsplit("/", 1)[-1]:
-        return True
-    return "/" in lbl and (sf == lbl or sf.endswith("/" + lbl))
+def _make_prune_identity(root: str | None):
+    """Return a per-call memoized ``_prune_identity`` with ``root`` resolved once."""
+    resolved_root: Path | None = Path(root).resolve() if root else None
+    memo: dict[str | None, str | None] = {}
+
+    def _ident(p: str | None) -> str | None:
+        if p in memo:
+            return memo[p]
+        res = _prune_identity(p, root, _resolved_root=resolved_root)
+        memo[p] = res
+        return res
+
+    return _ident
 
 
 def _file_node_label_index(file_nodes: list[tuple[str, str]]) -> dict[str, list[str]]:
@@ -1820,7 +1853,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         remain enabled.
     """
     _root = str(Path(root).resolve()) if root else None
-    # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
+    _norm_sf = _make_norm_source_file(_root)
     if "edges" not in extraction and "links" in extraction:
         extraction = dict(extraction, edges=extraction["links"])
 
@@ -2005,14 +2038,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 )
                 continue
             if "source_file" in node:
-                node["source_file"] = _norm_source_file(node["source_file"], _root)
+                node["source_file"] = _norm_sf(node["source_file"])
             # definition_file names a file inside the scanned tree exactly like
             # source_file (the #2990 decl/def merge stamps it from the impl's
             # source_file BEFORE this normalization runs), so it must be made
             # portable the same way - it used to ship absolute, leaking the
             # build host's layout into graph.json and MCP get_node (#3223).
             if "definition_file" in node:
-                node["definition_file"] = _norm_source_file(node["definition_file"], _root)
+                node["definition_file"] = _norm_sf(node["definition_file"])
         G.add_node(node["id"], **{k: v for k, v in node.items() if k != "id"})
     node_set = set(G.nodes())
 
@@ -2372,11 +2405,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 or ""
             )
         if "source_file" in attrs:
-            attrs["source_file"] = _norm_source_file(attrs["source_file"], _root)
+            attrs["source_file"] = _norm_sf(attrs["source_file"])
         if "also_seen" in attrs:
             for evidence in edge_evidence(attrs)[1:]:
                 if evidence.get("source_file"):
-                    evidence["source_file"] = _norm_source_file(evidence["source_file"], _root)
+                    evidence["source_file"] = _norm_sf(evidence["source_file"])
             _fold_also_seen(attrs, {})
         # Relation aliases are folded before validation, but a still-missing
         # relation has no trustworthy default. Other historically tolerated edge
@@ -2388,7 +2421,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         if attrs.get("definition_file"):
             # Same portability rule as source_file (#3223); heals a graph
             # written before the fix on its next rebuild.
-            attrs["definition_file"] = _norm_source_file(attrs["definition_file"], _root)
+            attrs["definition_file"] = _norm_sf(attrs["definition_file"])
         # Drop cross-language phantom edges — the same short names (render, parse,
         # time, ...) recur across language boundaries, so an unresolved target can
         # bind to a same-named node in another language. The extraction spec forbids
@@ -2611,7 +2644,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         kept_hyperedges = []
         for he in hyperedges:
             if isinstance(he, dict) and he.get("source_file"):
-                he["source_file"] = _norm_source_file(he["source_file"], _root)
+                he["source_file"] = _norm_sf(he["source_file"])
             # Validate members against the built node set (#1916): a hyperedge
             # member absent from the graph used to be copied into
             # G.graph["hyperedges"] verbatim and reach graph.json dangling,
@@ -2704,6 +2737,7 @@ def build(
         combined["input_tokens"] += ext.get("input_tokens", 0)
         combined["output_tokens"] += ext.get("output_tokens", 0)
     _root = str(Path(root).resolve()) if root else None
+    _norm_sf = _make_norm_source_file(_root)
     _dedup_collapsed = 0
     _dedup_remap: dict[str, str] = {}
     if dedup and combined["nodes"]:
@@ -2725,9 +2759,9 @@ def build(
                 # than false-flagging absolute paths from semantic subagents as
                 # different files.
                 if "source_file" in n:
-                    n["source_file"] = _norm_source_file(n["source_file"], _root)
+                    n["source_file"] = _norm_sf(n["source_file"])
                 if "definition_file" in n:
-                    n["definition_file"] = _norm_source_file(n["definition_file"], _root)
+                    n["definition_file"] = _norm_sf(n["definition_file"])
         _before_dedup = len(combined["nodes"])
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},
@@ -2949,11 +2983,12 @@ def _tier_replacement_sources(
 
     new_ast_sources: set[str] = set()
     new_sem_sources: set[str] = set()
+    _norm_sf = _make_norm_source_file(root)
 
     if explicit_ast_sources:
         for sf in explicit_ast_sources:
             new_ast_sources.add(sf)
-            norm = _norm_source_file(sf, root)
+            norm = _norm_sf(sf)
             if norm:
                 new_ast_sources.add(norm)
     else:
@@ -2967,7 +3002,7 @@ def _tier_replacement_sources(
                 if not sf or not _is_ast_tier(n):
                     continue
                 new_ast_sources.add(sf)
-                norm = _norm_source_file(sf, root)
+                norm = _norm_sf(sf)
                 if norm:
                     new_ast_sources.add(norm)
 
@@ -2981,7 +3016,7 @@ def _tier_replacement_sources(
             if not sf or _is_ast_tier(n):
                 continue
             new_sem_sources.add(sf)
-            norm = _norm_source_file(sf, root)
+            norm = _norm_sf(sf)
             if norm:
                 new_sem_sources.add(norm)
 
@@ -3047,6 +3082,7 @@ def merge_raw_extraction(
         str(Path(root).resolve()) if root is not None
         else _infer_merge_root(graph_path)
     )
+    _norm_eff = _make_norm_source_file(_eff_root)
 
     # Tier-scoped replace, mirroring build_merge (#2333/#2336, COEXIST, #3411): a
     # source re-extracted this run replaces only the tier(s) actually present
@@ -3063,13 +3099,14 @@ def merge_raw_extraction(
     # in both string and absolute-identity space (#2012) — as in build_merge.
     prune_set, prune_abs = _build_prune_sets(prune_sources, _eff_root, new_sources)
     _prune_root = _eff_root
+    _prune_id = _make_prune_identity(_prune_root)
 
     def _prune_hit(sf: "str | None") -> bool:
         if not sf:
             return False
         if sf in prune_set:
             return True
-        a = _prune_identity(sf, _prune_root)
+        a = _prune_id(sf)
         return bool(a) and a in prune_abs
 
     # #2446: when NONE of the prune entries match anything stored, the guessed
@@ -3088,6 +3125,7 @@ def merge_raw_extraction(
             _derived = _derive_prune_root(prune_sources or [], _stored_sfs)
             if _derived is not None and _derived != _prune_root:
                 _prune_root = _derived
+                _prune_id = _make_prune_identity(_prune_root)
                 prune_set, prune_abs = _build_prune_sets(
                     prune_sources, _prune_root, new_sources
                 )
@@ -3101,7 +3139,7 @@ def merge_raw_extraction(
         # null source_location), so an AST-only re-extract carries them.
         # Deletion pruning below stays tier-blind.
         own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
-        if sf in own or _norm_source_file(sf, _eff_root) in own:
+        if sf in own or _norm_eff(sf) in own:
             return True  # re-extracted this run — replaced by the new chunk
         if not sf:
             return False  # unowned — carry forward
@@ -3115,7 +3153,7 @@ def merge_raw_extraction(
             if isinstance(n, dict) and not _is_ast_tier(n):
                 sf = n.get("source_file")
                 if sf:
-                    canon = _norm_source_file(sf, _eff_root) or sf
+                    canon = _norm_eff(sf) or sf
                     prior_sem_counts[canon] = prior_sem_counts.get(canon, 0) + 1
 
         fresh_sem_counts: dict[str, int] = {}
@@ -3123,7 +3161,7 @@ def merge_raw_extraction(
             if isinstance(n, dict) and not _is_ast_tier(n):
                 sf = n.get("source_file")
                 if sf:
-                    canon = _norm_source_file(sf, _eff_root) or sf
+                    canon = _norm_eff(sf) or sf
                     fresh_sem_counts[canon] = fresh_sem_counts.get(canon, 0) + 1
 
         for canon_sf, fresh_count in fresh_sem_counts.items():
@@ -3228,6 +3266,7 @@ def build_merge(
     # nodes/edges. Falls back to AST node source_file only when no provenance is
     # provided.
     _replace_root = _eff_root
+    _norm_eff = _make_norm_source_file(_eff_root)
     new_ast_sources, new_sem_sources = _tier_replacement_sources(
         new_chunks, root=_replace_root, ast_sources=ast_sources
     )
@@ -3266,7 +3305,7 @@ def build_merge(
             if isinstance(n, dict) and not _is_ast_tier(n):
                 sf = n.get("source_file")
                 if sf:
-                    canon = _norm_source_file(sf, _replace_root) or sf
+                    canon = _norm_eff(sf) or sf
                     prior_sem_counts[canon] = prior_sem_counts.get(canon, 0) + 1
 
         fresh_sem_counts: dict[str, int] = {}
@@ -3275,7 +3314,7 @@ def build_merge(
                 if isinstance(n, dict) and not _is_ast_tier(n):
                     sf = n.get("source_file")
                     if sf:
-                        canon = _norm_source_file(sf, _replace_root) or sf
+                        canon = _norm_eff(sf) or sf
                         fresh_sem_counts[canon] = fresh_sem_counts.get(canon, 0) + 1
 
         for canon_sf, fresh_count in fresh_sem_counts.items():
@@ -3287,7 +3326,7 @@ def build_merge(
         def _kept(item: dict) -> bool:
             sf = item.get("source_file")
             own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
-            return sf not in own and _norm_source_file(sf, _replace_root) not in own
+            return sf not in own and _norm_eff(sf) not in own
         existing_nodes = [n for n in existing_nodes if _kept(n)]
         existing_edges = [e for e in existing_edges if _kept(e)]
         replaced_n = _disk_n - len(existing_nodes)
@@ -3313,6 +3352,7 @@ def build_merge(
     # both string and absolute-identity space so the third-form fallback below
     # can't resurrect the delete for a re-extracted file (#2012).
     _prune_root = _eff_root
+    _prune_id = _make_prune_identity(_prune_root)
     prune_set, prune_abs = _build_prune_sets(prune_sources, _prune_root, new_sources)
     _matched_prune_entries: set[str] = set()
 
@@ -3326,7 +3366,7 @@ def build_merge(
             return False
         hit = prune_set.get(sf)
         if hit is None:
-            a = _prune_identity(sf, _prune_root)
+            a = _prune_id(sf)
             if a:
                 hit = prune_abs.get(a)
         if hit is None:
@@ -3352,6 +3392,7 @@ def build_merge(
             _derived = _derive_prune_root(prune_sources or [], _stored_sfs)
             if _derived is not None and _derived != _prune_root:
                 _prune_root = _derived
+                _prune_id = _make_prune_identity(_prune_root)
                 prune_set, prune_abs = _build_prune_sets(
                     prune_sources, _prune_root, new_sources
                 )
@@ -3377,7 +3418,7 @@ def build_merge(
     if existing_hyperedges:
         carried = carried_hyperedges
         _new_hyperedge_keys = {
-            (he.get("id"), _norm_source_file(he.get("source_file"), _eff_root) or None)
+            (he.get("id"), _norm_eff(he.get("source_file")) or None)
             for chunk in new_chunks
             for he in (chunk.get("hyperedges") or [])
             if isinstance(he, dict) and he.get("id")
@@ -3386,7 +3427,7 @@ def build_merge(
             if not isinstance(he, dict):
                 continue
             sf = he.get("source_file")
-            norm = _norm_source_file(sf, _eff_root)
+            norm = _norm_eff(sf)
             # Hyperedges are semantic-tier: only a SEMANTIC re-extract of the
             # source replaces them. An AST-only re-extract cannot regenerate
             # hyperedges, so dropping them there would be data loss (#2336).
@@ -3653,7 +3694,7 @@ def build_merge(
             if not sf:
                 return True
             own = new_ast_sources if _is_ast_tier(n) else new_sem_sources
-            if sf in own or _norm_source_file(sf, _replace_root) in own:
+            if sf in own or _norm_eff(sf) in own:
                 return True  # replaced by this run's re-extract (same tier)
             return _prune_match(sf)  # deliberately pruned this run
 
@@ -3674,7 +3715,7 @@ def build_merge(
     # for to_json's lost-node check: LLM ids are not stable across re-extracts.
     # A source with an unverified shrink (#3203) stays guarded. Popped by to_json.
     def _replaced_on_purpose(sf: str) -> bool:
-        norm = _norm_source_file(sf, _replace_root) or sf
+        norm = _norm_eff(sf) or sf
         if norm in unverified_semantic_shrink:
             return False
         return sf in new_sem_sources or norm in new_sem_sources or _prune_match(sf)

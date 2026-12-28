@@ -107,6 +107,363 @@ function ConvertTo-HashtableDeep {
     return $InputObject
 }
 
+function Ensure-ServerModeNativeApi {
+    if (-not ('ServerModeNativeApi' -as [type])) {
+        $sig = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+
+public static class ServerModeNativeApi {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SYSTEM_TIMEOFDAY_INFORMATION {
+        public long BootTime;
+        public long CurrentTime;
+        public long TimeZoneBias;
+        public uint TimeZoneId;
+        public uint Reserved;
+        public ulong BootTimeBias;
+        public ulong SleepTimeBias;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID_AND_ATTRIBUTES {
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("ntdll.dll")]
+    public static extern int NtQuerySystemInformation(int SystemInformationClass, ref SYSTEM_TIMEOFDAY_INFORMATION info, int infoLength, out int returnLength);
+
+    [DllImport("ntdll.dll")]
+    public static extern int NtSetSystemInformation(int SystemInformationClass, IntPtr SystemInformation, int SystemInformationLength);
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("powrprof.dll")]
+    public static extern uint PowerGetActiveScheme(IntPtr UserRootPowerKey, out IntPtr ActivePolicyGuid);
+
+    [DllImport("powrprof.dll")]
+    public static extern uint PowerReadACValueIndex(IntPtr RootPowerKey, ref Guid SchemeGuid, ref Guid SubGroupOfPowerSettingsGuid, ref Guid PowerSettingGuid, out uint AcValueIndex);
+
+    [DllImport("powrprof.dll", CharSet = CharSet.Unicode)]
+    public static extern uint PowerReadFriendlyName(IntPtr RootPowerKey, ref Guid SchemeGuid, IntPtr SubGroupOfPowerSettingsGuid, IntPtr PowerSettingGuid, byte[] Buffer, ref uint BufferSize);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool LookupPrivilegeName(string lpSystemName, ref LUID lpLuid, StringBuilder lpName, ref uint cchName);
+
+    public static bool GetMemoryBytes(out ulong totalPhys, out ulong availPhys) {
+        MEMORYSTATUSEX st = new MEMORYSTATUSEX();
+        st.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (GlobalMemoryStatusEx(ref st)) {
+            totalPhys = st.ullTotalPhys;
+            availPhys = st.ullAvailPhys;
+            return true;
+        }
+        totalPhys = 0;
+        availPhys = 0;
+        return false;
+    }
+
+    public static long GetBootFileTimeUtc() {
+        SYSTEM_TIMEOFDAY_INFORMATION info = new SYSTEM_TIMEOFDAY_INFORMATION();
+        int retLen;
+        int status = NtQuerySystemInformation(3, ref info, Marshal.SizeOf(typeof(SYSTEM_TIMEOFDAY_INFORMATION)), out retLen);
+        if (status != 0) return 0;
+        return info.BootTime;
+    }
+
+    public static bool HasTokenPrivilege(string privilegeName) {
+        if (string.IsNullOrEmpty(privilegeName)) return false;
+        using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
+            uint len = 0;
+            GetTokenInformation(id.Token, 3, IntPtr.Zero, 0, out len);
+            if (len == 0) return false;
+            IntPtr buf = Marshal.AllocHGlobal((int)len);
+            try {
+                if (!GetTokenInformation(id.Token, 3, buf, len, out len)) return false;
+                uint count = (uint)Marshal.ReadInt32(buf);
+                IntPtr cur = new IntPtr(buf.ToInt64() + 4);
+                int structSize = Marshal.SizeOf(typeof(LUID_AND_ATTRIBUTES));
+                for (uint i = 0; i < count; i++) {
+                    LUID_AND_ATTRIBUTES la = (LUID_AND_ATTRIBUTES)Marshal.PtrToStructure(cur, typeof(LUID_AND_ATTRIBUTES));
+                    uint cch = 256;
+                    StringBuilder sb = new StringBuilder((int)cch);
+                    if (LookupPrivilegeName(null, ref la.Luid, sb, ref cch)) {
+                        if (string.Equals(sb.ToString(), privilegeName, StringComparison.OrdinalIgnoreCase)) {
+                            return true;
+                        }
+                    }
+                    cur = new IntPtr(cur.ToInt64() + structSize);
+                }
+                return false;
+            } finally {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+    }
+
+    public static Guid GetActivePowerSchemeGuid() {
+        IntPtr ptr;
+        if (PowerGetActiveScheme(IntPtr.Zero, out ptr) != 0 || ptr == IntPtr.Zero) return Guid.Empty;
+        try {
+            return (Guid)Marshal.PtrToStructure(ptr, typeof(Guid));
+        } finally {
+            LocalFree(ptr);
+        }
+    }
+
+    public static string GetPowerSchemeFriendlyName(Guid scheme) {
+        if (scheme == Guid.Empty) return "";
+        uint size = 0;
+        uint rc = PowerReadFriendlyName(IntPtr.Zero, ref scheme, IntPtr.Zero, IntPtr.Zero, null, ref size);
+        if ((rc != 0 && rc != 234) || size == 0) return "";
+        byte[] buf = new byte[size];
+        if (PowerReadFriendlyName(IntPtr.Zero, ref scheme, IntPtr.Zero, IntPtr.Zero, buf, ref size) != 0) return "";
+        return Encoding.Unicode.GetString(buf, 0, (int)size).TrimEnd('\0');
+    }
+
+    public static object ReadPowerAcIndex(Guid scheme, string subGuid, string settingGuid) {
+        if (scheme == Guid.Empty) return null;
+        Guid sg = new Guid(subGuid);
+        Guid pg = new Guid(settingGuid);
+        uint val;
+        if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sg, ref pg, out val) != 0) return null;
+        return (int)val;
+    }
+}
+'@
+        $loaded = $false
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sig))
+            } finally {
+                $sha.Dispose()
+            }
+            $hashHex = ([BitConverter]::ToString($hashBytes) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+            $cacheDir = Join-Path ([System.IO.Path]::GetTempPath()) 'jstack-server-mode-cache'
+            $dllPath = Join-Path $cacheDir "ServerModeNativeApi-$hashHex.dll"
+            if (Test-Path -LiteralPath $dllPath) {
+                [void][System.Reflection.Assembly]::LoadFrom($dllPath)
+                $loaded = ($null -ne ('ServerModeNativeApi' -as [type]))
+            }
+            if (-not $loaded) {
+                if (-not (Test-Path -LiteralPath $cacheDir)) {
+                    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+                }
+                $tmpDll = Join-Path $cacheDir ("ServerModeNativeApi-$hashHex.$PID.tmp.dll")
+                try {
+                    Add-Type -TypeDefinition $sig -Language CSharp -OutputAssembly $tmpDll -ErrorAction Stop
+                    if (-not (Test-Path -LiteralPath $dllPath)) {
+                        try { [System.IO.File]::Move($tmpDll, $dllPath) } catch {}
+                    }
+                    $loadTarget = if (Test-Path -LiteralPath $dllPath) { $dllPath } else { $tmpDll }
+                    [void][System.Reflection.Assembly]::LoadFrom($loadTarget)
+                    $loaded = ($null -ne ('ServerModeNativeApi' -as [type]))
+                } finally {
+                    if ((Test-Path -LiteralPath $tmpDll) -and (Test-Path -LiteralPath $dllPath)) {
+                        Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } catch {
+            $loaded = $false
+        }
+        if (-not $loaded -and -not ('ServerModeNativeApi' -as [type])) {
+            Add-Type -TypeDefinition $sig -Language CSharp -ErrorAction Stop
+        }
+    }
+}
+
+function Get-PhysicalMemorySnapshot {
+    param([int]$Decimals = 2)
+    try {
+        Ensure-ServerModeNativeApi
+        [uint64]$totalBytes = 0
+        [uint64]$availBytes = 0
+        if ([ServerModeNativeApi]::GetMemoryBytes([ref]$totalBytes, [ref]$availBytes)) {
+            $totalMb = [math]::Round(([double]$totalBytes) / 1048576.0, $Decimals)
+            $freeMb = [math]::Round(([double]$availBytes) / 1048576.0, $Decimals)
+            $usedMb = [math]::Round([math]::Max(0.0, $totalMb - $freeMb), $Decimals)
+            $usedPct = if ($totalMb -gt 0) { [math]::Round(($usedMb / $totalMb) * 100.0, 1) } else { 0.0 }
+            return [ordered]@{
+                totalMb = $totalMb
+                freeMb  = $freeMb
+                usedMb  = $usedMb
+                usedPct = $usedPct
+            }
+        }
+    } catch {}
+
+    # Fallback to CIM only if native API failed
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $totalMb = [math]::Round(([double]$os.TotalVisibleMemorySize) / 1024.0, $Decimals)
+    $freeMb = [math]::Round(([double]$os.FreePhysicalMemory) / 1024.0, $Decimals)
+    $usedMb = [math]::Round([math]::Max(0.0, $totalMb - $freeMb), $Decimals)
+    $usedPct = if ($totalMb -gt 0) { [math]::Round(($usedMb / $totalMb) * 100.0, 1) } else { 0.0 }
+    return [ordered]@{
+        totalMb = $totalMb
+        freeMb  = $freeMb
+        usedMb  = $usedMb
+        usedPct = $usedPct
+    }
+}
+
+function Test-CurrentTokenPrivilege {
+    param([Parameter(Mandatory = $true)][string]$PrivilegeName)
+    try {
+        Ensure-ServerModeNativeApi
+        return [bool][ServerModeNativeApi]::HasTokenPrivilege($PrivilegeName)
+    } catch {
+        try {
+            $privOut = (& whoami /priv 2>&1) -join "`n"
+            return ($privOut -match [regex]::Escape($PrivilegeName))
+        } catch {
+            return $false
+        }
+    }
+}
+
+function Get-ActivePowerSchemeSnapshot {
+    try {
+        Ensure-ServerModeNativeApi
+        $schemeGuid = [ServerModeNativeApi]::GetActivePowerSchemeGuid()
+        if ($schemeGuid -ne [Guid]::Empty) {
+            $name = [ServerModeNativeApi]::GetPowerSchemeFriendlyName($schemeGuid)
+            if ([string]::IsNullOrWhiteSpace($name)) { $name = 'Unknown' }
+            $subSleep = '238c9fa8-0aad-41ed-83f4-97be242c8f20'
+            $subPcie = '501a4d13-42af-4429-9fd1-a8218c268e20'
+            $subProc = '54533251-82be-4824-96c1-47b60b740d00'
+            return [ordered]@{
+                activeSchemeGuid = $schemeGuid.ToString().ToLowerInvariant()
+                activeSchemeName = $name
+                acSleepSec       = [ServerModeNativeApi]::ReadPowerAcIndex($schemeGuid, $subSleep, '29f6c1db-86da-48c5-9fdb-f2b67b1f44da')
+                acHibernateSec   = [ServerModeNativeApi]::ReadPowerAcIndex($schemeGuid, $subSleep, '9d7815a6-7ee4-497e-8888-515a05f02364')
+                acPcieAspm       = [ServerModeNativeApi]::ReadPowerAcIndex($schemeGuid, $subPcie, 'ee12f906-d277-404b-b6da-e5fa1a576df5')
+                acCpuMinCoresPct = [ServerModeNativeApi]::ReadPowerAcIndex($schemeGuid, $subProc, '0cc5b647-c1df-4637-891a-dec35c318583')
+                acCpuMinProcPct  = [ServerModeNativeApi]::ReadPowerAcIndex($schemeGuid, $subProc, '893dee8e-2bef-41e0-89c6-b55d0929964c')
+            }
+        }
+    } catch {}
+
+    # Fallback: single powercfg /query SCHEME_CURRENT parsed in memory
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = ((& powercfg /query SCHEME_CURRENT 2>&1) | ForEach-Object { [string]$_ }) -join "`n"
+        $scheme = Parse-PowerCfgActiveGuid -PowerCfgText $raw
+        $extractAc = {
+            param([string]$Text, [string]$SettingGuid)
+            $m = [regex]::Match($Text, "(?is)$([regex]::Escape($SettingGuid)).*?Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)")
+            if ($m.Success) { return [Convert]::ToInt32($m.Groups[1].Value, 16) }
+            return $null
+        }
+        return [ordered]@{
+            activeSchemeGuid = if ($scheme) { $scheme.Guid } else { $null }
+            activeSchemeName = if ($scheme -and -not [string]::IsNullOrWhiteSpace($scheme.Name)) { $scheme.Name } else { 'Unknown' }
+            acSleepSec       = & $extractAc $raw '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+            acHibernateSec   = & $extractAc $raw '9d7815a6-7ee4-497e-8888-515a05f02364'
+            acPcieAspm       = & $extractAc $raw 'ee12f906-d277-404b-b6da-e5fa1a576df5'
+            acCpuMinCoresPct = & $extractAc $raw '0cc5b647-c1df-4637-891a-dec35c318583'
+            acCpuMinProcPct  = & $extractAc $raw '893dee8e-2bef-41e0-89c6-b55d0929964c'
+        }
+    } catch {
+        return [ordered]@{
+            activeSchemeGuid = $null
+            activeSchemeName = 'Unknown'
+            acSleepSec       = $null
+            acHibernateSec   = $null
+            acPcieAspm       = $null
+            acCpuMinCoresPct = $null
+            acCpuMinProcPct  = $null
+        }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Get-KernelLiveCheck {
+    param([System.Collections.IDictionary]$Config)
+    $vbsStatus = $null
+    $secServices = @()
+    try {
+        $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace 'root\Microsoft\Windows\DeviceGuard' -ErrorAction Stop
+        if ($null -ne $dg) {
+            $vbsStatus = [int]$dg.VirtualizationBasedSecurityStatus
+            if ($dg.SecurityServicesRunning) { $secServices = @($dg.SecurityServicesRunning) }
+        }
+    } catch {}
+
+    $memComp = $null
+    $appPrefetch = $null
+    $appPreLaunch = $null
+    try {
+        $mm = Get-CimInstance -Namespace 'root\Microsoft\Windows\PS_MMAgent' -ClassName PS_MMAgent -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $mm) {
+            $memComp = [bool]$mm.MemoryCompression
+            $appPrefetch = [bool]$mm.ApplicationLaunchPrefetching
+            $appPreLaunch = [bool]$mm.ApplicationPreLaunch
+        }
+    } catch {
+        try {
+            if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) {
+                $mm = Get-MMAgent -ErrorAction Stop
+                $memComp = [bool]$mm.MemoryCompression
+                $appPrefetch = [bool]$mm.ApplicationLaunchPrefetching
+                $appPreLaunch = [bool]$mm.ApplicationPreLaunch
+            }
+        } catch {}
+    }
+
+    $hasLockPriv = Test-CurrentTokenPrivilege -PrivilegeName 'SeLockMemoryPrivilege'
+    $disableHyper = ($null -ne $Config -and $Config.Contains('disableHypervisorLaunch') -and [bool]$Config['disableHypervisorLaunch'])
+
+    return [ordered]@{
+        vbsStatus                    = $vbsStatus
+        hvciRunning                  = ($secServices -contains 2)
+        disableHypervisorLaunch      = $disableHyper
+        memoryCompression            = $memComp
+        applicationLaunchPrefetching = $appPrefetch
+        applicationPreLaunch         = $appPreLaunch
+        hasLockMemoryPrivilege       = $hasLockPriv
+    }
+}
+
 function Write-AtomicJson {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -119,26 +476,132 @@ function Write-AtomicJson {
     }
     $json = ($Object | ConvertTo-Json -Depth $Depth) + "`n"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $bytes = $utf8NoBom.GetBytes($json)
     $tmpPath = "$Path.$PID.$([Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
-    [System.IO.File]::WriteAllText($tmpPath, $json, $utf8NoBom)
-    if (Test-Path -LiteralPath $Path) {
+    $bakPath = "$Path.bak"
+
+    try {
+        $fs = New-Object System.IO.FileStream(
+            $tmpPath,
+            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None,
+            4096,
+            [System.IO.FileOptions]::WriteThrough
+        )
         try {
-            [System.IO.File]::Replace($tmpPath, $Path, $null)
-        } catch {
-            Move-Item -LiteralPath $tmpPath -Destination $Path -Force
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
         }
-    } else {
-        Move-Item -LiteralPath $tmpPath -Destination $Path -Force
+
+        $targetExists = Test-Path -LiteralPath $Path
+        $existingValid = $false
+        if ($targetExists) {
+            try {
+                $existingRaw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+                if (-not [string]::IsNullOrWhiteSpace($existingRaw)) {
+                    $null = $existingRaw | ConvertFrom-Json
+                    $existingValid = $true
+                }
+            } catch {
+                $existingValid = $false
+            }
+        }
+
+        $retryDelaysMs = @(50, 100, 150)
+        $replaced = $false
+        $lastErr = $null
+        for ($attempt = 0; $attempt -lt $retryDelaysMs.Count; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $Path) {
+                    $backupTarget = if ($existingValid) { $bakPath } else { $null }
+                    [System.IO.File]::Replace($tmpPath, $Path, $backupTarget, $true)
+                } else {
+                    [System.IO.File]::Move($tmpPath, $Path)
+                }
+                $replaced = $true
+                break
+            } catch {
+                $lastErr = $_
+                if ($attempt -lt ($retryDelaysMs.Count - 1)) {
+                    Start-Sleep -Milliseconds $retryDelaysMs[$attempt]
+                }
+            }
+        }
+
+        if (-not $replaced) {
+            try {
+                Move-Item -LiteralPath $tmpPath -Destination $Path -Force -ErrorAction Stop
+            } catch {
+                if ($null -ne $lastErr) { throw $lastErr }
+                throw
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
 function Read-JsonHashtable {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
-    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-    $obj = $raw | ConvertFrom-Json
-    return ConvertTo-HashtableDeep $obj
+    $bakPath = "$Path.bak"
+    if (Test-Path -LiteralPath $Path) {
+        $primaryFailed = $false
+        try {
+            $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $obj = $raw | ConvertFrom-Json
+                if ($null -ne $obj) {
+                    return ConvertTo-HashtableDeep $obj
+                }
+            }
+            $primaryFailed = $true
+        } catch {
+            $primaryFailed = $true
+        }
+
+        if ($primaryFailed) {
+            # Quarantine corrupt or truncated primary JSON (retain at most 3 quarantine files)
+            try {
+                $stamp = [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                $corruptPath = "$Path.corrupt.$stamp.json"
+                try {
+                    [System.IO.File]::Move($Path, $corruptPath)
+                } catch {
+                    Copy-Item -LiteralPath $Path -Destination $corruptPath -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+                }
+                $parentDir = Split-Path -Parent $Path
+                $leafName = Split-Path -Leaf $Path
+                if ($parentDir -and (Test-Path -LiteralPath $parentDir)) {
+                    $quarantined = @(Get-ChildItem -LiteralPath $parentDir -Filter "$leafName.corrupt.*.json" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
+                    if ($quarantined.Count -gt 3) {
+                        for ($q = 3; $q -lt $quarantined.Count; $q++) {
+                            Remove-Item -LiteralPath $quarantined[$q].FullName -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    # Fall back cleanly to validated .bak if available
+    if (Test-Path -LiteralPath $bakPath) {
+        try {
+            $bakRaw = [System.IO.File]::ReadAllText($bakPath, [System.Text.Encoding]::UTF8)
+            if (-not [string]::IsNullOrWhiteSpace($bakRaw)) {
+                $bakObj = $bakRaw | ConvertFrom-Json
+                if ($null -ne $bakObj) {
+                    return ConvertTo-HashtableDeep $bakObj
+                }
+            }
+        } catch {}
+    }
+    return $null
 }
 
 function Get-FileSha256Hex {
@@ -147,6 +610,13 @@ function Get-FileSha256Hex {
 }
 
 function Get-CurrentBootIdUtc {
+    try {
+        Ensure-ServerModeNativeApi
+        $ft = [ServerModeNativeApi]::GetBootFileTimeUtc()
+        if ($ft -gt 0) {
+            return [DateTime]::FromFileTimeUtc($ft).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }
+    } catch {}
     try {
         $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
         return $os.LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -421,19 +891,19 @@ function Import-ServerModeConfig {
     )
     $cfg = Get-DefaultServerModeConfig
     $resolvedPath = $null
-    $candidates = @()
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
     if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
-        $candidates += $ConfigPath
+        $candidates.Add($ConfigPath)
     }
     if (-not [string]::IsNullOrWhiteSpace($env:SERVER_MODE_CONFIG)) {
-        $candidates += $env:SERVER_MODE_CONFIG
+        $candidates.Add($env:SERVER_MODE_CONFIG)
     }
     if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) {
-        $candidates += (Join-Path $ScriptRoot 'server-mode.json')
-        $candidates += (Join-Path $ScriptRoot 'server-mode.local.json')
+        $candidates.Add((Join-Path $ScriptRoot 'server-mode.json'))
+        $candidates.Add((Join-Path $ScriptRoot 'server-mode.local.json'))
     }
-    $candidates += 'C:\ProgramData\LocalAideServerMode\config\server-mode.json'
-    $candidates += 'C:\ProgramData\LocalAideServerMode\config\server-mode.local.json'
+    $candidates.Add('C:\ProgramData\LocalAideServerMode\config\server-mode.json')
+    $candidates.Add('C:\ProgramData\LocalAideServerMode\config\server-mode.local.json')
 
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) {
@@ -516,35 +986,35 @@ function Import-ServerModeConfig {
         }
 
         if ($user.Contains('defenderExcludePaths') -and $null -ne $user['defenderExcludePaths']) {
-            $validPaths = @()
+            $validPaths = New-Object 'System.Collections.Generic.List[string]'
             foreach ($p in @($user['defenderExcludePaths'])) {
                 if (-not (Test-ValidDefenderPath ([string]$p))) {
                     throw "Rejected unsafe Defender exclusion path '$p' (no wildcards, root drives, or Windows dir)."
                 }
-                $validPaths += [string]$p
+                $validPaths.Add([string]$p)
             }
-            $cfg['defenderExcludePaths'] = $validPaths
+            $cfg['defenderExcludePaths'] = @($validPaths.ToArray())
         }
 
         if ($user.Contains('defenderExcludeProcesses') -and $null -ne $user['defenderExcludeProcesses']) {
-            $validProcs = @()
+            $validProcs = New-Object 'System.Collections.Generic.List[string]'
             foreach ($p in @($user['defenderExcludeProcesses'])) {
                 if (-not (Test-ValidDefenderProcess ([string]$p))) {
                     throw "Rejected unsafe Defender exclusion process '$p' (generic interpreters and wildcards forbidden)."
                 }
-                $validProcs += [string]$p
+                $validProcs.Add([string]$p)
             }
-            $cfg['defenderExcludeProcesses'] = $validProcs
+            $cfg['defenderExcludeProcesses'] = @($validProcs.ToArray())
         }
 
         if ($user.Contains('firewallPorts') -and $null -ne $user['firewallPorts']) {
-            $ports = @()
+            $ports = New-Object 'System.Collections.Generic.List[int]'
             foreach ($pt in @($user['firewallPorts'])) {
                 $num = [int]$pt
                 if ($num -lt 1 -or $num -gt 65535) { throw "Invalid firewall port $pt." }
-                $ports += $num
+                $ports.Add($num)
             }
-            $cfg['firewallPorts'] = $ports
+            $cfg['firewallPorts'] = @($ports.ToArray())
         }
 
         if ($user.Contains('inference') -and $user['inference'] -is [System.Collections.IDictionary]) {
@@ -563,12 +1033,12 @@ function Get-OfloConfigPath {
     if (-not [string]::IsNullOrWhiteSpace($OfloConfigPath)) {
         return $OfloConfigPath
     }
-    $candidates = @()
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
     if (-not [string]::IsNullOrWhiteSpace($env:LOCAL_AIDE_STATE_DIR)) {
-        $candidates += (Join-Path $env:LOCAL_AIDE_STATE_DIR 'oflo-config.json')
+        $candidates.Add((Join-Path $env:LOCAL_AIDE_STATE_DIR 'oflo-config.json'))
     }
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $candidates += (Join-Path $env:USERPROFILE 'local-aide\state\oflo-config.json')
+        $candidates.Add((Join-Path $env:USERPROFILE 'local-aide\state\oflo-config.json'))
     }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) {
@@ -954,6 +1424,46 @@ function Write-BaselineSnapshot {
 
 # --- Single-Writer Lock ---
 
+function Test-ServerModeLockStale {
+    param($LockInfo)
+    if ($null -eq $LockInfo -or -not ($LockInfo -is [System.Collections.IDictionary])) { return $true }
+    if (-not $LockInfo.Contains('pid') -or $null -eq $LockInfo['pid']) { return $true }
+    $lockPid = 0
+    if (-not [int]::TryParse([string]$LockInfo['pid'], [ref]$lockPid) -or $lockPid -le 0) { return $true }
+
+    $proc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { return $true }
+    try {
+        if ($LockInfo.Contains('processStartUtc') -and -not [string]::IsNullOrWhiteSpace([string]$LockInfo['processStartUtc'])) {
+            $recordedUtc = [DateTimeOffset]::Parse([string]$LockInfo['processStartUtc'], [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+            $actualUtc = $proc.StartTime.ToUniversalTime()
+            if ([math]::Abs(($actualUtc - $recordedUtc).TotalSeconds) -gt 2.0) {
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        # If process exited or start time cannot be inspected, treat lock as stale only if exited
+        try { return [bool]$proc.HasExited } catch { return $false }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Test-ServerModeLockActive {
+    param([Parameter(Mandatory = $true)][string]$StateDir)
+    $inProgPath = Join-Path $StateDir 'operation-in-progress.json'
+    if (-not (Test-Path -LiteralPath $inProgPath)) { return $false }
+    try {
+        $raw = [System.IO.File]::ReadAllText($inProgPath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+        $info = ConvertTo-HashtableDeep ($raw | ConvertFrom-Json)
+        return (-not (Test-ServerModeLockStale -LockInfo $info))
+    } catch {
+        return $false
+    }
+}
+
 function Enter-ServerModeLock {
     param(
         [Parameter(Mandatory = $true)][string]$StateDir,
@@ -980,21 +1490,31 @@ function Enter-ServerModeLock {
         throw "Timed out waiting for Server Mode lock ($MutexName)."
     }
 
-    # Clear stale in-progress marker if owner PID died
+    # Reclaim corrupt or stale in-progress marker (verifying both PID liveness and process start time)
     $inProgPath = Join-Path $StateDir 'operation-in-progress.json'
     if (Test-Path -LiteralPath $inProgPath) {
-        $prev = Read-JsonHashtable -Path $inProgPath
-        if ($prev -and $prev.Contains('pid')) {
-            $ownerAlive = $null -ne (Get-Process -Id ([int]$prev['pid']) -ErrorAction SilentlyContinue)
-            if (-not $ownerAlive) {
-                Remove-Item -LiteralPath $inProgPath -Force -ErrorAction SilentlyContinue
-            }
+        $prev = $null
+        try {
+            $prev = Read-JsonHashtable -Path $inProgPath
+        } catch {
+            $prev = $null
+        }
+        if ($null -eq $prev -or (Test-ServerModeLockStale -LockInfo $prev)) {
+            Remove-Item -LiteralPath $inProgPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "$inProgPath.bak" -Force -ErrorAction SilentlyContinue
         }
     }
 
+    $selfStartUtc = (Get-Date).ToUniversalTime().ToString('o')
+    $selfProc = Get-Process -Id $PID -ErrorAction SilentlyContinue
+    if ($null -ne $selfProc) {
+        try { $selfStartUtc = $selfProc.StartTime.ToUniversalTime().ToString('o') } catch {} finally { $selfProc.Dispose() }
+    }
+
     Write-AtomicJson -Path $inProgPath -Object ([ordered]@{
-        pid        = $PID
-        startedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        pid             = $PID
+        processStartUtc = $selfStartUtc
+        startedUtc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     })
 
     return [pscustomobject]@{
@@ -1009,6 +1529,9 @@ function Exit-ServerModeLock {
     try {
         if ($LockHandle.InProgPath -and (Test-Path -LiteralPath $LockHandle.InProgPath)) {
             Remove-Item -LiteralPath $LockHandle.InProgPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($LockHandle.InProgPath -and (Test-Path -LiteralPath "$($LockHandle.InProgPath).bak")) {
+            Remove-Item -LiteralPath "$($LockHandle.InProgPath).bak" -Force -ErrorAction SilentlyContinue
         }
     } catch {}
     try {
@@ -1037,6 +1560,16 @@ function Parse-NvidiaSmiVramUsedMb {
 }
 
 function Get-ActivePowerPlanName {
+    try {
+        Ensure-ServerModeNativeApi
+        $schemeGuid = [ServerModeNativeApi]::GetActivePowerSchemeGuid()
+        if ($schemeGuid -ne [Guid]::Empty) {
+            $friendly = [ServerModeNativeApi]::GetPowerSchemeFriendlyName($schemeGuid)
+            if (-not [string]::IsNullOrWhiteSpace($friendly)) { return [string]$friendly }
+            return $schemeGuid.ToString().ToLowerInvariant()
+        }
+    } catch {}
+
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -1100,11 +1633,10 @@ function Get-SystemMetricsSnapshot {
     $ramFreeMb = 0.0
     $ramUsedMb = 0.0
     try {
-        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-        $ramTotalMb = [math]::Round(([double]$os.TotalVisibleMemorySize) / 1024.0, 2)
-        $freeRaw = [math]::Round(([double]$os.FreePhysicalMemory) / 1024.0, 2)
-        $ramFreeMb = $freeRaw
-        $ramUsedMb = [math]::Round([math]::Max(0.0, $ramTotalMb - $ramFreeMb), 2)
+        $mem = Get-PhysicalMemorySnapshot -Decimals 2
+        $ramTotalMb = [double]$mem['totalMb']
+        $ramFreeMb = [double]$mem['freeMb']
+        $ramUsedMb = [double]$mem['usedMb']
     } catch {}
 
     $cpuPct = 0.0
@@ -1390,8 +1922,8 @@ function Invoke-ClusterApplianceProcessSweep {
     $plan = Get-ClusterApplianceSweepPlan -Config $Config -Processes $Processes -GpuVramByPid $effectiveVramMap -SelfPid $SelfPid
     $targets = @($plan['targets'])
     $skipped = @($plan['skippedProtected'])
-    $warnings = @()
-    $errors = @()
+    $warningsList = New-Object 'System.Collections.Generic.List[string]'
+    $errorsList = New-Object 'System.Collections.Generic.List[string]'
 
     if ($DryRun) {
         return [ordered]@{
@@ -1407,18 +1939,17 @@ function Invoke-ClusterApplianceProcessSweep {
             estimatedVramReclaimMb = [double]$plan['estimatedVramReclaimMb']
             estimatedReclaimedMb   = [double]$plan['estimatedReclaimedMb']
             actualRamReclaimedMb   = 0.0
-            warnings               = $warnings
-            errors                 = $errors
+            warnings               = @($warningsList.ToArray())
+            errors                 = @($errorsList.ToArray())
             sweptAtUtc             = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         }
     }
 
-    $killedList = New-Object System.Collections.ArrayList
+    $killedList = New-Object 'System.Collections.Generic.List[object]'
     $ramBeforeMb = $null
     if ($null -eq $Processes -and $targets.Count -gt 0) {
         try {
-            $osB = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-            $ramBeforeMb = [math]::Round(([double]$osB.FreePhysicalMemory) / 1024.0, 2)
+            $ramBeforeMb = [double](Get-PhysicalMemorySnapshot -Decimals 2)['freeMb']
         } catch {}
     }
 
@@ -1427,9 +1958,9 @@ function Invoke-ClusterApplianceProcessSweep {
         $tName = [string]$t['name']
         try {
             Stop-Process -Id $tPid -Force -ErrorAction Stop
-            [void]$killedList.Add($t)
+            $killedList.Add($t)
         } catch {
-            $warnings += "Could not stop $tName (PID $tPid): $_"
+            $warningsList.Add("Could not stop $tName (PID $tPid): $_")
         }
     }
 
@@ -1437,13 +1968,12 @@ function Invoke-ClusterApplianceProcessSweep {
     if ($null -ne $ramBeforeMb -and $killedList.Count -gt 0) {
         Start-Sleep -Milliseconds 500
         try {
-            $osA = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-            $ramAfterMb = [math]::Round(([double]$osA.FreePhysicalMemory) / 1024.0, 2)
+            $ramAfterMb = [double](Get-PhysicalMemorySnapshot -Decimals 2)['freeMb']
             $actualReclaimedMb = [math]::Round([math]::Max(0.0, $ramAfterMb - $ramBeforeMb), 2)
         } catch {}
     }
 
-    $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($killedList.Count -gt 0) { 'Applied' } else { 'Clean' }
+    $status = if ($errorsList.Count -gt 0) { 'Failed' } elseif ($killedList.Count -gt 0) { 'Applied' } else { 'Clean' }
     return [ordered]@{
         status                 = $status
         dryRun                 = $false
@@ -1457,8 +1987,8 @@ function Invoke-ClusterApplianceProcessSweep {
         estimatedVramReclaimMb = [double]$plan['estimatedVramReclaimMb']
         estimatedReclaimedMb   = [double]$plan['estimatedReclaimedMb']
         actualRamReclaimedMb   = $actualReclaimedMb
-        warnings               = $warnings
-        errors                 = $errors
+        warnings               = @($warningsList.ToArray())
+        errors                 = @($errorsList.ToArray())
         sweptAtUtc             = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
 }
@@ -1562,7 +2092,8 @@ function Resolve-ReconciledState {
     param(
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$State,
         [Parameter(Mandatory = $true)][string]$CurrentBootIdUtc,
-        [System.Collections.IDictionary]$KernelLiveCheck
+        [System.Collections.IDictionary]$KernelLiveCheck,
+        [bool]$HasActiveLock = $false
     )
     $copy = ConvertTo-HashtableDeep $State
     $phase = [string]$copy['phase']
@@ -1581,7 +2112,7 @@ function Resolve-ReconciledState {
         }
     }
 
-    # Reboot-safety invariant: after ANY reboot, runtime-only Server Mode cleanly resets to NormalDesktop/desktop.
+    # Reboot-safety invariant: after ANY reboot, runtime-only Server Mode (or stranded transition) cleanly resets to NormalDesktop/desktop.
     if ($bootChanged -and $phase -eq 'NormalDesktop_RebootPending') {
         $copy['phase'] = 'NormalDesktop'
         $copy['enabled'] = $false
@@ -1596,7 +2127,7 @@ function Resolve-ReconciledState {
         $copy['servicesSuspendedCount'] = 0
         $copy['autoReconciledReboot'] = $true
         $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    } elseif ($bootChanged -and ($isEnabled -or $phase -in @('ServerModeLow', 'ServerModeMedium', 'ServerModeAggressive', 'ServerModeSafe', 'ServerModeDedicatedAI_Active', 'ServerModeDedicatedAI_RebootPending'))) {
+    } elseif ($bootChanged -and ($isEnabled -or $phase -in @('Applying', 'Restoring', 'ServerModeLow', 'ServerModeMedium', 'ServerModeAggressive', 'ServerModeSafe', 'ServerModeDedicatedAI_Active', 'ServerModeDedicatedAI_RebootPending'))) {
         $copy['phase'] = 'NormalDesktop'
         $copy['enabled'] = $false
         $copy['activeLevel'] = 'desktop'
@@ -1611,6 +2142,21 @@ function Resolve-ReconciledState {
         $copy['servicesSuspendedCount'] = 0
         $copy['autoReconciledReboot'] = $true
         $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    } elseif (-not $HasActiveLock -and $phase -in @('Applying', 'Restoring')) {
+        # Crash/interruption recovery: reconcile stranded transition phases cleanly to Degraded
+        $marker = if ($phase -eq 'Applying') { 'interrupted_apply' } else { 'interrupted_restore' }
+        $existingFailed = New-Object 'System.Collections.Generic.List[string]'
+        if ($copy.Contains('failedModules') -and $null -ne $copy['failedModules']) {
+            foreach ($fm in @($copy['failedModules'])) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$fm)) { $existingFailed.Add([string]$fm) }
+            }
+        }
+        if (-not $existingFailed.Contains($marker)) { $existingFailed.Add($marker) }
+        $copy['phase'] = 'Degraded'
+        $copy['enabled'] = $false
+        $copy['activeLevel'] = 'desktop'
+        $copy['failedModules'] = @($existingFailed.ToArray())
+        $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
 
     return $copy
@@ -1623,6 +2169,11 @@ Export-ModuleMember -Function @(
     'Test-ServerModeHostAllowed',
     'Get-ServerModeDefaultPaths',
     'ConvertTo-HashtableDeep',
+    'Ensure-ServerModeNativeApi',
+    'Get-PhysicalMemorySnapshot',
+    'Test-CurrentTokenPrivilege',
+    'Get-ActivePowerSchemeSnapshot',
+    'Get-KernelLiveCheck',
     'Write-AtomicJson',
     'Read-JsonHashtable',
     'Get-FileSha256Hex',
@@ -1656,6 +2207,8 @@ Export-ModuleMember -Function @(
     'Read-BaselineSnapshot',
     'Save-BaselineKeyOnce',
     'Write-BaselineSnapshot',
+    'Test-ServerModeLockStale',
+    'Test-ServerModeLockActive',
     'Enter-ServerModeLock',
     'Exit-ServerModeLock',
     'New-DefaultServerModeState',

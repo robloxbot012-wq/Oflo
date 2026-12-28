@@ -2,13 +2,14 @@ use oflo_core::{
     estimate_code_tokens, normalize_rel_path, CueSurface, CueTier, FileCueRecord, GraphCueReader,
     NetTokenGate,
 };
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use walkdir::WalkDir;
 
@@ -59,88 +60,55 @@ pub fn is_skip_dir(name: &str) -> bool {
     )
 }
 
+const CODE_EXTS: &[&str] = &[
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "ps1", "psm1", "go", "rs", "cs", "java", "kt",
+    "cpp", "c", "h", "hpp", "md",
+];
+
+const EXTRA_SOURCE_EXTS: &[&str] = &[
+    "rb", "php", "swift", "scala", "sh", "psd1", "bat", "cmd", "json", "yaml", "yml", "toml",
+    "xml", "html", "css", "scss", "txt", "sql", "graphql", "proto",
+];
+
+#[inline]
+fn is_code_ext_str(ext: &str) -> bool {
+    CODE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 pub fn is_code_ext(path: &Path) -> bool {
-    let ext = path
-        .extension()
+    path.extension()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "js" | "mjs"
-            | "cjs"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "py"
-            | "ps1"
-            | "psm1"
-            | "go"
-            | "rs"
-            | "cs"
-            | "java"
-            | "kt"
-            | "cpp"
-            | "c"
-            | "h"
-            | "hpp"
-            | "md"
-    )
+        .is_some_and(is_code_ext_str)
 }
 
 pub fn is_source_ext(path: &Path) -> bool {
-    if is_code_ext(path) {
-        return true;
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "rb" | "php"
-            | "swift"
-            | "scala"
-            | "sh"
-            | "psd1"
-            | "bat"
-            | "cmd"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "xml"
-            | "html"
-            | "css"
-            | "scss"
-            | "txt"
-            | "sql"
-            | "graphql"
-            | "proto"
-    )
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    is_code_ext_str(ext) || EXTRA_SOURCE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-fn symbol_regexes() -> &'static [Regex] {
-    static RXS: OnceLock<Vec<Regex>> = OnceLock::new();
+fn symbol_regex_set() -> &'static RegexSet {
+    static RXS: OnceLock<RegexSet> = OnceLock::new();
     RXS.get_or_init(|| {
-        vec![
-            Regex::new(r"^\s*(export\s+)?(async\s+)?function\s+([A-Za-z0-9_$]+)\s*\([^)]*\)").unwrap(),
-            Regex::new(r"^\s*(export\s+)?(default\s+)?(abstract\s+)?(class|interface|type|enum|struct|trait)\s+([A-Za-z0-9_$]+)").unwrap(),
-            Regex::new(r"^\s*(export\s+)?const\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*(async\s+)?(\([^)]*\)|[A-Za-z0-9_$]+)(?:\s*:\s*[^=>{]+)?\s*=>").unwrap(),
-            Regex::new(r"^\s*(async\s+)?def\s+([A-Za-z0-9_]+)\s*\([^)]*\)").unwrap(),
-            Regex::new(r"^\s*function\s+([A-Za-z0-9_-]+)\s*(\([^)]*\))?").unwrap(),
-            Regex::new(r"(?i)^\s*param\s*\(").unwrap(),
-            Regex::new(r"^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z0-9_]+)").unwrap(),
-            Regex::new(r"^\s*func\s+(\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(").unwrap(),
-            Regex::new(r"^\s*(public|private|protected|internal)\s+(static\s+)?(async\s+)?[A-Za-z0-9_<>\[\]\?]+\s+([A-Za-z0-9_]+)\s*\(").unwrap(),
-            Regex::new(r"^\s*#{1,3}\s+.+").unwrap(),
-        ]
+        RegexSet::new([
+            r"^\s*(export\s+)?(async\s+)?function\s+([A-Za-z0-9_$]+)\s*\([^)]*\)",
+            r"^\s*(export\s+)?(default\s+)?(abstract\s+)?(class|interface|type|enum|struct|trait)\s+([A-Za-z0-9_$]+)",
+            r"^\s*(export\s+)?const\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*(async\s+)?(\([^)]*\)|[A-Za-z0-9_$]+)(?:\s*:\s*[^=>{]+)?\s*=>",
+            r"^\s*(async\s+)?def\s+([A-Za-z0-9_]+)\s*\([^)]*\)",
+            r"^\s*function\s+([A-Za-z0-9_-]+)\s*(\([^)]*\))?",
+            r"(?i)^\s*param\s*\(",
+            r"^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z0-9_]+)",
+            r"^\s*func\s+(\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(",
+            r"^\s*(public|private|protected|internal)\s+(static\s+)?(async\s+)?[A-Za-z0-9_<>\[\]\?]+\s+([A-Za-z0-9_]+)\s*\(",
+            r"^\s*#{1,3}\s+.+",
+        ])
+        .unwrap()
     })
 }
 
 pub fn matches_symbol(line: &str) -> bool {
-    symbol_regexes().iter().any(|re| re.is_match(line))
+    symbol_regex_set().is_match(line)
 }
 
 pub fn slice_chars(s: &str, max_chars: usize) -> &str {
@@ -178,62 +146,103 @@ pub fn cap_output_bytes(s: &str, max_bytes: usize) -> String {
     kept
 }
 
-pub fn extract_skeleton(path: &Path, max_lines: usize, cap_bytes: usize) -> String {
+fn extract_skeleton_with_stats(
+    path: &Path,
+    max_lines: usize,
+    cap_bytes: usize,
+) -> (String, usize, i64) {
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() => m,
-        Ok(_) => return format!("=== {} (not a file) ===", path.display()),
-        Err(_) => return format!("=== {} (not found) ===", path.display()),
+        Ok(_) => return (format!("=== {} (not a file) ===", path.display()), 0, 0),
+        Err(_) => return (format!("=== {} (not found) ===", path.display()), 0, 0),
     };
+    let file_bytes = meta.len() as usize;
     if meta.len() > MAX_SKELETON_BYTES {
-        return format!(
-            "=== {} (skipped: {:.1}MB > 2MB) ===",
-            path.display(),
-            meta.len() as f64 / 1_048_576.0
+        return (
+            format!(
+                "=== {} (skipped: {:.1}MB > 2MB) ===",
+                path.display(),
+                meta.len() as f64 / 1_048_576.0
+            ),
+            file_bytes,
+            0,
         );
     }
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) => return format!("=== {} (read error: {e}) ===", path.display()),
+        Err(e) => {
+            return (
+                format!("=== {} (read error: {e}) ===", path.display()),
+                file_bytes,
+                0,
+            )
+        }
     };
-    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut out = vec![format!(
-        "=== SKELETON: {} ({} lines) ===",
-        path.display(),
-        lines.len()
-    )];
+    let raw_tokens = crate::telemetry_emit::estimate_bpe_tokens(&text);
+    let mut out = vec![String::new()];
+    let mut preview: Vec<&str> = Vec::with_capacity(15);
+    let mut total_lines = 0usize;
     let mut count = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        if matches_symbol(line) {
+    let mut truncated = false;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        total_lines = idx + 1;
+        let line = raw_line.trim_end_matches('\r');
+        if idx < 15 {
+            preview.push(line);
+        }
+        if !truncated && matches_symbol(line) {
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
             count += 1;
             if count >= max_lines {
                 out.push(format!("... (truncated at {max_lines} symbols)"));
-                break;
+                truncated = true;
             }
         }
     }
+    out[0] = format!(
+        "=== SKELETON: {} ({} lines) ===",
+        path.display(),
+        total_lines
+    );
     if count == 0 {
         out.push("(no top-level symbols matched; preview first 15 lines)".into());
-        for (idx, line) in lines.iter().take(15).enumerate() {
+        for (idx, line) in preview.iter().enumerate() {
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
         }
     }
-    cap_output_bytes(&out.join("\n"), cap_bytes)
+    (cap_output_bytes(&out.join("\n"), cap_bytes), file_bytes, raw_tokens)
 }
 
-pub fn extract_skeletons_batch(files: &[String], max_lines: usize, cap_bytes: usize) -> String {
-    let parts: Vec<String> = files
-        .iter()
-        .map(|f| extract_skeleton(Path::new(f), max_lines, cap_bytes))
-        .collect();
-    cap_output_bytes(&parts.join("\n\n"), cap_bytes)
+pub fn extract_skeleton(path: &Path, max_lines: usize, cap_bytes: usize) -> String {
+    extract_skeleton_with_stats(path, max_lines, cap_bytes).0
+}
+
+pub fn extract_skeletons_batch(
+    files: &[String],
+    max_lines: usize,
+    cap_bytes: usize,
+) -> (String, usize, i64) {
+    let mut parts = Vec::with_capacity(files.len());
+    let mut total_in_bytes = 0usize;
+    let mut total_raw_tokens = 0i64;
+    for f in files {
+        let (part, in_b, raw_t) = extract_skeleton_with_stats(Path::new(f), max_lines, cap_bytes);
+        parts.push(part);
+        total_in_bytes = total_in_bytes.saturating_add(in_b);
+        total_raw_tokens = total_raw_tokens.saturating_add(raw_t);
+    }
+    (
+        cap_output_bytes(&parts.join("\n\n"), cap_bytes),
+        total_in_bytes,
+        total_raw_tokens,
+    )
 }
 
 pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> String {
     if !root_dir.exists() {
         return format!("Directory not found: {}", root_dir.display());
     }
-    let files: Vec<PathBuf> = WalkDir::new(root_dir)
+    let files: Vec<(PathBuf, u64)> = WalkDir::new(root_dir)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -247,7 +256,10 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> St
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file() && is_code_ext(e.path()))
         .take(max_files)
-        .map(|e| e.into_path())
+        .filter_map(|e| {
+            let len = e.metadata().ok()?.len();
+            Some((e.into_path(), len))
+        })
         .collect();
 
     let mut blocks = Vec::with_capacity(files.len() + 1);
@@ -256,24 +268,22 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> St
         root_dir.display(),
         files.len()
     ));
-    for f in &files {
-        let Ok(meta) = fs::metadata(f) else {
-            continue;
-        };
-        if meta.len() > 512 * 1024 {
+    for (f, file_len) in &files {
+        if *file_len > 512 * 1024 {
             continue;
         }
         let Ok(text) = fs::read_to_string(f) else {
             continue;
         };
-        let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-        let mut syms = Vec::new();
-        for (idx, l) in lines.iter().enumerate() {
-            if syms.len() >= 6 {
-                break;
-            }
-            if matches_symbol(l) {
-                syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
+        let mut syms = Vec::with_capacity(6);
+        let mut line_count = 0usize;
+        for (idx, raw_line) in text.split('\n').enumerate() {
+            line_count = idx + 1;
+            if syms.len() < 6 {
+                let l = raw_line.trim_end_matches('\r');
+                if matches_symbol(l) {
+                    syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
+                }
             }
         }
         let rel = f
@@ -281,9 +291,9 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> St
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| f.to_string_lossy().replace('\\', "/"));
         if syms.is_empty() {
-            blocks.push(format!("{rel} ({}L)", lines.len()));
+            blocks.push(format!("{rel} ({line_count}L)"));
         } else {
-            blocks.push(format!("{rel} ({}L) -> {}", lines.len(), syms.join(" | ")));
+            blocks.push(format!("{rel} ({line_count}L) -> {}", syms.join(" | ")));
         }
     }
     cap_output_bytes(&blocks.join("\n"), cap_bytes)
@@ -327,11 +337,20 @@ pub fn search_directory(root_dir: &Path, pattern: &str, max_matches: usize) -> R
             continue;
         }
         let path = entry.path();
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(mut f) = File::open(path) else {
             continue;
         };
-        if bytes.iter().take(512).any(|&b| b == 0) {
+        let mut sniff = [0u8; 512];
+        let Ok(n) = f.read(&mut sniff) else {
+            continue;
+        };
+        if sniff[..n].contains(&0) {
             continue; // binary file
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        bytes.extend_from_slice(&sniff[..n]);
+        if (n as u64) < meta.len() && f.read_to_end(&mut bytes).is_err() {
+            continue;
         }
         let text = String::from_utf8_lossy(&bytes);
         let rel = path
@@ -486,23 +505,146 @@ pub fn apply_text_patches(
     }
 }
 
+static ATOMIC_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers valid for the duration of the call.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let retryable = matches!(err.raw_os_error(), Some(5 | 32));
+        last_err = Some(err);
+        if !retryable || attempt == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 pub fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("oflo"),
-        std::process::id()
-    ));
-    fs::write(&tmp, content.as_bytes())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let nonce = ATOMIC_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("oflo"));
+    tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_data()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = replace_file_atomic(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
+}
+
+/// Lexically resolves `.` and `..` segments without hitting the filesystem.
+pub(crate) fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and appends any remaining non-existent tail segments.
+pub(crate) fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_path_lexical(path);
+    let mut cur = normalized.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+    let mut canon = fs::canonicalize(cur).ok()?;
+    for seg in tail.into_iter().rev() {
+        canon.push(seg);
+    }
+    Some(canon)
+}
+
+fn strip_win_verbatim(s: &str) -> &str {
+    s.strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\"))
+        .unwrap_or(s)
+}
+
+fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.starts_with("//") {
+        return None;
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            seg => segs.push(seg),
+        }
+    }
+    Some(format!("/{}", segs.join("/")))
 }
 
 pub fn is_sensitive_write_path(target_path: &str) -> bool {
@@ -510,14 +652,29 @@ pub fn is_sensitive_write_path(target_path: &str) -> bool {
     let rx = SENSITIVE_RX.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.git[\\/]hooks)(?:[\\/]|$)|^[a-z]:[\\/]windows(?:[\\/]|$)|^/(?:etc|bin|sbin|usr|boot|sys|proc)(?:/|$)").unwrap()
     });
-    let abs = if Path::new(target_path).is_absolute() {
-        PathBuf::from(target_path)
+    let trimmed = target_path.trim();
+    if let Some(posix_norm) = normalize_posix_leading_slash(trimmed) {
+        if rx.is_match(&posix_norm) {
+            return true;
+        }
+    }
+    let abs = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(target_path)
+            .join(trimmed)
     };
-    rx.is_match(&abs.to_string_lossy())
+    let lexical = normalize_path_lexical(&abs);
+    if rx.is_match(strip_win_verbatim(&lexical.to_string_lossy())) {
+        return true;
+    }
+    if let Some(canon) = canonicalize_deepest_ancestor(&lexical) {
+        if rx.is_match(strip_win_verbatim(&canon.to_string_lossy())) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn assert_safe_git_ref(name: &str, label: &str) -> Result<String, String> {
@@ -1185,32 +1342,31 @@ pub fn select_files_for_investigation(
             true
         })
         .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && is_source_ext(e.path()))
         .take(500)
     {
-        if !entry.file_type().is_file() || !is_source_ext(entry.path()) {
-            continue;
-        }
+        let file_len = entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
         let path = entry.into_path();
-        let rel = path
-            .strip_prefix(root_dir)
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
         let mut sc = 0i32;
-        for kw in &keywords {
-            if name.contains(kw.as_str()) {
-                sc += 10;
+        if !keywords.is_empty() {
+            let rel = path
+                .strip_prefix(root_dir)
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            for kw in &keywords {
+                if name.contains(kw.as_str()) {
+                    sc += 10;
+                }
+                if rel.contains(kw.as_str()) {
+                    sc += 5;
+                }
             }
-            if rel.contains(kw.as_str()) {
-                sc += 5;
-            }
-        }
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() <= 512 * 1024 {
+            if file_len <= 512 * 1024 {
                 if let Ok(text) = fs::read_to_string(&path) {
                     let lower = text.to_ascii_lowercase();
                     let mut hits = 0i32;

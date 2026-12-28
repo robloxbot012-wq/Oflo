@@ -28,11 +28,19 @@ import math
 import os
 import sys
 import tempfile
+import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import wire_codec
+
+try:
+    from status_writer import _replace_with_retry as _sw_replace_with_retry
+except Exception:
+    _sw_replace_with_retry = None  # type: ignore
+
+_WINDOWS_RETRYABLE_WINERRORS: Tuple[int, ...] = (5, 32, 33)
 
 try:
     import numpy as np  # type: ignore
@@ -174,13 +182,12 @@ def _deep_to_float(val: Any) -> Any:
     return float(val)
 
 
-def _flatten_floats(val: Any) -> List[float]:
+def _iter_floats(val: Any) -> Iterator[float]:
     if isinstance(val, (list, tuple)):
-        out: List[float] = []
         for x in val:
-            out.extend(_flatten_floats(x))
-        return out
-    return [float(val)]
+            yield from _iter_floats(x)
+    else:
+        yield float(val)
 
 
 def _to_float64_array(val: Any) -> Tuple[Any, Dict[str, Any]]:
@@ -236,7 +243,7 @@ def _tensor_is_finite(val: Any) -> bool:
     if np is not None:
         arr = np.asarray(val, dtype=np.float64)
         return bool(np.isfinite(arr).all())
-    return all(math.isfinite(x) for x in _flatten_floats(val))
+    return all(math.isfinite(x) for x in _iter_floats(val))
 
 
 def _tensor_add(a: Any, b: Any) -> Any:
@@ -271,19 +278,48 @@ def _tensor_zeros_like(a: Any) -> Any:
     return 0.0
 
 
+def _tensor_axpy_inplace(acc: Any, x: Any, alpha: float) -> Any:
+    """Fused in-place weighted accumulation: ``acc += alpha * x`` in ``float64``."""
+    a_f = float(alpha)
+    if np is not None:
+        acc_arr = (
+            acc
+            if (isinstance(acc, np.ndarray) and acc.dtype == np.float64)
+            else np.array(acc, dtype=np.float64, copy=True)
+        )
+        if a_f == 0.0:
+            return acc_arr
+        x_arr = np.asarray(x, dtype=np.float64)
+        if a_f == 1.0:
+            acc_arr += x_arr
+        else:
+            acc_arr += x_arr * a_f
+        return acc_arr
+    if isinstance(acc, list) and isinstance(x, list):
+        if a_f == 0.0:
+            return acc
+        for i, (ai, xi) in enumerate(zip(acc, x)):
+            if isinstance(ai, list):
+                _tensor_axpy_inplace(ai, xi, a_f)
+            else:
+                acc[i] = float(ai) + float(xi) * a_f
+        return acc
+    return float(acc) + float(x) * a_f
+
+
 def _tensor_l2_sq(a: Any) -> float:
     if np is not None:
-        arr = np.asarray(a, dtype=np.float64)
-        return float(np.sum(arr * arr))
-    return sum(x * x for x in _flatten_floats(a))
+        arr = np.asarray(a, dtype=np.float64).ravel()
+        return float(np.dot(arr, arr))
+    return sum(x * x for x in _iter_floats(a))
 
 
 def _tensor_dot(a: Any, b: Any) -> float:
     if np is not None:
-        aa = np.asarray(a, dtype=np.float64)
-        bb = np.asarray(b, dtype=np.float64)
-        return float(np.sum(aa * bb))
-    return sum(x * y for x, y in zip(_flatten_floats(a), _flatten_floats(b)))
+        aa = np.asarray(a, dtype=np.float64).ravel()
+        bb = np.asarray(b, dtype=np.float64).ravel()
+        return float(np.dot(aa, bb))
+    return sum(x * y for x, y in zip(_iter_floats(a), _iter_floats(b)))
 
 
 def _detach_cpu_clone(weights: Mapping[str, Any], *, ram_dtype: Optional[str] = None) -> Dict[str, Any]:
@@ -301,6 +337,25 @@ def _detach_cpu_clone(weights: Mapping[str, Any], *, ram_dtype: Optional[str] = 
     return out
 
 
+def _replace_with_retry(src: str | Path, dst: str | Path, *, attempts: int = 8, base_delay: float = 0.05) -> None:
+    if _sw_replace_with_retry is not None:
+        _sw_replace_with_retry(src, dst, attempts=attempts, base_delay=base_delay)
+        return
+    src_s, dst_s = str(src), str(dst)
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_s, dst_s)
+            return
+        except OSError as exc:
+            retryable = isinstance(exc, PermissionError) or (
+                getattr(exc, "winerror", None) in _WINDOWS_RETRYABLE_WINERRORS
+            )
+            if not retryable or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -309,7 +364,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, str(path))
+        _replace_with_retry(tmp_path, path)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -569,9 +624,17 @@ def compute_streaming_cosine_and_norm(
             )
         d_f64, _ = _to_float64_array(d_raw)
         r_f64, _ = _to_float64_array(r_raw)
-        dot += _tensor_dot(d_f64, r_f64)
-        norm_d_sq += _tensor_l2_sq(d_f64)
-        norm_r_sq += _tensor_l2_sq(r_f64)
+        if np is not None:
+            d_flat = np.asarray(d_f64, dtype=np.float64).ravel()
+            r_flat = np.asarray(r_f64, dtype=np.float64).ravel()
+            dot += float(np.dot(d_flat, r_flat))
+            norm_d_sq += float(np.dot(d_flat, d_flat))
+            norm_r_sq += float(np.dot(r_flat, r_flat))
+        else:
+            for dx, rx in zip(_iter_floats(d_f64), _iter_floats(r_f64)):
+                dot += dx * rx
+                norm_d_sq += dx * dx
+                norm_r_sq += rx * rx
 
     norm_d = math.sqrt(max(0.0, norm_d_sq))
     norm_r = math.sqrt(max(0.0, norm_r_sq))
@@ -711,7 +774,7 @@ def aggregate_bounded_async_diloco(
         acc = _tensor_zeros_like(base_f64[k])
         for u in valid_wired:
             w_i = float(u["sampleCount"]) / wired_total_w
-            acc = _tensor_add(acc, _tensor_scale(u["delta"][k], w_i))
+            acc = _tensor_axpy_inplace(acc, u["delta"][k], w_i)
         ref_delta_f64[k] = acc
 
     ref_norm = _compute_delta_dict_norm(ref_delta_f64)
@@ -1091,11 +1154,8 @@ def aggregate_bounded_async_diloco(
         base_arr = base_f64[k]
         acc_delta = _tensor_zeros_like(base_arr)
         for contrib, tilde_w in zip(accepted_contributors, norm_weights):
-            d_k = contrib["delta"][k]
-            clip_s = contrib["clip_scale"]
-            if clip_s != 1.0:
-                d_k = _tensor_scale(d_k, clip_s)
-            acc_delta = _tensor_add(acc_delta, _tensor_scale(d_k, tilde_w))
+            eff_alpha = float(contrib["clip_scale"]) * float(tilde_w)
+            acc_delta = _tensor_axpy_inplace(acc_delta, contrib["delta"][k], eff_alpha)
 
         delta_l2_sq += _tensor_l2_sq(acc_delta)
 

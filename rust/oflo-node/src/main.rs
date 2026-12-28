@@ -1,4 +1,5 @@
 use chrono::Utc;
+use oflo_core::cluster::compute_restart_backoff_ms;
 use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
     ClusterMachineRole, ClusterTransportMode, LinkClass, WireLinkClass, WorkerPhase,
@@ -9,7 +10,7 @@ use oflo_core::cluster::supervisor::{
     start_cluster_daemon, ClusterSupervisorState, NodeApplianceStatusDto, SweptProcessEntryDto,
 };
 use oflo_core::cluster::worker_agent::{
-    parse_endpoint_ip, spawn_worker_agent, WorkerAgentConfig,
+    parse_endpoint_ip, spawn_worker_agent, WorkerAgent, WorkerAgentConfig,
 };
 use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
 use oflo_core::models::{LanBeaconPacket, OfloRole, ServerModeActionKind};
@@ -32,7 +33,8 @@ pub const DEFAULT_MONITOR_PORT: u16 = 11435;
 pub struct NodeDaemonConfig {
     pub port: u16,
     pub bind_ip: IpAddr,
-    pub transport_mode: ClusterTransportMode,
+    /// Explicitly requested `--transport` override; `None` preserves the persisted `oflo-config.json` value.
+    pub transport_mode: Option<ClusterTransportMode>,
     pub join_ip: Option<String>,
     pub join_pin: Option<String>,
     pub join_monitor_port: u16,
@@ -56,7 +58,7 @@ impl Default for NodeDaemonConfig {
         Self {
             port: DEFAULT_CLUSTER_DAEMON_PORT,
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            transport_mode: ClusterTransportMode::Auto,
+            transport_mode: None,
             join_ip: None,
             join_pin: None,
             join_monitor_port: DEFAULT_MONITOR_PORT,
@@ -79,6 +81,11 @@ impl Default for NodeDaemonConfig {
 }
 
 impl NodeDaemonConfig {
+    /// Returns the effective transport mode (defaulting to `Auto` when `--transport` was not specified).
+    pub fn effective_transport_mode(&self) -> ClusterTransportMode {
+        self.transport_mode.unwrap_or(ClusterTransportMode::Auto)
+    }
+
     /// Returns `true` only when live periodic background process sweeping should run.
     /// Automatically disabled under `--dry-run` or `--no-server-mode` so CI/tests never kill processes.
     pub fn should_run_periodic_sweeper(&self) -> bool {
@@ -135,10 +142,41 @@ pub fn parse_transport_mode(raw: &str) -> Result<ClusterTransportMode, String> {
         "ethernetdirect" | "direct" => Ok(ClusterTransportMode::EthernetDirect),
         "ethernetswitch" | "switch" => Ok(ClusterTransportMode::EthernetSwitch),
         "mixedlan" | "mixed" => Ok(ClusterTransportMode::MixedLan),
+        "wifilan" | "wifi" => Ok(ClusterTransportMode::WifiLan),
         other => Err(format!(
-            "Invalid --transport '{other}'. Expected one of: auto, ethernet-direct, ethernet-switch, mixed-lan."
+            "Invalid --transport '{other}'. Expected one of: auto, ethernet-direct, ethernet-switch, mixed-lan, wifi-lan."
         )),
     }
+}
+
+/// Validates an explicit `--bind <ip>` against `oflo_core::lan_policy`.
+/// Allows unspecified (`0.0.0.0`/`::`, which triggers safe private-LAN multi-bind),
+/// loopback, RFC1918 private LAN, and wired link-local `169.254.0.0/16`.
+/// Strictly rejects Tailscale/CGNAT `100.64.0.0/10` and public IPs.
+pub fn validate_explicit_bind_ip(ip: IpAddr) -> Result<IpAddr, String> {
+    if ip.is_unspecified() {
+        return Ok(ip);
+    }
+    let norm = lan_policy::normalize_ip(ip);
+    if lan_policy::is_tailscale_cgnat(norm) {
+        return Err(format!(
+            "Refusing --bind on Tailscale/CGNAT IP '{norm}'. Use a private RFC1918 LAN IP, loopback, wired 169.254/16, or 0.0.0.0."
+        ));
+    }
+    if !lan_policy::is_trusted_cluster_peer_ip(norm, true) {
+        return Err(format!(
+            "Refusing --bind on untrusted/public IP '{norm}'. Only private RFC1918 LAN, loopback, wired 169.254/16, or 0.0.0.0 is permitted."
+        ));
+    }
+    Ok(norm)
+}
+
+pub fn validate_bind_ip(raw: &str) -> Result<IpAddr, String> {
+    let parsed = raw
+        .trim()
+        .parse::<IpAddr>()
+        .map_err(|_| format!("Invalid --bind IP '{raw}'."))?;
+    validate_explicit_bind_ip(parsed)
 }
 
 pub fn parse_cli_args(args: &[String]) -> Result<NodeDaemonConfig, String> {
@@ -184,18 +222,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<NodeDaemonConfig, String> {
                 .ok_or_else(|| format!("Invalid --port '{v}'. Expected 1..65535."))?;
         } else if arg == "--bind" {
             let v = next_val(&mut i, "--bind")?;
-            cfg.bind_ip = v
-                .parse::<IpAddr>()
-                .map_err(|_| format!("Invalid --bind IP '{v}'."))?;
+            cfg.bind_ip = validate_bind_ip(&v)?;
         } else if let Some(v) = arg.strip_prefix("--bind=") {
-            cfg.bind_ip = v
-                .parse::<IpAddr>()
-                .map_err(|_| format!("Invalid --bind IP '{v}'."))?;
+            cfg.bind_ip = validate_bind_ip(v)?;
         } else if arg == "--transport" {
             let v = next_val(&mut i, "--transport")?;
-            cfg.transport_mode = parse_transport_mode(&v)?;
+            cfg.transport_mode = Some(parse_transport_mode(&v)?);
         } else if let Some(v) = arg.strip_prefix("--transport=") {
-            cfg.transport_mode = parse_transport_mode(v)?;
+            cfg.transport_mode = Some(parse_transport_mode(v)?);
         } else if arg == "--join" {
             cfg.join_ip = Some(next_val(&mut i, "--join")?);
         } else if let Some(v) = arg.strip_prefix("--join=") {
@@ -362,7 +396,7 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
     let defaults = NodeDaemonConfig::default();
     let defaults_ok = defaults.server_mode_aggressive
         && defaults.cluster_appliance_sweep
-        && defaults.transport_mode == ClusterTransportMode::Auto
+        && defaults.effective_transport_mode() == ClusterTransportMode::Auto
         && defaults.port == DEFAULT_CLUSTER_DAEMON_PORT
         && defaults.should_run_periodic_sweeper();
 
@@ -454,7 +488,7 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
         version: OFLO_NODE_VERSION.to_string(),
         server_mode_default: "Aggressive".to_string(),
         cluster_appliance_default: defaults.cluster_appliance_sweep,
-        transport_default: format!("{:?}", defaults.transport_mode),
+        transport_default: format!("{:?}", defaults.effective_transport_mode()),
         default_port: defaults.port,
         sweep_interval_secs: defaults.sweep_interval_secs,
         ethernet_direct_allowed,
@@ -586,7 +620,7 @@ async fn run_dry_run_preview(cli: &NodeDaemonConfig) -> i32 {
         dry_run: true,
         server_mode_default: "Aggressive".to_string(),
         cluster_appliance: cli.cluster_appliance_sweep && !cli.no_server_mode,
-        transport_mode: cli.transport_mode,
+        transport_mode: cli.effective_transport_mode(),
         port: cli.port,
         would_kill_count,
         estimated_reclaimed_mb,
@@ -606,6 +640,11 @@ async fn run_dry_run_preview(cli: &NodeDaemonConfig) -> i32 {
 }
 
 async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
+    if let Err(err) = validate_explicit_bind_ip(cli.bind_ip) {
+        eprintln!("Error: {err}");
+        return 2;
+    }
+
     let state_dir = cli
         .state_dir
         .clone()
@@ -613,15 +652,18 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     let store = Arc::new(OfloConfigStore::new(&state_dir, None));
     let _ = store.ensure_host_auth_token();
 
-    {
+    let effective_transport = {
         let mut cfg = store.load();
         cfg.role = OfloRole::Cluster;
         cfg.cluster.enabled = true;
         cfg.cluster.set_node_mode(ClusterMachineRole::Host);
         cfg.cluster.contribute_host_hardware = true;
-        cfg.cluster.set_transport_mode(cli.transport_mode);
+        if let Some(explicit_transport) = cli.transport_mode {
+            cfg.cluster.set_transport_mode(explicit_transport);
+        }
+        let resolved_transport = cfg.cluster.transport_mode;
         if let Some(ref join_ip) = cli.join_ip {
-            let allow_ll = cli.transport_mode.allows_wired_link_local();
+            let allow_ll = resolved_transport.allows_wired_link_local();
             match lan_policy::validate_cluster_peer_ip(join_ip, allow_ll) {
                 Ok(norm) => {
                     cfg.cluster.manual_peer_ips.retain(|ip| ip != &norm);
@@ -634,14 +676,15 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
             }
         }
         let _ = store.save(cfg, false);
-    }
+        resolved_transport
+    };
 
     if let (Some(ref join_ip), Some(ref pin)) = (&cli.join_ip, &cli.join_pin) {
         match join_coordinator_with_pin(
             Arc::clone(&store),
             join_ip,
             pin,
-            cli.transport_mode,
+            effective_transport,
             cli.join_monitor_port,
         )
         .await
@@ -659,24 +702,6 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         ServerModeController::new(toolkit, None).with_repo_root(store.resolve_repo_root()),
     );
 
-    // Activate Proprietary Server Mode Aggressive + ClusterAppliance ON by default
-    if !cli.no_server_mode && cli.server_mode_aggressive {
-        eprintln!(
-            "[oflo-node] Applying Proprietary Server Mode (Aggressive + ClusterAppliance)..."
-        );
-        let apply_res = sm
-            .execute_cluster_appliance_action(ServerModeActionKind::ApplyClusterAppliance, false)
-            .await;
-        if apply_res.ok {
-            eprintln!("[oflo-node] Server Mode active: {}", apply_res.summary);
-        } else {
-            eprintln!(
-                "[oflo-node] Warning: Server Mode apply exited {} ({}); daemon continuing.",
-                apply_res.exit_code, apply_res.summary
-            );
-        }
-    }
-
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let mut sup_inner = ClusterSupervisorState::new(
         Arc::clone(&store),
@@ -686,18 +711,6 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     sup_inner.training_capable = true;
     let sup = Arc::new(sup_inner);
     sup.enable_live_container_training(true);
-    let hw_probe = oflo_core::cluster::container_train::detect_local_hardware();
-    let docker_probe = oflo_core::cluster::container_train::probe_docker_runtime(
-        hw_probe.primary_backend,
-        true,
-        false,
-    );
-    eprintln!(
-        "[oflo-node] Container training ready (hardware={}, runtime={}, image={})",
-        hw_probe.primary_backend.as_str(),
-        docker_probe.recommended_mode.as_str(),
-        docker_probe.image_tag
-    );
 
     // Advertise dedicated cluster node over multi-NIC UDP :11437 (wired/direct-Ethernet + RFC1918)
     let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
@@ -717,7 +730,7 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     let node_port = cli.port;
 
     discovery.start_cluster_beacon(
-        cli.transport_mode,
+        effective_transport,
         cfg_now.cluster.preferred_nic_name.clone(),
         node_port,
         move |ip_str| LanBeaconPacket {
@@ -734,9 +747,10 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         },
     );
 
-    // Bind strictly via resolve_cluster_bind_ips() (never 0.0.0.0, Tailscale, or public IPs).
+    // Bind strictly via resolve_cluster_bind_ips() BEFORE slow startup Server Mode Apply / Docker probe
+    // so :11438 /oflo/node/status is immediately reachable for UI & auto-update health checks.
     let bind_ips = lan_policy::resolve_cluster_bind_ips(
-        cli.transport_mode,
+        effective_transport,
         cfg_now.cluster.preferred_nic_name.as_deref(),
     );
     let (addr, shutdown_tx, server_handle) = if cli.bind_ip.is_unspecified() {
@@ -777,6 +791,53 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         }
     };
 
+    // Run startup Server Mode Apply (Aggressive + ClusterAppliance) and Docker runtime probe
+    // asynchronously after :11438 is bound so startup never blocks HTTP status/health checks.
+    {
+        let sm_startup = Arc::clone(&sm);
+        let apply_server_mode = !cli.no_server_mode && cli.server_mode_aggressive;
+        tokio::spawn(async move {
+            if apply_server_mode {
+                eprintln!(
+                    "[oflo-node] Applying Proprietary Server Mode (Aggressive + ClusterAppliance)..."
+                );
+                let apply_res = sm_startup
+                    .execute_cluster_appliance_action(
+                        ServerModeActionKind::ApplyClusterAppliance,
+                        false,
+                    )
+                    .await;
+                if apply_res.ok {
+                    eprintln!("[oflo-node] Server Mode active: {}", apply_res.summary);
+                } else {
+                    eprintln!(
+                        "[oflo-node] Warning: Server Mode apply exited {} ({}); daemon continuing.",
+                        apply_res.exit_code, apply_res.summary
+                    );
+                }
+            }
+            if let Ok((backend, mode, image)) = tokio::task::spawn_blocking(|| {
+                let hw_probe = oflo_core::cluster::container_train::detect_local_hardware();
+                let docker_probe = oflo_core::cluster::container_train::probe_docker_runtime(
+                    hw_probe.primary_backend,
+                    true,
+                    false,
+                );
+                (
+                    hw_probe.primary_backend.as_str().to_string(),
+                    docker_probe.recommended_mode.as_str().to_string(),
+                    docker_probe.image_tag,
+                )
+            })
+            .await
+            {
+                eprintln!(
+                    "[oflo-node] Container training ready (hardware={backend}, runtime={mode}, image={image})"
+                );
+            }
+        });
+    }
+
     // Periodic background VRAM/RAM sweeper (strictly skipped under --dry-run or --no-server-mode)
     let sweeper_handle = if cli.should_run_periodic_sweeper() {
         let sm_bg = Arc::clone(&sm);
@@ -798,13 +859,19 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         None
     };
 
-    // Register live WorkerAgent spawn factory so GUI pairing (POST /oflo/node/join) spawns immediately!
-    type LiveWorkerHandle = (
-        Arc<oflo_core::cluster::worker_agent::WorkerAgent>,
+    // Register supervised live WorkerAgent spawn factory so GUI pairing (POST /oflo/node/join)
+    // spawns immediately, drains prior JoinHandles cleanly on re-pair, and restarts crashed/exited
+    // WorkerAgent tasks with bounded exponential backoff (`compute_restart_backoff_ms`).
+    const MAX_WORKER_RESTARTS: u32 = 8;
+    const WORKER_RESTART_BASE_MS: u64 = 2_000;
+    const WORKER_RESTART_MAX_MS: u64 = 30_000;
+    const STABLE_RUN_RESET_SECS: u64 = 60;
+
+    type SupervisedWorkerSlot = (
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     );
-    let worker_handles_slot: Arc<std::sync::Mutex<Option<LiveWorkerHandle>>> =
+    let worker_handles_slot: Arc<std::sync::Mutex<Option<SupervisedWorkerSlot>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
         let sup_factory = Arc::clone(&sup);
@@ -812,10 +879,11 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         let state_dir_factory = state_dir.clone();
         let bound_port = addr.port();
         let slot_factory = Arc::clone(&worker_handles_slot);
-        let spawn_fn = move |coord_url: String, token: String| {
+
+        let build_worker_cfg = move |coord_url: &str, token: &str| {
             let cfg = store_factory.load();
             let route_wlc = lan_policy::select_matching_local_cluster_iface(
-                parse_endpoint_ip(&coord_url),
+                parse_endpoint_ip(coord_url),
                 cfg.cluster.transport_mode,
                 cfg.cluster.preferred_nic_name.as_deref(),
             )
@@ -827,8 +895,8 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
             })
             .unwrap_or(WireLinkClass::LanWifi);
             let mut wcfg = WorkerAgentConfig::default_for_node(
-                coord_url.clone(),
-                token,
+                coord_url.to_string(),
+                token.to_string(),
                 sup_factory.node_id.clone(),
                 cfg.machine_name.clone(),
                 "node".to_string(),
@@ -851,9 +919,13 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
             );
             wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
             wcfg.local_daemon_port = bound_port;
-            let (agent, wtx, wh) = spawn_worker_agent(wcfg, Arc::clone(&sup_factory.worker_wake_notify));
-            let wc = agent.control_handle();
-            let sup_cb = Arc::clone(&sup_factory);
+            wcfg
+        };
+        let build_worker_cfg = Arc::new(build_worker_cfg);
+
+        let wire_snapshot_cb = |agent: &Arc<oflo_core::cluster::worker_agent::WorkerAgent>,
+                                sup_ref: &Arc<ClusterSupervisorState>| {
+            let sup_cb = Arc::clone(sup_ref);
             agent.set_snapshot_callback(Arc::new(move |snap| {
                 let throughput = if matches!(
                     snap.phase,
@@ -877,13 +949,147 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                     Some(snap.active_work_unit),
                 );
             }));
-            if let Some((_, old_tx, _)) = slot_factory
+        };
+
+        let sup_spawn = Arc::clone(&sup);
+        let store_spawn = Arc::clone(&store);
+        let pairing_spawn = Arc::clone(&pairing);
+        let spawn_fn = move |coord_url: String, token: String| {
+            // Take and signal any prior supervised WorkerAgent immediately; its JoinHandle is
+            // drained cleanly inside the new supervisor task BEFORE starting the new WorkerAgent.
+            let prev_slot = slot_factory
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replace((agent, wtx, wh))
-            {
-                let _ = old_tx.send(());
-            }
+                .take();
+            let prev_handle = if let Some((old_stop_tx, old_sup_handle)) = prev_slot {
+                let _ = old_stop_tx.send(());
+                Some(old_sup_handle)
+            } else {
+                None
+            };
+
+            let wcfg = build_worker_cfg(&coord_url, &token);
+            let agent = Arc::new(WorkerAgent::new(
+                wcfg,
+                Arc::clone(&sup_spawn.worker_wake_notify),
+            ));
+            let wc = agent.control_handle();
+            wire_snapshot_cb(&agent, &sup_spawn);
+
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let sup_loop = Arc::clone(&sup_spawn);
+            let store_loop = Arc::clone(&store_spawn);
+            let pairing_loop = Arc::clone(&pairing_spawn);
+            let build_cfg_loop = Arc::clone(&build_worker_cfg);
+            let supervisor_handle = tokio::spawn(async move {
+                if let Some(mut old_h) = prev_handle {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            let _ = old_h.await;
+                            return;
+                        }
+                        _ = &mut old_h => {}
+                    }
+                }
+
+                let (mut current_wtx, w_rx) = tokio::sync::oneshot::channel::<()>();
+                let mut current_agent = agent;
+                let mut current_wh = tokio::spawn(Arc::clone(&current_agent).run_loop(w_rx));
+                let mut started_at = Instant::now();
+                let mut consecutive_restarts: u32 = 0;
+
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            let _ = current_wtx.send(());
+                            let _ = current_wh.await;
+                            break;
+                        }
+                        join_res = &mut current_wh => {
+                            let reason = match join_res {
+                                Ok(()) => "WorkerAgent task exited unexpectedly".to_string(),
+                                Err(e) if e.is_panic() => "WorkerAgent task panicked".to_string(),
+                                Err(e) => format!("WorkerAgent task failed: {e}"),
+                            };
+                            if started_at.elapsed() >= Duration::from_secs(STABLE_RUN_RESET_SECS) {
+                                consecutive_restarts = 0;
+                            }
+                            consecutive_restarts = consecutive_restarts.saturating_add(1);
+                            sup_loop.set_local_worker_snapshot(
+                                WorkerPhase::Error,
+                                Some(reason.clone()),
+                                None,
+                                None,
+                                None,
+                            );
+                            if consecutive_restarts > MAX_WORKER_RESTARTS {
+                                let fatal = format!(
+                                    "{reason}; exhausted {MAX_WORKER_RESTARTS} consecutive restart attempts"
+                                );
+                                eprintln!("[oflo-node] {fatal}");
+                                sup_loop.set_local_worker_snapshot(
+                                    WorkerPhase::Error,
+                                    Some(fatal),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                sup_loop.clear_worker_control();
+                                break;
+                            }
+                            let delay_ms = compute_restart_backoff_ms(
+                                consecutive_restarts,
+                                WORKER_RESTART_BASE_MS,
+                                WORKER_RESTART_MAX_MS,
+                            );
+                            eprintln!(
+                                "[oflo-node] {reason}; restarting WorkerAgent in {delay_ms}ms (attempt {consecutive_restarts}/{MAX_WORKER_RESTARTS})"
+                            );
+                            tokio::select! {
+                                _ = &mut stop_rx => break,
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            }
+
+                            // Reload current coordinator URL & paired_host_token so re-pairs are preserved across restarts.
+                            let latest_cfg = store_loop.load();
+                            let next_coord_url = latest_cfg
+                                .cluster
+                                .manual_peer_ips
+                                .first()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    latest_cfg
+                                        .lan_host
+                                        .as_ref()
+                                        .map(|h| h.ip.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
+                                .unwrap_or_else(|| coord_url.clone());
+                            let next_token = pairing_loop
+                                .get_paired_host_token()
+                                .filter(|t| !t.trim().is_empty())
+                                .unwrap_or_else(|| token.clone());
+                            let next_cfg = build_cfg_loop(&next_coord_url, &next_token);
+                            let (next_agent, next_wtx, next_wh) = spawn_worker_agent(
+                                next_cfg,
+                                Arc::clone(&sup_loop.worker_wake_notify),
+                            );
+                            wire_snapshot_cb(&next_agent, &sup_loop);
+                            sup_loop.attach_worker_control(next_agent.control_handle());
+                            let _ = &current_agent;
+                            current_agent = next_agent;
+                            current_wtx = next_wtx;
+                            current_wh = next_wh;
+                            started_at = Instant::now();
+                        }
+                    }
+                }
+            });
+
+            *slot_factory.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((stop_tx, supervisor_handle));
             Some(wc)
         };
         let spawn_arc: oflo_core::cluster::supervisor::WorkerSpawnFactory = Arc::new(spawn_fn);
@@ -915,29 +1121,50 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
 
     eprintln!(
         "[oflo-node] v{OFLO_NODE_VERSION} listening on http://{addr} (transport={:?}, headless={}, serverModeAggressive={}, periodicSweep={})",
-        cli.transport_mode,
+        effective_transport,
         cli.headless,
         cli.server_mode_aggressive && !cli.no_server_mode,
         cli.should_run_periodic_sweeper()
     );
 
-    let _ = tokio::signal::ctrl_c().await;
-    eprintln!("[oflo-node] Shutting down cluster appliance daemon cleanly...");
+    let mut server_handle = server_handle;
+    let mut server_exited_early = false;
+    let mut exit_code = 0;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("[oflo-node] Shutting down cluster appliance daemon cleanly...");
+        }
+        res = &mut server_handle => {
+            server_exited_early = true;
+            exit_code = 1;
+            match res {
+                Ok(()) => {
+                    eprintln!("[oflo-node] Cluster appliance HTTP server exited unexpectedly.");
+                }
+                Err(e) => {
+                    eprintln!("[oflo-node] Cluster appliance HTTP server task failed: {e}");
+                }
+            }
+        }
+    }
+
     let worker_handle = worker_handles_slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    if let Some((_agent, wtx, wh)) = worker_handle {
-        let _ = wtx.send(());
-        let _ = wh.await;
+    if let Some((stop_tx, sup_handle)) = worker_handle {
+        let _ = stop_tx.send(());
+        let _ = sup_handle.await;
     }
     discovery.stop_host_beacon();
     if let Some(h) = sweeper_handle {
         h.abort();
     }
-    let _ = shutdown_tx.send(());
-    let _ = server_handle.await;
-    0
+    if !server_exited_early {
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+    exit_code
 }
 
 #[tokio::main]
@@ -996,7 +1223,8 @@ mod tests {
     fn default_config_enables_aggressive_server_mode_and_cluster_appliance() {
         let cfg = NodeDaemonConfig::default();
         assert_eq!(cfg.port, 11438);
-        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+        assert_eq!(cfg.transport_mode, None);
+        assert_eq!(cfg.effective_transport_mode(), ClusterTransportMode::Auto);
         assert!(cfg.server_mode_aggressive);
         assert!(cfg.cluster_appliance_sweep);
         assert_eq!(cfg.sweep_interval_secs, 120);
@@ -1028,7 +1256,7 @@ mod tests {
         ])
         .expect("valid flags");
         assert_eq!(parsed.port, 11450);
-        assert_eq!(parsed.transport_mode, ClusterTransportMode::EthernetDirect);
+        assert_eq!(parsed.transport_mode, Some(ClusterTransportMode::EthernetDirect));
         assert_eq!(parsed.join_ip.as_deref(), Some("169.254.42.10"));
         assert_eq!(parsed.join_pin.as_deref(), Some("482915"));
         assert!(parsed.headless);
@@ -1361,9 +1589,11 @@ mod tests {
             work_unit: WorkUnitSpec::ContainerTrainWorker {
                 run_id: "node-ct-1".into(),
                 coordinator_host: "169.254.42.10".into(),
+                coordinator_backup_hosts: Vec::new(),
                 control_port: 29500,
                 tensor_port: 29510,
                 expected_nodes: 2,
+                model_id: None,
                 workload: "grpo".into(),
                 trainer_backend: "native".into(),
                 parallelism_mode: "weighted_diloco".into(),
@@ -1372,6 +1602,14 @@ mod tests {
                 runtime_mode: Some("docker_nat".into()),
                 advertise_ip: Some("169.254.42.11".into()),
                 drain_inference_before_launch: true,
+                continuous: false,
+                steps_per_round: 20,
+                max_rounds: 0,
+                max_consecutive_restarts: 5,
+                restart_backoff_base_ms: 2000,
+                restart_backoff_max_ms: 30000,
+                rollback_eval_tolerance: 0.05,
+                restart_epoch: 0,
             },
             training_bundle_version: None,
             engine_bundle_version: None,
@@ -1402,5 +1640,33 @@ mod tests {
 
         let _ = tx.send(());
         let _ = handle.await;
+    }
+
+    #[test]
+    fn bind_ip_validation_rejects_tailscale_and_public_ips_and_allows_private_lan() {
+        // Tailscale / CGNAT 100.64.0.0/10 must be rejected via both --bind <ip> and --bind=<ip>.
+        let ts1 = parse_cli_args(&["--bind".into(), "100.64.0.5".into()]).unwrap_err();
+        assert!(ts1.contains("Tailscale") || ts1.contains("CGNAT"), "unexpected err: {ts1}");
+        assert!(parse_cli_args(&["--bind=100.127.255.1".into()]).is_err());
+
+        // Public IPv4 and IPv6 addresses must be rejected.
+        assert!(parse_cli_args(&["--bind".into(), "8.8.8.8".into()]).is_err());
+        assert!(parse_cli_args(&["--bind=203.0.113.10".into()]).is_err());
+        assert!(parse_cli_args(&["--bind".into(), "2001:db8::1".into()]).is_err());
+
+        // Safe private LAN, loopback, wired link-local, and unspecified 0.0.0.0 are permitted.
+        for allowed in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.25",
+            "10.0.0.4",
+            "172.16.5.9",
+            "169.254.42.11",
+        ] {
+            let parsed = parse_cli_args(&["--bind".into(), allowed.into()])
+                .unwrap_or_else(|e| panic!("expected --bind {allowed} to succeed, got: {e}"));
+            assert_eq!(parsed.bind_ip, allowed.parse::<IpAddr>().unwrap());
+        }
     }
 }

@@ -22,6 +22,7 @@ use serde_json::json;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -632,6 +633,7 @@ where
 pub struct InferenceOrchestratorHandle {
     tx: mpsc::UnboundedSender<OrchestratorEvent>,
     snapshot: Arc<Mutex<InferenceOrchestratorSnapshot>>,
+    draft_demoted: Arc<AtomicBool>,
 }
 
 impl InferenceOrchestratorHandle {
@@ -664,6 +666,10 @@ impl InferenceOrchestratorHandle {
         let _ = self.tx.send(OrchestratorEvent::Shutdown);
     }
 
+    pub fn is_draft_demoted(&self) -> bool {
+        self.draft_demoted.load(Ordering::Acquire)
+    }
+
     pub fn snapshot(&self) -> InferenceOrchestratorSnapshot {
         self.snapshot
             .lock()
@@ -681,6 +687,7 @@ pub struct InferenceOrchestratorActor {
     state: OrchestratorState,
     hooks: Arc<dyn OrchestratorRuntimeHooks>,
     snapshot: Arc<Mutex<InferenceOrchestratorSnapshot>>,
+    draft_demoted_flag: Arc<AtomicBool>,
     drain_grace: Duration,
     worker_ready_timeout: Duration,
     draft_demoted: bool,
@@ -702,14 +709,17 @@ impl InferenceOrchestratorActor {
             pool_mode: InferencePoolMode::Solo,
             ..InferenceOrchestratorSnapshot::default()
         }));
+        let draft_demoted_flag = Arc::new(AtomicBool::new(false));
         let handle = InferenceOrchestratorHandle {
             tx,
             snapshot: Arc::clone(&snapshot),
+            draft_demoted: Arc::clone(&draft_demoted_flag),
         };
         let mut actor = Self {
             state: OrchestratorState::Solo(ActiveTopology::default()),
             hooks,
             snapshot,
+            draft_demoted_flag,
             drain_grace,
             worker_ready_timeout,
             draft_demoted: false,
@@ -761,21 +771,56 @@ impl InferenceOrchestratorActor {
         *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
     }
 
+    fn set_draft_demoted(&mut self, demoted: bool) {
+        self.draft_demoted = demoted;
+        self.draft_demoted_flag.store(demoted, Ordering::Release);
+    }
+
+    async fn enter_training_paused(&mut self) {
+        let prev_was_spec = self
+            .state
+            .active_topology()
+            .is_some_and(|t| t.draft_assignment.is_some());
+        let hint = self
+            .state
+            .active_topology()
+            .map(|t| t.applied_fingerprint.clone())
+            .filter(|s| !s.is_empty());
+        if prev_was_spec {
+            let inp = self.hooks.collect_input();
+            let _ = self
+                .hooks
+                .push_router_bridge_config(
+                    inp.router_base_url.clone(),
+                    None,
+                    inp.cluster_epoch,
+                    inp.auth_token.clone(),
+                )
+                .await;
+            let _ = self
+                .hooks
+                .stop_verifyd_speculative(
+                    inp.state_dir.clone(),
+                    crate::cluster::models::DEFAULT_VERIFYD_PORT,
+                )
+                .await;
+        }
+        self.hooks.clear_inference_work_units();
+        self.state = OrchestratorState::TrainingPaused {
+            resume_hint_fingerprint: hint,
+            paused_at: Utc::now(),
+        };
+        self.last_error = None;
+        self.publish_snapshot();
+    }
+
     async fn handle_event(&mut self, event: OrchestratorEvent) {
         match event {
             OrchestratorEvent::TrainingStarted => {
-                let hint = self
-                    .state
-                    .active_topology()
-                    .map(|t| t.applied_fingerprint.clone())
-                    .filter(|s| !s.is_empty());
-                self.hooks.clear_inference_work_units();
-                self.state = OrchestratorState::TrainingPaused {
-                    resume_hint_fingerprint: hint,
-                    paused_at: Utc::now(),
-                };
-                self.last_error = None;
-                self.publish_snapshot();
+                if !self.hooks.is_training_active() {
+                    return;
+                }
+                self.enter_training_paused().await;
             }
             OrchestratorEvent::TrainingEnded => {
                 if !self.hooks.is_training_active()
@@ -818,7 +863,7 @@ impl InferenceOrchestratorActor {
                     self.publish_snapshot();
                 }
                 if should_demote && !self.draft_demoted {
-                    self.draft_demoted = true;
+                    self.set_draft_demoted(true);
                     self.reconcile(TransitionReason::DraftDemoted).await;
                 }
             }
@@ -832,40 +877,7 @@ impl InferenceOrchestratorActor {
     async fn reconcile(&mut self, reason: TransitionReason) {
         if self.hooks.is_training_active() {
             if !matches!(self.state, OrchestratorState::TrainingPaused { .. }) {
-                let prev_was_spec = self
-                    .state
-                    .active_topology()
-                    .is_some_and(|t| t.draft_assignment.is_some());
-                let hint = self
-                    .state
-                    .active_topology()
-                    .map(|t| t.applied_fingerprint.clone())
-                    .filter(|s| !s.is_empty());
-                if prev_was_spec {
-                    let inp = self.hooks.collect_input();
-                    let _ = self
-                        .hooks
-                        .push_router_bridge_config(
-                            inp.router_base_url.clone(),
-                            None,
-                            inp.cluster_epoch,
-                            inp.auth_token.clone(),
-                        )
-                        .await;
-                    let _ = self
-                        .hooks
-                        .stop_verifyd_speculative(
-                            inp.state_dir.clone(),
-                            crate::cluster::models::DEFAULT_VERIFYD_PORT,
-                        )
-                        .await;
-                }
-                self.hooks.clear_inference_work_units();
-                self.state = OrchestratorState::TrainingPaused {
-                    resume_hint_fingerprint: hint,
-                    paused_at: Utc::now(),
-                };
-                self.publish_snapshot();
+                self.enter_training_paused().await;
             }
             return;
         }
@@ -876,17 +888,13 @@ impl InferenceOrchestratorActor {
 
         let input = self.hooks.collect_input();
         if input.training_active {
-            self.state = OrchestratorState::TrainingPaused {
-                resume_hint_fingerprint: None,
-                paused_at: Utc::now(),
-            };
-            self.publish_snapshot();
+            self.enter_training_paused().await;
             return;
         }
 
         // Reset draft demotion and failed-reload cooldown when model or config explicitly changes.
         if matches!(reason, TransitionReason::ModelChanged | TransitionReason::ConfigChanged) {
-            self.draft_demoted = false;
+            self.set_draft_demoted(false);
             self.last_failed_fingerprint = None;
             self.last_failed_at = None;
         }
@@ -942,8 +950,14 @@ impl InferenceOrchestratorActor {
         let stale_disk_rpc = previous.applied_fingerprint.is_empty()
             && plan.rpc_endpoints.is_empty()
             && engine_config_has_stale_rpc(&input.state_dir, &input.engine_dir);
+        let spec_changed = previous.draft_assignment.is_some()
+            && plan.draft_assignment.is_some()
+            && (matches!(
+                reason,
+                TransitionReason::ModelChanged | TransitionReason::ConfigChanged
+            ) || previous.applied_fingerprint != plan.desired_topology_fingerprint);
         let entering_speculative = plan.draft_assignment.is_some()
-            && (previous.draft_assignment.is_none() || !engine_healthy);
+            && (previous.draft_assignment.is_none() || !engine_healthy || spec_changed);
         let leaving_speculative =
             previous.draft_assignment.is_some() && plan.draft_assignment.is_none();
         let need_restart = requires_llama_server_restart(&previous, &plan)
@@ -963,6 +977,23 @@ impl InferenceOrchestratorActor {
                     .await;
                 let drain_deadline = Instant::now() + self.drain_grace;
                 while Instant::now() < drain_deadline {
+                    if self.hooks.is_training_active() {
+                        let _ = self
+                            .hooks
+                            .set_router_reconfiguring(
+                                input.router_base_url.clone(),
+                                false,
+                                hold_timeout_ms,
+                            )
+                            .await;
+                        self.hooks.clear_inference_work_units();
+                        self.state = OrchestratorState::TrainingPaused {
+                            resume_hint_fingerprint: None,
+                            paused_at: Utc::now(),
+                        };
+                        self.publish_snapshot();
+                        return;
+                    }
                     match self
                         .hooks
                         .query_router_active_slots(input.router_base_url.clone())
@@ -971,6 +1002,23 @@ impl InferenceOrchestratorActor {
                         Ok((0, _)) | Err(_) => break,
                         Ok(_) => tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await,
                     }
+                }
+                if self.hooks.is_training_active() {
+                    let _ = self
+                        .hooks
+                        .set_router_reconfiguring(
+                            input.router_base_url.clone(),
+                            false,
+                            hold_timeout_ms,
+                        )
+                        .await;
+                    self.hooks.clear_inference_work_units();
+                    self.state = OrchestratorState::TrainingPaused {
+                        resume_hint_fingerprint: None,
+                        paused_at: Utc::now(),
+                    };
+                    self.publish_snapshot();
+                    return;
                 }
                 self.hooks.assign_worker_units(&plan);
                 let draft_node_ids: Vec<String> = plan
@@ -982,6 +1030,23 @@ impl InferenceOrchestratorActor {
                 if !draft_node_ids.is_empty() {
                     let ready_deadline = Instant::now() + self.worker_ready_timeout;
                     while Instant::now() < ready_deadline {
+                        if self.hooks.is_training_active() {
+                            let _ = self
+                                .hooks
+                                .set_router_reconfiguring(
+                                    input.router_base_url.clone(),
+                                    false,
+                                    hold_timeout_ms,
+                                )
+                                .await;
+                            self.hooks.clear_inference_work_units();
+                            self.state = OrchestratorState::TrainingPaused {
+                                resume_hint_fingerprint: None,
+                                paused_at: Utc::now(),
+                            };
+                            self.publish_snapshot();
+                            return;
+                        }
                         if self.hooks.workers_draft_ready(&draft_node_ids) {
                             break;
                         }
@@ -998,9 +1063,29 @@ impl InferenceOrchestratorActor {
                     )
                     .await;
                 if let Err(err) = start_res {
-                    // Self-heal: demote SpeculativeDraft cleanly and ensure llama-server stays up!
-                    self.last_error = Some(format!("oflo-verifyd startup failed (demoting to standard mode): {err}"));
-                    self.draft_demoted = true;
+                    // Self-heal: demote SpeculativeDraft cleanly, restore non-draft worker units,
+                    // reload llama-server, and reconcile self.state to the restored topology!
+                    self.last_error = Some(format!(
+                        "oflo-verifyd startup failed (demoting to standard mode): {err}"
+                    ));
+                    self.set_draft_demoted(true);
+                    let mut fallback_opts = input.options.clone();
+                    fallback_opts.draft_demoted = true;
+                    let fallback_plan = plan_inference_pool_with_options(
+                        input.cluster_epoch,
+                        &input.coordinator_ip,
+                        &input.auth_token,
+                        &input.primary_node,
+                        &input.remote_workers,
+                        &input.model_tag,
+                        &input.model_digest,
+                        input.model_gguf_mb,
+                        input.kv_cache_mb,
+                        input.primary_max_slots,
+                        input.ctx_size,
+                        &fallback_opts,
+                    );
+                    self.hooks.assign_worker_units(&fallback_plan);
                     let _ = self
                         .hooks
                         .push_router_bridge_config(
@@ -1010,15 +1095,24 @@ impl InferenceOrchestratorActor {
                             input.auth_token.clone(),
                         )
                         .await;
-                    let _ = self
+                    let fallback_device_order = if fallback_plan.device_order.is_empty() {
+                        vec!["CUDA0".to_string()]
+                    } else {
+                        fallback_plan.device_order.clone()
+                    };
+                    let reload_res = self
                         .hooks
                         .reload_llama_server(
                             input.state_dir.clone(),
                             input.engine_dir.clone(),
                             RpcPoolReconfigureOptions {
-                                device_order: vec!["CUDA0".to_string()],
-                                rpc_endpoints: Vec::new(),
-                                tensor_split: None,
+                                device_order: fallback_device_order,
+                                rpc_endpoints: fallback_plan.rpc_endpoints.clone(),
+                                tensor_split: if fallback_plan.tensor_split.is_empty() {
+                                    None
+                                } else {
+                                    Some(fallback_plan.tensor_split.clone())
+                                },
                                 load_timeout: Duration::from_secs(60),
                                 hold_timeout_ms,
                                 router_reconfiguring_url: Some(input.router_base_url.clone()),
@@ -1027,8 +1121,43 @@ impl InferenceOrchestratorActor {
                         .await;
                     let _ = self
                         .hooks
-                        .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                        .push_router_backends(
+                            input.router_base_url.clone(),
+                            fallback_plan.router_payload.clone(),
+                        )
                         .await;
+                    let _ = self
+                        .hooks
+                        .set_router_reconfiguring(
+                            input.router_base_url.clone(),
+                            false,
+                            hold_timeout_ms,
+                        )
+                        .await;
+                    match reload_res {
+                        Ok(outcome) if outcome.ok => {
+                            let restored_topo = ActiveTopology {
+                                pool_mode: fallback_plan.pool_mode,
+                                applied_fingerprint: fallback_plan
+                                    .desired_topology_fingerprint
+                                    .clone(),
+                                device_order: fallback_plan.device_order.clone(),
+                                rpc_endpoints: fallback_plan.rpc_endpoints.clone(),
+                                tensor_split: fallback_plan.tensor_split.clone(),
+                                pipeline_stages: fallback_plan.per_node_layers.clone(),
+                                node_activities: fallback_plan.node_activities.clone(),
+                                draft_assignment: None,
+                                measured_tok_per_sec: previous.measured_tok_per_sec,
+                                speculative_accept_rate: None,
+                            };
+                            self.state = OrchestratorState::from_active(restored_topo);
+                        }
+                        _ => {
+                            let mut rolled_back = previous;
+                            rolled_back.draft_assignment = None;
+                            self.state = OrchestratorState::from_active(rolled_back);
+                        }
+                    }
                     self.publish_snapshot();
                     return;
                 }
@@ -1066,7 +1195,16 @@ impl InferenceOrchestratorActor {
                         .await;
                     // Restore llama-server (:11436) only if it is not already listening.
                     if self.hooks.verify_engine_props_healthy().await.is_err() {
+                        let hold_timeout_ms = 45_000_u64;
                         let _ = self
+                            .hooks
+                            .set_router_reconfiguring(
+                                input.router_base_url.clone(),
+                                true,
+                                hold_timeout_ms,
+                            )
+                            .await;
+                        let reload_res = self
                             .hooks
                             .reload_llama_server(
                                 input.state_dir.clone(),
@@ -1076,11 +1214,44 @@ impl InferenceOrchestratorActor {
                                     rpc_endpoints: plan.rpc_endpoints.clone(),
                                     tensor_split: None,
                                     load_timeout: Duration::from_secs(60),
-                                    hold_timeout_ms: 45_000,
+                                    hold_timeout_ms,
                                     router_reconfiguring_url: Some(input.router_base_url.clone()),
                                 },
                             )
                             .await;
+                        let _ = self
+                            .hooks
+                            .set_router_reconfiguring(
+                                input.router_base_url.clone(),
+                                false,
+                                hold_timeout_ms,
+                            )
+                            .await;
+                        match reload_res {
+                            Ok(outcome) if outcome.ok => {}
+                            Ok(outcome) => {
+                                self.last_error = outcome.error_detail.or(Some(outcome.message));
+                                self.last_failed_fingerprint =
+                                    Some(plan.desired_topology_fingerprint.clone());
+                                self.last_failed_at = Some(Instant::now());
+                                let mut restored = previous;
+                                restored.draft_assignment = None;
+                                self.state = OrchestratorState::from_active(restored);
+                                self.publish_snapshot();
+                                return;
+                            }
+                            Err(err) => {
+                                self.last_error = Some(err);
+                                self.last_failed_fingerprint =
+                                    Some(plan.desired_topology_fingerprint.clone());
+                                self.last_failed_at = Some(Instant::now());
+                                let mut restored = previous;
+                                restored.draft_assignment = None;
+                                self.state = OrchestratorState::from_active(restored);
+                                self.publish_snapshot();
+                                return;
+                            }
+                        }
                     }
                 }
                 self.hooks.assign_worker_units(&plan);
@@ -1186,6 +1357,15 @@ impl InferenceOrchestratorActor {
             }
         }
 
+        if self.hooks.is_training_active() {
+            let _ = self
+                .hooks
+                .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                .await;
+            self.enter_training_paused().await;
+            return;
+        }
+
         // 3) Dispatch WorkUnitSpec::RpcBackbone to target workers and await WorkerPhase::RpcServing.
         self.hooks.assign_worker_units(&plan);
         let rpc_node_ids: Vec<String> = plan
@@ -1197,11 +1377,48 @@ impl InferenceOrchestratorActor {
         if !rpc_node_ids.is_empty() {
             let ready_deadline = Instant::now() + self.worker_ready_timeout;
             while Instant::now() < ready_deadline {
+                if self.hooks.is_training_active() {
+                    let _ = self
+                        .hooks
+                        .set_router_reconfiguring(
+                            input.router_base_url.clone(),
+                            false,
+                            hold_timeout_ms,
+                        )
+                        .await;
+                    self.enter_training_paused().await;
+                    return;
+                }
                 if self.hooks.workers_rpc_ready(&rpc_node_ids) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
+        }
+
+        if self.hooks.is_training_active() {
+            let _ = self
+                .hooks
+                .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                .await;
+            self.enter_training_paused().await;
+            return;
+        }
+
+        if leaving_speculative {
+            let _ = self
+                .hooks
+                .push_router_bridge_config(
+                    input.router_base_url.clone(),
+                    None,
+                    input.cluster_epoch,
+                    input.auth_token.clone(),
+                )
+                .await;
+            let _ = self
+                .hooks
+                .stop_verifyd_speculative(input.state_dir.clone(), verifyd_port)
+                .await;
         }
 
         // 4) Enter Reconfiguring and reload ONLY llama-server (jstack-router stays alive on :11434).
@@ -1275,6 +1492,7 @@ impl InferenceOrchestratorActor {
             }
             Ok(outcome) => {
                 // Reload returned ok=false (already rolled back .bak + restarted fallback).
+                self.hooks.clear_inference_work_units();
                 let _ = self
                     .hooks
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
@@ -1285,6 +1503,7 @@ impl InferenceOrchestratorActor {
                 self.state = OrchestratorState::from_active(previous);
             }
             Err(err) => {
+                self.hooks.clear_inference_work_units();
                 let _ = self
                     .hooks
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
@@ -1327,6 +1546,8 @@ mod tests {
         active_slots: AtomicUsize,
         rpc_ready: AtomicBool,
         reload_should_fail: AtomicBool,
+        verifyd_start_should_fail: AtomicBool,
+        engine_props_healthy: AtomicBool,
         reload_calls: AtomicUsize,
         reconfig_log: Mutex<Vec<bool>>,
         assigned_modes: Mutex<Vec<InferencePoolMode>>,
@@ -1341,6 +1562,8 @@ mod tests {
                 active_slots: AtomicUsize::new(0),
                 rpc_ready: AtomicBool::new(true),
                 reload_should_fail: AtomicBool::new(false),
+                verifyd_start_should_fail: AtomicBool::new(false),
+                engine_props_healthy: AtomicBool::new(true),
                 reload_calls: AtomicUsize::new(0),
                 reconfig_log: Mutex::new(Vec::new()),
                 assigned_modes: Mutex::new(Vec::new()),
@@ -1424,8 +1647,31 @@ mod tests {
                 }
             })
         }
+        fn start_verifyd_speculative(
+            &self,
+            _sd: PathBuf,
+            _ed: PathBuf,
+            _verifyd_port: u16,
+            _load_timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            let fail = self.verifyd_start_should_fail.load(Ordering::Acquire);
+            Box::pin(async move {
+                if fail {
+                    Err("simulated verifyd bind failure".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        }
         fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>> {
-            Box::pin(async { Ok(()) })
+            let ok = self.engine_props_healthy.load(Ordering::Acquire);
+            Box::pin(async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err("engine not listening".to_string())
+                }
+            })
         }
     }
 
@@ -1577,6 +1823,70 @@ mod tests {
 
         handle.shutdown();
         let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn spurious_training_started_ignored_and_speculative_failures_recover_cleanly() {
+        let mut inp = sample_input(10_000, true, false);
+        inp.remote_workers[0].available_draft_models.push(DraftModelDescriptor {
+            tag: "dflash-2:q4".into(),
+            digest: "sha256-draft".into(),
+            path: "C:\\models\\dflash-2.gguf".into(),
+            family: "muse".into(),
+            size_mb: 1900,
+        });
+        let hooks = MockHooks::new(inp.clone());
+        let (handle, join) = InferenceOrchestratorActor::spawn(
+            hooks.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+
+        handle.request_reconcile(TransitionReason::Startup);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(handle.snapshot().pool_mode, InferencePoolMode::SpeculativeDraft);
+
+        // 1. Spurious TrainingStarted when training is NOT active must be ignored.
+        handle.notify_training_started();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.snapshot().pool_mode, InferencePoolMode::SpeculativeDraft);
+        assert_ne!(handle.snapshot().orchestrator_phase, "training_paused");
+
+        // 2. Leaving speculative when llama-server needs reload must wrap with reconfiguring(true/false)
+        // and surface reload failure instead of silently reporting success.
+        hooks.engine_props_healthy.store(false, Ordering::Release);
+        hooks.reload_should_fail.store(true, Ordering::Release);
+        hooks.reconfig_log.lock().unwrap().clear();
+        handle.record_telemetry(Some(40.0), 10, 220);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(handle.is_draft_demoted());
+        assert_eq!(*hooks.reconfig_log.lock().unwrap(), vec![true, false]);
+        assert!(handle.snapshot().last_error.is_some());
+
+        handle.shutdown();
+        let _ = join.await;
+
+        // 3. Entering speculative when verifyd startup fails must demote, restore non-draft worker units,
+        // and transition self.state cleanly to ParallelSlots.
+        let hooks2 = MockHooks::new(inp);
+        hooks2.verifyd_start_should_fail.store(true, Ordering::Release);
+        let (handle2, join2) = InferenceOrchestratorActor::spawn(
+            hooks2.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        handle2.request_reconcile(TransitionReason::Startup);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(handle2.is_draft_demoted());
+        assert_eq!(handle2.snapshot().pool_mode, InferencePoolMode::ParallelSlots);
+        assert_eq!(
+            hooks2.assigned_modes.lock().unwrap().last().copied(),
+            Some(InferencePoolMode::ParallelSlots)
+        );
+        assert!(hooks2.reconfig_log.lock().unwrap().ends_with(&[false]));
+
+        handle2.shutdown();
+        let _ = join2.await;
     }
 
     #[test]

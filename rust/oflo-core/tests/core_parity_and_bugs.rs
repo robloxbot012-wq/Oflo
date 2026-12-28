@@ -437,7 +437,7 @@ fn training_schedule_same_day_overnight_days_and_supervisor() {
     let train_cfg_path = train_dir.join("config.json");
     fs::write(&train_cfg_path, "{}").unwrap();
 
-    let store = OfloConfigStore::new(tmp.path().join("state"), None);
+    let store = OfloConfigStore::new(tmp.path().join("state"), Some(tmp.path().to_path_buf()));
     let mut cfg = OfloConfig::default();
     cfg.training_dir = train_dir.to_string_lossy().to_string();
     cfg.training.schedule = same_day;

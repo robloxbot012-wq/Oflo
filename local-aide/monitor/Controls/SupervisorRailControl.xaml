@@ -8,63 +8,83 @@
             BorderBrush="{DynamicResource GlassCardBorder}"
             BorderThickness="1"
             CornerRadius="{StaticResource RadiusCard}"
-            Padding="16,10">
+            Padding="18,12">
         <StackPanel>
-            <!-- Clean 3-Zone Architectural Header (Backend Graphify removed from frontend; zero stacked pills) -->
+            <!-- Top Band: 3-Zone Architectural Header (Zero horizontal StackPanel clipping) -->
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="1.15*"/>
+                    <ColumnDefinition Width="1.05*"/>
                     <ColumnDefinition Width="1"/>
-                    <ColumnDefinition Width="1.45*"/>
+                    <ColumnDefinition Width="1.65*"/>
                     <ColumnDefinition Width="1"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
                 <!-- Zone 1: Offload Guard -->
                 <StackPanel Grid.Column="0" Margin="0,0,16,0" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                        <Path x:Name="RailAccentPip" Data="{StaticResource IconShield}" Width="12" Height="12" Stretch="Uniform"
+                    <Grid Margin="0,0,0,3">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Path x:Name="RailAccentPip" Grid.Column="0" Data="{StaticResource IconShield}" Width="12" Height="12" Stretch="Uniform"
                               Stroke="{DynamicResource SignalLocal}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="Offload Guard" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="HarnessesText" Text="0 Conn · 0 Active" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
-                        <TextBlock x:Name="OffloadedCallsText" Text="0 Calls" Style="{DynamicResource TypeTitle2}" VerticalAlignment="Bottom"/>
-                        <TextBlock x:Name="AvoidedSummaryText" Style="{DynamicResource TypeCaption}" VerticalAlignment="Bottom" Margin="8,0,0,2" TextTrimming="CharacterEllipsis">
+                        <TextBlock Grid.Column="1" Text="Offload Guard" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="HarnessesText" Grid.Column="2" Text="0 Conn · 0 Active" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="OffloadedCallsText" Grid.Column="0" Text="0 Calls" Style="{DynamicResource TypeTitle2}" VerticalAlignment="Bottom"/>
+                        <TextBlock x:Name="AvoidedSummaryText" Grid.Column="1" Style="{DynamicResource TypeCaption}" VerticalAlignment="Bottom" Margin="8,0,0,2" TextTrimming="CharacterEllipsis">
                             <Run x:Name="AvoidedUsdRun" Text="$0.00" Foreground="{DynamicResource TextSecondary}"/>
                             <Run x:Name="SavedTokensRun" Text=" · 0 Tok" Foreground="{DynamicResource TextTertiary}"/>
                         </TextBlock>
-                    </StackPanel>
+                    </Grid>
                 </StackPanel>
 
                 <Border Grid.Column="1" Background="{DynamicResource BorderHairline}" Margin="0,2"/>
 
-                <!-- Zone 2: Engine & Active Model -->
+                <!-- Zone 2: Engine & Active Model (Strict 3-Column Grid — Model cleanly ellipses, GPU/Slots never clip) -->
                 <StackPanel Grid.Column="2" Margin="16,0" VerticalAlignment="Center">
-                    <DockPanel Margin="0,0,0,2">
-                        <TextBlock x:Name="RouterStatusText" DockPanel.Dock="Right" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis">
+                    <Grid Margin="0,0,0,3">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Engine &amp; Router" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="RouterStatusText" Grid.Column="1" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis">
                             <Run x:Name="RouterLabelRun" Text="Offline" Foreground="{DynamicResource SignalDanger}"/>
                             <Run x:Name="CircuitStateRun" Text="" Foreground="{DynamicResource TextSecondary}"/>
                         </TextBlock>
-                        <TextBlock Text="Engine &amp; Router" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    </DockPanel>
-                    <DockPanel>
-                        <TextBlock x:Name="ActiveSlotsText" DockPanel.Dock="Right" Text="0/0 Idle" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock x:Name="ActiveModelText" Text="None" Style="{DynamicResource TypeHeadline}" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock x:Name="GpuPulseText" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" TextTrimming="CharacterEllipsis" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </DockPanel>
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="ActiveModelText" Grid.Column="0" Text="None" Style="{DynamicResource TypeHeadline}" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="GpuPulseText" Grid.Column="1" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ActiveSlotsText" Grid.Column="2" Text="0/0 Idle" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                    </Grid>
                 </StackPanel>
 
                 <Border Grid.Column="3" Background="{DynamicResource BorderHairline}" Margin="0,2"/>
 
                 <!-- Zone 3: Route Mode (Single Sliding Liquid Glass Pill) + Guards -->
                 <StackPanel Grid.Column="4" Margin="16,0,0,0" VerticalAlignment="Center">
-                    <DockPanel Margin="0,0,0,4">
-                        <TextBlock x:Name="HookGuardsText" DockPanel.Dock="Right" Text="0 Blocks" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="10,0,0,0"/>
-                        <TextBlock Text="Route" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    </DockPanel>
+                    <Grid Margin="0,0,0,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Route" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="HookGuardsText" Grid.Column="1" Text="0 Blocks" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Right" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                    </Grid>
                     <controls:SegmentedControl x:Name="RouteModeSegmented"
                                                ToolTip="Low (Cloud-First) · Med (Recommended) · Agg (Max Offload)"/>
                 </StackPanel>
@@ -83,15 +103,33 @@
                 </StackPanel>
             </Grid>
 
+            <!-- Unified Bottom Band: Integrated Cluster GPUs Strip (Same Card, Separated by Hairline) -->
+            <StackPanel x:Name="ClusterGpuSection" Visibility="Collapsed" Margin="0,10,0,0">
+                <Border Height="1" Background="{DynamicResource BorderHairline}" Margin="0,0,0,9"/>
+                <Grid Margin="0,0,0,6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Cluster GPUs" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                        <TextBlock Text=" · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ClusterGpuModeText" Text="Solo" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock x:Name="ClusterGpuSummaryText" Grid.Column="1" Text="" Style="{DynamicResource TypeCaption}" FontWeight="Medium" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                </Grid>
+                <StackPanel x:Name="ClusterGpuRowsPanel"/>
+            </StackPanel>
+
             <!-- Active Alert Banner (shown only on alerts) -->
             <Border x:Name="AlertBanner"
                     Visibility="Collapsed"
-                    Background="{DynamicResource SurfaceControl}"
-                    BorderBrush="{DynamicResource BorderHairline}"
+                    Background="{DynamicResource SurfaceWindow}"
+                    BorderBrush="{DynamicResource GlassCardBorder}"
                     BorderThickness="1"
-                    CornerRadius="{StaticResource RadiusControl}"
-                    Padding="10,6"
-                    Margin="0,8,0,0">
+                    CornerRadius="10"
+                    Padding="12,7"
+                    Margin="0,10,0,0">
                 <StackPanel Orientation="Horizontal">
                     <TextBlock x:Name="AlertTitleText" Text="" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/>
                     <TextBlock x:Name="AlertDetailText" Text="" Style="{DynamicResource TypeCaption}" Margin="8,0,0,0" Visibility="Collapsed"/>

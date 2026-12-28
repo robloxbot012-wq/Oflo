@@ -399,6 +399,23 @@ public sealed class FluidGlassLensController
     public double CurrentPosition => _posSpring.Value;
     public double CurrentVelocity => _isManualDragging ? _manualVelocity : _posSpring.Velocity;
     public bool HasInitialized => _hasInitialized;
+    public bool IsAnimating => _posSpring.IsActive || (_widthSpring?.IsActive ?? false);
+
+    public void RetargetWhileAnimating(double targetPosition, double? targetWidth = null)
+    {
+        if (!IsAnimating)
+        {
+            SnapImmediate(targetPosition, targetWidth);
+            return;
+        }
+        _posSpring.SetTarget(targetPosition, SpringSpec.LiquidGlass);
+        if (targetWidth.HasValue)
+        {
+            if (_widthSpring != null) _widthSpring.SetTarget(targetWidth.Value, SpringSpec.LiquidGlass);
+            else _lensElement.Width = Math.Max(0.0, targetWidth.Value);
+            SyncShaderGeometry();
+        }
+    }
 
     public void SnapImmediate(double position, double? width = null)
     {

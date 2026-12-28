@@ -102,6 +102,48 @@ fn canonical_machine_slug(node_id: &str, host_name: &str) -> String {
         .collect()
 }
 
+/// Resolves the canonical, node-rename-invariant device slot identity used by BOTH
+/// `upsert_heartbeat_with_route` and `is_same_physical_machine`.
+///
+/// - Ignores default single-GPU echoes where `device_slot_id == node_id` so renaming a single-GPU
+///   worker still evicts its stale lease.
+/// - Strips a leading `{node_id}:` prefix (e.g. `node-old:gpu0` -> `gpu0`) so multi-GPU slot
+///   identity stays stable across node renames while keeping distinct GPUs (`gpu0` vs `gpu1`)
+///   strictly separated even on the same IP or blank `host_name`.
+fn normalize_device_slot_token(node_id: &str, raw_slot: &str) -> Option<String> {
+    let node_id = node_id.trim();
+    let raw_slot = raw_slot.trim();
+    if raw_slot.is_empty() || (!node_id.is_empty() && raw_slot.eq_ignore_ascii_case(node_id)) {
+        return None;
+    }
+    let stripped = if !node_id.is_empty()
+        && raw_slot.len() > node_id.len() + 1
+        && raw_slot[..node_id.len()].eq_ignore_ascii_case(node_id)
+        && raw_slot.as_bytes()[node_id.len()] == b':'
+    {
+        raw_slot[node_id.len() + 1..].trim()
+    } else {
+        raw_slot
+    };
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_ascii_lowercase())
+    }
+}
+
+fn resolve_device_slot_identity(cap: &ClusterNodeCapability) -> Option<String> {
+    normalize_device_slot_token(&cap.node_id, &cap.device_slot_id)
+        .or_else(|| cap.gpu_device_index.map(|i| format!("gpu{i}")))
+}
+
+fn resolve_record_device_slot_identity(rec: &ClusterLeaseRecord) -> Option<String> {
+    rec.device_slot_id
+        .as_deref()
+        .and_then(|s| normalize_device_slot_token(&rec.node_id, s))
+        .or_else(|| resolve_device_slot_identity(&rec.capability))
+}
+
 fn is_same_physical_machine(
     existing: &ClusterLeaseRecord,
     incoming: &ClusterNodeCapability,
@@ -113,26 +155,17 @@ fn is_same_physical_machine(
         return true;
     }
 
-    // Distinct GPU device slots on the same multi-PCIe host MUST coexist as separate leases.
-    let ex_slot = existing
-        .device_slot_id
-        .as_deref()
-        .unwrap_or(&existing.capability.device_slot_id)
-        .trim();
-    let in_slot = incoming.device_slot_id.trim();
-    let same_host_name = {
-        let ex_host = normalize_machine_name(&existing.capability.host_name);
-        let in_host = normalize_machine_name(&incoming.host_name);
-        !ex_host.is_empty() && !in_host.is_empty() && ex_host == in_host
-    };
-    if same_host_name && (!ex_slot.is_empty() || !in_slot.is_empty()) && ex_slot != in_slot {
-        return false;
-    }
-    if same_host_name
-        && existing.capability.gpu_device_index.is_some()
+    // Distinct GPU device slots / indices on the same physical host or shared IP MUST coexist
+    // as separate leases regardless of whether `host_name` matches or is blank.
+    if existing.capability.gpu_device_index.is_some()
         && incoming.gpu_device_index.is_some()
         && existing.capability.gpu_device_index != incoming.gpu_device_index
     {
+        return false;
+    }
+    let ex_slot = resolve_record_device_slot_identity(existing);
+    let in_slot = resolve_device_slot_identity(incoming);
+    if ex_slot != in_slot {
         return false;
     }
 
@@ -330,11 +363,7 @@ impl ClusterLeaseRegistry {
             self.default_lease_ttl_sec(),
         );
         cap.last_heartbeat_utc = now;
-        let device_slot_id = if !cap.device_slot_id.trim().is_empty() {
-            Some(cap.device_slot_id.trim().to_string())
-        } else {
-            cap.gpu_device_index.map(|i| format!("{}:gpu{i}", cap.node_id))
-        };
+        let device_slot_id = resolve_device_slot_identity(&cap);
 
         if let Some(ref err_msg) = cap.worker_error {
             if !err_msg.trim().is_empty() {
@@ -1118,5 +1147,66 @@ mod tests {
         assert_eq!(dir.effective_link_class, Some(WireLinkClass::LanWifi));
         assert_eq!(dir.preferred_delta_format.as_deref(), Some("safetensors+zstd"));
         assert_eq!(dir.lease_ttl_sec, 25);
+    }
+
+    #[test]
+    fn multi_gpu_siblings_on_same_ip_coexist_while_renamed_nodes_evict_stale_leases() {
+        let reg = ClusterLeaseRegistry::new(12);
+        let t0 = Utc::now();
+
+        // Two multi-GPU sibling workers on the SAME IP (even with blank host_name and identical VRAM/role)
+        // must coexist without evicting each other.
+        let mut gpu0 = make_cap("rig-gpu0", true);
+        gpu0.host_name = String::new();
+        gpu0.preferred_ip = "192.168.1.77".to_string();
+        gpu0.gpu_device_index = Some(0);
+        gpu0.device_slot_id = "rig-gpu0:gpu0".to_string();
+
+        let mut gpu1 = make_cap("rig-gpu1", true);
+        gpu1.host_name = String::new();
+        gpu1.preferred_ip = "192.168.1.77".to_string();
+        gpu1.gpu_device_index = Some(1);
+        gpu1.device_slot_id = "rig-gpu1:gpu1".to_string();
+
+        reg.upsert_heartbeat(t0, gpu0, None, Some(12)).unwrap();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(1), gpu1, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 2);
+        assert!(reg.get_lease("rig-gpu0").is_some());
+        assert!(reg.get_lease("rig-gpu1").is_some());
+
+        // Renaming gpu0 (same IP + same slot gpu0) evicts stale rig-gpu0 while preserving rig-gpu1.
+        let mut gpu0_renamed = make_cap("node-rig-gpu0-v2", true);
+        gpu0_renamed.host_name = String::new();
+        gpu0_renamed.preferred_ip = "192.168.1.77".to_string();
+        gpu0_renamed.gpu_device_index = Some(0);
+        gpu0_renamed.device_slot_id = "node-rig-gpu0-v2:gpu0".to_string();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(2), gpu0_renamed, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 2);
+        assert!(reg.get_lease("rig-gpu0").is_none());
+        assert!(reg.get_lease("node-rig-gpu0-v2").is_some());
+        assert!(reg.get_lease("rig-gpu1").is_some());
+
+        // Single-GPU WorkerAgent echoing device_slot_id == node_id must still evict stale lease on rename.
+        let mut single_old = make_cap("DESKTOP-OLD", true);
+        single_old.host_name = "WORKSTATION-A".to_string();
+        single_old.preferred_ip = "192.168.1.88".to_string();
+        single_old.gpu_device_index = None;
+        single_old.device_slot_id = "DESKTOP-OLD".to_string();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(3), single_old, None, Some(12))
+            .unwrap();
+
+        let mut single_new = make_cap("node-workstation-a", true);
+        single_new.host_name = "WORKSTATION-A".to_string();
+        single_new.preferred_ip = "192.168.1.88".to_string();
+        single_new.gpu_device_index = None;
+        single_new.device_slot_id = "node-workstation-a".to_string();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(4), single_new, None, Some(12))
+            .unwrap();
+
+        assert!(reg.get_lease("DESKTOP-OLD").is_none());
+        assert!(reg.get_lease("node-workstation-a").is_some());
+        assert_eq!(reg.all_leases().len(), 3);
     }
 }

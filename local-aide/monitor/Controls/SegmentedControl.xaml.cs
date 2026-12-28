@@ -100,6 +100,8 @@ public partial class SegmentedControl : UserControl
     {
         if (index < 0 || index >= _buttons.Count) return;
         bool changed = _selectedIndex != index;
+        if (!changed && _hasPositionedOnce)
+            return;
         _selectedIndex = index;
         _scrubHoverIndex = -1;
         UpdateVisualSelection(animate: _hasPositionedOnce);
@@ -117,7 +119,19 @@ public partial class SegmentedControl : UserControl
 
     private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        UpdateVisualSelection(animate: false);
+        if (_selectedIndex < 0 || _selectedIndex >= _buttons.Count) return;
+        double totalW = RootGrid.ActualWidth;
+        if (totalW <= 0 || _buttons.Count == 0) return;
+
+        double segW = totalW / _buttons.Count;
+        double targetX = _selectedIndex * segW;
+        ThumbBorder.Width = Math.Max(0.0, segW);
+
+        // Preserve active glide if content below resized/toggled a scrollbar during transition
+        if (_hasPositionedOnce && _lens.IsAnimating)
+            _lens.RetargetWhileAnimating(targetX, segW);
+        else
+            UpdateVisualSelection(animate: false);
     }
 
     private void RootGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)

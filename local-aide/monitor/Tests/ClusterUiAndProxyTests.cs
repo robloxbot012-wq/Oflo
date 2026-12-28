@@ -2421,10 +2421,9 @@ public sealed class ClusterUiAndProxyTests
     [Fact]
     public void LanStatsServer_ClusterTraining_AutoEngagesMultiGpuPoolAndSupportsWorkerOverride()
     {
-        // Even if Cluster.Training.Enabled was left at legacy default (false),
-        // >=2 active contributing GPUs in Cluster Mode (e.g. ServerPC 24GB + Host RTX 5080 16GB)
-        // must automatically emit -ClusterMode and pool both GPUs.
-        var cfg = OfloConfig.Default with
+        // Regression test: when Cluster.Training.Enabled == false, -ClusterMode MUST NOT be
+        // forced ON even when >=2 contributing GPUs are online in Cluster Mode.
+        var disabledCfg = OfloConfig.Default with
         {
             Role = OfloRole.Cluster,
             Cluster = ClusterConfigDto.Default with
@@ -2441,11 +2440,28 @@ public sealed class ClusterUiAndProxyTests
             new() { NodeId = "host-5080", HostName = "DESKTOP-UG77E1I", NodeMode = "host", GpuName = "RTX 5080", VramTotalMb = 16303, ContributeHostHardware = true, Included = true }
         };
 
+        string disabledArgs = LanStatsServer.BuildTrainingScriptArguments(
+            @"C:\oflo\training\run-training.ps1",
+            @"C:\oflo\training",
+            enableContinuous: true,
+            disabledCfg,
+            participants);
+        Assert.DoesNotContain("-ClusterMode", disabledArgs);
+
+        // When Cluster.Training.Enabled == true, -ClusterMode IS emitted and supports worker overrides.
+        var enabledCfg = disabledCfg with
+        {
+            Cluster = disabledCfg.Cluster with
+            {
+                Training = disabledCfg.Cluster.Training with { Enabled = true }
+            }
+        };
+
         string serverArgs = LanStatsServer.BuildTrainingScriptArguments(
             @"C:\oflo\training\run-training.ps1",
             @"C:\oflo\training",
             enableContinuous: true,
-            cfg,
+            enabledCfg,
             participants);
         Assert.Contains("-ClusterMode", serverArgs);
         Assert.Contains("-ClusterRole \"server\"", serverArgs);
@@ -2456,7 +2472,7 @@ public sealed class ClusterUiAndProxyTests
             @"C:\oflo\training\run-training.ps1",
             @"C:\oflo\training",
             enableContinuous: true,
-            cfg,
+            enabledCfg,
             participants,
             clusterRoleOverride: "worker",
             clusterNodesFilePath: @"C:\oflo\training\state\cluster-training-nodes.json");

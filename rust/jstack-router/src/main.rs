@@ -253,7 +253,9 @@ impl SlotScheduler {
                 s.busy = true;
                 s.lane = Some(lane.to_string());
                 if let Some(ph) = prefix_hash {
-                    s.last_prefix_hash = Some(ph);
+                    if s.last_prefix_hash.as_deref() != Some(ph.as_str()) {
+                        s.last_prefix_hash = Some(ph);
+                    }
                 }
                 s.last_used_ms = now_ms();
                 return SlotGuard {
@@ -281,7 +283,27 @@ impl SlotScheduler {
             Some(rx)
         };
 
-        let slot_id = rx_opt.unwrap().await.unwrap_or(0);
+        struct WaiterRxGuard {
+            scheduler: Arc<SlotScheduler>,
+            rx: Option<oneshot::Receiver<usize>>,
+        }
+        impl Drop for WaiterRxGuard {
+            fn drop(&mut self) {
+                if let Some(mut rx) = self.rx.take() {
+                    rx.close();
+                    if let Ok(slot_id) = rx.try_recv() {
+                        self.scheduler.release(slot_id);
+                    }
+                }
+            }
+        }
+
+        let mut rx_guard = WaiterRxGuard {
+            scheduler: Arc::clone(self),
+            rx: rx_opt,
+        };
+        let slot_id = rx_guard.rx.as_mut().unwrap().await.unwrap_or(0);
+        rx_guard.rx = None;
         SlotGuard {
             scheduler: Arc::clone(self),
             slot_id,
@@ -290,29 +312,30 @@ impl SlotScheduler {
     }
 
     fn pick_free_slot(slots: &[SlotInfo], lane: &str, prefix_hash: Option<&str>) -> Option<usize> {
-        let free: Vec<&SlotInfo> = slots.iter().filter(|s| !s.busy).collect();
-        if free.is_empty() {
-            return None;
-        }
         if let Some(ph) = prefix_hash {
-            if let Some(exact) = free.iter().find(|s| s.last_prefix_hash.as_deref() == Some(ph)) {
+            if let Some(exact) = slots
+                .iter()
+                .find(|s| !s.busy && s.last_prefix_hash.as_deref() == Some(ph))
+            {
                 return Some(exact.id);
             }
         }
         if lane == "interactive" {
-            if let Some(s0) = free.iter().find(|s| s.id == 0) {
+            if let Some(s0) = slots.iter().find(|s| !s.busy && s.id == 0) {
                 return Some(s0.id);
             }
-        } else {
-            let mut non_zero: Vec<&SlotInfo> = free.iter().copied().filter(|s| s.id != 0).collect();
-            if !non_zero.is_empty() {
-                non_zero.sort_by_key(|s| s.last_used_ms);
-                return Some(non_zero[0].id);
-            }
+        } else if let Some(best_nz) = slots
+            .iter()
+            .filter(|s| !s.busy && s.id != 0)
+            .min_by_key(|s| s.last_used_ms)
+        {
+            return Some(best_nz.id);
         }
-        let mut sorted = free;
-        sorted.sort_by_key(|s| s.last_used_ms);
-        Some(sorted[0].id)
+        slots
+            .iter()
+            .filter(|s| !s.busy)
+            .min_by_key(|s| s.last_used_ms)
+            .map(|s| s.id)
     }
 
     fn release(&self, slot_id: usize) {
@@ -851,8 +874,7 @@ fn build_cache_key(
     let temp = body
         .get("temperature")
         .and_then(Value::as_f64)
-        .or_else(|| body.get("options").and_then(|o| o.get("temperature")).and_then(Value::as_f64))
-        .unwrap_or(0.0);
+        .or_else(|| body.get("options").and_then(|o| o.get("temperature")).and_then(Value::as_f64))?;
     if temp > 0.2 {
         return None;
     }
@@ -865,8 +887,17 @@ fn build_cache_key(
             return None;
         }
         for m in msgs {
+            if m.get("tool_calls")
+                .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+            {
+                return None;
+            }
             let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let content = match m.get("content") {
+                Some(Value::String(s)) => s.as_str(),
+                None | Some(Value::Null) => "",
+                Some(_) => return None,
+            };
             hasher.update(role.as_bytes());
             hasher.update(b":");
             hasher.update(normalize_ws(content).as_bytes());
@@ -1643,6 +1674,19 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
             }),
         );
     }
+    if let Some(cfg) = state.load_live_oflo_config() {
+        state.multi_node_pool.set_army_config(cfg.army);
+    }
+    let busy_slots = total_slots.saturating_sub(free_slots);
+    let est_kv_pct = if total_slots > 0 {
+        (busy_slots as f32 / total_slots as f32) * 100.0
+    } else {
+        0.0
+    };
+    state
+        .multi_node_pool
+        .update_primary_telemetry(est_kv_pct, None, None);
+    let pool_stats = state.multi_node_pool.stats();
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
             let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
@@ -1661,7 +1705,11 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "digest": meta.digest,
                     "version": info.version,
                     "freeSlots": free_slots,
-                    "totalSlots": total_slots,
+                    "totalSlots": pool_stats.total_healthy_slots.max(total_slots),
+                    "effectiveMaxParallelAgents": pool_stats.effective_max_parallel_agents,
+                    "fastTierHealthySlots": pool_stats.fast_tier_healthy_slots,
+                    "heavyTierHealthySlots": pool_stats.heavy_tier_healthy_slots,
+                    "anyBackpressure": pool_stats.any_backpressure,
                     "slotCtxCap": state.slot_ctx_cap,
                     "locked": lock.locked,
                     "lockReason": lock.reason,
@@ -1969,6 +2017,9 @@ async fn handle_internal_cluster_pool_stats(
             json!({ "ok": false, "error": "loopback_only" }),
         );
     }
+    if let Some(cfg) = state.load_live_oflo_config() {
+        state.multi_node_pool.set_army_config(cfg.army);
+    }
     let mut stats = state.multi_node_pool.stats();
     let (_, _, sched_slots) = state.scheduler.snapshot();
     let bridge_active = sched_slots.iter().filter(|s| s.busy).count();
@@ -2165,12 +2216,14 @@ async fn handle_ollama_common_inner(
     }
 
     let t0 = Instant::now();
+    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream(
+        .dispatch_upstream_tiered(
             &state.client,
             lane,
             prefix_hash.as_deref(),
+            requested_tier,
             "/v1/chat/completions",
             want_stream,
             |slot_id| build_llama_payload_from_ollama(&body, slot_id, &state),
@@ -2179,7 +2232,16 @@ async fn handle_ollama_common_inner(
 
     let up = match dispatch_res {
         Ok(u) => u,
-        Err(e) => return engine_unavailable_ollama_with_code(e.code(), &e.detail()),
+        Err(e) => {
+            let mut resp = engine_unavailable_ollama_with_code(e.code(), &e.detail());
+            if matches!(e, PoolDispatchError::BackpressureShed) {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-oflo-backpressure"),
+                    header::HeaderValue::from_static("shed"),
+                );
+            }
+            return resp;
+        }
     };
 
     match up {
@@ -2496,6 +2558,19 @@ async fn handle_ollama_common_inner(
     }
 }
 
+fn extract_requested_model_tier(headers: &HeaderMap) -> oflo_core::ModelTier {
+    if let Some(raw) = headers.get("x-oflo-tier").and_then(|v| v.to_str().ok()) {
+        let parsed = oflo_core::ModelTier::parse_loose(raw);
+        if parsed != oflo_core::ModelTier::Auto {
+            return parsed;
+        }
+    }
+    if let Some(task_tier) = headers.get("x-oflo-task-tier").and_then(|v| v.to_str().ok()) {
+        return oflo_core::ModelTier::from_task_tier(task_tier);
+    }
+    oflo_core::ModelTier::Auto
+}
+
 fn forward_openai_pool_response(
     state: &Arc<AppState>,
     dispatch_res: Result<PoolUpstreamResponse, PoolDispatchError>,
@@ -2503,7 +2578,16 @@ fn forward_openai_pool_response(
 ) -> Response {
     let up = match dispatch_res {
         Ok(u) => u,
-        Err(e) => return engine_unavailable_openai_with_code(e.code(), &e.detail()),
+        Err(e) => {
+            let mut resp = engine_unavailable_openai_with_code(e.code(), &e.detail());
+            if matches!(e, PoolDispatchError::BackpressureShed) {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-oflo-backpressure"),
+                    header::HeaderValue::from_static("shed"),
+                );
+            }
+            return resp;
+        }
     };
 
     match up {
@@ -2798,12 +2882,14 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
     }
 
     let slot_ctx_cap = state.slot_ctx_cap;
+    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream(
+        .dispatch_upstream_tiered(
             &state.client,
             lane,
             prefix_hash.as_deref(),
+            requested_tier,
             "/v1/chat/completions",
             want_stream,
             |slot_id| {
@@ -2913,12 +2999,14 @@ async fn handle_openai_completions_inner(
             .await;
     }
 
+    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream(
+        .dispatch_upstream_tiered(
             &state.client,
             lane,
             prefix_hash.as_deref(),
+            requested_tier,
             "/v1/completions",
             want_stream,
             |slot_id| {
@@ -3284,11 +3372,13 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 55
 
         // Cache key invalidates when active model digest changes
         let hdrs = HeaderMap::new();
-        let body = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello   world" }] });
+        let body_no_temp = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello world" }] });
+        assert!(build_cache_key("ollama_chat", &hdrs, &body_no_temp, "digest_v1", false).is_none());
+        let body = json!({ "model": "qwen4", "temperature": 0.0, "messages": [{ "role": "user", "content": "hello   world" }] });
         let k_a = build_cache_key("ollama_chat", &hdrs, &body, "digest_v1", false).unwrap();
         let k_b = build_cache_key("ollama_chat", &hdrs, &body, "digest_v2", false).unwrap();
         assert_ne!(k_a, k_b);
-        let body2 = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello world" }] });
+        let body2 = json!({ "model": "qwen4", "temperature": 0.0, "messages": [{ "role": "user", "content": "hello world" }] });
         let k_a2 = build_cache_key("ollama_chat", &hdrs, &body2, "digest_v1", false).unwrap();
         assert_eq!(k_a, k_a2, "whitespace-normalized prompts must share cache key");
     }

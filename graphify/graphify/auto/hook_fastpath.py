@@ -55,8 +55,8 @@ from graphify.auto.adapters import encode_output, fail_open_payload, parse_input
 from graphify.auto.config import (
     graphify_out_dir,
     load_auto_config,
+    load_valid_auto_state,
     log_auto_error,
-    read_json_resilient,
     resolve_real_python,
     to_posix_rel,
 )
@@ -101,7 +101,7 @@ def _spawn_worker_stdlib(repo_root: str, reason: str) -> bool:
 
 
 def _load_auto_state(repo_root: str) -> dict[str, Any] | None:
-    return read_json_resilient(graphify_out_dir(repo_root) / "auto_state.json")
+    return load_valid_auto_state(graphify_out_dir(repo_root))
 
 
 def _wait_for_fresh_state(
@@ -112,21 +112,43 @@ def _wait_for_fresh_state(
     if wait_ms <= 0:
         return _load_auto_state(repo_root)
     out_dir = graphify_out_dir(repo_root)
+    state_path = out_dir / "auto_state.json"
     deadline = time.monotonic() + (wait_ms / 1000.0)
     saw_lock = False
+    last_sig: tuple[int, int] | None = None
+    cached_state: dict[str, Any] | None = None
+    sleep_s = 0.025
     while time.monotonic() < deadline:
-        st = _load_auto_state(repo_root)
+        try:
+            st_stat = os.stat(state_path)
+            cur_sig: tuple[int, int] | None = (st_stat.st_mtime_ns, st_stat.st_size)
+        except OSError:
+            cur_sig = None
+            cached_state = None
+            last_sig = None
+        if cur_sig is not None and cur_sig != last_sig:
+            if cur_sig[1] == 0:
+                cached_state = None
+                last_sig = cur_sig
+            else:
+                cached_state = load_valid_auto_state(out_dir)
+                if cached_state is not None:
+                    last_sig = cur_sig
         locked = is_rebuild_locked(out_dir)
         if locked:
             saw_lock = True
-        if st is not None:
-            updated = float(st.get("updated_at") or 0.0)
-            checked = float(st.get("checked_at") or 0.0)
+        if cached_state is not None:
+            updated = float(cached_state.get("updated_at") or 0.0)
+            checked = float(cached_state.get("checked_at") or 0.0)
             if max(updated, checked) > prev_updated_at and not locked:
-                return st
+                return cached_state
             if saw_lock and not locked:
-                return st
-        time.sleep(0.025)
+                return cached_state
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(sleep_s, remaining))
+        sleep_s = min(sleep_s * 1.5, 0.075)
     return _load_auto_state(repo_root)
 
 
@@ -370,7 +392,7 @@ def dispatch_hook_event(event: NormalizedHookEvent, config: AutoConfig) -> HookD
         return HookDecision(kind="noop", reason="observed")
     if event.kind == "tool_guard":
         out_dir = graphify_out_dir(verdict.repo_root)
-        if not ((out_dir / "graph.json").is_file() and (out_dir / "auto_state.json").is_file()):
+        if not (out_dir / "graph.json").is_file() or load_valid_auto_state(out_dir) is None:
             ensure_git_exclude(verdict.repo_root)
             if not is_rebuild_locked(out_dir):
                 _spawn_worker_stdlib(verdict.repo_root, reason="cold_guard")

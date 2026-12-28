@@ -1,5 +1,6 @@
-use crate::config::{with_file_lock, write_atomic};
+use crate::config::with_file_lock;
 use crate::models::{RoutingConfig, RoutingMode};
+use crate::resilience::{read_json_or_restore_backup, CachedJsonFile};
 use crate::routing_calibration::{
     CalibrationStore, OscillationHistory, OscillationReason, OscillationSample, DEFAULT_LCB_Z,
     DEFAULT_OSCILLATION_WINDOW_SECS,
@@ -11,7 +12,6 @@ use crate::routing_profile::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -244,6 +244,7 @@ pub struct EscalationTracker {
     gate: Mutex<()>,
     file_path: PathBuf,
     lock_path: PathBuf,
+    cache: CachedJsonFile<EscalationStoreFile>,
     ttl_secs: i64,
     max_local_retries: u8,
     oscillation_window_secs: i64,
@@ -252,10 +253,13 @@ pub struct EscalationTracker {
 impl EscalationTracker {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         let dir = state_dir.into();
+        let file_path = dir.join(ESCALATION_FILE_NAME);
+        let cache = CachedJsonFile::new(&file_path);
         Self {
             gate: Mutex::new(()),
-            file_path: dir.join(ESCALATION_FILE_NAME),
+            file_path,
             lock_path: dir.join(ESCALATION_LOCK_NAME),
+            cache,
             ttl_secs: DEFAULT_ESCALATION_TTL_SECS,
             max_local_retries: 1,
             oscillation_window_secs: DEFAULT_OSCILLATION_WINDOW_SECS,
@@ -288,7 +292,7 @@ impl EscalationTracker {
     pub fn record_local_failure_at(&self, chat_id: &str, key: &str, now: DateTime<Utc>) -> u32 {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             prune_entries(&mut store, now, self.oscillation_window_secs);
 
             let composite = make_escalation_composite_key(chat_id, key);
@@ -341,7 +345,7 @@ impl EscalationTracker {
     ) -> Option<OscillationReason> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             prune_entries(&mut store, now, self.oscillation_window_secs);
 
             let composite = make_escalation_composite_key(chat_id, key);
@@ -387,6 +391,8 @@ impl EscalationTracker {
         self.is_escalated_with_threshold(chat_id, key, self.max_local_retries, now)
     }
 
+    /// Read-only escalation check (never overwrites disk with an unlocked pre-lock snapshot).
+    /// Expired entries are ignored in memory and pruned on the next locked mutation or `prune_expired`.
     pub fn is_escalated_with_threshold(
         &self,
         chat_id: &str,
@@ -395,15 +401,7 @@ impl EscalationTracker {
         now: DateTime<Utc>,
     ) -> bool {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.load_unlocked();
-        let before = store.entries.len();
-        prune_entries(&mut store, now, self.oscillation_window_secs);
-        if store.entries.len() != before {
-            with_file_lock(&self.lock_path, || {
-                self.save_unlocked(&store);
-            });
-        }
-
+        let store = self.load_unlocked();
         let composite = make_escalation_composite_key(chat_id, key);
         let threshold = u32::from(max_local_retries.max(1));
         store
@@ -412,10 +410,33 @@ impl EscalationTracker {
             .is_some_and(|e| e.expires_at_utc > now && e.failures >= threshold)
     }
 
+    /// Single cached read evaluating BOTH failure escalation and oscillation guard in one lookup.
+    pub fn check_escalation_and_oscillation_at(
+        &self,
+        chat_id: &str,
+        key: &str,
+        max_local_retries: u8,
+        now: DateTime<Utc>,
+    ) -> (bool, Option<OscillationReason>) {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.load_unlocked();
+        let composite = make_escalation_composite_key(chat_id, key);
+        let threshold = u32::from(max_local_retries.max(1));
+        let escalated = store
+            .entries
+            .get(&composite)
+            .is_some_and(|e| e.expires_at_utc > now && e.failures >= threshold);
+        let osc = store
+            .oscillations
+            .get(&composite)
+            .and_then(|h| h.active_reason(now, self.oscillation_window_secs));
+        (escalated, osc)
+    }
+
     pub fn clear(&self, chat_id: &str, key: &str) {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             let composite = make_escalation_composite_key(chat_id, key);
             let removed_esc = store.entries.remove(&composite).is_some();
             let removed_osc = store.oscillations.remove(&composite).is_some();
@@ -428,7 +449,7 @@ impl EscalationTracker {
     pub fn prune_expired(&self, now: DateTime<Utc>) -> usize {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             let before = store.entries.len();
             prune_entries(&mut store, now, self.oscillation_window_secs);
             let removed = before.saturating_sub(store.entries.len());
@@ -440,16 +461,15 @@ impl EscalationTracker {
     }
 
     fn load_unlocked(&self) -> EscalationStoreFile {
-        fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        self.cache.load_or_restore().unwrap_or_default()
+    }
+
+    fn load_fresh_under_lock(&self) -> EscalationStoreFile {
+        read_json_or_restore_backup(&self.file_path).unwrap_or_default()
     }
 
     fn save_unlocked(&self, store: &EscalationStoreFile) {
-        if let Ok(json) = serde_json::to_string_pretty(store) {
-            let _ = write_atomic(&self.file_path, &(json + "\n"));
-        }
+        let _ = self.cache.save_with_backup(store);
     }
 }
 
@@ -1887,46 +1907,13 @@ pub fn decide_route_v2(
     }
 
     if let Some(t) = tracker {
-        let chat = ctx.chat_id.as_deref().unwrap_or("global");
-        let key = derive_escalation_key(ctx);
-        let now = Utc::now();
-        if cfg.auto_escalate_on_failure
-            && t.is_escalated_with_threshold(chat, &key, cfg.max_local_retries, now)
-        {
-            return RouteDecision {
-                mode,
-                tier,
-                target: RouteTarget::Cloud,
-                hook_action: HookAction::Allow,
-                recommended_tool: None,
-                reason: format!(
-                    "Auto-escalated to Cloud after >= {} local failure(s) for '{key}'.",
-                    cfg.max_local_retries.max(1)
-                ),
-                escalated: true,
-                explain: Some(RouteExplanation {
-                    task_class: class,
-                    prior_p,
-                    posterior_mu: prior_p,
-                    posterior_lcb: prior_p,
-                    calibration_observations: 0,
-                    kv_utilization: feat.kv_utilization,
-                    kv_penalty: 0.0,
-                    blast_penalty: 0.0,
-                    verifier_uplift: 0.0,
-                    effective_p: 0.0,
-                    lambda,
-                    tau_star: 1.0,
-                    expected_utility: -1.0,
-                    effective_kv_tokens: feat.effective_kv_tokens,
-                    oscillation_reason: None,
-                    hard_safety_locked: false,
-                    routine_git_local: false,
-                }),
-            };
-        }
-        if cfg.oscillation_guard_enabled {
-            if let Some(osc_reason) = t.oscillation_reason_at(chat, &key, now) {
+        if cfg.auto_escalate_on_failure || cfg.oscillation_guard_enabled {
+            let chat = ctx.chat_id.as_deref().unwrap_or("global");
+            let key = derive_escalation_key(ctx);
+            let now = Utc::now();
+            let (is_escalated, osc_reason_opt) =
+                t.check_escalation_and_oscillation_at(chat, &key, cfg.max_local_retries, now);
+            if cfg.auto_escalate_on_failure && is_escalated {
                 return RouteDecision {
                     mode,
                     tier,
@@ -1934,7 +1921,8 @@ pub fn decide_route_v2(
                     hook_action: HookAction::Allow,
                     recommended_tool: None,
                     reason: format!(
-                        "Oscillation guard ({osc_reason}) escalated '{key}' to Cloud."
+                        "Auto-escalated to Cloud after >= {} local failure(s) for '{key}'.",
+                        cfg.max_local_retries.max(1)
                     ),
                     escalated: true,
                     explain: Some(RouteExplanation {
@@ -1952,11 +1940,45 @@ pub fn decide_route_v2(
                         tau_star: 1.0,
                         expected_utility: -1.0,
                         effective_kv_tokens: feat.effective_kv_tokens,
-                        oscillation_reason: Some(osc_reason),
+                        oscillation_reason: None,
                         hard_safety_locked: false,
                         routine_git_local: false,
                     }),
                 };
+            }
+            if cfg.oscillation_guard_enabled {
+                if let Some(osc_reason) = osc_reason_opt {
+                    return RouteDecision {
+                        mode,
+                        tier,
+                        target: RouteTarget::Cloud,
+                        hook_action: HookAction::Allow,
+                        recommended_tool: None,
+                        reason: format!(
+                            "Oscillation guard ({osc_reason}) escalated '{key}' to Cloud."
+                        ),
+                        escalated: true,
+                        explain: Some(RouteExplanation {
+                            task_class: class,
+                            prior_p,
+                            posterior_mu: prior_p,
+                            posterior_lcb: prior_p,
+                            calibration_observations: 0,
+                            kv_utilization: feat.kv_utilization,
+                            kv_penalty: 0.0,
+                            blast_penalty: 0.0,
+                            verifier_uplift: 0.0,
+                            effective_p: 0.0,
+                            lambda,
+                            tau_star: 1.0,
+                            expected_utility: -1.0,
+                            effective_kv_tokens: feat.effective_kv_tokens,
+                            oscillation_reason: Some(osc_reason),
+                            hard_safety_locked: false,
+                            routine_git_local: false,
+                        }),
+                    };
+                }
             }
         }
     }
@@ -2042,7 +2064,7 @@ pub fn decide_route_v2(
                 }),
             };
         }
-        let mut dec = decide_route_for_tier(cfg, TaskTier::Trivial, ctx, health, tracker);
+        let mut dec = decide_route_for_tier(cfg, TaskTier::Trivial, ctx, health, None);
         dec.explain = Some(RouteExplanation {
             task_class: class,
             prior_p: 0.99,
@@ -2651,4 +2673,35 @@ fn recommend_local_gpu_tool(ctx: &ToolCallContext, tier: TaskTier) -> Option<Str
         TaskTier::Complex => "local_agent(action=\"start\")".to_string(),
         _ => "local_analyze(mode=\"prompt\")".to_string(),
     })
+}
+
+#[cfg(test)]
+mod a09_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn escalation_is_escalated_is_read_only_and_never_clobbers_newer_entries() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = EscalationTracker::new(tmp.path());
+        let t0 = Utc::now();
+
+        tracker.record_local_failure_at("chat-1", "a.rs", t0);
+        // Simulate an expiry read in the future: MUST NOT delete or overwrite entries on disk
+        let expired_time = t0 + Duration::seconds(DEFAULT_ESCALATION_TTL_SECS + 10);
+        assert!(!tracker.is_escalated_with_threshold("chat-1", "a.rs", 1, expired_time));
+
+        // Reading at t0 + 10s still observes the un-clobbered entry
+        assert!(tracker.is_escalated_with_threshold("chat-1", "a.rs", 1, t0 + Duration::seconds(10)));
+
+        // Single-lookup check_escalation_and_oscillation_at checks both
+        let (esc, osc) = tracker.check_escalation_and_oscillation_at(
+            "chat-1",
+            "a.rs",
+            1,
+            t0 + Duration::seconds(10),
+        );
+        assert!(esc);
+        assert!(osc.is_none());
+    }
 }

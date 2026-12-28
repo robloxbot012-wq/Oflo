@@ -19,17 +19,31 @@ import copy
 import dataclasses
 import inspect
 import math
+import random
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import wire_codec
+
+try:
+    from cluster_client import ClusterIntegrityError as _ClusterIntegrityError  # type: ignore
+except Exception:
+    _ClusterIntegrityError = None  # type: ignore
 
 try:
     import numpy as np  # type: ignore
 except Exception:
     np = None  # type: ignore
+
+_PERMANENT_HTTP_CODES = frozenset({400, 401, 403, 404, 413, 422})
+
+
+def _is_integrity_error(exc: BaseException) -> bool:
+    if _ClusterIntegrityError is not None and isinstance(exc, _ClusterIntegrityError):
+        return True
+    return type(exc).__name__ == "ClusterIntegrityError"
 
 
 @dataclasses.dataclass
@@ -83,13 +97,12 @@ def _is_torch_tensor(obj: Any) -> bool:
     return torch_mod is not None and isinstance(obj, torch_mod.Tensor)
 
 
-def _flatten_floats(val: Any) -> List[float]:
+def _iter_floats(val: Any) -> Iterator[float]:
     if isinstance(val, (list, tuple)):
-        out: List[float] = []
         for x in val:
-            out.extend(_flatten_floats(x))
-        return out
-    return [float(val)]
+            yield from _iter_floats(x)
+    else:
+        yield float(val)
 
 
 def check_tensors_finite(tensors: Mapping[str, Any]) -> Tuple[bool, Optional[str]]:
@@ -103,7 +116,7 @@ def check_tensors_finite(tensors: Mapping[str, Any]) -> Tuple[bool, Optional[str
             if not bool(np.isfinite(val).all()):
                 return False, str(key)
         else:
-            if not all(math.isfinite(x) for x in _flatten_floats(val)):
+            if not all(math.isfinite(x) for x in _iter_floats(val)):
                 return False, str(key)
     return True, None
 
@@ -181,6 +194,8 @@ class OverlappedDeltaUploader:
         max_retries: int = 3,
         retry_delays: Sequence[float] = (0.5, 1.5, 3.0),
         zstd_level: int = wire_codec.DEFAULT_ZSTD_LEVEL,
+        circuit_failure_threshold: int = 5,
+        circuit_recovery_timeout_sec: float = 15.0,
         on_result: Optional[Callable[[UploadResult], None]] = None,
         log_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -190,6 +205,11 @@ class OverlappedDeltaUploader:
         self.max_retries = max(0, int(max_retries))
         self.retry_delays: Tuple[float, ...] = tuple(max(0.0, float(d)) for d in retry_delays) or (0.5,)
         self._zstd_level = int(zstd_level)
+        self._cb_failure_threshold = max(1, int(circuit_failure_threshold))
+        self._cb_recovery_timeout_sec = max(0.05, float(circuit_recovery_timeout_sec))
+        self._cb_state: str = "CLOSED"
+        self._cb_consecutive_failures: int = 0
+        self._cb_opened_until: float = 0.0
         self._on_result = on_result
         self._log_fn = log_fn
 
@@ -307,8 +327,52 @@ class OverlappedDeltaUploader:
                 "totalRawBytes": self._total_raw_bytes,
                 "lastCompressionRatio": self._last_compression_ratio,
                 "resyncPending": self.resync_event.is_set(),
+                "circuitState": self._cb_state_locked(),
                 "lastResult": dataclasses.asdict(self._last_result) if self._last_result is not None else None,
             }
+
+    def _cb_state_locked(self) -> str:
+        if self._cb_state == "OPEN" and time.monotonic() >= self._cb_opened_until:
+            return "HALF_OPEN"
+        return self._cb_state
+
+    def _cb_allow_ticket(self) -> Tuple[bool, float, bool]:
+        now = time.monotonic()
+        with self._lock:
+            if self._cb_state == "CLOSED":
+                return True, 0.0, False
+            if self._cb_state == "OPEN":
+                rem = self._cb_opened_until - now
+                if rem > 0.0:
+                    return False, rem, False
+                self._cb_state = "HALF_OPEN"
+                return True, 0.0, True
+            return True, 0.0, True
+
+    def _cb_record_success(self) -> None:
+        with self._lock:
+            self._cb_state = "CLOSED"
+            self._cb_consecutive_failures = 0
+            self._cb_opened_until = 0.0
+
+    def _cb_record_non_tripping(self) -> None:
+        with self._lock:
+            if self._cb_state == "HALF_OPEN":
+                self._cb_state = "CLOSED"
+                self._cb_consecutive_failures = 0
+                self._cb_opened_until = 0.0
+
+    def _cb_record_transient_failure(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self._cb_state == "HALF_OPEN":
+                self._cb_state = "OPEN"
+                self._cb_opened_until = now + self._cb_recovery_timeout_sec * random.uniform(0.75, 1.25)
+                return
+            self._cb_consecutive_failures += 1
+            if self._cb_consecutive_failures >= self._cb_failure_threshold:
+                self._cb_state = "OPEN"
+                self._cb_opened_until = now + self._cb_recovery_timeout_sec * random.uniform(0.75, 1.25)
 
     def recent_results(self) -> List[UploadResult]:
         with self._lock:
@@ -363,6 +427,23 @@ class OverlappedDeltaUploader:
 
     def _execute_ticket(self, ticket: UploadTicket) -> UploadResult:
         t0 = time.monotonic()
+        allowed, retry_after, is_probe = self._cb_allow_ticket()
+        if not allowed:
+            msg = f"circuit_breaker_open (retry in {retry_after:.2f}s)"
+            self._emit(
+                f"WARN: overlapped upload round={ticket.worker_round} fast-failed: {msg}"
+            )
+            return UploadResult(
+                worker_round=ticket.worker_round,
+                node_id=ticket.node_id,
+                ok=False,
+                accepted=False,
+                resync_required=False,
+                attempts=0,
+                elapsed_sec=round(time.monotonic() - t0, 4),
+                error=msg,
+            )
+
         encoded = wire_codec.encode_lora_wire_payload(
             ticket.tensors,
             adapter_config=ticket.adapter_config,
@@ -373,9 +454,10 @@ class OverlappedDeltaUploader:
             zstd_level=self._zstd_level,
         )
 
-        max_attempts = 1 + self.max_retries
+        max_attempts = 1 if is_probe else (1 + self.max_retries)
         last_err: Optional[str] = None
         attempts_used = 0
+        transient_failure = False
 
         for attempt in range(max_attempts):
             attempts_used = attempt + 1
@@ -384,6 +466,7 @@ class OverlappedDeltaUploader:
                     resp = self._upload_fn(ticket, encoded)
                 else:
                     resp = self._upload_fn(ticket)
+                self._cb_record_success()
                 resp_dict = dict(resp) if isinstance(resp, Mapping) else {"ok": True}
                 resync_req = bool(
                     resp_dict.get("resyncRequired")
@@ -440,6 +523,7 @@ class OverlappedDeltaUploader:
                     status = getattr(exc, "code", None)
                 body = getattr(exc, "body", None)
                 if status == 409:
+                    self._cb_record_non_tripping()
                     latest_rd, latest_sha, reason = _extract_resync_fields(body)
                     self._record_resync(
                         worker_round=ticket.worker_round,
@@ -465,14 +549,45 @@ class OverlappedDeltaUploader:
                     )
 
                 last_err = f"{type(exc).__name__}: {exc}"
+                is_permanent = (
+                    isinstance(exc, (ValueError, TypeError))
+                    or _is_integrity_error(exc)
+                    or (isinstance(status, int) and status in _PERMANENT_HTTP_CODES)
+                )
+                if is_permanent:
+                    self._cb_record_non_tripping()
+                    self._emit(
+                        f"WARN: overlapped upload round={ticket.worker_round} permanent error "
+                        f"({last_err}); failing fast without retry."
+                    )
+                    return UploadResult(
+                        worker_round=ticket.worker_round,
+                        node_id=ticket.node_id,
+                        ok=False,
+                        accepted=False,
+                        resync_required=False,
+                        wire_bytes=len(encoded.wire_bytes),
+                        raw_bytes=len(encoded.raw_bytes),
+                        compression_ratio=encoded.compression_ratio,
+                        attempts=attempts_used,
+                        elapsed_sec=round(time.monotonic() - t0, 4),
+                        error=last_err,
+                        response=dict(body) if isinstance(body, Mapping) else None,
+                    )
+
+                transient_failure = True
                 if attempt + 1 < max_attempts:
-                    delay = self.retry_delays[min(attempt, len(self.retry_delays) - 1)]
+                    base_delay = self.retry_delays[min(attempt, len(self.retry_delays) - 1)]
+                    delay = max(0.0, base_delay * random.uniform(0.75, 1.25))
                     self._emit(
                         f"WARN: overlapped upload round={ticket.worker_round} attempt {attempts_used}/{max_attempts} "
                         f"failed ({last_err}); retrying in {delay:.2f}s"
                     )
                     if self._stop_event.wait(timeout=delay):
                         break
+
+        if transient_failure:
+            self._cb_record_transient_failure()
 
         return UploadResult(
             worker_round=ticket.worker_round,

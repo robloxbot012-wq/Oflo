@@ -55,6 +55,13 @@ try:
 except Exception:
     _wire_codec = None  # type: ignore
 
+try:
+    from status_writer import _replace_with_retry as _sw_replace_with_retry
+except Exception:
+    _sw_replace_with_retry = None  # type: ignore
+
+_WINDOWS_RETRYABLE_WINERRORS: Tuple[int, ...] = (5, 32, 33)
+
 DEFAULT_COORDINATOR_URL = "http://127.0.0.1:11438"
 DEFAULT_LOCAL_WORKER_URL = "http://127.0.0.1:11438"
 
@@ -168,13 +175,166 @@ def verify_sha256(data: bytes, expected_sha256: Optional[str], *, context: str =
     return actual
 
 
+def _replace_with_retry(
+    src: Union[str, Path],
+    dst: Union[str, Path],
+    *,
+    attempts: int = 8,
+    base_delay: float = 0.05,
+) -> None:
+    if _sw_replace_with_retry is not None:
+        _sw_replace_with_retry(src, dst, attempts=attempts, base_delay=base_delay)
+        return
+    src_s, dst_s = str(src), str(dst)
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_s, dst_s)
+            return
+        except OSError as exc:
+            retryable = isinstance(exc, PermissionError) or (
+                getattr(exc, "winerror", None) in _WINDOWS_RETRYABLE_WINERRORS
+            )
+            if not retryable or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
 def _atomic_write_bytes(path: Union[str, Path], payload: bytes) -> Path:
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + f".{os.getpid()}.{time.time_ns()}.tmp")
-    tmp.write_bytes(payload)
-    os.replace(str(tmp), str(dst))
-    return dst
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, dst)
+        return dst
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+class _CircuitBreaker:
+    """Thread-safe stdlib CLOSED / OPEN / HALF_OPEN circuit breaker with full jitter."""
+
+    STATE_CLOSED = "CLOSED"
+    STATE_OPEN = "OPEN"
+    STATE_HALF_OPEN = "HALF_OPEN"
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 5,
+        recovery_timeout_sec: float = 15.0,
+        max_backoff_sec: float = 60.0,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.recovery_timeout_sec = max(0.05, float(recovery_timeout_sec))
+        self.max_backoff_sec = max(self.recovery_timeout_sec, float(max_backoff_sec))
+        self._lock = threading.Lock()
+        self._state: str = self.STATE_CLOSED
+        self._consecutive_failures: int = 0
+        self._open_trips: int = 0
+        self._opened_until: float = 0.0
+        self._half_open_in_flight: bool = False
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            if self._state == self.STATE_OPEN and time.monotonic() >= self._opened_until:
+                return self.STATE_HALF_OPEN
+            return self._state
+
+    def allow_request(self) -> Tuple[bool, float, bool]:
+        """Return ``(allowed, retry_after_sec, is_half_open_probe)``."""
+        now = time.monotonic()
+        with self._lock:
+            if self._state == self.STATE_CLOSED:
+                return True, 0.0, False
+            if self._state == self.STATE_OPEN:
+                remaining = self._opened_until - now
+                if remaining > 0.0:
+                    return False, remaining, False
+                self._state = self.STATE_HALF_OPEN
+                self._half_open_in_flight = True
+                return True, 0.0, True
+            if not self._half_open_in_flight:
+                self._half_open_in_flight = True
+                return True, 0.0, True
+            return False, max(0.05, min(1.0, self.recovery_timeout_sec * 0.25)), False
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._state = self.STATE_CLOSED
+            self._consecutive_failures = 0
+            self._open_trips = 0
+            self._opened_until = 0.0
+            self._half_open_in_flight = False
+
+    def record_non_tripping_response(self) -> None:
+        """Non-transient response (e.g. 401/403/404/409/integrity); never trips breaker."""
+        with self._lock:
+            if self._state == self.STATE_HALF_OPEN:
+                self._state = self.STATE_CLOSED
+                self._consecutive_failures = 0
+                self._open_trips = 0
+                self._opened_until = 0.0
+                self._half_open_in_flight = False
+
+    def record_transient_failure(self) -> str:
+        """Record a transport or ``_TRANSIENT_HTTP_CODES`` failure; returns updated state."""
+        now = time.monotonic()
+        with self._lock:
+            if self._state == self.STATE_HALF_OPEN:
+                self._half_open_in_flight = False
+                self._open_trips += 1
+                self._open_locked(now)
+                return self._state
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.failure_threshold:
+                self._open_trips += 1
+                self._open_locked(now)
+            return self._state
+
+    def release_unsettled_probe(self) -> None:
+        with self._lock:
+            if self._state == self.STATE_HALF_OPEN:
+                self._half_open_in_flight = False
+
+    def _open_locked(self, now: float) -> None:
+        self._state = self.STATE_OPEN
+        exp_cap = min(
+            self.max_backoff_sec,
+            self.recovery_timeout_sec * (2 ** max(0, self._open_trips - 1)),
+        )
+        # Full jitter over [floor, exp_cap] so immediate back-to-back calls observe OPEN
+        floor = min(0.05, exp_cap * 0.1)
+        cooldown = random.uniform(floor, exp_cap)
+        self._opened_until = now + cooldown
+
+    def reset(self) -> None:
+        self.record_success()
+
+    def snapshot(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            eff_state = self._state
+            rem = 0.0
+            if self._state == self.STATE_OPEN:
+                rem = max(0.0, self._opened_until - now)
+                if rem <= 0.0:
+                    eff_state = self.STATE_HALF_OPEN
+            return {
+                "state": eff_state,
+                "consecutiveFailures": self._consecutive_failures,
+                "openTrips": self._open_trips,
+                "retryAfterSec": round(rem, 3),
+            }
 
 
 def _header_ci(headers: Mapping[str, str], name: str) -> Optional[str]:
@@ -212,6 +372,9 @@ class ClusterControlClient:
         timeout_sec: float = 30.0,
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
+        circuit_failure_threshold: int = 5,
+        circuit_recovery_timeout_sec: float = 15.0,
+        circuit_max_backoff_sec: float = 60.0,
     ) -> None:
         self.coordinator_url = get_coordinator_url(coordinator_url)
         self.auth_token = get_cluster_token(auth_token)
@@ -223,6 +386,11 @@ class ClusterControlClient:
         self.timeout_sec = max(1.0, float(timeout_sec))
         self.max_retries = max(1, int(max_retries))
         self.retry_backoff_sec = max(0.01, float(retry_backoff_sec))
+        self._circuit_breaker = _CircuitBreaker(
+            failure_threshold=circuit_failure_threshold,
+            recovery_timeout_sec=circuit_recovery_timeout_sec,
+            max_backoff_sec=circuit_max_backoff_sec,
+        )
         self._session_lock = threading.Lock()
         self._session: Any = None
         if _requests is not None and _HTTPAdapter is not None:
@@ -248,10 +416,16 @@ class ClusterControlClient:
         del exc_type, exc, tb
         self.close()
 
+    @property
+    def circuit_breaker_state(self) -> str:
+        return self._circuit_breaker.state
+
+    def circuit_breaker_snapshot(self) -> Dict[str, Any]:
+        return self._circuit_breaker.snapshot()
+
     def _sleep_jitter(self, attempt: int) -> None:
-        base = self.retry_backoff_sec * (2 ** attempt)
-        jitter = random.uniform(0.0, min(0.25, base * 0.5))
-        time.sleep(min(5.0, base + jitter))
+        cap = min(5.0, self.retry_backoff_sec * (2 ** attempt))
+        time.sleep(random.uniform(0.0, cap))
 
     def _base_headers(self, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         headers: Dict[str, str] = {"Accept": "application/json, application/octet-stream"}
@@ -281,87 +455,126 @@ class ClusterControlClient:
             rel = path_or_url if path_or_url.startswith("/") else f"/{path_or_url}"
             url = f"{root}{rel}"
 
+        allowed, retry_after, is_probe = self._circuit_breaker.allow_request()
+        if not allowed:
+            raise ClusterClientError(
+                f"{method.upper()} {url} fast-failed: circuit breaker OPEN (retry in {retry_after:.2f}s)"
+            )
+
         req_headers = self._base_headers(headers)
         req_timeout = float(timeout_sec) if timeout_sec is not None else self.timeout_sec
-        attempts = max(1, int(retries)) if retries is not None else self.max_retries
+        attempts = 1 if is_probe else (max(1, int(retries)) if retries is not None else self.max_retries)
         last_exc: Optional[BaseException] = None
+        settled = False
 
-        for attempt in range(attempts):
-            if self._session is not None:
-                try:
-                    resp = self._session.request(
-                        method=method.upper(),
-                        url=url,
-                        data=body,
-                        headers=req_headers,
-                        timeout=req_timeout,
-                    )
-                    status = int(resp.status_code)
-                    resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
-                    raw = bytes(resp.content or b"")
-                    if status >= 400:
-                        parsed: Any = None
-                        msg = resp.reason or f"HTTP {status}"
-                        if raw:
-                            try:
-                                parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                                if isinstance(parsed, Mapping):
-                                    msg = str(parsed.get("error") or parsed.get("message") or msg)
-                            except Exception:
-                                msg = raw.decode("utf-8", errors="replace")[:300]
-                        if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
-                            last_exc = ClusterHttpError(status, url, msg, body=parsed)
+        try:
+            for attempt in range(attempts):
+                if self._session is not None:
+                    try:
+                        resp = self._session.request(
+                            method=method.upper(),
+                            url=url,
+                            data=body,
+                            headers=req_headers,
+                            timeout=req_timeout,
+                        )
+                        status = int(resp.status_code)
+                        resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
+                        raw = bytes(resp.content or b"")
+                        if status >= 400:
+                            parsed: Any = None
+                            msg = resp.reason or f"HTTP {status}"
+                            if raw:
+                                try:
+                                    parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                                    if isinstance(parsed, Mapping):
+                                        msg = str(parsed.get("error") or parsed.get("message") or msg)
+                                except Exception:
+                                    msg = raw.decode("utf-8", errors="replace")[:300]
+                            if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
+                                last_exc = ClusterHttpError(status, url, msg, body=parsed)
+                                self._sleep_jitter(attempt)
+                                continue
+                            if status in _TRANSIENT_HTTP_CODES:
+                                self._circuit_breaker.record_transient_failure()
+                            else:
+                                self._circuit_breaker.record_non_tripping_response()
+                            settled = True
+                            raise ClusterHttpError(status, url, msg, body=parsed)
+                        self._circuit_breaker.record_success()
+                        settled = True
+                        return status, resp_headers, raw
+                    except ClusterHttpError:
+                        raise
+                    except ClusterIntegrityError:
+                        self._circuit_breaker.record_non_tripping_response()
+                        settled = True
+                        raise
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt + 1 < attempts:
                             self._sleep_jitter(attempt)
                             continue
-                        raise ClusterHttpError(status, url, msg, body=parsed)
-                    return status, resp_headers, raw
-                except ClusterHttpError:
+                        self._circuit_breaker.record_transient_failure()
+                        settled = True
+                        raise ClusterClientError(
+                            f"{method.upper()} {url} failed after {attempts} attempts: {exc}"
+                        ) from exc
+
+                req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
+                try:
+                    with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                        status = int(getattr(resp, "status", 200))
+                        resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
+                        raw = resp.read()
+                        self._circuit_breaker.record_success()
+                        settled = True
+                        return status, resp_headers, raw
+                except ClusterIntegrityError:
+                    self._circuit_breaker.record_non_tripping_response()
+                    settled = True
                     raise
-                except Exception as exc:
+                except urllib.error.HTTPError as exc:
+                    status = int(exc.code)
+                    err_body = b""
+                    try:
+                        err_body = exc.read()
+                    except Exception:
+                        pass
+                    parsed_err: Any = None
+                    msg = exc.reason or f"HTTP {status}"
+                    if err_body:
+                        try:
+                            parsed_err = json.loads(err_body.decode("utf-8", errors="replace"))
+                            if isinstance(parsed_err, Mapping):
+                                msg = str(parsed_err.get("error") or parsed_err.get("message") or msg)
+                        except Exception:
+                            msg = err_body.decode("utf-8", errors="replace")[:300]
+                    if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
+                        last_exc = ClusterHttpError(status, url, msg, body=parsed_err)
+                        self._sleep_jitter(attempt)
+                        continue
+                    if status in _TRANSIENT_HTTP_CODES:
+                        self._circuit_breaker.record_transient_failure()
+                    else:
+                        self._circuit_breaker.record_non_tripping_response()
+                    settled = True
+                    raise ClusterHttpError(status, url, msg, body=parsed_err) from exc
+                except (urllib.error.URLError, OSError) as exc:
                     last_exc = exc
                     if attempt + 1 < attempts:
                         self._sleep_jitter(attempt)
                         continue
-                    raise ClusterClientError(
-                        f"{method.upper()} {url} failed after {attempts} attempts: {exc}"
-                    ) from exc
+                    self._circuit_breaker.record_transient_failure()
+                    settled = True
+                    raise ClusterClientError(f"{method.upper()} {url} failed after {attempts} attempts: {exc}") from exc
 
-            req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
-            try:
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
-                    raw = resp.read()
-                    return status, resp_headers, raw
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                err_body = b""
-                try:
-                    err_body = exc.read()
-                except Exception:
-                    pass
-                parsed_err: Any = None
-                msg = exc.reason or f"HTTP {status}"
-                if err_body:
-                    try:
-                        parsed_err = json.loads(err_body.decode("utf-8", errors="replace"))
-                        if isinstance(parsed_err, Mapping):
-                            msg = str(parsed_err.get("error") or parsed_err.get("message") or msg)
-                    except Exception:
-                        msg = err_body.decode("utf-8", errors="replace")[:300]
-                if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
-                    last_exc = ClusterHttpError(status, url, msg, body=parsed_err)
-                    self._sleep_jitter(attempt)
-                    continue
-                raise ClusterHttpError(status, url, msg, body=parsed_err) from exc
-            except (urllib.error.URLError, OSError) as exc:
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    self._sleep_jitter(attempt)
-                    continue
-                raise ClusterClientError(f"{method.upper()} {url} failed after {attempts} attempts: {exc}") from exc
-
-        raise ClusterClientError(f"{method.upper()} {url} failed: {last_exc}")
+            self._circuit_breaker.record_transient_failure()
+            settled = True
+            raise ClusterClientError(f"{method.upper()} {url} failed: {last_exc}")
+        finally:
+            if is_probe and not settled:
+                self._circuit_breaker.release_unsettled_probe()
 
     def _request_json(
         self,

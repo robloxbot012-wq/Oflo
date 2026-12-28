@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import struct
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from graphify.auto import SCHEMA_VERSION
 from graphify.auto.config import (
     graphify_out_dir,
     load_auto_config,
+    load_valid_auto_state,
     log_auto_error,
     normalize_path,
     project_id_for,
@@ -22,16 +24,23 @@ from graphify.auto.config import (
 from graphify.auto.cursor_store import prune_stale_cursors
 from graphify.auto.delta import build_symbol_index, compute_structural_delta, fold_revisions
 from graphify.auto.dirty import (
-    collect_dir_mtimes,
+    collect_dir_mtimes_and_ignored,
     collect_git_fingerprint,
     collect_ignore_mtimes,
     pending_dir,
-    scan_ignored_candidates,
 )
 from graphify.auto.git_exclude import ensure_git_exclude
 from graphify.auto.seed import render_seed
 from graphify.auto.models import AutoConfig
-from graphify.cues import build_and_write_cue_index
+from graphify.cues import (
+    FILE_DIR_SIZE,
+    GCUE_MAGIC,
+    GCUE_VERSION,
+    HEADER_FMT,
+    HEADER_SIZE,
+    TOKEN_DIR_SIZE,
+    build_and_write_cue_index,
+)
 
 _MAX_DRAIN_PASSES = 4
 _COALESCE_WINDOW_MS = 120
@@ -98,6 +107,58 @@ def _diff_manifests(prev_manifest: dict[str, Any] | None, next_manifest: dict[st
     return changed
 
 
+def _is_gidx_fresh(
+    gidx_path: Path,
+    sidecar_path: Path,
+    graph_size: int,
+    graph_mtime_ns: int,
+) -> bool:
+    """Validate GCUE v1 header bounds, graph fingerprint, and sidecar freshness."""
+    try:
+        st_gidx = gidx_path.stat()
+        st_size = st_gidx.st_size
+        if st_size < HEADER_SIZE:
+            return False
+        try:
+            st_sidecar = sidecar_path.stat()
+        except FileNotFoundError:
+            st_sidecar = None
+        if st_sidecar is not None and st_sidecar.st_mtime_ns > st_gidx.st_mtime_ns:
+            return False
+        with open(gidx_path, "rb") as fh:
+            raw_header = fh.read(HEADER_SIZE)
+        if len(raw_header) < HEADER_SIZE:
+            return False
+        (
+            magic,
+            version,
+            _flags,
+            _revision,
+            hdr_graph_mtime_ns,
+            hdr_graph_size,
+            file_count,
+            token_count,
+            file_dir_offset,
+            token_dir_offset,
+            payload_offset,
+        ) = struct.unpack(HEADER_FMT, raw_header)
+        if magic != GCUE_MAGIC or version != GCUE_VERSION:
+            return False
+        if file_dir_offset < HEADER_SIZE or file_dir_offset + file_count * FILE_DIR_SIZE > st_size:
+            return False
+        if token_dir_offset < file_dir_offset or token_dir_offset + token_count * TOKEN_DIR_SIZE > st_size:
+            return False
+        if payload_offset < token_dir_offset or payload_offset > st_size:
+            return False
+        if graph_size > 0 and (
+            hdr_graph_size != graph_size or hdr_graph_mtime_ns != graph_mtime_ns
+        ):
+            return False
+        return True
+    except (OSError, struct.error, ValueError):
+        return False
+
+
 def publish_after_rebuild(
     repo_root: str | Path,
     *,
@@ -120,13 +181,12 @@ def publish_after_rebuild(
         return None
 
     manifest = read_json_resilient(out_dir / "manifest.json") or {}
-    prev_state = read_json_resilient(out_dir / "auto_state.json")
+    prev_state = load_valid_auto_state(out_dir)
     prev_index = read_json_resilient(out_dir / ".auto_symbol_index.json")
 
-    dir_mtimes = collect_dir_mtimes(root)
+    dir_mtimes, ignored_candidates = collect_dir_mtimes_and_ignored(root, set(manifest.keys()))
     git_fp = collect_git_fingerprint(root)
     ignore_mtimes = collect_ignore_mtimes(root)
-    ignored_candidates = scan_ignored_candidates(root, set(manifest.keys()), dir_mtimes)
 
     now = time.time()
     prev_rev = int(prev_state.get("revision") or 0) if prev_state else 0
@@ -142,12 +202,7 @@ def publish_after_rebuild(
 
     gidx_path = out_dir / "cues.gidx"
     sidecar_path = out_dir / "cues-sidecar.json"
-    gidx_stale = not gidx_path.is_file()
-    if not gidx_stale and sidecar_path.is_file():
-        try:
-            gidx_stale = sidecar_path.stat().st_mtime_ns > gidx_path.stat().st_mtime_ns
-        except OSError:
-            gidx_stale = True
+    gidx_stale = not _is_gidx_fresh(gidx_path, sidecar_path, graph_size, graph_mtime_ns)
 
     # Zero-parse fast path when graph.json did not change on disk and auto_state + cues.gidx are warm
     if (

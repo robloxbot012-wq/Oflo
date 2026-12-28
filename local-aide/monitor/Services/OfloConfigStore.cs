@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -7,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Threading;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 
@@ -37,6 +39,12 @@ public sealed class OfloConfigStore
         WriteIndented = true,
         PropertyNameCaseInsensitive = true
     };
+    private static readonly JsonSerializerOptions IndentedJsonOpts = new()
+    {
+        WriteIndented = true
+    };
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly TimeSpan TrainingDirCacheTtl = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
     private readonly string _stateDir;
@@ -92,17 +100,112 @@ public sealed class OfloConfigStore
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ollama", "models");
     }
 
+    private string? _cachedTrainingDir;
+    private DateTime _cachedTrainingDirAtUtc = DateTime.MinValue;
+    private DateTime _cachedTrainingDirCfgMtimeUtc = DateTime.MinValue;
+    private long _cachedTrainingDirCfgLength = -2;
+    private bool _cachedTrainingDirFromConfig;
+    private string _cachedTrainingDirEnvOflo = "";
+    private string _cachedTrainingDirEnvLocal = "";
+    private string _cachedTrainingDirEnvRepo = "";
+    private long _trainingDirCacheGen;
+
+    private void InvalidateTrainingDirCacheLocked()
+    {
+        _trainingDirCacheGen++;
+        _cachedTrainingDir = null;
+        _cachedTrainingDirAtUtc = DateTime.MinValue;
+    }
+
     public string ResolveTrainingDir(OfloConfig? cfg = null)
     {
-        string? configured = cfg?.TrainingDir;
-        if (string.IsNullOrWhiteSpace(configured) && cfg == null)
-            configured = TryReadConfiguredTrainingDirNoBootstrap();
+        if (!string.IsNullOrWhiteSpace(cfg?.TrainingDir))
+            return cfg.TrainingDir;
+
+        string envOflo = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR") ?? "";
+        string envLocal = Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR") ?? "";
+        string envRepo = Environment.GetEnvironmentVariable("OFLO_REPO_ROOT")
+                      ?? Environment.GetEnvironmentVariable("JSTACK_ROOT")
+                      ?? "";
+
+        bool checkConfigFile = cfg == null;
+        DateTime cfgMtimeUtc = DateTime.MinValue;
+        long cfgLength = -1;
+        if (checkConfigFile)
+        {
+            try
+            {
+                if (File.Exists(_configPath))
+                {
+                    var fi = new FileInfo(_configPath);
+                    cfgMtimeUtc = fi.LastWriteTimeUtc;
+                    cfgLength = fi.Length;
+                }
+            }
+            catch { }
+        }
+
+        string? configuredFromCache = null;
+        bool usedCachedConfig = false;
+        long gen;
+        DateTime nowUtc = DateTime.UtcNow;
+
+        lock (_gate)
+        {
+            gen = _trainingDirCacheGen;
+            if (_cachedTrainingDir != null
+                && (nowUtc - _cachedTrainingDirAtUtc) < TrainingDirCacheTtl
+                && _cachedTrainingDirFromConfig == checkConfigFile
+                && _cachedTrainingDirCfgMtimeUtc == cfgMtimeUtc
+                && _cachedTrainingDirCfgLength == cfgLength
+                && string.Equals(_cachedTrainingDirEnvOflo, envOflo, StringComparison.Ordinal)
+                && string.Equals(_cachedTrainingDirEnvLocal, envLocal, StringComparison.Ordinal)
+                && string.Equals(_cachedTrainingDirEnvRepo, envRepo, StringComparison.Ordinal))
+            {
+                return _cachedTrainingDir;
+            }
+
+            if (checkConfigFile
+                && cfgLength >= 0
+                && _cachedConfig != null
+                && _cachedConfigMtimeUtc == cfgMtimeUtc
+                && _cachedConfigLength == cfgLength)
+            {
+                configuredFromCache = _cachedConfig.TrainingDir;
+                usedCachedConfig = true;
+            }
+        }
+
+        string resolved = ResolveTrainingDirUncached(
+            usedCachedConfig ? configuredFromCache : (checkConfigFile && cfgLength >= 0 ? TryReadConfiguredTrainingDirNoBootstrap() : null),
+            envOflo,
+            envLocal);
+
+        lock (_gate)
+        {
+            if (_trainingDirCacheGen == gen)
+            {
+                _cachedTrainingDir = resolved;
+                _cachedTrainingDirAtUtc = DateTime.UtcNow;
+                _cachedTrainingDirFromConfig = checkConfigFile;
+                _cachedTrainingDirCfgMtimeUtc = cfgMtimeUtc;
+                _cachedTrainingDirCfgLength = cfgLength;
+                _cachedTrainingDirEnvOflo = envOflo;
+                _cachedTrainingDirEnvLocal = envLocal;
+                _cachedTrainingDirEnvRepo = envRepo;
+            }
+        }
+
+        return resolved;
+    }
+
+    private string ResolveTrainingDirUncached(string? configured, string envOflo, string envLocal)
+    {
         if (!string.IsNullOrWhiteSpace(configured))
             return configured;
 
-        string? env = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR")
-                   ?? Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR");
-        if (!string.IsNullOrWhiteSpace(env)) return env;
+        if (!string.IsNullOrWhiteSpace(envOflo)) return envOflo;
+        if (!string.IsNullOrWhiteSpace(envLocal)) return envLocal;
 
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string defaultDir = Path.Combine(userProfile, "oflo", "training");
@@ -144,7 +247,9 @@ public sealed class OfloConfigStore
         try
         {
             if (!File.Exists(_configPath)) return null;
-            using var doc = JsonDocument.Parse(File.ReadAllText(_configPath));
+            string raw = ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            using var doc = JsonDocument.Parse(raw);
             if (doc.RootElement.TryGetProperty("trainingDir", out var prop) && prop.ValueKind == JsonValueKind.String)
                 return prop.GetString();
         }
@@ -186,62 +291,209 @@ public sealed class OfloConfigStore
         return finalSr.ReadToEnd();
     }
 
+    private static byte[] ReadBytesSharedWithRetry(string path)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var ms = new MemoryStream();
+                fs.CopyTo(ms);
+                return ms.ToArray();
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                Thread.Sleep(25 * (attempt + 1));
+            }
+        }
+        using var finalFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var finalMs = new MemoryStream();
+        finalFs.CopyTo(finalMs);
+        return finalMs.ToArray();
+    }
+
+    private static void QuarantineCorruptFile(string path, string reason)
+    {
+        try
+        {
+            Trace.WriteLine($"[OfloConfigStore] Quarantining corrupt file '{path}': {reason}");
+            if (!File.Exists(path)) return;
+            string? dir = Path.GetDirectoryName(path);
+            string fileName = Path.GetFileName(path);
+            string quarantinePath = $"{path}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfff}.{Guid.NewGuid():N}";
+            try
+            {
+                File.Move(path, quarantinePath);
+            }
+            catch
+            {
+                try { File.Copy(path, quarantinePath, overwrite: true); } catch { }
+            }
+
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                var obsolete = Directory.GetFiles(dir, $"{fileName}.corrupt.*")
+                    .Select(p => new FileInfo(p))
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .ThenByDescending(f => f.Name, StringComparer.Ordinal)
+                    .Skip(3)
+                    .ToList();
+                foreach (var old in obsolete)
+                {
+                    try { old.Delete(); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private bool TryRecoverConfigFromBackupLocked(string reason, bool quarantinePrimary, bool restorePrimary, out OfloConfig recoveredConfig)
+    {
+        recoveredConfig = OfloConfig.Default;
+        if (quarantinePrimary && File.Exists(_configPath))
+        {
+            QuarantineCorruptFile(_configPath, reason);
+        }
+
+        string bakPath = _configPath + ".bak";
+        if (!File.Exists(bakPath))
+        {
+            Trace.WriteLine($"[OfloConfigStore] Primary config invalid ({reason}) and no backup found at '{bakPath}'.");
+            return false;
+        }
+
+        try
+        {
+            string bakRaw = ReadTextSharedWithRetry(bakPath).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(bakRaw))
+            {
+                Trace.WriteLine($"[OfloConfigStore] Backup config '{bakPath}' is empty; cannot recover ({reason}).");
+                return false;
+            }
+
+            var recovered = JsonSerializer.Deserialize<OfloConfig>(bakRaw, JsonOpts);
+            if (recovered == null)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Backup config '{bakPath}' deserialized to null; cannot recover ({reason}).");
+                return false;
+            }
+
+            var sanitized = Sanitize(recovered);
+            if (restorePrimary)
+            {
+                WriteAtomicFile(_configPath, JsonSerializer.Serialize(sanitized, JsonOpts));
+                try
+                {
+                    var restoredFi = new FileInfo(_configPath);
+                    _cachedConfig = sanitized;
+                    _cachedConfigMtimeUtc = restoredFi.LastWriteTimeUtc;
+                    _cachedConfigLength = restoredFi.Length;
+                }
+                catch
+                {
+                    _cachedConfig = sanitized;
+                    _cachedConfigMtimeUtc = DateTime.MinValue;
+                    _cachedConfigLength = -1;
+                }
+                InvalidateTrainingDirCacheLocked();
+            }
+
+            Trace.WriteLine($"[OfloConfigStore] Recovered config from '{bakPath}' ({reason}).");
+            recoveredConfig = sanitized;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[OfloConfigStore] Backup config recovery failed ({reason}): {ex.Message}");
+            return false;
+        }
+    }
+
     public OfloConfig Load()
     {
         lock (_gate)
         {
+            if (!File.Exists(_configPath))
+            {
+                if (File.Exists(_configPath + ".bak")
+                    && TryRecoverConfigFromBackupLocked("primary missing", quarantinePrimary: false, restorePrimary: true, out var recoveredMissing))
+                {
+                    return recoveredMissing;
+                }
+                return BootstrapDefaultConfig();
+            }
+
             try
             {
-                if (File.Exists(_configPath))
+                var fi = new FileInfo(_configPath);
+                if (_cachedConfig != null
+                    && fi.LastWriteTimeUtc == _cachedConfigMtimeUtc
+                    && fi.Length == _cachedConfigLength)
                 {
-                    var fi = new FileInfo(_configPath);
-                    if (_cachedConfig != null
-                        && fi.LastWriteTimeUtc == _cachedConfigMtimeUtc
-                        && fi.Length == _cachedConfigLength)
-                    {
-                        return _cachedConfig;
-                    }
+                    return _cachedConfig;
+                }
 
-                    string raw = ReadTextSharedWithRetry(_configPath);
-                    var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
-                    if (loaded != null)
-                    {
-                        var sanitized = Sanitize(loaded);
-                        _cachedConfig = sanitized;
-                        _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
-                        _cachedConfigLength = fi.Length;
-                        return sanitized;
-                    }
-                }
-            }
-            catch (JsonException)
-            {
-                // Self-healing fallback: restore last-known-good backup if oflo-config.json was corrupted.
-                string bakPath = _configPath + ".bak";
-                try
+                if (fi.Length == 0)
                 {
-                    if (File.Exists(bakPath))
-                    {
-                        string bakRaw = ReadTextSharedWithRetry(bakPath);
-                        var recovered = JsonSerializer.Deserialize<OfloConfig>(bakRaw, JsonOpts);
-                        if (recovered != null)
-                        {
-                            var sanitized = Sanitize(recovered);
-                            WriteAtomicFile(_configPath, JsonSerializer.Serialize(sanitized, JsonOpts));
-                            _cachedConfig = sanitized;
-                            return sanitized;
-                        }
-                    }
+                    if (TryRecoverConfigFromBackupLocked("primary is 0 bytes", quarantinePrimary: true, restorePrimary: true, out var recoveredEmpty))
+                        return recoveredEmpty;
+                    return _cachedConfig ?? BootstrapDefaultConfig();
                 }
-                catch { }
+
+                string raw = ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF');
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    if (TryRecoverConfigFromBackupLocked("primary is empty/whitespace", quarantinePrimary: true, restorePrimary: true, out var recoveredWs))
+                        return recoveredWs;
+                    return _cachedConfig ?? BootstrapDefaultConfig();
+                }
+
+                var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
+                if (loaded != null)
+                {
+                    var sanitized = Sanitize(loaded);
+                    _cachedConfig = sanitized;
+                    _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
+                    _cachedConfigLength = fi.Length;
+                    return sanitized;
+                }
+
+                if (TryRecoverConfigFromBackupLocked("primary deserialized to null", quarantinePrimary: true, restorePrimary: true, out var recoveredNull))
+                    return recoveredNull;
+                return _cachedConfig ?? BootstrapDefaultConfig();
             }
-            catch
+            catch (JsonException ex)
             {
+                if (TryRecoverConfigFromBackupLocked($"JsonException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
+                    return recovered;
+                return _cachedConfig ?? BootstrapDefaultConfig();
+            }
+            catch (NotSupportedException ex)
+            {
+                if (TryRecoverConfigFromBackupLocked($"NotSupportedException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
+                    return recovered;
+                return _cachedConfig ?? BootstrapDefaultConfig();
+            }
+            catch (IOException ex)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Transient I/O error reading '{_configPath}': {ex.Message}");
                 if (_cachedConfig != null)
                     return _cachedConfig;
+                if (File.Exists(_configPath + ".bak")
+                    && TryRecoverConfigFromBackupLocked($"IOException without cache: {ex.Message}", quarantinePrimary: false, restorePrimary: false, out var recovered))
+                {
+                    return recovered;
+                }
+                return BootstrapDefaultConfig();
             }
-
-            return BootstrapDefaultConfig();
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Unexpected error reading '{_configPath}': {ex.Message}");
+                if (_cachedConfig != null)
+                    return _cachedConfig;
+                return BootstrapDefaultConfig();
+            }
         }
     }
 
@@ -277,6 +529,7 @@ public sealed class OfloConfigStore
                         _cachedConfigLength = fi.Length;
                     }
                     catch { _cachedConfig = saved; }
+                    InvalidateTrainingDirCacheLocked();
                 }
                 return (saved, false);
             }
@@ -300,6 +553,7 @@ public sealed class OfloConfigStore
                 _cachedConfigLength = fi.Length;
             }
             catch { _cachedConfig = saved; }
+            InvalidateTrainingDirCacheLocked();
 
             if (projectCompatFiles)
             {
@@ -419,6 +673,9 @@ public sealed class OfloConfigStore
                 TransportMode = localCluster.TransportMode,
                 NetworkLinkMode = localCluster.NetworkLinkMode,
                 ModelCacheCapGb = localCluster.ModelCacheCapGb,
+                ManualPeerIps = localCluster.ManualPeerIps,
+                PeerOverrides = localCluster.PeerOverrides,
+                Training = remote.Cluster?.Training ?? baseCluster.Training ?? localCluster.Training,
                 LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(baseCluster.LeaseTtlSec)
             }
             : baseCluster;
@@ -432,7 +689,9 @@ public sealed class OfloConfigStore
             ConfigVersion = Math.Max(local.ConfigVersion, remote.ConfigVersion),
             ActiveModel = mergedModel,
             Slots = adoptRemoteSlots ? (remote.Slots ?? local.Slots) : (local.Slots ?? remote.Slots),
-            Training = remoteIsNewer ? (remote.Training ?? local.Training) : (local.Training ?? remote.Training),
+            Training = (isClusterHost || remoteIsNewer)
+                ? (remote.Training ?? local.Training)
+                : (local.Training ?? remote.Training),
             Routing = remoteIsNewer
                 ? (remote.Routing ?? local.Routing ?? new RoutingPolicyConfig())
                 : (local.Routing ?? remote.Routing ?? new RoutingPolicyConfig()),
@@ -448,12 +707,20 @@ public sealed class OfloConfigStore
     }
 
     private void WriteAtomicFile(string targetPath, string content)
+        => WriteAtomicBytes(targetPath, Utf8NoBom.GetBytes(content));
+
+    private static void WriteAtomicBytes(string targetPath, byte[] bytes)
     {
-        Directory.CreateDirectory(_stateDir);
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 try
@@ -463,7 +730,7 @@ public sealed class OfloConfigStore
                 }
                 catch (IOException) when (attempt < 3)
                 {
-                    System.Threading.Thread.Sleep(25 * (attempt + 1));
+                    Thread.Sleep(25 * (attempt + 1));
                 }
             }
         }
@@ -496,45 +763,182 @@ public sealed class OfloConfigStore
     private DateTime _cachedSecretsMtimeUtc = DateTime.MinValue;
     private long _cachedSecretsLength = -1;
 
+    private static OfloSecrets CloneSecrets(OfloSecrets src) => new()
+    {
+        HostAuthToken = src.HostAuthToken,
+        PairedHostToken = src.PairedHostToken,
+        ExtraFields = src.ExtraFields != null
+            ? new Dictionary<string, JsonElement>(src.ExtraFields, StringComparer.Ordinal)
+            : null
+    };
+
+    private bool TryRecoverSecretsFromBackupLocked(string reason, bool quarantinePrimary, bool restorePrimary, out OfloSecrets recoveredSecrets)
+    {
+        recoveredSecrets = new OfloSecrets();
+        if (quarantinePrimary && File.Exists(_secretsPath))
+        {
+            QuarantineCorruptFile(_secretsPath, reason);
+        }
+
+        string bakPath = _secretsPath + ".bak";
+        if (!File.Exists(bakPath))
+        {
+            Trace.WriteLine($"[OfloConfigStore] Primary secrets invalid ({reason}) and no backup found at '{bakPath}'.");
+            return false;
+        }
+
+        try
+        {
+            byte[] encrypted = ReadBytesSharedWithRetry(bakPath);
+            if (encrypted.Length == 0)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Backup secrets '{bakPath}' is 0 bytes; cannot recover ({reason}).");
+                return false;
+            }
+
+            byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+            string json = Encoding.UTF8.GetString(plain).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                Trace.WriteLine($"[OfloConfigStore] Backup secrets '{bakPath}' decoded to empty JSON; cannot recover ({reason}).");
+                return false;
+            }
+
+            var decoded = JsonSerializer.Deserialize<OfloSecrets>(json, JsonOpts);
+            if (decoded == null)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Backup secrets '{bakPath}' deserialized to null; cannot recover ({reason}).");
+                return false;
+            }
+
+            if (restorePrimary)
+            {
+                WriteAtomicBytes(_secretsPath, encrypted);
+                try
+                {
+                    var restoredFi = new FileInfo(_secretsPath);
+                    _cachedSecrets = decoded;
+                    _cachedSecretsLength = restoredFi.Length;
+                    _cachedSecretsMtimeUtc = restoredFi.LastWriteTimeUtc;
+                }
+                catch
+                {
+                    _cachedSecrets = decoded;
+                    _cachedSecretsLength = -1;
+                    _cachedSecretsMtimeUtc = DateTime.MinValue;
+                }
+            }
+
+            Trace.WriteLine($"[OfloConfigStore] Recovered secrets from '{bakPath}' ({reason}).");
+            recoveredSecrets = CloneSecrets(decoded);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[OfloConfigStore] Backup secrets recovery failed ({reason}): {ex.Message}");
+            return false;
+        }
+    }
+
     public OfloSecrets LoadSecrets()
     {
         lock (_gate)
         {
-            for (int attempt = 0; attempt < 4; attempt++)
+            if (!File.Exists(_secretsPath))
             {
-                try
+                if (File.Exists(_secretsPath + ".bak")
+                    && TryRecoverSecretsFromBackupLocked("primary missing", quarantinePrimary: false, restorePrimary: true, out var recoveredMissing))
                 {
-                    if (!File.Exists(_secretsPath))
-                    {
-                        _cachedSecrets = null;
-                        _cachedSecretsLength = -1;
-                        return new OfloSecrets();
-                    }
-                    var fi = new FileInfo(_secretsPath);
-                    if (_cachedSecrets != null
-                        && fi.Length == _cachedSecretsLength
-                        && fi.LastWriteTimeUtc == _cachedSecretsMtimeUtc)
-                    {
-                        return _cachedSecrets;
-                    }
-                    byte[] encrypted = File.ReadAllBytes(_secretsPath);
-                    byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
-                    var decoded = JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new OfloSecrets();
-                    _cachedSecrets = decoded;
-                    _cachedSecretsLength = fi.Length;
-                    _cachedSecretsMtimeUtc = fi.LastWriteTimeUtc;
-                    return decoded;
+                    return recoveredMissing;
                 }
-                catch (IOException) when (attempt < 3)
-                {
-                    System.Threading.Thread.Sleep(25 * (attempt + 1));
-                }
-                catch
-                {
-                    return new OfloSecrets();
-                }
+                _cachedSecrets = null;
+                _cachedSecretsLength = -1;
+                _cachedSecretsMtimeUtc = DateTime.MinValue;
+                return new OfloSecrets();
             }
-            return new OfloSecrets();
+
+            try
+            {
+                var fi = new FileInfo(_secretsPath);
+                if (_cachedSecrets != null
+                    && fi.Length == _cachedSecretsLength
+                    && fi.LastWriteTimeUtc == _cachedSecretsMtimeUtc)
+                {
+                    return CloneSecrets(_cachedSecrets);
+                }
+
+                if (fi.Length == 0)
+                {
+                    if (TryRecoverSecretsFromBackupLocked("primary is 0 bytes", quarantinePrimary: true, restorePrimary: true, out var recoveredEmpty))
+                        return recoveredEmpty;
+                    return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+                }
+
+                byte[] encrypted = ReadBytesSharedWithRetry(_secretsPath);
+                if (encrypted.Length == 0)
+                {
+                    if (TryRecoverSecretsFromBackupLocked("primary read 0 bytes", quarantinePrimary: true, restorePrimary: true, out var recoveredEmpty))
+                        return recoveredEmpty;
+                    return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+                }
+
+                byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+                string json = Encoding.UTF8.GetString(plain).TrimStart('\uFEFF');
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    if (TryRecoverSecretsFromBackupLocked("primary decoded to empty JSON", quarantinePrimary: true, restorePrimary: true, out var recoveredWs))
+                        return recoveredWs;
+                    return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+                }
+
+                var decoded = JsonSerializer.Deserialize<OfloSecrets>(json, JsonOpts);
+                if (decoded == null)
+                {
+                    if (TryRecoverSecretsFromBackupLocked("primary deserialized to null", quarantinePrimary: true, restorePrimary: true, out var recoveredNull))
+                        return recoveredNull;
+                    return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+                }
+
+                _cachedSecrets = decoded;
+                _cachedSecretsLength = fi.Length;
+                _cachedSecretsMtimeUtc = fi.LastWriteTimeUtc;
+                return CloneSecrets(decoded);
+            }
+            catch (CryptographicException ex)
+            {
+                if (TryRecoverSecretsFromBackupLocked($"CryptographicException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
+                    return recovered;
+                return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+            }
+            catch (JsonException ex)
+            {
+                if (TryRecoverSecretsFromBackupLocked($"JsonException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
+                    return recovered;
+                return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+            }
+            catch (NotSupportedException ex)
+            {
+                if (TryRecoverSecretsFromBackupLocked($"NotSupportedException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
+                    return recovered;
+                return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+            }
+            catch (IOException ex)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Transient I/O error reading '{_secretsPath}': {ex.Message}");
+                if (_cachedSecrets != null)
+                    return CloneSecrets(_cachedSecrets);
+                if (File.Exists(_secretsPath + ".bak")
+                    && TryRecoverSecretsFromBackupLocked($"IOException without cache: {ex.Message}", quarantinePrimary: false, restorePrimary: false, out var recovered))
+                {
+                    return recovered;
+                }
+                return new OfloSecrets();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"[OfloConfigStore] Unexpected error reading '{_secretsPath}': {ex.Message}");
+                return _cachedSecrets != null ? CloneSecrets(_cachedSecrets) : new OfloSecrets();
+            }
         }
     }
 
@@ -542,47 +946,44 @@ public sealed class OfloConfigStore
     {
         lock (_gate)
         {
-            _cachedSecrets = null;
-            _cachedSecretsLength = -1;
             Directory.CreateDirectory(_stateDir);
-            byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets, JsonOpts));
+            byte[] plain = Utf8NoBom.GetBytes(JsonSerializer.Serialize(secrets, JsonOpts));
             byte[] encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
-            string tmp = $"{_secretsPath}.{Guid.NewGuid():N}.tmp";
+
+            WriteAtomicBytes(_secretsPath, encrypted);
             try
             {
-                File.WriteAllBytes(tmp, encrypted);
-                for (int attempt = 0; attempt < 4; attempt++)
-                {
-                    try
-                    {
-                        File.Move(tmp, _secretsPath, overwrite: true);
-                        break;
-                    }
-                    catch (IOException) when (attempt < 3)
-                    {
-                        System.Threading.Thread.Sleep(25 * (attempt + 1));
-                    }
-                }
+                WriteAtomicBytes(_secretsPath + ".bak", encrypted);
             }
-            finally
+            catch (Exception ex)
             {
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                Trace.WriteLine($"[OfloConfigStore] Failed to update secrets backup '{_secretsPath}.bak': {ex.Message}");
+            }
+
+            var cachedCopy = JsonSerializer.Deserialize<OfloSecrets>(plain, JsonOpts) ?? CloneSecrets(secrets);
+            try
+            {
+                var fi = new FileInfo(_secretsPath);
+                _cachedSecrets = cachedCopy;
+                _cachedSecretsLength = fi.Length;
+                _cachedSecretsMtimeUtc = fi.LastWriteTimeUtc;
+            }
+            catch
+            {
+                _cachedSecrets = cachedCopy;
+                _cachedSecretsLength = -1;
+                _cachedSecretsMtimeUtc = DateTime.MinValue;
             }
 
             // Keep gateway-token.txt synced on Host for legacy compatibility
             if (!string.IsNullOrWhiteSpace(secrets.HostAuthToken))
             {
                 string gwPath = Path.Combine(_stateDir, "gateway-token.txt");
-                string gwTmp = $"{gwPath}.{Guid.NewGuid():N}.tmp";
                 try
                 {
-                    File.WriteAllText(gwTmp, secrets.HostAuthToken.Trim(), new UTF8Encoding(false));
-                    File.Move(gwTmp, gwPath, overwrite: true);
+                    WriteAtomicFile(gwPath, secrets.HostAuthToken.Trim());
                 }
-                catch
-                {
-                    try { if (File.Exists(gwTmp)) File.Delete(gwTmp); } catch { }
-                }
+                catch { }
             }
         }
     }
@@ -633,7 +1034,7 @@ public sealed class OfloConfigStore
         try
         {
             if (!File.Exists(_configPath)) return null;
-            return JsonSerializer.Deserialize<OfloConfig>(ReadTextSharedWithRetry(_configPath), JsonOpts);
+            return JsonSerializer.Deserialize<OfloConfig>(ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF'), JsonOpts);
         }
         catch { return null; }
     }
@@ -715,7 +1116,12 @@ public sealed class OfloConfigStore
             Mode = RoutingPolicyConfig.NormalizeMode(rawRouting.Mode),
             AutoEscalateOnFailure = rawRouting.AutoEscalateOnFailure,
             MaxLocalRetries = Math.Clamp(rawRouting.MaxLocalRetries, 0, 5),
-            ZeroLlmAlwaysOn = rawRouting.ZeroLlmAlwaysOn
+            ZeroLlmAlwaysOn = rawRouting.ZeroLlmAlwaysOn,
+            SafeKvPercent = rawRouting.SafeKvPercent,
+            CalibrationEnabled = rawRouting.CalibrationEnabled,
+            OscillationGuardEnabled = rawRouting.OscillationGuardEnabled,
+            NetTokenMargin = rawRouting.NetTokenMargin,
+            LambdaOverrideBps = rawRouting.LambdaOverrideBps
         };
         var rawCluster = cfg.Cluster ?? ClusterConfigDto.Default;
         bool allowDirectLinkLocal = rawCluster.TransportMode.AllowsWiredLinkLocal();
@@ -1063,25 +1469,38 @@ public sealed class OfloConfigStore
                     var clusterCfg = cfg.Cluster ?? ClusterConfigDto.Default;
                     var clusterTrain = clusterCfg.Training ?? ClusterTrainingConfigDto.Default;
                     bool clusterTrainEnabled = (cfg.Role == OfloRole.Cluster || clusterCfg.Enabled) && clusterTrain.Enabled;
-                    obj["clusterTraining"] = new JsonObject
+                    var ctObj = obj["clusterTraining"] as JsonObject ?? new JsonObject();
+                    ctObj["enabled"] = clusterTrainEnabled;
+                    ctObj["contributeHostHardware"] = clusterCfg.ContributeHostHardware;
+                    ctObj["networkLinkMode"] = clusterCfg.NetworkLinkMode switch
                     {
-                        ["enabled"] = clusterTrainEnabled,
-                        ["contributeHostHardware"] = clusterCfg.ContributeHostHardware,
-                        ["networkLinkMode"] = clusterCfg.NetworkLinkMode switch
-                        {
-                            ClusterNetworkLinkMode.Ethernet => "ethernet",
-                            ClusterNetworkLinkMode.Wifi => "wifi",
-                            _ => "lan"
-                        },
-                        ["syncStrategy"] = clusterTrain.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "syncDdpGloo" : "diLoCo",
-                        ["parallelismMode"] = clusterTrain.ParallelismMode.ToCliArg(),
-                        ["requireCluster"] = clusterTrain.RequireCluster,
-                        ["freshSession"] = clusterTrain.FreshSession,
-                        ["syncEverySteps"] = clusterTrain.SyncEverySteps,
-                        ["outerLr"] = clusterTrain.OuterLr,
-                        ["outerMomentum"] = clusterTrain.OuterMomentum,
-                        ["includeContributingHost"] = clusterTrain.IncludeContributingHost
+                        ClusterNetworkLinkMode.Ethernet => "ethernet",
+                        ClusterNetworkLinkMode.Wifi => "wifi",
+                        _ => "lan"
                     };
+                    ctObj["syncStrategy"] = clusterTrain.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "syncDdpGloo" : "diLoCo";
+                    ctObj["parallelismMode"] = clusterTrain.ParallelismMode.ToCliArg();
+                    ctObj["requireCluster"] = clusterTrain.RequireCluster;
+                    ctObj["freshSession"] = clusterTrain.FreshSession;
+                    ctObj["containerEngine"] = clusterTrain.ContainerEngine;
+                    ctObj["trainerBackend"] = clusterTrain.TrainerBackend;
+                    if (clusterTrain.AllowDegradedSolo.HasValue)
+                        ctObj["allowDegradedSolo"] = clusterTrain.AllowDegradedSolo.Value;
+                    ctObj["syncEverySteps"] = clusterTrain.SyncEverySteps;
+                    ctObj["outerLr"] = clusterTrain.OuterLr;
+                    ctObj["outerMomentum"] = clusterTrain.OuterMomentum;
+                    ctObj["includeContributingHost"] = clusterTrain.IncludeContributingHost;
+                    ctObj["continuous"] = clusterTrain.Continuous;
+                    ctObj["stepsPerRound"] = clusterTrain.StepsPerRound;
+                    if (clusterTrain.MaxRounds.HasValue)
+                        ctObj["maxRounds"] = clusterTrain.MaxRounds.Value;
+                    else
+                        ctObj.Remove("maxRounds");
+                    ctObj["maxConsecutiveRestarts"] = clusterTrain.MaxConsecutiveRestarts;
+                    ctObj["restartBackoffBaseMs"] = clusterTrain.RestartBackoffBaseMs;
+                    ctObj["restartBackoffMaxMs"] = clusterTrain.RestartBackoffMaxMs;
+                    ctObj["rollbackEvalTolerance"] = clusterTrain.RollbackEvalTolerance;
+                    obj["clusterTraining"] = ctObj;
                     WriteJsonAtomic(trPath, obj);
                 }
                 catch { }
@@ -1105,10 +1524,7 @@ public sealed class OfloConfigStore
 
     private static void WriteJsonAtomic(string path, JsonNode node)
     {
-        string? dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
-        File.Move(tmp, path, overwrite: true);
+        byte[] bytes = Utf8NoBom.GetBytes(node.ToJsonString(IndentedJsonOpts) + "\n");
+        WriteAtomicBytes(path, bytes);
     }
 }

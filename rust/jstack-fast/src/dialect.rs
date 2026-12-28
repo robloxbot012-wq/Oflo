@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read};
@@ -130,7 +131,8 @@ fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &str) -> NormalizedEvent {
-    let raw: Value = serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
+    let mut raw: Value =
+        serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| Value::Object(Map::new()));
 
     let host = arg_val(args, "--host")
         .or_else(|| arg_val(args, "--platform"))
@@ -142,8 +144,8 @@ pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &
     let raw_event = if raw_event.is_empty() { str_at(&raw, "event") } else { raw_event };
     let event = normalize_event_name(raw_event, default_event);
 
-    let tool_call = raw.get("toolCall").and_then(Value::as_object);
     let tool_name = {
+        let tool_call = raw.get("toolCall").and_then(Value::as_object);
         let mut t = str_at(&raw, "tool_name");
         if t.is_empty() { t = str_at(&raw, "toolName"); }
         if t.is_empty() {
@@ -157,43 +159,6 @@ pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &
         if t.is_empty() { t = str_at(&raw, "tool"); }
         t.to_string()
     };
-
-    let input: Map<String, Value> = if let Some(obj) = raw.get("tool_input").and_then(Value::as_object) {
-        obj.clone()
-    } else if let Some(obj) = tool_call.and_then(|tc| tc.get("args").and_then(Value::as_object)) {
-        obj.clone()
-    } else if let Some(obj) = raw.get("input").and_then(Value::as_object) {
-        obj.clone()
-    } else if let Some(obj) = raw.get("args").and_then(Value::as_object) {
-        obj.clone()
-    } else if let Some(s) = raw.get("tool_input").and_then(Value::as_str) {
-        if let Ok(obj) = serde_json::from_str::<Map<String, Value>>(s) {
-            obj
-        } else {
-            let mut m = Map::new();
-            m.insert("patch".to_string(), Value::String(s.to_string()));
-            m
-        }
-    } else if let Some(s) = raw.get("input").and_then(Value::as_str) {
-        if let Ok(obj) = serde_json::from_str::<Map<String, Value>>(s) {
-            obj
-        } else {
-            let mut m = Map::new();
-            m.insert("patch".to_string(), Value::String(s.to_string()));
-            m
-        }
-    } else {
-        Map::new()
-    };
-
-    let output = raw.get("tool_output")
-        .or_else(|| raw.get("tool_response"))
-        .or_else(|| raw.get("toolOutput"))
-        .or_else(|| raw.get("toolResult"))
-        .or_else(|| raw.get("result"))
-        .or_else(|| raw.get("output"))
-        .cloned()
-        .unwrap_or(Value::Null);
 
     let session_id = [
         str_at(&raw, "conversationId"),
@@ -254,12 +219,89 @@ pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &
     let tool_use_id = [
         str_at(&raw, "tool_use_id"),
         str_at(&raw, "toolCallId"),
-        tool_call.and_then(|tc| tc.get("id").and_then(Value::as_str)).unwrap_or(""),
+        raw.get("toolCall")
+            .and_then(Value::as_object)
+            .and_then(|tc| tc.get("id").and_then(Value::as_str))
+            .unwrap_or(""),
     ]
     .into_iter()
     .find(|s| !s.is_empty())
     .unwrap_or("")
     .to_string();
+
+    // Move `input` and `output` out of `raw` via `Map::remove()` to avoid deep-cloning multi-MB payloads.
+    let input: Map<String, Value> = if let Some(raw_map) = raw.as_object_mut() {
+        if raw_map.get("tool_input").is_some_and(Value::is_object) {
+            match raw_map.remove("tool_input") {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            }
+        } else if raw_map
+            .get("toolCall")
+            .and_then(Value::as_object)
+            .and_then(|tc| tc.get("args"))
+            .is_some_and(Value::is_object)
+        {
+            match raw_map
+                .get_mut("toolCall")
+                .and_then(Value::as_object_mut)
+                .and_then(|tc| tc.remove("args"))
+            {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            }
+        } else if raw_map.get("input").is_some_and(Value::is_object) {
+            match raw_map.remove("input") {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            }
+        } else if raw_map.get("args").is_some_and(Value::is_object) {
+            match raw_map.remove("args") {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            }
+        } else if let Some(Value::String(s)) = raw_map
+            .get("tool_input")
+            .is_some_and(Value::is_string)
+            .then(|| raw_map.remove("tool_input"))
+            .flatten()
+            .or_else(|| {
+                raw_map
+                    .get("input")
+                    .is_some_and(Value::is_string)
+                    .then(|| raw_map.remove("input"))
+                    .flatten()
+            })
+        {
+            if let Ok(obj) = serde_json::from_str::<Map<String, Value>>(&s) {
+                obj
+            } else {
+                let mut m = Map::new();
+                m.insert("patch".to_string(), Value::String(s));
+                m
+            }
+        } else {
+            Map::new()
+        }
+    } else {
+        Map::new()
+    };
+
+    let output = if let Some(raw_map) = raw.as_object_mut() {
+        [
+            "tool_output",
+            "tool_response",
+            "toolOutput",
+            "toolResult",
+            "result",
+            "output",
+        ]
+        .into_iter()
+        .find_map(|k| raw_map.remove(k))
+        .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
 
     NormalizedEvent {
         host,
@@ -289,27 +331,33 @@ pub fn command_of(ev: &NormalizedEvent) -> (&'static str, String) {
     (default_key, String::new())
 }
 
-pub fn output_text(v: &Value) -> Option<String> {
+pub fn output_text(v: &Value) -> Option<Cow<'_, str>> {
     match v {
         Value::Null => None,
-        Value::String(s) => Some(s.clone()),
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
         Value::Array(arr) => {
-            let mut parts = Vec::new();
+            let mut parts: Vec<&str> = Vec::new();
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    parts.push(s.to_string());
+                    parts.push(s);
                 } else if let Some(t) = item.get("text").and_then(Value::as_str) {
-                    parts.push(t.to_string());
+                    parts.push(t);
                 } else if let Some(t) = item.get("content").and_then(Value::as_str) {
-                    parts.push(t.to_string());
+                    parts.push(t);
                 }
             }
-            if parts.is_empty() { None } else { Some(parts.join("\n")) }
+            if parts.is_empty() {
+                None
+            } else if parts.len() == 1 {
+                Some(Cow::Borrowed(parts[0]))
+            } else {
+                Some(Cow::Owned(parts.join("\n")))
+            }
         }
         Value::Object(map) => {
             if let Some(file_obj) = map.get("file").and_then(Value::as_object) {
                 if let Some(c) = file_obj.get("content").and_then(Value::as_str) {
-                    return Some(c.to_string());
+                    return Some(Cow::Borrowed(c));
                 }
             }
             if let Some(content) = map.get("content") {
@@ -321,11 +369,11 @@ pub fn output_text(v: &Value) -> Option<String> {
             let stderr = map.get("stderr").and_then(Value::as_str).unwrap_or("");
             if !stdout.is_empty() || !stderr.is_empty() {
                 return Some(if stderr.is_empty() {
-                    stdout.to_string()
+                    Cow::Borrowed(stdout)
                 } else if stdout.is_empty() {
-                    stderr.to_string()
+                    Cow::Borrowed(stderr)
                 } else {
-                    format!("{stdout}\n{stderr}")
+                    Cow::Owned(format!("{stdout}\n{stderr}"))
                 });
             }
             for k in ["output", "result", "text", "data"] {
@@ -335,9 +383,9 @@ pub fn output_text(v: &Value) -> Option<String> {
                     }
                 }
             }
-            serde_json::to_string(v).ok()
+            serde_json::to_string(v).ok().map(Cow::Owned)
         }
-        _ => Some(v.to_string()),
+        _ => Some(Cow::Owned(v.to_string())),
     }
 }
 
@@ -360,26 +408,26 @@ pub fn emit_allow(ev: &NormalizedEvent) {
     if ev.event == "post_tool" {
         return;
     }
-    let out = match ev.host {
+    let out: &'static str = match ev.host {
         HostId::Antigravity => {
             if ev.event == "turn_start" {
-                json!({"continue": true})
+                r#"{"continue":true}"#
             } else if ev.event == "pre_tool" || ev.event == "subagent_start" {
-                json!({"decision": "allow"})
+                r#"{"decision":"allow"}"#
             } else {
-                json!({})
+                "{}"
             }
         }
         HostId::Cursor => {
             if ev.event == "turn_start" {
-                json!({"continue": true})
+                r#"{"continue":true}"#
             } else if ev.event == "pre_tool" || ev.event == "subagent_start" {
-                json!({"permission": "allow"})
+                r#"{"permission":"allow"}"#
             } else {
-                json!({})
+                "{}"
             }
         }
-        HostId::Claude | HostId::Codex => json!({}),
+        HostId::Claude | HostId::Codex => "{}",
     };
     println!("{out}");
 }
@@ -641,31 +689,35 @@ pub fn session_key(ev: &NormalizedEvent) -> Option<String> {
 }
 
 pub fn find_jstack_root() -> PathBuf {
-    if let Ok(p) = env::var("JSTACK_ROOT") {
-        let pb = PathBuf::from(p);
-        if pb.is_dir() {
-            return pb;
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        // Expect .../JStack/rust/bin/jstack-fast.exe or .../JStack/rust/target/release/jstack-fast.exe
-        let mut cur = exe.parent();
-        for _ in 0..5 {
-            if let Some(d) = cur {
-                if d.join("hosts.json").is_file() && d.join("local-aide").is_dir() {
-                    return d.to_path_buf();
-                }
-                cur = d.parent();
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        if let Ok(p) = env::var("JSTACK_ROOT") {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                return pb;
             }
         }
-    }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let p = Path::new(&home).join(".gemini").join("antigravity").join("scratch").join("JStack");
-        if p.is_dir() {
-            return p;
+        if let Ok(exe) = env::current_exe() {
+            // Expect .../JStack/rust/bin/jstack-fast.exe or .../JStack/rust/target/release/jstack-fast.exe
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                if let Some(d) = cur {
+                    if d.join("hosts.json").is_file() && d.join("local-aide").is_dir() {
+                        return d.to_path_buf();
+                    }
+                    cur = d.parent();
+                }
+            }
         }
-    }
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+            let p = Path::new(&home).join(".gemini").join("antigravity").join("scratch").join("JStack");
+            if p.is_dir() {
+                return p;
+            }
+        }
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    })
+    .clone()
 }
 
 #[cfg(test)]

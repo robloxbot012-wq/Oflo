@@ -10,9 +10,11 @@ from typing import Any
 
 from graphify.auto.config import (
     graphify_out_dir,
+    load_valid_auto_state,
     read_json_resilient,
     resolve_real_python,
     to_posix_rel,
+    write_text_atomic_stdlib,
 )
 from graphify.auto.cursor_store import load_cursor, save_cursor
 from graphify.auto.delta import lookup_symbol_locations, render_file_outline
@@ -87,11 +89,10 @@ def _touch_local_aide_session_call(conversation_id: str) -> bool:
         return False
     try:
         sessions_dir = _resolve_local_aide_state_dir() / "sessions"
-        sessions_dir.mkdir(parents=True, exist_ok=True)
         call_path = sessions_dir / f"{sess_key}.call"
-        call_path.write_text(
+        write_text_atomic_stdlib(
+            call_path,
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            encoding="utf-8",
         )
         return True
     except OSError:
@@ -165,8 +166,12 @@ def _count_repo_code_files_capped(repo_root: str, cap: int = MIN_NET_TOKEN_REPO_
     return found
 
 
-def _repo_code_file_count(repo_root: str, out_dir: Path) -> int:
-    st = read_json_resilient(out_dir / "auto_state.json")
+def _repo_code_file_count(
+    repo_root: str,
+    out_dir: Path,
+    auto_state: dict[str, Any] | None = None,
+) -> int:
+    st = auto_state if auto_state is not None else load_valid_auto_state(out_dir)
     if isinstance(st, dict):
         stats = st.get("stats")
         if isinstance(stats, dict) and isinstance(stats.get("code_files"), int):
@@ -292,7 +297,8 @@ def evaluate_tool_guard(
 
     out_dir = graphify_out_dir(repo_root)
     prefix = graphify_cli_prefix()
-    graph_ready = (out_dir / "graph.json").is_file() and (out_dir / "auto_state.json").is_file()
+    auto_state = load_valid_auto_state(out_dir) if (out_dir / "graph.json").is_file() else None
+    graph_ready = auto_state is not None
 
     if not graph_ready:
         # Allow docs, configs, internal files, and empty repos without blocking
@@ -320,7 +326,7 @@ def evaluate_tool_guard(
             ),
         )
 
-    code_files = _repo_code_file_count(repo_root, out_dir)
+    code_files = _repo_code_file_count(repo_root, out_dir, auto_state=auto_state)
     if code_files < MIN_NET_TOKEN_REPO_FILES:
         return HookDecision(kind="noop", reason="tiny_repo")
 

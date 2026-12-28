@@ -1,9 +1,9 @@
-use crate::config::{with_file_lock, write_atomic_file};
+use crate::config::with_file_lock;
+use crate::resilience::{read_json_or_restore_backup, CachedJsonFile};
 use crate::routing_profile::TaskClass;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
@@ -95,6 +95,7 @@ impl Default for CalibrationSnapshot {
 pub struct CalibrationStore {
     file_path: PathBuf,
     lock_path: PathBuf,
+    cache: CachedJsonFile<CalibrationSnapshot>,
     decay_gamma: f64,
     prior_strength_kappa: f64,
 }
@@ -102,9 +103,12 @@ pub struct CalibrationStore {
 impl CalibrationStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         let dir = state_dir.into();
+        let file_path = dir.join(CALIBRATION_FILE_NAME);
+        let cache = CachedJsonFile::new(&file_path);
         Self {
-            file_path: dir.join(CALIBRATION_FILE_NAME),
+            file_path,
             lock_path: dir.join(CALIBRATION_LOCK_NAME),
+            cache,
             decay_gamma: DEFAULT_DECAY_GAMMA,
             prior_strength_kappa: DEFAULT_PRIOR_STRENGTH_KAPPA,
         }
@@ -129,10 +133,7 @@ impl CalibrationStore {
     }
 
     pub fn load_snapshot(&self) -> CalibrationSnapshot {
-        fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<CalibrationSnapshot>(&s).ok())
-            .unwrap_or_default()
+        self.cache.load_or_restore().unwrap_or_default()
     }
 
     pub fn posterior_mean_and_lcb(
@@ -196,16 +197,12 @@ impl CalibrationStore {
         is_transport_error: bool,
         now: DateTime<Utc>,
     ) -> CalibrationBucket {
-        let file_path = self.file_path.clone();
-        let lock_path = self.lock_path.clone();
         let decay_gamma = self.decay_gamma;
         let prior_strength_kappa = self.prior_strength_kappa;
 
-        with_file_lock(&lock_path, || {
-            let mut snapshot = fs::read_to_string(&file_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<CalibrationSnapshot>(&s).ok())
-                .unwrap_or_default();
+        with_file_lock(&self.lock_path, || {
+            let mut snapshot: CalibrationSnapshot =
+                read_json_or_restore_backup(&self.file_path).unwrap_or_default();
 
             let fp = if model_fingerprint.is_empty() {
                 "default"
@@ -258,9 +255,7 @@ impl CalibrationStore {
             snapshot.decay_gamma = decay_gamma;
             snapshot.prior_strength_kappa = prior_strength_kappa;
             snapshot.buckets.insert(key, bucket.clone());
-            if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-                let _ = write_atomic_file(&file_path, &(json + "\n"));
-            }
+            let _ = self.cache.save_with_backup(&snapshot);
             bucket
         })
     }
@@ -450,15 +445,19 @@ fn oscillation_composite_key(chat_id: &str, key: &str) -> String {
 pub struct OscillationDetector {
     file_path: PathBuf,
     lock_path: PathBuf,
+    cache: CachedJsonFile<OscillationStoreFile>,
     window_secs: i64,
 }
 
 impl OscillationDetector {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         let dir = state_dir.into();
+        let file_path = dir.join(OSCILLATION_FILE_NAME);
+        let cache = CachedJsonFile::new(&file_path);
         Self {
-            file_path: dir.join(OSCILLATION_FILE_NAME),
+            file_path,
             lock_path: dir.join(OSCILLATION_LOCK_NAME),
+            cache,
             window_secs: DEFAULT_OSCILLATION_WINDOW_SECS,
         }
     }
@@ -500,7 +499,7 @@ impl OscillationDetector {
         now: DateTime<Utc>,
     ) -> Option<OscillationReason> {
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             for h in store.entries.values_mut() {
                 h.prune(now, self.window_secs);
             }
@@ -542,7 +541,7 @@ impl OscillationDetector {
 
     pub fn clear(&self, chat_id: &str, key: &str) {
         with_file_lock(&self.lock_path, || {
-            let mut store = self.load_unlocked();
+            let mut store = self.load_fresh_under_lock();
             let composite = oscillation_composite_key(chat_id, key);
             if store.entries.remove(&composite).is_some() {
                 self.save_unlocked(&store);
@@ -551,15 +550,46 @@ impl OscillationDetector {
     }
 
     fn load_unlocked(&self) -> OscillationStoreFile {
-        fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        self.cache.load_or_restore().unwrap_or_default()
+    }
+
+    fn load_fresh_under_lock(&self) -> OscillationStoreFile {
+        read_json_or_restore_backup(&self.file_path).unwrap_or_default()
     }
 
     fn save_unlocked(&self, store: &OscillationStoreFile) {
-        if let Ok(json) = serde_json::to_string_pretty(store) {
-            let _ = write_atomic_file(&self.file_path, &(json + "\n"));
-        }
+        let _ = self.cache.save_with_backup(store);
+    }
+}
+
+#[cfg(test)]
+mod a09_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn calibration_store_caches_and_recovers_from_bom_or_corrupt_primary() {
+        let tmp = TempDir::new().unwrap();
+        let store = CalibrationStore::new(tmp.path());
+        let t0 = Utc::now();
+
+        // Two outcomes so v1 rotates to .bak
+        store.record_outcome_at("fp-1", TaskClass::LocalizedVerifiedEdit, 0.8, true, 500, 100, 50, false, t0);
+        store.record_outcome_at("fp-1", TaskClass::LocalizedVerifiedEdit, 0.8, true, 600, 120, 60, false, t0);
+
+        let snap = store.load_snapshot();
+        assert_eq!(snap.buckets["fp-1::localized_verified_edit"].observations, 2);
+
+        // Corrupt primary -> restores .bak (1 observation) cleanly
+        fs::write(store.file_path(), "{corrupt-calibration").unwrap();
+        let restored = store.load_snapshot();
+        assert_eq!(restored.buckets["fp-1::localized_verified_edit"].observations, 1);
+
+        // UTF-8 BOM-prefixed file loads cleanly
+        let raw = fs::read_to_string(store.file_path()).unwrap();
+        fs::write(store.file_path(), format!("\u{feff}{raw}")).unwrap();
+        let bom_snap = store.load_snapshot();
+        assert_eq!(bom_snap.buckets["fp-1::localized_verified_edit"].observations, 1);
     }
 }

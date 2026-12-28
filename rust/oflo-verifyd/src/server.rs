@@ -4,8 +4,8 @@
 
 use crate::ffi::{sha256_bytes, FfiError, LlamaSession, UnavailableInfo};
 use crate::sampler::{
-    sample_single_token, verify_speculative_batch, ActiveSamplerState, DraftProbInput,
-    SamplerConfig,
+    sample_single_token_with_scratch, verify_speculative_batch_with_scratch, ActiveSamplerState,
+    DraftProbInput, SamplerConfig, SamplerScratch,
 };
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -337,26 +338,137 @@ pub enum VerifyBackend {
 }
 
 pub struct ServerState {
-    pub backend: Mutex<VerifyBackend>,
+    pub backend: Arc<Mutex<VerifyBackend>>,
+    sampler_scratch: Arc<std::sync::Mutex<SamplerScratch>>,
+    capabilities: CapabilitiesResponse,
+    backend_name: &'static str,
+    available: AtomicBool,
+    unavailable: Option<UnavailableInfo>,
+    decode_calls: AtomicU64,
+    rollbacks_executed: AtomicU64,
 }
 
 impl ServerState {
     pub fn new_llama(session: LlamaSession) -> Arc<Self> {
+        let meta = session.metadata();
+        let vocab_size = session.vocab_size();
+        let decode_calls = session.decode_calls();
+        let rollbacks_executed = session.rollbacks_executed();
+        let capabilities = CapabilitiesResponse {
+            service: "oflo-verifyd".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            available: true,
+            backend: "llama-ffi".to_string(),
+            loopback_only: true,
+            full_vocab_in_process: true,
+            prompt_logprobs: true,
+            zero_top_m_truncation: true,
+            kv_rollback_api: meta.kv_rollback_api.to_string(),
+            rpc_plugin_loaded: meta.rpc_plugin_loaded,
+            rpc_endpoints_registered: meta.rpc_endpoints_registered.clone(),
+            llama_build_rev: Some(meta.llama_build_rev.clone()),
+            library_sha256: Some(meta.library_sha256.clone()),
+            vocab_size,
+            eos_token: session.eos_token(),
+            tokenizer_sha256: Some(session.tokenizer_sha256().to_string()),
+            unavailable: None,
+        };
         Arc::new(Self {
-            backend: Mutex::new(VerifyBackend::Llama(Box::new(session))),
+            backend: Arc::new(Mutex::new(VerifyBackend::Llama(Box::new(session)))),
+            sampler_scratch: Arc::new(std::sync::Mutex::new(SamplerScratch::new(vocab_size))),
+            capabilities,
+            backend_name: "llama-ffi",
+            available: AtomicBool::new(true),
+            unavailable: None,
+            decode_calls: AtomicU64::new(decode_calls),
+            rollbacks_executed: AtomicU64::new(rollbacks_executed),
         })
     }
 
     pub fn new_sim(cfg: SimConfig) -> Arc<Self> {
+        let sim = SimVerifyEngine::new(cfg);
+        let vocab_size = sim.vocab_size();
+        let decode_calls = sim.decode_calls();
+        let rollbacks_executed = sim.rollbacks_executed();
+        let capabilities = CapabilitiesResponse {
+            service: "oflo-verifyd".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            available: true,
+            backend: "sim".to_string(),
+            loopback_only: true,
+            full_vocab_in_process: true,
+            prompt_logprobs: true,
+            zero_top_m_truncation: true,
+            kv_rollback_api: "sim_kv_seq_rm".to_string(),
+            rpc_plugin_loaded: false,
+            rpc_endpoints_registered: Vec::new(),
+            llama_build_rev: Some("sim-deterministic-v1".to_string()),
+            library_sha256: None,
+            vocab_size,
+            eos_token: sim.eos_token(),
+            tokenizer_sha256: Some(sim.tokenizer_sha256().to_string()),
+            unavailable: None,
+        };
         Arc::new(Self {
-            backend: Mutex::new(VerifyBackend::Sim(SimVerifyEngine::new(cfg))),
+            backend: Arc::new(Mutex::new(VerifyBackend::Sim(sim))),
+            sampler_scratch: Arc::new(std::sync::Mutex::new(SamplerScratch::new(vocab_size))),
+            capabilities,
+            backend_name: "sim",
+            available: AtomicBool::new(true),
+            unavailable: None,
+            decode_calls: AtomicU64::new(decode_calls),
+            rollbacks_executed: AtomicU64::new(rollbacks_executed),
         })
     }
 
     pub fn new_unavailable(info: UnavailableInfo) -> Arc<Self> {
+        let capabilities = CapabilitiesResponse {
+            service: "oflo-verifyd".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            available: false,
+            backend: "unavailable".to_string(),
+            loopback_only: true,
+            full_vocab_in_process: true,
+            prompt_logprobs: false,
+            zero_top_m_truncation: true,
+            kv_rollback_api: "none".to_string(),
+            rpc_plugin_loaded: false,
+            rpc_endpoints_registered: Vec::new(),
+            llama_build_rev: info.actual_build_rev.clone(),
+            library_sha256: None,
+            vocab_size: 0,
+            eos_token: -1,
+            tokenizer_sha256: None,
+            unavailable: Some(info.clone()),
+        };
         Arc::new(Self {
-            backend: Mutex::new(VerifyBackend::Unavailable(info)),
+            backend: Arc::new(Mutex::new(VerifyBackend::Unavailable(info.clone()))),
+            sampler_scratch: Arc::new(std::sync::Mutex::new(SamplerScratch::default())),
+            capabilities,
+            backend_name: "unavailable",
+            available: AtomicBool::new(false),
+            unavailable: Some(info),
+            decode_calls: AtomicU64::new(0),
+            rollbacks_executed: AtomicU64::new(0),
         })
+    }
+
+    fn sync_counters(&self, backend: &VerifyBackend) {
+        match backend {
+            VerifyBackend::Llama(session) => {
+                self.decode_calls
+                    .store(session.decode_calls(), Ordering::Relaxed);
+                self.rollbacks_executed
+                    .store(session.rollbacks_executed(), Ordering::Relaxed);
+            }
+            VerifyBackend::Sim(sim) => {
+                self.decode_calls
+                    .store(sim.decode_calls(), Ordering::Relaxed);
+                self.rollbacks_executed
+                    .store(sim.rollbacks_executed(), Ordering::Relaxed);
+            }
+            VerifyBackend::Unavailable(_) => {}
+        }
     }
 }
 
@@ -376,7 +488,7 @@ pub struct HealthResponse {
     pub unavailable: Option<UnavailableInfo>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilitiesResponse {
     pub service: String,
@@ -635,115 +747,42 @@ fn ffi_err_response(err: FfiError) -> Response {
 }
 
 async fn handle_health(State(state): State<Arc<ServerState>>) -> Response {
-    let guard = state.backend.lock().await;
-    match &*guard {
-        VerifyBackend::Llama(session) => (
+    let available = state.available.load(Ordering::Acquire);
+    let decode_calls = state.decode_calls.load(Ordering::Relaxed);
+    let rollbacks_executed = state.rollbacks_executed.load(Ordering::Relaxed);
+    if available {
+        (
             StatusCode::OK,
             Json(HealthResponse {
                 status: "ok".to_string(),
                 available: true,
-                backend: "llama-ffi".to_string(),
+                backend: state.backend_name.to_string(),
                 loopback_only: true,
-                decode_calls: session.decode_calls(),
-                rollbacks_executed: session.rollbacks_executed(),
+                decode_calls,
+                rollbacks_executed,
                 unavailable: None,
             }),
         )
-            .into_response(),
-        VerifyBackend::Sim(sim) => (
-            StatusCode::OK,
-            Json(HealthResponse {
-                status: "ok".to_string(),
-                available: true,
-                backend: "sim".to_string(),
-                loopback_only: true,
-                decode_calls: sim.decode_calls(),
-                rollbacks_executed: sim.rollbacks_executed(),
-                unavailable: None,
-            }),
-        )
-            .into_response(),
-        VerifyBackend::Unavailable(info) => (
+            .into_response()
+    } else {
+        (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(HealthResponse {
                 status: "unavailable".to_string(),
                 available: false,
-                backend: "unavailable".to_string(),
+                backend: state.backend_name.to_string(),
                 loopback_only: true,
                 decode_calls: 0,
                 rollbacks_executed: 0,
-                unavailable: Some(info.clone()),
+                unavailable: state.unavailable.clone(),
             }),
         )
-            .into_response(),
+            .into_response()
     }
 }
 
 async fn handle_capabilities(State(state): State<Arc<ServerState>>) -> Json<CapabilitiesResponse> {
-    let guard = state.backend.lock().await;
-    let resp = match &*guard {
-        VerifyBackend::Llama(session) => {
-            let meta = session.metadata();
-            CapabilitiesResponse {
-                service: "oflo-verifyd".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                available: true,
-                backend: "llama-ffi".to_string(),
-                loopback_only: true,
-                full_vocab_in_process: true,
-                prompt_logprobs: true,
-                zero_top_m_truncation: true,
-                kv_rollback_api: meta.kv_rollback_api.to_string(),
-                rpc_plugin_loaded: meta.rpc_plugin_loaded,
-                rpc_endpoints_registered: meta.rpc_endpoints_registered.clone(),
-                llama_build_rev: Some(meta.llama_build_rev.clone()),
-                library_sha256: Some(meta.library_sha256.clone()),
-                vocab_size: session.vocab_size(),
-                eos_token: session.eos_token(),
-                tokenizer_sha256: Some(session.tokenizer_sha256().to_string()),
-                unavailable: None,
-            }
-        }
-        VerifyBackend::Sim(sim) => CapabilitiesResponse {
-            service: "oflo-verifyd".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            available: true,
-            backend: "sim".to_string(),
-            loopback_only: true,
-            full_vocab_in_process: true,
-            prompt_logprobs: true,
-            zero_top_m_truncation: true,
-            kv_rollback_api: "sim_kv_seq_rm".to_string(),
-            rpc_plugin_loaded: false,
-            rpc_endpoints_registered: Vec::new(),
-            llama_build_rev: Some("sim-deterministic-v1".to_string()),
-            library_sha256: None,
-            vocab_size: sim.vocab_size(),
-            eos_token: sim.eos_token(),
-            tokenizer_sha256: Some(sim.tokenizer_sha256().to_string()),
-            unavailable: None,
-        },
-        VerifyBackend::Unavailable(info) => CapabilitiesResponse {
-            service: "oflo-verifyd".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            available: false,
-            backend: "unavailable".to_string(),
-            loopback_only: true,
-            full_vocab_in_process: true,
-            prompt_logprobs: false,
-            zero_top_m_truncation: true,
-            kv_rollback_api: "none".to_string(),
-            rpc_plugin_loaded: false,
-            rpc_endpoints_registered: Vec::new(),
-            llama_build_rev: info.actual_build_rev.clone(),
-            library_sha256: None,
-            vocab_size: 0,
-            eos_token: -1,
-            tokenizer_sha256: None,
-            unavailable: Some(info.clone()),
-        },
-    };
-    Json(resp)
+    Json(state.capabilities.clone())
 }
 
 async fn handle_tokenize(
@@ -793,92 +832,139 @@ async fn handle_prefill(
             "prefill requires at least one prompt token",
         );
     }
+    if !state.available.load(Ordering::Acquire) {
+        if let Some(ref info) = state.unavailable {
+            return unavailable_response(info);
+        }
+    }
 
-    let mut guard = state.backend.lock().await;
-    match &mut *guard {
-        VerifyBackend::Llama(session) => {
-            if req.reset_slot {
-                if let Err(err) = session.clear_slot(req.slot_id) {
-                    return ffi_err_response(err);
+    let mut guard = state.backend.clone().lock_owned().await;
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || {
+        let mut scratch = state_bg
+            .sampler_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resp = match &mut *guard {
+            VerifyBackend::Llama(session) => {
+                if req.reset_slot {
+                    if let Err(err) = session.clear_slot(req.slot_id) {
+                        return ffi_err_response(err);
+                    }
                 }
-            }
-            let start_pos = session.kv_len(req.slot_id);
-            let logits_vec = match session.decode_batch_logits(req.slot_id, start_pos, &req.tokens, false) {
-                Ok(v) => v,
-                Err(err) => return ffi_err_response(err),
-            };
-            let mut history = if req.reset_slot {
-                req.tokens.clone()
-            } else {
-                let mut h = session.slot_history(req.slot_id);
-                h.extend_from_slice(&req.tokens);
-                h
-            };
-            let sampler_state = ActiveSamplerState::new(req.sampler_cfg.repeat_last_n, &history);
-            let anchor_token =
-                sample_single_token(&logits_vec[0], &sampler_state, &req.sampler_cfg, req.seed);
-            history.push(anchor_token);
-            session.set_slot_history(req.slot_id, history);
+                let start_pos = session.kv_len(req.slot_id);
+                let mut history = if req.reset_slot {
+                    req.tokens.clone()
+                } else {
+                    let mut h = session.slot_history(req.slot_id);
+                    h.extend_from_slice(&req.tokens);
+                    h
+                };
+                let sampler_state =
+                    ActiveSamplerState::new(req.sampler_cfg.repeat_last_n, &history);
+                let sample_res = session.decode_batch_with_logits(
+                    req.slot_id,
+                    start_pos,
+                    &req.tokens,
+                    false,
+                    |session_ref, slices| {
+                        let anchor_token = sample_single_token_with_scratch(
+                            slices[0],
+                            &sampler_state,
+                            &req.sampler_cfg,
+                            req.seed,
+                            &mut scratch,
+                        );
+                        let (eog_hit, stop_reason) = check_single_stop(
+                            anchor_token,
+                            &req.sampler_cfg,
+                            session_ref.is_eog(anchor_token),
+                            session_ref.token_to_piece(anchor_token),
+                        );
+                        (anchor_token, eog_hit, stop_reason)
+                    },
+                );
+                let (anchor_token, eog_hit, stop_reason) = match sample_res {
+                    Ok(v) => v,
+                    Err(err) => return ffi_err_response(err),
+                };
+                history.push(anchor_token);
+                session.set_slot_history(req.slot_id, history);
 
-            let (eog_hit, stop_reason) = check_single_stop(
-                anchor_token,
-                &req.sampler_cfg,
-                session.is_eog(anchor_token),
-                session.token_to_piece(anchor_token),
-            );
-            (
-                StatusCode::OK,
-                Json(PrefillResponse {
-                    slot_id: req.slot_id,
-                    kv_len: session.kv_len(req.slot_id),
-                    anchor_token,
-                    eog_hit,
-                    stop_reason,
-                }),
-            )
-                .into_response()
-        }
-        VerifyBackend::Sim(sim) => {
-            if req.reset_slot {
-                sim.clear_slot(req.slot_id);
+                (
+                    StatusCode::OK,
+                    Json(PrefillResponse {
+                        slot_id: req.slot_id,
+                        kv_len: session.kv_len(req.slot_id),
+                        anchor_token,
+                        eog_hit,
+                        stop_reason,
+                    }),
+                )
+                    .into_response()
             }
-            let start_pos = sim.kv_len(req.slot_id);
-            let logits_vec = match sim.decode_batch_logits(req.slot_id, start_pos, &req.tokens, false) {
-                Ok(v) => v,
-                Err(msg) => return error_response(StatusCode::BAD_REQUEST, "prefill_failed", msg),
-            };
-            let mut history = if req.reset_slot {
-                req.tokens.clone()
-            } else {
-                let mut h = sim.slot_history(req.slot_id);
-                h.extend_from_slice(&req.tokens);
-                h
-            };
-            let sampler_state = ActiveSamplerState::new(req.sampler_cfg.repeat_last_n, &history);
-            let anchor_token =
-                sample_single_token(&logits_vec[0], &sampler_state, &req.sampler_cfg, req.seed);
-            history.push(anchor_token);
-            sim.set_slot_history(req.slot_id, history);
+            VerifyBackend::Sim(sim) => {
+                if req.reset_slot {
+                    sim.clear_slot(req.slot_id);
+                }
+                let start_pos = sim.kv_len(req.slot_id);
+                let logits_vec =
+                    match sim.decode_batch_logits(req.slot_id, start_pos, &req.tokens, false) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return error_response(StatusCode::BAD_REQUEST, "prefill_failed", msg)
+                        }
+                    };
+                let mut history = if req.reset_slot {
+                    req.tokens.clone()
+                } else {
+                    let mut h = sim.slot_history(req.slot_id);
+                    h.extend_from_slice(&req.tokens);
+                    h
+                };
+                let sampler_state =
+                    ActiveSamplerState::new(req.sampler_cfg.repeat_last_n, &history);
+                let anchor_token = sample_single_token_with_scratch(
+                    &logits_vec[0],
+                    &sampler_state,
+                    &req.sampler_cfg,
+                    req.seed,
+                    &mut scratch,
+                );
+                history.push(anchor_token);
+                sim.set_slot_history(req.slot_id, history);
 
-            let (eog_hit, stop_reason) = check_single_stop(
-                anchor_token,
-                &req.sampler_cfg,
-                sim.is_eog(anchor_token),
-                sim.token_to_piece(anchor_token),
-            );
-            (
-                StatusCode::OK,
-                Json(PrefillResponse {
-                    slot_id: req.slot_id,
-                    kv_len: sim.kv_len(req.slot_id),
+                let (eog_hit, stop_reason) = check_single_stop(
                     anchor_token,
-                    eog_hit,
-                    stop_reason,
-                }),
-            )
-                .into_response()
-        }
-        VerifyBackend::Unavailable(info) => unavailable_response(info),
+                    &req.sampler_cfg,
+                    sim.is_eog(anchor_token),
+                    sim.token_to_piece(anchor_token),
+                );
+                (
+                    StatusCode::OK,
+                    Json(PrefillResponse {
+                        slot_id: req.slot_id,
+                        kv_len: sim.kv_len(req.slot_id),
+                        anchor_token,
+                        eog_hit,
+                        stop_reason,
+                    }),
+                )
+                    .into_response()
+            }
+            VerifyBackend::Unavailable(info) => unavailable_response(info),
+        };
+        state_bg.sync_counters(&guard);
+        resp
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "prefill_task_failed",
+            format!("blocking prefill task failed: {err}"),
+        ),
     }
 }
 
@@ -910,192 +996,232 @@ async fn handle_spec_verify(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<SpecVerifyRequest>,
 ) -> Response {
+    if !state.available.load(Ordering::Acquire) {
+        if let Some(ref info) = state.unavailable {
+            return unavailable_response(info);
+        }
+    }
+
     let mut batch_tokens = Vec::with_capacity(1 + req.draft_tokens.len());
     batch_tokens.push(req.anchor_token);
     batch_tokens.extend_from_slice(&req.draft_tokens);
-    let prior_tail = req.prior_text_tail.as_deref().unwrap_or("");
 
-    let mut guard = state.backend.lock().await;
-    match &mut *guard {
-        VerifyBackend::Llama(session) => {
-            let current_kv = session.kv_len(req.slot_id);
-            if current_kv != req.kv_pos {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "code": "kv_cursor_mismatch",
-                        "error": format!("slot {} KV cursor is {}, request sent kvPos={}", req.slot_id, current_kv, req.kv_pos),
-                        "expectedKvPos": current_kv,
-                        "receivedKvPos": req.kv_pos,
-                    })),
-                )
-                    .into_response();
-            }
-
-            let history = req
-                .history_tokens
-                .clone()
-                .unwrap_or_else(|| session.slot_history(req.slot_id));
-
-            // Snapshot KV + recurrent SSM state into GPU shadow slot before batched decode
-            // so hybrid DeltaNet/Mamba models roll back losslessly on any rejected draft token.
-            let has_shadow = session.snapshot_slot_to_shadow(req.slot_id);
-
-            // 1-pass batched llama_decode over [anchor_token, d_1..d_k].
-            let batch_logits = match session.decode_batch_logits(
-                req.slot_id,
-                req.kv_pos,
-                &batch_tokens,
-                true,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    if has_shadow {
-                        session.clear_shadow_slot(req.slot_id);
-                    }
-                    return ffi_err_response(err);
+    let mut guard = state.backend.clone().lock_owned().await;
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || {
+        let prior_tail = req.prior_text_tail.as_deref().unwrap_or("");
+        let mut scratch = state_bg
+            .sampler_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resp = match &mut *guard {
+            VerifyBackend::Llama(session) => {
+                let current_kv = session.kv_len(req.slot_id);
+                if current_kv != req.kv_pos {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": "kv_cursor_mismatch",
+                            "error": format!("slot {} KV cursor is {}, request sent kvPos={}", req.slot_id, current_kv, req.kv_pos),
+                            "expectedKvPos": current_kv,
+                            "receivedKvPos": req.kv_pos,
+                        })),
+                    )
+                        .into_response();
                 }
-            };
 
-            let outcome = match verify_speculative_batch(
-                req.kv_pos,
-                &batch_logits,
-                &req.draft_tokens,
-                &req.draft_probs,
-                &history,
-                &req.sampler_cfg,
-                req.seed,
-                prior_tail,
-                |tok| session.is_eog(tok),
-                |tok| session.token_to_piece(tok),
-            ) {
-                Ok(o) => o,
-                Err(msg) => {
-                    // Roll back the speculative batch cleanly before reporting client error.
-                    let _ = session.rollback_speculative_batch(
-                        req.slot_id,
-                        req.kv_pos,
-                        req.kv_pos,
-                        &[],
-                        has_shadow,
-                    );
-                    return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
-                }
-            };
+                let history = req
+                    .history_tokens
+                    .clone()
+                    .unwrap_or_else(|| session.slot_history(req.slot_id));
 
-            // O(1) KV rollback on pure Transformers OR GPU shadow restore + accepted replay on hybrid SSM.
-            if outcome.rolled_back > 0 {
-                let accepted_prefix = &batch_tokens[..=outcome.accepted_len];
-                if let Err(err) = session.rollback_speculative_batch(
+                // Snapshot KV + recurrent SSM state into GPU shadow slot before batched decode
+                // so hybrid DeltaNet/Mamba models roll back losslessly on any rejected draft token.
+                let has_shadow = session.snapshot_slot_to_shadow(req.slot_id);
+
+                // 1-pass batched llama_decode over [anchor_token, d_1..d_k] with borrowed logits
+                // slices (zero multi-MB `slice.to_vec()` copies) and reusable `SamplerScratch`.
+                let verify_res = session.decode_batch_with_logits(
                     req.slot_id,
                     req.kv_pos,
-                    outcome.new_kv_len,
-                    accepted_prefix,
-                    has_shadow,
-                ) {
-                    return ffi_err_response(err);
-                }
-            } else if has_shadow {
-                session.clear_shadow_slot(req.slot_id);
-            }
+                    &batch_tokens,
+                    true,
+                    |session_ref, batch_slices| {
+                        verify_speculative_batch_with_scratch(
+                            req.kv_pos,
+                            batch_slices,
+                            &req.draft_tokens,
+                            &req.draft_probs,
+                            &history,
+                            &req.sampler_cfg,
+                            req.seed,
+                            prior_tail,
+                            |tok| session_ref.is_eog(tok),
+                            |tok| session_ref.token_to_piece(tok),
+                            &mut scratch,
+                        )
+                    },
+                );
 
-            if let Some(mut custom_hist) = req.history_tokens {
-                custom_hist.extend_from_slice(&outcome.emitted_tokens);
-                session.set_slot_history(req.slot_id, custom_hist);
-            } else {
-                session.append_slot_history(req.slot_id, &outcome.emitted_tokens);
-            }
-
-            (
-                StatusCode::OK,
-                Json(SpecVerifyResponse {
-                    slot_id: req.slot_id,
-                    accepted_len: outcome.accepted_len,
-                    bonus_token: outcome.bonus_token,
-                    emitted_tokens: outcome.emitted_tokens,
-                    new_kv_len: outcome.new_kv_len,
-                    rolled_back: outcome.rolled_back,
-                    eog_hit: outcome.eog_hit,
-                    stop_reason: outcome.stop_reason,
-                }),
-            )
-                .into_response()
-        }
-        VerifyBackend::Sim(sim) => {
-            let current_kv = sim.kv_len(req.slot_id);
-            if current_kv != req.kv_pos {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "code": "kv_cursor_mismatch",
-                        "error": format!("slot {} KV cursor is {}, request sent kvPos={}", req.slot_id, current_kv, req.kv_pos),
-                        "expectedKvPos": current_kv,
-                        "receivedKvPos": req.kv_pos,
-                    })),
-                )
-                    .into_response();
-            }
-
-            let history = req
-                .history_tokens
-                .clone()
-                .unwrap_or_else(|| sim.slot_history(req.slot_id));
-
-            // 1-pass batched simulated decode over [anchor_token, d_1..d_k].
-            let batch_logits =
-                match sim.decode_batch_logits(req.slot_id, req.kv_pos, &batch_tokens, true) {
-                    Ok(v) => v,
-                    Err(msg) => return error_response(StatusCode::BAD_REQUEST, "decode_failed", msg),
+                let outcome = match verify_res {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(msg)) => {
+                        // Roll back the speculative batch cleanly before reporting client error.
+                        let _ = session.rollback_speculative_batch(
+                            req.slot_id,
+                            req.kv_pos,
+                            req.kv_pos,
+                            &[],
+                            has_shadow,
+                        );
+                        state_bg.sync_counters(&guard);
+                        return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
+                    }
+                    Err(err) => {
+                        if has_shadow {
+                            session.clear_shadow_slot(req.slot_id);
+                        }
+                        state_bg.sync_counters(&guard);
+                        return ffi_err_response(err);
+                    }
                 };
 
-            let outcome = match verify_speculative_batch(
-                req.kv_pos,
-                &batch_logits,
-                &req.draft_tokens,
-                &req.draft_probs,
-                &history,
-                &req.sampler_cfg,
-                req.seed,
-                prior_tail,
-                |tok| sim.is_eog(tok),
-                |tok| sim.token_to_piece(tok),
-            ) {
-                Ok(o) => o,
-                Err(msg) => {
-                    let _ = sim.kv_rollback(req.slot_id, req.kv_pos);
-                    return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
+                // O(1) KV rollback on pure Transformers OR GPU shadow restore + accepted replay on hybrid SSM.
+                if outcome.rolled_back > 0 {
+                    let accepted_prefix = &batch_tokens[..=outcome.accepted_len];
+                    if let Err(err) = session.rollback_speculative_batch(
+                        req.slot_id,
+                        req.kv_pos,
+                        outcome.new_kv_len,
+                        accepted_prefix,
+                        has_shadow,
+                    ) {
+                        state_bg.sync_counters(&guard);
+                        return ffi_err_response(err);
+                    }
+                } else if has_shadow {
+                    session.clear_shadow_slot(req.slot_id);
                 }
-            };
 
-            if outcome.rolled_back > 0 {
-                if let Err(msg) = sim.kv_rollback(req.slot_id, outcome.new_kv_len) {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "kv_rollback_failed", msg);
+                if let Some(mut custom_hist) = req.history_tokens {
+                    custom_hist.extend_from_slice(&outcome.emitted_tokens);
+                    session.set_slot_history(req.slot_id, custom_hist);
+                } else {
+                    session.append_slot_history(req.slot_id, &outcome.emitted_tokens);
                 }
-            }
 
-            if let Some(mut custom_hist) = req.history_tokens {
-                custom_hist.extend_from_slice(&outcome.emitted_tokens);
-                sim.set_slot_history(req.slot_id, custom_hist);
-            } else {
-                sim.append_slot_history(req.slot_id, &outcome.emitted_tokens);
+                (
+                    StatusCode::OK,
+                    Json(SpecVerifyResponse {
+                        slot_id: req.slot_id,
+                        accepted_len: outcome.accepted_len,
+                        bonus_token: outcome.bonus_token,
+                        emitted_tokens: outcome.emitted_tokens,
+                        new_kv_len: outcome.new_kv_len,
+                        rolled_back: outcome.rolled_back,
+                        eog_hit: outcome.eog_hit,
+                        stop_reason: outcome.stop_reason,
+                    }),
+                )
+                    .into_response()
             }
+            VerifyBackend::Sim(sim) => {
+                let current_kv = sim.kv_len(req.slot_id);
+                if current_kv != req.kv_pos {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": "kv_cursor_mismatch",
+                            "error": format!("slot {} KV cursor is {}, request sent kvPos={}", req.slot_id, current_kv, req.kv_pos),
+                            "expectedKvPos": current_kv,
+                            "receivedKvPos": req.kv_pos,
+                        })),
+                    )
+                        .into_response();
+                }
 
-            (
-                StatusCode::OK,
-                Json(SpecVerifyResponse {
-                    slot_id: req.slot_id,
-                    accepted_len: outcome.accepted_len,
-                    bonus_token: outcome.bonus_token,
-                    emitted_tokens: outcome.emitted_tokens,
-                    new_kv_len: outcome.new_kv_len,
-                    rolled_back: outcome.rolled_back,
-                    eog_hit: outcome.eog_hit,
-                    stop_reason: outcome.stop_reason,
-                }),
-            )
-                .into_response()
-        }
-        VerifyBackend::Unavailable(info) => unavailable_response(info),
+                let history = req
+                    .history_tokens
+                    .clone()
+                    .unwrap_or_else(|| sim.slot_history(req.slot_id));
+
+                // 1-pass batched simulated decode over [anchor_token, d_1..d_k].
+                let batch_logits =
+                    match sim.decode_batch_logits(req.slot_id, req.kv_pos, &batch_tokens, true) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            state_bg.sync_counters(&guard);
+                            return error_response(StatusCode::BAD_REQUEST, "decode_failed", msg);
+                        }
+                    };
+
+                let outcome = match verify_speculative_batch_with_scratch(
+                    req.kv_pos,
+                    batch_logits.as_slice(),
+                    &req.draft_tokens,
+                    &req.draft_probs,
+                    &history,
+                    &req.sampler_cfg,
+                    req.seed,
+                    prior_tail,
+                    |tok| sim.is_eog(tok),
+                    |tok| sim.token_to_piece(tok),
+                    &mut scratch,
+                ) {
+                    Ok(o) => o,
+                    Err(msg) => {
+                        let _ = sim.kv_rollback(req.slot_id, req.kv_pos);
+                        state_bg.sync_counters(&guard);
+                        return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
+                    }
+                };
+
+                if outcome.rolled_back > 0 {
+                    if let Err(msg) = sim.kv_rollback(req.slot_id, outcome.new_kv_len) {
+                        state_bg.sync_counters(&guard);
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "kv_rollback_failed",
+                            msg,
+                        );
+                    }
+                }
+
+                if let Some(mut custom_hist) = req.history_tokens {
+                    custom_hist.extend_from_slice(&outcome.emitted_tokens);
+                    sim.set_slot_history(req.slot_id, custom_hist);
+                } else {
+                    sim.append_slot_history(req.slot_id, &outcome.emitted_tokens);
+                }
+
+                (
+                    StatusCode::OK,
+                    Json(SpecVerifyResponse {
+                        slot_id: req.slot_id,
+                        accepted_len: outcome.accepted_len,
+                        bonus_token: outcome.bonus_token,
+                        emitted_tokens: outcome.emitted_tokens,
+                        new_kv_len: outcome.new_kv_len,
+                        rolled_back: outcome.rolled_back,
+                        eog_hit: outcome.eog_hit,
+                        stop_reason: outcome.stop_reason,
+                    }),
+                )
+                    .into_response()
+            }
+            VerifyBackend::Unavailable(info) => unavailable_response(info),
+        };
+        state_bg.sync_counters(&guard);
+        resp
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "spec_verify_task_failed",
+            format!("blocking spec-verify task failed: {err}"),
+        ),
     }
 }
 
@@ -1150,7 +1276,7 @@ async fn handle_kv_rollback(
     Json(req): Json<KvRollbackRequest>,
 ) -> Response {
     let mut guard = state.backend.lock().await;
-    match &mut *guard {
+    let resp = match &mut *guard {
         VerifyBackend::Llama(session) => match session.kv_rollback(req.slot_id, req.keep_len) {
             Ok(prev) => (
                 StatusCode::OK,
@@ -1178,7 +1304,9 @@ async fn handle_kv_rollback(
             Err(msg) => error_response(StatusCode::BAD_REQUEST, "invalid_rollback_target", msg),
         },
         VerifyBackend::Unavailable(info) => unavailable_response(info),
-    }
+    };
+    state.sync_counters(&guard);
+    resp
 }
 
 /// Formats capabilities / unavailable probe output as pretty JSON for `--check`.
@@ -1916,5 +2044,39 @@ mod tests {
             }
         }
         assert!(saw_tail_token, "unbounded top_k=0 must sample tail tokens >= 48");
+    }
+
+    #[tokio::test]
+    async fn health_and_capabilities_respond_lock_free_while_backend_mutex_is_held() {
+        let state = ServerState::new_sim(SimConfig {
+            vocab_size: 64,
+            eos_token: 2,
+            ..SimConfig::default()
+        });
+        let addr = spawn_live_server(Arc::clone(&state)).await;
+
+        // Hold the backend mutex across both probe requests to prove /health and /v1/capabilities
+        // never block on `state.backend.lock()`.
+        let _held_guard = state.backend.lock().await;
+
+        let (health_status, health_json) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            live_http_json(addr, "GET", "/health", None),
+        )
+        .await
+        .expect("/health must not block on backend mutex");
+        assert_eq!(health_status, 200);
+        assert_eq!(health_json["available"], true);
+        assert_eq!(health_json["backend"], "sim");
+
+        let (caps_status, caps_json) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            live_http_json(addr, "GET", "/v1/capabilities", None),
+        )
+        .await
+        .expect("/v1/capabilities must not block on backend mutex");
+        assert_eq!(caps_status, 200);
+        assert_eq!(caps_json["available"], true);
+        assert_eq!(caps_json["vocabSize"], 64);
     }
 }

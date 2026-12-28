@@ -617,7 +617,10 @@ fn offline_gpu_training_or_circuit_open_fails_open_to_cloud_while_zero_llm_keeps
 async fn live_axum_routing_endpoints_control_client_and_lan_auth() {
     let tmp = TempDir::new().unwrap();
     let host_state_dir = tmp.path().join("host_state");
-    let cfg_store = Arc::new(OfloConfigStore::new(&host_state_dir, None));
+    let cfg_store = Arc::new(OfloConfigStore::new(
+        &host_state_dir,
+        Some(tmp.path().to_path_buf()),
+    ));
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
     let store = Arc::new(TelemetryStore::new(&host_state_dir, None));
     let catalog = Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store)));
@@ -637,7 +640,10 @@ async fn live_axum_routing_endpoints_control_client_and_lan_auth() {
 
     // Start pairing & claim token into a Client config store
     let pin = pairing.start_pairing(11434, port).pin;
-    let client_store = Arc::new(OfloConfigStore::new(tmp.path().join("client_state"), None));
+    let client_store = Arc::new(OfloConfigStore::new(
+        tmp.path().join("client_state"),
+        Some(tmp.path().to_path_buf()),
+    ));
     let client = OfloControlClient::new(Some(Arc::clone(&client_store)));
     let claimed = client
         .claim_pair("127.0.0.1", &pin, Some("ClientLaptop"), port, true)

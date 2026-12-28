@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import random
 import threading
 import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -20,13 +23,37 @@ from oflo_train.schemas import (
     NodeCapability,
     NodeTelemetry,
 )
-from oflo_train.security import sign_http_request, validate_private_lan_ip, validate_token_format
+from oflo_train.security import (
+    SecurityError,
+    sign_http_request,
+    validate_private_lan_ip,
+    validate_token_format,
+)
 
 _LINK_PRIORITY: dict[LinkClass, int] = {
     "direct_ethernet": 3,
     "lan_ethernet": 2,
     "wifi": 1,
 }
+
+_FAIL_FAST_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 405, 422})
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({502, 503, 504})
+_STALE_CONN_ERRORS: tuple[type[BaseException], ...] = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+_POOL_MAX_IDLE_PER_ENDPOINT = 4
+_POOL_IDLE_TTL_SEC = 30.0
+_MAX_PROBE_WORKERS = 8
+
+
+@dataclass
+class _CircuitState:
+    consecutive_failures: int = 0
+    open_until: float = 0.0
 
 
 class ControlClientError(RuntimeError):
@@ -71,6 +98,13 @@ class ControlClient:
         node_id: str,
         endpoints: Sequence[AdvertisedEndpoint],
         timeout_sec: float = 30.0,
+        pool_max_idle_per_endpoint: int = _POOL_MAX_IDLE_PER_ENDPOINT,
+        pool_idle_ttl_sec: float = _POOL_IDLE_TTL_SEC,
+        max_retries: int = 2,
+        backoff_base_sec: float = 0.05,
+        backoff_max_sec: float = 1.0,
+        circuit_failure_threshold: int = 5,
+        circuit_cooldown_sec: float = 10.0,
     ) -> None:
         if not endpoints:
             raise ValueError("ControlClient requires at least one AdvertisedEndpoint.")
@@ -81,8 +115,22 @@ class ControlClient:
             validate_private_lan_ip(ep.ip, ep.nic_name, reject_bridge=True)
         self._timeout = float(timeout_sec)
 
+        self._pool_max_idle = max(1, int(pool_max_idle_per_endpoint))
+        self._pool_ttl_sec = max(1.0, float(pool_idle_ttl_sec))
+        self._pool_lock = threading.Lock()
+        self._conn_pool: dict[tuple[str, int], deque[tuple[http.client.HTTPConnection, float]]] = {}
+
+        self._max_retries = max(0, int(max_retries))
+        self._backoff_base_sec = max(0.005, float(backoff_base_sec))
+        self._backoff_max_sec = max(self._backoff_base_sec, float(backoff_max_sec))
+        self._circuit_failure_threshold = max(1, int(circuit_failure_threshold))
+        self._circuit_cooldown_sec = max(0.1, float(circuit_cooldown_sec))
+        self._cb_lock = threading.Lock()
+        self._circuit_states: dict[tuple[str, int], _CircuitState] = {}
+
         self._ep_lock = threading.RLock()
         self._active: AdvertisedEndpoint = self._candidates[0]
+        self._measured_rtt_ms: dict[tuple[str, int], float] = {}
 
         self._hb_stop = threading.Event()
         self._hb_thread: threading.Thread | None = None
@@ -98,6 +146,125 @@ class ControlClient:
         with self._ep_lock:
             return self._upgrade_count
 
+    def close(self) -> None:
+        """Stop background heartbeat loop and close all pooled HTTP/1.1 connections."""
+        self.stop_heartbeat_loop()
+        conns_to_close: list[http.client.HTTPConnection] = []
+        with self._pool_lock:
+            for bucket in self._conn_pool.values():
+                while bucket:
+                    conn, _ = bucket.popleft()
+                    conns_to_close.append(conn)
+            self._conn_pool.clear()
+        for conn in conns_to_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> ControlClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def _acquire_conn(
+        self,
+        endpoint: AdvertisedEndpoint,
+        timeout: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (endpoint.ip, endpoint.port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        reused_conn: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._conn_pool.get(key)
+            if bucket:
+                while bucket:
+                    conn, last_used = bucket.pop()
+                    if (now - last_used) > self._pool_ttl_sec or conn.sock is None:
+                        stale.append(conn)
+                        continue
+                    reused_conn = conn
+                    break
+        for sc in stale:
+            try:
+                sc.close()
+            except Exception:
+                pass
+        if reused_conn is not None:
+            reused_conn.timeout = timeout
+            try:
+                if reused_conn.sock is not None:
+                    reused_conn.sock.settimeout(timeout)
+                return reused_conn, True
+            except OSError:
+                try:
+                    reused_conn.close()
+                except Exception:
+                    pass
+        return http.client.HTTPConnection(endpoint.ip, endpoint.port, timeout=timeout), False
+
+    def _release_conn(
+        self,
+        endpoint: AdvertisedEndpoint,
+        conn: http.client.HTTPConnection,
+        *,
+        keep_alive: bool,
+    ) -> None:
+        if not keep_alive or conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        key = (endpoint.ip, endpoint.port)
+        now = time.monotonic()
+        evicted: list[http.client.HTTPConnection] = []
+        with self._pool_lock:
+            bucket = self._conn_pool.setdefault(key, deque())
+            while bucket and (now - bucket[0][1]) > self._pool_ttl_sec:
+                old_conn, _ = bucket.popleft()
+                evicted.append(old_conn)
+            while len(bucket) >= self._pool_max_idle:
+                old_conn, _ = bucket.popleft()
+                evicted.append(old_conn)
+            bucket.append((conn, now))
+        for ec in evicted:
+            try:
+                ec.close()
+            except Exception:
+                pass
+
+    def _circuit_remaining_open_sec(self, endpoint: AdvertisedEndpoint) -> float:
+        key = (endpoint.ip, endpoint.port)
+        now = time.monotonic()
+        with self._cb_lock:
+            state = self._circuit_states.get(key)
+            if state is None or state.open_until <= now:
+                return 0.0
+            return state.open_until - now
+
+    def _record_circuit_success(self, endpoint: AdvertisedEndpoint) -> None:
+        key = (endpoint.ip, endpoint.port)
+        with self._cb_lock:
+            state = self._circuit_states.get(key)
+            if state is not None:
+                state.consecutive_failures = 0
+                state.open_until = 0.0
+
+    def _record_circuit_failure(self, endpoint: AdvertisedEndpoint) -> bool:
+        """Record a transient endpoint failure; returns True if circuit breaker is now OPEN."""
+        key = (endpoint.ip, endpoint.port)
+        now = time.monotonic()
+        with self._cb_lock:
+            state = self._circuit_states.setdefault(key, _CircuitState())
+            state.consecutive_failures += 1
+            if state.consecutive_failures >= self._circuit_failure_threshold:
+                state.open_until = now + self._circuit_cooldown_sec
+                return True
+            return False
+
     def _raw_request(
         self,
         endpoint: AdvertisedEndpoint,
@@ -109,25 +276,112 @@ class ControlClient:
         content_type: str = "application/json",
         timeout: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        headers: dict[str, str] = {"Connection": "close"}
-        if body:
-            headers["Content-Type"] = content_type
-            headers["Content-Length"] = str(len(body))
-        if signed:
-            headers.update(sign_http_request(self._token, method, path, body))
-        conn = http.client.HTTPConnection(
-            endpoint.ip,
-            endpoint.port,
-            timeout=self._timeout if timeout is None else float(timeout),
-        )
-        try:
-            conn.request(method, path, body=body if body else None, headers=headers)
-            resp = conn.getresponse()
-            resp_body = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, resp_headers, resp_body
-        finally:
-            conn.close()
+        req_timeout = self._timeout if timeout is None else float(timeout)
+        for attempt in range(2):
+            conn, reused = self._acquire_conn(endpoint, req_timeout)
+            headers: dict[str, str] = {"Connection": "keep-alive"}
+            if body:
+                headers["Content-Type"] = content_type
+                headers["Content-Length"] = str(len(body))
+            if signed:
+                headers.update(sign_http_request(self._token, method, path, body))
+            keep = False
+            try:
+                conn.request(method, path, body=body if body else None, headers=headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                conn_hdr = resp_headers.get("connection", "").lower()
+                keep = (
+                    not resp.will_close
+                    and "close" not in conn_hdr
+                    and conn.sock is not None
+                )
+                return resp.status, resp_headers, resp_body
+            except _STALE_CONN_ERRORS:
+                if reused and attempt == 0:
+                    continue
+                raise
+            finally:
+                self._release_conn(endpoint, conn, keep_alive=keep)
+        raise ControlClientError(f"Control request {method} {path} exhausted stale-connection retry.")
+
+    def _request_with_retry(
+        self,
+        endpoint: AdvertisedEndpoint,
+        method: str,
+        path: str,
+        body: bytes = b"",
+        *,
+        signed: bool = True,
+        content_type: str = "application/json",
+        timeout: float | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        open_rem = self._circuit_remaining_open_sec(endpoint)
+        if open_rem > 0.0:
+            raise ControlClientError(
+                f"Circuit breaker OPEN for {endpoint.ip}:{endpoint.port} "
+                f"({open_rem:.2f}s cooldown remaining)."
+            )
+
+        req_timeout = self._timeout if timeout is None else float(timeout)
+        deadline = time.monotonic() + max(req_timeout, 0.1)
+        last_exc: Exception | None = None
+        last_resp: tuple[int, dict[str, str], bytes] | None = None
+
+        for attempt in range(self._max_retries + 1):
+            remaining = deadline - time.monotonic()
+            if attempt > 0 and remaining <= 0.0:
+                break
+            attempt_timeout = req_timeout if attempt == 0 else max(0.1, min(req_timeout, remaining))
+            try:
+                status, headers, raw = self._raw_request(
+                    endpoint,
+                    method,
+                    path,
+                    body,
+                    signed=signed,
+                    content_type=content_type,
+                    timeout=attempt_timeout,
+                )
+            except SecurityError:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                tripped = self._record_circuit_failure(endpoint)
+                if tripped or attempt >= self._max_retries:
+                    raise ControlClientError(
+                        f"Control request {method} {path} to {endpoint.ip}:{endpoint.port} failed: {exc}"
+                    ) from exc
+                delay = min(self._backoff_max_sec, self._backoff_base_sec * (2**attempt))
+                sleep_sec = min(delay * random.uniform(0.5, 1.0), max(0.0, deadline - time.monotonic()))
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+                continue
+
+            if status in _FAIL_FAST_STATUS_CODES:
+                self._record_circuit_success(endpoint)
+                return status, headers, raw
+
+            if status in _TRANSIENT_STATUS_CODES:
+                last_resp = (status, headers, raw)
+                tripped = self._record_circuit_failure(endpoint)
+                if tripped or attempt >= self._max_retries:
+                    return status, headers, raw
+                delay = min(self._backoff_max_sec, self._backoff_base_sec * (2**attempt))
+                sleep_sec = min(delay * random.uniform(0.5, 1.0), max(0.0, deadline - time.monotonic()))
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+                continue
+
+            self._record_circuit_success(endpoint)
+            return status, headers, raw
+
+        if last_resp is not None:
+            return last_resp
+        raise ControlClientError(
+            f"Control request {method} {path} to {endpoint.ip}:{endpoint.port} failed: {last_exc}"
+        ) from last_exc
 
     def _request_json(
         self,
@@ -141,12 +395,9 @@ class ControlClient:
     ) -> dict[str, Any]:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else b""
         ep = endpoint or self.active_endpoint
-        try:
-            status, _headers, raw = self._raw_request(
-                ep, method, path, body, signed=signed, timeout=timeout
-            )
-        except OSError as exc:
-            raise ControlClientError(f"Control request {method} {path} to {ep.ip}:{ep.port} failed: {exc}") from exc
+        status, _headers, raw = self._request_with_retry(
+            ep, method, path, body, signed=signed, timeout=timeout
+        )
 
         try:
             parsed = json.loads(raw.decode("utf-8")) if raw else {}
@@ -163,63 +414,163 @@ class ControlClient:
             )
         return parsed
 
-    def select_best_endpoint(self, *, probe_timeout_sec: float = 2.0) -> AdvertisedEndpoint:
-        """Probe all candidate coordinator links in priority order and select the fastest reachable one."""
+    def _probe_single_endpoint(
+        self,
+        candidate: AdvertisedEndpoint,
+        payload: bytes,
+        timeout: float,
+    ) -> tuple[AdvertisedEndpoint, float | None, int | None, str | None]:
+        t0 = time.perf_counter()
+        try:
+            status, _, _ = self._raw_request(
+                candidate,
+                "POST",
+                "/v1/probe/echo",
+                payload,
+                signed=True,
+                content_type="application/octet-stream",
+                timeout=timeout,
+            )
+            rtt_ms = (time.perf_counter() - t0) * 1000.0
+            if status == 200:
+                self._record_circuit_success(candidate)
+                return candidate, rtt_ms, status, None
+            return candidate, None, status, f"{candidate.ip}:{candidate.port} -> HTTP {status}"
+        except SecurityError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            return candidate, None, None, f"{candidate.ip}:{candidate.port} -> {exc}"
+
+    def _probe_candidates_parallel(
+        self,
+        candidates: Sequence[AdvertisedEndpoint],
+        payload: bytes,
+        probe_timeout_sec: float,
+    ) -> tuple[list[tuple[AdvertisedEndpoint, float]], list[str], int | None]:
+        if not candidates:
+            return [], [], None
+        timeout = max(0.05, float(probe_timeout_sec))
+        reachable: list[tuple[AdvertisedEndpoint, float]] = []
         errors: list[str] = []
-        for candidate in self._candidates:
-            try:
-                status, _, _ = self._raw_request(
-                    candidate,
-                    "POST",
-                    "/v1/probe/echo",
-                    b"ping",
-                    signed=True,
-                    content_type="application/octet-stream",
-                    timeout=probe_timeout_sec,
-                )
-                if status == 200:
-                    with self._ep_lock:
-                        if candidate != self._active and _LINK_PRIORITY[candidate.link_class] > _LINK_PRIORITY[self._active.link_class]:
-                            self._upgrade_count += 1
-                        self._active = candidate
-                    return candidate
-                errors.append(f"{candidate.ip}:{candidate.port} -> HTTP {status}")
-            except OSError as exc:
-                errors.append(f"{candidate.ip}:{candidate.port} -> {exc}")
+        fail_fast_status: int | None = None
+
+        if len(candidates) == 1:
+            cand, rtt_ms, status, err = self._probe_single_endpoint(candidates[0], payload, timeout)
+            if rtt_ms is not None:
+                reachable.append((cand, rtt_ms))
+            else:
+                if err is not None:
+                    errors.append(err)
+                if status in _FAIL_FAST_STATUS_CODES:
+                    fail_fast_status = status
+            return reachable, errors, fail_fast_status
+
+        pool = ThreadPoolExecutor(
+            max_workers=min(_MAX_PROBE_WORKERS, len(candidates)),
+            thread_name_prefix="oflo-ctrl-probe",
+        )
+        try:
+            fut_to_ep: dict[Future[tuple[AdvertisedEndpoint, float | None, int | None, str | None]], AdvertisedEndpoint] = {
+                pool.submit(self._probe_single_endpoint, ep, payload, timeout): ep
+                for ep in candidates
+            }
+            pending: set[Future[tuple[AdvertisedEndpoint, float | None, int | None, str | None]]] = set(
+                fut_to_ep.keys()
+            )
+            deadline = time.monotonic() + timeout + 0.15
+            while pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for fut in done:
+                    ep = fut_to_ep[fut]
+                    try:
+                        cand, rtt_ms, status, err = fut.result()
+                    except SecurityError:
+                        raise
+                    except Exception as exc:
+                        errors.append(f"{ep.ip}:{ep.port} -> {exc}")
+                        continue
+                    if rtt_ms is not None:
+                        reachable.append((cand, rtt_ms))
+                    else:
+                        if err is not None:
+                            errors.append(err)
+                        if status in _FAIL_FAST_STATUS_CODES and fail_fast_status is None:
+                            fail_fast_status = status
+            for fut in pending:
+                ep = fut_to_ep[fut]
+                fut.cancel()
+                errors.append(f"{ep.ip}:{ep.port} -> probe timed out after {timeout:.2f}s")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        reachable.sort(
+            key=lambda item: (
+                _LINK_PRIORITY.get(item[0].link_class, 0),
+                item[0].link_speed_mbps,
+                -item[1],
+            ),
+            reverse=True,
+        )
+        return reachable, errors, fail_fast_status
+
+    def select_best_endpoint(self, *, probe_timeout_sec: float = 2.0) -> AdvertisedEndpoint:
+        """Probe all candidate coordinator links concurrently and select the fastest reachable one."""
+        reachable, errors, fail_fast_status = self._probe_candidates_parallel(
+            self._candidates, b"ping", probe_timeout_sec
+        )
+        if reachable:
+            best_ep, best_rtt_ms = reachable[0]
+            with self._ep_lock:
+                if (
+                    best_ep != self._active
+                    and _LINK_PRIORITY[best_ep.link_class] > _LINK_PRIORITY[self._active.link_class]
+                ):
+                    self._upgrade_count += 1
+                self._active = best_ep
+                for ep, rtt_ms in reachable:
+                    self._measured_rtt_ms[(ep.ip, ep.port)] = rtt_ms
+            return best_ep
         raise ControlClientError(
-            "No reachable authenticated coordinator endpoint found: " + "; ".join(errors)
+            "No reachable authenticated coordinator endpoint found: " + "; ".join(errors),
+            status_code=fail_fast_status,
         )
 
     def try_upgrade_endpoint(self, *, probe_timeout_sec: float = 1.0) -> bool:
-        """Automatically upgrade to a higher-priority link (e.g. wifi -> direct_ethernet) when reachable."""
+        """Concurrently probe higher-priority links and auto-upgrade when reachable."""
         current = self.active_endpoint
         current_prio = _LINK_PRIORITY.get(current.link_class, 0)
+        better_candidates: list[AdvertisedEndpoint] = []
         for candidate in self._candidates:
             cand_prio = _LINK_PRIORITY.get(candidate.link_class, 0)
             if cand_prio < current_prio:
                 break
             if candidate == current:
-                return False
+                continue
             if cand_prio == current_prio and candidate.link_speed_mbps <= current.link_speed_mbps:
                 continue
-            try:
-                status, _, _ = self._raw_request(
-                    candidate,
-                    "POST",
-                    "/v1/probe/echo",
-                    b"upgrade-ping",
-                    signed=True,
-                    content_type="application/octet-stream",
-                    timeout=probe_timeout_sec,
-                )
-                if status == 200:
-                    with self._ep_lock:
-                        self._active = candidate
-                        self._upgrade_count += 1
-                    return True
-            except OSError:
-                continue
-        return False
+            better_candidates.append(candidate)
+
+        if not better_candidates:
+            return False
+
+        reachable, _errors, _status = self._probe_candidates_parallel(
+            better_candidates, b"upgrade-ping", probe_timeout_sec
+        )
+        if not reachable:
+            return False
+
+        best_ep, _best_rtt = reachable[0]
+        with self._ep_lock:
+            self._active = best_ep
+            self._upgrade_count += 1
+            for ep, rtt_ms in reachable:
+                self._measured_rtt_ms[(ep.ip, ep.port)] = rtt_ms
+        return True
 
     def health(self) -> dict[str, Any]:
         return self._request_json("GET", "/v1/health", signed=False)
@@ -304,14 +655,19 @@ class ControlClient:
         rtts_ms: list[float] = []
         for _ in range(max(1, num_pings)):
             t0 = time.perf_counter()
-            status, _, _ = self._raw_request(
-                ep,
-                "POST",
-                "/v1/probe/echo",
-                b"rtt-probe",
-                signed=True,
-                content_type="application/octet-stream",
-            )
+            try:
+                status, _, _ = self._raw_request(
+                    ep,
+                    "POST",
+                    "/v1/probe/echo",
+                    b"rtt-probe",
+                    signed=True,
+                    content_type="application/octet-stream",
+                )
+            except (OSError, http.client.HTTPException) as exc:
+                raise ControlClientError(
+                    f"RTT probe to {ep.ip}:{ep.port} failed: {exc}"
+                ) from exc
             dt_ms = (time.perf_counter() - t0) * 1000.0
             if status != 200:
                 raise ControlClientError(f"RTT probe failed with HTTP {status}.", status_code=status)
@@ -322,15 +678,20 @@ class ControlClient:
 
         payload = b"\x5A" * max(1024, int(payload_bytes))
         t0 = time.perf_counter()
-        status, _, raw = self._raw_request(
-            ep,
-            "POST",
-            "/v1/probe/echo",
-            payload,
-            signed=True,
-            content_type="application/octet-stream",
-            timeout=max(30.0, self._timeout),
-        )
+        try:
+            status, _, raw = self._raw_request(
+                ep,
+                "POST",
+                "/v1/probe/echo",
+                payload,
+                signed=True,
+                content_type="application/octet-stream",
+                timeout=max(30.0, self._timeout),
+            )
+        except (OSError, http.client.HTTPException) as exc:
+            raise ControlClientError(
+                f"Goodput probe to {ep.ip}:{ep.port} failed: {exc}"
+            ) from exc
         elapsed_sec = max(1e-6, time.perf_counter() - t0)
         if status != 200:
             raise ControlClientError(f"Goodput probe failed with HTTP {status}.", status_code=status)
@@ -352,7 +713,7 @@ class ControlClient:
         clean_rel = relpath.lstrip("/")
         path = f"/v1/artifacts/{clean_rel}"
         ep = self.active_endpoint
-        status, headers, body = self._raw_request(ep, "GET", path, b"", signed=True)
+        status, headers, body = self._request_with_retry(ep, "GET", path, b"", signed=True)
         if status != 200:
             raise ControlClientError(
                 f"Artifact download failed ({status}) for {relpath}: {body.decode('utf-8', errors='replace')}",
@@ -393,6 +754,44 @@ class ControlClient:
                     resp = self.send_heartbeat(tel)
                     if resp.get("abort_requested") and on_abort is not None:
                         on_abort()
+                except SecurityError:
+                    self._hb_stop.set()
+                    if on_abort is not None:
+                        try:
+                            on_abort()
+                        except Exception:
+                            pass
+                    return
+                except ControlClientError as exc:
+                    if exc.status_code in _FAIL_FAST_STATUS_CODES:
+                        self._hb_stop.set()
+                        if on_abort is not None:
+                            try:
+                                on_abort()
+                            except Exception:
+                                pass
+                        return
+                    try:
+                        self.select_best_endpoint(probe_timeout_sec=1.5)
+                    except SecurityError:
+                        self._hb_stop.set()
+                        if on_abort is not None:
+                            try:
+                                on_abort()
+                            except Exception:
+                                pass
+                        return
+                    except ControlClientError as probe_exc:
+                        if probe_exc.status_code in _FAIL_FAST_STATUS_CODES:
+                            self._hb_stop.set()
+                            if on_abort is not None:
+                                try:
+                                    on_abort()
+                                except Exception:
+                                    pass
+                            return
+                    except Exception:
+                        pass
                 except Exception:
                     try:
                         self.select_best_endpoint(probe_timeout_sec=1.5)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,12 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from transformers import AutoModelForCausalLM, DynamicCache
 
 from oflo_train.backends.base import DeviceBackend
-from oflo_train.model.introspect import ModelArchitectureSpec
+from oflo_train.model.introspect import (
+    ModelArchitectureSpec,
+    build_meta_model_from_config,
+    get_effective_text_config,
+    resolve_dotted_module,
+)
 from oflo_train.schemas import ComputeDtype, LoraConfigSpec, QuantizationMode
 from oflo_train.transport.base import TensorTransport
 
@@ -27,9 +33,11 @@ try:
         create_causal_mask,
         create_sliding_window_causal_mask,
     )
+    _CAUSAL_MASK_PARAMS = frozenset(inspect.signature(create_causal_mask).parameters.keys())
 except ImportError:  # pragma: no cover - transformers 4.x fallback
     create_causal_mask = None
     create_sliding_window_causal_mask = None
+    _CAUSAL_MASK_PARAMS = frozenset()
 
 try:
     import bitsandbytes as _bnb
@@ -433,14 +441,28 @@ class PipelineStageModule(nn.Module):
         self.adapter_name = adapter_name
         self.lora_injected = False
 
-        # Preserve EXACT top-level HF attribute names (e.g., `model.layers.2`, `transformer.h.2`)
-        setattr(self, spec.backbone_attr, backbone)
+        # Preserve EXACT top-level HF attribute names (including nested VLM paths like `model.language_model`)
+        parts = spec.backbone_attr.split(".")
+        if len(parts) == 1:
+            setattr(self, parts[0], backbone)
+        else:
+            parent: nn.Module = self
+            for part in parts[:-1]:
+                child = getattr(parent, part, None)
+                if not isinstance(child, nn.Module):
+                    child = _StageBackbone()
+                    setattr(parent, part, child)
+                parent = child
+            setattr(parent, parts[-1], backbone)
         if lm_head is not None:
             setattr(self, spec.lm_head_attr, lm_head)
 
     @property
     def backbone(self) -> nn.Module:
-        return getattr(self, self.spec.backbone_attr)
+        mod = resolve_dotted_module(self, self.spec.backbone_attr)
+        if mod is None:
+            raise AttributeError(f"Backbone '{self.spec.backbone_attr}' not attached on stage")
+        return mod
 
     @property
     def layers_dict(self) -> nn.ModuleDict:
@@ -459,7 +481,10 @@ class PipelineStageModule(nn.Module):
 
     def create_kv_cache(self) -> StageLocalDynamicCache:
         """Create a stage-local DynamicCache for pipelined GRPO decode waves."""
-        return StageLocalDynamicCache(config=self.spec.config, first_layer_idx=self.layer_start)
+        return StageLocalDynamicCache(
+            config=get_effective_text_config(self.spec.config),
+            first_layer_idx=self.layer_start,
+        )
 
     def inject_lora(self, lora_spec: LoraConfigSpec) -> None:
         """Inject official PEFT LoRA adapters directly into this stage while keeping 1-GPU key names."""
@@ -664,12 +689,21 @@ class PipelineStageModule(nn.Module):
             return attention_mask
 
         mask_kwargs: dict[str, Any] = {
-            "config": self.spec.config,
+            "config": get_effective_text_config(self.spec.config),
             "inputs_embeds": hidden_states,
             "attention_mask": attention_mask,
-            "cache": past_key_values,
             "position_ids": position_ids,
         }
+        # transformers >=5.20 renamed `past_key_values` -> `cache` in create_causal_mask
+        if "cache" in _CAUSAL_MASK_PARAMS:
+            mask_kwargs["cache"] = past_key_values
+        elif "past_key_values" in _CAUSAL_MASK_PARAMS:
+            mask_kwargs["past_key_values"] = past_key_values
+        if "cache_position" in _CAUSAL_MASK_PARAMS:
+            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+            mask_kwargs["cache_position"] = (
+                torch.arange(hidden_states.shape[1], device=hidden_states.device, dtype=torch.long) + past_seen
+            )
         if self.spec.hybrid_layer_types is not None and create_sliding_window_causal_mask is not None:
             return {
                 "full_attention": create_causal_mask(**mask_kwargs),
@@ -970,6 +1004,15 @@ def _load_selective_safetensors_keys(
     loaded: dict[str, torch.Tensor] = {}
     for shard_name, key_pairs in shard_to_keys.items():
         shard_path = spec.model_dir / shard_name
+        if not shard_path.is_file() and spec.hf_repo_id:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = hf_hub_download(
+                repo_id=spec.hf_repo_id,
+                filename=shard_name,
+                revision=spec.hf_revision,
+            )
+            shard_path = Path(downloaded)
         with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
             for target_key, source_key in key_pairs:
                 loaded[target_key] = fh.get_tensor(source_key)
@@ -988,13 +1031,17 @@ def _reinitialize_rotary_modules(
             continue
         rot_cls = type(rot)
         # Re-instantiate the tiny rotary module directly on device to populate non-persistent buffers
+        text_cfg = get_effective_text_config(spec.config)
         try:
-            fresh = rot_cls(config=spec.config, device=device)
+            fresh = rot_cls(config=text_cfg, device=device)
         except TypeError:
             try:
-                fresh = rot_cls(spec.config).to(device)
+                fresh = rot_cls(text_cfg).to(device)
             except Exception:
-                fresh = rot.to_empty(device=device)
+                try:
+                    fresh = rot_cls(config=spec.config, device=device)
+                except Exception:
+                    fresh = rot.to_empty(device=device)
         setattr(backbone, attr, fresh)
 
 
@@ -1032,7 +1079,9 @@ def load_pipeline_stage(
 
     if source_model is not None:
         # Fast in-memory slice (used for unit/equivalence tests and in-memory models)
-        src_backbone = getattr(source_model, spec.backbone_attr)
+        src_backbone = resolve_dotted_module(source_model, spec.backbone_attr)
+        if src_backbone is None:
+            raise AttributeError(f"Backbone '{spec.backbone_attr}' not found on source_model")
         src_layers = getattr(src_backbone, spec.layers_attr)
         stage_backbone = _StageBackbone()
         if is_first:
@@ -1089,11 +1138,13 @@ def load_pipeline_stage(
 
     # Zero-RAM meta-skeleton -> selective direct-to-device safetensors shard load
     with init_empty_weights():
-        meta_model = AutoModelForCausalLM.from_config(
+        meta_model = build_meta_model_from_config(
             spec.config,
             trust_remote_code=trust_remote_code,
         )
-        meta_backbone = getattr(meta_model, spec.backbone_attr)
+        meta_backbone = resolve_dotted_module(meta_model, spec.backbone_attr)
+        if meta_backbone is None:
+            raise AttributeError(f"Backbone '{spec.backbone_attr}' not found on meta_model")
         meta_layers = getattr(meta_backbone, spec.layers_attr)
 
         stage_backbone = _StageBackbone()

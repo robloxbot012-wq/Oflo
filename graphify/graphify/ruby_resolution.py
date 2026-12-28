@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .build import _is_file_node_label
+from .paths import _is_file_node_label
 
 
 def _key(label: str) -> str:

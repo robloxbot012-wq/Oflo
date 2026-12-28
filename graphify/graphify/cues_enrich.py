@@ -90,6 +90,7 @@ def check_local_gpu_health(endpoint: str, timeout_s: float = 1.5) -> dict[str, A
         return {"online": False, "reason": "non_local_endpoint_blocked"}
 
     status, health = _http_get_json(f"{base}/health", timeout_s=timeout_s)
+    models: dict[str, Any] | None = None
     if status == 200 and isinstance(health, dict):
         state = str(health.get("status") or "ok").lower()
         if state not in ("ok", "ready", "healthy", ""):
@@ -109,10 +110,13 @@ def check_local_gpu_health(endpoint: str, timeout_s: float = 1.5) -> dict[str, A
     else:
         kv_cap = 4096
 
-    # Discover active local model tag
+    # Discover active local model tag (reuse fallback /v1/models response when already fetched)
     model_tag = "local-gpu"
-    m_status, models = _http_get_json(f"{base}/v1/models", timeout_s=timeout_s)
-    if m_status == 200 and isinstance(models, dict):
+    if models is None:
+        m_status, fetched = _http_get_json(f"{base}/v1/models", timeout_s=timeout_s)
+        if m_status == 200 and isinstance(fetched, dict):
+            models = fetched
+    if isinstance(models, dict):
         data = models.get("data")
         if isinstance(data, list) and data and isinstance(data[0], dict):
             mid = str(data[0].get("id") or "").strip()
@@ -280,6 +284,18 @@ def enrich_cues_sidecar(
                 "updatedAt": int(time.time()),
             }
             enriched += 1
+
+    if enriched == 0 and (reused == 0 or decoded["header"].get("sidecarMerged")):
+        return {
+            "skippedGpuOffline": False,
+            "modelTag": model_tag,
+            "enrichedCount": 0,
+            "reusedCount": reused,
+            "totalEntries": len(entries),
+            "recompiledGidx": False,
+            "sidecarPath": str(sidecar_path) if sidecar_path.is_file() else None,
+            "pluginOverhead": True,
+        }
 
     ensure_git_exclude(root)
     payload = {

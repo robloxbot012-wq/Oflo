@@ -9,8 +9,9 @@ import struct
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import torch
 
@@ -35,10 +36,24 @@ from oflo_train.transport.base import (
     encode_tensor,
 )
 
+_crc32c_fn: Callable[[bytes | bytearray | memoryview], int] | None = None
 try:
     import crc32c as _crc32c_ext
-except ImportError:  # pragma: no cover - pure-Python Castagnoli fallback
+
+    _crc32c_fn = _crc32c_ext.crc32c
+except ImportError:  # pragma: no cover - optional C extension
     _crc32c_ext = None
+    try:
+        import google_crc32c as _google_crc32c_ext
+
+        _crc32c_fn = _google_crc32c_ext.value
+    except ImportError:  # pragma: no cover - optional C extension
+        _google_crc32c_ext = None
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - pure-Python slicing-by-8 fallback
+    _np = None
 
 FRAME_MAGIC = b"OFT1"
 FRAME_HEADER_SIZE = 40
@@ -64,9 +79,9 @@ DEFAULT_REPLAY_RING_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB
 DEFAULT_REPLAY_RING_MIN_FRAMES = 4
 
 
-def _make_crc32c_table() -> tuple[int, ...]:
+def _make_crc32c_slice8_tables() -> tuple[tuple[int, ...], ...]:
     poly = 0x82F63B78  # Reflected Castagnoli polynomial (RFC 3720 / iSCSI)
-    table: list[int] = []
+    t0: list[int] = []
     for i in range(256):
         crc = i
         for _ in range(8):
@@ -74,22 +89,197 @@ def _make_crc32c_table() -> tuple[int, ...]:
                 crc = (crc >> 1) ^ poly
             else:
                 crc >>= 1
-        table.append(crc)
-    return tuple(table)
+        t0.append(crc)
+    tables: list[tuple[int, ...]] = [tuple(t0)]
+    for k in range(1, 8):
+        prev = tables[k - 1]
+        tables.append(tuple(t0[prev[i] & 0xFF] ^ (prev[i] >> 8) for i in range(256)))
+    return tuple(tables)
 
 
-_CRC32C_TABLE = _make_crc32c_table()
+_CRC32C_TABLES = _make_crc32c_slice8_tables()
+_CRC32C_TABLE = _CRC32C_TABLES[0]
+_UNPACK_U64_LE = struct.Struct("<Q").unpack_from
+_NP_CRC32C_BLOCK_SIZE = 64
+_NP_CRC32C_THRESHOLD = 512
+_NP_CRC32C_TILE_BLOCKS = 512
 
 
-def compute_crc32c(data: bytes | memoryview) -> int:
-    """Compute Castagnoli CRC32C checksum (RFC 3720)."""
-    if _crc32c_ext is not None:
-        return int(_crc32c_ext.crc32c(data)) & 0xFFFFFFFF
+def _build_numpy_crc32c_tables() -> (
+    tuple[Any, Any, Any, tuple[tuple[Any, Any, Any, Any], ...], tuple[tuple[tuple[int, ...], ...], ...]]
+    | None
+):
+    if _np is None:
+        return None
+    t0 = _CRC32C_TABLE
+    # Precomputed GF(2) (64, 256) uint32 block-XOR table:
+    # row j gives CRC contribution of a byte at offset j followed by (63 - j) zero bytes.
+    blk_tbl = _np.zeros((_NP_CRC32C_BLOCK_SIZE, 256), dtype=_np.uint32)
+    blk_tbl[_NP_CRC32C_BLOCK_SIZE - 1] = _np.array(t0, dtype=_np.uint32)
+    for j in range(_NP_CRC32C_BLOCK_SIZE - 2, -1, -1):
+        prev_row = blk_tbl[j + 1]
+        blk_tbl[j] = _np.array(
+            [t0[int(v) & 0xFF] ^ (int(v) >> 8) for v in prev_row],
+            dtype=_np.uint32,
+        )
+    flat_tbl = _np.ascontiguousarray(blk_tbl.ravel())
+    offsets = _np.arange(_NP_CRC32C_BLOCK_SIZE, dtype=_np.intp) * 256
+
+    def _shift64(c: int) -> int:
+        for _ in range(_NP_CRC32C_BLOCK_SIZE):
+            c = t0[c & 0xFF] ^ (c >> 8)
+        return c
+
+    # 4-table 32-bit block-shift combiner for 64B, doubled via GF(2) composition up to 64 KiB.
+    s64 = (
+        _np.array([_shift64(v) for v in range(256)], dtype=_np.uint32),
+        _np.array([_shift64(v << 8) for v in range(256)], dtype=_np.uint32),
+        _np.array([_shift64(v << 16) for v in range(256)], dtype=_np.uint32),
+        _np.array([_shift64(v << 24) for v in range(256)], dtype=_np.uint32),
+    )
+
+    def _double_shift(st: tuple[Any, Any, Any, Any]) -> tuple[Any, Any, Any, Any]:
+        s0, s1, s2, s3 = st
+
+        def _apply(arr: Any) -> Any:
+            b = arr.view(_np.uint8).reshape(-1, 4)
+            return s0[b[:, 0]] ^ s1[b[:, 1]] ^ s2[b[:, 2]] ^ s3[b[:, 3]]
+
+        return (_apply(s0), _apply(s1), _apply(s2), _apply(s3))
+
+    shift_levels: list[tuple[Any, Any, Any, Any]] = [s64]
+    for _ in range(10):  # 64B .. 65536B
+        shift_levels.append(_double_shift(shift_levels[-1]))
+    py_shift_levels = tuple(
+        tuple(tuple(int(x) for x in s) for s in st) for st in shift_levels
+    )
+    return blk_tbl, flat_tbl, offsets, tuple(shift_levels), py_shift_levels
+
+
+_NP_CRC32C_STATE = _build_numpy_crc32c_tables()
+_CRC32C_TLS = threading.local()
+
+
+def _get_np_idx_buf() -> Any:
+    buf = getattr(_CRC32C_TLS, "idx_buf", None)
+    if buf is None:
+        buf = _np.empty((_NP_CRC32C_TILE_BLOCKS, _NP_CRC32C_BLOCK_SIZE), dtype=_np.intp)
+        _CRC32C_TLS.idx_buf = buf
+    return buf
+
+
+def _crc32c_slice8_raw(mv: memoryview, crc: int) -> int:
+    t0, t1, t2, t3, t4, t5, t6, t7 = _CRC32C_TABLES
+    n = len(mv)
+    off = 0
+    limit = n - 7
+    unpack_u64 = _UNPACK_U64_LE
+    while off < limit:
+        word = unpack_u64(mv, off)[0]
+        lo = (word & 0xFFFFFFFF) ^ crc
+        hi = word >> 32
+        crc = (
+            t7[lo & 0xFF]
+            ^ t6[(lo >> 8) & 0xFF]
+            ^ t5[(lo >> 16) & 0xFF]
+            ^ t4[lo >> 24]
+            ^ t3[hi & 0xFF]
+            ^ t2[(hi >> 8) & 0xFF]
+            ^ t1[(hi >> 16) & 0xFF]
+            ^ t0[hi >> 24]
+        )
+        off += 8
+    while off < n:
+        crc = t0[(crc ^ mv[off]) & 0xFF] ^ (crc >> 8)
+        off += 1
+    return crc
+
+
+def _crc32c_numpy(mv: memoryview) -> int:
+    assert _np is not None and _NP_CRC32C_STATE is not None
+    _blk_tbl, flat_tbl, offsets, shift_levels, py_shift_levels = _NP_CRC32C_STATE
+    n = len(mv)
+    nb = n // _NP_CRC32C_BLOCK_SIZE
+    arr = _np.frombuffer(mv, dtype=_np.uint8, count=nb * _NP_CRC32C_BLOCK_SIZE).reshape(
+        nb, _NP_CRC32C_BLOCK_SIZE
+    )
+    tile = _NP_CRC32C_TILE_BLOCKS
+    if nb <= tile:
+        idx = _np.add(arr, offsets, dtype=_np.intp)
+        cur = _np.bitwise_xor.reduce(flat_tbl[idx], axis=1)
+    else:
+        idx_buf = _get_np_idx_buf()
+        cur = _np.empty(nb, dtype=_np.uint32)
+        full = (nb // tile) * tile
+        for s in range(0, full, tile):
+            _np.add(arr[s : s + tile], offsets, out=idx_buf)
+            _np.bitwise_xor.reduce(flat_tbl[idx_buf], axis=1, out=cur[s : s + tile])
+        if full < nb:
+            sub_idx = idx_buf[: nb - full]
+            _np.add(arr[full:], offsets, out=sub_idx)
+            _np.bitwise_xor.reduce(flat_tbl[sub_idx], axis=1, out=cur[full:])
+
+    tails: list[tuple[int, int]] = []
+    lvl = 0
+    max_lvl = len(shift_levels)
+    while cur.shape[0] >= 32 and lvl < max_lvl:
+        m = int(cur.shape[0])
+        if m & 1:
+            tails.append((int(cur[-1]), lvl))
+            cur = cur[:-1]
+        st = shift_levels[lvl]
+        b = cur.view(_np.uint8).reshape(-1, 8)
+        cur = st[0][b[:, 0]] ^ st[1][b[:, 1]] ^ st[2][b[:, 2]] ^ st[3][b[:, 3]] ^ cur[1::2]
+        lvl += 1
+
     crc = 0xFFFFFFFF
-    table = _CRC32C_TABLE
-    for byte in data:
-        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    if lvl < max_lvl:
+        s0, s1, s2, s3 = py_shift_levels[lvl]
+        for bc in cur.tolist():
+            crc = (
+                s0[crc & 0xFF]
+                ^ s1[(crc >> 8) & 0xFF]
+                ^ s2[(crc >> 16) & 0xFF]
+                ^ s3[crc >> 24]
+                ^ bc
+            )
+    else:
+        s0, s1, s2, s3 = py_shift_levels[max_lvl - 1]
+        for bc in cur.tolist():
+            crc = s0[crc & 0xFF] ^ s1[(crc >> 8) & 0xFF] ^ s2[(crc >> 16) & 0xFF] ^ s3[crc >> 24]
+            crc = (
+                s0[crc & 0xFF]
+                ^ s1[(crc >> 8) & 0xFF]
+                ^ s2[(crc >> 16) & 0xFF]
+                ^ s3[crc >> 24]
+                ^ bc
+            )
+    for tail_bc, tail_lvl in reversed(tails):
+        s0, s1, s2, s3 = py_shift_levels[tail_lvl]
+        crc = (
+            s0[crc & 0xFF]
+            ^ s1[(crc >> 8) & 0xFF]
+            ^ s2[(crc >> 16) & 0xFF]
+            ^ s3[crc >> 24]
+            ^ tail_bc
+        )
+
+    rem = nb * _NP_CRC32C_BLOCK_SIZE
+    if rem < n:
+        crc = _crc32c_slice8_raw(mv[rem:], crc)
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def compute_crc32c(data: bytes | bytearray | memoryview) -> int:
+    """Compute Castagnoli CRC32C checksum (RFC 3720)."""
+    if _crc32c_fn is not None:
+        return int(_crc32c_fn(data)) & 0xFFFFFFFF
+    mv = memoryview(data)
+    if mv.format != "B" or mv.ndim != 1:
+        mv = mv.cast("B")
+    if _NP_CRC32C_STATE is not None and len(mv) >= _NP_CRC32C_THRESHOLD:
+        return _crc32c_numpy(mv)
+    return (_crc32c_slice8_raw(mv, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
 
 
 class TransportError(RuntimeError):
@@ -157,10 +347,11 @@ def pack_frame_header(
     return hdr
 
 
-def unpack_frame_header(raw: bytes) -> FrameHeader:
+def unpack_frame_header(raw: bytes | bytearray | memoryview) -> FrameHeader:
     """Unpack and CRC32C-verify a 40-byte OFT1 header."""
-    if len(raw) != FRAME_HEADER_SIZE:
-        raise FrameCorruptionError(f"Expected {FRAME_HEADER_SIZE}-byte OFT1 header, got {len(raw)}.")
+    mv = memoryview(raw)
+    if len(mv) != FRAME_HEADER_SIZE:
+        raise FrameCorruptionError(f"Expected {FRAME_HEADER_SIZE}-byte OFT1 header, got {len(mv)}.")
     (
         magic,
         msg_type,
@@ -172,10 +363,10 @@ def unpack_frame_header(raw: bytes) -> FrameHeader:
         chunk_packed,
         payload_len,
         hdr_crc32c,
-    ) = FRAME_HEADER_STRUCT.unpack(raw)
+    ) = FRAME_HEADER_STRUCT.unpack_from(mv, 0)
     if magic != FRAME_MAGIC:
         raise FrameCorruptionError(f"Invalid OFT1 magic: {magic!r}")
-    expected_crc = compute_crc32c(raw[:36])
+    expected_crc = compute_crc32c(mv[:36])
     if hdr_crc32c != expected_crc:
         raise FrameCorruptionError(
             f"OFT1 header CRC32C mismatch: got 0x{hdr_crc32c:08x}, expected 0x{expected_crc:08x}."
@@ -207,26 +398,38 @@ class ReplayRingBuffer:
     ) -> None:
         self._max_bytes = max(65536, int(max_bytes))
         self._min_frames = max(2, int(min_frames))
-        self._entries: deque[tuple[int, bytes]] = deque()
+        self._entries: deque[tuple[int, bytes, bytes | bytearray | memoryview]] = deque()
         self._total_bytes = 0
 
-    def append(self, seq_id: int, raw_frame: bytes) -> None:
-        self._entries.append((seq_id, raw_frame))
-        self._total_bytes += len(raw_frame)
+    def append(
+        self,
+        seq_id: int,
+        hdr: bytes,
+        payload_mv: bytes | bytearray | memoryview = b"",
+    ) -> None:
+        self._entries.append((seq_id, hdr, payload_mv))
+        self._total_bytes += len(hdr) + len(payload_mv)
         while self._total_bytes > self._max_bytes and len(self._entries) > self._min_frames:
-            _, evicted = self._entries.popleft()
-            self._total_bytes -= len(evicted)
+            _, evicted_hdr, evicted_payload = self._entries.popleft()
+            self._total_bytes -= len(evicted_hdr) + len(evicted_payload)
 
     def ack_up_to(self, seq_id: int) -> int:
         removed = 0
         while self._entries and self._entries[0][0] <= seq_id:
-            _, evicted = self._entries.popleft()
-            self._total_bytes -= len(evicted)
+            _, evicted_hdr, evicted_payload = self._entries.popleft()
+            self._total_bytes -= len(evicted_hdr) + len(evicted_payload)
             removed += 1
         return removed
 
+    def frame_parts_after(self, seq_id: int) -> list[tuple[int, bytes, bytes | bytearray | memoryview]]:
+        return [(s, hdr, payload) for s, hdr, payload in self._entries if s > seq_id]
+
     def frames_after(self, seq_id: int) -> list[tuple[int, bytes]]:
-        return [(s, data) for s, data in self._entries if s > seq_id]
+        return [
+            (s, hdr if not payload else hdr + bytes(payload))
+            for s, hdr, payload in self._entries
+            if s > seq_id
+        ]
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -236,23 +439,36 @@ class ReplayRingBuffer:
         return self._total_bytes
 
 
-def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
-    if nbytes == 0:
-        return b""
-    buf = bytearray(nbytes)
-    view = memoryview(buf)
+def _recv_exact_into(sock: socket.socket, view: memoryview) -> None:
+    nbytes = len(view)
     received = 0
     while received < nbytes:
-        chunk = sock.recv(nbytes - received)
-        if not chunk:
+        n = sock.recv_into(view[received:])
+        if n == 0:
             raise ConnectionResetError(f"Socket closed after {received}/{nbytes} bytes.")
-        view[received : received + len(chunk)] = chunk
-        received += len(chunk)
-    return bytes(buf)
+        received += n
 
 
-def _send_all(sock: socket.socket, data: bytes | memoryview) -> None:
+def _recv_exact(sock: socket.socket, nbytes: int) -> bytearray:
+    if nbytes == 0:
+        return bytearray()
+    buf = bytearray(nbytes)
+    _recv_exact_into(sock, memoryview(buf))
+    return buf
+
+
+def _send_all(sock: socket.socket, data: bytes | bytearray | memoryview) -> None:
     sock.sendall(data)
+
+
+def _send_frame_parts(
+    sock: socket.socket,
+    hdr: bytes,
+    payload: bytes | bytearray | memoryview,
+) -> None:
+    sock.sendall(hdr)
+    if len(payload) > 0:
+        sock.sendall(payload)
 
 
 def _configure_tcp_socket(sock: socket.socket, *, timeout: float | None = 30.0) -> None:
@@ -279,14 +495,17 @@ def _pack_tensor_envelope(tag: str, meta: bytes, payload: bytes) -> bytes:
     return struct.pack("!HI", len(tag_bytes), len(meta)) + tag_bytes + meta + payload
 
 
-def _unpack_tensor_envelope(envelope: bytes) -> tuple[str, bytes, bytes]:
-    tag_len, meta_len = struct.unpack_from("!HI", envelope, 0)
+def _unpack_tensor_envelope(
+    envelope: bytes | bytearray | memoryview,
+) -> tuple[str, memoryview, memoryview]:
+    mv = memoryview(envelope)
+    tag_len, meta_len = struct.unpack_from("!HI", mv, 0)
     off = 6
-    tag = envelope[off : off + tag_len].decode("utf-8")
+    tag = bytes(mv[off : off + tag_len]).decode("utf-8")
     off += tag_len
-    meta = envelope[off : off + meta_len]
+    meta = mv[off : off + meta_len]
     off += meta_len
-    payload = envelope[off:]
+    payload = mv[off:]
     return tag, meta, payload
 
 
@@ -297,6 +516,7 @@ class _PeerState:
     replay_ring: ReplayRingBuffer
     tensor_send_lock: threading.Lock = field(default_factory=threading.Lock)
     write_lock: threading.Lock = field(default_factory=threading.Lock)
+    recv_lock: threading.Lock = field(default_factory=threading.Lock)
     conn_cond: threading.Condition = field(default_factory=threading.Condition)
     sock: socket.socket | None = None
     reader_thread: threading.Thread | None = None
@@ -304,7 +524,9 @@ class _PeerState:
     last_recv_seq: int = 0
     connected_once: bool = False
     resets_recovered: int = 0
-    chunks_in_flight: dict[tuple[int, int, int], list[bytes | None]] = field(default_factory=dict)
+    chunks_in_flight: dict[tuple[int, int, int], list[bytes | bytearray | None]] = field(
+        default_factory=dict
+    )
     reconnecting: bool = False
 
 
@@ -365,7 +587,9 @@ class NatTcpTransport(TensorTransport):
 
         # Inbound completed tensor queue keyed by (src_rank, step_id, microbatch_id, channel, tag).
         self._recv_cond = threading.Condition()
-        self._completed_tensors: dict[tuple[int, int, int, str, str], deque[tuple[bytes, bytes]]] = {}
+        self._completed_tensors: dict[
+            tuple[int, int, int, str, str], deque[tuple[bytes | memoryview, bytes | memoryview]]
+        ] = {}
 
         # Scalar FP64 allreduce coordination.
         self._scalar_cond = threading.Condition()
@@ -469,7 +693,7 @@ class NatTcpTransport(TensorTransport):
     def _handle_inbound_connection(self, conn: socket.socket) -> None:
         _configure_tcp_socket(conn, timeout=15.0)
         try:
-            client_pkt = _recv_exact(conn, HANDSHAKE_SIZE)
+            client_pkt = bytes(_recv_exact(conn, HANDSHAKE_SIZE))
             payload = verify_tcp_handshake(
                 self._token,
                 client_pkt,
@@ -537,7 +761,7 @@ class NatTcpTransport(TensorTransport):
                     )
                     client_nonce = client_pkt[16:32]
                     _send_all(sock, client_pkt)
-                    server_pkt = _recv_exact(sock, HANDSHAKE_SIZE)
+                    server_pkt = bytes(_recv_exact(sock, HANDSHAKE_SIZE))
                     srv_payload = verify_tcp_handshake(
                         self._token,
                         server_pkt,
@@ -574,13 +798,32 @@ class NatTcpTransport(TensorTransport):
                 peer.conn_cond.notify_all()
 
     def _complete_post_handshake(self, peer: _PeerState, conn: socket.socket) -> None:
-        """Exchange REPLAY_REQ, flush unacked frames under write_lock, then start reader."""
+        """Close old socket, exchange REPLAY_REQ, flush unacked frames under write_lock, then start reader."""
         with peer.write_lock:
+            # Close old_sock and detach it under recv_lock BEFORE reading peer.last_recv_seq so
+            # any in-flight reader on old_sock cannot advance seq or mutate chunks_in_flight.
+            with peer.recv_lock:
+                old_sock = peer.sock
+                if old_sock is not None and old_sock is not conn:
+                    peer.sock = None
+            if old_sock is not None and old_sock is not conn:
+                try:
+                    old_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    old_sock.close()
+                except OSError:
+                    pass
+
+            with peer.recv_lock:
+                last_recv_seq = peer.last_recv_seq
+
             my_replay_hdr = pack_frame_header(
                 msg_type=MSG_REPLAY_REQ,
                 channel=CHANNEL_TO_ID["CTRL"],
                 flags=0,
-                seq_id=peer.last_recv_seq,
+                seq_id=last_recv_seq,
                 step_id=0,
                 microbatch_id=0,
                 chunk_index=0,
@@ -597,20 +840,15 @@ class NatTcpTransport(TensorTransport):
             peer.replay_ring.ack_up_to(peer_ack_seq)
 
             # Flush any unacknowledged frames before releasing write_lock so ordering is exact.
-            for _seq, raw_frame in peer.replay_ring.frames_after(peer_ack_seq):
-                _send_all(conn, raw_frame)
+            for _seq, hdr_bytes, payload_part in peer.replay_ring.frame_parts_after(peer_ack_seq):
+                _send_frame_parts(conn, hdr_bytes, payload_part)
 
             conn.settimeout(None)
-            old_sock = peer.sock
-            if peer.connected_once:
-                peer.resets_recovered += 1
-            peer.connected_once = True
-            peer.sock = conn
-            if old_sock is not None and old_sock is not conn:
-                try:
-                    old_sock.close()
-                except OSError:
-                    pass
+            with peer.recv_lock:
+                if peer.connected_once:
+                    peer.resets_recovered += 1
+                peer.connected_once = True
+                peer.sock = conn
 
             reader = threading.Thread(
                 target=self._peer_read_loop,
@@ -625,11 +863,15 @@ class NatTcpTransport(TensorTransport):
             peer.conn_cond.notify_all()
 
     def _peer_read_loop(self, peer: _PeerState, conn: socket.socket) -> None:
+        hdr_buf = bytearray(FRAME_HEADER_SIZE)
+        hdr_view = memoryview(hdr_buf)
         try:
             while not self._close_event.is_set():
-                hdr_bytes = _recv_exact(conn, FRAME_HEADER_SIZE)
-                hdr = unpack_frame_header(hdr_bytes)
-                payload = _recv_exact(conn, hdr.payload_len) if hdr.payload_len > 0 else b""
+                _recv_exact_into(conn, hdr_view)
+                hdr = unpack_frame_header(hdr_view)
+                payload: bytes | bytearray = (
+                    _recv_exact(conn, hdr.payload_len) if hdr.payload_len > 0 else b""
+                )
                 self._dispatch_inbound_frame(peer, conn, hdr, payload)
         except (OSError, FrameCorruptionError):
             pass
@@ -640,14 +882,15 @@ class NatTcpTransport(TensorTransport):
                 pass
             trigger_redial = False
             with peer.write_lock:
-                if peer.sock is conn:
-                    peer.sock = None
-                    if (
-                        not self._close_event.is_set()
-                        and peer.dial_addr is not None
-                        and not self._should_expect_inbound(peer.peer_rank)
-                    ):
-                        trigger_redial = True
+                with peer.recv_lock:
+                    if peer.sock is conn:
+                        peer.sock = None
+                        if (
+                            not self._close_event.is_set()
+                            and peer.dial_addr is not None
+                            and not self._should_expect_inbound(peer.peer_rank)
+                        ):
+                            trigger_redial = True
             with peer.conn_cond:
                 peer.conn_cond.notify_all()
             if trigger_redial:
@@ -677,79 +920,111 @@ class NatTcpTransport(TensorTransport):
         peer: _PeerState,
         conn: socket.socket,
         hdr: FrameHeader,
-        payload: bytes,
+        payload: bytes | bytearray,
     ) -> None:
         if hdr.msg_type == MSG_ACK:
             with peer.write_lock:
+                if peer.sock is not conn:
+                    return
                 peer.replay_ring.ack_up_to(hdr.seq_id)
+                ring_empty = len(peer.replay_ring) == 0
+            if ring_empty:
+                with peer.conn_cond:
+                    peer.conn_cond.notify_all()
             return
 
         if hdr.msg_type == MSG_PING:
             return
 
-        # Deduplicate reliable sequenced frames (replay safety).
-        if hdr.seq_id > 0:
-            if hdr.seq_id <= peer.last_recv_seq:
+        # Verify active socket & deduplicate reliable sequenced frames under peer.recv_lock.
+        with peer.recv_lock:
+            if peer.sock is not conn:
                 return
-            peer.last_recv_seq = hdr.seq_id
+            if hdr.seq_id > 0:
+                if hdr.seq_id <= peer.last_recv_seq:
+                    return
+                peer.last_recv_seq = hdr.seq_id
+            ack_seq = peer.last_recv_seq
 
         if hdr.msg_type == MSG_ABORT_STEP:
             with self._fence_lock:
                 self._aborted_steps.add(hdr.step_id)
             with self._recv_cond:
                 self._recv_cond.notify_all()
-            self._send_ack(peer, conn, peer.last_recv_seq)
+            self._send_ack(peer, conn, ack_seq)
             return
 
         if hdr.msg_type == MSG_SCALAR_REQ:
             (val,) = struct.unpack_from("!d", payload, 0)
-            tag = payload[8:].decode("utf-8")
+            tag = bytes(memoryview(payload)[8:]).decode("utf-8")
             with self._scalar_cond:
                 bucket = self._scalar_requests.setdefault((hdr.step_id, tag), {})
                 bucket[peer.peer_rank] = float(val)
                 self._scalar_cond.notify_all()
-            self._send_ack(peer, conn, peer.last_recv_seq)
+            self._send_ack(peer, conn, ack_seq)
             return
 
         if hdr.msg_type == MSG_SCALAR_RESP:
             (val,) = struct.unpack_from("!d", payload, 0)
-            tag = payload[8:].decode("utf-8")
+            tag = bytes(memoryview(payload)[8:]).decode("utf-8")
             with self._scalar_cond:
                 self._scalar_responses[(hdr.step_id, tag)] = float(val)
                 self._scalar_cond.notify_all()
-            self._send_ack(peer, conn, peer.last_recv_seq)
+            self._send_ack(peer, conn, ack_seq)
             return
 
         if hdr.msg_type == MSG_TENSOR_CHUNK:
             # Step fencing: drop frames older than current active step fence.
+            stale = False
             with self._fence_lock:
                 if hdr.step_id < self._min_step_id or hdr.step_id in self._aborted_steps:
                     self._stale_frames_dropped += 1
-                    self._send_ack(peer, conn, peer.last_recv_seq)
-                    return
+                    stale = True
+            if stale:
+                self._send_ack(peer, conn, ack_seq)
+                return
+
+            total = max(1, hdr.total_chunks)
+            # Fast zero-copy path for single-chunk tensors: bypass chunks_in_flight and b"".join.
+            if total == 1 and hdr.chunk_index == 0:
+                tag, meta, tensor_payload = _unpack_tensor_envelope(payload)
+                ch_name = ID_TO_CHANNEL.get(hdr.channel, "FWD")
+                q_key = (peer.peer_rank, hdr.step_id, hdr.microbatch_id, ch_name, tag)
+                with self._recv_cond:
+                    self._completed_tensors.setdefault(q_key, deque()).append((meta, tensor_payload))
+                    self._recv_cond.notify_all()
+                self._send_ack(peer, conn, ack_seq)
+                return
 
             key = (hdr.channel, hdr.step_id, hdr.microbatch_id)
-            total = max(1, hdr.total_chunks)
-            chunks = peer.chunks_in_flight.get(key)
-            if chunks is None or len(chunks) != total or hdr.chunk_index == 0:
-                chunks = [None] * total
-                peer.chunks_in_flight[key] = chunks
-            if 0 <= hdr.chunk_index < total:
-                chunks[hdr.chunk_index] = payload
+            completed_chunks: list[bytes | bytearray] | None = None
+            with peer.recv_lock:
+                if peer.sock is not conn:
+                    return
+                chunks = peer.chunks_in_flight.get(key)
+                if chunks is None or len(chunks) != total or hdr.chunk_index == 0:
+                    chunks = [None] * total
+                    peer.chunks_in_flight[key] = chunks
+                if 0 <= hdr.chunk_index < total:
+                    chunks[hdr.chunk_index] = payload
+                if all(c is not None for c in chunks):
+                    peer.chunks_in_flight.pop(key, None)
+                    completed_chunks = chunks  # type: ignore[assignment]
 
             if (hdr.chunk_index + 1) % 4 == 0 and hdr.chunk_index != total - 1:
-                self._send_ack(peer, conn, peer.last_recv_seq)
+                self._send_ack(peer, conn, ack_seq)
 
-            if all(c is not None for c in chunks):
-                peer.chunks_in_flight.pop(key, None)
-                envelope = b"".join(chunks)  # type: ignore[arg-type]
+            if completed_chunks is not None:
+                envelope: bytes | bytearray = (
+                    completed_chunks[0] if len(completed_chunks) == 1 else b"".join(completed_chunks)
+                )
                 tag, meta, tensor_payload = _unpack_tensor_envelope(envelope)
                 ch_name = ID_TO_CHANNEL.get(hdr.channel, "FWD")
                 q_key = (peer.peer_rank, hdr.step_id, hdr.microbatch_id, ch_name, tag)
                 with self._recv_cond:
                     self._completed_tensors.setdefault(q_key, deque()).append((meta, tensor_payload))
                     self._recv_cond.notify_all()
-                self._send_ack(peer, conn, peer.last_recv_seq)
+                self._send_ack(peer, conn, ack_seq)
 
     def wait_until_connected(
         self,
@@ -788,7 +1063,7 @@ class NatTcpTransport(TensorTransport):
         microbatch_id: int,
         chunk_index: int,
         total_chunks: int,
-        payload: bytes,
+        payload: bytes | bytearray | memoryview,
     ) -> None:
         """Assign monotonic seq_id, record in replay ring, and transmit with Wi-Fi reconnect retry."""
         deadline = time.monotonic() + self._reconnect_timeout
@@ -806,21 +1081,21 @@ class NatTcpTransport(TensorTransport):
                 total_chunks=total_chunks,
                 payload_len=len(payload),
             )
-            raw_frame = hdr + payload
-            peer.replay_ring.append(seq_id, raw_frame)
+            peer.replay_ring.append(seq_id, hdr, payload)
 
             sock = peer.sock
             if sock is not None:
                 try:
-                    _send_all(sock, raw_frame)
+                    _send_frame_parts(sock, hdr, payload)
                     return
                 except OSError:
                     try:
                         sock.close()
                     except OSError:
                         pass
-                    if peer.sock is sock:
-                        peer.sock = None
+                    with peer.recv_lock:
+                        if peer.sock is sock:
+                            peer.sock = None
 
         # Socket was down or reset mid-send: trigger redial (if dialer) and wait for reconnect;
         # _complete_post_handshake will automatically replay `raw_frame` from `peer.replay_ring`!
@@ -848,24 +1123,43 @@ class NatTcpTransport(TensorTransport):
                 self._comm_streams[device_index] = stream
             return stream
 
-    def _copy_to_host_async(self, tensor: torch.Tensor) -> torch.Tensor:
+    @contextmanager
+    def _copy_to_host_async(self, tensor: torch.Tensor) -> Iterator[torch.Tensor]:
         if tensor.device.type == "cuda" and torch.cuda.is_available():
+            contig = tensor.detach().contiguous()
+            nbytes = contig.numel() * contig.element_size()
+            if nbytes == 0:
+                yield torch.empty(contig.shape, dtype=contig.dtype)
+                return
             dev_idx = tensor.device.index or 0
             comm_stream = self._get_comm_stream(dev_idx)
             assert comm_stream is not None
             compute_stream = torch.cuda.current_stream(tensor.device)
             ready_evt = torch.cuda.Event()
             ready_evt.record(compute_stream)
-            with torch.cuda.stream(comm_stream):
-                comm_stream.wait_event(ready_evt)
-                contig = tensor.detach().contiguous()
-                host_t = torch.empty(contig.shape, dtype=contig.dtype, pin_memory=True)
-                host_t.copy_(contig, non_blocking=True)
-                done_evt = torch.cuda.Event()
-                done_evt.record(comm_stream)
-            done_evt.synchronize()
-            return host_t
-        return tensor.detach().contiguous().cpu()
+            pool_buf = self._buffer_pool.acquire(nbytes)
+            copy_started = False
+            synced = False
+            try:
+                host_t = pool_buf[:nbytes].view(contig.dtype).view(contig.shape)
+                with torch.cuda.stream(comm_stream):
+                    comm_stream.wait_event(ready_evt)
+                    copy_started = True
+                    host_t.copy_(contig, non_blocking=True)
+                    done_evt = torch.cuda.Event()
+                    done_evt.record(comm_stream)
+                done_evt.synchronize()
+                synced = True
+                yield host_t
+            finally:
+                if copy_started and not synced:
+                    try:
+                        comm_stream.synchronize()
+                    except Exception:
+                        pass
+                self._buffer_pool.release(pool_buf)
+            return
+        yield tensor.detach().contiguous().cpu()
 
     def _copy_to_device_async(self, tensor_cpu: torch.Tensor, target_device: torch.device) -> torch.Tensor:
         if target_device.type == "cuda" and torch.cuda.is_available():
@@ -907,11 +1201,12 @@ class NatTcpTransport(TensorTransport):
             raise ValueError(f"Unknown dst_rank={dst_rank} (self rank={self._rank}).")
         peer = self._peers[dst_rank]
         chosen_codec = codec or self._default_codec_for_channel(channel)
-        host_t = self._copy_to_host_async(tensor)
-        encoded = encode_tensor(host_t, chosen_codec)
+        with self._copy_to_host_async(tensor) as host_t:
+            encoded = encode_tensor(host_t, chosen_codec)
         envelope = _pack_tensor_envelope(tag, encoded.meta, encoded.payload)
+        envelope_mv = memoryview(envelope)
 
-        total_len = len(envelope)
+        total_len = len(envelope_mv)
         total_chunks = max(1, (total_len + self._chunk_size - 1) // self._chunk_size)
         ch_id = CHANNEL_TO_ID[channel]
         codec_bits = CODEC_TO_ID[encoded.effective_codec] & 0x000F
@@ -920,7 +1215,7 @@ class NatTcpTransport(TensorTransport):
             for idx in range(total_chunks):
                 start = idx * self._chunk_size
                 end = min(total_len, start + self._chunk_size)
-                chunk = envelope[start:end]
+                chunk = envelope_mv[start:end]
                 flags = codec_bits | (FLAG_LAST_CHUNK if idx == total_chunks - 1 else 0)
                 self._enqueue_and_send_frame(
                     peer,
@@ -958,8 +1253,8 @@ class NatTcpTransport(TensorTransport):
 
         q_key = (src_rank, step_id, microbatch_id, channel, tag)
         deadline = time.monotonic() + float(timeout_sec)
-        meta: bytes
-        payload: bytes
+        meta: bytes | memoryview
+        payload: bytes | memoryview
         with self._recv_cond:
             while True:
                 if step_id in self._aborted_steps:
@@ -1247,9 +1542,24 @@ class NatTcpTransport(TensorTransport):
                 pass
             return True
 
-    def close(self) -> None:
+    def close(self, *, drain_timeout_sec: float = 5.0) -> None:
         if self._closed:
             return
+        # Gracefully wait for peers to ACK any final queued frames (critical over slower Wi-Fi
+        # links so SHUT_RDWR never truncates the tail of a large state_dict gather/broadcast).
+        if drain_timeout_sec > 0.0 and self._peers:
+            drain_deadline = time.monotonic() + float(drain_timeout_sec)
+            for peer in self._peers.values():
+                while True:
+                    with peer.write_lock:
+                        has_pending = peer.sock is not None and len(peer.replay_ring) > 0
+                    if not has_pending:
+                        break
+                    rem = drain_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    with peer.conn_cond:
+                        peer.conn_cond.wait(timeout=min(0.1, rem))
         self._closed = True
         self._close_event.set()
         if self._server_sock is not None:
@@ -1259,16 +1569,18 @@ class NatTcpTransport(TensorTransport):
                 pass
         for peer in self._peers.values():
             with peer.write_lock:
-                if peer.sock is not None:
-                    try:
-                        peer.sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    try:
-                        peer.sock.close()
-                    except OSError:
-                        pass
+                with peer.recv_lock:
+                    sock = peer.sock
                     peer.sock = None
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
             with peer.conn_cond:
                 peer.conn_cond.notify_all()
         with self._recv_cond:

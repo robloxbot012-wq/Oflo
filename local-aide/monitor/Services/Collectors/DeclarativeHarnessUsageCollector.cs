@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -77,6 +78,7 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
     {
         var records = new List<UsageRecord>();
         var warnings = new List<string>();
+        var seenCacheKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var doc = _registry.LoadRegistry();
         var optedOut = _registry.GetOptedOutHarnessIds();
@@ -105,34 +107,34 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
                     switch (kind)
                     {
                         case "claude-jsonl":
-                            CollectClaudeJsonl(harness, resolvedPath, records, ct);
+                            CollectClaudeJsonl(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "codex-jsonl":
-                            CollectCodexJsonl(harness, resolvedPath, records, ct);
+                            CollectCodexJsonl(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "cline-tasks":
-                            CollectClineTasks(harness, resolvedPath, records, ct);
+                            CollectClineTasks(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "opencode-json":
-                            CollectOpenCodeMessages(harness, resolvedPath, records, ct);
+                            CollectOpenCodeMessages(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "continue-sessions":
-                            CollectContinueSessions(harness, resolvedPath, records, ct);
+                            CollectContinueSessions(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "aider-analytics":
-                            CollectAiderAnalytics(harness, resolvedPath, records, ct);
+                            CollectAiderAnalytics(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "vscode-chat-sessions":
-                            CollectVsCodeChatSessions(harness, resolvedPath, records, ct);
+                            CollectVsCodeChatSessions(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "cursor-vscdb":
-                            CollectCursorVscdb(harness, resolvedPath, records);
+                            CollectCursorVscdb(harness, resolvedPath, records, seenCacheKeys);
                             break;
                         case "zed-sqlite":
-                            CollectZedSqlite(harness, resolvedPath, records);
+                            CollectZedSqlite(harness, resolvedPath, records, seenCacheKeys);
                             break;
                         case "gemini-cli-json":
-                            CollectGeminiCliSessions(harness, resolvedPath, records, ct);
+                            CollectGeminiCliSessions(harness, resolvedPath, records, seenCacheKeys, ct);
                             break;
                         case "windsurf-metadata":
                             // Honest metadata-only: Cascade .pb files are encrypted; NEVER fabricate tokens.
@@ -145,6 +147,12 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
                     warnings.Add($"{harness.DisplayName} ({kind}): {ex.Message}");
                 }
             }
+        }
+
+        foreach (string cachedKey in _fileCache.Keys)
+        {
+            if (!seenCacheKeys.Contains(cachedKey))
+                _fileCache.TryRemove(cachedKey, out _);
         }
 
         return Task.FromResult(new CollectResult(records, warnings));
@@ -245,13 +253,13 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         return segs.Length > 0 ? segs[^1] : raw;
     }
 
-    private void CollectClaudeJsonl(HarnessDescriptor h, string rootDir, List<UsageRecord> output, CancellationToken ct)
+    private void CollectClaudeJsonl(HarnessDescriptor h, string rootDir, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(rootDir)) return;
         foreach (string file in EnumerateRecentFiles(rootDir, "*.jsonl", maxFiles: 120))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () => ParseClaudeJsonlFile(file, h.Id, _pricing, ct));
+            var recs = GetOrParseFile(file, seenCacheKeys, () => ParseClaudeJsonlFile(file, h.Id, _pricing, ct));
             output.AddRange(recs);
         }
     }
@@ -275,9 +283,12 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
             lineNum++;
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            bool hasCwd = line.Contains("\"cwd\"", StringComparison.Ordinal);
             bool hasUsage = line.Contains("\"usage\"", StringComparison.Ordinal);
-            if (!hasCwd && !hasUsage) continue;
+            if (!hasUsage)
+            {
+                if (!string.IsNullOrEmpty(fileCwd)) continue;
+                if (!line.Contains("\"cwd\"", StringComparison.Ordinal)) continue;
+            }
 
             try
             {
@@ -394,14 +405,14 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         return result;
     }
 
-    private void CollectCodexJsonl(HarnessDescriptor h, string rootDir, List<UsageRecord> output, CancellationToken ct)
+    private void CollectCodexJsonl(HarnessDescriptor h, string rootDir, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(rootDir)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         foreach (string file in EnumerateRecentFiles(rootDir, "*.jsonl", maxFiles: 120))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () => ParseCodexJsonlFile(file, h.Id, tool, _pricing, ct));
+            var recs = GetOrParseFile(file, seenCacheKeys, () => ParseCodexJsonlFile(file, h.Id, tool, _pricing, ct));
             output.AddRange(recs);
         }
     }
@@ -424,6 +435,11 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         {
             ct.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(line)) continue;
+            if (!line.Contains("token_count", StringComparison.OrdinalIgnoreCase)
+                && !line.Contains("session_meta", StringComparison.OrdinalIgnoreCase)
+                && !line.Contains("\"cwd\"", StringComparison.Ordinal)
+                && !line.Contains("\"model\"", StringComparison.Ordinal))
+                continue;
             try
             {
                 using var doc = JsonDocument.Parse(line);
@@ -490,7 +506,7 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         return result;
     }
 
-    private void CollectClineTasks(HarnessDescriptor h, string tasksDir, List<UsageRecord> output, CancellationToken ct)
+    private void CollectClineTasks(HarnessDescriptor h, string tasksDir, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(tasksDir)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
@@ -501,7 +517,7 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
             if (!File.Exists(uiPath)) continue;
             string taskId = Path.GetFileName(taskDir);
 
-            var recs = GetOrParseFile(uiPath, () =>
+            var recs = GetOrParseFile(uiPath, seenCacheKeys, () =>
             {
                 var list = new List<UsageRecord>();
                 try
@@ -548,14 +564,14 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         }
     }
 
-    private void CollectOpenCodeMessages(HarnessDescriptor h, string msgRoot, List<UsageRecord> output, CancellationToken ct)
+    private void CollectOpenCodeMessages(HarnessDescriptor h, string msgRoot, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(msgRoot)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         foreach (string file in EnumerateRecentFiles(msgRoot, "*.json", maxFiles: 200))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () =>
+            var recs = GetOrParseFile(file, seenCacheKeys, () =>
             {
                 var list = new List<UsageRecord>();
                 try
@@ -607,14 +623,14 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         }
     }
 
-    private void CollectContinueSessions(HarnessDescriptor h, string sessDir, List<UsageRecord> output, CancellationToken ct)
+    private void CollectContinueSessions(HarnessDescriptor h, string sessDir, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(sessDir)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         foreach (string file in EnumerateRecentFiles(sessDir, "*.json", maxFiles: 80))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () =>
+            var recs = GetOrParseFile(file, seenCacheKeys, () =>
             {
                 var list = new List<UsageRecord>();
                 try
@@ -653,11 +669,11 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         }
     }
 
-    private void CollectAiderAnalytics(HarnessDescriptor h, string filePath, List<UsageRecord> output, CancellationToken ct)
+    private void CollectAiderAnalytics(HarnessDescriptor h, string filePath, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!File.Exists(filePath)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
-        var recs = GetOrParseFile(filePath, () =>
+        var recs = GetOrParseFile(filePath, seenCacheKeys, () =>
         {
             var list = new List<UsageRecord>();
             int lineNum = 0;
@@ -666,6 +682,11 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
                 ct.ThrowIfCancellationRequested();
                 lineNum++;
                 if (string.IsNullOrWhiteSpace(line)) continue;
+                if (!line.Contains("\"prompt_tokens\"", StringComparison.Ordinal)
+                    && !line.Contains("\"completion_tokens\"", StringComparison.Ordinal)
+                    && !line.Contains("\"cache_read_tokens\"", StringComparison.Ordinal)
+                    && !line.Contains("\"cache_write_tokens\"", StringComparison.Ordinal))
+                    continue;
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
@@ -689,14 +710,14 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         output.AddRange(recs);
     }
 
-    private void CollectVsCodeChatSessions(HarnessDescriptor h, string wsRoot, List<UsageRecord> output, CancellationToken ct)
+    private void CollectVsCodeChatSessions(HarnessDescriptor h, string wsRoot, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(wsRoot)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         foreach (string file in EnumerateRecentFiles(wsRoot, "*.json", maxFiles: 80, dirFilter: "chatSessions"))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () =>
+            var recs = GetOrParseFile(file, seenCacheKeys, () =>
             {
                 var list = new List<UsageRecord>();
                 try
@@ -727,12 +748,13 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         }
     }
 
-    private void CollectCursorVscdb(HarnessDescriptor h, string dbPath, List<UsageRecord> output)
+    private void CollectCursorVscdb(HarnessDescriptor h, string dbPath, List<UsageRecord> output, HashSet<string> seenCacheKeys)
     {
         if (!File.Exists(dbPath)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         var sig = SafeSqliteReader.GetSignatureWithWal(dbPath);
         string cacheKey = $"sqlite:cursor:{dbPath}";
+        seenCacheKeys.Add(cacheKey);
         if (_fileCache.TryGetValue(cacheKey, out var cached) && cached.SigA == sig.Item1 && cached.SigB == sig.Item2)
         {
             output.AddRange(cached.Records);
@@ -777,12 +799,13 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         output.AddRange(list);
     }
 
-    private void CollectZedSqlite(HarnessDescriptor h, string dbPath, List<UsageRecord> output)
+    private void CollectZedSqlite(HarnessDescriptor h, string dbPath, List<UsageRecord> output, HashSet<string> seenCacheKeys)
     {
         if (!File.Exists(dbPath)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         var sig = SafeSqliteReader.GetSignatureWithWal(dbPath);
         string cacheKey = $"sqlite:zed:{dbPath}";
+        seenCacheKeys.Add(cacheKey);
         if (_fileCache.TryGetValue(cacheKey, out var cached) && cached.SigA == sig.Item1 && cached.SigB == sig.Item2)
         {
             output.AddRange(cached.Records);
@@ -815,14 +838,14 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         output.AddRange(list);
     }
 
-    private void CollectGeminiCliSessions(HarnessDescriptor h, string rootDir, List<UsageRecord> output, CancellationToken ct)
+    private void CollectGeminiCliSessions(HarnessDescriptor h, string rootDir, List<UsageRecord> output, HashSet<string> seenCacheKeys, CancellationToken ct)
     {
         if (!Directory.Exists(rootDir)) return;
         var tool = ModelNormalizer.HarnessIdToAiTool(h.Id);
         foreach (string file in EnumerateRecentFiles(rootDir, "session-*.json", maxFiles: 80))
         {
             ct.ThrowIfCancellationRequested();
-            var recs = GetOrParseFile(file, () =>
+            var recs = GetOrParseFile(file, seenCacheKeys, () =>
             {
                 var list = new List<UsageRecord>();
                 try
@@ -858,8 +881,9 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         }
     }
 
-    private IReadOnlyList<UsageRecord> GetOrParseFile(string filePath, Func<IReadOnlyList<UsageRecord>> parse)
+    private IReadOnlyList<UsageRecord> GetOrParseFile(string filePath, HashSet<string> seenCacheKeys, Func<IReadOnlyList<UsageRecord>> parse)
     {
+        seenCacheKeys.Add(filePath);
         try
         {
             var fi = new FileInfo(filePath);
@@ -1021,16 +1045,42 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
 
     private static IEnumerable<string> SafeReadLines(string path)
     {
-        var lines = new List<string>();
+        FileStream? fs = null;
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var sr = new StreamReader(fs, Encoding.UTF8);
-            string? l;
-            while ((l = sr.ReadLine()) != null) lines.Add(l);
+            fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         }
-        catch { }
-        return lines;
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[DeclarativeHarnessUsageCollector] Failed to open '{path}': {ex.Message}");
+            yield break;
+        }
+
+        if (fs == null)
+            yield break;
+
+        using (fs)
+        using (var sr = new StreamReader(fs, Encoding.UTF8))
+        {
+            while (true)
+            {
+                string? line;
+                try
+                {
+                    line = sr.ReadLine();
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"[DeclarativeHarnessUsageCollector] Read error in '{path}': {ex.Message}");
+                    yield break;
+                }
+
+                if (line == null)
+                    yield break;
+
+                yield return line;
+            }
+        }
     }
 
     private static string GetString(JsonElement el, string prop)

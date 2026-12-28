@@ -12,10 +12,12 @@ Stdlib-only (zero torch/unsloth/transformers imports).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -26,6 +28,8 @@ try:
     import status_writer
 except ImportError:
     status_writer = None  # type: ignore
+
+_WINDOWS_RETRYABLE_WINERRORS: Tuple[int, ...] = (5, 32, 33)
 
 
 _VERSION_RE = re.compile(r"^v(\d+)$", re.IGNORECASE)
@@ -51,8 +55,94 @@ def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
 
+def _replace_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    attempts: int = 8,
+    base_delay: float = 0.05,
+) -> None:
+    if status_writer is not None and hasattr(status_writer, "_replace_with_retry"):
+        status_writer._replace_with_retry(src, dst, attempts=attempts, base_delay=base_delay)
+        return
+    src_s, dst_s = str(src), str(dst)
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_s, dst_s)
+            return
+        except OSError as exc:
+            retryable = isinstance(exc, PermissionError) or (
+                getattr(exc, "winerror", None) in _WINDOWS_RETRYABLE_WINERRORS
+            )
+            if not retryable or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _backup_path_for(path: Path) -> Path:
+    if status_writer is not None and hasattr(status_writer, "_backup_path_for"):
+        return status_writer._backup_path_for(path)
+    return path.with_name(path.name + ".bak")
+
+
+def _rotate_validated_json_backup(path: Path) -> bool:
+    if status_writer is not None and hasattr(status_writer, "rotate_validated_json_backup"):
+        return bool(status_writer.rotate_validated_json_backup(path))
+    if not path.is_file():
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            return False
+        json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+    bak_path = _backup_path_for(path)
+    fd: Optional[int] = None
+    bak_tmp: Optional[str] = None
+    try:
+        fd, bak_tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".bak.tmp")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fd = None
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(bak_tmp, bak_path, attempts=6, base_delay=0.03)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if bak_tmp is not None:
+            try:
+                os.unlink(bak_tmp)
+            except OSError:
+                pass
+        return False
+
+
+def _read_json_backup_dict(path: Path) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    if status_writer is not None and hasattr(status_writer, "read_json_backup"):
+        ok, obj = status_writer.read_json_backup(path, expected_dict=True)
+        return (True, obj) if ok and isinstance(obj, dict) else (False, None)
+    bak_path = _backup_path_for(path)
+    if not bak_path.is_file():
+        return False, None
+    try:
+        raw = bak_path.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            return False, None
+        obj = json.loads(raw)
+        return (True, obj) if isinstance(obj, dict) else (False, None)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False, None
+
+
 def atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
-    """Write UTF-8 (no BOM, LF) JSON atomically via temp file + fsync + os.replace."""
+    """Write UTF-8 (no BOM, LF) JSON atomically via temp file + fsync + validated `.bak` + os.replace."""
     if status_writer is not None and hasattr(status_writer, "atomic_write_json"):
         status_writer.atomic_write_json(path, data, indent=indent)
         return
@@ -64,14 +154,8 @@ def atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(tmp_path, str(path))
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
+        _rotate_validated_json_backup(path)
+        _replace_with_retry(tmp_path, path, attempts=8, base_delay=0.05)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -81,14 +165,32 @@ def atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
 
 
 def read_json_strict(path: Path) -> Optional[Dict[str, Any]]:
-    """Read JSON dict using utf-8-sig; returns None if missing or invalid."""
+    """Read JSON dict using utf-8-sig; recovers from `<path>.bak` on corrupt JSON."""
     if not path.is_file():
         return None
+    corrupt_reason: Optional[str] = None
     try:
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
-        return obj if isinstance(obj, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+        raw = path.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            corrupt_reason = "empty_file"
+        else:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+            corrupt_reason = f"expected_dict_got_{type(obj).__name__}"
+    except (OSError, json.JSONDecodeError) as exc:
+        corrupt_reason = str(exc)
+
+    recovered, bak_obj = _read_json_backup_dict(path)
+    if recovered and isinstance(bak_obj, dict):
+        bak_path = _backup_path_for(path)
+        print(
+            f"[adapter_state] WARN: corrupt JSON at {path} ({corrupt_reason}); recovered from {bak_path}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return bak_obj
+    return None
 
 
 def parse_version_num(version: str) -> int:
@@ -232,17 +334,13 @@ def _root_state_dir_if_scoped(adapters_dir: Path, state_dir: Optional[Path]) -> 
     return None
 
 
-def read_version_counter(state_dir: Path) -> int:
-    """Read lastAllocatedVersion from <state_dir>/version-counter.json; 0 if absent/invalid."""
-    data = read_json_strict(Path(state_dir) / VERSION_COUNTER_FILENAME)
-    if not data:
-        return 0
-    return _coerce_version_num(data.get("lastAllocatedVersion"))
+def _counter_lock(counter_path: Path):
+    if status_writer is not None and hasattr(status_writer, "file_lock"):
+        return status_writer.file_lock(counter_path)
+    return contextlib.nullcontext()
 
 
-def write_version_counter(state_dir: Path, version_num: int) -> int:
-    """Monotonically persist lastAllocatedVersion to <state_dir>/version-counter.json (never decrements)."""
-    sdir = Path(state_dir)
+def _write_version_counter_unlocked(sdir: Path, version_num: int) -> int:
     counter_path = sdir / VERSION_COUNTER_FILENAME
     current = read_version_counter(sdir)
     target = max(current, _coerce_version_num(version_num))
@@ -257,6 +355,22 @@ def write_version_counter(state_dir: Path, version_num: int) -> int:
             },
         )
     return target
+
+
+def read_version_counter(state_dir: Path) -> int:
+    """Read lastAllocatedVersion from <state_dir>/version-counter.json; 0 if absent/invalid."""
+    data = read_json_strict(Path(state_dir) / VERSION_COUNTER_FILENAME)
+    if not data:
+        return 0
+    return _coerce_version_num(data.get("lastAllocatedVersion"))
+
+
+def write_version_counter(state_dir: Path, version_num: int) -> int:
+    """Monotonically persist lastAllocatedVersion to <state_dir>/version-counter.json (never decrements)."""
+    sdir = Path(state_dir)
+    counter_path = sdir / VERSION_COUNTER_FILENAME
+    with _counter_lock(counter_path):
+        return _write_version_counter_unlocked(sdir, version_num)
 
 
 def max_version_in_loss_history(state_dir: Path) -> int:
@@ -343,27 +457,30 @@ def next_candidate_version(
     ad = Path(adapters_dir)
     sdir = _resolve_state_dir(ad, state_dir)
     root_sdir = _root_state_dir_if_scoped(ad, state_dir)
+    counter_path = sdir / VERSION_COUNTER_FILENAME
 
-    disk_and_rej_max = max_version_in_dir(ad)
-    history_max = max_version_in_loss_history(sdir)
-    counter_max = read_version_counter(sdir)
-    active_file_ver, _, _ = read_active_model(sdir / "active-model.json")
-    active_num = max(parse_version_num(active_version or ""), parse_version_num(active_file_ver))
-    metrics_max = _coerce_version_num((metrics or {}).get("highestVersionNum", 0))
+    with _counter_lock(counter_path):
+        disk_and_rej_max = max_version_in_dir(ad)
+        history_max = max_version_in_loss_history(sdir)
+        counter_max = read_version_counter(sdir)
+        active_file_ver, _, _ = read_active_model(sdir / "active-model.json")
+        active_num = max(parse_version_num(active_version or ""), parse_version_num(active_file_ver))
+        metrics_max = _coerce_version_num((metrics or {}).get("highestVersionNum", 0))
 
-    if root_sdir is not None:
-        history_max = max(history_max, max_version_in_loss_history(root_sdir))
-        counter_max = max(counter_max, read_version_counter(root_sdir))
+        if root_sdir is not None:
+            history_max = max(history_max, max_version_in_loss_history(root_sdir))
+            counter_max = max(counter_max, read_version_counter(root_sdir))
 
-    high = max(disk_and_rej_max, history_max, active_num, counter_max, metrics_max)
-    nxt = high + 1
-    if persist:
-        write_version_counter(sdir, nxt)
-        if root_sdir is not None and root_sdir.is_dir():
-            write_version_counter(root_sdir, nxt)
-        if metrics is not None:
-            metrics["highestVersionNum"] = max(metrics_max, nxt)
-    return f"v{nxt}"
+        high = max(disk_and_rej_max, history_max, active_num, counter_max, metrics_max)
+        nxt = high + 1
+        if persist:
+            _write_version_counter_unlocked(sdir, nxt)
+            if root_sdir is not None and root_sdir.is_dir():
+                if root_sdir.resolve() != sdir.resolve():
+                    write_version_counter(root_sdir, nxt)
+            if metrics is not None:
+                metrics["highestVersionNum"] = max(metrics_max, nxt)
+        return f"v{nxt}"
 
 
 def _sync_latest_dir_atomic(adapters_dir: Path, version: str) -> None:
@@ -379,15 +496,15 @@ def _sync_latest_dir_atomic(adapters_dir: Path, version: str) -> None:
         shutil.rmtree(prev_dir, ignore_errors=True)
     shutil.copytree(src_peft, tmp_dir)
     if latest_dir.exists():
-        os.replace(str(latest_dir), str(prev_dir))
+        _replace_with_retry(latest_dir, prev_dir)
     try:
-        os.replace(str(tmp_dir), str(latest_dir))
+        _replace_with_retry(tmp_dir, latest_dir)
     except Exception:
         if prev_dir.exists() and not latest_dir.exists():
-            os.replace(str(prev_dir), str(latest_dir))
+            _replace_with_retry(prev_dir, latest_dir)
         raise
     finally:
-        if prev_dir.exists():
+        if latest_dir.exists() and prev_dir.exists():
             shutil.rmtree(prev_dir, ignore_errors=True)
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -403,7 +520,7 @@ def write_latest_pointer(adapters_dir: Path, version: str) -> None:
             f.write(f"{version}\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, str(latest_txt))
+        _replace_with_retry(tmp_path, latest_txt)
     except Exception:
         try:
             os.unlink(tmp_path)

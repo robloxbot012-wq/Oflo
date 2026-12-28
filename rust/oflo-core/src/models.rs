@@ -206,6 +206,41 @@ pub struct GgufHeaderInfo {
     pub param_billions_est: f64,
 }
 
+/// Canonical managed inference engine identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineKind {
+    #[default]
+    LlamaServer,
+    Ollama,
+}
+
+impl<'de> serde::Deserialize<'de> for EngineKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse_loose(&raw))
+    }
+}
+
+impl EngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaServer => "llama-server",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ollama" => Self::Ollama,
+            _ => Self::LlamaServer,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveModelSelection {
@@ -235,6 +270,16 @@ pub struct ActiveModelSelection {
 
 fn default_engine_mode() -> String {
     "llama-server".to_string()
+}
+
+impl ActiveModelSelection {
+    pub fn engine_kind(&self) -> EngineKind {
+        EngineKind::parse_loose(&self.engine_mode)
+    }
+
+    pub fn set_engine_kind(&mut self, kind: EngineKind) {
+        self.engine_mode = kind.as_str().to_string();
+    }
 }
 
 impl Default for ActiveModelSelection {
@@ -727,6 +772,10 @@ pub struct OfloConfig {
     #[serde(default)]
     pub cluster: crate::cluster::models::ClusterConfig,
     #[serde(default)]
+    pub army: crate::army::ArmyConfig,
+    #[serde(default)]
+    pub tiered_offload: crate::tiered_offload::TieredOffloadConfig,
+    #[serde(default)]
     pub ollama_models_dir: String,
     #[serde(default)]
     pub training_dir: String,
@@ -766,6 +815,8 @@ impl Default for OfloConfig {
             training: TrainingSelectionConfig::default(),
             routing: RoutingConfig::default(),
             cluster: crate::cluster::models::ClusterConfig::default(),
+            army: crate::army::ArmyConfig::default(),
+            tiered_offload: crate::tiered_offload::TieredOffloadConfig::default(),
             ollama_models_dir: String::new(),
             training_dir: String::new(),
             updated_utc: Utc::now(),
@@ -1614,6 +1665,18 @@ pub struct TrainingStatus {
     pub max_consecutive_rejections: i32,
     #[serde(default)]
     pub loop_health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_eval_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_adapter_version: Option<String>,
+    #[serde(default)]
+    pub rollback_count: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub restart_count: u32,
     #[serde(default)]
     pub active_model_digest: String,
     #[serde(default)]
@@ -1644,15 +1707,15 @@ pub struct TrainingStatus {
     pub fresh_session: bool,
     #[serde(default)]
     pub parallelism_mode: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_error: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_solo_reason: Option<String>,
     #[serde(default)]
     pub fresh_testing_loss: Option<f64>,
     #[serde(default)]
     pub micro_testing_loss: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testing_loss_categories: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub fit_timeline: Vec<serde_json::Value>,
@@ -1758,6 +1821,12 @@ impl Default for TrainingStatus {
             consecutive_rejections: 0,
             max_consecutive_rejections: 3,
             loop_health: String::new(),
+            pause_reason: None,
+            best_eval_loss: None,
+            best_adapter_version: None,
+            rollback_count: 0,
+            consecutive_failures: 0,
+            restart_count: 0,
             active_model_digest: String::new(),
             fit: None,
             method: String::new(),
@@ -2007,21 +2076,21 @@ pub struct ServerModeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<ReclaimedMetrics>,
     // Flat metrics fields emitted by PowerShell ServerMode.Core.psm1 v2:
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_ram_used_mb: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_ram_used_mb: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_reclaimed_mb: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_delta_pct: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_vram_freed_mb: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes_trimmed_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services_suspended_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_power_plan: Option<String>,
     // V2.1 3-mode live hardware & safety telemetry
     #[serde(default)]

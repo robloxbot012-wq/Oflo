@@ -2,79 +2,105 @@
 
 Dispatch still flows through graphify.extract (the facade re-exports every
 moved name), so importing from graphify.extract keeps working unchanged.
-LANGUAGE_EXTRACTORS is the registry seed; wiring dispatch through it is a
-later, separate step. See MIGRATION.md for how to port another language.
+LANGUAGE_EXTRACTORS is a lazy Mapping resolved on first lookup via
+importlib.import_module so importing graphify.extractors (or any submodule
+such as graphify.extractors.base) never eagerly loads all language modules.
+See MIGRATION.md for how to port another language.
 """
 from __future__ import annotations
 
+import importlib
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Callable
 
-from graphify.extractors.apex import extract_apex
-from graphify.extractors.bash import extract_bash
-from graphify.extractors.blade import extract_blade
-from graphify.extractors.cobol import extract_cobol
-from graphify.extractors.commonlisp import extract_commonlisp
-from graphify.extractors.dart import extract_dart
-from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm
-from graphify.extractors.elixir import extract_elixir
-from graphify.extractors.erlang import extract_erlang
-from graphify.extractors.fortran import extract_fortran
-from graphify.extractors.go import extract_go
-from graphify.extractors.json_config import extract_json
-from graphify.extractors.liquid import extract_liquid
-from graphify.extractors.shopify_theme_json import extract_shopify_theme_json
-from graphify.extractors.julia import extract_julia
-from graphify.extractors.markdown import extract_markdown
-from graphify.extractors.objc import extract_objc
-from graphify.extractors.pascal import extract_pascal
-from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form
-from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest
-from graphify.extractors.r import extract_r
-from graphify.extractors.razor import extract_razor
-from graphify.extractors.rust import extract_rust
-from graphify.extractors.sln import extract_sln
-from graphify.extractors.solidity import extract_solidity
-from graphify.extractors.sql import extract_sql
-from graphify.extractors.terraform import extract_terraform
-from graphify.extractors.verilog import extract_verilog
-from graphify.extractors.vbnet import extract_vbnet
-from graphify.extractors.zig import extract_zig
-
-LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
-    "apex": extract_apex,
-    "bash": extract_bash,
-    "blade": extract_blade,
-    "cobol": extract_cobol,
-    "liquid": extract_liquid,
-    "shopify_theme_json": extract_shopify_theme_json,
-    "commonlisp": extract_commonlisp,
-    "dart": extract_dart,
-    "delphi_form": extract_delphi_form,
-    "dm": extract_dm,
-    "dmf": extract_dmf,
-    "dmi": extract_dmi,
-    "dmm": extract_dmm,
-    "elixir": extract_elixir,
-    "erlang": extract_erlang,
-    "fortran": extract_fortran,
-    "go": extract_go,
-    "json": extract_json,
-    "julia": extract_julia,
-    "lazarus_form": extract_lazarus_form,
-    "markdown": extract_markdown,
-    "objc": extract_objc,
-    "pascal": extract_pascal,
-    "powershell": extract_powershell,
-    "powershell_manifest": extract_powershell_manifest,
-    "r": extract_r,
-    "razor": extract_razor,
-    "rust": extract_rust,
-    "sln": extract_sln,
-    "solidity": extract_solidity,
-    "sql": extract_sql,
-    "terraform": extract_terraform,
-    "verilog": extract_verilog,
-    "vbnet": extract_vbnet,
-    "zig": extract_zig,
+_EXTRACTOR_SPECS: dict[str, tuple[str, str]] = {
+    "apex": ("graphify.extractors.apex", "extract_apex"),
+    "bash": ("graphify.extractors.bash", "extract_bash"),
+    "blade": ("graphify.extractors.blade", "extract_blade"),
+    "cobol": ("graphify.extractors.cobol", "extract_cobol"),
+    "liquid": ("graphify.extractors.liquid", "extract_liquid"),
+    "shopify_theme_json": ("graphify.extractors.shopify_theme_json", "extract_shopify_theme_json"),
+    "commonlisp": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    "dart": ("graphify.extractors.dart", "extract_dart"),
+    "delphi_form": ("graphify.extractors.pascal_forms", "extract_delphi_form"),
+    "dm": ("graphify.extractors.dm", "extract_dm"),
+    "dmf": ("graphify.extractors.dm", "extract_dmf"),
+    "dmi": ("graphify.extractors.dm", "extract_dmi"),
+    "dmm": ("graphify.extractors.dm", "extract_dmm"),
+    "elixir": ("graphify.extractors.elixir", "extract_elixir"),
+    "erlang": ("graphify.extractors.erlang", "extract_erlang"),
+    "fortran": ("graphify.extractors.fortran", "extract_fortran"),
+    "go": ("graphify.extractors.go", "extract_go"),
+    "json": ("graphify.extractors.json_config", "extract_json"),
+    "julia": ("graphify.extractors.julia", "extract_julia"),
+    "lazarus_form": ("graphify.extractors.pascal_forms", "extract_lazarus_form"),
+    "markdown": ("graphify.extractors.markdown", "extract_markdown"),
+    "objc": ("graphify.extractors.objc", "extract_objc"),
+    "pascal": ("graphify.extractors.pascal", "extract_pascal"),
+    "powershell": ("graphify.extractors.powershell", "extract_powershell"),
+    "powershell_manifest": ("graphify.extractors.powershell", "extract_powershell_manifest"),
+    "r": ("graphify.extractors.r", "extract_r"),
+    "razor": ("graphify.extractors.razor", "extract_razor"),
+    "rust": ("graphify.extractors.rust", "extract_rust"),
+    "sln": ("graphify.extractors.sln", "extract_sln"),
+    "solidity": ("graphify.extractors.solidity", "extract_solidity"),
+    "sql": ("graphify.extractors.sql", "extract_sql"),
+    "terraform": ("graphify.extractors.terraform", "extract_terraform"),
+    "verilog": ("graphify.extractors.verilog", "extract_verilog"),
+    "vbnet": ("graphify.extractors.vbnet", "extract_vbnet"),
+    "zig": ("graphify.extractors.zig", "extract_zig"),
 }
+
+_ATTR_SPECS: dict[str, tuple[str, str]] = {
+    attr: (mod_path, attr) for mod_path, attr in _EXTRACTOR_SPECS.values()
+}
+
+
+class _LazyExtractorRegistry(Mapping[str, Callable[[Path], dict]]):
+    """Lazy Mapping resolving each language's extractor on first access and caching it."""
+
+    __slots__ = ("_specs", "_cache")
+
+    def __init__(self, specs: dict[str, tuple[str, str]]) -> None:
+        self._specs = specs
+        self._cache: dict[str, Callable[[Path], dict]] = {}
+
+    def __getitem__(self, key: str) -> Callable[[Path], dict]:
+        fn = self._cache.get(key)
+        if fn is None:
+            mod_path, attr = self._specs[key]
+            fn = getattr(importlib.import_module(mod_path), attr)
+            self._cache[key] = fn
+        return fn
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._specs
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._specs)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def __repr__(self) -> str:
+        return f"_LazyExtractorRegistry({list(self._specs)!r})"
+
+
+LANGUAGE_EXTRACTORS: Mapping[str, Callable[[Path], dict]] = _LazyExtractorRegistry(
+    _EXTRACTOR_SPECS
+)
+
+
+def __getattr__(name: str):
+    spec = _ATTR_SPECS.get(name)
+    if spec is not None:
+        mod_path, attr = spec
+        obj = getattr(importlib.import_module(mod_path), attr)
+        globals()[name] = obj
+        return obj
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_ATTR_SPECS))

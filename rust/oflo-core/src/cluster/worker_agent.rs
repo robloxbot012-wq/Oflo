@@ -1,9 +1,10 @@
 use crate::cluster::container_train::{
     build_container_launch_spec, detect_local_hardware, discover_ranked_physical_nics,
-    probe_docker_runtime, resolve_native_python_exe, resolve_training_cluster_dir,
-    write_private_token_env_file, ContainerLaunchRequest, ContainerLaunchRole,
-    ContainerProcessLauncher, ContainerRuntimeMode, InferenceDrainHooks, InferenceDrainResult,
-    LiveContainerProcessLauncher, LiveInferenceDrainHooks, DEFAULT_TELEMETRY_PORT,
+    probe_docker_runtime, resolve_effective_hf_cache_dir, resolve_native_python_exe,
+    resolve_training_cluster_dir, write_private_token_env_file, ContainerLaunchRequest, ContainerLaunchRole,
+    ContainerProcessLauncher, ContainerRuntimeMode, ContainerTrainLaunchConfig,
+    InferenceDrainHooks, InferenceDrainResult, LiveContainerProcessLauncher,
+    LiveInferenceDrainHooks, DEFAULT_TELEMETRY_PORT,
 };
 use crate::cluster::halda::rank_drives_fastest_first;
 use crate::cluster::lease::resolve_lease_ttl_for_link;
@@ -311,12 +312,79 @@ pub fn set_training_keep_awake(active: bool) {
 #[cfg(not(windows))]
 pub fn set_training_keep_awake(_active: bool) {}
 
-/// Multi-NIC Coordinator endpoint pool providing seamless failover across Ethernet + Wi-Fi LAN.
+/// Ranks a Coordinator HTTP endpoint URL so faster physical connectivity always comes first:
+/// Direct Ethernet (`192.168.137.0/24` / `169.254.0.0/16`) > Wired Switch Ethernet subnet >
+/// generic private LAN / Wi-Fi > loopback.
+fn rank_coordinator_endpoint_url(url: &str, local_ifaces: &[lan_policy::ClusterLanInterface]) -> (u8, u64) {
+    let Some(ip) = parse_endpoint_ip(url) else {
+        return (0, 0);
+    };
+    if lan_policy::is_loopback(ip) {
+        return (0, 0);
+    }
+    if let IpAddr::V4(v4) = lan_policy::normalize_ip(ip) {
+        let tb = v4.octets();
+        let mut best_match: Option<(u8, u64)> = None;
+        for cand in local_ifaces {
+            let ab = cand.iface.address.octets();
+            let same_24 = ab[0] == tb[0] && ab[1] == tb[1] && ab[2] == tb[2];
+            let same_16 = ab[0] == tb[0] && ab[1] == tb[1];
+            if same_24 || (cand.is_link_local && same_16) {
+                let tier = if lan_policy::is_physical_wired_direct_ethernet_ip(
+                    IpAddr::V4(cand.iface.address),
+                    cand.iface.link_class,
+                ) {
+                    4
+                } else if cand.iface.link_class == LinkClass::WiredEthernet {
+                    3
+                } else {
+                    1
+                };
+                let score = (tier, cand.iface.link_speed_mbps);
+                if best_match.is_none_or(|b| score > b) {
+                    best_match = Some(score);
+                }
+            }
+        }
+        if let Some(m) = best_match {
+            return m;
+        }
+    }
+    if lan_policy::is_rfc3927_link_local(ip) || lan_policy::is_ics_direct_ethernet(ip) {
+        return (4, 0);
+    }
+    (1, 0)
+}
+
+fn sort_coordinator_endpoints_fastest_first(list: &mut Vec<String>) {
+    if list.len() <= 1 {
+        return;
+    }
+    let local_ifaces = lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, None);
+    let indexed: Vec<(usize, (u8, u64), String)> = list
+        .drain(..)
+        .enumerate()
+        .map(|(i, u)| {
+            let rank = rank_coordinator_endpoint_url(&u, &local_ifaces);
+            (i, rank, u)
+        })
+        .collect();
+    let mut sorted = indexed;
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.extend(sorted.into_iter().map(|(_, _, u)| u));
+}
+
+/// Multi-NIC Coordinator endpoint pool providing fastest-first ordering (Direct Ethernet >
+/// Wired Switch Ethernet > Wi-Fi), seamless failover on transport error, and periodic
+/// automatic failback/upgrade to faster Ethernet links when they become reachable again.
 #[derive(Debug)]
 pub struct CoordinatorEndpointPool {
     endpoints: Mutex<Vec<String>>,
     active_idx: AtomicUsize,
+    last_upgrade_probe: Mutex<Option<Instant>>,
 }
+
+const FASTER_LINK_UPGRADE_PROBE_INTERVAL_SEC: u64 = 15;
 
 impl CoordinatorEndpointPool {
     pub fn new(primary: String, backups: Vec<String>) -> Self {
@@ -331,9 +399,11 @@ impl CoordinatorEndpointPool {
                 list.push(norm);
             }
         }
+        sort_coordinator_endpoints_fastest_first(&mut list);
         Self {
             endpoints: Mutex::new(list),
             active_idx: AtomicUsize::new(0),
+            last_upgrade_probe: Mutex::new(None),
         }
     }
 
@@ -346,6 +416,15 @@ impl CoordinatorEndpointPool {
         list[idx].clone()
     }
 
+    pub fn active_index(&self) -> usize {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            0
+        } else {
+            self.active_idx.load(Ordering::Relaxed) % list.len()
+        }
+    }
+
     pub fn rotate_next(&self) -> String {
         let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         if list.is_empty() {
@@ -353,6 +432,66 @@ impl CoordinatorEndpointPool {
         }
         let next = (self.active_idx.fetch_add(1, Ordering::Relaxed) + 1) % list.len();
         list[next].clone()
+    }
+
+    /// Returns higher-priority (faster) endpoints ahead of the currently active backup link
+    /// when the periodic upgrade probe interval has elapsed.
+    pub fn take_faster_upgrade_candidates(&self) -> Vec<(usize, String)> {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.len() <= 1 {
+            return Vec::new();
+        }
+        let active = self.active_idx.load(Ordering::Relaxed) % list.len();
+        if active == 0 {
+            return Vec::new();
+        }
+        let mut last = self.last_upgrade_probe.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(FASTER_LINK_UPGRADE_PROBE_INTERVAL_SEC));
+        if !due {
+            return Vec::new();
+        }
+        *last = Some(Instant::now());
+        list.iter()
+            .enumerate()
+            .take(active)
+            .map(|(i, u)| (i, u.clone()))
+            .collect()
+    }
+
+    pub fn promote_to(&self, idx: usize) -> String {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return String::new();
+        }
+        let clamped = idx.min(list.len() - 1);
+        self.active_idx.store(clamped, Ordering::SeqCst);
+        list[clamped].clone()
+    }
+
+    pub fn merge_endpoints(&self, extra_urls: &[String]) {
+        let mut list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let current_url = if list.is_empty() {
+            None
+        } else {
+            let idx = self.active_idx.load(Ordering::Relaxed) % list.len();
+            Some(list[idx].clone())
+        };
+        let mut changed = false;
+        for raw in extra_urls {
+            let norm = raw.trim().trim_end_matches('/').to_string();
+            if !norm.is_empty() && !list.contains(&norm) {
+                list.push(norm);
+                changed = true;
+            }
+        }
+        if changed {
+            sort_coordinator_endpoints_fastest_first(&mut list);
+            if let Some(cur) = current_url {
+                if let Some(pos) = list.iter().position(|u| u == &cur) {
+                    self.active_idx.store(pos, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     pub fn retarget(&self, primary: String, backups: Vec<String>) {
@@ -367,8 +506,10 @@ impl CoordinatorEndpointPool {
                 list.push(norm);
             }
         }
+        sort_coordinator_endpoints_fastest_first(&mut list);
         *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = list;
         self.active_idx.store(0, Ordering::SeqCst);
+        *self.last_upgrade_probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn len(&self) -> usize {
@@ -593,9 +734,11 @@ const VENV_PROBE_CACHE_TTL_SEC: u64 = 300;
 const VENV_PROBE_RETRY_TTL_SEC: u64 = 30;
 // Runs strictly off-heartbeat on spawn_blocking, so allow full cold Windows torch+unsloth import.
 const PYTHON_PROBE_TIMEOUT_SEC: u64 = 90;
-const PYTHON_CRASH_BACKOFF_SEC: u64 = 15;
 const PYTHON_QUICK_CRASH_SEC: u64 = 30;
-const RPC_MISSING_BACKOFF_SEC: u64 = 30;
+const WORKLOAD_BACKOFF_BASE_SEC: u64 = 2;
+const WORKLOAD_BACKOFF_CAP_SEC: u64 = 30;
+const WORKLOAD_CIRCUIT_CRASH_THRESHOLD: u32 = 5;
+const WORKLOAD_CIRCUIT_PAUSE_SEC: u64 = 120;
 const WORKER_TRAIN_LOG_FILE: &str = "worker-train.log";
 const WORKER_CONTAINER_TRAIN_LOG_FILE: &str = "worker-container-train.log";
 const WORKER_RPC_LOG_FILE: &str = "worker-rpc.log";
@@ -1597,22 +1740,102 @@ pub struct WorkerRuntimeSnapshot {
 
 pub type WorkerAgentSnapshot = WorkerRuntimeSnapshot;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkloadRetryKind {
+    Rpc,
+    Slot,
+    Draft,
+    Python,
+    Container,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkloadRetryTimer {
+    consecutive_failures: u32,
+    retry_not_before: Option<Instant>,
+    circuit_paused_until: Option<Instant>,
+}
+
+impl WorkloadRetryTimer {
+    fn is_throttled(&self, now: Instant) -> bool {
+        self.circuit_paused_until.is_some_and(|until| now < until)
+            || self.retry_not_before.is_some_and(|until| now < until)
+    }
+
+    /// Bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap) plus a circuit pause
+    /// after `WORKLOAD_CIRCUIT_CRASH_THRESHOLD` consecutive failures.
+    fn record_failure(&mut self, now: Instant) -> (Duration, bool) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= WORKLOAD_CIRCUIT_CRASH_THRESHOLD {
+            let pause = Duration::from_secs(WORKLOAD_CIRCUIT_PAUSE_SEC);
+            self.circuit_paused_until = Some(now + pause);
+            self.retry_not_before = Some(now + pause);
+            (pause, true)
+        } else {
+            let shift = self.consecutive_failures.saturating_sub(1).min(4);
+            let secs = (WORKLOAD_BACKOFF_BASE_SEC << shift).min(WORKLOAD_BACKOFF_CAP_SEC);
+            let delay = Duration::from_secs(secs);
+            self.retry_not_before = Some(now + delay);
+            (delay, false)
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_not_before = None;
+        self.circuit_paused_until = None;
+    }
+}
+
 #[derive(Default)]
 struct ActiveWorkerHandles {
     slot_guard: Option<SlotGuardHandle>,
     rpc_guard: Option<RpcGuardHandle>,
     rpc_child: Option<ZeroZombieChildGuard>,
-    rpc_retry_not_before: Option<Instant>,
-    slot_retry_not_before: Option<Instant>,
+    rpc_retry: WorkloadRetryTimer,
+    slot_retry: WorkloadRetryTimer,
+    draft_retry: WorkloadRetryTimer,
     python_child: Option<ZeroZombieChildGuard>,
     python_started_at: Option<Instant>,
-    python_retry_not_before: Option<Instant>,
+    python_retry: WorkloadRetryTimer,
     container_child: Option<ZeroZombieChildGuard>,
     container_name: Option<String>,
     container_token_file: Option<PathBuf>,
     container_started_at: Option<Instant>,
-    container_retry_not_before: Option<Instant>,
+    container_retry: WorkloadRetryTimer,
+    last_container_run_key: Option<(String, u32)>,
     venv_bootstrap_child: Option<ZeroZombieChildGuard>,
+}
+
+impl ActiveWorkerHandles {
+    fn retry_timer_mut(&mut self, kind: WorkloadRetryKind) -> &mut WorkloadRetryTimer {
+        match kind {
+            WorkloadRetryKind::Rpc => &mut self.rpc_retry,
+            WorkloadRetryKind::Slot => &mut self.slot_retry,
+            WorkloadRetryKind::Draft => &mut self.draft_retry,
+            WorkloadRetryKind::Python => &mut self.python_retry,
+            WorkloadRetryKind::Container => &mut self.container_retry,
+        }
+    }
+
+    fn clear_other_retry_timers(&mut self, keep: Option<WorkloadRetryKind>) {
+        if keep != Some(WorkloadRetryKind::Rpc) {
+            self.rpc_retry.reset();
+        }
+        if keep != Some(WorkloadRetryKind::Slot) {
+            self.slot_retry.reset();
+        }
+        if keep != Some(WorkloadRetryKind::Draft) {
+            self.draft_retry.reset();
+        }
+        if keep != Some(WorkloadRetryKind::Python) {
+            self.python_retry.reset();
+        }
+        if keep != Some(WorkloadRetryKind::Container) {
+            self.container_retry.reset();
+            self.last_container_run_key = None;
+        }
+    }
 }
 
 type SnapshotCallback = Arc<dyn Fn(WorkerAgentSnapshot) + Send + Sync>;
@@ -2198,11 +2421,13 @@ impl WorkerAgent {
             }
         };
         let Some(llama_exe) = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir) else {
+            self.handles.lock().await.draft_retry.record_failure(Instant::now());
             self.set_phase_if_changed(WorkerPhase::Ready, Some(LLAMA_MISSING_WAIT_MSG.to_string()));
             return false;
         };
         let model_path = PathBuf::from(draft_model_path);
         if !model_path.is_file() {
+            self.handles.lock().await.draft_retry.record_failure(Instant::now());
             self.set_phase(
                 WorkerPhase::Ready,
                 Some(format!("Draft GGUF not found locally at '{draft_model_path}'")),
@@ -2252,6 +2477,7 @@ impl WorkerAgent {
         let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
             Err(e) => {
+                self.handles.lock().await.draft_retry.record_failure(Instant::now());
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Failed spawning draft llama-server: {e}")),
@@ -2261,6 +2487,7 @@ impl WorkerAgent {
         };
         tokio::time::sleep(Duration::from_millis(350)).await;
         if !child.is_alive() {
+            self.handles.lock().await.draft_retry.record_failure(Instant::now());
             let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
             self.set_phase(
                 WorkerPhase::Error,
@@ -2277,6 +2504,7 @@ impl WorkerAgent {
         let load_deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < load_deadline {
             if !child.is_alive() {
+                self.handles.lock().await.draft_retry.record_failure(Instant::now());
                 let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
                 self.set_phase(
                     WorkerPhase::Error,
@@ -2327,6 +2555,7 @@ impl WorkerAgent {
             Err(e) => {
                 let mut c = child;
                 c.terminate_now();
+                self.handles.lock().await.draft_retry.record_failure(Instant::now());
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Failed starting draft slot_guard :{draft_port}: {e}")),
@@ -2338,7 +2567,7 @@ impl WorkerAgent {
             let mut h = self.handles.lock().await;
             h.rpc_child = Some(child);
             h.slot_guard = Some(sg);
-            h.slot_retry_not_before = None;
+            h.draft_retry.reset();
         }
         self.set_phase(WorkerPhase::SlotServing, None);
         true
@@ -2431,8 +2660,7 @@ impl WorkerAgent {
                             .take()
                             .map(|t| t.elapsed())
                             .unwrap_or_default();
-                        h.python_retry_not_before =
-                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        h.python_retry.record_failure(Instant::now());
                         let log_path = self.workspace_root.join("logs").join(WORKER_TRAIN_LOG_FILE);
                         let tail = read_log_tail(&log_path, 10);
                         if log_indicates_error(&tail)
@@ -2458,6 +2686,7 @@ impl WorkerAgent {
             ExitOutcome::NotRunning => false,
             ExitOutcome::Crashed(tail_snippet) => {
                 *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                set_training_keep_awake(false);
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Worker exited: {tail_snippet}")),
@@ -2466,6 +2695,7 @@ impl WorkerAgent {
             }
             ExitOutcome::ExitedCleanly => {
                 *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                set_training_keep_awake(false);
                 self.set_phase(WorkerPhase::Ready, None);
                 false
             }
@@ -2508,8 +2738,7 @@ impl WorkerAgent {
                             .take()
                             .map(|t| t.elapsed())
                             .unwrap_or_default();
-                        h.container_retry_not_before =
-                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        h.container_retry.record_failure(Instant::now());
                         let log_path = self
                             .workspace_root
                             .join("logs")
@@ -2551,6 +2780,7 @@ impl WorkerAgent {
                     .active_work_unit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                set_training_keep_awake(false);
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Container training worker crashed: {tail_snippet}")),
@@ -2562,6 +2792,7 @@ impl WorkerAgent {
                     .active_work_unit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                set_training_keep_awake(false);
                 self.set_phase(WorkerPhase::Ready, None);
                 false
             }
@@ -2705,76 +2936,41 @@ impl WorkerAgent {
             }
         }
 
-        let target_is_container_train =
-            matches!(directive.work_unit, WorkUnitSpec::ContainerTrainWorker { .. });
-        if target_is_container_train {
-            let backoff_active = self
-                .handles
-                .lock()
-                .await
-                .container_retry_not_before
-                .is_some_and(|until| Instant::now() < until);
-            if backoff_active {
-                return;
-            }
-        } else {
-            self.handles.lock().await.container_retry_not_before = None;
-        }
-
-        let target_is_training = matches!(
-            directive.work_unit,
+        let target_retry_kind = match &directive.work_unit {
+            WorkUnitSpec::RpcBackbone { .. } => Some(WorkloadRetryKind::Rpc),
+            WorkUnitSpec::SlotWorker { .. } => Some(WorkloadRetryKind::Slot),
+            WorkUnitSpec::DraftHelper { .. } => Some(WorkloadRetryKind::Draft),
             WorkUnitSpec::TrainShard { .. }
-                | WorkUnitSpec::TrainPipelineStage { .. }
-                | WorkUnitSpec::TrainEvalOffload { .. }
-        );
-        if target_is_training {
-            let backoff_active = self
-                .handles
-                .lock()
-                .await
-                .python_retry_not_before
-                .is_some_and(|until| Instant::now() < until);
-            if backoff_active {
-                return;
+            | WorkUnitSpec::TrainPipelineStage { .. }
+            | WorkUnitSpec::TrainEvalOffload { .. } => Some(WorkloadRetryKind::Python),
+            WorkUnitSpec::ContainerTrainWorker { .. } => Some(WorkloadRetryKind::Container),
+            WorkUnitSpec::Standby => None,
+        };
+        {
+            let mut h = self.handles.lock().await;
+            h.clear_other_retry_timers(target_retry_kind);
+            if let WorkUnitSpec::ContainerTrainWorker {
+                ref run_id,
+                restart_epoch,
+                ..
+            } = directive.work_unit
+            {
+                let incoming_key = (run_id.clone(), restart_epoch);
+                if h.last_container_run_key.as_ref() != Some(&incoming_key) {
+                    // New run_id or coordinator-incremented restart_epoch bypasses local crash backoff
+                    // so paired workers rejoin immediately when the coordinator crash-restarts!
+                    h.container_retry.reset();
+                    h.last_container_run_key = Some(incoming_key);
+                }
             }
-        } else {
-            self.handles.lock().await.python_retry_not_before = None;
+            if let Some(kind) = target_retry_kind {
+                if h.retry_timer_mut(kind).is_throttled(Instant::now()) {
+                    return;
+                }
+            }
         }
 
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match &directive.work_unit {
-            WorkUnitSpec::RpcBackbone { .. } => {
-                let backoff_active = self
-                    .handles
-                    .lock()
-                    .await
-                    .rpc_retry_not_before
-                    .is_some_and(|until| Instant::now() < until);
-                if backoff_active
-                    && resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir).is_none()
-                {
-                    return;
-                }
-            }
-            WorkUnitSpec::SlotWorker { .. } => {
-                let backoff_active = self
-                    .handles
-                    .lock()
-                    .await
-                    .slot_retry_not_before
-                    .is_some_and(|until| Instant::now() < until);
-                if backoff_active
-                    && resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir).is_none()
-                {
-                    return;
-                }
-            }
-            _ => {
-                let mut h = self.handles.lock().await;
-                h.rpc_retry_not_before = None;
-                h.slot_retry_not_before = None;
-            }
-        }
 
         if !matches!(current, WorkUnitSpec::Standby) {
             self.set_phase(WorkerPhase::Draining, None);
@@ -2803,6 +2999,7 @@ impl WorkerAgent {
                 .await
             }
             WorkUnitSpec::SlotWorker {
+                model_tag,
                 model_digest,
                 slot_guard_port,
                 local_llama_port,
@@ -2811,10 +3008,12 @@ impl WorkerAgent {
                 gpu_layers,
                 coordinator_ip,
                 kv_cache_type,
+                engine_kind,
                 ..
             } => {
                 self.start_slot_worker_unit(
                     &cfg,
+                    model_tag,
                     model_digest,
                     *slot_guard_port,
                     *local_llama_port,
@@ -2823,6 +3022,7 @@ impl WorkerAgent {
                     *gpu_layers,
                     coordinator_ip,
                     kv_cache_type,
+                    *engine_kind,
                     ttl,
                 )
                 .await
@@ -2854,9 +3054,11 @@ impl WorkerAgent {
             WorkUnitSpec::ContainerTrainWorker {
                 run_id,
                 coordinator_host,
+                coordinator_backup_hosts,
                 control_port,
                 tensor_port,
                 expected_nodes,
+                model_id,
                 workload,
                 trainer_backend,
                 parallelism_mode,
@@ -2865,14 +3067,40 @@ impl WorkerAgent {
                 runtime_mode,
                 advertise_ip,
                 drain_inference_before_launch,
+                continuous,
+                steps_per_round,
+                max_rounds,
+                max_consecutive_restarts,
+                restart_backoff_base_ms,
+                restart_backoff_max_ms,
+                rollback_eval_tolerance,
+                restart_epoch,
             } => {
+                let loop_config = ContainerTrainLaunchConfig {
+                    continuous: *continuous,
+                    steps_per_round: (*steps_per_round).max(1),
+                    max_rounds: *max_rounds,
+                    max_consecutive_restarts: (*max_consecutive_restarts).max(1),
+                    restart_backoff_base_ms: (*restart_backoff_base_ms).max(50),
+                    restart_backoff_max_ms: (*restart_backoff_max_ms)
+                        .max((*restart_backoff_base_ms).max(50)),
+                    rollback_eval_tolerance: *rollback_eval_tolerance,
+                    eval_every_rounds: 1,
+                    resume_path: None,
+                    pause_file: None,
+                    stop_file: None,
+                    schedule_start: None,
+                    schedule_end: None,
+                };
                 self.start_container_worker_unit(
                     &cfg,
                     run_id,
                     coordinator_host,
+                    coordinator_backup_hosts,
                     *control_port,
                     *tensor_port,
                     *expected_nodes,
+                    model_id.as_deref(),
                     workload,
                     trainer_backend,
                     parallelism_mode,
@@ -2881,6 +3109,8 @@ impl WorkerAgent {
                     runtime_mode.as_deref(),
                     advertise_ip.as_deref(),
                     *drain_inference_before_launch,
+                    loop_config,
+                    *restart_epoch,
                 )
                 .await
             }
@@ -2902,8 +3132,7 @@ impl WorkerAgent {
             Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
         };
         let Some(rpc_exe) = resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir) else {
-            self.handles.lock().await.rpc_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.handles.lock().await.rpc_retry.record_failure(Instant::now());
             self.set_phase_if_changed(
                 WorkerPhase::Ready,
                 Some(RPC_MISSING_WAIT_MSG.to_string()),
@@ -2931,8 +3160,7 @@ impl WorkerAgent {
         let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
             Err(e) => {
-                self.handles.lock().await.rpc_retry_not_before =
-                    Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+                self.handles.lock().await.rpc_retry.record_failure(Instant::now());
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning rpc-server: {e}")));
                 return false;
             }
@@ -2940,8 +3168,7 @@ impl WorkerAgent {
         // Brief health verify so an immediately crashing rpc-server never enters a 0ms wake spin-loop.
         tokio::time::sleep(Duration::from_millis(120)).await;
         if !child.is_alive() {
-            self.handles.lock().await.rpc_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.handles.lock().await.rpc_retry.record_failure(Instant::now());
             self.set_phase(
                 WorkerPhase::Error,
                 Some("rpc-server exited immediately after launch (check worker-rpc.log)".to_string()),
@@ -2963,6 +3190,7 @@ impl WorkerAgent {
             Ok(g) => g,
             Err(e) => {
                 let mut c = child; c.terminate_now();
+                self.handles.lock().await.rpc_retry.record_failure(Instant::now());
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed starting rpc_guard :{rpc_guard_port}: {e}")));
                 return false;
             }
@@ -2971,7 +3199,7 @@ impl WorkerAgent {
             let mut h = self.handles.lock().await;
             h.rpc_child = Some(child);
             h.rpc_guard = Some(rg);
-            h.rpc_retry_not_before = None;
+            h.rpc_retry.reset();
         }
         self.set_phase(WorkerPhase::RpcServing, None);
         // Immediately notify coordinator so it does not wait a full 3s heartbeat interval to see RpcServing!
@@ -2980,18 +3208,19 @@ impl WorkerAgent {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn start_slot_worker_unit(
-        &self, cfg: &WorkerAgentConfig, model_digest: &str, slot_guard_port: u16,
+        &self, cfg: &WorkerAgentConfig, _model_tag: &str, model_digest: &str, slot_guard_port: u16,
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
-        coordinator_ip: &str, kv_cache_type: &str, ttl: Duration,
+        coordinator_ip: &str, kv_cache_type: &str, _engine_kind: crate::models::EngineKind,
+        ttl: Duration,
     ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
             Ok(ip) => ip,
             Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
         };
         let Some(llama_exe) = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir) else {
-            self.handles.lock().await.slot_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.handles.lock().await.slot_retry.record_failure(Instant::now());
             self.set_phase_if_changed(
                 WorkerPhase::Ready,
                 Some(LLAMA_MISSING_WAIT_MSG.to_string()),
@@ -3088,8 +3317,7 @@ impl WorkerAgent {
         let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
             Err(e) => {
-                self.handles.lock().await.slot_retry_not_before =
-                    Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+                self.handles.lock().await.slot_retry.record_failure(Instant::now());
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}")));
                 return false;
             }
@@ -3097,8 +3325,7 @@ impl WorkerAgent {
         // Catch immediate launch/load crashes (missing DLL, invalid filename, OOM) before advertising SlotServing.
         tokio::time::sleep(Duration::from_millis(350)).await;
         if !child.is_alive() {
-            self.handles.lock().await.slot_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.handles.lock().await.slot_retry.record_failure(Instant::now());
             self.set_phase(
                 WorkerPhase::Error,
                 Some("Worker llama-server exited immediately after launch (check worker-slot.log)".to_string()),
@@ -3121,7 +3348,7 @@ impl WorkerAgent {
                 sg.attach_child(child);
                 let mut h = self.handles.lock().await;
                 h.slot_guard = Some(sg);
-                h.slot_retry_not_before = None;
+                h.slot_retry.reset();
                 drop(h);
                 self.set_phase(WorkerPhase::SlotServing, None);
                 self.wake_notify.notify_one();
@@ -3129,6 +3356,7 @@ impl WorkerAgent {
             }
             Err(e) => {
                 let mut c = child; c.terminate_now();
+                self.handles.lock().await.slot_retry.record_failure(Instant::now());
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed starting slot_guard :{slot_guard_port}: {e}")));
                 false
             }
@@ -3141,9 +3369,11 @@ impl WorkerAgent {
         cfg: &WorkerAgentConfig,
         run_id: &str,
         coordinator_host: &str,
+        coordinator_backup_hosts: &[String],
         control_port: u16,
         tensor_port: u16,
         expected_nodes: u32,
+        model_id: Option<&str>,
         workload: &str,
         trainer_backend: &str,
         parallelism_mode: &str,
@@ -3152,6 +3382,8 @@ impl WorkerAgent {
         runtime_mode_override: Option<&str>,
         advertise_ip_override: Option<&str>,
         drain_inference_before_launch: bool,
+        mut loop_config: ContainerTrainLaunchConfig,
+        restart_epoch: u32,
     ) -> bool {
         // 1. Pre-launch local inference drain (fixes t=0s VRAM poison on workers!).
         if drain_inference_before_launch {
@@ -3168,8 +3400,7 @@ impl WorkerAgent {
                     "Worker pre-flight inference drain failed before container launch: {}",
                     drain_res.error.unwrap_or_else(|| "unknown error".to_string())
                 );
-                self.handles.lock().await.container_retry_not_before =
-                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.handles.lock().await.container_retry.record_failure(Instant::now());
                 self.set_phase(WorkerPhase::Error, Some(err_msg));
                 return false;
             }
@@ -3190,8 +3421,7 @@ impl WorkerAgent {
                 .collect::<String>()
         ));
         if let Err(e) = write_private_token_env_file(&token_file, &effective_token) {
-            self.handles.lock().await.container_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+            self.handles.lock().await.container_retry.record_failure(Instant::now());
             self.set_phase(
                 WorkerPhase::Error,
                 Some(format!("Failed writing worker token env-file: {e}")),
@@ -3202,8 +3432,22 @@ impl WorkerAgent {
         // 3. Detect local hardware backend & runtime mode (Docker GPU passthrough vs native fallback).
         let hw = detect_local_hardware();
         let docker_probe = probe_docker_runtime(hw.primary_backend, true, false);
+        let docker_available = docker_probe.docker_cli_found && docker_probe.daemon_reachable;
         let runtime_mode = runtime_mode_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(ContainerRuntimeMode::parse_loose)
+            .map(|m| match m {
+                ContainerRuntimeMode::DockerHost
+                    if !docker_available || !cfg!(target_os = "linux") =>
+                {
+                    docker_probe.recommended_mode
+                }
+                ContainerRuntimeMode::DockerNat if !docker_available => {
+                    ContainerRuntimeMode::Native
+                }
+                other => other,
+            })
             .unwrap_or(docker_probe.recommended_mode);
         let advertise_ip = advertise_ip_override
             .map(str::trim)
@@ -3217,23 +3461,52 @@ impl WorkerAgent {
             })
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
-        let hf_cache_dir = self.workspace_root.join("hf-cache");
+        let hf_cache_dir = resolve_effective_hf_cache_dir(&self.workspace_root.join("hf-cache"));
         let output_dir = self.workspace_root.join("container-train-output");
         let _ = fs::create_dir_all(&hf_cache_dir);
         let _ = fs::create_dir_all(&output_dir);
 
-        let coord_clean = coordinator_host.trim();
-        let coordinator_endpoint = if coord_clean.contains(':') {
-            coord_clean.to_string()
-        } else {
-            format!("{coord_clean}:{control_port}")
+        let format_ep = |raw: &str| -> String {
+            let clean = raw.trim();
+            if clean.contains(':') {
+                clean.to_string()
+            } else {
+                format!("{clean}:{control_port}")
+            }
         };
+        let mut all_coord_eps = vec![format_ep(coordinator_host)];
+        for b in coordinator_backup_hosts {
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                let ep = format_ep(trimmed);
+                if !all_coord_eps.contains(&ep) {
+                    all_coord_eps.push(ep);
+                }
+            }
+        }
+        let coordinator_endpoint = all_coord_eps.join(",");
 
+        if loop_config.continuous {
+            if loop_config.resume_path.is_none() {
+                loop_config.resume_path = Some(output_dir.join("checkpoints").join("latest"));
+            }
+            if loop_config.pause_file.is_none() {
+                loop_config.pause_file = Some(cfg.state_dir.join("pause-for-query.json"));
+            }
+            if loop_config.stop_file.is_none() {
+                loop_config.stop_file = Some(cfg.state_dir.join("stop-requested.flag"));
+            }
+        }
+        let inferred_repo_root = cfg
+            .bundle_source_dir
+            .as_deref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent());
         let req = ContainerLaunchRequest {
             run_id: run_id.to_string(),
             role: ContainerLaunchRole::Worker,
             node_id: cfg.node_id.clone(),
-            model_id: String::new(),
+            model_id: model_id.unwrap_or("").trim().to_string(),
             workload: workload.to_string(),
             trainer_backend: trainer_backend.to_string(),
             parallelism_mode: parallelism_mode.to_string(),
@@ -3260,10 +3533,9 @@ impl WorkerAgent {
             image_tag: image_tag_override
                 .map(String::from)
                 .unwrap_or_else(|| docker_probe.image_tag.clone()),
-            training_cluster_src_dir: resolve_training_cluster_dir(
-                cfg.bundle_source_dir.as_deref().and_then(|p| p.parent()).and_then(|p| p.parent()),
-            ),
-            native_python_exe: resolve_native_python_exe(None),
+            training_cluster_src_dir: resolve_training_cluster_dir(inferred_repo_root),
+            native_python_exe: resolve_native_python_exe(inferred_repo_root),
+            loop_config,
         };
         let spec = build_container_launch_spec(&req);
         let log_path = self
@@ -3277,6 +3549,11 @@ impl WorkerAgent {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        if let Some(ref cname) = spec.container_name {
+            let l = Arc::clone(&launcher);
+            let cn = cname.clone();
+            let _ = tokio::task::spawn_blocking(move || l.cleanup_container(&cn)).await;
+        }
         match launcher.launch(&spec, &log_path) {
             Ok(mut child_opt) => {
                 if let Some(ref mut child) = child_opt {
@@ -3288,8 +3565,7 @@ impl WorkerAgent {
                             launcher.cleanup_container(cname);
                         }
                         let _ = fs::remove_file(&token_file);
-                        self.handles.lock().await.container_retry_not_before =
-                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        self.handles.lock().await.container_retry.record_failure(Instant::now());
                         let msg = if tail.is_empty() {
                             format!(
                                 "Container training worker ({:?}) exited immediately after launch",
@@ -3308,7 +3584,8 @@ impl WorkerAgent {
                     h.container_name = spec.container_name.clone();
                     h.container_token_file = Some(token_file);
                     h.container_started_at = Some(Instant::now());
-                    h.container_retry_not_before = None;
+                    h.container_retry.reset();
+                    h.last_container_run_key = Some((run_id.to_string(), restart_epoch));
                 }
                 set_training_keep_awake(true);
                 self.set_phase(WorkerPhase::Training, None);
@@ -3317,8 +3594,7 @@ impl WorkerAgent {
             }
             Err(err) => {
                 let _ = fs::remove_file(&token_file);
-                self.handles.lock().await.container_retry_not_before =
-                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.handles.lock().await.container_retry.record_failure(Instant::now());
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Failed launching container training worker: {err}")),
@@ -3352,9 +3628,19 @@ impl WorkerAgent {
             return false;
         }
         let (py_opt, _, _) = self.async_venv_probe.get_cached();
-        let py_opt = py_opt.or_else(|| {
-            probe_worker_venv_with_extras(&self.workspace_root, cfg.bundle_source_dir.as_deref()).0
-        });
+        let py_opt = match py_opt {
+            Some(p) => Some(p),
+            None => {
+                let ws = self.workspace_root.clone();
+                let bdir = cfg.bundle_source_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    probe_worker_venv_with_extras(&ws, bdir.as_deref()).0
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        };
         let python_exe = match py_opt {
             Some(p) => p,
             None => {
@@ -3403,8 +3689,7 @@ impl WorkerAgent {
             &python_exe,
             &full_args,
         ) {
-            self.handles.lock().await.python_retry_not_before =
-                Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+            self.handles.lock().await.python_retry.record_failure(Instant::now());
             self.set_phase(
                 WorkerPhase::Error,
                 Some(format!("Failed preparing worker-train.log: {log_err}")),
@@ -3418,7 +3703,7 @@ impl WorkerAgent {
                     let mut h = self.handles.lock().await;
                     h.python_child = Some(child);
                     h.python_started_at = Some(Instant::now());
-                    h.python_retry_not_before = None;
+                    h.python_retry.reset();
                 }
                 set_training_keep_awake(true);
                 self.set_phase(
@@ -3436,8 +3721,7 @@ impl WorkerAgent {
                     WORKER_TRAIN_LOG_FILE,
                     &format!("Spawn error launching {runner_name}: {e}"),
                 );
-                self.handles.lock().await.python_retry_not_before =
-                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.handles.lock().await.python_retry.record_failure(Instant::now());
                 self.set_phase(
                     WorkerPhase::Error,
                     Some(format!("Failed launching {runner_name}: {e}")),
@@ -3521,7 +3805,7 @@ impl WorkerAgent {
                     cleanup_old_bundle_archives(&self.workspace_root, "training-bundle", &dest_tar);
                     *self.synced_bundle_version.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(manifest.version_sha256.trim().to_string());
-                    self.handles.lock().await.python_retry_not_before = None;
+                    self.handles.lock().await.python_retry.reset();
                     let still_standby = matches!(
                         *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
                         WorkUnitSpec::Standby
@@ -3630,8 +3914,9 @@ impl WorkerAgent {
                         Some(manifest.version_sha256.trim().to_string());
                     {
                         let mut h = self.handles.lock().await;
-                        h.rpc_retry_not_before = None;
-                        h.slot_retry_not_before = None;
+                        h.rpc_retry.reset();
+                        h.slot_retry.reset();
+                        h.draft_retry.reset();
                     }
                     self.invalidate_capability_probe_cache();
                     let still_standby = matches!(
@@ -3765,6 +4050,33 @@ impl WorkerAgent {
             self.set_phase(WorkerPhase::Idle, None);
             return Err("contribute_hardware_disabled".to_string());
         }
+        // Automatic failback/upgrade: whenever currently running on a slower backup endpoint
+        // (e.g., Wi-Fi LAN), periodically probe higher-priority Ethernet endpoints and upgrade
+        // immediately as soon as the faster link is reachable.
+        if cfg.transport_mode != ClusterTransportMode::WifiLan {
+            for (faster_idx, faster_base) in self.endpoint_pool.take_faster_upgrade_candidates() {
+                let probe_url = format!("{}/oflo/cluster/status", faster_base.trim_end_matches('/'));
+                let mut probe_req = self
+                    .heartbeat_http_client
+                    .get(&probe_url)
+                    .timeout(Duration::from_millis(1500));
+                if !cfg.auth_token.trim().is_empty() {
+                    probe_req = probe_req
+                        .header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+                }
+                if let Ok(r) = probe_req.send().await {
+                    if r.status().is_success() || r.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        let promoted = self.endpoint_pool.promote_to(faster_idx);
+                        self.config
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .coordinator_url = promoted;
+                        break;
+                    }
+                }
+            }
+        }
+
         let cap = self.build_capability();
         let active_base = self.endpoint_pool.current();
         let url = format!("{}/oflo/cluster/heartbeat", active_base.trim_end_matches('/'));
@@ -3836,10 +4148,11 @@ impl WorkerAgent {
                     lan_policy::is_trusted_cluster_lan_ip(ip, LinkClass::WiredEthernet)
                 })
             {
+                self.endpoint_pool.merge_endpoints(&[clean.to_string()]);
                 self.config
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .coordinator_url = clean.to_string();
+                    .coordinator_url = self.endpoint_pool.current();
             }
         }
         // Single-flight ArtifactSyncActor: enqueue sync non-blockingly so heartbeats stay <200ms!
@@ -3905,6 +4218,7 @@ impl WorkerAgent {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_sec));
         let mut gc_ticker = tokio::time::interval(Duration::from_secs(1800));
         gc_ticker.tick().await;
+        let mut last_ok_heartbeat = Instant::now();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
@@ -3918,16 +4232,45 @@ impl WorkerAgent {
                     let _ = sweep_orphaned_worker_temp_dirs(Duration::from_secs(3600));
                 }
                 _ = ticker.tick() => {
-                    if let Err(e) = self.send_heartbeat_once().await {
-                        if e != "contribute_hardware_disabled" {
-                            self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                    match self.send_heartbeat_once().await {
+                        Ok(_) => {
+                            last_ok_heartbeat = Instant::now();
+                        }
+                        Err(e) => {
+                            if e != "contribute_hardware_disabled" {
+                                self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                            }
+                            let is_training_wu = matches!(
+                                &*self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                                WorkUnitSpec::ContainerTrainWorker { .. }
+                                    | WorkUnitSpec::TrainShard { .. }
+                                    | WorkUnitSpec::TrainPipelineStage { .. }
+                                    | WorkUnitSpec::TrainEvalOffload { .. }
+                            );
+                            let lease_ttl_sec = self
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .lease_ttl_sec
+                                .max(5);
+                            if is_training_wu
+                                && last_ok_heartbeat.elapsed() >= Duration::from_secs(lease_ttl_sec)
+                            {
+                                self.stop_active_workload().await;
+                                set_training_keep_awake(false);
+                            }
                         }
                     }
                 }
                 _ = self.wake_notify.notified() => {
-                    if let Err(e) = self.send_heartbeat_once().await {
-                        if e != "contribute_hardware_disabled" {
-                            self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                    match self.send_heartbeat_once().await {
+                        Ok(_) => {
+                            last_ok_heartbeat = Instant::now();
+                        }
+                        Err(e) => {
+                            if e != "contribute_hardware_disabled" {
+                                self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                            }
                         }
                     }
                     ticker.reset();
@@ -4887,7 +5230,18 @@ mod tests {
         );
         assert_eq!(pool.current(), "http://192.168.137.1:11438");
         assert_eq!(pool.rotate_next(), "http://192.168.1.29:11438");
+        // On backup link (idx=1), upgrade candidates surface the faster Direct Ethernet link (idx=0)
+        let upgrades = pool.take_faster_upgrade_candidates();
+        assert_eq!(upgrades, vec![(0, "http://192.168.137.1:11438".to_string())]);
+        assert_eq!(pool.promote_to(0), "http://192.168.137.1:11438");
+        assert_eq!(pool.rotate_next(), "http://192.168.1.29:11438");
         assert_eq!(pool.rotate_next(), "http://192.168.137.1:11438");
+        // Even if Wi-Fi is passed as primary and Direct Ethernet as backup, pool ranks Ethernet FIRST!
+        let wifi_first = CoordinatorEndpointPool::new(
+            "http://192.168.1.29:11438".into(),
+            vec!["http://192.168.137.1:11438".into()],
+        );
+        assert_eq!(wifi_first.current(), "http://192.168.137.1:11438");
         pool.retarget("http://192.168.1.50:11438".into(), vec![]);
         assert_eq!(pool.current(), "http://192.168.1.50:11438");
 
@@ -5430,9 +5784,11 @@ mod tests {
             work_unit: WorkUnitSpec::ContainerTrainWorker {
                 run_id: "ct-run-1".into(),
                 coordinator_host: "169.254.42.10".into(),
+                coordinator_backup_hosts: Vec::new(),
                 control_port: 29500,
                 tensor_port: 29510,
                 expected_nodes: 2,
+                model_id: None,
                 workload: "sft".into(),
                 trainer_backend: "native".into(),
                 parallelism_mode: "pipeline_1f1b".into(),
@@ -5441,6 +5797,14 @@ mod tests {
                 runtime_mode: Some("docker_nat".into()),
                 advertise_ip: Some("169.254.42.11".into()),
                 drain_inference_before_launch: true,
+                continuous: true,
+                steps_per_round: 20,
+                max_rounds: 0,
+                max_consecutive_restarts: 5,
+                restart_backoff_base_ms: 2000,
+                restart_backoff_max_ms: 30000,
+                rollback_eval_tolerance: 0.05,
+                restart_epoch: 0,
             },
             training_bundle_version: None,
             engine_bundle_version: None,
@@ -5489,6 +5853,88 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("CUDA OOM")
+        );
+    }
+
+    #[tokio::test]
+    async fn workload_retry_timer_exponential_backoff_circuit_pause_and_draft_helper_throttling() {
+        let mut timer = WorkloadRetryTimer::default();
+        let t0 = Instant::now();
+        assert_eq!(timer.record_failure(t0), (Duration::from_secs(2), false));
+        assert_eq!(timer.record_failure(t0), (Duration::from_secs(4), false));
+        assert_eq!(timer.record_failure(t0), (Duration::from_secs(8), false));
+        assert_eq!(timer.record_failure(t0), (Duration::from_secs(16), false));
+        assert_eq!(
+            timer.record_failure(t0),
+            (Duration::from_secs(WORKLOAD_CIRCUIT_PAUSE_SEC), true)
+        );
+        assert!(timer.is_throttled(t0 + Duration::from_secs(60)));
+        timer.reset();
+        assert!(!timer.is_throttled(t0));
+
+        // DraftHelper failure (missing GGUF or missing binary) must throttle repeated heartbeats
+        // rather than clearing its timer in a wildcard arm.
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws-draft-backoff");
+        let empty_engine = tmp.path().join("missing-engine");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&empty_engine).unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "tok-12345678901234567890123456".into(),
+            "w-draft".into(),
+            "HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            empty_engine,
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws,
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        let emissions = Arc::new(Mutex::new(0usize));
+        let em_cb = Arc::clone(&emissions);
+        agent.set_snapshot_callback(Arc::new(move |_| {
+            *em_cb.lock().unwrap() += 1;
+        }));
+        let draft_dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 1,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::SoloExcluded,
+            assigned_inference_role: InferenceRole::DraftHelper,
+            work_unit_id: Some("draft-1".into()),
+            work_unit: WorkUnitSpec::DraftHelper {
+                target_model_digest: "sha256:target".into(),
+                draft_model_tag: "dflash".into(),
+                draft_model_path: "C:\\nonexistent\\draft.gguf".into(),
+                draft_port: 11440,
+                verifyd_port: 11441,
+                coordinator_ip: "127.0.0.1".into(),
+                kv_cache_type: "q8_0".into(),
+                ctx_size: Some(8192),
+            },
+            training_bundle_version: None,
+            engine_bundle_version: None,
+            desired_model_digest: None,
+            desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
+            message: "draft".into(),
+        };
+        agent.apply_directive(&draft_dir).await;
+        let after_first = *emissions.lock().unwrap();
+        agent.apply_directive(&draft_dir).await;
+        assert_eq!(
+            *emissions.lock().unwrap(),
+            after_first,
+            "DraftHelper retry timer must throttle repeated heartbeats during backoff"
         );
     }
 }

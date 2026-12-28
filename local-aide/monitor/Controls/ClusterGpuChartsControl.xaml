@@ -9,33 +9,32 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <DockPanel Grid.Row="0" Margin="0,0,0,6">
+        <DockPanel Grid.Row="0" Margin="0,0,0,8">
             <TextBlock x:Name="SummaryMetricText"
                        DockPanel.Dock="Right"
-                       Text="GPU 0% • VRAM 0%"
+                       Text="GPU 0% · VRAM 0%"
                        Style="{DynamicResource TypeCaption}"
-                       Foreground="{DynamicResource AccentPrimary}"
+                       Foreground="{DynamicResource TextSecondary}"
                        VerticalAlignment="Center"/>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <TextBlock x:Name="HeaderTitleText"
-                           Text="GPU &amp; VRAM USAGE (REAL-TIME • 2M)"
+                           Text="GPU &amp; VRAM · 2m"
                            Style="{DynamicResource TypeCaption}"
                            FontWeight="SemiBold"
                            VerticalAlignment="Center"/>
                 <Border x:Name="NodeCountBadge"
                         Visibility="Collapsed"
-                        Background="{DynamicResource TintLocalBg}"
-                        BorderBrush="{DynamicResource SignalLocal}"
-                        BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusCapsule}"
-                        Padding="7,1"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderThickness="0"
+                        CornerRadius="6"
+                        Padding="7,2"
                         Margin="8,0,0,0"
                         VerticalAlignment="Center">
                     <TextBlock x:Name="NodeCountBadgeText"
-                               Text="2 PCS"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="9.5"
-                               FontWeight="Bold"
+                               Text="2 GPUs"
+                               Style="{DynamicResource TypeCaption}"
+                               FontSize="10.5"
+                               FontWeight="SemiBold"
                                Foreground="{DynamicResource SignalLocal}"/>
                 </Border>
             </StackPanel>

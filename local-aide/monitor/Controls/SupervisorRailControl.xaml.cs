@@ -8,8 +8,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
+using LocalAideMonitor.Theming;
 
 namespace LocalAideMonitor.Controls;
 
@@ -19,6 +21,10 @@ public partial class SupervisorRailControl : UserControl
 
     private OfloConfigStore? _subscribedStore;
     private SupervisorRailState? _lastRenderedState;
+    private IReadOnlyList<WorkflowClusterGpuCard> _liveClusterGpus = Array.Empty<WorkflowClusterGpuCard>();
+    private string _liveClusterModeBadge = "Solo";
+    private string _liveClusterSummary = "";
+    private string _lastClusterGpuFingerprint = "";
     public event Action? OpenTrainingScheduleRequested;
 
     public SupervisorRailControl()
@@ -28,13 +34,200 @@ public partial class SupervisorRailControl : UserControl
         RouteModeSegmented.SelectionChanged += OnRouteModeSegmentChanged;
         Loaded += (_, _) =>
         {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
             EnsureConfigStoreSubscription();
             UpdateRoutingModePills();
             UpdateTrainWindowStatus();
         };
-        Unloaded += (_, _) => DetachConfigStoreSubscription();
+        Unloaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            DetachConfigStoreSubscription();
+        };
         UpdateRoutingModePills();
         UpdateTrainWindowStatus();
+    }
+
+    private void OnThemeChanged(AppAppearance _)
+    {
+        _lastClusterGpuFingerprint = "";
+        RenderClusterGpuRows(_liveClusterGpus);
+    }
+
+    public void UpdateClusterGpus(
+        IReadOnlyList<WorkflowClusterGpuCard> nodes,
+        string? modeBadge = null,
+        string? summaryText = null)
+    {
+        _liveClusterGpus = nodes ?? Array.Empty<WorkflowClusterGpuCard>();
+        if (!string.IsNullOrWhiteSpace(modeBadge))
+            _liveClusterModeBadge = modeBadge;
+        if (summaryText != null)
+            _liveClusterSummary = summaryText;
+        RenderClusterGpuRows(_liveClusterGpus);
+    }
+
+    private void RenderClusterGpuRows(IReadOnlyList<WorkflowClusterGpuCard> nodes)
+    {
+        if (ClusterGpuSection == null || ClusterGpuRowsPanel == null) return;
+        if (nodes == null || nodes.Count == 0)
+        {
+            _lastClusterGpuFingerprint = "";
+            ClusterGpuRowsPanel.Children.Clear();
+            ClusterGpuSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string fp = $"{_liveClusterModeBadge}|{_liveClusterSummary}|" + string.Join("|", nodes.Select(n =>
+            $"{n.ComputerName}:{n.GpuName}:{n.VramTotalMb}:{n.IsContributing}:{n.PreciseActivity}:{n.ExpectedVramLoadPct:0}:{n.ExpectedComputeLoadPct:0}:{n.LiveGpuUtilPct:0}"));
+        if (fp == _lastClusterGpuFingerprint && ClusterGpuSection.Visibility == Visibility.Visible)
+            return;
+        _lastClusterGpuFingerprint = fp;
+
+        ClusterGpuSection.Visibility = Visibility.Visible;
+        ClusterGpuRowsPanel.Children.Clear();
+
+        string rawMode = string.IsNullOrWhiteSpace(_liveClusterModeBadge) ? "Cluster" : _liveClusterModeBadge.Trim();
+        ClusterGpuModeText.Text = rawMode.Length > 1
+            ? char.ToUpperInvariant(rawMode[0]) + rawMode[1..].ToLowerInvariant()
+            : rawMode.ToUpperInvariant();
+
+        long totalVramMb = nodes.Where(n => n.IsContributing).Sum(n => Math.Max(0, n.VramTotalMb));
+        string vramLabel = totalVramMb > 0 ? string.Create(CultureInfo.InvariantCulture, $"{totalVramMb / 1024.0:0.#} GB Pooled") : "";
+        ClusterGpuSummaryText.Text = string.IsNullOrWhiteSpace(_liveClusterSummary)
+            ? $"{nodes.Count} {(nodes.Count == 1 ? "GPU" : "GPUs")}{(string.IsNullOrEmpty(vramLabel) ? "" : " · " + vramLabel)}"
+            : _liveClusterSummary;
+
+        var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? FontFamily;
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            var rowBorder = new Border
+            {
+                Margin = new Thickness(0, i == 0 ? 0 : 4, 0, 0),
+                Padding = new Thickness(12, 7, 12, 7),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                SnapsToDevicePixels = true
+            };
+            rowBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+            rowBorder.SetResourceReference(Border.BorderBrushProperty,
+                node.IsContributing ? "GlassCardBorder" : "SignalWarning");
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.45, GridUnitType.Star), MinWidth = 170 });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star), MinWidth = 140 });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            string compactGpu = string.IsNullOrWhiteSpace(node.GpuName)
+                ? "GPU"
+                : node.GpuName.Trim()
+                    .Replace("NVIDIA GeForce ", "", StringComparison.OrdinalIgnoreCase)
+                    .Replace("AMD Radeon ", "Radeon ", StringComparison.OrdinalIgnoreCase);
+            string vramGb = node.VramTotalMb > 0
+                ? string.Create(CultureInfo.InvariantCulture, $" ({node.VramTotalMb / 1024.0:0.#} GB)")
+                : "";
+            string fullGpuTitle = $"{node.ComputerName} · {node.GpuName}{vramGb}";
+
+            // Proper 2-column Grid so gpuTitle triggers CharacterEllipsis cleanly instead of clipping in StackPanel
+            var leftGrid = new Grid { Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+            leftGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            leftGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var chipIcon = new Path
+            {
+                Width = 12,
+                Height = 12,
+                Stretch = Stretch.Uniform,
+                StrokeThickness = 1.4,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            chipIcon.SetResourceReference(Path.DataProperty, "IconNavLocal");
+            chipIcon.SetResourceReference(Shape.StrokeProperty, node.IsContributing ? "SignalLocal" : "TextTertiary");
+            Grid.SetColumn(chipIcon, 0);
+            leftGrid.Children.Add(chipIcon);
+
+            var gpuTitle = new TextBlock
+            {
+                Text = $"{node.ComputerName} · {compactGpu}{vramGb}",
+                FontFamily = uiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = fullGpuTitle
+            };
+            gpuTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            Grid.SetColumn(gpuTitle, 1);
+            leftGrid.Children.Add(gpuTitle);
+            Grid.SetColumn(leftGrid, 0);
+            grid.Children.Add(leftGrid);
+
+            var activityText = new TextBlock
+            {
+                Text = node.PreciseActivity,
+                FontFamily = uiFont,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 12, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = node.PreciseActivity
+            };
+            activityText.SetResourceReference(TextBlock.ForegroundProperty,
+                node.IsContributing ? "TextSecondary" : "SignalWarning");
+            Grid.SetColumn(activityText, 1);
+            grid.Children.Add(activityText);
+
+            var loadPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            string liveSuffix = node.LiveGpuUtilPct.HasValue ? string.Create(CultureInfo.InvariantCulture, $" · Live {node.LiveGpuUtilPct.Value:0}%") : "";
+            var loadText = new TextBlock
+            {
+                Text = string.Create(CultureInfo.InvariantCulture, $"{node.ExpectedVramLoadPct:0}% VRAM · ~{node.ExpectedComputeLoadPct:0}% GPU{liveSuffix}"),
+                FontFamily = uiFont,
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Typography.SetNumeralAlignment(loadText, FontNumeralAlignment.Tabular);
+            loadText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            loadPanel.Children.Add(loadText);
+
+            // Sleek rounded 5px pill load bar matching Local GPU pool bars
+            double fillPct = Math.Clamp(node.ExpectedComputeLoadPct, 0.0, 100.0);
+            var barTrack = new Border
+            {
+                Width = 56,
+                Height = 5,
+                CornerRadius = new CornerRadius(2.5),
+                ClipToBounds = true,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            barTrack.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+            var barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(fillPct, 0.0001), GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(100.0 - fillPct, 0.0001), GridUnitType.Star) });
+            if (fillPct > 0.5)
+            {
+                var barFill = new Border { CornerRadius = new CornerRadius(2.5) };
+                barFill.SetResourceReference(Border.BackgroundProperty, node.IsContributing ? "SignalLocal" : "TextTertiary");
+                Grid.SetColumn(barFill, 0);
+                barGrid.Children.Add(barFill);
+            }
+            barTrack.Child = barGrid;
+            loadPanel.Children.Add(barTrack);
+
+            Grid.SetColumn(loadPanel, 2);
+            grid.Children.Add(loadPanel);
+
+            rowBorder.Child = grid;
+            ClusterGpuRowsPanel.Children.Add(rowBorder);
+        }
     }
 
     public Point GetAlertAnchorPoint(Visual relativeTo)
@@ -56,6 +249,7 @@ public partial class SupervisorRailControl : UserControl
 
     private void EnsureConfigStoreSubscription()
     {
+        if (!IsLoaded) return;
         var currentStore = App.Instance?.OfloConfigStore;
         if (ReferenceEquals(_subscribedStore, currentStore)) return;
         DetachConfigStoreSubscription();
@@ -288,7 +482,8 @@ public partial class SupervisorRailControl : UserControl
             ? "0/0 Idle"
             : state.ActiveSlotsSummary.Trim()
                 .Replace(" busy", " Busy", StringComparison.OrdinalIgnoreCase)
-                .Replace(" idle", " Idle", StringComparison.OrdinalIgnoreCase);
+                .Replace(" idle", " Idle", StringComparison.OrdinalIgnoreCase)
+                .Replace(" offline", " Offline", StringComparison.OrdinalIgnoreCase);
         ActiveSlotsText.Text = slotsSummary;
         ActiveSlotsText.ToolTip = $"Slots: {slotsSummary} · Router queue: {state.RouterQueueDepth}";
         ActiveSlotsText.SetResourceReference(TextBlock.ForegroundProperty,
@@ -297,8 +492,9 @@ public partial class SupervisorRailControl : UserControl
                 ? "SignalWarning"
                 : "TextSecondary"));
 
-        GpuPulseText.Text = string.IsNullOrWhiteSpace(state.GpuSummary) ? "GPU Unavailable" : state.GpuSummary.Trim();
-        GpuPulseText.ToolTip = GpuPulseText.Text;
+        string rawGpu = string.IsNullOrWhiteSpace(state.GpuSummary) ? "GPU Offline" : state.GpuSummary.Trim();
+        GpuPulseText.Text = rawGpu.Equals("GPU unavailable", StringComparison.OrdinalIgnoreCase) ? "GPU Offline" : rawGpu;
+        GpuPulseText.ToolTip = rawGpu;
 
         // Section 3 — Graphify
         GraphifySectionHeader.Text = state.GraphifyAutoEnabled ? "Graphify (Default)" : "Graphify (Manual)";
@@ -346,6 +542,7 @@ public partial class SupervisorRailControl : UserControl
         var effectiveAlert = state.ActiveAlert;
         if (effectiveAlert != null)
         {
+            AlertBanner.Visibility = Visibility.Visible;
             AlertTitleText.Text = $"◆ {effectiveAlert.Label}";
             AlertDetailText.Text = effectiveAlert.Detail;
             AlertDetailText.Visibility = string.IsNullOrWhiteSpace(effectiveAlert.Detail)
@@ -360,6 +557,7 @@ public partial class SupervisorRailControl : UserControl
         }
         else if (string.Equals(routerLabel, "UNPAIRED", StringComparison.OrdinalIgnoreCase))
         {
+            AlertBanner.Visibility = Visibility.Visible;
             AlertTitleText.Text = "◇ client unpaired — open Connect";
             AlertDetailText.Text = "";
             AlertDetailText.Visibility = Visibility.Collapsed;
@@ -369,6 +567,7 @@ public partial class SupervisorRailControl : UserControl
         }
         else if (!state.ServerOnline && string.Equals(routerLabel, "OFFLINE", StringComparison.OrdinalIgnoreCase))
         {
+            AlertBanner.Visibility = Visibility.Visible;
             AlertTitleText.Text = "◇ engine offline — local standby";
             AlertDetailText.Text = "";
             AlertDetailText.Visibility = Visibility.Collapsed;

@@ -15,7 +15,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub type LlamaToken = i32;
 pub type LlamaPos = i32;
@@ -361,13 +361,18 @@ struct DynamicLibrary {
 unsafe impl Send for DynamicLibrary {}
 unsafe impl Sync for DynamicLibrary {}
 
+#[cfg(windows)]
+static DLL_DIR_MUTEX: Mutex<()> = Mutex::new(());
+
 /// RAII guard keeping the staged `llama.dll` directory in the Win32 DLL search order
 /// across `llama.dll`, `ggml.dll`, `ggml-rpc.dll`, `ggml_backend_load_all_from_path`
 /// (which loads `ggml-cuda.dll` + sibling `cudart64_12.dll`/`cublas64_12.dll`/`cublasLt64_12.dll`),
 /// `llama_backend_init`, and model initialization — restoring the default search order on drop.
+/// Serialized via `DLL_DIR_MUTEX` because Win32 `SetDllDirectoryW` mutates process-global state.
 #[cfg(windows)]
 struct DllDirectoryGuard {
     active: bool,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(windows)]
@@ -376,6 +381,7 @@ impl DllDirectoryGuard {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 
+        let _lock = DLL_DIR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(d) = dir {
             if d.is_dir() {
                 let wide_dir: Vec<u16> = d
@@ -383,12 +389,19 @@ impl DllDirectoryGuard {
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect();
-                // SAFETY: `wide_dir` is a valid null-terminated UTF-16 directory path.
+                // SAFETY: `wide_dir` is a valid null-terminated UTF-16 directory path,
+                // and `_lock` serializes process-global `SetDllDirectoryW` mutations.
                 let ok = unsafe { SetDllDirectoryW(wide_dir.as_ptr()) };
-                return Self { active: ok != 0 };
+                return Self {
+                    active: ok != 0,
+                    _lock,
+                };
             }
         }
-        Self { active: false }
+        Self {
+            active: false,
+            _lock,
+        }
     }
 }
 
@@ -397,7 +410,8 @@ impl Drop for DllDirectoryGuard {
     fn drop(&mut self) {
         if self.active {
             use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
-            // SAFETY: Restores default Win32 DLL search order cleanly on scope exit.
+            // SAFETY: Restores default Win32 DLL search order cleanly while `_lock` is still held
+            // (Rust runs `Drop::drop` before dropping struct fields).
             unsafe {
                 SetDllDirectoryW(ptr::null());
             }
@@ -505,6 +519,10 @@ impl DynamicLibrary {
             std::mem::size_of::<T>(),
             std::mem::size_of::<*const c_void>(),
             "FFI symbol target must be a thin pointer"
+        );
+        assert!(
+            std::mem::align_of::<T>() <= std::mem::align_of::<*const c_void>(),
+            "FFI symbol target alignment exceeds pointer alignment"
         );
         let ptr = self
             .raw_symbol(name)
@@ -693,13 +711,21 @@ struct LlamaSymbols {
     rpc_add_server: Option<FnGgmlBackendRpcAddServer>,
 }
 
+/// Process-wide reference count coordinating `llama_backend_init` / `llama_backend_free`
+/// so multiple `LlamaLibrary` loads never double-init or prematurely free shared backend state.
+static LLAMA_BACKEND_REFCOUNT: Mutex<usize> = Mutex::new(0);
+
 /// Runtime-loaded `llama.dll` / `libllama.so` + optional `ggml-rpc` backend plugin.
+///
+/// Field declaration order is significant: Rust drops fields top-to-bottom after `Drop::drop`
+/// runs `llama_backend_free`, so `_rpc_lib`, `_llama_lib`, `_ggml_lib` unload in strict
+/// reverse load order (`ggml` loaded first -> unloaded last).
 pub struct LlamaLibrary {
-    _llama_lib: DynamicLibrary,
-    _ggml_lib: Option<DynamicLibrary>,
-    _rpc_lib: Option<DynamicLibrary>,
     symbols: LlamaSymbols,
     metadata: LlamaRuntimeMetadata,
+    _rpc_lib: Option<DynamicLibrary>,
+    _llama_lib: DynamicLibrary,
+    _ggml_lib: Option<DynamicLibrary>,
 }
 
 impl LlamaLibrary {
@@ -851,9 +877,18 @@ impl LlamaLibrary {
             }
         }
 
-        // SAFETY: Initialize llama backend once after loading symbols.
-        unsafe {
-            (symbols.backend_init)();
+        // Refcounted `llama_backend_init`: runs once on 0 -> 1 transition across process lifetime.
+        {
+            let mut refcount = LLAMA_BACKEND_REFCOUNT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *refcount == 0 {
+                // SAFETY: Initialize llama backend once when refcount transitions 0 -> 1.
+                unsafe {
+                    (symbols.backend_init)();
+                }
+            }
+            *refcount += 1;
         }
 
         let system_info = symbols.print_system_info.and_then(|f| {
@@ -892,11 +927,11 @@ impl LlamaLibrary {
         };
 
         Ok(Arc::new(Self {
-            _llama_lib: llama_lib,
-            _ggml_lib: ggml_lib,
-            _rpc_lib: rpc_lib,
             symbols,
             metadata,
+            _rpc_lib: rpc_lib,
+            _llama_lib: llama_lib,
+            _ggml_lib: ggml_lib,
         }))
     }
 
@@ -1057,6 +1092,7 @@ impl LlamaLibrary {
             tokenizer_sha256,
             slot_kv_lens: HashMap::new(),
             slot_histories: HashMap::new(),
+            batch_scratch: LlamaBatchScratch::with_capacity(eff_batch),
             decode_calls: 0,
             rollbacks_executed: 0,
         })
@@ -1065,10 +1101,17 @@ impl LlamaLibrary {
 
 impl Drop for LlamaLibrary {
     fn drop(&mut self) {
-        if let Some(free_fn) = self.symbols.backend_free {
-            // SAFETY: Called once when the last Arc<LlamaLibrary> drops after all sessions drop.
-            unsafe {
-                free_fn();
+        let mut refcount = LLAMA_BACKEND_REFCOUNT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *refcount = refcount.saturating_sub(1);
+        if *refcount == 0 {
+            if let Some(free_fn) = self.symbols.backend_free {
+                // SAFETY: Called once when the last live LlamaLibrary drops (1 -> 0)
+                // while `_rpc_lib`, `_llama_lib`, and `_ggml_lib` are still loaded.
+                unsafe {
+                    free_fn();
+                }
             }
         }
     }
@@ -1208,6 +1251,34 @@ unsafe fn resolve_llama_symbols(
     })
 }
 
+/// Reusable per-session scratch buffers for `llama_decode` batches, avoiding
+/// 7 transient `Vec` allocations per decode call.
+struct LlamaBatchScratch {
+    token_buf: Vec<LlamaToken>,
+    pos_buf: Vec<LlamaPos>,
+    n_seq_buf: Vec<i32>,
+    seq_storage: Vec<LlamaSeqId>,
+    seq_ptrs: Vec<*mut LlamaSeqId>,
+    logits_flags: Vec<i8>,
+}
+
+// SAFETY: `seq_ptrs` is rebuilt from `seq_storage` inside every decode call and never
+// dereferenced across calls; `LlamaSession` is always accessed exclusively behind a Mutex.
+unsafe impl Send for LlamaBatchScratch {}
+
+impl LlamaBatchScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            token_buf: Vec::with_capacity(cap),
+            pos_buf: Vec::with_capacity(cap),
+            n_seq_buf: Vec::with_capacity(cap),
+            seq_storage: Vec::with_capacity(cap),
+            seq_ptrs: Vec::with_capacity(cap),
+            logits_flags: Vec::with_capacity(cap),
+        }
+    }
+}
+
 /// Active loaded model + context backed by runtime-loaded `llama.dll` / `libllama.so`.
 pub struct LlamaSession {
     lib: Arc<LlamaLibrary>,
@@ -1221,6 +1292,7 @@ pub struct LlamaSession {
     tokenizer_sha256: String,
     slot_kv_lens: HashMap<u32, usize>,
     slot_histories: HashMap<u32, Vec<i32>>,
+    batch_scratch: LlamaBatchScratch,
     decode_calls: u64,
     rollbacks_executed: u64,
 }
@@ -1307,7 +1379,14 @@ impl LlamaSession {
                 buf.truncate(n as usize);
                 return Ok(buf);
             }
-            capacity = (-n) as usize;
+            if n == i32::MIN {
+                return Err(FfiError::RuntimeCallFailed {
+                    call: "llama_tokenize",
+                    code: n,
+                    detail: "tokenization overflowed i32 capacity".to_string(),
+                });
+            }
+            capacity = n.unsigned_abs() as usize;
             buf.resize(capacity, 0);
         }
 
@@ -1349,7 +1428,10 @@ impl LlamaSession {
             }
         };
         if n < 0 {
-            let needed = (-n) as usize;
+            if n == i32::MIN {
+                return None;
+            }
+            let needed = n.unsigned_abs() as usize;
             buf.resize(needed, 0);
             let n2 = unsafe {
                 match self.lib.symbols.vocab {
@@ -1497,6 +1579,7 @@ impl LlamaSession {
     /// When `all_logits` is true, requests and extracts full-vocabulary logits for
     /// EVERY token in `tokens` (`batch.logits[0..n] = 1`); otherwise chunks prompts
     /// exceeding `n_batch` cleanly and extracts logits only for the final token.
+    #[allow(dead_code)]
     pub fn decode_batch_logits(
         &mut self,
         slot_id: u32,
@@ -1504,6 +1587,28 @@ impl LlamaSession {
         tokens: &[i32],
         all_logits: bool,
     ) -> Result<Vec<Vec<f32>>, FfiError> {
+        self.decode_batch_with_logits(slot_id, kv_pos, tokens, all_logits, |_, slices| {
+            slices.iter().map(|s| s.to_vec()).collect()
+        })
+    }
+
+    /// Executes `llama_decode` over `tokens` using reusable batch scratch buffers and invokes `f`
+    /// with borrowed `&[f32]` logits slices directly referencing `llama_get_logits_ith` memory
+    /// (avoiding multi-MB `slice.to_vec()` copies).
+    ///
+    /// Safety invariant: `f` receives only `&Self`, preventing re-entrant `llama_decode` while
+    /// borrowed logits pointers are live.
+    pub fn decode_batch_with_logits<R, F>(
+        &mut self,
+        slot_id: u32,
+        kv_pos: usize,
+        tokens: &[i32],
+        all_logits: bool,
+        f: F,
+    ) -> Result<R, FfiError>
+    where
+        F: FnOnce(&Self, &[&[f32]]) -> R,
+    {
         if tokens.is_empty() {
             return Err(FfiError::InvalidArgument(
                 "decode_batch_logits requires at least 1 token".to_string(),
@@ -1512,39 +1617,68 @@ impl LlamaSession {
         let seq_id_i32 = self.phys_seq_id(slot_id);
         let chunk_limit = self.n_batch.max(1);
 
-        if !all_logits && tokens.len() > chunk_limit {
+        let last_n_i32 = if !all_logits && tokens.len() > chunk_limit {
             let mut offset = 0usize;
+            let mut final_n = 0i32;
             while offset < tokens.len() {
                 let end = (offset + chunk_limit).min(tokens.len());
                 let is_last = end == tokens.len();
                 let slice = &tokens[offset..end];
-                if is_last {
-                    return self.decode_single_chunk_logits(
-                        slot_id,
-                        seq_id_i32,
-                        kv_pos + offset,
-                        slice,
-                        false,
-                        true,
-                    );
-                } else {
-                    let _ = self.decode_single_chunk_logits(
-                        slot_id,
-                        seq_id_i32,
-                        kv_pos + offset,
-                        slice,
-                        false,
-                        false,
-                    )?;
-                }
+                final_n = self.decode_single_chunk_into_ctx(
+                    slot_id,
+                    seq_id_i32,
+                    kv_pos + offset,
+                    slice,
+                    false,
+                    is_last,
+                )?;
                 offset = end;
             }
+            final_n
+        } else {
+            self.decode_single_chunk_into_ctx(
+                slot_id,
+                seq_id_i32,
+                kv_pos,
+                tokens,
+                all_logits,
+                true,
+            )?
+        };
+
+        let slice_count = if all_logits { last_n_i32 as usize } else { 1 };
+        let mut borrowed: Vec<&[f32]> = Vec::with_capacity(slice_count);
+        if all_logits {
+            for idx in 0..last_n_i32 {
+                // SAFETY: `llama_get_logits_ith` returns a pointer to `vocab_size` floats valid
+                // until the next `llama_decode`; `&*self` prevents re-entrant decode while live.
+                let ptr = unsafe { (self.lib.symbols.get_logits_ith)(self.ctx, idx) };
+                if ptr.is_null() {
+                    return Err(FfiError::RuntimeCallFailed {
+                        call: "llama_get_logits_ith",
+                        code: -1,
+                        detail: format!("null logits pointer for batch index {idx}"),
+                    });
+                }
+                borrowed.push(unsafe { std::slice::from_raw_parts(ptr, self.vocab_size) });
+            }
+        } else {
+            let idx = last_n_i32 - 1;
+            let ptr = unsafe { (self.lib.symbols.get_logits_ith)(self.ctx, idx) };
+            if ptr.is_null() {
+                return Err(FfiError::RuntimeCallFailed {
+                    call: "llama_get_logits_ith",
+                    code: -1,
+                    detail: format!("null logits pointer for batch index {idx}"),
+                });
+            }
+            borrowed.push(unsafe { std::slice::from_raw_parts(ptr, self.vocab_size) });
         }
 
-        self.decode_single_chunk_logits(slot_id, seq_id_i32, kv_pos, tokens, all_logits, true)
+        Ok(f(&*self, &borrowed))
     }
 
-    fn decode_single_chunk_logits(
+    fn decode_single_chunk_into_ctx(
         &mut self,
         slot_id: u32,
         seq_id_i32: i32,
@@ -1552,43 +1686,54 @@ impl LlamaSession {
         tokens: &[i32],
         all_logits: bool,
         want_last_logit: bool,
-    ) -> Result<Vec<Vec<f32>>, FfiError> {
+    ) -> Result<i32, FfiError> {
         let n = tokens.len();
         let n_i32 = i32::try_from(n)
             .map_err(|_| FfiError::InvalidArgument("batch exceeds i32::MAX".to_string()))?;
 
-        let mut token_buf: Vec<LlamaToken> = tokens.to_vec();
-        let mut pos_buf: Vec<LlamaPos> = (0..n)
-            .map(|i| i32::try_from(kv_pos + i))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| FfiError::InvalidArgument("kv_pos overflow".to_string()))?;
-        let mut n_seq_buf: Vec<i32> = vec![1; n];
-        let mut seq_storage: Vec<LlamaSeqId> = vec![seq_id_i32; n];
-        let mut seq_ptrs: Vec<*mut LlamaSeqId> = seq_storage
-            .iter_mut()
-            .map(|s| s as *mut LlamaSeqId)
-            .collect();
-        let mut logits_flags: Vec<i8> = if all_logits {
-            vec![1; n]
+        let scratch = &mut self.batch_scratch;
+        scratch.token_buf.clear();
+        scratch.token_buf.extend_from_slice(tokens);
+
+        scratch.pos_buf.clear();
+        for i in 0..n {
+            let pos = i32::try_from(kv_pos + i)
+                .map_err(|_| FfiError::InvalidArgument("kv_pos overflow".to_string()))?;
+            scratch.pos_buf.push(pos);
+        }
+
+        scratch.n_seq_buf.clear();
+        scratch.n_seq_buf.resize(n, 1);
+
+        scratch.seq_storage.clear();
+        scratch.seq_storage.resize(n, seq_id_i32);
+
+        scratch.seq_ptrs.clear();
+        scratch
+            .seq_ptrs
+            .extend(scratch.seq_storage.iter_mut().map(|s| s as *mut LlamaSeqId));
+
+        scratch.logits_flags.clear();
+        if all_logits {
+            scratch.logits_flags.resize(n, 1);
         } else if want_last_logit {
-            let mut flags = vec![0; n];
-            flags[n - 1] = 1;
-            flags
+            scratch.logits_flags.resize(n, 0);
+            scratch.logits_flags[n - 1] = 1;
         } else {
-            vec![0; n]
-        };
+            scratch.logits_flags.resize(n, 0);
+        }
 
         let batch = LlamaBatch {
             n_tokens: n_i32,
-            token: token_buf.as_mut_ptr(),
+            token: scratch.token_buf.as_mut_ptr(),
             embd: ptr::null_mut(),
-            pos: pos_buf.as_mut_ptr(),
-            n_seq_id: n_seq_buf.as_mut_ptr(),
-            seq_id: seq_ptrs.as_mut_ptr(),
-            logits: logits_flags.as_mut_ptr(),
+            pos: scratch.pos_buf.as_mut_ptr(),
+            n_seq_id: scratch.n_seq_buf.as_mut_ptr(),
+            seq_id: scratch.seq_ptrs.as_mut_ptr(),
+            logits: scratch.logits_flags.as_mut_ptr(),
         };
 
-        // SAFETY: All batch buffers stay alive and pinned on stack/heap for the duration of llama_decode.
+        // SAFETY: All batch scratch buffers stay alive and untouched for the duration of llama_decode.
         let rc = unsafe { (self.lib.symbols.decode)(self.ctx, batch) };
         if rc != 0 {
             return Err(FfiError::RuntimeCallFailed {
@@ -1599,34 +1744,7 @@ impl LlamaSession {
         }
         self.decode_calls += 1;
         self.slot_kv_lens.insert(slot_id, kv_pos + n);
-
-        if !all_logits && !want_last_logit {
-            return Ok(Vec::new());
-        }
-
-        let indices: Vec<i32> = if all_logits {
-            (0..n_i32).collect()
-        } else {
-            vec![n_i32 - 1]
-        };
-
-        let mut out = Vec::with_capacity(indices.len());
-        for idx in indices {
-            // SAFETY: `llama_get_logits_ith` returns a pointer to `vocab_size` floats for flagged batch indices.
-            let ptr = unsafe { (self.lib.symbols.get_logits_ith)(self.ctx, idx) };
-            if ptr.is_null() {
-                return Err(FfiError::RuntimeCallFailed {
-                    call: "llama_get_logits_ith",
-                    code: -1,
-                    detail: format!("null logits pointer for batch index {idx}"),
-                });
-            }
-            // SAFETY: Pointer is valid for `self.vocab_size` contiguous `f32` elements until next decode.
-            let slice = unsafe { std::slice::from_raw_parts(ptr, self.vocab_size) };
-            out.push(slice.to_vec());
-        }
-
-        Ok(out)
+        Ok(n_i32)
     }
 
     /// Snapshots `slot_id`'s KV + recurrent SSM state into its dedicated GPU shadow sequence
@@ -1734,7 +1852,7 @@ impl LlamaSession {
 
         self.slot_kv_lens.insert(slot_id, pre_batch_kv_pos);
         if !accepted_prefix.is_empty() {
-            let _ = self.decode_single_chunk_logits(
+            let _ = self.decode_single_chunk_into_ctx(
                 slot_id,
                 phys,
                 pre_batch_kv_pos,

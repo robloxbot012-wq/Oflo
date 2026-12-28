@@ -63,7 +63,10 @@ public partial class CloudView : UserControl
         RightListToggle.SelectionChanged += idx =>
         {
             _showProjectsInsteadOfTools = idx == 1;
-            Render(_lastSnap, _lastWindow);
+            if (ThemeManager.Instance.IsHeadlessCapture)
+                Render(_lastSnap, _lastWindow);
+            else
+                Dispatcher.BeginInvoke(new Action(() => Render(_lastSnap, _lastWindow)), DispatcherPriority.Loaded);
         };
 
         Loaded += (_, _) =>
@@ -76,7 +79,7 @@ public partial class CloudView : UserControl
         IsVisibleChanged += (_, _) =>
         {
             if (IsVisible)
-                Dispatcher.BeginInvoke(new Action(() => UpdateHarnessTabVisuals(animate: false)), DispatcherPriority.Loaded);
+                Dispatcher.BeginInvoke(new Action(() => UpdateHarnessTabVisuals(animate: _harnessLens.IsAnimating)), DispatcherPriority.Loaded);
         };
         Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
 
@@ -452,7 +455,10 @@ public partial class CloudView : UserControl
                 {
                     _selectedHarnessId = capturedId;
                     UpdateHarnessTabVisuals(animate: true);
-                    Render(_lastSnap, _lastWindow);
+                    if (ThemeManager.Instance.IsHeadlessCapture)
+                        Render(_lastSnap, _lastWindow);
+                    else
+                        Dispatcher.BeginInvoke(new Action(() => Render(_lastSnap, _lastWindow)), DispatcherPriority.Loaded);
                 }
             };
 
@@ -468,7 +474,7 @@ public partial class CloudView : UserControl
     private void HarnessTabHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (IsVisible)
-            UpdateHarnessTabVisuals(animate: false);
+            UpdateHarnessTabVisuals(animate: _harnessLens.IsAnimating);
     }
 
     private void UpdateHarnessTabVisuals(bool animate)

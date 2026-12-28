@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import random
+import secrets
 import sys
 import time
 import unicodedata
@@ -16,7 +17,7 @@ from graphify.auto.models import (
     DEFAULT_MAX_AUTO_CODE_FILES,
 )
 
-_WIN_RETRY_ERRNOS = {5, 32}
+_WIN_RETRY_ERRNOS = {5, 32, 33}
 _MAX_LOG_BYTES = 512 * 1024
 
 
@@ -117,27 +118,90 @@ def format_hook_command(exe: str, script: str, args: str) -> str:
     return cmd
 
 
-def read_json_resilient(path: Path, retries: int = 3, sleep_s: float = 0.015) -> dict[str, Any] | None:
+def read_json_resilient(
+    path: Path,
+    retries: int = 3,
+    sleep_s: float = 0.015,
+    retry_missing: bool = False,
+) -> dict[str, Any] | None:
     for attempt in range(retries):
         try:
             raw = path.read_text(encoding="utf-8-sig")
             data = json.loads(raw)
             return data if isinstance(data, dict) else None
         except FileNotFoundError:
+            if retry_missing and attempt + 1 < retries:
+                time.sleep(sleep_s)
+                continue
             return None
         except PermissionError:
             if attempt + 1 < retries:
                 time.sleep(sleep_s)
                 continue
             return None
-        except (OSError, json.JSONDecodeError, ValueError):
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if os.name == "nt" and winerr in _WIN_RETRY_ERRNOS and attempt + 1 < retries:
+                time.sleep(sleep_s)
+                continue
+            return None
+        except (json.JSONDecodeError, ValueError):
             return None
     return None
 
 
+def validate_auto_state(raw: Any) -> dict[str, Any] | None:
+    """Return raw if it is a structurally valid auto_state.json payload, else None."""
+    if not isinstance(raw, dict):
+        return None
+    sv = raw.get("schema_version")
+    if sv is not None and (isinstance(sv, bool) or not isinstance(sv, int) or sv < 1):
+        return None
+    rev = raw.get("revision")
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
+        return None
+    epoch_id = raw.get("epoch_id")
+    if not isinstance(epoch_id, str) or not epoch_id.strip():
+        return None
+    dir_mtimes = raw.get("dir_mtimes")
+    if not isinstance(dir_mtimes, dict) or not dir_mtimes:
+        return None
+    for k, v in dir_mtimes.items():
+        if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int):
+            return None
+    revisions = raw.get("revisions")
+    if not isinstance(revisions, list):
+        return None
+    git_fp = raw.get("git_fingerprint")
+    if git_fp is not None and not isinstance(git_fp, dict):
+        return None
+    ignore_mtimes = raw.get("ignore_mtimes")
+    if ignore_mtimes is not None and not isinstance(ignore_mtimes, dict):
+        return None
+    ignored_candidates = raw.get("ignored_candidates")
+    if ignored_candidates is not None and not isinstance(ignored_candidates, list):
+        return None
+    stats = raw.get("stats")
+    if stats is not None and not isinstance(stats, dict):
+        return None
+    base_seed = raw.get("base_seed_cache")
+    if base_seed is not None and not isinstance(base_seed, dict):
+        return None
+    for ts_key in ("updated_at", "checked_at"):
+        ts_val = raw.get(ts_key)
+        if ts_val is not None and (isinstance(ts_val, bool) or not isinstance(ts_val, (int, float))):
+            return None
+    return raw
+
+
+def load_valid_auto_state(out_dir: str | Path) -> dict[str, Any] | None:
+    """Load and schema-validate graphify-out/auto_state.json; return None if missing or corrupt."""
+    return validate_auto_state(read_json_resilient(Path(out_dir) / "auto_state.json"))
+
+
 def write_text_atomic_stdlib(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{random.randint(10000, 99999)}.tmp"
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)

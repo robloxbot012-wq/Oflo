@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -13,8 +14,13 @@ namespace LocalAideMonitor.Services.Collectors;
 
 public sealed class AntigravityCollector : IUsageCollector
 {
+    private static readonly IReadOnlyDictionary<string, string> EmptyProjectMap =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
     private readonly string? _brainOverride;
     private readonly string? _summariesDbOverride;
+    private readonly object _projectMapLock = new();
+    private ProjectMapCacheEntry? _projectMapCache;
 
     public AntigravityCollector(string? brainDir = null, string? summariesDbPath = null)
     {
@@ -41,7 +47,7 @@ public sealed class AntigravityCollector : IUsageCollector
             : !string.IsNullOrWhiteSpace(settings.AntigravitySummariesDbPath) ? settings.AntigravitySummariesDbPath
             : Path.Combine(home, ".gemini", "antigravity", "conversation_summaries.db");
 
-        Dictionary<string, string>? projectByConv = null;
+        IReadOnlyDictionary<string, string>? projectByConv = null;
 
         IEnumerable<string> convDirs;
         try
@@ -205,11 +211,31 @@ public sealed class AntigravityCollector : IUsageCollector
         return result;
     }
 
-    private static Dictionary<string, string> LoadProjectMap(string summariesDbPath)
+    private IReadOnlyDictionary<string, string> LoadProjectMap(string summariesDbPath)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(summariesDbPath)) return map;
+        var sig = GetDbFileSignature(summariesDbPath);
+        if (!sig.Exists)
+        {
+            lock (_projectMapLock)
+                _projectMapCache = null;
+            return EmptyProjectMap;
+        }
 
+        lock (_projectMapLock)
+        {
+            var cached = _projectMapCache;
+            if (cached != null
+                && string.Equals(cached.DbPath, summariesDbPath, StringComparison.OrdinalIgnoreCase)
+                && cached.DbLength == sig.DbLength
+                && cached.DbLastWriteTimeUtc == sig.DbLastWriteTimeUtc
+                && cached.WalLength == sig.WalLength
+                && cached.WalLastWriteTimeUtc == sig.WalLastWriteTimeUtc)
+            {
+                return cached.Map;
+            }
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             SafeSqliteReader.ReadWithSnapshot(summariesDbPath, conn =>
@@ -231,8 +257,9 @@ public sealed class AntigravityCollector : IUsageCollector
                                 map[id] = leaf;
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        Trace.WriteLine($"[AntigravityCollector] conversations_fts lookup skipped: {ex.Message}");
                     }
                 }
 
@@ -252,19 +279,63 @@ public sealed class AntigravityCollector : IUsageCollector
                                 map[id] = leaf;
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        Trace.WriteLine($"[AntigravityCollector] conversation_summaries lookup skipped: {ex.Message}");
                     }
                 }
                 return true;
             });
         }
-        catch
+        catch (Exception ex)
         {
+            Trace.WriteLine($"[AntigravityCollector] Failed to load project map from '{summariesDbPath}': {ex.Message}");
+            return map;
+        }
+
+        lock (_projectMapLock)
+        {
+            _projectMapCache = new ProjectMapCacheEntry(
+                summariesDbPath,
+                sig.DbLength,
+                sig.DbLastWriteTimeUtc,
+                sig.WalLength,
+                sig.WalLastWriteTimeUtc,
+                map);
         }
 
         return map;
     }
+
+    private static (bool Exists, long DbLength, DateTime DbLastWriteTimeUtc, long WalLength, DateTime WalLastWriteTimeUtc) GetDbFileSignature(string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath))
+            return (false, 0L, DateTime.MinValue, 0L, DateTime.MinValue);
+
+        var dbInfo = new FileInfo(dbPath);
+        long dbLen = dbInfo.Length;
+        DateTime dbWrite = dbInfo.LastWriteTimeUtc;
+
+        long walLen = 0L;
+        DateTime walWrite = DateTime.MinValue;
+        string walPath = dbPath + "-wal";
+        if (File.Exists(walPath))
+        {
+            var walInfo = new FileInfo(walPath);
+            walLen = walInfo.Length;
+            walWrite = walInfo.LastWriteTimeUtc;
+        }
+
+        return (true, dbLen, dbWrite, walLen, walWrite);
+    }
+
+    private sealed record ProjectMapCacheEntry(
+        string DbPath,
+        long DbLength,
+        DateTime DbLastWriteTimeUtc,
+        long WalLength,
+        DateTime WalLastWriteTimeUtc,
+        Dictionary<string, string> Map);
 
     private static string? TryGetConversationId(string transcriptPath)
     {

@@ -986,8 +986,19 @@ def _compute_diloco_assignments(
         zip(fits_info, weights)
     ):
         target_b_i = max(1, int(round(min_global * w)))
-        m_i = min(best_m, target_b_i)
+        max_m = min(best_m, target_b_i)
+        # Pick largest m_i <= max_m minimizing batch overshoot (m_i * ga_i - target_b_i) so
+        # heterogeneous DiLoCo replicas stay throughput-balanced at every sync barrier.
+        m_i = max_m
         ga_i = max(1, int(math.ceil(target_b_i / m_i)))
+        best_score = (m_i * ga_i - target_b_i, -m_i)
+        for cand_m in range(max_m, 0, -1):
+            cand_ga = max(1, int(math.ceil(target_b_i / cand_m)))
+            score = (cand_m * cand_ga - target_b_i, -cand_m)
+            if score < best_score:
+                best_score = score
+                m_i = cand_m
+                ga_i = cand_ga
         assignments.append(
             NodeAssignment(
                 node_id=prof.node_id,

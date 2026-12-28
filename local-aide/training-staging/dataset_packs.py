@@ -81,6 +81,23 @@ REDACT_PATTERNS = [
     re.compile(r"(?i)\b(password|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
 ]
 
+_REDACT_COMBINED_RE = re.compile(
+    "|".join(
+        (
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+            r"\bsk-ant-[A-Za-z0-9_-]{12,}\b",
+            r"\bsk-[A-Za-z0-9_-]{16,}\b",
+            r"\bAIza[0-9A-Za-z_-]{20,}\b",
+            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b",
+            r"\bAKIA[0-9A-Z]{16}\b",
+            r"(?i:\bbearer\s+[A-Za-z0-9._-]{16,})",
+            r"(?i:\b(?:password|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,})",
+        )
+    )
+)
+
+_PACK_ID_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
+
 
 def load_packs_catalog(path: Optional[Path | str] = None) -> Dict[str, Any]:
     target = Path(path) if path is not None else DEFAULT_PACKS_PATH
@@ -94,14 +111,14 @@ def load_packs_catalog(path: Optional[Path | str] = None) -> Dict[str, Any]:
 
 def redact_secrets(text: str) -> str:
     """Redact API keys, private keys, bearer tokens, and inline secrets."""
-    out = str(text or "")
-    for pat in REDACT_PATTERNS:
-        out = pat.sub("[REDACTED]", out)
-    return out
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return _REDACT_COMBINED_RE.sub("[REDACTED]", raw)
 
 
 def normalize_hash(text: str) -> str:
-    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    norm = " ".join((text or "").lower().split())
     return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
@@ -412,15 +429,16 @@ def normalize_row(
         txt = redact_secrets(str(raw.get("text") or "").strip())
         if len(txt) < 16:
             return None
+        txt_hash = normalize_hash(txt)
         rec = {
             "pack_id": pack_id,
             "source": source_id,
             "category": cat,
             "schema": "text",
             "text": txt,
-            "prompt_hash": normalize_hash(txt),
+            "prompt_hash": txt_hash,
+            "content_hash": txt_hash,
         }
-        rec["content_hash"] = normalize_hash(txt)
         return rec
 
     if schema == "messages" and isinstance(raw.get("messages"), list):
@@ -986,7 +1004,7 @@ def append_to_local_buffer(
         return 0
     bdir = Path(buffer_dir)
     bdir.mkdir(parents=True, exist_ok=True)
-    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    clean_pack = _PACK_ID_CLEAN_RE.sub("_", (pack_id or "general").strip().lower()) or "general"
     buf_path = bdir / f"{clean_pack}.jsonl"
     cap = max(1, int(max_rows))
 
@@ -1030,7 +1048,7 @@ def load_local_buffer(
 ) -> Any:
     """Read valid curated rows from ``datasets/local_buffer/<pack_id>.jsonl``."""
     bdir = Path(buffer_dir)
-    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    clean_pack = _PACK_ID_CLEAN_RE.sub("_", (pack_id or "general").strip().lower()) or "general"
     buf_path = bdir / f"{clean_pack}.jsonl"
     if not buf_path.is_file():
         return ([], 0, False) if return_cursor else []

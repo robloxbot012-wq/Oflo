@@ -37,6 +37,33 @@ def _safe_edge_weight(raw: object) -> float:
     return _coerce_weight_with_flag(raw)[0]
 
 
+_MASK256 = (1 << 256) - 1
+
+
+def _active_partition_backend() -> str:
+    """Return an identifier for the active community-detection backend.
+
+    Inspects ``sys.modules`` and ``importlib.util.find_spec`` without eagerly
+    importing heavy packages (``graspologic``/``umap``/``numba``).
+    """
+    import importlib.util
+
+    for mod_name, backend_id in (
+        ("graspologic_native", "graspologic_native"),
+        ("graspologic", "graspologic"),
+    ):
+        if mod_name in sys.modules:
+            if sys.modules[mod_name] is not None:
+                return backend_id
+            continue
+        try:
+            if importlib.util.find_spec(mod_name) is not None:
+                return backend_id
+        except (ImportError, ValueError):
+            pass
+    return "louvain"
+
+
 def _topology_hash(
     G: nx.Graph,
     *,
@@ -45,43 +72,53 @@ def _topology_hash(
     ambiguous_scale: float,
 ) -> str:
     """Cheap, order-independent fingerprint of everything that affects the
-    partition: the node set, the weighted + confidence-tagged edge set, and the
-    clustering parameters.
+    partition: the node set, the weighted + confidence-tagged edge set, the
+    active clustering backend, and the clustering parameters.
 
-    Node and edge contributions are folded in by XORing each element's SHA-256,
-    so the result is independent of NetworkX's (hash-seed-dependent) iteration
-    order without paying for a global sort of nodes or edges - the whole point is
-    to be dramatically cheaper than the community detection it guards. Edge
-    endpoints are canonicalised as an unordered pair so the (A,B)/(B,A)
-    adjacency-order flip #1667 describes does not change the hash.
+    Node and edge contributions are folded with 256-bit wrapping addition of
+    each element's 16-byte BLAKE2b digest, so the result is independent of
+    NetworkX's (hash-seed-dependent) iteration order without paying for a
+    global sort and without XOR's parallel-edge cancellation bug on
+    multigraphs. Edge endpoints are canonicalised as an unordered pair so the
+    (A,B)/(B,A) adjacency-order flip #1667 describes does not change the hash.
 
     Raw ``weight`` and ``confidence`` are hashed (not the post-scaling effective
     weight) together with ``ambiguous_scale``; since the reweight in cluster() is
     a deterministic function of exactly those, equal inputs here mean an
     identical effective graph, hence an identical partition.
     """
+    blake2b = hashlib.blake2b
     acc_nodes = 0
     for n in G.nodes():
-        d = hashlib.sha256(b"n\x00" + str(n).encode("utf-8", "replace")).digest()
-        acc_nodes ^= int.from_bytes(d, "big")
+        d = blake2b(b"n\x00" + str(n).encode("utf-8", "replace"), digest_size=16).digest()
+        acc_nodes = (acc_nodes + int.from_bytes(d, "big")) & _MASK256
     acc_edges = 0
     for u, v, attrs in G.edges(data=True):
-        a, b = sorted((str(u), str(v)))
+        su = str(u)
+        sv = str(v)
+        if su <= sv:
+            a, b = su, sv
+        else:
+            a, b = sv, su
         w = repr(_safe_edge_weight(attrs.get("weight", 1.0)))
         c = str(attrs.get("confidence", ""))
         payload = ("e\x00" + a + "\x01" + b + "\x01" + w + "\x01" + c).encode(
             "utf-8", "replace"
         )
-        acc_edges ^= int.from_bytes(hashlib.sha256(payload).digest(), "big")
+        acc_edges = (
+            acc_edges + int.from_bytes(blake2b(payload, digest_size=16).digest(), "big")
+        ) & _MASK256
     h = hashlib.sha256()
     h.update(
         repr(
             (
-                "topology-v1",
+                "topology-v2",
                 float(resolution),
                 None if exclude_hubs_percentile is None else float(exclude_hubs_percentile),
                 float(ambiguous_scale),
                 bool(G.is_directed()),
+                bool(G.is_multigraph()),
+                _active_partition_backend(),
                 G.number_of_nodes(),
                 G.number_of_edges(),
             )
@@ -89,7 +126,7 @@ def _topology_hash(
     )
     h.update(acc_nodes.to_bytes(32, "big"))
     h.update(acc_edges.to_bytes(32, "big"))
-    return "v1:" + h.hexdigest()
+    return "v2:" + h.hexdigest()
 
 
 def _load_cached_partition(

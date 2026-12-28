@@ -244,13 +244,25 @@ class SFTWorkload:
         input_ids = batch["input_ids"]
         attention_mask = batch.get("attention_mask")
         labels = batch["labels"]
-        fwd_kw: Dict[str, Any] = {"input_ids": input_ids, "attention_mask": attention_mask, "use_cache": False}
         if hasattr(model, "is_last_stage"):
-            fwd_kw["return_logits"] = True
-        out = model(**fwd_kw)
-        logits = out.logits if hasattr(out, "logits") else out
-        loss, valid_tokens = self.compute_loss(logits, labels)
-        loss.backward()
+            out = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=labels,
+                use_cache=False,
+                return_logits=False,
+                chunk_size=self.config.chunk_size,
+                loss_reduction="mean",
+            )
+            assert out.loss is not None
+            loss = out.loss
+            valid_tokens = int(out.valid_tokens)
+        else:
+            out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            logits = out.logits if hasattr(out, "logits") else out
+            loss, valid_tokens = self.compute_loss(logits, labels)
+        if valid_tokens > 0 and loss.requires_grad:
+            loss.backward()
         trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm).item()
@@ -292,7 +304,12 @@ class SFTWorkload:
         round_idx: int,
     ) -> WorkloadStepResult:
         t0 = time.perf_counter()
-        res = diloco_engine.run_round(batches, round_idx=round_idx, loss_fn=self.compute_loss)
+        use_chunked = hasattr(getattr(diloco_engine, "model", None), "is_last_stage")
+        res = diloco_engine.run_round(
+            batches,
+            round_idx=round_idx,
+            loss_fn=None if use_chunked else self.compute_loss,
+        )
         loss_val = float(res.get("loss", 0.0) if isinstance(res, Mapping) else getattr(res, "loss", 0.0))
         gn_val = float(res.get("grad_norm", 0.0) if isinstance(res, Mapping) else getattr(res, "grad_norm", 0.0))
         toks = int(res.get("tokens", 0) if isinstance(res, Mapping) else getattr(res, "tokens_processed", 0))
@@ -937,16 +954,21 @@ def compute_group_advantages(
     Zero-variance groups cleanly yield ``0.0`` advantage (never NaN or Inf).
     """
     g = max(1, int(group_size))
-    r = rewards.to(torch.float32).reshape(-1)
+    r = torch.nan_to_num(
+        rewards.to(torch.float32).reshape(-1),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
     if r.numel() % g != 0:
         raise ValueError(f"rewards length ({r.numel()}) must be divisible by group_size ({g})")
     grouped = r.view(-1, g)
     mean = grouped.mean(dim=-1, keepdim=True)
     std = grouped.std(dim=-1, unbiased=False, keepdim=True)
     centered = grouped - mean
-    zero_var = std < eps
+    zero_var = (~torch.isfinite(std)) | (std < eps)
     adv = torch.where(zero_var, torch.zeros_like(centered), centered / (std + eps))
-    return adv.reshape(-1)
+    return torch.nan_to_num(adv.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def schulman_k3_kl(
@@ -1142,8 +1164,16 @@ class GRPOWorkload:
                 cur_mask = mb_mask
 
                 for step_i in range(max_new):
+                    next_logits = torch.nan_to_num(
+                        next_logits, nan=0.0, posinf=1e4, neginf=-1e4
+                    )
                     if self.config.temperature > 0.0:
-                        scaled = next_logits / float(self.config.temperature)
+                        scaled = torch.nan_to_num(
+                            next_logits / float(self.config.temperature),
+                            nan=0.0,
+                            posinf=1e4,
+                            neginf=-1e4,
+                        )
                         probs = F.softmax(scaled, dim=-1)
                         if 0.0 < self.config.top_p < 1.0:
                             sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
@@ -1399,15 +1429,29 @@ class GRPOWorkload:
 
         labels = rollout.full_input_ids.clone()
         labels[:, : rollout.prompt_len] = -100
-        ref_logits = pipeline_engine.forward_only_no_grad(
-            {"input_ids": rollout.full_input_ids, "attention_mask": rollout.full_attention_mask},
-            disable_adapters=True,
-        )
-        if is_last and ref_logits is not None:
-            ref_tok_lps, _ = compute_per_token_logprobs(
-                ref_logits, labels.to(ref_logits.device), chunk_size=self.config.chunk_size
+        ref_mb_size = max(1, int(self.config.decode_microbatch_size))
+        ref_chunks: List[torch.Tensor] = []
+        for start in range(0, total_n, ref_mb_size):
+            end = min(start + ref_mb_size, total_n)
+            ref_logits = pipeline_engine.forward_only_no_grad(
+                {
+                    "input_ids": rollout.full_input_ids[start:end],
+                    "attention_mask": rollout.full_attention_mask[start:end],
+                },
+                disable_adapters=True,
             )
-            ref_comp_lps = ref_tok_lps[:, rollout.prompt_len - 1 : rollout.prompt_len - 1 + comp_len]
+            if is_last and ref_logits is not None:
+                chunk_lps, _ = compute_per_token_logprobs(
+                    ref_logits,
+                    labels[start:end].to(ref_logits.device),
+                    chunk_size=self.config.chunk_size,
+                )
+                ref_chunks.append(
+                    chunk_lps[:, rollout.prompt_len - 1 : rollout.prompt_len - 1 + comp_len]
+                )
+                del ref_logits, chunk_lps
+        if is_last and ref_chunks:
+            ref_comp_lps = torch.cat(ref_chunks, dim=0)
         else:
             ref_comp_lps = torch.zeros((total_n, comp_len), dtype=torch.float32, device=prompt_input_ids.device)
 

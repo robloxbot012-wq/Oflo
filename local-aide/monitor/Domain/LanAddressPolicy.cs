@@ -248,13 +248,33 @@ public static class LanAddressPolicy
 
         results.Sort((a, b) =>
         {
-            int rankA = a.LinkClass == ClusterLinkClass.WiredEthernet ? 2 : (a.LinkClass == ClusterLinkClass.Wifi ? 1 : 0);
-            int rankB = b.LinkClass == ClusterLinkClass.WiredEthernet ? 2 : (b.LinkClass == ClusterLinkClass.Wifi ? 1 : 0);
+            int rankA = ScoreInterfacePriority(a);
+            int rankB = ScoreInterfacePriority(b);
             int cmp = rankB.CompareTo(rankA);
             if (cmp != 0) return cmp;
             return b.SpeedMbps.CompareTo(a.SpeedMbps);
         });
         return results;
+    }
+
+    public static bool IsIcsDirectEthernet(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        byte[] b = address.GetAddressBytes();
+        return b[0] == 192 && b[1] == 168 && b[2] == 137;
+    }
+
+    public static bool IsPhysicalDirectEthernet(LocalClusterInterfaceInfo info) =>
+        info.LinkClass == ClusterLinkClass.WiredEthernet
+        && (info.IsLinkLocal || IsIcsDirectEthernet(info.Address));
+
+    private static int ScoreInterfacePriority(LocalClusterInterfaceInfo info)
+    {
+        if (IsPhysicalDirectEthernet(info)) return 3;
+        if (info.LinkClass == ClusterLinkClass.WiredEthernet) return 2;
+        if (info.LinkClass == ClusterLinkClass.Wifi) return 1;
+        return 0;
     }
 
     /// <summary>

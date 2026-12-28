@@ -8,37 +8,19 @@ import os
 import posixpath
 import re
 import sys
-import textwrap
 import functools
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import MutableMapping
 from pathlib import Path, PurePath
 from typing import Any, Callable, Iterable
 
-from .cache import load_cached, save_cached
-from .cargo_introspect import package_name
 from .ids import STYLESHEET_REFERENCE_PREFIX
-from .security import redact_secrets
-from .mcp_ingest import extract_mcp_config, is_mcp_config_path
-from .manifest_ingest import extract_package_manifest, is_package_manifest_path
 from .resolver_registry import (
     LanguageResolver,
     register as register_language_resolver,
     run_language_resolvers,
 )
-from .ruby_resolution import resolve_ruby_member_calls
-from .csharp_dispatch import resolve_csharp_interface_dispatch
-from .go_dispatch import resolve_go_interface_dispatch
-from .kotlin_dispatch import resolve_kotlin_interface_dispatch
-from .java_dispatch import resolve_java_interface_dispatch
-from .swift_dispatch import resolve_swift_protocol_dispatch
-from .pascal_class_resolution import resolve_pascal_base_classes
-from .dfm_resolution import resolve_dfm_handlers
-from .pascal_resolution import resolve_pascal_inherited_calls
-from .pascal_singleton_resolution import resolve_pascal_singleton_calls
-from .cpp_resolution import CppTypeLookup
-from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.rcfile import (
@@ -48,7 +30,6 @@ from graphify.rcfile import (
     get_language_overrides,
     set_language_overrides,
 )
-from graphify.extractors.engine import _cpp_is_header_guard, _cpp_qualified_matches, _js_import_is_type_only
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -61,55 +42,6 @@ from graphify.extractors.base import (  # noqa: F401
     active_scan_root,
     set_active_scan_root,
 )
-from graphify.extractors.apex import extract_apex  # noqa: F401
-from graphify.extractors.bash import extract_bash  # noqa: F401
-from graphify.extractors.blade import extract_blade  # noqa: F401
-from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
-from graphify.extractors.liquid import extract_liquid  # noqa: F401
-from graphify.extractors.css import extract_css  # noqa: F401
-from graphify.extractors.shopify_theme_json import (  # noqa: F401
-    extract_shopify_theme_json,
-    is_shopify_theme_json_path,
-)
-from graphify.extractors.csharp import (
-    CsharpNameResolver,
-    _is_cs_file,
-    _is_dotnet_source_file,
-    _resolve_cross_file_csharp_imports,
-    _resolve_csharp_type_references,
-    bare_csharp_method_labels_in_nodes,
-    is_csharp_constructor_node,
-    is_csharp_explicit_interface_node,
-)
-from graphify.extractors.dart import extract_dart  # noqa: F401
-from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm  # noqa: F401
-from graphify.extractors.elixir import extract_elixir  # noqa: F401
-from graphify.extractors.erlang import extract_erlang, resolve_erlang_remote_calls  # noqa: F401
-from graphify.extractors.fortran import _cpp_preprocess, extract_fortran  # noqa: F401
-from graphify.extractors.go import _GO_PREDECLARED_FUNCS, extract_go  # noqa: F401
-from graphify.extractors.json_config import extract_json  # noqa: F401
-from graphify.extractors.yaml_config import extract_yaml  # noqa: F401
-from graphify.extractors.commonlisp import extract_commonlisp  # noqa: F401
-from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE  # noqa: F401
-from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
-from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
-from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
-from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
-from graphify.extractors.razor import extract_razor  # noqa: F401
-from graphify.extractors.robot import extract_robot  # noqa: F401
-from graphify.extractors.rust import extract_rust  # noqa: F401
-from graphify.extractors.sln import extract_sln  # noqa: F401
-from graphify.extractors.solidity import (  # noqa: F401
-    extract_solidity,
-    resolve_solidity_inherited_calls,
-    resolve_solidity_type_references,
-)
-from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
-from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
-from graphify.extractors.verilog import extract_verilog  # noqa: F401
-from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
-from graphify.extractors.zig import extract_zig  # noqa: F401
-from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
 
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
@@ -219,15 +151,301 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _workspace_globs,
 )
 
-from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
+# Lazy re-export map (PEP 562): per-language extractors, cross-file resolvers,
+# engine helpers, and optional-subsystem helpers are loaded on first
+# suffix/shebang/name hit and cached in module globals so `import graphify.extract`
+# stays lightweight while preserving exact object identity with
+# `graphify.extractors.LANGUAGE_EXTRACTORS` and `graphify.extractors.engine`.
+_ENGINE_LAZY_NAMES: tuple[str, ...] = (
+    "PYTEST_FIXTURE_UNTYPED",
+    "REFERENCE_CONTEXTS",
+    "_CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS",
+    "_C_PRIMITIVE_TYPE_NODES",
+    "_JAVA_ANNOTATION_NOISE",
+    "_JAVA_BUILTIN_TYPES",
+    "_JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS",
+    "_JS_FUNCTION_VALUE_TYPES",
+    "_JS_SCOPE_BOUNDARY",
+    "_PYTHON_ANNOTATION_NOISE",
+    "_PYTHON_TYPE_CONTAINERS",
+    "_RUBY_CLASS_FACTORIES",
+    "_c_collect_type_refs",
+    "_cpp_collect_type_refs",
+    "_cpp_declarator_name",
+    "_cpp_is_header_guard",
+    "_cpp_local_var_types",
+    "_cpp_qualified_matches",
+    "_csharp_attribute_names",
+    "_csharp_classify_base",
+    "_csharp_collect_type_refs",
+    "_csharp_extra_walk",
+    "_csharp_namespace_id",
+    "_csharp_namespace_name",
+    "_csharp_pick_overload",
+    "_csharp_pre_scan_interfaces",
+    "_csharp_type_parameters_in_scope",
+    "_dynamic_import_js",
+    "_extract_generic",
+    "_find_body",
+    "_find_require_call",
+    "_first_fitting_overload",
+    "_get_cpp_func_name",
+    "_get_parser",
+    "_java_annotation_names",
+    "_java_collect_type_refs",
+    "_java_extra_walk",
+    "_java_type_parameters_in_scope",
+    "_js_collect_pattern_idents",
+    "_js_dispatch_value_idents",
+    "_js_extra_walk",
+    "_js_import_is_type_only",
+    "_js_local_bound_names",
+    "_js_member_assignment_target",
+    "_js_module_bound_names",
+    "_kotlin_collect_type_refs",
+    "_kotlin_function_return_type_node",
+    "_kotlin_property_type_node",
+    "_kotlin_user_type_name",
+    "_php_collect_type_refs",
+    "_php_method_return_type_node",
+    "_php_name_text",
+    "_python_collect_assignment_targets",
+    "_python_collect_param_refs",
+    "_python_collect_type_refs",
+    "_python_local_bound_names",
+    "_python_module_bound_names",
+    "_python_param_names",
+    "_read_csharp_type_name",
+    "_require_imports_js",
+    "_ruby_const_last_name",
+    "_ruby_extra_walk",
+    "_ruby_local_class_bindings",
+    "_ruby_new_class_name",
+    "_scala_collect_type_refs",
+    "_semantic_reference_edge",
+    "_source_location",
+    "_swift_classify_base",
+    "_swift_collect_type_refs",
+    "_swift_constructor_type",
+    "_swift_declaration_keyword",
+    "_swift_extra_walk",
+    "_swift_local_var_types",
+    "_swift_pre_scan",
+    "_swift_property_name",
+    "_swift_property_type_node",
+    "_swift_receiver_name",
+    "_swift_user_type_name",
+    "_ts_decorator_name",
+    "_ts_descendant_decorators",
+    "_ts_emit_decorator_edges",
+    "_ts_extra_walk",
+    "_ts_method_name",
+    "_ts_receiver_type_table",
+    "take_python_parse",
+)
 
-from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_ANNOTATION_NOISE, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _first_fitting_overload, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    **{name: ("graphify.extractors.engine", name) for name in _ENGINE_LAZY_NAMES},
+    "load_cached": ("graphify.cache", "load_cached"),
+    "save_cached": ("graphify.cache", "save_cached"),
+    "package_name": ("graphify.cargo_introspect", "package_name"),
+    "redact_secrets": ("graphify.security", "redact_secrets"),
+    "sanitize_metadata": ("graphify.security", "sanitize_metadata"),
+    "extract_mcp_config": ("graphify.mcp_ingest", "extract_mcp_config"),
+    "is_mcp_config_path": ("graphify.mcp_ingest", "is_mcp_config_path"),
+    "extract_package_manifest": ("graphify.manifest_ingest", "extract_package_manifest"),
+    "is_package_manifest_path": ("graphify.manifest_ingest", "is_package_manifest_path"),
+    "resolve_ruby_member_calls": ("graphify.ruby_resolution", "resolve_ruby_member_calls"),
+    "resolve_csharp_interface_dispatch": ("graphify.csharp_dispatch", "resolve_csharp_interface_dispatch"),
+    "resolve_go_interface_dispatch": ("graphify.go_dispatch", "resolve_go_interface_dispatch"),
+    "resolve_kotlin_interface_dispatch": ("graphify.kotlin_dispatch", "resolve_kotlin_interface_dispatch"),
+    "resolve_java_interface_dispatch": ("graphify.java_dispatch", "resolve_java_interface_dispatch"),
+    "resolve_swift_protocol_dispatch": ("graphify.swift_dispatch", "resolve_swift_protocol_dispatch"),
+    "resolve_pascal_base_classes": ("graphify.pascal_class_resolution", "resolve_pascal_base_classes"),
+    "resolve_dfm_handlers": ("graphify.dfm_resolution", "resolve_dfm_handlers"),
+    "resolve_pascal_inherited_calls": ("graphify.pascal_resolution", "resolve_pascal_inherited_calls"),
+    "resolve_pascal_singleton_calls": ("graphify.pascal_singleton_resolution", "resolve_pascal_singleton_calls"),
+    "CppTypeLookup": ("graphify.cpp_resolution", "CppTypeLookup"),
+    "MARKDOWN_MENTION_SUFFIXES": ("graphify.markdown_resolution", "MARKDOWN_MENTION_SUFFIXES"),
+    "resolve_markdown_mentions": ("graphify.markdown_resolution", "resolve_markdown_mentions"),
+    "resolve_bash_source_edges": ("graphify.symbol_resolution", "resolve_bash_source_edges"),
+    "rust_scoped_call_survivors": ("graphify.symbol_resolution", "rust_scoped_call_survivors"),
+    "extract_apex": ("graphify.extractors.apex", "extract_apex"),
+    "extract_bash": ("graphify.extractors.bash", "extract_bash"),
+    "extract_blade": ("graphify.extractors.blade", "extract_blade"),
+    "extract_cobol": ("graphify.extractors.cobol", "extract_cobol"),
+    "resolve_cobol_copybook_performs": ("graphify.extractors.cobol", "resolve_cobol_copybook_performs"),
+    "extract_liquid": ("graphify.extractors.liquid", "extract_liquid"),
+    "extract_css": ("graphify.extractors.css", "extract_css"),
+    "extract_shopify_theme_json": ("graphify.extractors.shopify_theme_json", "extract_shopify_theme_json"),
+    "is_shopify_theme_json_path": ("graphify.extractors.shopify_theme_json", "is_shopify_theme_json_path"),
+    "CsharpNameResolver": ("graphify.extractors.csharp", "CsharpNameResolver"),
+    "_is_cs_file": ("graphify.extractors.csharp", "_is_cs_file"),
+    "_is_dotnet_source_file": ("graphify.extractors.csharp", "_is_dotnet_source_file"),
+    "_resolve_cross_file_csharp_imports": ("graphify.extractors.csharp", "_resolve_cross_file_csharp_imports"),
+    "_resolve_csharp_type_references": ("graphify.extractors.csharp", "_resolve_csharp_type_references"),
+    "bare_csharp_method_labels_in_nodes": ("graphify.extractors.csharp", "bare_csharp_method_labels_in_nodes"),
+    "is_csharp_constructor_node": ("graphify.extractors.csharp", "is_csharp_constructor_node"),
+    "is_csharp_explicit_interface_node": ("graphify.extractors.csharp", "is_csharp_explicit_interface_node"),
+    "extract_dart": ("graphify.extractors.dart", "extract_dart"),
+    "extract_dm": ("graphify.extractors.dm", "extract_dm"),
+    "extract_dmf": ("graphify.extractors.dm", "extract_dmf"),
+    "extract_dmi": ("graphify.extractors.dm", "extract_dmi"),
+    "extract_dmm": ("graphify.extractors.dm", "extract_dmm"),
+    "extract_elixir": ("graphify.extractors.elixir", "extract_elixir"),
+    "extract_erlang": ("graphify.extractors.erlang", "extract_erlang"),
+    "resolve_erlang_remote_calls": ("graphify.extractors.erlang", "resolve_erlang_remote_calls"),
+    "_cpp_preprocess": ("graphify.extractors.fortran", "_cpp_preprocess"),
+    "extract_fortran": ("graphify.extractors.fortran", "extract_fortran"),
+    "_GO_PREDECLARED_FUNCS": ("graphify.extractors.go", "_GO_PREDECLARED_FUNCS"),
+    "extract_go": ("graphify.extractors.go", "extract_go"),
+    "extract_json": ("graphify.extractors.json_config", "extract_json"),
+    "extract_yaml": ("graphify.extractors.yaml_config", "extract_yaml"),
+    "extract_commonlisp": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    "extract_markdown": ("graphify.extractors.markdown", "extract_markdown"),
+    "_MD_LINK_INDEX_CACHE": ("graphify.extractors.markdown", "_MD_LINK_INDEX_CACHE"),
+    "extract_ocaml": ("graphify.extractors.ocaml", "extract_ocaml"),
+    "extract_delphi_form": ("graphify.extractors.pascal_forms", "extract_delphi_form"),
+    "extract_lazarus_form": ("graphify.extractors.pascal_forms", "extract_lazarus_form"),
+    "extract_powershell": ("graphify.extractors.powershell", "extract_powershell"),
+    "extract_powershell_manifest": ("graphify.extractors.powershell", "extract_powershell_manifest"),
+    "extract_r": ("graphify.extractors.r", "extract_r"),
+    "resolve_r_sourced_calls": ("graphify.extractors.r", "resolve_r_sourced_calls"),
+    "extract_razor": ("graphify.extractors.razor", "extract_razor"),
+    "extract_robot": ("graphify.extractors.robot", "extract_robot"),
+    "extract_rust": ("graphify.extractors.rust", "extract_rust"),
+    "extract_sln": ("graphify.extractors.sln", "extract_sln"),
+    "extract_solidity": ("graphify.extractors.solidity", "extract_solidity"),
+    "resolve_solidity_inherited_calls": ("graphify.extractors.solidity", "resolve_solidity_inherited_calls"),
+    "resolve_solidity_type_references": ("graphify.extractors.solidity", "resolve_solidity_type_references"),
+    "_sql_norm_ident": ("graphify.extractors.sql", "_norm_ident"),
+    "extract_sql": ("graphify.extractors.sql", "extract_sql"),
+    "extract_terraform": ("graphify.extractors.terraform", "extract_terraform"),
+    "prepare_terraform": ("graphify.extractors.terraform", "prepare_terraform"),
+    "resolve_terraform_modules": ("graphify.extractors.terraform", "resolve_terraform_modules"),
+    "extract_verilog": ("graphify.extractors.verilog", "extract_verilog"),
+    "extract_vbnet": ("graphify.extractors.vbnet", "extract_vbnet"),
+    "resolve_vbnet_calls": ("graphify.extractors.vbnet", "resolve_vbnet_calls"),
+    "resolve_vbnet_partial_calls": ("graphify.extractors.vbnet", "resolve_vbnet_partial_calls"),
+    "extract_zig": ("graphify.extractors.zig", "extract_zig"),
+    "_PAS_BEGIN_END_TOKEN_RE": ("graphify.extractors.pascal", "_PAS_BEGIN_END_TOKEN_RE"),
+    "_PAS_CALL_RE": ("graphify.extractors.pascal", "_PAS_CALL_RE"),
+    "_PAS_END_SEMI_RE": ("graphify.extractors.pascal", "_PAS_END_SEMI_RE"),
+    "_PAS_IMPL_HEADER_RE": ("graphify.extractors.pascal", "_PAS_IMPL_HEADER_RE"),
+    "_PAS_KEYWORDS": ("graphify.extractors.pascal", "_PAS_KEYWORDS"),
+    "_PAS_METHOD_DECL_RE": ("graphify.extractors.pascal", "_PAS_METHOD_DECL_RE"),
+    "_PAS_MODULE_RE": ("graphify.extractors.pascal", "_PAS_MODULE_RE"),
+    "_PAS_TOKEN_RE": ("graphify.extractors.pascal", "_PAS_TOKEN_RE"),
+    "_PAS_TYPE_HEADER_RE": ("graphify.extractors.pascal", "_PAS_TYPE_HEADER_RE"),
+    "_PAS_USES_RE": ("graphify.extractors.pascal", "_PAS_USES_RE"),
+    "_extract_pascal_regex": ("graphify.extractors.pascal", "_extract_pascal_regex"),
+    "_pascal_find_body": ("graphify.extractors.pascal", "_pascal_find_body"),
+    "_pascal_split_bases": ("graphify.extractors.pascal", "_pascal_split_bases"),
+    "_pascal_split_sections": ("graphify.extractors.pascal", "_pascal_split_sections"),
+    "_pascal_split_uses": ("graphify.extractors.pascal", "_pascal_split_uses"),
+    "_pascal_strip_comments": ("graphify.extractors.pascal", "_pascal_strip_comments"),
+    "extract_pascal": ("graphify.extractors.pascal", "extract_pascal"),
+    "_objc_category_base_stem": ("graphify.extractors.objc", "_objc_category_base_stem"),
+    "_objc_local_var_types": ("graphify.extractors.objc", "_objc_local_var_types"),
+    "extract_objc": ("graphify.extractors.objc", "extract_objc"),
+    "extract_julia": ("graphify.extractors.julia", "extract_julia"),
+}
 
-from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
+_MISSING = object()
 
-from graphify.extractors.objc import _objc_category_base_stem, _objc_local_var_types, extract_objc  # noqa: E402,F401
 
-from graphify.extractors.julia import extract_julia  # noqa: E402,F401
+def _load_lazy(module_path: str, attr: str) -> Any:
+    return getattr(importlib.import_module(module_path), attr)
+
+
+def _resolve_attr(name: str) -> Any:
+    g = globals()
+    obj = g.get(name, _MISSING)
+    if obj is not _MISSING:
+        return obj
+    mod_path, attr = _LAZY_EXPORTS[name]
+    obj = _load_lazy(mod_path, attr)
+    g[name] = obj
+    return obj
+
+
+def _call_extract_generic(*args: Any, **kwargs: Any) -> dict:
+    return _resolve_attr("_extract_generic")(*args, **kwargs)
+
+
+def _lazy_get_cpp_func_name(*args: Any, **kwargs: Any):
+    return _resolve_attr("_get_cpp_func_name")(*args, **kwargs)
+
+
+def _lazy_resolver(module_path: str, attr: str) -> Callable:
+    """Defer importing a cross-file language resolver until a matching suffix is seen."""
+    resolved: Callable | None = None
+
+    def _run(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict]) -> None:
+        nonlocal resolved
+        if resolved is None:
+            resolved = _load_lazy(module_path, attr)
+        return resolved(per_file, all_nodes, all_edges)
+
+    _run.__name__ = attr
+    _run.__qualname__ = attr
+    return _run
+
+
+class _LazyDispatch(MutableMapping):
+    """Mutable dispatch map resolving ``(module_path, attr)`` specs on first hit."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items: dict[str, Any]) -> None:
+        self._items = dict(items)
+
+    def _resolve(self, key: str) -> Any:
+        val = self._items[key]
+        if isinstance(val, tuple):
+            val = _load_lazy(val[0], val[1])
+            self._items[key] = val
+        return val
+
+    def __getitem__(self, key: str) -> Any:
+        return self._resolve(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        val = self._items.get(key, _MISSING)
+        if val is _MISSING:
+            return default
+        if isinstance(val, tuple):
+            val = _load_lazy(val[0], val[1])
+            self._items[key] = val
+        return val
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._items[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._items[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._items
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def copy(self) -> dict[str, Any]:
+        return {k: self._resolve(k) for k in self._items}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 _RECURSION_LIMIT = 10_000
 
@@ -250,10 +468,13 @@ def _redact_rationale_labels(result: dict) -> dict:
     this runs on every extractor's output (before it is cached) rather than
     relying on each language extractor to call ``redact_secrets`` itself.
     """
+    _redact = None
     for node in result.get("nodes") or ():
         label = node.get("label")
         if node.get("file_type") == "rationale" and isinstance(label, str):
-            node["label"] = redact_secrets(label)
+            if _redact is None:
+                _redact = _resolve_attr("redact_secrets")
+            node["label"] = _redact(label)
     return result
 
 
@@ -1308,7 +1529,7 @@ def _import_c(node, source: bytes, file_nid: str, stem: str, edges: list, str_pa
                     parent = node.parent
                     unconditional = True
                     while parent is not None:
-                        if parent.type.startswith("preproc_") and not _cpp_is_header_guard(parent, source):
+                        if parent.type.startswith("preproc_") and not _resolve_attr("_cpp_is_header_guard")(parent, source):
                             unconditional = False
                         parent = parent.parent
                     edges.append({
@@ -1345,7 +1566,7 @@ def _import_c(node, source: bytes, file_nid: str, stem: str, edges: list, str_pa
                 # one (`<liba/Bus.h>`) can then resolve to a corpus header in
                 # _resolve_c_include_edges, and an unresolved standard header
                 # (`<functional>`) stays out of the bare-stem alias index.
-                edge_dict["metadata"] = sanitize_metadata({
+                edge_dict["metadata"] = _resolve_attr("sanitize_metadata")({
                     "raw_include": raw,
                     "include_kind": "quoted" if child.type != "system_lib_string" else "angle",
                 })
@@ -1377,7 +1598,7 @@ def _import_csharp(node, source: bytes, file_nid: str, stem: str, edges: list, s
         "source_file": str_path,
         "source_location": f"L{node.start_point[0] + 1}",
         "weight": 1.0,
-        "metadata": sanitize_metadata({k: v for k, v in
+        "metadata": _resolve_attr("sanitize_metadata")({k: v for k, v in
             {"using_kind": using_kind, "alias": alias, "target_fqn": target_fqn,
              "scope_kind": "namespace" if scope_stack else "file",
              "scope_id": scope_stack[-1] if scope_stack else None}.items() if v is not None}),
@@ -1437,7 +1658,7 @@ def _import_kotlin(node, source: bytes, file_nid: str, stem: str, edges: list, s
         "source_file": str_path,
         "source_location": f"L{node.start_point[0] + 1}",
         "weight": 1.0,
-        "metadata": sanitize_metadata({k: v for k, v in
+        "metadata": _resolve_attr("sanitize_metadata")({k: v for k, v in
             {"target_fqn": raw, "alias": alias}.items() if v is not None}),
     })
 
@@ -1694,7 +1915,7 @@ _CPP_CONFIG = LanguageConfig(
     call_accessor_field="field",
     function_boundary_types=frozenset({"function_definition"}),
     import_handler=_import_c,
-    resolve_function_name_fn=_get_cpp_func_name,
+    resolve_function_name_fn=_lazy_get_cpp_func_name,
 )
 
 def _ruby_sanitize_method_name(name: str) -> str:
@@ -1978,7 +2199,8 @@ def _shorten_rationale_label(text: str, width: int = 80) -> str:
     """
     # Redact BEFORE shortening: truncating first could cut a token mid-way and
     # leave an unredactable prefix in the label.
-    text = redact_secrets(text)
+    import textwrap
+    text = _resolve_attr("redact_secrets")(text)
     label = textwrap.shorten(text, width=width, placeholder="…")
     if label in ("", "…"):
         flat = " ".join(text.split())
@@ -2444,9 +2666,9 @@ def _normalize_ts_import_types(source: bytes, *, tsx: bool = False) -> bytes | N
 
 def extract_python(path: Path, *, root: Path | None = None) -> dict:
     """Extract classes, functions, and imports from a .py file via tree-sitter AST."""
-    result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root, preserve_call_sites=True)
+    result = _call_extract_generic(path, _PYTHON_CONFIG, scan_root=root, preserve_call_sites=True)
     # Taken unconditionally: the slot must not outlive the call that filled it.
-    parsed = take_python_parse(str(path))
+    parsed = _resolve_attr("take_python_parse")(str(path))
     if "error" not in result:
         _extract_python_rationale(path, result, parsed)
     return result
@@ -2570,7 +2792,7 @@ def extract_js(path: Path) -> dict:
             source_override = working if working is not source else None
         except OSError:
             pass
-    result = _extract_generic(path, config, source_override=source_override)
+    result = _call_extract_generic(path, config, source_override=source_override)
     if "error" not in result:
         _extract_js_rationale(path, result)
         _rescue_js_dynamic_imports(path, result, type_only_import_offsets=type_only_import_offsets)
@@ -2621,7 +2843,7 @@ def _rescue_js_dynamic_imports(
             type_only_import_offsets = set(type_only_import_offsets or ())
             type_only_import_offsets.update(
                 match.start() for match in _TS_IMPORT_CALL_RE.finditer(raw_source)
-                if _js_import_is_type_only(
+                if _resolve_attr("_js_import_is_type_only")(
                     root.descendant_for_byte_range(match.start(), match.start() + 1)
                 )
             )
@@ -2987,7 +3209,7 @@ def extract_svelte(path: Path) -> dict:
     if config is _TS_CONFIG:
         masked_bytes = _normalize_ts_import_types(masked_bytes) or masked_bytes
 
-    result = _extract_generic(path, config, source_override=masked_bytes)
+    result = _call_extract_generic(path, config, source_override=masked_bytes)
     try:
         import re as _re
         existing_ids = {n["id"] for n in result.get("nodes", [])}
@@ -3091,7 +3313,7 @@ def extract_astro(path: Path) -> dict:
         return {"nodes": [], "edges": []}
     masked = _astro_mask_non_script(src).encode("utf-8")
     masked = _normalize_ts_import_types(masked) or masked
-    result = _extract_generic(path, _TS_CONFIG, source_override=masked)
+    result = _call_extract_generic(path, _TS_CONFIG, source_override=masked)
     try:
         import re as _re
         src = _read_source_text(path, warn=False)
@@ -3287,7 +3509,7 @@ def extract_ejs(path: Path) -> dict:
 
     masked = _ejs_mask_non_script(src).encode("utf-8")
     masked = _normalize_ts_import_types(masked) or masked
-    result = _extract_generic(path, _TS_CONFIG, source_override=masked)
+    result = _call_extract_generic(path, _TS_CONFIG, source_override=masked)
 
     try:
         existing_ids = {n["id"] for n in result.get("nodes", [])}
@@ -3342,7 +3564,7 @@ def extract_vue(path: Path) -> dict:
             masked_bytes, tsx=config is _TSX_CONFIG
         ) or masked_bytes
 
-    result = _extract_generic(path, config, source_override=masked_bytes)
+    result = _call_extract_generic(path, config, source_override=masked_bytes)
 
     # Dynamic `import('…')` calls aren't edged by the AST pass; recover by regex,
     # mirroring extract_svelte/extract_astro.
@@ -3366,7 +3588,7 @@ def extract_vue(path: Path) -> dict:
 
 def extract_java(path: Path) -> dict:
     """Extract classes, interfaces, methods, constructors, and imports from a .java file."""
-    return _extract_generic(path, _JAVA_CONFIG)
+    return _call_extract_generic(path, _JAVA_CONFIG)
 
 
 def _is_spock_file(path: Path, ts_result: dict) -> bool:
@@ -3479,7 +3701,7 @@ def extract_groovy(path: Path) -> dict:
     Falls back to a regex-based Spock extractor when tree-sitter-groovy cannot parse
     ``def "feature name"()`` methods (common in Spock specification classes).
     """
-    result = _extract_generic(path, _GROOVY_CONFIG)
+    result = _call_extract_generic(path, _GROOVY_CONFIG)
     if _is_spock_file(path, result):
         result = _extract_spock_fallback(path, result)
     return result
@@ -3487,7 +3709,7 @@ def extract_groovy(path: Path) -> dict:
 
 def extract_c(path: Path) -> dict:
     """Extract functions and includes from a .c/.h file."""
-    return _extract_generic(path, _C_CONFIG)
+    return _call_extract_generic(path, _C_CONFIG)
 
 
 # doctest / Catch2 name each test case with a string literal
@@ -4106,7 +4328,7 @@ def _recover_cpp_conditional_initializers(path: Path, source: bytes, original: d
                 coverage["reason"] = "a branch view falls outside initializer or argument syntax"
                 return annotate(original)
         # Guard validation needs every call site, not a branch-dependent first call.
-        result = _extract_generic(
+        result = _call_extract_generic(
             path, _CPP_CONFIG, source_override=bytes(view), preserve_call_sites=True,
         )
         if result.get("parse_errors") or result.get("error"):
@@ -4217,11 +4439,11 @@ def extract_cpp(path: Path) -> dict:
         source = _read_source_bytes(path)
     except OSError:
         # Let _extract_generic report the read failure in its usual shape.
-        return _augment_cpp_string_tests(path, _extract_generic(path, _CPP_CONFIG))
+        return _augment_cpp_string_tests(path, _call_extract_generic(path, _CPP_CONFIG))
     source_override = _normalize_cpp_cli(source) or source
     source_override = _normalize_cpp_export_macros(source_override)
     source_override = _normalize_cpp_directive_comments(source_override)
-    result = _extract_generic(
+    result = _call_extract_generic(
         path, _CPP_CONFIG, source_override=source_override
     )
     result = _recover_cpp_conditional_initializers(path, source_override, result)
@@ -4230,7 +4452,7 @@ def extract_cpp(path: Path) -> dict:
 
 def extract_ruby(path: Path) -> dict:
     """Extract classes, methods, singleton methods, and calls from a .rb file."""
-    return _extract_generic(path, _RUBY_CONFIG)
+    return _call_extract_generic(path, _RUBY_CONFIG)
 
 
 def _csharp_string_opener(source: bytes, i: int) -> "tuple[int, int, bool, bool]":
@@ -4811,17 +5033,17 @@ def extract_csharp(path: Path) -> dict:
         source_override = _escape_csharp_contextual_names(
             source_override or source
         ) or source_override
-    return _extract_generic(path, _CSHARP_CONFIG, source_override=source_override)
+    return _call_extract_generic(path, _CSHARP_CONFIG, source_override=source_override)
 
 
 def extract_kotlin(path: Path) -> dict:
     """Extract classes, objects, functions, and imports from a .kt/.kts file."""
-    return _extract_generic(path, _KOTLIN_CONFIG)
+    return _call_extract_generic(path, _KOTLIN_CONFIG)
 
 
 def extract_scala(path: Path) -> dict:
     """Extract classes, objects, functions, and imports from a .scala file."""
-    return _extract_generic(path, _SCALA_CONFIG)
+    return _call_extract_generic(path, _SCALA_CONFIG)
 
 
 _PHP_SCRIPT_RE = re.compile(
@@ -4911,13 +5133,13 @@ def extract_php(path: Path) -> dict:
     except Exception:
         source = None  # let _extract_generic read the file and report errors
     # Every call site, not one per pair: the build folds repeats into `also_seen`.
-    result = _extract_generic(path, _PHP_CONFIG, source_override=source, preserve_call_sites=True)
+    result = _call_extract_generic(path, _PHP_CONFIG, source_override=source, preserve_call_sites=True)
     try:
         src = _read_source_text(path, warn=False)
         masked, had_script = _php_mask_to_script_blocks(src)
         if not had_script:
             return result
-        js_result = _extract_generic(path, _JS_CONFIG, source_override=masked.encode("utf-8"))
+        js_result = _call_extract_generic(path, _JS_CONFIG, source_override=masked.encode("utf-8"))
         # The file node itself always collides by construction -- both passes
         # derive its id from the same path, on purpose, so JS symbols can
         # land under the one PHP file node. That expected collision must not
@@ -4953,7 +5175,7 @@ def extract_php(path: Path) -> dict:
 
 def extract_lua(path: Path) -> dict:
     """Extract functions, methods, require() imports, and calls from a .lua file."""
-    return _extract_generic(path, _LUA_CONFIG)
+    return _call_extract_generic(path, _LUA_CONFIG)
 
 
 # tree-sitter-swift 0.7.4 (the newest pin under ``>=0.7,<0.9``) reads a
@@ -5065,7 +5287,7 @@ def _normalize_swift_switch_modifier_idents(source: bytes):
     that clean tree are returned. Otherwise the original source and its
     already-parsed tree are returned, so a clean file is not parsed again.
     """
-    parser, parser_error = _get_parser(
+    parser, parser_error = _resolve_attr("_get_parser")(
         _SWIFT_CONFIG.ts_module, _SWIFT_CONFIG.ts_language_fn
     )
     if parser is None or parser_error is not None:
@@ -5095,16 +5317,16 @@ def extract_swift(path: Path) -> dict:
     try:
         source = _read_source_bytes(path)
     except OSError:
-        return _extract_generic(path, _SWIFT_CONFIG)
+        return _call_extract_generic(path, _SWIFT_CONFIG)
     # Same trailing-newline pad as `_extract_generic`, so the reused tree
     # matches the source we pass as `source_override`.
     if source and not source.endswith(b"\n"):
         source = source + b"\n"
     prepared = _normalize_swift_switch_modifier_idents(source)
     if prepared is None:
-        return _extract_generic(path, _SWIFT_CONFIG, source_override=source)
+        return _call_extract_generic(path, _SWIFT_CONFIG, source_override=source)
     source, tree = prepared
-    return _extract_generic(path, _SWIFT_CONFIG, source_override=source, tree=tree)
+    return _call_extract_generic(path, _SWIFT_CONFIG, source_override=source, tree=tree)
 
 
 # ── Julia extractor (custom walk) ────────────────────────────────────────────
@@ -5359,7 +5581,7 @@ def _rewire_unique_stub_nodes(
                 break
             walked.append(directory)
             manifest = directory / "Cargo.toml"
-            if manifest.is_file() and (crate := package_name(manifest)):
+            if manifest.is_file() and (crate := _resolve_attr("package_name")(manifest)):
                 break
             if directory == scan_root or directory.parent == directory:
                 break
@@ -5763,7 +5985,7 @@ def _rewire_unique_stub_nodes(
             qualified = [
                 c for c in real_by_label.get(_node_label_key(stub), [])
                 if isinstance(c.get("_cpp_qualified"), str)
-                and _cpp_qualified_matches(c["_cpp_qualified"], qualifier, str(stub.get("label", "")))
+                and _resolve_attr("_cpp_qualified_matches")(c["_cpp_qualified"], qualifier, str(stub.get("label", "")))
             ]
             target_id = qualified[0].get("id") if len(qualified) == 1 else None
             if isinstance(target_id, str) and target_id and target_id != stub_id:
@@ -5829,7 +6051,7 @@ def _rewire_unique_stub_nodes(
         if _lang_family(real_by_id.get(remap.get(stub_id), {}).get("source_file")) not in (None, "sql"):
             del remap[stub_id]  # a same-named definition in another language is not this table
         if stub_id not in remap:
-            sql_stubs.setdefault(_sql_norm_ident(str(stub.get("label", ""))), []).append(stub_id)
+            sql_stubs.setdefault(_resolve_attr("_sql_norm_ident")(str(stub.get("label", ""))), []).append(stub_id)
     for stub_ids in sql_stubs.values():
         survivor = min(stub_ids)  # not the first seen: that would follow the file order
         for stub_id in stub_ids:
@@ -5900,9 +6122,11 @@ def _rewire_unique_stub_nodes(
         and not _scoped_by_a_use(by_id.get(stub_id, {}))
     } - {edge.get("target") for edge in edges if edge.get("_rust_use_name")}
 
+    _is_dotnet_fn = _resolve_attr("_is_dotnet_source_file")
+    _is_cs_fn = _resolve_attr("_is_cs_file")
     for edge in edges:
         is_csharp_scoped_edge = (
-            _is_dotnet_source_file(str(edge.get("source_file", "")))
+            _is_dotnet_fn(str(edge.get("source_file", "")))
             and edge.get("relation") in csharp_scoped_relations
         )
         source = edge.get("source")
@@ -5910,7 +6134,7 @@ def _rewire_unique_stub_nodes(
             remapped_source = remap[str(source)]
             if not (
                 is_csharp_scoped_edge
-                and _is_cs_file(str(by_id.get(remapped_source, {}).get("source_file", "")))
+                and _is_cs_fn(str(by_id.get(remapped_source, {}).get("source_file", "")))
             ) and not _cross_language_candidate(edge, remapped_source):
                 edge["source"] = remapped_source
         target = edge.get("target")
@@ -5922,7 +6146,7 @@ def _rewire_unique_stub_nodes(
         if remapped_target is not None:
             if not (
                 is_csharp_scoped_edge
-                and _is_cs_file(str(by_id.get(remapped_target, {}).get("source_file", "")))
+                and _is_cs_fn(str(by_id.get(remapped_target, {}).get("source_file", "")))
             ) and not _names_own_builtin_base(
                 edge, str(target), remapped_target
             ) and not _cross_language_candidate(edge, remapped_target):
@@ -6110,8 +6334,9 @@ def _merge_csharp_partial_class_nodes(
     pass sees one definition per partial type.
     """
     groups: dict[tuple[str, str], list[dict]] = {}
+    _is_cs_fn = _resolve_attr("_is_cs_file")
     for n in all_nodes:
-        if not _is_cs_file(str(n.get("source_file", ""))):
+        if not _is_cs_fn(str(n.get("source_file", ""))):
             continue
         if n.get("file_type") != "code":
             continue
@@ -6283,7 +6508,8 @@ def _drop_java_lang_annotation_stubs(all_nodes: list[dict], all_edges: list[dict
     or imported, resolved to its declaration and keeps the edge. A stub left
     with no edge goes too.
     """
-    names = _JAVA_ANNOTATION_NOISE | {f"java.lang.{n}" for n in _JAVA_ANNOTATION_NOISE}
+    _java_noise = _resolve_attr("_JAVA_ANNOTATION_NOISE")
+    names = _java_noise | {f"java.lang.{n}" for n in _java_noise}
     stubs = {
         n["id"] for n in all_nodes
         if not n.get("source_file") and n.get("label") in names
@@ -7189,7 +7415,7 @@ def _resolve_python_member_calls(
             # file, which is the one importing the class.
             fixture = _nearest_fixture(str(rc.get("_python_test_file") or ""), receiver)
             fixture_type = fixture.get("_py_fixture") if fixture is not None else None
-            if fixture is not None and fixture_type and fixture_type != PYTEST_FIXTURE_UNTYPED:
+            if fixture is not None and fixture_type and fixture_type != _resolve_attr("PYTEST_FIXTURE_UNTYPED"):
                 class_nids = class_def_nids.get(_key(fixture_type), [])
                 fixture_file = _file_node(fixture["id"])
                 if len(class_nids) == 1 and fixture_file is not None:
@@ -7810,7 +8036,7 @@ def _resolve_cpp_member_calls(
 
     # Receiver chains use literal, case-sensitive identities, including namespaces.
     exact_methods: dict[tuple[str, str], set[str]] = {}
-    type_lookup = CppTypeLookup(all_nodes, all_edges)
+    type_lookup = _resolve_attr("CppTypeLookup")(all_nodes, all_edges)
     for rel in ("defines", "method"):
         grouped: dict[tuple[str, str], set[str]] = {}
         for e in all_edges:
@@ -8084,6 +8310,8 @@ def _csharp_keyword_type(name: str) -> str:
 
 def _csharp_overload_index(nodes: list[dict], edges: list[dict]) -> dict:
     """Method nodes by id and their owning type, for C# methods with an arity."""
+    _is_ctor = _resolve_attr("is_csharp_constructor_node")
+    _is_eii = _resolve_attr("is_csharp_explicit_interface_node")
     node_by_id = {n.get("id"): n for n in nodes}
     return {
         "node": node_by_id,
@@ -8091,8 +8319,8 @@ def _csharp_overload_index(nodes: list[dict], edges: list[dict]) -> dict:
             e.get("target"): e.get("source") for e in edges
             if e.get("relation") == "method"
             and "arity" in ((node_by_id.get(e.get("target")) or {}).get("metadata") or {})
-            and not is_csharp_constructor_node(node_by_id.get(e.get("target")) or {})
-            and not is_csharp_explicit_interface_node(node_by_id.get(e.get("target")) or {})
+            and not _is_ctor(node_by_id.get(e.get("target")) or {})
+            and not _is_eii(node_by_id.get(e.get("target")) or {})
         },
     }
 
@@ -8120,8 +8348,8 @@ def _csharp_collapse_overloads(candidates: list[str], argc: object, index: dict)
             continue
         overloads = [index["node"][m] for m in members]
         call_argc = argc if isinstance(argc, int) else None
-        picked = (_csharp_pick_overload(overloads, call_argc)
-                  or _first_fitting_overload(overloads, call_argc))
+        picked = (_resolve_attr("_csharp_pick_overload")(overloads, call_argc)
+                  or _resolve_attr("_first_fitting_overload")(overloads, call_argc))
         keep.add(picked["id"] if picked is not None else members[0])
     return [c for c in candidates if c in keep]
 
@@ -8182,7 +8410,10 @@ def _resolve_csharp_member_calls(
     # Namespace/using/alias-aware simple-name resolution, shared with the C#
     # type-reference pass (which has already arbitrated inherits/implements/
     # references targets by the time the resolver registry runs).
-    resolver = CsharpNameResolver(all_nodes, all_edges)
+    resolver = _resolve_attr("CsharpNameResolver")(all_nodes, all_edges)
+    _is_cs_fn = _resolve_attr("_is_cs_file")
+    _is_ctor = _resolve_attr("is_csharp_constructor_node")
+    _is_eii = _resolve_attr("is_csharp_explicit_interface_node")
 
     # (type_node_id, method_key) -> method_node_id, and caller -> enclosing type.
     # C# owns its methods via `method` edges.
@@ -8194,7 +8425,7 @@ def _resolve_csharp_member_calls(
             # A property/indexer whose accessors make calls is a caller in
             # its type, like a method; it is never a method_index target.
             owner, member = e.get("source"), e.get("target")
-            if _is_cs_file(e.get("source_file")) and isinstance(owner, str) and isinstance(member, str):
+            if _is_cs_fn(e.get("source_file")) and isinstance(owner, str) and isinstance(member, str):
                 enclosing_type.setdefault(member, owner)
             continue
         if e.get("relation") != "method":
@@ -8204,9 +8435,9 @@ def _resolve_csharp_member_calls(
         if tnode is None:
             continue
         enclosing_type.setdefault(tgt, src)
-        if is_csharp_constructor_node(tnode):
+        if _is_ctor(tnode):
             continue  # owns its calls (enclosing_type), but is never `x.Name()`
-        if is_csharp_explicit_interface_node(tnode):
+        if _is_eii(tnode):
             continue  # `int IA.Get()` owns its calls, but is reached only through IA
         if (tnode.get("metadata") or {}).get("kind") == "operator":
             continue  # `operator +` is never written as a call name
@@ -8227,7 +8458,7 @@ def _resolve_csharp_member_calls(
         if e.get("relation") != "inherits":
             continue
         src_file = e.get("source_file")
-        if not _is_cs_file(src_file):
+        if not _is_cs_fn(src_file):
             continue
         src, tgt = e.get("source"), e.get("target")
         if not (isinstance(src, str) and isinstance(tgt, str)):
@@ -8562,7 +8793,7 @@ def _resolve_csharp_member_calls(
             continue  # receiver typed, but the type has no such method — skip
         peers = method_peers.get((enclosing_type.get(method_nid), _key(callee)), [])
         if len(peers) > 1:
-            picked = _csharp_pick_overload(peers, rc.get("arity"))
+            picked = _resolve_attr("_csharp_pick_overload")(peers, rc.get("arity"))
             if picked is not None:
                 method_nid = picked["id"]
         if method_nid == caller or (caller, method_nid) in existing_pairs:
@@ -8645,17 +8876,18 @@ def _resolve_csharp_extension_calls(
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 
+    _is_cs_fn = _resolve_attr("_is_cs_file")
     type_def_nids: dict[str, list[str]] = {}
     for nid in contained:
         n = node_by_id.get(nid)
         if (
             n is not None
-            and _is_cs_file(n.get("source_file"))
+            and _is_cs_fn(n.get("source_file"))
             and _is_type_like_definition(n)
         ):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(nid)
 
-    resolver = CsharpNameResolver(all_nodes, all_edges)
+    resolver = _resolve_attr("CsharpNameResolver")(all_nodes, all_edges)
 
     # Extension declarations, by the name a call site spells.
     ext_by_name: dict[str, list[dict]] = {}
@@ -8666,7 +8898,7 @@ def _resolve_csharp_extension_calls(
             continue
         owner, method_nid = e.get("source"), e.get("target")
         mnode = node_by_id.get(method_nid)
-        if mnode is None or not _is_cs_file(mnode.get("source_file")):
+        if mnode is None or not _is_cs_fn(mnode.get("source_file")):
             continue
         method_owner.setdefault(method_nid, owner)
         method_index.setdefault((owner, _key(mnode.get("label", ""))), []).append(method_nid)
@@ -8704,7 +8936,7 @@ def _resolve_csharp_extension_calls(
     for e in all_edges:
         if e.get("relation") not in ("inherits", "implements"):
             continue
-        if not _is_cs_file(e.get("source_file")):
+        if not _is_cs_fn(e.get("source_file")):
             continue
         src, tgt = e.get("source"), e.get("target")
         if isinstance(src, str) and isinstance(tgt, str):
@@ -10235,6 +10467,8 @@ def _resolve_csharp_constructor_calls(
     if not records:
         return
     node_by_id = {n.get("id"): n for n in all_nodes}
+    _is_ctor = _resolve_attr("is_csharp_constructor_node")
+    _is_cs_fn = _resolve_attr("_is_cs_file")
     ctors_of: dict[str, list[dict]] = {}
     owner_of: dict[str, str] = {}
     for e in all_edges:
@@ -10242,7 +10476,7 @@ def _resolve_csharp_constructor_calls(
             continue
         tnode = node_by_id.get(e.get("target"))
         type_nid = e.get("source")
-        if tnode is None or not isinstance(type_nid, str) or not is_csharp_constructor_node(tnode):
+        if tnode is None or not isinstance(type_nid, str) or not _is_ctor(tnode):
             continue
         owner_of.setdefault(tnode["id"], type_nid)
         bucket = ctors_of.setdefault(type_nid, [])
@@ -10256,7 +10490,7 @@ def _resolve_csharp_constructor_calls(
         ]
         if not ctors or not isinstance(argc, int):
             return None
-        return _csharp_pick_overload(ctors, argc)
+        return _resolve_attr("_csharp_pick_overload")(ctors, argc)
 
     def _bare(label: object) -> str:
         return re.sub(r"\W+", "", str(label or ""))
@@ -10279,7 +10513,7 @@ def _resolve_csharp_constructor_calls(
     for e in all_edges:
         derived = e.get("source")
         if (e.get("relation") != "inherits" or not isinstance(derived, str)
-                or not _is_cs_file(e.get("source_file"))):
+                or not _is_cs_fn(e.get("source_file"))):
             continue
         tnode = node_by_id.get(e.get("target"))
         if tnode is None or not tnode.get("source_file"):
@@ -11257,7 +11491,11 @@ _KOTLIN_IMPORT_TARGET_RESOLVER = LanguageResolver(
 # by adding one register() call below — no edits to extract()'s body. Order
 # preserved from the prior inlined wiring: Swift (#1356) before Python (#1446).
 register_language_resolver(
-    LanguageResolver("terraform_modules", frozenset({".tf"}), resolve_terraform_modules)
+    LanguageResolver(
+        "terraform_modules",
+        frozenset({".tf"}),
+        _lazy_resolver("graphify.extractors.terraform", "resolve_terraform_modules"),
+    )
 )
 register_language_resolver(
     LanguageResolver("swift_member_calls", frozenset({".swift"}), _resolve_swift_member_calls)
@@ -11268,7 +11506,11 @@ register_language_resolver(
 # Ruby type-aware member-call resolution (Class.new + typed var.method). Lives in
 # graphify.ruby_resolution; registered here as a second consumer of the framework.
 register_language_resolver(
-    LanguageResolver("ruby_member_calls", frozenset({".rb", ".rake"}), resolve_ruby_member_calls)
+    LanguageResolver(
+        "ruby_member_calls",
+        frozenset({".rb", ".rake"}),
+        _lazy_resolver("graphify.ruby_resolution", "resolve_ruby_member_calls"),
+    )
 )
 register_language_resolver(
     LanguageResolver("typescript_member_calls", frozenset(_JS_TS_SUFFIXES),
@@ -11312,10 +11554,18 @@ register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
 )
 register_language_resolver(
-    LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
+    LanguageResolver(
+        "vbnet_partial_calls",
+        frozenset({".vb"}),
+        _lazy_resolver("graphify.extractors.vbnet", "resolve_vbnet_calls"),
+    )
 )
 register_language_resolver(
-    LanguageResolver("r_sourced_calls", frozenset({".r", ".R"}), resolve_r_sourced_calls)
+    LanguageResolver(
+        "r_sourced_calls",
+        frozenset({".r", ".R"}),
+        _lazy_resolver("graphify.extractors.r", "resolve_r_sourced_calls"),
+    )
 )
 register_language_resolver(
     LanguageResolver(
@@ -11325,25 +11575,29 @@ register_language_resolver(
         frozenset({
             ".cbl", ".cob", ".cobol", ".cpy", ".CBL", ".COB", ".COBOL", ".CPY",
         }),
-        resolve_cobol_copybook_performs,
+        _lazy_resolver("graphify.extractors.cobol", "resolve_cobol_copybook_performs"),
     )
 )
 register_language_resolver(
     LanguageResolver(
-        "solidity_type_references", frozenset({".sol"}), resolve_solidity_type_references
+        "solidity_type_references",
+        frozenset({".sol"}),
+        _lazy_resolver("graphify.extractors.solidity", "resolve_solidity_type_references"),
     )
 )
 # Runs after the type pass: it walks the `inherits` edges that pass binds.
 register_language_resolver(
     LanguageResolver(
-        "solidity_inherited_calls", frozenset({".sol"}), resolve_solidity_inherited_calls
+        "solidity_inherited_calls",
+        frozenset({".sol"}),
+        _lazy_resolver("graphify.extractors.solidity", "resolve_solidity_inherited_calls"),
     )
 )
 register_language_resolver(
     LanguageResolver(
         "erlang_remote_calls",
         frozenset({".erl", ".hrl", ".escript"}),
-        resolve_erlang_remote_calls,
+        _lazy_resolver("graphify.extractors.erlang", "resolve_erlang_remote_calls"),
     )
 )
 register_language_resolver(
@@ -11370,7 +11624,7 @@ register_language_resolver(
     LanguageResolver(
         "pascal_base_classes",
         frozenset({".pas", ".pp", ".dpr", ".dpk", ".inc"}),
-        resolve_pascal_base_classes,
+        _lazy_resolver("graphify.pascal_class_resolution", "resolve_pascal_base_classes"),
     )
 )
 # Pascal/Delphi cross-file inherited-method-call resolution: a call from a
@@ -11383,7 +11637,7 @@ register_language_resolver(
     LanguageResolver(
         "pascal_inherited_calls",
         frozenset({".pas", ".pp", ".dpr", ".dpk", ".inc"}),
-        resolve_pascal_inherited_calls,
+        _lazy_resolver("graphify.pascal_resolution", "resolve_pascal_inherited_calls"),
     )
 )
 # Pascal/Delphi global-singleton call resolution: `DM.Open`, where `DM` is a
@@ -11397,7 +11651,7 @@ register_language_resolver(
     LanguageResolver(
         "pascal_singleton_calls",
         frozenset({".pas", ".pp", ".dpr", ".dpk", ".inc"}),
-        resolve_pascal_singleton_calls,
+        _lazy_resolver("graphify.pascal_singleton_resolution", "resolve_pascal_singleton_calls"),
     )
 )
 # Delphi/Lazarus form-to-unit resolution: a form (.dfm/.lfm) and the unit that
@@ -11409,7 +11663,7 @@ register_language_resolver(
     LanguageResolver(
         "dfm_form_handlers",
         frozenset({".dfm", ".lfm"}),
-        resolve_dfm_handlers,
+        _lazy_resolver("graphify.dfm_resolution", "resolve_dfm_handlers"),
     )
 )
 # Kotlin fully-qualified call resolution (#2550): `com.pkg.Fn()` /
@@ -11457,7 +11711,9 @@ register_language_resolver(
 # registered here as a consumer of the framework, like the Pascal resolver.
 register_language_resolver(
     LanguageResolver(
-        "csharp_interface_dispatch", frozenset({".cs"}), resolve_csharp_interface_dispatch
+        "csharp_interface_dispatch",
+        frozenset({".cs"}),
+        _lazy_resolver("graphify.csharp_dispatch", "resolve_csharp_interface_dispatch"),
     )
 )
 # Swift member-level protocol dispatch: the Swift twin of the C# pass above. A
@@ -11466,7 +11722,9 @@ register_language_resolver(
 # graphify.swift_dispatch; the mechanism is shared via graphify.interface_dispatch.
 register_language_resolver(
     LanguageResolver(
-        "swift_protocol_dispatch", frozenset({".swift"}), resolve_swift_protocol_dispatch
+        "swift_protocol_dispatch",
+        frozenset({".swift"}),
+        _lazy_resolver("graphify.swift_dispatch", "resolve_swift_protocol_dispatch"),
     )
 )
 # Go member-level interface dispatch: the same edge, but Go types satisfy an
@@ -11474,13 +11732,17 @@ register_language_resolver(
 # method sets before handing them to graphify.interface_dispatch.
 register_language_resolver(
     LanguageResolver(
-        "go_interface_dispatch", frozenset({".go"}), resolve_go_interface_dispatch
+        "go_interface_dispatch",
+        frozenset({".go"}),
+        _lazy_resolver("graphify.go_dispatch", "resolve_go_interface_dispatch"),
     )
 )
 # Kotlin member-level interface dispatch: the C#/Swift pass for Kotlin interfaces.
 register_language_resolver(
     LanguageResolver(
-        "kotlin_interface_dispatch", frozenset({".kt", ".kts"}), resolve_kotlin_interface_dispatch
+        "kotlin_interface_dispatch",
+        frozenset({".kt", ".kts"}),
+        _lazy_resolver("graphify.kotlin_dispatch", "resolve_kotlin_interface_dispatch"),
     )
 )
 # Java member-level interface dispatch: the C# pass's edge for `.java`. The Java
@@ -11488,7 +11750,9 @@ register_language_resolver(
 # graphify.java_dispatch only fixes the suffix gate over graphify.interface_dispatch.
 register_language_resolver(
     LanguageResolver(
-        "java_interface_dispatch", frozenset({".java"}), resolve_java_interface_dispatch
+        "java_interface_dispatch",
+        frozenset({".java"}),
+        _lazy_resolver("graphify.java_dispatch", "resolve_java_interface_dispatch"),
     )
 )
 # Markdown code-span mentions (`Widget`, `mod.py::Widget::render`) become
@@ -11497,7 +11761,9 @@ register_language_resolver(
 # these raw_calls so a mention is never mistaken for a call.
 register_language_resolver(
     LanguageResolver(
-        "markdown_mentions", MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
+        "markdown_mentions",
+        frozenset({".md", ".mdx", ".qmd", ".skill"}),
+        _lazy_resolver("graphify.markdown_resolution", "resolve_markdown_mentions"),
     )
 )
 
@@ -12523,7 +12789,7 @@ def extract_xaml(path: Path) -> dict:
 # block defined in the corpus (count.index, each.key, self.*, path.module, ...).
 
 
-_DISPATCH: dict[str, Any] = {
+_DISPATCH: MutableMapping[str, Any] = _LazyDispatch({
     ".py": extract_python,
     ".js": extract_js,
     ".jsx": extract_js,
@@ -12533,10 +12799,10 @@ _DISPATCH: dict[str, Any] = {
     ".tsx": extract_js,
     ".mts": extract_js,
     ".cts": extract_js,
-    ".go": extract_go,
-    ".rs": extract_rust,
-    ".r": extract_r,
-    ".sol": extract_solidity,
+    ".go": ("graphify.extractors.go", "extract_go"),
+    ".rs": ("graphify.extractors.rust", "extract_rust"),
+    ".r": ("graphify.extractors.r", "extract_r"),
+    ".sol": ("graphify.extractors.solidity", "extract_solidity"),
     ".java": extract_java,
     ".groovy": extract_groovy,
     ".gradle": extract_groovy,
@@ -12551,13 +12817,13 @@ _DISPATCH: dict[str, Any] = {
     ".metal": extract_cpp,
     ".rb": extract_ruby, ".rake": extract_ruby,
     ".cs": extract_csharp,
-    ".cbl": extract_cobol,
-    ".cob": extract_cobol,
-    ".cobol": extract_cobol,
-    ".cpy": extract_cobol,
-    ".liquid": extract_liquid,
-    ".css": extract_css,
-    ".vb": extract_vbnet,
+    ".cbl": ("graphify.extractors.cobol", "extract_cobol"),
+    ".cob": ("graphify.extractors.cobol", "extract_cobol"),
+    ".cobol": ("graphify.extractors.cobol", "extract_cobol"),
+    ".cpy": ("graphify.extractors.cobol", "extract_cobol"),
+    ".liquid": ("graphify.extractors.liquid", "extract_liquid"),
+    ".css": ("graphify.extractors.css", "extract_css"),
+    ".vb": ("graphify.extractors.vbnet", "extract_vbnet"),
     ".kt": extract_kotlin,
     ".kts": extract_kotlin,
     ".scala": extract_scala,
@@ -12566,83 +12832,83 @@ _DISPATCH: dict[str, Any] = {
     ".lua": extract_lua,
     ".luau": extract_lua,
     ".toc": extract_lua,
-    ".zig": extract_zig,
-    ".ps1": extract_powershell,
-    ".psm1": extract_powershell,
-    ".psd1": extract_powershell_manifest,
-    ".ex": extract_elixir,
-    ".exs": extract_elixir,
-    ".erl": extract_erlang,
-    ".hrl": extract_erlang,
-    ".escript": extract_erlang,
-    ".m": extract_objc,
-    ".mm": extract_objc,
-    ".jl": extract_julia,
-    ".f": extract_fortran,
-    ".F": extract_fortran,
-    ".f90": extract_fortran,
-    ".F90": extract_fortran,
-    ".f95": extract_fortran,
-    ".F95": extract_fortran,
-    ".f03": extract_fortran,
-    ".F03": extract_fortran,
-    ".f08": extract_fortran,
-    ".F08": extract_fortran,
+    ".zig": ("graphify.extractors.zig", "extract_zig"),
+    ".ps1": ("graphify.extractors.powershell", "extract_powershell"),
+    ".psm1": ("graphify.extractors.powershell", "extract_powershell"),
+    ".psd1": ("graphify.extractors.powershell", "extract_powershell_manifest"),
+    ".ex": ("graphify.extractors.elixir", "extract_elixir"),
+    ".exs": ("graphify.extractors.elixir", "extract_elixir"),
+    ".erl": ("graphify.extractors.erlang", "extract_erlang"),
+    ".hrl": ("graphify.extractors.erlang", "extract_erlang"),
+    ".escript": ("graphify.extractors.erlang", "extract_erlang"),
+    ".m": ("graphify.extractors.objc", "extract_objc"),
+    ".mm": ("graphify.extractors.objc", "extract_objc"),
+    ".jl": ("graphify.extractors.julia", "extract_julia"),
+    ".f": ("graphify.extractors.fortran", "extract_fortran"),
+    ".F": ("graphify.extractors.fortran", "extract_fortran"),
+    ".f90": ("graphify.extractors.fortran", "extract_fortran"),
+    ".F90": ("graphify.extractors.fortran", "extract_fortran"),
+    ".f95": ("graphify.extractors.fortran", "extract_fortran"),
+    ".F95": ("graphify.extractors.fortran", "extract_fortran"),
+    ".f03": ("graphify.extractors.fortran", "extract_fortran"),
+    ".F03": ("graphify.extractors.fortran", "extract_fortran"),
+    ".f08": ("graphify.extractors.fortran", "extract_fortran"),
+    ".F08": ("graphify.extractors.fortran", "extract_fortran"),
     ".vue": extract_vue,
     ".svelte": extract_svelte,
     ".astro": extract_astro,
     ".ejs": extract_ejs,
-    ".dart": extract_dart,
-    ".ml": extract_ocaml,
-    ".mli": extract_ocaml,
-    ".lisp": extract_commonlisp,
-    ".cl": extract_commonlisp,
-    ".lsp": extract_commonlisp,
-    ".asd": extract_commonlisp,
-    ".v": extract_verilog,
-    ".sv": extract_verilog,
-    ".svh": extract_verilog,
-    ".vh": extract_verilog,
-    ".sql": extract_sql,
-    ".md": extract_markdown,
-    ".mdx": extract_markdown,
-    ".qmd": extract_markdown,
-    ".skill": extract_markdown,
-    ".pas": extract_pascal,
-    ".pp": extract_pascal,
-    ".dpr": extract_pascal,
-    ".dpk": extract_pascal,
-    ".lpr": extract_pascal,
-    ".inc": extract_pascal,
-    ".dfm": extract_delphi_form,
-    ".lfm": extract_lazarus_form,
+    ".dart": ("graphify.extractors.dart", "extract_dart"),
+    ".ml": ("graphify.extractors.ocaml", "extract_ocaml"),
+    ".mli": ("graphify.extractors.ocaml", "extract_ocaml"),
+    ".lisp": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    ".cl": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    ".lsp": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    ".asd": ("graphify.extractors.commonlisp", "extract_commonlisp"),
+    ".v": ("graphify.extractors.verilog", "extract_verilog"),
+    ".sv": ("graphify.extractors.verilog", "extract_verilog"),
+    ".svh": ("graphify.extractors.verilog", "extract_verilog"),
+    ".vh": ("graphify.extractors.verilog", "extract_verilog"),
+    ".sql": ("graphify.extractors.sql", "extract_sql"),
+    ".md": ("graphify.extractors.markdown", "extract_markdown"),
+    ".mdx": ("graphify.extractors.markdown", "extract_markdown"),
+    ".qmd": ("graphify.extractors.markdown", "extract_markdown"),
+    ".skill": ("graphify.extractors.markdown", "extract_markdown"),
+    ".pas": ("graphify.extractors.pascal", "extract_pascal"),
+    ".pp": ("graphify.extractors.pascal", "extract_pascal"),
+    ".dpr": ("graphify.extractors.pascal", "extract_pascal"),
+    ".dpk": ("graphify.extractors.pascal", "extract_pascal"),
+    ".lpr": ("graphify.extractors.pascal", "extract_pascal"),
+    ".inc": ("graphify.extractors.pascal", "extract_pascal"),
+    ".dfm": ("graphify.extractors.pascal_forms", "extract_delphi_form"),
+    ".lfm": ("graphify.extractors.pascal_forms", "extract_lazarus_form"),
     ".lpk": extract_lazarus_package,
-    ".sh": extract_bash,
-    ".bash": extract_bash,
-    ".json": extract_json,
-    ".yaml": extract_yaml,
-    ".yml": extract_yaml,
-    ".tf": extract_terraform,
-    ".tfvars": extract_terraform,
-    ".hcl": extract_terraform,
-    ".dm": extract_dm,
-    ".dme": extract_dm,
-    ".dmi": extract_dmi,
-    ".dmm": extract_dmm,
-    ".dmf": extract_dmf,
-    ".sln": extract_sln,
+    ".sh": ("graphify.extractors.bash", "extract_bash"),
+    ".bash": ("graphify.extractors.bash", "extract_bash"),
+    ".json": ("graphify.extractors.json_config", "extract_json"),
+    ".yaml": ("graphify.extractors.yaml_config", "extract_yaml"),
+    ".yml": ("graphify.extractors.yaml_config", "extract_yaml"),
+    ".tf": ("graphify.extractors.terraform", "extract_terraform"),
+    ".tfvars": ("graphify.extractors.terraform", "extract_terraform"),
+    ".hcl": ("graphify.extractors.terraform", "extract_terraform"),
+    ".dm": ("graphify.extractors.dm", "extract_dm"),
+    ".dme": ("graphify.extractors.dm", "extract_dm"),
+    ".dmi": ("graphify.extractors.dm", "extract_dmi"),
+    ".dmm": ("graphify.extractors.dm", "extract_dmm"),
+    ".dmf": ("graphify.extractors.dm", "extract_dmf"),
+    ".sln": ("graphify.extractors.sln", "extract_sln"),
     ".slnx": extract_slnx,
     ".csproj": extract_csproj,
     ".fsproj": extract_csproj,
     ".vbproj": extract_csproj,
     ".xaml": extract_xaml,
-    ".razor": extract_razor,
-    ".cshtml": extract_razor,
-    ".robot": extract_robot,
-    ".resource": extract_robot,
-    ".cls": extract_apex,
-    ".trigger": extract_apex,
-}
+    ".razor": ("graphify.extractors.razor", "extract_razor"),
+    ".cshtml": ("graphify.extractors.razor", "extract_razor"),
+    ".robot": ("graphify.extractors.robot", "extract_robot"),
+    ".resource": ("graphify.extractors.robot", "extract_robot"),
+    ".cls": ("graphify.extractors.apex", "extract_apex"),
+    ".trigger": ("graphify.extractors.apex", "extract_apex"),
+})
 
 
 # Extensions whose extractor depends on an optional-dependency extra
@@ -12686,23 +12952,23 @@ _DEP_LOAD_FAILED_MARKER = "failed to load"
 # honor the same signal or these files are classified as code and then silently
 # dropped by extraction. Only interpreters with a real extractor are mapped —
 # detect's wider set (perl, fish, tcsh, Rscript) stays unmapped and skipped.
-_SHEBANG_DISPATCH: dict[str, Any] = {
+_SHEBANG_DISPATCH: MutableMapping[str, Any] = _LazyDispatch({
     "python": extract_python,
     "python2": extract_python,
     "python3": extract_python,
-    "bash": extract_bash,
-    "sh": extract_bash,
-    "dash": extract_bash,
-    "zsh": extract_bash,
-    "ksh": extract_bash,
+    "bash": ("graphify.extractors.bash", "extract_bash"),
+    "sh": ("graphify.extractors.bash", "extract_bash"),
+    "dash": ("graphify.extractors.bash", "extract_bash"),
+    "zsh": ("graphify.extractors.bash", "extract_bash"),
+    "ksh": ("graphify.extractors.bash", "extract_bash"),
     "node": extract_js,
     "nodejs": extract_js,
     "ruby": extract_ruby,
     "lua": extract_lua,
     "php": extract_php,
-    "julia": extract_julia,
-    "Rscript": extract_r,
-}
+    "julia": ("graphify.extractors.julia", "extract_julia"),
+    "Rscript": ("graphify.extractors.r", "extract_r"),
+})
 
 
 # ObjC-only directives. They are illegal in C and C++, so finding one in a `.h`
@@ -12799,22 +13065,22 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
     pick a grammar for an actual parse.
     """
     if path.name.lower().endswith(".blade.php"):
-        return extract_blade
+        return _resolve_attr("extract_blade")
     # MCP config files (.mcp.json, claude_desktop_config.json, ...) are routed
     # by filename before generic .json dispatch so they get MCP-aware nodes
     # (servers, commands, packages, env vars) instead of opaque JSON keys.
-    if is_mcp_config_path(path):
-        return extract_mcp_config
+    if _resolve_attr("is_mcp_config_path")(path):
+        return _resolve_attr("extract_mcp_config")
     # Shopify theme templates, section groups and settings_schema.json (inside a
     # theme root) place sections; routed before generic .json so a `$schema` key
     # does not send them to the config walker.
-    if is_shopify_theme_json_path(path):
-        return extract_shopify_theme_json
+    if _resolve_attr("is_shopify_theme_json_path")(path):
+        return _resolve_attr("extract_shopify_theme_json")
     # Package manifests (apm.yml, pyproject.toml, go.mod, pom.xml) → a canonical
     # package node + depends_on edges, by filename before generic suffix dispatch
     # (#1377). apm.yml would otherwise be a .yml document handled by the LLM.
-    if is_package_manifest_path(path):
-        return extract_package_manifest
+    if _resolve_attr("is_package_manifest_path")(path):
+        return _resolve_attr("extract_package_manifest")
     # A project-declared remap (.graphifyrc `language.inc=php`, #2961) wins
     # over every sniff below: the user has said what the extension means in
     # this repo, so a remapped `.h`/`.m` also skips the C++/ObjC probes.
@@ -12835,7 +13101,7 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
             return _DISPATCH.get(".h")
         head = _sniff_head(path)
         if _is_objc_header(path, head):
-            return extract_objc
+            return _resolve_attr("extract_objc")
         # A C++ class header routed to extract_c loses the class entirely (the C
         # grammar has no class_specifier). Reroute to extract_cpp (#1547).
         if _is_cpp_header(path, head):
@@ -12920,7 +13186,7 @@ def _extract_single_file(
         and not (refresh_astro_cache and suffix == ".astro")
         and os.path.abspath(path_str) not in refresh_paths
     ):
-        cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
+        cached = _resolve_attr("load_cached")(path, root, cache_root=cache_location, salt=cache_salt(path))
         if cached is not None:
             return idx, cached
 
@@ -12937,7 +13203,7 @@ def _extract_single_file(
     # An intentional decline or virtual workspace root (result.get("skipped"))
     # is cached so repeat runs do not re-extract and re-report it (#3910).
     if not bypass_cache and "error" not in result and (result.get("nodes") or result.get("skipped")):
-        save_cached(path, result, root, cache_root=cache_location, salt=cache_salt(path))
+        _resolve_attr("save_cached")(path, result, root, cache_root=cache_location, salt=cache_salt(path))
     return idx, result
 
 
@@ -13199,7 +13465,7 @@ def _extract_sequential(
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
         # but cache intentional declines/virtual manifests carrying `skipped` (#3910).
         if not bypass_cache and "error" not in result and (result.get("nodes") or result.get("skipped")):
-            save_cached(path, result, root, cache_root=cache_location, salt=cache_salt(path))
+            _resolve_attr("save_cached")(path, result, root, cache_root=cache_location, salt=cache_salt(path))
         per_file[idx] = result
     if total_files >= _PROGRESS_INTERVAL:
         # Consistent denominator with the intermediate lines (#1693).
@@ -13299,7 +13565,7 @@ def extract(
     if resolution_context_nodes:
         # Persisted C# method labels carry their owner (#4883); the resolvers
         # match the bare `.Name()` form a fresh extraction produces.
-        resolution_context_nodes = bare_csharp_method_labels_in_nodes(resolution_context_nodes)
+        resolution_context_nodes = _resolve_attr("bare_csharp_method_labels_in_nodes")(resolution_context_nodes)
     anchor_root = Path(root) if root is not None else None
     _check_tree_sitter_version()
     _raise_recursion_limit()
@@ -13322,7 +13588,9 @@ def extract(
     _WORKSPACE_ROOT_DIR_CACHE.clear()
     _GO_MODULE_DIR_CACHE.clear()
     _XAML_CSHARP_CLASS_CACHE.clear()
-    _MD_LINK_INDEX_CACHE.clear()
+    _md_mod = sys.modules.get("graphify.extractors.markdown")
+    if _md_mod is not None:
+        _md_mod._MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()
     # Path-resolution memoization (#3500) is keyed by path (plus the cwd for a
     # relative path) with no mtime component, so — like the alias caches above —
@@ -13424,7 +13692,7 @@ def extract(
             and not (refresh_astro_cache and suffix == ".astro")
             and os.path.abspath(path) not in _refresh
         ):
-            cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
+            cached = _resolve_attr("load_cached")(path, root, cache_root=cache_location, salt=cache_salt(path))
             if cached is not None:
                 per_file[i] = cached
                 cache_hits += 1
@@ -13726,7 +13994,7 @@ def extract(
 
     for path, result in zip(paths, per_file):
         if path.suffix in (".tf", ".tfvars", ".hcl"):
-            prepare_terraform(result, path, root)
+            _resolve_attr("prepare_terraform")(result, path, root)
 
     all_nodes: list[dict] = []
     all_edges: list[dict] = []
@@ -14092,12 +14360,13 @@ def extract(
         # well, after the file's own prefixes, or they keep the absolute-path form
         # and the checkout location leaks into the graph (#502).
         if "+" in rel.name:
+            _objc_base = _resolve_attr("_objc_category_base_stem")
             rel_stem = _file_stem(rel)
-            base_rel = _objc_category_base_stem(rel_stem)
+            base_rel = _objc_base(rel_stem)
             if base_rel != rel_stem:
                 new_base = _make_id(base_rel)
                 for _form in ((path, path_abs) if owns_resolved else (path,)):
-                    old_base = _make_id(_objc_category_base_stem(_file_stem(_form)))
+                    old_base = _make_id(_objc_base(_file_stem(_form)))
                     if old_base != new_base and (old_base, new_base) not in old_prefs:
                         old_prefs.append((old_base, new_base))
         # Bash entrypoint node ids append "__entry" to the file-level id
@@ -14526,12 +14795,12 @@ def extract(
     if cs_paths:
         cs_results = [r for r, p in zip(per_file, paths) if effective_suffix(p).lower() in _DOTNET_TYPE_EXTS]
         try:
-            _resolve_csharp_type_references(cs_results, cs_paths, all_nodes, all_edges)
+            _resolve_attr("_resolve_csharp_type_references")(cs_results, cs_paths, all_nodes, all_edges)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("C# type-reference resolution failed, skipping: %s", exc)
         try:
-            _resolve_cross_file_csharp_imports(cs_results, cs_paths, all_nodes, all_edges)
+            _resolve_attr("_resolve_cross_file_csharp_imports")(cs_results, cs_paths, all_nodes, all_edges)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("C# cross-file import resolution failed, skipping: %s", exc)
@@ -14577,7 +14846,7 @@ def extract(
         sh_paths = [p for _, p in sh_pairs]
         try:
             all_edges.extend(
-                resolve_bash_source_edges(
+                _resolve_attr("resolve_bash_source_edges")(
                     sh_results,
                     sh_paths,
                     root,
@@ -14653,7 +14922,8 @@ def extract(
         # A C# constructor is named like its type but never called by name;
         # an explicit interface implementation is called only through the interface.
         # TypeScript alias signatures require a typed receiver.
-        if (is_csharp_constructor_node(n) or is_csharp_explicit_interface_node(n)
+        if ((_resolve_attr("is_csharp_constructor_node")(n)
+             or _resolve_attr("is_csharp_explicit_interface_node")(n))
                 or (n.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
             continue
         raw = n.get("label", "")
@@ -14875,7 +15145,7 @@ def extract(
         # backstop for Go raw_calls minted on any other path. Language-gated
         # rather than folded into _LANGUAGE_BUILTIN_GLOBALS because `new`,
         # `close` and `delete` are ordinary method names elsewhere (#2296).
-        if rc.get("language") == "go" and callee in _GO_PREDECLARED_FUNCS:
+        if rc.get("language") == "go" and callee in _resolve_attr("_GO_PREDECLARED_FUNCS"):
             continue
         # Rust module-qualified call (`module::function()`), enqueued by
         # extractors/rust.py with its qualifier path. Historically these were
@@ -14894,7 +15164,7 @@ def extract(
                 _rust_nid_to_label = {
                     str(n.get("id")): str(n.get("label", "")) for n in resolution_nodes
                 }
-            _survivors = rust_scoped_call_survivors(
+            _survivors = _resolve_attr("rust_scoped_call_survivors")(
                 str(rc.get("scope_qualifier", "")).strip(),
                 global_label_to_nids.get(callee, []),
                 nid_to_source_file,
@@ -14986,7 +15256,7 @@ def extract(
         stub_scope_hit = False
         if rc.get("via_stub") and rc.get("lang") == "csharp":
             if _csharp_stub_resolver is None:
-                _csharp_stub_resolver = CsharpNameResolver(all_nodes, all_edges)
+                _csharp_stub_resolver = _resolve_attr("CsharpNameResolver")(all_nodes, all_edges)
             caller_node = _csharp_stub_resolver.node_by_id.get(rc.get("caller_nid", ""))
             scoped = (
                 _csharp_stub_resolver.resolve_label(callee, caller_node, str(rc.get("source_file", "")))

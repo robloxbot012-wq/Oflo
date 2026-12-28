@@ -1,9 +1,9 @@
 use crate::llm_client::{LlmRequest, LocalLlmClient};
 use crate::telemetry_emit::TelemetryEmitter;
 use crate::zero_llm::{
-    apply_text_patches, build_kv_bounded_cue_hints, cap_text_to_token_budget, find_graphify_root,
-    is_sensitive_write_path, parse_json_object_loose, to_repo_rel_path, write_file_atomic,
-    TextPatch,
+    apply_text_patches, build_kv_bounded_cue_hints, canonicalize_deepest_ancestor,
+    cap_text_to_token_budget, find_graphify_root, is_sensitive_write_path, parse_json_object_loose,
+    to_repo_rel_path, write_file_atomic, TextPatch,
 };
 use chrono::Utc;
 use oflo_core::{
@@ -40,13 +40,12 @@ fn resolve_safe_read_path(workspace: &Path, read_roots: &[String], raw: &str) ->
         return None;
     }
     let p = PathBuf::from(trimmed);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
     let candidate = if p.is_absolute() {
         p
     } else {
-        // Reject parent traversal (`..`) for relative paths
-        if p.components().any(|c| matches!(c, Component::ParentDir)) {
-            return None;
-        }
         workspace.join(p)
     };
     if is_sensitive_write_path(&candidate.to_string_lossy()) || !candidate.is_file() {
@@ -190,20 +189,63 @@ pub(crate) fn execute_inprocess_tool(
     }
 }
 
+fn normalized_rel_within_workspace(canon_ws: &Path, canon_path: &Path) -> Option<String> {
+    let rel = canon_path.strip_prefix(canon_ws).ok()?;
+    let norm = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    Some(norm)
+}
+
 fn path_is_within_owns(workspace: &Path, owns: &[String], candidate: &Path) -> bool {
+    let Ok(canon_ws) = fs::canonicalize(workspace) else {
+        return false;
+    };
+    let Some(canon_cand) = canonicalize_deepest_ancestor(candidate) else {
+        return false;
+    };
+    if !canon_cand.starts_with(&canon_ws) {
+        return false;
+    }
     if owns.is_empty() {
         return true;
     }
-    let norm_cand = to_repo_rel_path(workspace, &candidate.to_string_lossy()).to_ascii_lowercase();
+    let Some(norm_cand) = normalized_rel_within_workspace(&canon_ws, &canon_cand) else {
+        return false;
+    };
     for own in owns {
-        let own_clean = own.trim().trim_end_matches('*').trim_end_matches(['/', '\\']);
+        let own_clean = own
+            .trim()
+            .trim_end_matches('*')
+            .trim_end_matches(['/', '\\']);
         if own_clean.is_empty() {
             continue;
         }
-        let norm_own = to_repo_rel_path(workspace, own_clean).to_ascii_lowercase();
-        if norm_cand == norm_own
+        let own_p = Path::new(own_clean);
+        if own_p.components().any(|c| matches!(c, Component::ParentDir)) {
+            continue;
+        }
+        let own_full = if own_p.is_absolute() {
+            own_p.to_path_buf()
+        } else {
+            canon_ws.join(own_p)
+        };
+        let Some(canon_own) = canonicalize_deepest_ancestor(&own_full) else {
+            continue;
+        };
+        if !canon_own.starts_with(&canon_ws) {
+            continue;
+        }
+        let Some(norm_own) = normalized_rel_within_workspace(&canon_ws, &canon_own) else {
+            continue;
+        };
+        if norm_own.is_empty()
+            || norm_cand == norm_own
             || norm_cand.starts_with(&format!("{norm_own}/"))
-            || norm_cand.ends_with(&format!("/{norm_own}"))
         {
             return true;
         }
@@ -222,6 +264,9 @@ pub(crate) fn apply_agent_edits(
     let Some(edits) = parsed.get("edits").and_then(Value::as_array) else {
         return files_changed;
     };
+    let Ok(canon_ws) = fs::canonicalize(workspace) else {
+        return files_changed;
+    };
     for e in edits {
         let Some(ep) = e.get("path").and_then(Value::as_str).map(str::trim) else {
             continue;
@@ -234,32 +279,44 @@ pub(crate) fn apply_agent_edits(
             continue;
         };
         let p = PathBuf::from(ep);
-        if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
             continue;
         }
-        let full = if p.is_absolute() { p } else { workspace.join(p) };
+        let full = if p.is_absolute() {
+            p
+        } else {
+            canon_ws.join(p)
+        };
         if is_sensitive_write_path(&full.to_string_lossy()) {
             continue;
         }
-        if !path_is_within_owns(workspace, owns, &full) {
+        let Some(resolved_full) = canonicalize_deepest_ancestor(&full) else {
+            continue;
+        };
+        if !resolved_full.starts_with(&canon_ws)
+            || is_sensitive_write_path(&resolved_full.to_string_lossy())
+        {
+            continue;
+        }
+        if !path_is_within_owns(&canon_ws, owns, &resolved_full) {
             continue;
         }
         let trimmed_tgt = tgt.trim();
-        let is_full_write = !full.is_file()
+        let is_full_write = !resolved_full.is_file()
             || trimmed_tgt.is_empty()
             || trimmed_tgt.eq_ignore_ascii_case("entire file")
             || trimmed_tgt.eq_ignore_ascii_case("__new_file__");
 
         if is_full_write {
-            if let Some(parent) = full.parent() {
+            if let Some(parent) = resolved_full.parent() {
                 if fs::create_dir_all(parent).is_err() {
                     continue;
                 }
             }
-            if write_file_atomic(&full, rep).is_ok() {
+            if write_file_atomic(&resolved_full, rep).is_ok() {
                 files_changed.push(ep.to_string());
             }
-        } else if let Ok(orig) = fs::read_to_string(&full) {
+        } else if let Ok(orig) = fs::read_to_string(&resolved_full) {
             let applied = apply_text_patches(
                 &orig,
                 &[TextPatch {
@@ -268,7 +325,7 @@ pub(crate) fn apply_agent_edits(
                 }],
                 false,
             );
-            if applied.ok && write_file_atomic(&full, &applied.content).is_ok() {
+            if applied.ok && write_file_atomic(&resolved_full, &applied.content).is_ok() {
                 files_changed.push(ep.to_string());
             }
         }
@@ -392,11 +449,19 @@ When ready to finish, output either a concise summary or JSON edits: \
     let mut final_text = String::new();
     let mut step = 1usize;
 
+    let agent_tier = state
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| format!("local-agent|tier:{s}"))
+        .unwrap_or_else(|| "local-agent".to_string());
+
     for hop in 0..=MAX_INPROCESS_HOPS {
         step = hop + 1;
         let res = llm
             .run(LlmRequest {
-                mode: "local-agent".into(),
+                mode: agent_tier.clone(),
                 prompt: conversation.clone(),
                 system_prompt: sys_prompt.into(),
                 files: if hop == 0 {

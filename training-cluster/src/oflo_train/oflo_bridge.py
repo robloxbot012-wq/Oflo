@@ -441,6 +441,20 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_lock_timestamp_stale(existing: Mapping[str, Any], max_age_sec: float = 120.0) -> bool:
+    raw_ts = existing.get("updatedUtc") or existing.get("startedUtc")
+    if not raw_ts:
+        return True
+    try:
+        ts_str = str(raw_ts).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ts_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() > max_age_sec
+    except Exception:
+        return True
+
+
 class RunLockError(RuntimeError):
     """Raised when ``run-lock.json`` is held by another live training process."""
 
@@ -476,7 +490,22 @@ class RunLockManager:
                 if isinstance(existing, dict):
                     ex_pid = int(existing.get("pid") or 0)
                     ex_run = str(existing.get("runId") or "")
-                    if ex_pid > 0 and ex_run != self.run_id and is_pid_alive(ex_pid):
+                    ex_host_pid = int(existing.get("hostPid") or ex_pid)
+                    ex_container_pid = int(existing.get("containerPid") or 0)
+                    is_self_pid = ex_pid == os.getpid()
+                    is_stale_container_pid1 = (
+                        ex_pid == 1
+                        and ex_host_pid == 1
+                        and ex_container_pid == 1
+                        and _is_lock_timestamp_stale(existing)
+                    )
+                    if (
+                        ex_pid > 0
+                        and ex_run != self.run_id
+                        and not is_self_pid
+                        and not is_stale_container_pid1
+                        and is_pid_alive(ex_pid)
+                    ):
                         raise RunLockError(
                             f"Active training run {ex_run!r} holds {self.lock_path} (live pid={ex_pid})."
                         )
@@ -598,6 +627,18 @@ MONITOR_TRAINING_STATUS_KEYS = frozenset(
         "parallelismMode",
         "clusterError",
         "degradedSoloReason",
+        "continuousEnabled",
+        "round",
+        "completedRounds",
+        "loopHealth",
+        "pauseReason",
+        "bestEvalLoss",
+        "bestTestingLoss",
+        "bestAdapterVersion",
+        "rollbackCount",
+        "consecutiveFailures",
+        "consecutiveRejections",
+        "promotedCount",
     }
 )
 
@@ -631,6 +672,10 @@ def _stage_index_for_state(state: str) -> Tuple[str, int]:
         "preflight": ("preflight", 1),
         "calibrating": ("calibrating", 2),
         "running": ("training", 3),
+        "syncing": ("syncing", 3),
+        "paused": ("paused", 3),
+        "recovering": ("recovering", 3),
+        "evaluating": ("evaluating", 4),
         "stopping": ("checkpointing", 4),
         "exporting": ("export_adapter", 4),
         "completed": ("completed", 5),
@@ -764,11 +809,81 @@ class OfloStatusBridge:
                 if len(log_tail) > 16:
                     log_tail = log_tail[-16:]
 
-            stage_detail = (
-                cluster_error
-                if cluster_error
-                else f"{workload.upper()} ({trainer_backend}) | {parallelism_mode} | step {step}/{total_steps}"
+            continuous_enabled = bool(
+                snap.get("continuous_enabled")
+                if snap.get("continuous_enabled") is not None
+                else (False if fresh_session else current.get("continuousEnabled", False))
             )
+            round_num = int(
+                snap.get("round")
+                if snap.get("round") is not None
+                else (0 if fresh_session else (current.get("round") or 0))
+            )
+            completed_rounds = int(
+                snap.get("completed_rounds")
+                if snap.get("completed_rounds") is not None
+                else (0 if fresh_session else (current.get("completedRounds") or 0))
+            )
+            loop_health = str(
+                snap.get("loop_health")
+                or ("healthy" if fresh_session else (current.get("loopHealth") or "healthy"))
+            )
+            pause_reason_raw = snap.get("pause_reason")
+            if pause_reason_raw:
+                pause_reason = redact_secrets(str(pause_reason_raw))[0]
+            elif state == "paused" and not fresh_session:
+                pause_reason = str(current.get("pauseReason") or "")
+            else:
+                pause_reason = ""
+
+            best_eval_raw = snap.get("best_eval_loss")
+            if _is_finite(best_eval_raw):
+                best_eval_loss: Optional[float] = float(best_eval_raw)
+            elif not fresh_session and _is_finite(current.get("bestEvalLoss")):
+                best_eval_loss = float(current["bestEvalLoss"])
+            else:
+                best_eval_loss = None
+
+            best_adapter_raw = snap.get("best_adapter_version")
+            if best_adapter_raw:
+                best_adapter_version = str(best_adapter_raw)
+            elif not fresh_session:
+                best_adapter_version = str(current.get("bestAdapterVersion") or "")
+            else:
+                best_adapter_version = ""
+
+            rollback_count = int(
+                snap.get("rollback_count")
+                if snap.get("rollback_count") is not None
+                else (0 if fresh_session else (current.get("rollbackCount") or 0))
+            )
+            consecutive_failures = int(
+                snap.get("consecutive_failures")
+                if snap.get("consecutive_failures") is not None
+                else (0 if fresh_session else (current.get("consecutiveFailures") or 0))
+            )
+            consecutive_rejections = int(
+                snap.get("consecutive_rejections")
+                if snap.get("consecutive_rejections") is not None
+                else (0 if fresh_session else (current.get("consecutiveRejections") or 0))
+            )
+            promoted_count = int(
+                snap.get("promoted_count")
+                if snap.get("promoted_count") is not None
+                else (0 if fresh_session else (current.get("promotedCount") or 0))
+            )
+
+            if cluster_error:
+                stage_detail = cluster_error
+            elif state == "paused" and pause_reason:
+                stage_detail = f"Paused ({pause_reason}) | round {round_num} | step {step}"
+            elif continuous_enabled:
+                stage_detail = (
+                    f"{workload.upper()} ({trainer_backend}) | {parallelism_mode} | "
+                    f"round {round_num} | step {step}"
+                )
+            else:
+                stage_detail = f"{workload.upper()} ({trainer_backend}) | {parallelism_mode} | step {step}/{total_steps}"
 
             primary_node = nodes[0] if nodes else {}
             hardware_backend = str(snap.get("hardware_backend") or primary_node.get("backend") or "cpu")
@@ -837,15 +952,27 @@ class OfloStatusBridge:
                     "testingLossStepIndices": list(eval_steps),
                     "datasetRows": int(dataset_rows) if dataset_rows is not None else int(current.get("datasetRows") or 0),
                     "holdoutRows": int(current.get("holdoutRows") or 0),
-                    "adapterVersion": adapter_version or str(current.get("adapterVersion") or ""),
+                    "adapterVersion": adapter_version or best_adapter_version or str(current.get("adapterVersion") or ""),
                     "candidateVersion": str(current.get("candidateVersion") or ""),
                     "baseModelLabel": self.base_model_label or str(current.get("baseModelLabel") or ""),
                     "loraConfigSummary": self.lora_config_summary or str(current.get("loraConfigSummary") or ""),
                     "logTail": log_tail,
                     "lastResult": "error" if cluster_error else ("ok" if state == "completed" else str(current.get("lastResult") or "")),
-                    "activeVersion": str(current.get("activeVersion") or "base"),
+                    "activeVersion": best_adapter_version or str(current.get("activeVersion") or "base"),
                     "pid": effective_pid,
                     "stopRequested": bool(state == "stopping" or snap.get("stop_requested", False)),
+                    "continuousEnabled": continuous_enabled,
+                    "round": round_num,
+                    "completedRounds": completed_rounds,
+                    "loopHealth": loop_health,
+                    "pauseReason": pause_reason,
+                    "bestEvalLoss": best_eval_loss,
+                    "bestTestingLoss": best_eval_loss,
+                    "bestAdapterVersion": best_adapter_version,
+                    "rollbackCount": rollback_count,
+                    "consecutiveFailures": consecutive_failures,
+                    "consecutiveRejections": consecutive_rejections,
+                    "promotedCount": promoted_count,
                     "method": workload,
                     "datasets": list(datasets) if datasets is not None else list(current.get("datasets") or []),
                     "baseModelTag": str(current.get("baseModelTag") or self.base_model_label),
@@ -855,7 +982,10 @@ class OfloStatusBridge:
                     "grpoKlDivergence": wm.get("grpo_kl_divergence"),
                     "dpoRewardMargin": wm.get("dpo_reward_margin"),
                     "dpoWinAccuracy": wm.get("dpo_win_accuracy"),
-                    "clusterTrainingActive": bool(len(participating) > 1 or parallelism_mode != "solo"),
+                    "clusterTrainingActive": bool(
+                        state.lower() not in ("idle", "completed", "failed", "error", "stopped")
+                        and (len(participating) > 1 or parallelism_mode != "solo")
+                    ),
                     "participatingNodes": participating,
                     "syncStrategy": parallelism_mode,
                     "combinedVramMb": combined_vram_mb,

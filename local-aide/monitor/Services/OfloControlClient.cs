@@ -639,6 +639,34 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
+    public async Task<OfloConfig?> ApplyClusterTrainingConfigAsync(
+        ClusterTrainingConfigDto training,
+        CancellationToken ct = default)
+    {
+        return await ApplyClusterTrainingConfigAsync(training, hostIp: null, monitorPort: null, bearerToken: null, ct).ConfigureAwait(false);
+    }
+
+    public async Task<OfloConfig?> ApplyClusterTrainingConfigAsync(
+        ClusterTrainingConfigDto training,
+        string? hostIp,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var res = await SendJsonAsync<OfloTrainingConfigResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/training/config",
+            bodyObj: training ?? ClusterTrainingConfigDto.Default,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct).ConfigureAwait(false);
+
+        return res.Ok && res.Data?.Ok == true ? res.Data.Config : null;
+    }
+
     public async Task<OfloApiResult<RoutingPolicyConfig>> GetRoutingConfigAsync(
         string? hostIp = null,
         int? monitorPort = null,

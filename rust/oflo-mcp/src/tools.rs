@@ -10,7 +10,6 @@ use crate::zero_llm::{
     is_sensitive_write_path, parse_json_object_loose, read_file_bounded, read_project_guide_topic,
     run_syntax_check, search_directory, select_files_for_investigation, strip_outer_code_fence,
     to_repo_rel_path, write_file_atomic, TextPatch, CAP_READ_SMART, CAP_REPOMAP, CAP_SKELETON,
-    MAX_SKELETON_BYTES,
 };
 use chrono::Utc;
 use oflo_core::{
@@ -23,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -120,19 +119,20 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "local_agent",
-            "description": "Manage up to 5 parallel local qwen4 agents (0 cloud tokens). Actions: start, status, wait (waitMode='any'|'all', <=120s), swarm.",
+            "description": "Manage parallel local agents scaled dynamically to live healthy GPU/cluster slots (0 cloud tokens). Actions: start, status, wait (waitMode='any'|'all', <=120s), swarm.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "status", "wait", "swarm"], "description": "Agent action." },
                     "tasks": {
                         "type": "array",
-                        "description": "start: up to 5 agent tasks. swarm: one-shot prompts.",
+                        "description": "start: parallel agent tasks (dynamically capped by live pooled slots). swarm: one-shot prompts.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "Role name." },
                                 "prompt": { "type": "string", "description": "Task brief." },
+                                "tier": { "type": "string", "enum": ["auto", "fast", "heavy"], "description": "Optional routing tier (auto|fast|heavy)." },
                                 "owns": { "type": "array", "items": { "type": "string" }, "description": "Editable paths/globs." },
                                 "workspace": { "type": "string", "description": "Workspace root." },
                                 "readRoots": { "type": "array", "items": { "type": "string" }, "description": "Extra read-only roots." },
@@ -466,13 +466,62 @@ impl ToolDispatcher {
             .unwrap_or_else(|_| ".".into())
     }
 
-    fn max_local_slots(&self) -> usize {
+    fn query_live_army_capacity(&self) -> (usize, usize, usize, bool, bool) {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+
         let cfg = self.store.load();
-        let n = cfg.slots.resolved_count.clamp(1, 8) as usize;
-        if n >= 1 {
-            n
+        let cap = cfg.army.sanitized().hard_upper_cap;
+        let fallback = (cfg.slots.resolved_count.max(1) as usize).clamp(1, cap);
+        let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+            let req = b"GET /internal/cluster/pool-stats HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n";
+            if stream.write_all(req).is_ok() {
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() {
+                    if let Some((_, body)) = buf.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                            let eff = v
+                                .get("effectiveMaxParallelAgents")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize);
+                            let fast = v
+                                .get("fastTierHealthySlots")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(0);
+                            let heavy = v
+                                .get("heavyTierHealthySlots")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(0);
+                            let bp = v
+                                .get("anyBackpressure")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let all_shed = v
+                                .get("allShed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if let Some(n) = eff {
+                                return (n.clamp(0, cap), fast, heavy, bp, all_shed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (fallback, fallback, fallback, false, false)
+    }
+
+    fn max_local_slots(&self) -> usize {
+        let (live, _, _, _, all_shed) = self.query_live_army_capacity();
+        if all_shed {
+            0
         } else {
-            5
+            live.max(1)
         }
     }
 
@@ -517,6 +566,36 @@ impl ToolDispatcher {
         workspace_hint: &str,
         plugin_overhead: bool,
     ) {
+        self.record_zero_llm_with_status(
+            mode,
+            raw_tokens,
+            returned_tokens,
+            written_tokens,
+            duration_ms,
+            in_bytes,
+            out_bytes,
+            summary,
+            workspace_hint,
+            plugin_overhead,
+            "done",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_zero_llm_with_status(
+        &self,
+        mode: &str,
+        raw_tokens: i64,
+        returned_tokens: i64,
+        written_tokens: i64,
+        duration_ms: i64,
+        in_bytes: usize,
+        out_bytes: usize,
+        summary: &str,
+        workspace_hint: &str,
+        plugin_overhead: bool,
+        status: &str,
+    ) {
         let ev = self.telemetry.build_event(TelemetryParams {
             job_id: new_job_id(),
             slot: 0,
@@ -535,7 +614,7 @@ impl ToolDispatcher {
             tokens_per_sec: 0.0,
             duration_ms: duration_ms.max(1),
             cache_hit: false,
-            status: "done".into(),
+            status: status.to_string(),
             workspace_hint: workspace_hint.to_string(),
             plugin_overhead,
         });
@@ -786,20 +865,7 @@ impl ToolDispatcher {
             }
         }
         let max_lines = num_usize(args.get("maxLines"), 60).clamp(5, 300);
-        let text = extract_skeletons_batch(&files, max_lines, CAP_SKELETON);
-
-        let mut in_bytes = 0usize;
-        let mut raw_tokens = 0i64;
-        for f in &files {
-            if let Ok(meta) = fs::metadata(f) {
-                in_bytes += meta.len() as usize;
-                if meta.len() <= MAX_SKELETON_BYTES {
-                    if let Ok(c) = fs::read_to_string(f) {
-                        raw_tokens += estimate_bpe_tokens(&c);
-                    }
-                }
-            }
-        }
+        let (text, in_bytes, raw_tokens) = extract_skeletons_batch(&files, max_lines, CAP_SKELETON);
         let out_tokens = estimate_bpe_tokens(&text);
         let label = if files.len() == 1 {
             let bn = Path::new(&files[0])
@@ -843,16 +909,38 @@ impl ToolDispatcher {
                 d
             }
         };
-        let max_files = num_usize(args.get("maxFiles"), 40).clamp(1, 300);
-        let text = build_repo_map(Path::new(&dir), max_files, CAP_REPOMAP);
-        let out_tokens = estimate_bpe_tokens(&text);
+        let dir_path = Path::new(&dir);
         let label = format!(
             "Mapped {}",
-            Path::new(&dir)
+            dir_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&dir)
         );
+        if !dir_path.is_dir() {
+            let err_text = format!("Directory not found: {}", dir_path.display());
+            self.record_zero_llm_with_status(
+                "repomap",
+                0,
+                0,
+                0,
+                t0.elapsed().as_millis() as i64,
+                dir.len(),
+                err_text.len(),
+                &label,
+                &dir,
+                false,
+                "error",
+            );
+            return ToolCallOutput {
+                is_error: true,
+                text: err_text,
+                op: "analyze:repomap".into(),
+            };
+        }
+        let max_files = num_usize(args.get("maxFiles"), 40).clamp(1, 300);
+        let text = build_repo_map(dir_path, max_files, CAP_REPOMAP);
+        let out_tokens = estimate_bpe_tokens(&text);
         self.record_zero_llm(
             "repomap",
             out_tokens * 5,
@@ -1028,7 +1116,7 @@ impl ToolDispatcher {
         }
 
         if query.is_empty() {
-            let skel = extract_skeletons_batch(&files, 60, CAP_READ_SMART);
+            let (skel, _, _) = extract_skeletons_batch(&files, 60, CAP_READ_SMART);
             let out_tokens = estimate_bpe_tokens(&skel);
             self.record_zero_llm(
                 "read-smart",
@@ -1613,6 +1701,7 @@ impl ToolDispatcher {
                 .unwrap_or(&file_path)
                 .to_string();
 
+            let mut pending_llm = None;
             let patch_list: Vec<TextPatch> = if is_exact {
                 zero_llm_count += 1;
                 vec![TextPatch {
@@ -1624,9 +1713,9 @@ impl ToolDispatcher {
                     replacement: raw_replacement.unwrap_or("").to_string(),
                 }]
             } else {
-                let llm_res = self
+                let (llm_res, pending) = self
                     .llm
-                    .run(LlmRequest {
+                    .run_deferred(LlmRequest {
                         mode: "edit".into(),
                         prompt: format!(
                             "File: {file_path}\nInstruction: {instruction}\n\n=== ORIGINAL CONTENT ===\n{}\n=== END ORIGINAL ===\n\nOutput strict JSON.",
@@ -1641,17 +1730,21 @@ impl ToolDispatcher {
                     })
                     .await;
                 if llm_res.is_error {
+                    self.llm.finalize_deferred_telemetry(pending, false);
                     error_summaries.push(format!("{bn}: {}", llm_res.text));
                     continue;
                 }
                 let Some(parsed) = parse_json_object_loose(&llm_res.text) else {
+                    self.llm.finalize_deferred_telemetry(pending, false);
                     error_summaries.push(format!("{bn}: LLM returned invalid JSON"));
                     continue;
                 };
                 let Some(arr) = parsed.get("edits").and_then(Value::as_array) else {
+                    self.llm.finalize_deferred_telemetry(pending, false);
                     error_summaries.push(format!("{bn}: missing edits array"));
                     continue;
                 };
+                pending_llm = pending;
                 arr.iter()
                     .filter_map(|item| {
                         let t = item.get("target").and_then(Value::as_str)?;
@@ -1676,6 +1769,7 @@ impl ToolDispatcher {
                 } else {
                     let applied = apply_text_patches(&base, rest, require_unique);
                     if !applied.ok {
+                        self.llm.finalize_deferred_telemetry(pending_llm, false);
                         error_summaries.push(format!("{bn}: {}", applied.errors.join("; ")));
                         continue;
                     }
@@ -1684,6 +1778,7 @@ impl ToolDispatcher {
             } else {
                 let applied = apply_text_patches(&original, &patch_list, require_unique);
                 if !applied.ok {
+                    self.llm.finalize_deferred_telemetry(pending_llm, false);
                     error_summaries.push(format!("{bn}: {}", applied.errors.join("; ")));
                     continue;
                 }
@@ -1691,6 +1786,7 @@ impl ToolDispatcher {
             };
 
             if let Err(e) = write_file_atomic(&abs_path, &final_content) {
+                self.llm.finalize_deferred_telemetry(pending_llm, false);
                 error_summaries.push(format!("{bn}: write failed: {e}"));
                 continue;
             }
@@ -1703,10 +1799,12 @@ impl ToolDispatcher {
                     } else {
                         let _ = fs::remove_file(&abs_path);
                     }
+                    self.llm.finalize_deferred_telemetry(pending_llm, false);
                     error_summaries.push(format!("{bn}: syntax-error (rolled back): {syn_err}"));
                     continue;
                 }
             }
+            self.llm.finalize_deferred_telemetry(pending_llm, true);
 
             let orig_lines = if file_exists { original.lines().count() } else { 0 };
             let new_lines = final_content.lines().count();
@@ -1726,13 +1824,18 @@ impl ToolDispatcher {
         if !error_summaries.is_empty() {
             summary.push_str(&format!(" | ERRORS: {}", error_summaries.join("; ")));
         }
-        if all_zero_llm && !patched_summaries.is_empty() {
+        if all_zero_llm && (!patched_summaries.is_empty() || !error_summaries.is_empty()) {
             let ws_hint = if first_dir.is_empty() {
                 Self::default_workspace()
             } else {
                 first_dir
             };
-            self.record_zero_llm(
+            let status = if error_summaries.is_empty() {
+                "done"
+            } else {
+                "error"
+            };
+            self.record_zero_llm_with_status(
                 "apply_patch",
                 estimate_bpe_tokens(&summary),
                 estimate_bpe_tokens(&summary),
@@ -1742,6 +1845,8 @@ impl ToolDispatcher {
                 summary.len(),
                 &format!("Patched {} file(s)", patched_summaries.len()),
                 &ws_hint,
+                false,
+                status,
             );
         }
         if !error_summaries.is_empty() && !all_zero_llm {
@@ -2260,9 +2365,10 @@ impl ToolDispatcher {
         } else {
             format!("\n\n{cue_block}")
         };
-        let res = self
+        let enable_syntax = args.get("syntaxCheck").and_then(Value::as_bool).unwrap_or(false);
+        let (res, pending_telemetry) = self
             .llm
-            .run(LlmRequest {
+            .run_deferred(LlmRequest {
                 mode: "edit".into(),
                 prompt: format!(
                     "Target file: {target_path} (lines {start_line}-{end_line} of {})\nInstruction: {instruction}{cue_section}\n\n=== TARGET FILE SNIPPET ===\n{snippet}",
@@ -2277,6 +2383,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error || res.text.trim().is_empty() {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, false);
             self.record_calibration_outcome("execute:edit_file", args, &res, false);
             self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
@@ -2290,6 +2397,7 @@ impl ToolDispatcher {
             };
         }
         let Some(parsed) = parse_json_object_loose(&res.text) else {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, false);
             self.record_calibration_outcome("execute:edit_file", args, &res, false);
             self.record_oscillation_step("execute:edit_file", args, &original, Some("invalid_json"), 0);
             self.record_local_failure("execute:edit_file", args);
@@ -2317,6 +2425,7 @@ impl ToolDispatcher {
             })
             .unwrap_or_default();
         if edits.is_empty() {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, false);
             self.record_calibration_outcome("execute:edit_file", args, &res, false);
             self.record_oscillation_step("execute:edit_file", args, &original, Some("empty_edits"), 0);
             self.record_local_failure("execute:edit_file", args);
@@ -2328,6 +2437,7 @@ impl ToolDispatcher {
         }
         let applied = apply_text_patches(&original, &edits, false);
         if !applied.ok {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, false);
             self.record_calibration_outcome("execute:edit_file", args, &res, false);
             self.record_oscillation_step(
                 "execute:edit_file",
@@ -2347,12 +2457,29 @@ impl ToolDispatcher {
             };
         }
         if let Err(e) = write_file_atomic(&path, &applied.content) {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, false);
             return ToolCallOutput {
                 is_error: true,
                 text: format!("local_edit_file: write failed: {e}"),
                 op: "execute:edit_file".into(),
             };
         }
+        if enable_syntax {
+            let (syn_ok, syn_err) = run_syntax_check(&path);
+            if !syn_ok {
+                let _ = write_file_atomic(&path, &original);
+                self.llm.finalize_deferred_telemetry(pending_telemetry, false);
+                self.record_calibration_outcome("execute:edit_file", args, &res, false);
+                self.record_oscillation_step("execute:edit_file", args, &original, Some("syntax_error"), 0);
+                self.record_local_failure("execute:edit_file", args);
+                return ToolCallOutput {
+                    is_error: true,
+                    text: format!("local_edit_file: syntax-error (rolled back): {syn_err}"),
+                    op: "execute:edit_file".into(),
+                };
+            }
+        }
+        self.llm.finalize_deferred_telemetry(pending_telemetry, true);
         self.record_calibration_outcome("execute:edit_file", args, &res, true);
         let diff = build_compact_diff_summary(&original, &applied.content, 24);
         self.record_oscillation_step(
@@ -2400,12 +2527,39 @@ impl ToolDispatcher {
         let files = str_array(args.get("files"));
         let max_iters = num_usize(args.get("maxIters"), 4).clamp(1, 8);
         let work_dir = PathBuf::from(&cwd);
+        let Ok(canon_work_dir) = fs::canonicalize(&work_dir) else {
+            return ToolCallOutput {
+                is_error: true,
+                text: format!("test_fix_loop: invalid working directory: {cwd}"),
+                op: "execute:test_fix_loop".into(),
+            };
+        };
+        let resolve_confined_file = |raw: &str| -> Option<PathBuf> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let rel = Path::new(trimmed);
+            if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+                return None;
+            }
+            let joined = canon_work_dir.join(rel);
+            let canon = fs::canonicalize(&joined).ok()?;
+            if !canon.starts_with(&canon_work_dir) || !canon.is_file() {
+                return None;
+            }
+            if is_sensitive_write_path(&canon.to_string_lossy()) {
+                return None;
+            }
+            Some(canon)
+        };
         let allowed: HashSet<String> = files
             .iter()
-            .map(|f| work_dir.join(f).to_string_lossy().to_ascii_lowercase())
+            .filter_map(|f| resolve_confined_file(f))
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
             .collect();
 
-        let (mut code, mut last_err) = match run_shell_command(&command, &work_dir) {
+        let (mut code, mut last_err) = match run_shell_command(&command, &canon_work_dir) {
             Ok(v) => v,
             Err(e) => {
                 return ToolCallOutput {
@@ -2430,8 +2584,7 @@ impl ToolDispatcher {
             iter += 1;
             let mut file_blocks = Vec::new();
             for f in &files {
-                let abs = work_dir.join(f);
-                if abs.is_file() {
+                if let Some(abs) = resolve_confined_file(f) {
                     if let Ok(content) = read_file_bounded(&abs, 8000) {
                         file_blocks.push(format!("=== FILE: {f} ===\n{content}"));
                     }
@@ -2447,9 +2600,9 @@ impl ToolDispatcher {
             } else {
                 last_err.clone()
             };
-            let llm_res = self
+            let (llm_res, pending_telemetry) = self
                 .llm
-                .run(LlmRequest {
+                .run_deferred(LlmRequest {
                     mode: "test-fix".into(),
                     prompt: format!(
                         "Test command: {command}\nExit code: {code}\nError output:\n{err_tail}\n\n{}\n\nProvide minimal fix. Output strict JSON.",
@@ -2464,6 +2617,7 @@ impl ToolDispatcher {
                 })
                 .await;
             if llm_res.is_error {
+                self.llm.finalize_deferred_telemetry(pending_telemetry, false);
                 self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
                 self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
@@ -2473,6 +2627,7 @@ impl ToolDispatcher {
                 };
             }
             let Some(parsed) = parse_json_object_loose(&llm_res.text) else {
+                self.llm.finalize_deferred_telemetry(pending_telemetry, false);
                 self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
                 self.record_oscillation_step("execute:test_fix_loop", args, &last_err, Some("invalid_json"), 0);
                 self.record_local_failure("execute:test_fix_loop", args);
@@ -2483,6 +2638,7 @@ impl ToolDispatcher {
                 };
             };
             let Some(file_edits) = parsed.get("fileEdits").and_then(Value::as_array) else {
+                self.llm.finalize_deferred_telemetry(pending_telemetry, false);
                 self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
                 self.record_oscillation_step("execute:test_fix_loop", args, &last_err, Some("missing_file_edits"), 0);
                 self.record_local_failure("execute:test_fix_loop", args);
@@ -2494,15 +2650,16 @@ impl ToolDispatcher {
             };
             let mut applied_count = 0usize;
             for fe in file_edits {
-                let Some(ep) = fe.get("path").and_then(Value::as_str) else { continue };
+                let Some(ep) = fe.get("path").and_then(Value::as_str).map(str::trim) else {
+                    continue;
+                };
                 let Some(tgt) = fe.get("target").and_then(Value::as_str) else { continue };
                 let Some(rep) = fe.get("replacement").and_then(Value::as_str) else { continue };
-                let abs_edit = work_dir.join(ep);
+                let Some(abs_edit) = resolve_confined_file(ep) else {
+                    continue;
+                };
                 let key = abs_edit.to_string_lossy().to_ascii_lowercase();
                 if !allowed.is_empty() && !allowed.contains(&key) {
-                    continue;
-                }
-                if is_sensitive_write_path(&abs_edit.to_string_lossy()) || !abs_edit.is_file() {
                     continue;
                 }
                 let orig = fs::read_to_string(&abs_edit).unwrap_or_default();
@@ -2531,6 +2688,8 @@ impl ToolDispatcher {
                 applied_count += 1;
             }
             if applied_count == 0 {
+                self.llm.finalize_deferred_telemetry(pending_telemetry, false);
+                self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
                 self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
@@ -2541,7 +2700,8 @@ impl ToolDispatcher {
                     op: "execute:test_fix_loop".into(),
                 };
             }
-            if let Ok((next_code, next_out)) = run_shell_command(&command, &work_dir) {
+            self.llm.finalize_deferred_telemetry(pending_telemetry, true);
+            if let Ok((next_code, next_out)) = run_shell_command(&command, &canon_work_dir) {
                 self.record_calibration_outcome(
                     "execute:test_fix_loop",
                     args,
@@ -2601,7 +2761,17 @@ impl ToolDispatcher {
                 op: "agent:start".into(),
             };
         }
-        let max_slots = self.max_local_slots();
+        let (max_slots_raw, fast_slots, heavy_slots, backpressure_active, all_shed) =
+            self.query_live_army_capacity();
+        if all_shed || (max_slots_raw == 0 && backpressure_active) {
+            self.record_local_failure("agent:start", args);
+            return ToolCallOutput {
+                is_error: true,
+                text: "Local GPU/cluster pool is shedding under KV/VRAM backpressure (0 slots available); retry shortly or escalate to cloud.".into(),
+                op: "agent:start".into(),
+            };
+        }
+        let max_slots = max_slots_raw.max(1);
         let Some(tasks_arr) = args.get("tasks").and_then(Value::as_array) else {
             return ToolCallOutput {
                 is_error: true,
@@ -2650,6 +2820,15 @@ impl ToolDispatcher {
             let verify_cmd = extract_str_arg(t, &["verifyCommand"]);
             let max_steps = num_usize(t.get("maxSteps"), 60).clamp(1, 100);
             let prompt = extract_str_arg(t, &["prompt"]);
+            let explicit_tier = oflo_core::ModelTier::parse_loose(&extract_str_arg(t, &["tier"]));
+            let resolved_tier = if explicit_tier == oflo_core::ModelTier::Auto {
+                match oflo_core::classify_swarm_brief(&name, "", &prompt) {
+                    oflo_core::SwarmTaskClass::HardCloudOnly => oflo_core::ModelTier::Heavy,
+                    _ => oflo_core::ModelTier::Auto,
+                }
+            } else {
+                explicit_tier
+            };
             let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
             let mut state_obj = json!({
@@ -2657,6 +2836,7 @@ impl ToolDispatcher {
                 "label": label,
                 "name": name,
                 "prompt": prompt,
+                "tier": resolved_tier.as_str(),
                 "owns": owns,
                 "workspace": ws,
                 "callerHarness": caller_harness,
@@ -2736,6 +2916,7 @@ impl ToolDispatcher {
         );
 
         let free_slots = max_slots.saturating_sub(launched.len());
+        let deferred_count = tasks_arr.len().saturating_sub(launched.len());
         let job_ids: Vec<Value> = launched
             .iter()
             .filter_map(|x| x.get("jobId").cloned())
@@ -2743,7 +2924,12 @@ impl ToolDispatcher {
         let payload = json!({
             "jobIds": job_ids,
             "maxSlots": max_slots,
+            "effectiveMaxParallelAgents": max_slots,
+            "fastTierHealthySlots": fast_slots,
+            "heavyTierHealthySlots": heavy_slots,
             "freeSlots": free_slots,
+            "deferredCount": deferred_count,
+            "backpressureActive": backpressure_active,
             "agents": launched,
         });
         ToolCallOutput {
@@ -2775,7 +2961,7 @@ impl ToolDispatcher {
                 })
                 .collect();
             entries.sort_by_key(|b| std::cmp::Reverse(b.1));
-            ids = entries.into_iter().take(8).map(|(id, _)| id).collect();
+            ids = entries.into_iter().take(max_slots.max(8)).map(|(id, _)| id).collect();
         }
         let statuses: Vec<Value> = ids
             .iter()
@@ -2910,9 +3096,10 @@ impl ToolDispatcher {
             };
         }
         let sys_prompt = extract_str_arg(args, &["systemPrompt"]);
+        let swarm_chunk_size = self.max_local_slots().max(1);
         let mut results = Vec::new();
         let mut had_llm_error = false;
-        for (chunk_idx, chunk) in tasks.chunks(4).enumerate() {
+        for (chunk_idx, chunk) in tasks.chunks(swarm_chunk_size).enumerate() {
             let mut futs = Vec::new();
             for (idx, tval) in chunk.iter().enumerate() {
                 let empty = Map::new();
@@ -2920,7 +3107,7 @@ impl ToolDispatcher {
                 let label = {
                     let n = extract_str_arg(t, &["name"]);
                     if n.is_empty() {
-                        format!("local-worker-{}", chunk_idx * 4 + idx + 1)
+                        format!("local-worker-{}", chunk_idx * swarm_chunk_size + idx + 1)
                     } else {
                         n
                     }

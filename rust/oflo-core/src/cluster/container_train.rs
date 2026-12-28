@@ -672,7 +672,7 @@ pub fn probe_docker_runtime(
         HardwareBackend::Cpu => daemon_reachable,
     };
 
-    let (recommended_mode, gpu_flags, fallback_reason) = select_runtime_mode(
+    let (mut recommended_mode, mut gpu_flags, mut fallback_reason) = select_runtime_mode(
         current_os_family(),
         backend,
         daemon_reachable,
@@ -680,6 +680,13 @@ pub fn probe_docker_runtime(
         prefer_host_net,
         force_native,
     );
+    if recommended_mode.is_docker() && !image_present {
+        recommended_mode = ContainerRuntimeMode::Native;
+        gpu_flags.clear();
+        fallback_reason = Some(format!(
+            "Docker image '{image_tag}' is not built locally; using native Python oflo-train runtime fallback."
+        ));
+    }
 
     DockerRuntimeProbe {
         docker_cli_found,
@@ -1652,6 +1659,115 @@ pub struct ContainerRunLock {
     pub mode: String,
 }
 
+fn default_steps_per_round_ct() -> u32 {
+    20
+}
+
+fn default_max_consecutive_restarts_ct() -> u32 {
+    5
+}
+
+fn default_restart_backoff_base_ms_ct() -> u64 {
+    2000
+}
+
+fn default_restart_backoff_max_ms_ct() -> u64 {
+    30000
+}
+
+fn default_rollback_eval_tolerance_ct() -> f64 {
+    0.05
+}
+
+fn default_eval_every_rounds_ct() -> u32 {
+    1
+}
+
+/// Continuous background training loop & self-healing recovery configuration with
+/// backward-compatible serde defaults (`continuous = true` for background `Oflo` runs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerTrainLaunchConfig {
+    #[serde(default = "default_true_ct")]
+    pub continuous: bool,
+    #[serde(default = "default_steps_per_round_ct")]
+    pub steps_per_round: u32,
+    #[serde(default)]
+    pub max_rounds: u32,
+    #[serde(default = "default_max_consecutive_restarts_ct")]
+    pub max_consecutive_restarts: u32,
+    #[serde(default = "default_restart_backoff_base_ms_ct")]
+    pub restart_backoff_base_ms: u64,
+    #[serde(default = "default_restart_backoff_max_ms_ct")]
+    pub restart_backoff_max_ms: u64,
+    #[serde(default = "default_rollback_eval_tolerance_ct")]
+    pub rollback_eval_tolerance: f64,
+    #[serde(default = "default_eval_every_rounds_ct")]
+    pub eval_every_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_end: Option<String>,
+}
+
+impl Default for ContainerTrainLaunchConfig {
+    fn default() -> Self {
+        Self {
+            continuous: true,
+            steps_per_round: default_steps_per_round_ct(),
+            max_rounds: 0,
+            max_consecutive_restarts: default_max_consecutive_restarts_ct(),
+            restart_backoff_base_ms: default_restart_backoff_base_ms_ct(),
+            restart_backoff_max_ms: default_restart_backoff_max_ms_ct(),
+            rollback_eval_tolerance: default_rollback_eval_tolerance_ct(),
+            eval_every_rounds: default_eval_every_rounds_ct(),
+            resume_path: None,
+            pause_file: None,
+            stop_file: None,
+            schedule_start: None,
+            schedule_end: None,
+        }
+    }
+}
+
+impl ContainerTrainLaunchConfig {
+    /// Returns a finite single-shot configuration (`continuous = false`) for explicit `--steps N` runs.
+    pub fn finite() -> Self {
+        Self {
+            continuous: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Computes bounded exponential crash-restart backoff in milliseconds.
+/// With default `base_ms=2000, max_ms=30000`, attempts 1..=5 yield:
+/// `2000 -> 4000 -> 8000 -> 16000 -> 30000`.
+pub fn compute_restart_backoff_ms(attempt_1_indexed: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let effective_base = base_ms.max(1);
+    let effective_max = max_ms.max(effective_base);
+    let exp = attempt_1_indexed.saturating_sub(1).min(30);
+    let mult = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+    effective_base.saturating_mul(mult).min(effective_max)
+}
+
+/// Resolves the canonical `--resume` path targeting the last atomic committed checkpoint
+/// (`<output_dir>/checkpoints/latest`), honoring any explicit override.
+pub fn resolve_resume_checkpoint_path(output_dir: &Path, explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        if !p.as_os_str().is_empty() {
+            return p.to_path_buf();
+        }
+    }
+    output_dir.join("checkpoints").join("latest")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerLaunchRequest {
@@ -1685,6 +1801,8 @@ pub struct ContainerLaunchRequest {
     pub image_tag: String,
     pub training_cluster_src_dir: Option<PathBuf>,
     pub native_python_exe: Option<PathBuf>,
+    #[serde(default, flatten)]
+    pub loop_config: ContainerTrainLaunchConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1739,25 +1857,34 @@ pub fn remove_run_lock(state_dir: &Path) {
 }
 
 pub fn resolve_training_cluster_dir(repo_root: Option<&Path>) -> Option<PathBuf> {
+    let has_pkg = |p: &Path| p.join("src").join("oflo_train").is_dir();
     if let Ok(env_dir) = std::env::var("OFLO_TRAINING_CLUSTER_DIR") {
         let p = PathBuf::from(env_dir.trim());
-        if p.join("src").join("oflo_train").is_dir() {
+        if has_pkg(&p) {
             return Some(p);
         }
     }
     if let Some(root) = repo_root {
-        let cand = root.join("training-cluster");
-        if cand.join("src").join("oflo_train").is_dir() {
-            return Some(cand);
+        for cand in [
+            root.join("training-cluster"),
+            root.join("dist").join("training-cluster"),
+        ] {
+            if has_pkg(&cand) {
+                return Some(cand);
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..8 {
             if let Some(dir) = cur {
-                let cand = dir.join("training-cluster");
-                if cand.join("src").join("oflo_train").is_dir() {
-                    return Some(cand);
+                for cand in [
+                    dir.join("training-cluster"),
+                    dir.join("dist").join("training-cluster"),
+                ] {
+                    if has_pkg(&cand) {
+                        return Some(cand);
+                    }
                 }
                 cur = dir.parent();
             } else {
@@ -1765,20 +1892,54 @@ pub fn resolve_training_cluster_dir(repo_root: Option<&Path>) -> Option<PathBuf>
             }
         }
     }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let hp = PathBuf::from(home);
+        for cand in [
+            hp.join("local-aide").join("training-cluster"),
+            hp.join("Offload").join("training-cluster"),
+            hp.join("Offload").join("dist").join("training-cluster"),
+        ] {
+            if has_pkg(&cand) {
+                return Some(cand);
+            }
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let cand = cwd.join("training-cluster");
-        if cand.join("src").join("oflo_train").is_dir() {
+        if has_pkg(&cand) {
             return Some(cand);
         }
     }
     None
 }
 
+fn python_venv_has_torch(python_exe: &Path) -> bool {
+    let Some(venv_root) = python_exe.parent().and_then(|p| p.parent()) else {
+        return false;
+    };
+    if venv_root.join("Lib").join("site-packages").join("torch").exists() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(venv_root.join("lib")) {
+        for entry in entries.flatten() {
+            if entry.path().join("site-packages").join("torch").exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn resolve_native_python_exe(repo_root: Option<&Path>) -> Option<PathBuf> {
-    if let Ok(env_py) = std::env::var("OFLO_TRAIN_PYTHON") {
-        let p = PathBuf::from(env_py.trim());
-        if p.is_file() {
-            return Some(p);
+    for env_key in ["OFLO_TRAIN_PYTHON", "OFLO_TRAINING_PYTHON"] {
+        if let Ok(env_py) = std::env::var(env_key) {
+            let trimmed = env_py.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
         }
     }
     let rel_venv = if cfg!(windows) {
@@ -1786,31 +1947,110 @@ pub fn resolve_native_python_exe(repo_root: Option<&Path>) -> Option<PathBuf> {
     } else {
         Path::new(".venv").join("bin").join("python")
     };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_base = |base: PathBuf| {
+        let cand = base.join(&rel_venv);
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    };
+
     if let Some(root) = repo_root {
-        for base in [
-            root.join("training-cluster"),
-            root.join("local-aide").join("training-staging"),
-        ] {
-            let cand = base.join(&rel_venv);
-            if cand.is_file() {
-                return Some(cand);
+        push_base(root.join("training-cluster"));
+        push_base(root.join("local-aide").join("training-staging"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..8 {
+            if let Some(dir) = cur {
+                push_base(dir.join("training-cluster"));
+                push_base(dir.join("local-aide").join("training-staging"));
+                cur = dir.parent();
+            } else {
+                break;
             }
         }
     }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let cand = PathBuf::from(home)
-            .join("oflo")
-            .join("training")
-            .join(&rel_venv);
-        if cand.is_file() {
-            return Some(cand);
+    if let Ok(td) = std::env::var("OFLO_TRAINING_DIR") {
+        let trimmed = td.trim();
+        if !trimmed.is_empty() {
+            push_base(PathBuf::from(trimmed));
         }
     }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let hp = PathBuf::from(home);
+        push_base(hp.join("oflo").join("training"));
+        push_base(hp.join("local-aide").join("training"));
+        push_base(hp.join("local-aide").join("training-staging"));
+        push_base(hp.join("Offload").join("training-cluster"));
+        push_base(hp.join("Offload").join("local-aide").join("training-staging"));
+    }
+    #[cfg(windows)]
+    {
+        push_base(PathBuf::from(r"C:\OfloClusterWorker"));
+        push_base(PathBuf::from(r"C:\OfloClusterWorker\training"));
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            let qlora = PathBuf::from(&root).join("qwen4-lora");
+            if qlora.join(&rel_venv).is_file() {
+                push_base(qlora);
+            }
+        }
+    }
+
+    // Prefer an existing venv that already contains PyTorch so we never shadow a GPU venv
+    // with a bare system Python interpreter lacking torch/transformers.
+    for cand in &candidates {
+        if cand.is_file() && python_venv_has_torch(cand) {
+            return Some(cand.clone());
+        }
+    }
+    for cand in &candidates {
+        if cand.is_file() {
+            return Some(cand.clone());
+        }
+    }
+
     let bin = if cfg!(windows) { "python.exe" } else { "python3" };
     if run_command_capture_bounded(bin, &["--version"], 1500).is_some_and(|(ok, _)| ok) {
         return Some(PathBuf::from(bin));
     }
     None
+}
+
+/// Resolves the effective HuggingFace cache directory without hiding a user's existing
+/// `~/.cache/huggingface` models behind an empty workspace `hf-cache` folder.
+pub fn resolve_effective_hf_cache_dir(fallback_dir: &Path) -> PathBuf {
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        let trimmed = hf_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let has_cached_models = |dir: &Path| -> bool {
+        let hub = dir.join("hub");
+        fs::read_dir(hub)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("models--"))
+            })
+    };
+    if has_cached_models(fallback_dir) {
+        return fallback_dir.to_path_buf();
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let std_hf = PathBuf::from(home).join(".cache").join("huggingface");
+        if std_hf.join("hub").is_dir() {
+            return std_hf;
+        }
+    }
+    fallback_dir.to_path_buf()
 }
 
 fn sanitize_container_suffix(raw: &str) -> String {
@@ -1925,6 +2165,24 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
         args.push(image);
 
         // `oflo-train` subcommand args inside container
+        let container_resume = map_path_to_container_mount(
+            req.loop_config.resume_path.as_deref(),
+            &req.output_dir,
+            "/oflo/output",
+            "/oflo/output/checkpoints/latest",
+        );
+        let container_pause = map_path_to_container_mount(
+            req.loop_config.pause_file.as_deref(),
+            &req.oflo_state_dir,
+            "/oflo/state",
+            "/oflo/state/pause-for-query.json",
+        );
+        let container_stop = map_path_to_container_mount(
+            req.loop_config.stop_file.as_deref(),
+            &req.oflo_state_dir,
+            "/oflo/state",
+            "/oflo/state/stop-requested.flag",
+        );
         append_oflo_train_cli_args(
             &mut args,
             req,
@@ -1940,6 +2198,9 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
             "/oflo/output",
             container_dataset.as_deref(),
             None, // Docker already injects OFLO_CLUSTER_TOKEN via --env-file
+            &container_resume,
+            &container_pause,
+            &container_stop,
         );
 
         ContainerLaunchSpec {
@@ -1994,6 +2255,27 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
 
+        let native_resume = resolve_resume_checkpoint_path(
+            &req.output_dir,
+            req.loop_config.resume_path.as_deref(),
+        )
+        .to_string_lossy()
+        .into_owned();
+        let native_pause = req
+            .loop_config
+            .pause_file
+            .clone()
+            .unwrap_or_else(|| req.oflo_state_dir.join("pause-for-query.json"))
+            .to_string_lossy()
+            .into_owned();
+        let native_stop = req
+            .loop_config
+            .stop_file
+            .clone()
+            .unwrap_or_else(|| req.oflo_state_dir.join("stop-requested.flag"))
+            .to_string_lossy()
+            .into_owned();
+
         append_oflo_train_cli_args(
             &mut args,
             req,
@@ -2009,6 +2291,9 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
             &output_str,
             dataset_str.as_deref(),
             Some(&req.token_env_file),
+            &native_resume,
+            &native_pause,
+            &native_stop,
         );
 
         let published_ports = match req.role {
@@ -2031,6 +2316,111 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
     }
 }
 
+fn map_path_to_container_mount(
+    explicit: Option<&Path>,
+    host_mount_root: &Path,
+    container_mount_root: &str,
+    default_container_path: &str,
+) -> String {
+    let Some(p) = explicit else {
+        return default_container_path.to_string();
+    };
+    if p.as_os_str().is_empty() {
+        return default_container_path.to_string();
+    }
+    let raw = p.to_string_lossy();
+    if raw.starts_with("/oflo/") || raw.starts_with("/cache/") {
+        return raw.into_owned();
+    }
+    if let Ok(rel) = p.strip_prefix(host_mount_root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let clean = rel_str.trim_start_matches('/');
+        if !clean.is_empty() {
+            return format!("{}/{clean}", container_mount_root.trim_end_matches('/'));
+        }
+    }
+    default_container_path.to_string()
+}
+
+fn append_continuous_loop_cli_args(
+    args: &mut Vec<String>,
+    loop_cfg: &ContainerTrainLaunchConfig,
+    resume_path: &str,
+    pause_file: &str,
+    stop_file: &str,
+) {
+    if loop_cfg.continuous {
+        args.push("--continuous".to_string());
+        args.push("--steps-per-round".to_string());
+        args.push(loop_cfg.steps_per_round.max(1).to_string());
+        args.push("--max-rounds".to_string());
+        args.push(loop_cfg.max_rounds.to_string());
+        args.push("--eval-every-rounds".to_string());
+        args.push(loop_cfg.eval_every_rounds.max(1).to_string());
+        args.push("--max-consecutive-failures".to_string());
+        args.push(loop_cfg.max_consecutive_restarts.max(1).to_string());
+        let tol = if loop_cfg.rollback_eval_tolerance.is_finite()
+            && loop_cfg.rollback_eval_tolerance >= 0.0
+        {
+            loop_cfg.rollback_eval_tolerance
+        } else {
+            default_rollback_eval_tolerance_ct()
+        };
+        args.push("--rollback-eval-tolerance".to_string());
+        args.push(tol.to_string());
+        let base_sec = (loop_cfg.restart_backoff_base_ms.max(50) as f64) / 1000.0;
+        let max_sec = (loop_cfg
+            .restart_backoff_max_ms
+            .max(loop_cfg.restart_backoff_base_ms.max(50)) as f64)
+            / 1000.0;
+        args.push("--retry-base-sec".to_string());
+        args.push(base_sec.to_string());
+        args.push("--retry-max-sec".to_string());
+        args.push(max_sec.to_string());
+        args.push("--resume".to_string());
+        args.push(resume_path.to_string());
+        args.push("--pause-file".to_string());
+        args.push(pause_file.to_string());
+        args.push("--stop-file".to_string());
+        args.push(stop_file.to_string());
+        if let (Some(ref start), Some(ref end)) =
+            (&loop_cfg.schedule_start, &loop_cfg.schedule_end)
+        {
+            if !start.trim().is_empty() && !end.trim().is_empty() {
+                args.push("--schedule-start".to_string());
+                args.push(start.trim().to_string());
+                args.push("--schedule-end".to_string());
+                args.push(end.trim().to_string());
+            }
+        }
+    } else {
+        if loop_cfg
+            .resume_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            args.push("--resume".to_string());
+            args.push(resume_path.to_string());
+        }
+        if loop_cfg
+            .pause_file
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            args.push("--pause-file".to_string());
+            args.push(pause_file.to_string());
+        }
+        if loop_cfg
+            .stop_file
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            args.push("--stop-file".to_string());
+            args.push(stop_file.to_string());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_oflo_train_cli_args(
     args: &mut Vec<String>,
@@ -2047,6 +2437,9 @@ fn append_oflo_train_cli_args(
     output_dir: &str,
     dataset_path: Option<&str>,
     token_file_arg: Option<&Path>,
+    resume_path: &str,
+    pause_file: &str,
+    stop_file: &str,
 ) {
     match req.role {
         ContainerLaunchRole::Coordinator => {
@@ -2088,9 +2481,11 @@ fn append_oflo_train_cli_args(
                 args.push("--dataset".to_string());
                 args.push(ds.to_string());
             }
-            if let Some(steps) = req.steps.filter(|&s| s > 0) {
-                args.push("--steps".to_string());
-                args.push(steps.to_string());
+            if !req.loop_config.continuous {
+                if let Some(steps) = req.steps.filter(|&s| s > 0) {
+                    args.push("--steps".to_string());
+                    args.push(steps.to_string());
+                }
             }
             if let Some(msl) = req.max_seq_len.filter(|&s| s > 0) {
                 args.push("--max-seq-len".to_string());
@@ -2106,6 +2501,13 @@ fn append_oflo_train_cli_args(
                     args.push(rp.trim().to_string());
                 }
             }
+            append_continuous_loop_cli_args(
+                args,
+                &req.loop_config,
+                resume_path,
+                pause_file,
+                stop_file,
+            );
             if let Some(tf) = token_file_arg {
                 args.push("--token-file".to_string());
                 args.push(tf.to_string_lossy().into_owned());
@@ -2119,6 +2521,10 @@ fn append_oflo_train_cli_args(
                 .unwrap_or_else(|| format!("127.0.0.1:{control_port}"));
             args.push("--coordinator".to_string());
             args.push(coord);
+            if !req.model_id.trim().is_empty() {
+                args.push("--model".to_string());
+                args.push(req.model_id.trim().to_string());
+            }
             if !req.node_id.trim().is_empty() {
                 args.push("--node-id".to_string());
                 args.push(req.node_id.trim().to_string());
@@ -2133,6 +2539,13 @@ fn append_oflo_train_cli_args(
             args.push(req.host_pid.to_string());
             args.push("--output-dir".to_string());
             args.push(output_dir.to_string());
+            append_continuous_loop_cli_args(
+                args,
+                &req.loop_config,
+                resume_path,
+                pause_file,
+                stop_file,
+            );
             if let Some(tf) = token_file_arg {
                 args.push("--token-file".to_string());
                 args.push(tf.to_string_lossy().into_owned());
@@ -2199,6 +2612,8 @@ pub enum ContainerTrainState {
     DrainingInference,
     Launching,
     Running,
+    Paused,
+    Recovering,
     Stopping,
     Completed,
     Failed,
@@ -2212,6 +2627,8 @@ impl ContainerTrainState {
             ContainerTrainState::DrainingInference => "draining_inference",
             ContainerTrainState::Launching => "launching",
             ContainerTrainState::Running => "running",
+            ContainerTrainState::Paused => "paused",
+            ContainerTrainState::Recovering => "recovering",
             ContainerTrainState::Stopping => "stopping",
             ContainerTrainState::Completed => "completed",
             ContainerTrainState::Failed => "failed",
@@ -2225,6 +2642,8 @@ impl ContainerTrainState {
                 | ContainerTrainState::DrainingInference
                 | ContainerTrainState::Launching
                 | ContainerTrainState::Running
+                | ContainerTrainState::Paused
+                | ContainerTrainState::Recovering
                 | ContainerTrainState::Stopping
         )
     }
@@ -2366,14 +2785,29 @@ impl ContainerTrainFsm {
                 | (ContainerTrainState::Preflight, ContainerTrainState::Stopping)
                 | (ContainerTrainState::Preflight, ContainerTrainState::Failed)
                 | (ContainerTrainState::DrainingInference, ContainerTrainState::Launching)
+                | (ContainerTrainState::DrainingInference, ContainerTrainState::Running)
+                | (ContainerTrainState::DrainingInference, ContainerTrainState::Recovering)
                 | (ContainerTrainState::DrainingInference, ContainerTrainState::Stopping)
                 | (ContainerTrainState::DrainingInference, ContainerTrainState::Failed)
                 | (ContainerTrainState::Launching, ContainerTrainState::Running)
+                | (ContainerTrainState::Launching, ContainerTrainState::Recovering)
                 | (ContainerTrainState::Launching, ContainerTrainState::Stopping)
                 | (ContainerTrainState::Launching, ContainerTrainState::Failed)
+                | (ContainerTrainState::Running, ContainerTrainState::Paused)
+                | (ContainerTrainState::Running, ContainerTrainState::Recovering)
                 | (ContainerTrainState::Running, ContainerTrainState::Stopping)
                 | (ContainerTrainState::Running, ContainerTrainState::Completed)
                 | (ContainerTrainState::Running, ContainerTrainState::Failed)
+                | (ContainerTrainState::Paused, ContainerTrainState::DrainingInference)
+                | (ContainerTrainState::Paused, ContainerTrainState::Stopping)
+                | (ContainerTrainState::Paused, ContainerTrainState::Completed)
+                | (ContainerTrainState::Paused, ContainerTrainState::Failed)
+                | (ContainerTrainState::Recovering, ContainerTrainState::Paused)
+                | (ContainerTrainState::Recovering, ContainerTrainState::DrainingInference)
+                | (ContainerTrainState::Recovering, ContainerTrainState::Launching)
+                | (ContainerTrainState::Recovering, ContainerTrainState::Stopping)
+                | (ContainerTrainState::Recovering, ContainerTrainState::Completed)
+                | (ContainerTrainState::Recovering, ContainerTrainState::Failed)
                 | (ContainerTrainState::Stopping, ContainerTrainState::Completed)
                 | (ContainerTrainState::Stopping, ContainerTrainState::Failed)
                 | (ContainerTrainState::Stopping, ContainerTrainState::Idle)
@@ -2641,6 +3075,30 @@ pub struct ContainerTelemetrySnapshot {
     pub degraded_solo_reason: Option<String>,
     #[serde(default)]
     pub host_pid: Option<u32>,
+    #[serde(default)]
+    pub continuous_enabled: bool,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub completed_rounds: u32,
+    #[serde(default)]
+    pub loop_health: String,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub best_eval_loss: Option<f64>,
+    #[serde(default)]
+    pub best_adapter_version: Option<String>,
+    #[serde(default)]
+    pub rollback_count: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_rejections: u32,
+    #[serde(default)]
+    pub promoted_count: Option<u32>,
+    #[serde(default)]
+    pub restart_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2817,9 +3275,74 @@ pub fn apply_telemetry_to_training_status(
     }
 
     out.cluster_training_active = matches!(
-        out.state.as_str(),
-        "starting" | "preflight" | "calibrating" | "running" | "stopping"
+        out.state.to_ascii_lowercase().as_str(),
+        "starting"
+            | "preflight"
+            | "calibrating"
+            | "ready"
+            | "running"
+            | "syncing"
+            | "evaluating"
+            | "exporting"
+            | "recovering"
+            | "degraded_solo"
+            | "stopping"
     );
+
+    // Project continuous background loop telemetry (100% additive with MonitorModels.cs)
+    if snap.continuous_enabled {
+        out.continuous_enabled = true;
+    }
+    if snap.round > 0 {
+        out.round = snap.round.min(i32::MAX as u32) as i32;
+        out.cluster_sync_round = out.round;
+    }
+    if snap.completed_rounds > 0 {
+        out.completed_rounds = snap.completed_rounds.min(i32::MAX as u32) as i32;
+    }
+    let trimmed_health = snap.loop_health.trim();
+    if !trimmed_health.is_empty() {
+        out.loop_health = trimmed_health.to_string();
+    }
+    let state_lower = out.state.to_ascii_lowercase();
+    if let Some(ref pr) = snap.pause_reason {
+        let trimmed = pr.trim();
+        if !trimmed.is_empty() {
+            out.pause_reason = Some(trimmed.to_string());
+        } else if state_lower != "paused" && state_lower != "paused_for_query" {
+            out.pause_reason = None;
+        }
+    } else if state_lower != "paused" && state_lower != "paused_for_query" {
+        out.pause_reason = None;
+    }
+    if let Some(best_eval) = snap.best_eval_loss.filter(|v| v.is_finite()) {
+        out.best_eval_loss = Some(best_eval);
+        out.best_testing_loss = Some(best_eval);
+    }
+    if let Some(ref ver) = snap.best_adapter_version {
+        let trimmed = ver.trim();
+        if !trimmed.is_empty() {
+            out.best_adapter_version = Some(trimmed.to_string());
+            out.adapter_version = trimmed.to_string();
+        }
+    }
+    if snap.rollback_count > 0 || !trimmed_health.is_empty() {
+        out.rollback_count = out.rollback_count.max(snap.rollback_count);
+    }
+    if snap.consecutive_failures > 0 {
+        out.consecutive_failures = snap.consecutive_failures;
+    } else if trimmed_health.eq_ignore_ascii_case("healthy") {
+        out.consecutive_failures = 0;
+    }
+    if snap.consecutive_rejections > 0 || !trimmed_health.is_empty() {
+        out.consecutive_rejections = snap.consecutive_rejections.min(i32::MAX as u32) as i32;
+    }
+    if let Some(promoted) = snap.promoted_count {
+        out.promoted_count = promoted.min(i32::MAX as u32) as i32;
+    }
+    if let Some(rc) = snap.restart_count {
+        out.restart_count = rc;
+    }
 
     // Bubble loud clusterError + per-node unhealthy errors!
     let mut err_msg = snap
@@ -2995,8 +3518,27 @@ pub fn parse_sse_telemetry_event(frame: &SseFrame) -> Option<ContainerTelemetryS
 pub fn spawn_sse_telemetry_subscriber(
     telemetry_base_url: String,
     run_epoch: u64,
+    shutdown_rx: watch::Receiver<bool>,
+    on_snapshot: TelemetryCallback,
+) -> tokio::task::JoinHandle<()> {
+    spawn_sse_telemetry_subscriber_with_options(
+        telemetry_base_url,
+        run_epoch,
+        shutdown_rx,
+        on_snapshot,
+        false,
+    )
+}
+
+/// Same as `spawn_sse_telemetry_subscriber`, with explicit `continuous_supervision` control:
+/// when `continuous_supervision == true`, transient non-`circuit_open` error/failed frames do NOT
+/// disconnect the SSE stream so in-process Python recovery continues streaming subsequent rounds.
+pub fn spawn_sse_telemetry_subscriber_with_options(
+    telemetry_base_url: String,
+    run_epoch: u64,
     mut shutdown_rx: watch::Receiver<bool>,
     on_snapshot: TelemetryCallback,
+    continuous_supervision: bool,
 ) -> tokio::task::JoinHandle<()> {
     let events_url = format!("{}/api/v1/events", telemetry_base_url.trim_end_matches('/'));
     tokio::spawn(async move {
@@ -3052,8 +3594,15 @@ pub fn spawn_sse_telemetry_subscriber(
                                     if let Some(frame) = parse_sse_frame(&raw_frame) {
                                         if let Some(snap) = parse_sse_telemetry_event(&frame) {
                                             let st_lower = snap.state.to_ascii_lowercase();
+                                            let circuit_open = snap
+                                                .loop_health
+                                                .trim()
+                                                .eq_ignore_ascii_case("circuit_open");
                                             on_snapshot(run_epoch, snap);
-                                            if matches!(st_lower.as_str(), "completed" | "failed") {
+                                            if st_lower == "completed"
+                                                || (st_lower == "failed"
+                                                    && (!continuous_supervision || circuit_open))
+                                            {
                                                 terminal_reached = true;
                                             }
                                         }
@@ -3111,6 +3660,10 @@ impl ContainerProcessLauncher for LiveContainerProcessLauncher {
     }
 }
 
+pub type WorkerRewakeCallback = Arc<dyn Fn(&str, u32) + Send + Sync>;
+pub type TerminalCleanupCallback =
+    Arc<dyn Fn(u64, ContainerTrainState, Option<String>) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerOrchestratorSnapshot {
@@ -3138,6 +3691,28 @@ pub struct ContainerOrchestratorSnapshot {
     pub cluster_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_solo_reason: Option<String>,
+    #[serde(default)]
+    pub continuous_enabled: bool,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub completed_rounds: u32,
+    #[serde(default)]
+    pub loop_health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_eval_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_adapter_version: Option<String>,
+    #[serde(default)]
+    pub rollback_count: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_rejections: u32,
+    #[serde(default)]
+    pub restart_count: u32,
 }
 
 struct ActiveRunResources {
@@ -3155,10 +3730,27 @@ struct ActiveRunResources {
     log_file: PathBuf,
     container_name: Option<String>,
     child: Option<ZeroZombieChildGuard>,
-    drain_guard: Option<InferenceDrainGuard>,
+    drain_guard: Option<Arc<InferenceDrainGuard>>,
     sse_shutdown_tx: Option<watch::Sender<bool>>,
     sse_task: Option<tokio::task::JoinHandle<()>>,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
+    supervisor_stop_tx: Option<watch::Sender<bool>>,
+    supervisor_wake: Arc<tokio::sync::Notify>,
+    has_supervised_child: bool,
+    continuous_enabled: bool,
+}
+
+impl Drop for ActiveRunResources {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.terminate_now();
+        }
+        if let Some(cname) = self.container_name.take() {
+            force_remove_docker_container(&cname);
+        }
+        let _ = fs::remove_file(&self.token_env_file);
+        remove_run_lock(&self.oflo_state_dir);
+    }
 }
 
 fn read_log_tail_lines(path: &Path, max_lines: usize) -> String {
@@ -3177,12 +3769,29 @@ fn read_log_tail_lines(path: &Path, max_lines: usize) -> String {
     lines[start..].join(" | ")
 }
 
+fn read_pause_reason_from_file(path: &Path) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()
+        })
+        .and_then(|v| {
+            v.get("reason")
+                .and_then(|r| r.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "query".to_string())
+}
+
 pub struct ContainerTrainOrchestrator {
     fsm: Mutex<ContainerTrainFsm>,
     active_run: Mutex<Option<ActiveRunResources>>,
     latest_telemetry: Mutex<Option<ContainerTelemetrySnapshot>>,
     last_drain_receipt: Mutex<Option<ClusterDrainReceipt>>,
     last_meta: Mutex<ContainerOrchestratorSnapshot>,
+    last_sse_epoch: Mutex<u64>,
     drain_hooks: Mutex<Arc<dyn InferenceDrainHooks>>,
     launcher: Mutex<Arc<dyn ContainerProcessLauncher>>,
     live_launch_enabled: AtomicBool,
@@ -3210,6 +3819,7 @@ impl ContainerTrainOrchestrator {
             latest_telemetry: Mutex::new(None),
             last_drain_receipt: Mutex::new(None),
             last_meta: Mutex::new(ContainerOrchestratorSnapshot::default()),
+            last_sse_epoch: Mutex::new(0),
             drain_hooks: Mutex::new(drain_hooks),
             launcher: Mutex::new(launcher),
             live_launch_enabled: AtomicBool::new(live_launch_enabled),
@@ -3240,9 +3850,31 @@ impl ContainerTrainOrchestrator {
             .is_active()
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.fsm.lock().unwrap_or_else(|e| e.into_inner()).state() == ContainerTrainState::Paused
+    }
+
+    /// Wakes the host-side `pause-for-query.json` watcher immediately when `pause-for-query.json`
+    /// is written or removed by `LanServerState` (`/train/pause-for-query` or `/train/resume`).
+    pub fn notify_pause_file_changed(&self) {
+        let wake = self
+            .active_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| Arc::clone(&r.supervisor_wake));
+        if let Some(n) = wake {
+            n.notify_one();
+        }
+    }
+
     pub fn snapshot(&self) -> ContainerOrchestratorSnapshot {
         let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
-        let mut snap = self.last_meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut snap = self
+            .last_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         snap.state = fsm.state();
         snap.run_epoch = fsm.run_epoch();
         snap.run_id = fsm.active_run_id().map(String::from);
@@ -3263,12 +3895,30 @@ impl ContainerTrainOrchestrator {
     }
 
     /// Applies an incoming SSE telemetry snapshot if its `epoch` matches the current active epoch.
+    /// Resets `consecutive_failures = 0` and `loop_health = "healthy"` whenever a round completes
+    /// cleanly, and preserves host-side crash recovery in continuous mode on transient failures.
     pub fn record_telemetry(
         &self,
         epoch: u64,
-        telemetry: ContainerTelemetrySnapshot,
+        mut telemetry: ContainerTelemetrySnapshot,
     ) -> Result<(), FsmTransitionError> {
-        let current_epoch = {
+        let (is_continuous, has_supervised_child, wake_notify) = {
+            let active = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            match active.as_ref() {
+                Some(res) if res.run_epoch == epoch => (
+                    res.continuous_enabled,
+                    res.has_supervised_child,
+                    Some(Arc::clone(&res.supervisor_wake)),
+                ),
+                _ => (false, false, None),
+            }
+        };
+
+        let st_lower = telemetry.state.to_ascii_lowercase();
+        let health_lower = telemetry.loop_health.trim().to_ascii_lowercase();
+        let py_circuit_open = health_lower == "circuit_open";
+
+        {
             let mut fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
             let cur = fsm.run_epoch();
             if epoch != cur {
@@ -3277,11 +3927,29 @@ impl ContainerTrainOrchestrator {
                     provided: epoch,
                 });
             }
-            match telemetry.state.to_ascii_lowercase().as_str() {
-                "completed" if fsm.state() == ContainerTrainState::Running => {
-                    let _ = fsm.transition(epoch, ContainerTrainState::Completed, "telemetry_completed");
+            match st_lower.as_str() {
+                "completed"
+                    if matches!(
+                        fsm.state(),
+                        ContainerTrainState::Running
+                            | ContainerTrainState::Paused
+                            | ContainerTrainState::Recovering
+                            | ContainerTrainState::Stopping
+                    ) =>
+                {
+                    let _ = fsm.transition(
+                        epoch,
+                        ContainerTrainState::Completed,
+                        "telemetry_completed",
+                    );
                 }
-                "failed" if fsm.state().is_active() => {
+                // In continuous mode with a supervised child, transient non-circuit_open
+                // failures let the child exit and trigger bounded exponential crash-restart
+                // recovery instead of prematurely tearing down the supervisor.
+                "failed"
+                    if fsm.state().is_active()
+                        && (!is_continuous || !has_supervised_child || py_circuit_open) =>
+                {
                     let err = telemetry
                         .cluster_error
                         .clone()
@@ -3290,12 +3958,83 @@ impl ContainerTrainOrchestrator {
                 }
                 _ => {}
             }
-            cur
-        };
-        let _ = current_epoch;
+        }
+
+        *self
+            .last_sse_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = epoch;
 
         {
             let mut meta = self.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+            if telemetry.continuous_enabled {
+                meta.continuous_enabled = true;
+            }
+            let prev_completed = meta.completed_rounds;
+            if telemetry.round > 0 {
+                meta.round = telemetry.round;
+            }
+            if telemetry.completed_rounds > 0 {
+                meta.completed_rounds = telemetry.completed_rounds;
+            }
+
+            // Reset consecutive_failures = 0 and loop_health = "healthy" whenever a round
+            // completes cleanly!
+            let round_completed_cleanly = telemetry.completed_rounds > prev_completed;
+            if round_completed_cleanly {
+                meta.consecutive_failures = 0;
+                if health_lower != "paused" && health_lower != "circuit_open" {
+                    meta.loop_health = "healthy".to_string();
+                }
+                if telemetry.cluster_error.is_none() {
+                    meta.cluster_error = None;
+                }
+            } else if py_circuit_open {
+                meta.loop_health = "circuit_open".to_string();
+                meta.consecutive_failures = meta
+                    .consecutive_failures
+                    .max(telemetry.consecutive_failures);
+            } else if !health_lower.is_empty() {
+                // Keep host-side "recovering"/"paused" authoritative unless telemetry reports a
+                // clean running/healthy round or explicit circuit_open/paused.
+                if health_lower == "paused"
+                    || health_lower == "degraded"
+                    || meta.loop_health.is_empty()
+                    || meta.loop_health == "healthy"
+                {
+                    meta.loop_health = telemetry.loop_health.trim().to_string();
+                }
+                if telemetry.consecutive_failures > meta.consecutive_failures {
+                    meta.consecutive_failures = telemetry.consecutive_failures;
+                }
+            }
+
+            if let Some(ref pr) = telemetry.pause_reason {
+                let t = pr.trim();
+                if !t.is_empty() {
+                    meta.pause_reason = Some(t.to_string());
+                } else if st_lower != "paused" {
+                    meta.pause_reason = None;
+                }
+            } else if st_lower == "running" {
+                meta.pause_reason = None;
+            }
+
+            if let Some(best_eval) = telemetry.best_eval_loss.filter(|v| v.is_finite()) {
+                meta.best_eval_loss = Some(best_eval);
+            }
+            if let Some(ref ver) = telemetry.best_adapter_version {
+                let t = ver.trim();
+                if !t.is_empty() {
+                    meta.best_adapter_version = Some(t.to_string());
+                }
+            }
+            if telemetry.rollback_count > 0 || !health_lower.is_empty() {
+                meta.rollback_count = meta.rollback_count.max(telemetry.rollback_count);
+            }
+            if telemetry.consecutive_rejections > 0 || !health_lower.is_empty() {
+                meta.consecutive_rejections = telemetry.consecutive_rejections;
+            }
             if let Some(ref ce) = telemetry.cluster_error {
                 if !ce.trim().is_empty() {
                     meta.cluster_error = Some(ce.clone());
@@ -3306,21 +4045,152 @@ impl ContainerTrainOrchestrator {
                     meta.degraded_solo_reason = Some(deg.clone());
                 }
             }
+            telemetry.consecutive_failures = meta.consecutive_failures;
+            telemetry.restart_count = Some(meta.restart_count);
+            if !meta.loop_health.is_empty() && telemetry.loop_health.trim().is_empty() {
+                telemetry.loop_health = meta.loop_health.clone();
+            }
         }
+
         *self
             .latest_telemetry
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(telemetry);
+
+        if st_lower == "paused" {
+            if let Some(n) = wake_notify {
+                n.notify_one();
+            }
+        }
         Ok(())
     }
 
-    /// Executes the full multi-PC containerized training launch lifecycle:
-    /// 1. Atomically claims the FSM (`Idle|Completed|Failed -> Preflight`).
-    /// 2. Transitions `Preflight -> DrainingInference` and drains Coordinator + EVERY paired worker.
-    ///    If `require_cluster == true` and any worker fails to drain, aborts loudly and RAII-restores.
-    /// 3. Writes private token env-file and atomic `run-lock.json`.
-    /// 4. Transitions `DrainingInference -> Launching` and spawns container (or native fallback).
-    /// 5. Transitions `Launching -> Running` and attaches the live `:29520/api/v1/events` SSE bridge.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_epoch_sse_subscriber(
+        self: &Arc<Self>,
+        telemetry_url: String,
+        run_epoch: u64,
+        state_dir: PathBuf,
+        base_model: String,
+        runtime_mode: ContainerRuntimeMode,
+        host_pid: u32,
+        continuous_enabled: bool,
+        has_supervised_child: bool,
+        extra_telemetry_sink: Option<TelemetryCallback>,
+        on_terminal_hook: Option<TerminalCleanupCallback>,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (sse_tx, sse_rx) = watch::channel(false);
+        let orch_weak = Arc::downgrade(self);
+        let sse_cb: TelemetryCallback = Arc::new(move |ep, mut snap| {
+            if let Some(orch) = orch_weak.upgrade() {
+                let st_lower = snap.state.to_ascii_lowercase();
+                let py_circuit_open = snap.loop_health.eq_ignore_ascii_case("circuit_open");
+                let is_terminal = st_lower == "completed"
+                    || (st_lower == "failed"
+                        && (!continuous_enabled || !has_supervised_child || py_circuit_open));
+                if orch.record_telemetry(ep, snap.clone()).is_ok() {
+                    let meta_now = orch.snapshot();
+                    snap.consecutive_failures = meta_now.consecutive_failures;
+                    snap.restart_count = Some(meta_now.restart_count);
+                    if !meta_now.loop_health.is_empty() {
+                        snap.loop_health = meta_now.loop_health.clone();
+                    }
+                    let _ = write_training_status_from_telemetry(
+                        &state_dir,
+                        &snap,
+                        &base_model,
+                        runtime_mode,
+                        host_pid,
+                    );
+                    if let Some(ref sink) = extra_telemetry_sink {
+                        sink(ep, snap.clone());
+                    }
+                    if is_terminal {
+                        let orch_clean = Arc::clone(&orch);
+                        let term_hook = on_terminal_hook.clone();
+                        let term_state = if st_lower == "completed" {
+                            ContainerTrainState::Completed
+                        } else {
+                            ContainerTrainState::Failed
+                        };
+                        let term_err = snap.cluster_error.clone();
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                orch_clean.cleanup_terminal_run_resources(ep).await;
+                                if let Some(hook) = term_hook {
+                                    hook(ep, term_state, term_err);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        let sse_task = spawn_sse_telemetry_subscriber_with_options(
+            telemetry_url,
+            run_epoch,
+            sse_rx,
+            sse_cb,
+            continuous_enabled,
+        );
+        (sse_tx, sse_task)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_supervisor_status_snapshot(
+        &self,
+        run_id: &str,
+        workload: &str,
+        trainer_backend: &str,
+        state: &str,
+        loop_health: &str,
+        pause_reason: Option<String>,
+        cluster_error: Option<String>,
+    ) -> ContainerTelemetrySnapshot {
+        let meta = self
+            .last_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut snap = self
+            .latest_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        snap.timestamp_utc = Utc::now().to_rfc3339();
+        snap.run_id = run_id.to_string();
+        snap.state = state.to_string();
+        if snap.workload.trim().is_empty() {
+            snap.workload = workload.to_string();
+        }
+        if snap.trainer_backend.trim().is_empty() {
+            snap.trainer_backend = trainer_backend.to_string();
+        }
+        snap.continuous_enabled = meta.continuous_enabled;
+        snap.round = meta.round;
+        snap.completed_rounds = meta.completed_rounds;
+        snap.loop_health = loop_health.to_string();
+        snap.pause_reason = pause_reason;
+        snap.best_eval_loss = meta.best_eval_loss;
+        snap.best_adapter_version = meta.best_adapter_version;
+        snap.rollback_count = meta.rollback_count;
+        snap.consecutive_failures = meta.consecutive_failures;
+        snap.consecutive_rejections = meta.consecutive_rejections;
+        snap.restart_count = Some(meta.restart_count);
+        snap.cluster_error = cluster_error;
+        snap
+    }
+
+    fn has_live_sse_for_epoch(&self, epoch: u64) -> bool {
+        *self
+            .last_sse_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == epoch
+    }
+
+    /// Executes the full multi-PC containerized training launch lifecycle (default hooks).
     #[allow(clippy::too_many_arguments)]
     pub async fn start_run(
         self: &Arc<Self>,
@@ -3329,11 +4199,52 @@ impl ContainerTrainOrchestrator {
         worker_drain_targets: Vec<WorkerDrainTarget>,
         extra_telemetry_sink: Option<TelemetryCallback>,
     ) -> Result<(ContainerLaunchSpec, ClusterDrainReceipt), String> {
+        self.start_run_with_hooks(
+            req,
+            cluster_token,
+            worker_drain_targets,
+            extra_telemetry_sink,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Executes the full multi-PC continuous background supervisor launch lifecycle:
+    /// 1. Atomically claims the FSM (`Idle|Completed|Failed -> Preflight`).
+    /// 2. Transitions `Preflight -> DrainingInference` and drains Coordinator + EVERY paired worker.
+    ///    If `require_cluster == true` and any worker fails to drain, aborts loudly and RAII-restores.
+    /// 3. Writes private token env-file and atomic `run-lock.json`.
+    /// 4. Transitions `DrainingInference -> Launching` and spawns container (or native fallback)
+    ///    with continuous loop flags (`--continuous --steps-per-round ... --max-rounds ... --resume ...
+    ///    --pause-file ... --stop-file ...`) when `loop_config.continuous == true`.
+    /// 5. Transitions `Launching -> Running`, attaches `:29520/api/v1/events` SSE bridge, and spawns
+    ///    the crash-safe continuous supervisor loop (host-side `pause-for-query.json` watcher,
+    ///    bounded exponential crash-restart recovery with worker re-wake + `--resume`, healthy-round
+    ///    failure reset, and circuit breaker with guaranteed RAII `InferenceDrainGuard` restore).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_run_with_hooks(
+        self: &Arc<Self>,
+        req: ContainerLaunchRequest,
+        cluster_token: String,
+        worker_drain_targets: Vec<WorkerDrainTarget>,
+        extra_telemetry_sink: Option<TelemetryCallback>,
+        worker_rewake_hook: Option<WorkerRewakeCallback>,
+        on_terminal_hook: Option<TerminalCleanupCallback>,
+    ) -> Result<(ContainerLaunchSpec, ClusterDrainReceipt), String> {
         let run_epoch = {
             let mut fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
             fsm.begin_run(req.run_id.clone())
                 .map_err(|e| e.to_string())?
         };
+
+        // Clear any stale stop-requested.flag left over from an earlier run.
+        let stale_stop_flag = req
+            .loop_config
+            .stop_file
+            .clone()
+            .unwrap_or_else(|| req.oflo_state_dir.join("stop-requested.flag"));
+        let _ = fs::remove_file(&stale_stop_flag);
 
         let telemetry_port = if req.telemetry_port == 0 {
             DEFAULT_TELEMETRY_PORT
@@ -3341,6 +4252,7 @@ impl ContainerTrainOrchestrator {
             req.telemetry_port
         };
         let telemetry_url = format!("http://127.0.0.1:{telemetry_port}");
+        let continuous_enabled = req.loop_config.continuous;
 
         {
             let mut meta = self.last_meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -3358,6 +4270,17 @@ impl ContainerTrainOrchestrator {
                 drain_receipt: None,
                 cluster_error: None,
                 degraded_solo_reason: None,
+                continuous_enabled,
+                round: 0,
+                completed_rounds: 0,
+                loop_health: "healthy".to_string(),
+                pause_reason: None,
+                best_eval_loss: None,
+                best_adapter_version: None,
+                rollback_count: 0,
+                consecutive_failures: 0,
+                consecutive_rejections: 0,
+                restart_count: 0,
             };
         }
         *self
@@ -3379,7 +4302,8 @@ impl ContainerTrainOrchestrator {
 
         let drain_hooks = Arc::clone(&self.drain_hooks.lock().unwrap_or_else(|e| e.into_inner()));
         let (drain_receipt, drain_guard) =
-            drain_cluster_inference_before_launch(drain_hooks, worker_drain_targets).await;
+            drain_cluster_inference_before_launch(drain_hooks, worker_drain_targets.clone()).await;
+        let drain_guard = Arc::new(drain_guard);
         *self
             .last_drain_receipt
             .lock()
@@ -3458,11 +4382,16 @@ impl ContainerTrainOrchestrator {
         }
 
         let spec = build_container_launch_spec(&req);
-        let log_file = req
-            .oflo_state_dir
-            .join("logs")
-            .join(format!("container-train-{}.log", sanitize_container_suffix(&req.run_id)));
+        let log_file = req.oflo_state_dir.join("logs").join(format!(
+            "container-train-{}.log",
+            sanitize_container_suffix(&req.run_id)
+        ));
         let launcher = Arc::clone(&self.launcher.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(ref cname) = spec.container_name {
+            let l = Arc::clone(&launcher);
+            let cn = cname.clone();
+            let _ = tokio::task::spawn_blocking(move || l.cleanup_container(&cn)).await;
+        }
         let child = match launcher.launch(&spec, &log_file) {
             Ok(c) => c,
             Err(err) => {
@@ -3493,52 +4422,23 @@ impl ContainerTrainOrchestrator {
             return Err(e.to_string());
         }
 
-        // Spawn live `:29520/api/v1/events` SSE subscriber forwarding into orchestrator + training-status.json + supervisor
-        let (sse_tx, sse_rx) = watch::channel(false);
-        let orch_weak = Arc::downgrade(self);
-        let state_dir_cb = req.oflo_state_dir.clone();
-        let base_model_cb = req.model_id.clone();
-        let runtime_mode_cb = req.runtime_mode;
-        let host_pid_cb = req.host_pid;
-
-        let extra_sink_for_watchdog = extra_telemetry_sink.clone();
-        let sse_cb: TelemetryCallback = Arc::new(move |ep, snap| {
-            if let Some(orch) = orch_weak.upgrade() {
-                let is_terminal = matches!(
-                    snap.state.to_ascii_lowercase().as_str(),
-                    "completed" | "failed"
-                );
-                if orch.record_telemetry(ep, snap.clone()).is_ok() {
-                    let _ = write_training_status_from_telemetry(
-                        &state_dir_cb,
-                        &snap,
-                        &base_model_cb,
-                        runtime_mode_cb,
-                        host_pid_cb,
-                    );
-                    if let Some(ref sink) = extra_telemetry_sink {
-                        sink(ep, snap);
-                    }
-                    if is_terminal {
-                        let orch_clean = Arc::clone(&orch);
-                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                            rt.spawn(async move {
-                                orch_clean.cleanup_terminal_run_resources(ep).await;
-                            });
-                        }
-                    }
-                }
-            }
-        });
-        let sse_task = spawn_sse_telemetry_subscriber(
+        let has_real_child = child.is_some();
+        let (sse_tx, sse_task) = self.spawn_epoch_sse_subscriber(
             telemetry_url.clone(),
             run_epoch,
-            sse_rx,
-            sse_cb,
+            req.oflo_state_dir.clone(),
+            req.model_id.clone(),
+            req.runtime_mode,
+            req.host_pid,
+            continuous_enabled,
+            has_real_child,
+            extra_telemetry_sink.clone(),
+            on_terminal_hook.clone(),
         );
 
-        let has_real_child = child.is_some();
-        let resources = ActiveRunResources {
+        let (sup_stop_tx, sup_stop_rx) = watch::channel(false);
+        let sup_wake = Arc::new(tokio::sync::Notify::new());
+        let mut resources_opt = Some(ActiveRunResources {
             run_id: req.run_id.clone(),
             run_epoch,
             base_model: req.model_id.clone(),
@@ -3546,8 +4446,8 @@ impl ContainerTrainOrchestrator {
             trainer_backend: normalize_trainer_backend(&req.trainer_backend),
             hardware_backend: req.hardware_backend,
             runtime_mode: req.runtime_mode,
-            telemetry_url,
-            cluster_token,
+            telemetry_url: telemetry_url.clone(),
+            cluster_token: cluster_token.clone(),
             token_env_file: req.token_env_file.clone(),
             oflo_state_dir: req.oflo_state_dir.clone(),
             log_file: log_file.clone(),
@@ -3557,123 +4457,62 @@ impl ContainerTrainOrchestrator {
             sse_shutdown_tx: Some(sse_tx),
             sse_task: Some(sse_task),
             watchdog_task: None,
-        };
-        *self.active_run.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
+            supervisor_stop_tx: Some(sup_stop_tx),
+            supervisor_wake: Arc::clone(&sup_wake),
+            has_supervised_child: has_real_child,
+            continuous_enabled,
+        });
+        {
+            let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
+            if fsm.run_epoch() == run_epoch
+                && fsm.state() == ContainerTrainState::Running
+                && !fsm.is_cancel_requested()
+            {
+                *self.active_run.lock().unwrap_or_else(|e| e.into_inner()) = resources_opt.take();
+            }
+        }
+        if let Some(mut aborted) = resources_opt {
+            if let Some(tx) = aborted.sse_shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
+            if let Some(task) = aborted.sse_task.take() {
+                task.abort();
+            }
+            if let Some(mut c) = aborted.child.take() {
+                c.terminate_now();
+            }
+            if let Some(cname) = aborted.container_name.take() {
+                let l = Arc::clone(&launcher);
+                let _ = tokio::task::spawn_blocking(move || l.cleanup_container(&cname)).await;
+            }
+            let _ = fs::remove_file(&aborted.token_env_file);
+            remove_run_lock(&aborted.oflo_state_dir);
+            if let Some(dg) = aborted.drain_guard.take() {
+                let _ = dg.restore_now().await;
+            }
+            self.finish_stopped_epoch(run_epoch, "stopped_during_launch");
+            return Err("Container training run was stopped during launch.".to_string());
+        }
 
-        // Spawn an epoch-fenced child-exit watchdog whenever a real child process was spawned.
-        // Catches early pre-SSE crashes and unexpected exits, reads the log tail, cleans up
-        // run-lock.json + token env-file + container, restores drained inference, and surfaces
-        // a loud clusterError into training-status.json and supervisor clusterErrors!
-        if has_real_child {
+        // Spawn the epoch-fenced continuous background supervisor whenever a real child process
+        // was launched OR continuous loop supervision (pause-for-query watcher, self-healing crash
+        // recovery, circuit breaker) is enabled.
+        if has_real_child || continuous_enabled {
             let orch_wd = Arc::downgrade(self);
-            let wd_task = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    let Some(orch) = orch_wd.upgrade() else {
-                        return;
-                    };
-                    let check = {
-                        let fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
-                        if fsm.run_epoch() != run_epoch {
-                            return;
-                        }
-                        let state = fsm.state();
-                        drop(fsm);
-                        let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
-                        match active.as_mut() {
-                            Some(res) if res.run_epoch == run_epoch => match res.child.as_mut() {
-                                Some(c) => {
-                                    if c.is_alive() {
-                                        if state.is_terminal() {
-                                            active.take()
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        active.take()
-                                    }
-                                }
-                                None => return,
-                            },
-                            _ => return,
-                        }
-                    };
-
-                    let Some(mut exited_res) = check else {
-                        continue;
-                    };
-
-                    // Tear down SSE subscriber
-                    if let Some(tx) = exited_res.sse_shutdown_tx.take() {
-                        let _ = tx.send(true);
-                    }
-                    if let Some(task) = exited_res.sse_task.take() {
-                        task.abort();
-                    }
-
-                    // Clean up Docker container, token env-file, and run-lock.json
-                    if let Some(ref cname) = exited_res.container_name {
-                        let launcher = Arc::clone(
-                            &orch.launcher.lock().unwrap_or_else(|e| e.into_inner()),
-                        );
-                        launcher.cleanup_container(cname);
-                    }
-                    let _ = fs::remove_file(&exited_res.token_env_file);
-                    remove_run_lock(&exited_res.oflo_state_dir);
-
-                    // Restore drained inference across Coordinator + paired workers!
-                    if let Some(guard) = exited_res.drain_guard.take() {
-                        let _ = guard.restore_now().await;
-                    }
-
-                    // If FSM has not already reached Completed/Failed (e.g. crash before :29520 came up),
-                    // bubble log tail loudly into FSM, training-status.json, and supervisor sink.
-                    let already_terminal = {
-                        let fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
-                        fsm.run_epoch() != run_epoch || fsm.state().is_terminal()
-                    };
-                    if !already_terminal {
-                        let tail = read_log_tail_lines(&exited_res.log_file, 15);
-                        let err_msg = if tail.is_empty() {
-                            format!(
-                                "Container training process ({:?}) exited unexpectedly with no log output.",
-                                exited_res.runtime_mode
-                            )
-                        } else {
-                            format!("Container training process exited unexpectedly: {tail}")
-                        };
-                        orch.fail_epoch(run_epoch, &err_msg);
-
-                        let mut failed_snap = orch
-                            .latest_telemetry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                            .unwrap_or_default();
-                        failed_snap.timestamp_utc = Utc::now().to_rfc3339();
-                        failed_snap.run_id = exited_res.run_id.clone();
-                        failed_snap.state = "failed".to_string();
-                        failed_snap.workload = exited_res.workload.clone();
-                        failed_snap.trainer_backend = exited_res.trainer_backend.clone();
-                        failed_snap.cluster_error = Some(err_msg.clone());
-                        *orch
-                            .latest_telemetry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(failed_snap.clone());
-                        let _ = write_training_status_from_telemetry(
-                            &exited_res.oflo_state_dir,
-                            &failed_snap,
-                            &exited_res.base_model,
-                            exited_res.runtime_mode,
-                            std::process::id(),
-                        );
-                        if let Some(ref sink) = extra_sink_for_watchdog {
-                            sink(run_epoch, failed_snap);
-                        }
-                    }
-                    return;
-                }
-            });
+            let wd_task = tokio::spawn(run_continuous_supervisor_loop(
+                orch_wd,
+                run_epoch,
+                req,
+                cluster_token,
+                worker_drain_targets,
+                extra_telemetry_sink,
+                worker_rewake_hook,
+                on_terminal_hook,
+                sup_stop_rx,
+                sup_wake,
+                telemetry_url,
+                log_file,
+            ));
             if let Some(res) = self
                 .active_run
                 .lock()
@@ -3704,6 +4543,9 @@ impl ContainerTrainOrchestrator {
             }
         };
         if let Some(mut res) = res_opt {
+            if let Some(tx) = res.supervisor_stop_tx.take() {
+                let _ = tx.send(true);
+            }
             if let Some(wd) = res.watchdog_task.take() {
                 wd.abort();
             }
@@ -3714,15 +4556,13 @@ impl ContainerTrainOrchestrator {
                 task.abort();
             }
             if let Some(mut child) = res.child.take() {
-                if !child.is_alive() {
-                    // Already exited naturally
-                } else {
+                if child.is_alive() {
                     child.terminate_now();
                 }
             }
-            if let Some(ref cname) = res.container_name {
+            if let Some(cname) = res.container_name.take() {
                 let launcher = Arc::clone(&self.launcher.lock().unwrap_or_else(|e| e.into_inner()));
-                launcher.cleanup_container(cname);
+                let _ = tokio::task::spawn_blocking(move || launcher.cleanup_container(&cname)).await;
             }
             let _ = fs::remove_file(&res.token_env_file);
             remove_run_lock(&res.oflo_state_dir);
@@ -3748,16 +4588,34 @@ impl ContainerTrainOrchestrator {
             return (false, Vec::new());
         }
 
+        let had_res = res_opt.is_some();
         let mut warnings = Vec::new();
         if let Some(mut res) = res_opt {
-            let _ = (&res.run_id, &res.base_model, &res.workload, &res.trainer_backend, res.hardware_backend, res.runtime_mode, res.run_epoch);
-            // 1. Signal graceful stop to `:29520/api/v1/stop`
-            let _ = post_remote_stop(&res.telemetry_url, &res.cluster_token).await;
-
-            // 2. Shut down SSE subscriber & child-exit watchdog cleanly
+            let _ = (
+                &res.run_id,
+                &res.base_model,
+                &res.workload,
+                &res.trainer_backend,
+                res.hardware_backend,
+                res.runtime_mode,
+                res.run_epoch,
+                &res.log_file,
+                res.has_supervised_child,
+                res.continuous_enabled,
+            );
+            // 1. Signal background supervisor immediately so no restart or unpause can race
+            if let Some(tx) = res.supervisor_stop_tx.take() {
+                let _ = tx.send(true);
+            }
+            res.supervisor_wake.notify_waiters();
             if let Some(wd) = res.watchdog_task.take() {
                 wd.abort();
             }
+
+            // 2. Signal graceful stop to `:29520/api/v1/stop` and allow brief exit grace
+            let _ = post_remote_stop(&res.telemetry_url, &res.cluster_token).await;
+
+            // 3. Shut down SSE subscriber cleanly
             if let Some(tx) = res.sse_shutdown_tx.take() {
                 let _ = tx.send(true);
             }
@@ -3765,27 +4623,72 @@ impl ContainerTrainOrchestrator {
                 task.abort();
             }
 
-            // 3. Reap child process & remove Docker container if applicable
+            // 4. Wait briefly (~1.5s) for graceful child exit before force-terminating & removing container
             if let Some(mut child) = res.child.take() {
-                child.terminate_now();
+                for _ in 0..15 {
+                    if !child.is_alive() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if child.is_alive() {
+                    child.terminate_now();
+                }
             }
-            if let Some(ref cname) = res.container_name {
+            if let Some(cname) = res.container_name.take() {
                 let launcher = Arc::clone(&self.launcher.lock().unwrap_or_else(|e| e.into_inner()));
-                launcher.cleanup_container(cname);
+                let _ = tokio::task::spawn_blocking(move || launcher.cleanup_container(&cname)).await;
             }
 
-            // 4. Clean up private token env-file & run-lock.json
+            // 5. Clean up private token env-file, stop-requested.flag & run-lock.json
             let _ = fs::remove_file(&res.token_env_file);
+            let _ = fs::remove_file(res.oflo_state_dir.join("stop-requested.flag"));
             remove_run_lock(&res.oflo_state_dir);
 
-            // 5. Restore inference on Coordinator & all drained workers
+            // 5b. Persist terminal training-status.json so /stats & UI never read stale running state
+            let done_snap = self.build_supervisor_status_snapshot(
+                &res.run_id,
+                &res.workload,
+                &res.trainer_backend,
+                "completed",
+                "healthy",
+                None,
+                None,
+            );
+            *self
+                .latest_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(done_snap.clone());
+            if let Ok(mut disk) = write_training_status_from_telemetry(
+                &res.oflo_state_dir,
+                &done_snap,
+                &res.base_model,
+                res.runtime_mode,
+                std::process::id(),
+            ) {
+                disk.state = "completed".to_string();
+                disk.stop_requested = true;
+                disk.cluster_training_active = false;
+                if let Ok(json) = serde_json::to_string_pretty(&disk) {
+                    let _ = write_atomic(
+                        &res.oflo_state_dir.join("training-status.json"),
+                        &(json + "\n"),
+                    );
+                }
+            }
+
+            // 6. Restore inference on Coordinator & all drained workers
             if let Some(guard) = res.drain_guard.take() {
                 warnings.extend(guard.restore_now().await);
             }
         }
 
-        if let Some(epoch) = stop_epoch {
-            self.finish_stopped_epoch(epoch, reason);
+        // Only transition Stopping -> Completed here when we owned active_run; if res_opt was None,
+        // start_run_with_hooks is still in-flight and will observe Stopping and finalize cleanup.
+        if had_res {
+            if let Some(epoch) = stop_epoch {
+                self.finish_stopped_epoch(epoch, reason);
+            }
         }
         (true, warnings)
     }
@@ -3805,6 +4708,954 @@ impl ContainerTrainOrchestrator {
         let _ = fsm.transition(epoch, ContainerTrainState::Completed, reason);
         let mut meta = self.last_meta.lock().unwrap_or_else(|e| e.into_inner());
         meta.state = ContainerTrainState::Completed;
+        meta.pause_reason = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_continuous_supervisor_loop(
+    orch_wd: std::sync::Weak<ContainerTrainOrchestrator>,
+    run_epoch: u64,
+    mut launch_req: ContainerLaunchRequest,
+    cluster_token: String,
+    worker_drain_targets: Vec<WorkerDrainTarget>,
+    extra_telemetry_sink: Option<TelemetryCallback>,
+    worker_rewake_hook: Option<WorkerRewakeCallback>,
+    on_terminal_hook: Option<TerminalCleanupCallback>,
+    mut stop_rx: watch::Receiver<bool>,
+    wake_notify: Arc<tokio::sync::Notify>,
+    telemetry_url: String,
+    log_file: PathBuf,
+) {
+    let pause_file = launch_req
+        .loop_config
+        .pause_file
+        .clone()
+        .unwrap_or_else(|| launch_req.oflo_state_dir.join("pause-for-query.json"));
+    let stop_file = launch_req
+        .loop_config
+        .stop_file
+        .clone()
+        .unwrap_or_else(|| launch_req.oflo_state_dir.join("stop-requested.flag"));
+    let workload = normalize_workload(&launch_req.workload);
+    let trainer_backend = normalize_trainer_backend(&launch_req.trainer_backend);
+    let continuous = launch_req.loop_config.continuous;
+    let max_restarts = launch_req.loop_config.max_consecutive_restarts.max(1);
+    let mut exited_during_pause = false;
+    let mut stop_file_first_seen: Option<std::time::Instant> = None;
+    let mut worker_wake_epoch: u32 = 0;
+
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        let Some(orch) = orch_wd.upgrade() else {
+            return;
+        };
+
+        let (fsm_state, cancel_requested) = {
+            let fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+            if fsm.run_epoch() != run_epoch || fsm.state().is_terminal() {
+                return;
+            }
+            (fsm.state(), fsm.is_cancel_requested())
+        };
+        if cancel_requested {
+            return;
+        }
+
+        // 1. Honor external `stop-requested.flag` cleanly (never restart once stop requested)
+        if stop_file.is_file() {
+            let first = *stop_file_first_seen.get_or_insert_with(std::time::Instant::now);
+            let child_alive = {
+                let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+                active
+                    .as_mut()
+                    .filter(|r| r.run_epoch == run_epoch)
+                    .and_then(|r| r.child.as_mut())
+                    .is_some_and(|c| c.is_alive())
+            };
+            // Give a live Python child up to 4s to checkpoint and exit 0 on --stop-file;
+            // if already exited, paused, or grace expired, finalize clean stop immediately.
+            if !child_alive
+                || fsm_state == ContainerTrainState::Paused
+                || first.elapsed() >= Duration::from_secs(4)
+            {
+                finalize_clean_supervisor_stop(
+                    &orch,
+                    run_epoch,
+                    &launch_req,
+                    &workload,
+                    &trainer_backend,
+                    true,
+                    &extra_telemetry_sink,
+                    &on_terminal_hook,
+                )
+                .await;
+                return;
+            }
+        } else {
+            stop_file_first_seen = None;
+        }
+
+        // 2. Host-side `pause-for-query.json` watcher: coordinate pause + restore InferenceDrainGuard
+        if pause_file.is_file() && fsm_state == ContainerTrainState::Running {
+            let reason = read_pause_reason_from_file(&pause_file);
+            // If Python SSE is actively connected, wait briefly (up to 2s) for Python to finish
+            // atomic checkpoint + empty_cache() and emit state="paused" before restoring inference.
+            if orch.has_live_sse_for_epoch(run_epoch) {
+                let ack_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < ack_deadline {
+                    if *stop_rx.borrow() || !pause_file.is_file() {
+                        break;
+                    }
+                    let sse_paused = orch
+                        .latest_telemetry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|t| t.state.eq_ignore_ascii_case("paused"));
+                    if sse_paused {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = stop_rx.changed() => { if *stop_rx.borrow() { return; } }
+                        _ = wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            }
+            if *stop_rx.borrow() {
+                return;
+            }
+            if pause_file.is_file() {
+                let transitioned = {
+                    let mut fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+                    fsm.transition(run_epoch, ContainerTrainState::Paused, &reason)
+                        .is_ok()
+                };
+                if transitioned {
+                    {
+                        let mut meta = orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+                        meta.state = ContainerTrainState::Paused;
+                        meta.loop_health = "paused".to_string();
+                        meta.pause_reason = Some(reason.clone());
+                    }
+                    // Restore InferenceDrainGuard immediately so live user query reclaims GPU!
+                    let guard_opt = {
+                        let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+                        active
+                            .as_mut()
+                            .filter(|r| r.run_epoch == run_epoch)
+                            .and_then(|r| r.drain_guard.take())
+                    };
+                    if let Some(guard) = guard_opt {
+                        let _ = guard.restore_now().await;
+                    }
+                    let paused_snap = orch.build_supervisor_status_snapshot(
+                        &launch_req.run_id,
+                        &workload,
+                        &trainer_backend,
+                        "paused",
+                        "paused",
+                        Some(reason),
+                        None,
+                    );
+                    *orch
+                        .latest_telemetry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(paused_snap.clone());
+                    let _ = write_training_status_from_telemetry(
+                        &launch_req.oflo_state_dir,
+                        &paused_snap,
+                        &launch_req.model_id,
+                        launch_req.runtime_mode,
+                        launch_req.host_pid,
+                    );
+                    if let Some(ref sink) = extra_telemetry_sink {
+                        sink(run_epoch, paused_snap);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 3. Unpause once `pause-for-query.json` is cleared: re-drain inference -> resume / relaunch
+        if !pause_file.is_file() && fsm_state == ContainerTrainState::Paused {
+            let drain_trans = {
+                let mut fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+                fsm.transition(
+                    run_epoch,
+                    ContainerTrainState::DrainingInference,
+                    "pause_cleared_redraining_inference",
+                )
+            };
+            if drain_trans.is_err() {
+                continue;
+            }
+            let drain_hooks =
+                Arc::clone(&orch.drain_hooks.lock().unwrap_or_else(|e| e.into_inner()));
+            let (receipt, new_guard) =
+                drain_cluster_inference_before_launch(drain_hooks, worker_drain_targets.clone())
+                    .await;
+            let new_guard = Arc::new(new_guard);
+            *orch
+                .last_drain_receipt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(receipt.clone());
+
+            if *stop_rx.borrow() {
+                let _ = new_guard.restore_now().await;
+                return;
+            }
+
+            if !receipt.all_ok && (launch_req.require_cluster || !receipt.coordinator_drain.ok) {
+                let _ = new_guard.restore_now().await;
+                let err_msg = format!(
+                    "Failed re-draining inference after pause-for-query cleared: {}",
+                    receipt
+                        .coordinator_drain
+                        .error
+                        .unwrap_or_else(|| "remote worker drain failed".to_string())
+                );
+                trip_circuit_breaker_or_fail(
+                    &orch,
+                    run_epoch,
+                    &launch_req,
+                    &workload,
+                    &trainer_backend,
+                    &err_msg,
+                    "failed",
+                    &extra_telemetry_sink,
+                    &on_terminal_hook,
+                )
+                .await;
+                return;
+            }
+
+            let stored = {
+                let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(res) = active.as_mut().filter(|r| r.run_epoch == run_epoch) {
+                    res.drain_guard = Some(Arc::clone(&new_guard));
+                    true
+                } else {
+                    false
+                }
+            };
+            if !stored {
+                let _ = new_guard.restore_now().await;
+                return;
+            }
+
+            if exited_during_pause {
+                exited_during_pause = false;
+                worker_wake_epoch = worker_wake_epoch.saturating_add(1);
+                if let Some(ref rewake) = worker_rewake_hook {
+                    rewake(&launch_req.run_id, worker_wake_epoch);
+                }
+                launch_req.loop_config.resume_path = Some(resolve_resume_checkpoint_path(
+                    &launch_req.output_dir,
+                    launch_req.loop_config.resume_path.as_deref(),
+                ));
+                if let Err(relaunch_err) = relaunch_after_recovery(
+                    &orch,
+                    run_epoch,
+                    &launch_req,
+                    &cluster_token,
+                    &telemetry_url,
+                    &log_file,
+                    continuous,
+                    &extra_telemetry_sink,
+                    &on_terminal_hook,
+                ) {
+                    let _ = fs::write(&log_file, format!("{relaunch_err}\n"));
+                    // Fall through on next loop iteration to count as crash/retry.
+                }
+            } else {
+                if !worker_drain_targets.is_empty() {
+                    if let Some(ref rewake) = worker_rewake_hook {
+                        // In-place unpause: keep worker_wake_epoch unchanged so live paused worker
+                        // containers remain connected while any stopped workers still rejoin!
+                        rewake(&launch_req.run_id, worker_wake_epoch);
+                    }
+                }
+                let _ = orch
+                    .fsm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .transition(
+                        run_epoch,
+                        ContainerTrainState::Running,
+                        "pause_cleared_resumed",
+                    );
+                {
+                    let mut meta = orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    meta.state = ContainerTrainState::Running;
+                    meta.loop_health = "healthy".to_string();
+                    meta.pause_reason = None;
+                }
+                let resumed_snap = orch.build_supervisor_status_snapshot(
+                    &launch_req.run_id,
+                    &workload,
+                    &trainer_backend,
+                    "running",
+                    "healthy",
+                    None,
+                    None,
+                );
+                *orch
+                    .latest_telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(resumed_snap.clone());
+                let _ = write_training_status_from_telemetry(
+                    &launch_req.oflo_state_dir,
+                    &resumed_snap,
+                    &launch_req.model_id,
+                    launch_req.runtime_mode,
+                    launch_req.host_pid,
+                );
+                if let Some(ref sink) = extra_telemetry_sink {
+                    sink(run_epoch, resumed_snap);
+                }
+            }
+            continue;
+        }
+
+        // 4. Inspect supervised child liveness (if a real child process was spawned)
+        enum ChildCheck {
+            NoChild,
+            Alive,
+            Exited {
+                exit_code: Option<i32>,
+                container_name: Option<String>,
+                sse_tx: Option<watch::Sender<bool>>,
+                sse_task: Option<tokio::task::JoinHandle<()>>,
+            },
+        }
+        let child_check = {
+            let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            match active.as_mut().filter(|r| r.run_epoch == run_epoch) {
+                Some(res) => match res.child.as_mut() {
+                    None => {
+                        if res.has_supervised_child && !exited_during_pause {
+                            // Launch failed on a previous recovery retry; treat as immediate exit.
+                            ChildCheck::Exited {
+                                exit_code: Some(1),
+                                container_name: res.container_name.take(),
+                                sse_tx: res.sse_shutdown_tx.take(),
+                                sse_task: res.sse_task.take(),
+                            }
+                        } else {
+                            ChildCheck::NoChild
+                        }
+                    }
+                    Some(c) => {
+                        if c.is_alive() {
+                            ChildCheck::Alive
+                        } else {
+                            let code = c.try_exit_code().flatten();
+                            res.child = None;
+                            ChildCheck::Exited {
+                                exit_code: code,
+                                container_name: res.container_name.take(),
+                                sse_tx: res.sse_shutdown_tx.take(),
+                                sse_task: res.sse_task.take(),
+                            }
+                        }
+                    }
+                },
+                None => return,
+            }
+        };
+
+        match child_check {
+            ChildCheck::NoChild | ChildCheck::Alive => {
+                tokio::select! {
+                    _ = stop_rx.changed() => { if *stop_rx.borrow() { return; } }
+                    _ = wake_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+                continue;
+            }
+            ChildCheck::Exited {
+                exit_code,
+                container_name,
+                sse_tx,
+                sse_task,
+            } => {
+                // Tear down stale SSE subscriber, zombie container, and stale run-lock.json
+                if let Some(tx) = sse_tx {
+                    let _ = tx.send(true);
+                }
+                if let Some(task) = sse_task {
+                    task.abort();
+                }
+                if let Some(ref cname) = container_name {
+                    let launcher =
+                        Arc::clone(&orch.launcher.lock().unwrap_or_else(|e| e.into_inner()));
+                    launcher.cleanup_container(cname);
+                }
+                remove_run_lock(&launch_req.oflo_state_dir);
+
+                if fsm_state == ContainerTrainState::Paused {
+                    exited_during_pause = true;
+                    continue;
+                }
+
+                // Check whether the exit was an intentional clean stop / completion
+                let stop_flag_present = stop_file.is_file()
+                    || orch
+                        .fsm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_cancel_requested();
+                let sse_completed = orch
+                    .latest_telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|t| t.state.eq_ignore_ascii_case("completed"));
+                let completed_rounds_now = orch
+                    .last_meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .completed_rounds;
+                let max_rounds_done = continuous
+                    && launch_req.loop_config.max_rounds > 0
+                    && completed_rounds_now >= launch_req.loop_config.max_rounds;
+                let clean_finite_exit = !continuous && exit_code == Some(0);
+
+                if stop_flag_present || sse_completed || max_rounds_done || clean_finite_exit {
+                    finalize_clean_supervisor_stop(
+                        &orch,
+                        run_epoch,
+                        &launch_req,
+                        &workload,
+                        &trainer_backend,
+                        stop_flag_present,
+                        &extra_telemetry_sink,
+                        &on_terminal_hook,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Unexpected crash exit! Capture stderr tail.
+                let tail = read_log_tail_lines(&log_file, 15);
+
+                // Finite single-shot mode: fail immediately, clean up, and restore inference.
+                if !continuous {
+                    let err_msg = if tail.is_empty() {
+                        format!(
+                            "Container training process ({:?}) exited unexpectedly with no log output.",
+                            launch_req.runtime_mode
+                        )
+                    } else {
+                        format!("Container training process exited unexpectedly: {tail}")
+                    };
+                    trip_circuit_breaker_or_fail(
+                        &orch,
+                        run_epoch,
+                        &launch_req,
+                        &workload,
+                        &trainer_backend,
+                        &err_msg,
+                        "failed",
+                        &extra_telemetry_sink,
+                        &on_terminal_hook,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Continuous self-healing mode: increment failure/restart counters & check circuit breaker
+                let py_circuit_open = exit_code == Some(6)
+                    || orch
+                        .latest_telemetry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|t| t.loop_health.eq_ignore_ascii_case("circuit_open"));
+
+                let (consecutive_failures, restart_count) = {
+                    let mut meta = orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    meta.consecutive_failures = meta.consecutive_failures.saturating_add(1);
+                    meta.restart_count = meta.restart_count.saturating_add(1);
+                    (meta.consecutive_failures, meta.restart_count)
+                };
+
+                if consecutive_failures >= max_restarts || py_circuit_open {
+                    let err_msg = format!(
+                        "Circuit breaker OPEN (loopHealth=circuit_open): container training failed {consecutive_failures}/{max_restarts} consecutive times (restarts={restart_count}). Drained inference restored on coordinator and workers. Last stderr tail: {}",
+                        if tail.is_empty() {
+                            "<no stderr output>"
+                        } else {
+                            &tail
+                        }
+                    );
+                    trip_circuit_breaker_or_fail(
+                        &orch,
+                        run_epoch,
+                        &launch_req,
+                        &workload,
+                        &trainer_backend,
+                        &err_msg,
+                        "circuit_open",
+                        &extra_telemetry_sink,
+                        &on_terminal_hook,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Self-healing crash recovery: set loop_health = "recovering", capture stderr tail
+                // into clusterError, sleep bounded exponential backoff, re-wake paired workers, and
+                // relaunch with --resume from the last atomic committed checkpoint!
+                let delay_ms = compute_restart_backoff_ms(
+                    consecutive_failures,
+                    launch_req.loop_config.restart_backoff_base_ms,
+                    launch_req.loop_config.restart_backoff_max_ms,
+                );
+                let recover_err = format!(
+                    "Container training exited unexpectedly (failure {consecutive_failures}/{max_restarts}, restart #{restart_count}); recovering in {delay_ms}ms with --resume from atomic checkpoint. Stderr tail: {}",
+                    if tail.is_empty() {
+                        "<no stderr output>"
+                    } else {
+                        &tail
+                    }
+                );
+                {
+                    let mut fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = fsm.transition(
+                        run_epoch,
+                        ContainerTrainState::Recovering,
+                        &recover_err,
+                    );
+                }
+                {
+                    let mut meta = orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    meta.state = ContainerTrainState::Recovering;
+                    meta.loop_health = "recovering".to_string();
+                    meta.cluster_error = Some(recover_err.clone());
+                }
+                let rec_snap = orch.build_supervisor_status_snapshot(
+                    &launch_req.run_id,
+                    &workload,
+                    &trainer_backend,
+                    "recovering",
+                    "recovering",
+                    None,
+                    Some(recover_err),
+                );
+                *orch
+                    .latest_telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rec_snap.clone());
+                let _ = write_training_status_from_telemetry(
+                    &launch_req.oflo_state_dir,
+                    &rec_snap,
+                    &launch_req.model_id,
+                    launch_req.runtime_mode,
+                    launch_req.host_pid,
+                );
+                if let Some(ref sink) = extra_telemetry_sink {
+                    sink(run_epoch, rec_snap);
+                }
+
+                // Interruptible bounded exponential backoff sleep (honors stop & pause-for-query!)
+                let backoff_deadline =
+                    std::time::Instant::now() + Duration::from_millis(delay_ms);
+                while std::time::Instant::now() < backoff_deadline {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                    if stop_file.is_file() {
+                        finalize_clean_supervisor_stop(
+                            &orch,
+                            run_epoch,
+                            &launch_req,
+                            &workload,
+                            &trainer_backend,
+                            true,
+                            &extra_telemetry_sink,
+                            &on_terminal_hook,
+                        )
+                        .await;
+                        return;
+                    }
+                    if pause_file.is_file() {
+                        // Immediately hand GPU back to live query even during recovery backoff!
+                        let reason = read_pause_reason_from_file(&pause_file);
+                        let _ = orch
+                            .fsm
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .transition(run_epoch, ContainerTrainState::Paused, &reason);
+                        {
+                            let mut meta =
+                                orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+                            meta.state = ContainerTrainState::Paused;
+                            meta.loop_health = "paused".to_string();
+                            meta.pause_reason = Some(reason);
+                        }
+                        let guard_opt = {
+                            let mut active =
+                                orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+                            active
+                                .as_mut()
+                                .filter(|r| r.run_epoch == run_epoch)
+                                .and_then(|r| r.drain_guard.take())
+                        };
+                        if let Some(guard) = guard_opt {
+                            let _ = guard.restore_now().await;
+                        }
+                        exited_during_pause = true;
+                        break;
+                    }
+                    let rem = backoff_deadline.saturating_duration_since(std::time::Instant::now());
+                    tokio::select! {
+                        _ = stop_rx.changed() => { if *stop_rx.borrow() { return; } }
+                        _ = wake_notify.notified() => {}
+                        _ = tokio::time::sleep(rem.min(Duration::from_millis(50))) => {}
+                    }
+                }
+
+                if exited_during_pause {
+                    continue;
+                }
+                if *stop_rx.borrow() {
+                    return;
+                }
+                if stop_file.is_file() {
+                    finalize_clean_supervisor_stop(
+                        &orch,
+                        run_epoch,
+                        &launch_req,
+                        &workload,
+                        &trainer_backend,
+                        true,
+                        &extra_telemetry_sink,
+                        &on_terminal_hook,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Re-wake paired remote workers (`ContainerTrainWorker`) before relaunching coordinator
+                worker_wake_epoch = worker_wake_epoch.max(restart_count);
+                if let Some(ref rewake) = worker_rewake_hook {
+                    rewake(&launch_req.run_id, worker_wake_epoch);
+                }
+
+                // Relaunch with --resume from last atomic committed checkpoint
+                launch_req.loop_config.resume_path = Some(resolve_resume_checkpoint_path(
+                    &launch_req.output_dir,
+                    launch_req.loop_config.resume_path.as_deref(),
+                ));
+                if let Err(relaunch_err) = relaunch_after_recovery(
+                    &orch,
+                    run_epoch,
+                    &launch_req,
+                    &cluster_token,
+                    &telemetry_url,
+                    &log_file,
+                    continuous,
+                    &extra_telemetry_sink,
+                    &on_terminal_hook,
+                ) {
+                    let _ = fs::write(&log_file, format!("{relaunch_err}\n"));
+                    // Next iteration sees child == None with has_supervised_child == true and
+                    // counts this launch failure toward the circuit breaker cleanly.
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relaunch_after_recovery(
+    orch: &Arc<ContainerTrainOrchestrator>,
+    run_epoch: u64,
+    launch_req: &ContainerLaunchRequest,
+    cluster_token: &str,
+    telemetry_url: &str,
+    log_file: &Path,
+    continuous: bool,
+    extra_telemetry_sink: &Option<TelemetryCallback>,
+    on_terminal_hook: &Option<TerminalCleanupCallback>,
+) -> Result<(), String> {
+    write_private_token_env_file(&launch_req.token_env_file, cluster_token)
+        .map_err(|e| format!("Failed refreshing token env-file on restart: {e}"))?;
+    let lock = ContainerRunLock {
+        pid: launch_req.host_pid,
+        run_id: launch_req.run_id.clone(),
+        started_utc: Utc::now().to_rfc3339(),
+        mode: launch_req.runtime_mode.as_str().to_string(),
+    };
+    write_run_lock_atomic(&launch_req.oflo_state_dir, &lock)
+        .map_err(|e| format!("Failed writing run-lock.json on restart: {e}"))?;
+
+    {
+        let mut fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+        fsm.transition(
+            run_epoch,
+            ContainerTrainState::Launching,
+            "recovering_relaunch_with_resume",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let spec = build_container_launch_spec(launch_req);
+    let launcher = Arc::clone(&orch.launcher.lock().unwrap_or_else(|e| e.into_inner()));
+    let new_child = match launcher.launch(&spec, log_file) {
+        Ok(c) => c,
+        Err(err) => {
+            remove_run_lock(&launch_req.oflo_state_dir);
+            return Err(err);
+        }
+    };
+
+    {
+        let mut fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = fsm.transition(
+            run_epoch,
+            ContainerTrainState::Running,
+            "recovered_relaunched",
+        ) {
+            if let Some(mut c) = new_child {
+                c.terminate_now();
+            }
+            if let Some(ref cname) = spec.container_name {
+                launcher.cleanup_container(cname);
+            }
+            remove_run_lock(&launch_req.oflo_state_dir);
+            return Err(e.to_string());
+        }
+    }
+
+    let (sse_tx, sse_task) = orch.spawn_epoch_sse_subscriber(
+        telemetry_url.to_string(),
+        run_epoch,
+        launch_req.oflo_state_dir.clone(),
+        launch_req.model_id.clone(),
+        launch_req.runtime_mode,
+        launch_req.host_pid,
+        continuous,
+        new_child.is_some(),
+        extra_telemetry_sink.clone(),
+        on_terminal_hook.clone(),
+    );
+
+    let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(res) = active.as_mut().filter(|r| r.run_epoch == run_epoch) {
+        res.child = new_child;
+        res.container_name = spec.container_name;
+        res.sse_shutdown_tx = Some(sse_tx);
+        res.sse_task = Some(sse_task);
+    } else {
+        let _ = sse_tx.send(true);
+        sse_task.abort();
+        if let Some(mut c) = new_child {
+            c.terminate_now();
+        }
+        if let Some(ref cname) = spec.container_name {
+            launcher.cleanup_container(cname);
+        }
+        remove_run_lock(&launch_req.oflo_state_dir);
+        return Err("Run stopped concurrently during recovery relaunch".to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_clean_supervisor_stop(
+    orch: &Arc<ContainerTrainOrchestrator>,
+    run_epoch: u64,
+    launch_req: &ContainerLaunchRequest,
+    workload: &str,
+    trainer_backend: &str,
+    stop_requested: bool,
+    extra_telemetry_sink: &Option<TelemetryCallback>,
+    on_terminal_hook: &Option<TerminalCleanupCallback>,
+) {
+    let res_opt = {
+        let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|r| r.run_epoch == run_epoch) {
+            active.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut res) = res_opt {
+        if let Some(tx) = res.sse_shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = res.sse_task.take() {
+            task.abort();
+        }
+        if let Some(mut c) = res.child.take() {
+            if c.is_alive() {
+                c.terminate_now();
+            }
+        }
+        if let Some(ref cname) = res.container_name {
+            let launcher = Arc::clone(&orch.launcher.lock().unwrap_or_else(|e| e.into_inner()));
+            launcher.cleanup_container(cname);
+        }
+        let _ = fs::remove_file(&res.token_env_file);
+        remove_run_lock(&res.oflo_state_dir);
+        if let Some(guard) = res.drain_guard.take() {
+            let _ = guard.restore_now().await;
+        }
+    }
+
+    let already_terminal = {
+        let fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+        fsm.run_epoch() != run_epoch || fsm.state().is_terminal()
+    };
+    if !already_terminal {
+        orch.finish_stopped_epoch(
+            run_epoch,
+            if stop_requested {
+                "stop_file_requested"
+            } else {
+                "completed_cleanly"
+            },
+        );
+        let done_snap = orch.build_supervisor_status_snapshot(
+            &launch_req.run_id,
+            workload,
+            trainer_backend,
+            "completed",
+            "healthy",
+            None,
+            None,
+        );
+        *orch
+            .latest_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(done_snap.clone());
+        if let Ok(mut disk) = write_training_status_from_telemetry(
+            &launch_req.oflo_state_dir,
+            &done_snap,
+            &launch_req.model_id,
+            launch_req.runtime_mode,
+            launch_req.host_pid,
+        ) {
+            if stop_requested {
+                disk.stop_requested = true;
+                disk.cluster_training_active = false;
+                if let Ok(json) = serde_json::to_string_pretty(&disk) {
+                    let _ = write_atomic(
+                        &launch_req.oflo_state_dir.join("training-status.json"),
+                        &(json + "\n"),
+                    );
+                }
+                let stop_flag = launch_req
+                    .loop_config
+                    .stop_file
+                    .clone()
+                    .unwrap_or_else(|| launch_req.oflo_state_dir.join("stop-requested.flag"));
+                let _ = fs::remove_file(&stop_flag);
+            }
+        }
+        if let Some(ref sink) = extra_telemetry_sink {
+            sink(run_epoch, done_snap);
+        }
+        if let Some(ref hook) = on_terminal_hook {
+            hook(run_epoch, ContainerTrainState::Completed, None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn trip_circuit_breaker_or_fail(
+    orch: &Arc<ContainerTrainOrchestrator>,
+    run_epoch: u64,
+    launch_req: &ContainerLaunchRequest,
+    workload: &str,
+    trainer_backend: &str,
+    err_msg: &str,
+    loop_health: &str,
+    extra_telemetry_sink: &Option<TelemetryCallback>,
+    on_terminal_hook: &Option<TerminalCleanupCallback>,
+) {
+    let res_opt = {
+        let mut active = orch.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|r| r.run_epoch == run_epoch) {
+            active.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut res) = res_opt {
+        if let Some(tx) = res.sse_shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = res.sse_task.take() {
+            task.abort();
+        }
+        if let Some(mut c) = res.child.take() {
+            if c.is_alive() {
+                c.terminate_now();
+            }
+        }
+        if let Some(ref cname) = res.container_name {
+            let launcher = Arc::clone(&orch.launcher.lock().unwrap_or_else(|e| e.into_inner()));
+            launcher.cleanup_container(cname);
+        }
+        let _ = fs::remove_file(&res.token_env_file);
+        remove_run_lock(&res.oflo_state_dir);
+        if let Some(guard) = res.drain_guard.take() {
+            let _ = guard.restore_now().await;
+        }
+    } else {
+        let _ = fs::remove_file(&launch_req.token_env_file);
+        remove_run_lock(&launch_req.oflo_state_dir);
+    }
+
+    let already_terminal = {
+        let fsm = orch.fsm.lock().unwrap_or_else(|e| e.into_inner());
+        fsm.run_epoch() != run_epoch || fsm.state().is_terminal()
+    };
+    if !already_terminal {
+        orch.fail_epoch(run_epoch, err_msg);
+        {
+            let mut meta = orch.last_meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.loop_health = loop_health.to_string();
+            meta.pause_reason = None;
+            meta.cluster_error = Some(err_msg.to_string());
+        }
+        let failed_snap = orch.build_supervisor_status_snapshot(
+            &launch_req.run_id,
+            workload,
+            trainer_backend,
+            "failed",
+            loop_health,
+            None,
+            Some(err_msg.to_string()),
+        );
+        *orch
+            .latest_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(failed_snap.clone());
+        let _ = write_training_status_from_telemetry(
+            &launch_req.oflo_state_dir,
+            &failed_snap,
+            &launch_req.model_id,
+            launch_req.runtime_mode,
+            launch_req.host_pid,
+        );
+        if let Some(ref sink) = extra_telemetry_sink {
+            sink(run_epoch, failed_snap);
+        }
+        if let Some(ref hook) = on_terminal_hook {
+            hook(
+                run_epoch,
+                ContainerTrainState::Failed,
+                Some(err_msg.to_string()),
+            );
+        }
     }
 }
 
@@ -3979,6 +5830,7 @@ LocalPort:                            29500,29510,29520
             image_tag: DEFAULT_IMAGE_CUDA.into(),
             training_cluster_src_dir: None,
             native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig::finite(),
         };
         let coord_spec = build_container_launch_spec(&coord_req);
         assert_eq!(coord_spec.program, "docker");
@@ -4184,6 +6036,7 @@ LocalPort:                            29500,29510,29520
             image_tag: DEFAULT_IMAGE_CUDA.into(),
             training_cluster_src_dir: None,
             native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig::finite(),
         };
         let workers = vec![WorkerDrainTarget {
             node_id: "worker-1".into(),
@@ -4663,6 +6516,7 @@ LocalPort:                            29500,29510,29520
             image_tag: DEFAULT_IMAGE_CPU.into(),
             training_cluster_src_dir: None,
             native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig::finite(),
         };
 
         orch.start_run(
@@ -4722,5 +6576,1212 @@ LocalPort:                            29500,29510,29520
                 .unwrap_or("")
                 .contains("FATAL_PRE_SSE_CRASH_12345")
         );
+    }
+
+    #[test]
+    fn continuous_launch_spec_and_backoff_schedule_match_python_contract() {
+        use crate::cluster::models::{ClusterTrainingConfig, ClusterTrainingPlanRequest};
+
+        // 1. Bounded exponential backoff schedule: 2s -> 4s -> 8s -> 16s -> 30s
+        assert_eq!(compute_restart_backoff_ms(1, 2000, 30000), 2000);
+        assert_eq!(compute_restart_backoff_ms(2, 2000, 30000), 4000);
+        assert_eq!(compute_restart_backoff_ms(3, 2000, 30000), 8000);
+        assert_eq!(compute_restart_backoff_ms(4, 2000, 30000), 16000);
+        assert_eq!(compute_restart_backoff_ms(5, 2000, 30000), 30000);
+        assert_eq!(compute_restart_backoff_ms(12, 2000, 30000), 30000);
+
+        // 2. Backward-compatible serde defaults on ClusterTrainingConfig, PlanRequest, LaunchConfig
+        let cfg: ClusterTrainingConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.continuous);
+        assert_eq!(cfg.steps_per_round, 20);
+        assert_eq!(cfg.max_rounds, 0);
+        assert_eq!(cfg.max_consecutive_restarts, 5);
+        assert_eq!(cfg.restart_backoff_base_ms, 2000);
+        assert_eq!(cfg.restart_backoff_max_ms, 30000);
+        assert!((cfg.rollback_eval_tolerance - 0.05).abs() < 1e-9);
+
+        let plan_req: ClusterTrainingPlanRequest = serde_json::from_str("{}").unwrap();
+        assert!(plan_req.continuous.is_none());
+        assert!(plan_req.steps_per_round.is_none());
+        assert!(plan_req.max_rounds.is_none());
+        assert!(plan_req.max_consecutive_restarts.is_none());
+
+        let launch_cfg: ContainerTrainLaunchConfig = serde_json::from_str("{}").unwrap();
+        assert!(launch_cfg.continuous);
+        assert_eq!(launch_cfg.steps_per_round, 20);
+        assert_eq!(launch_cfg.max_rounds, 0);
+        assert_eq!(launch_cfg.max_consecutive_restarts, 5);
+        assert_eq!(launch_cfg.restart_backoff_base_ms, 2000);
+        assert_eq!(launch_cfg.restart_backoff_max_ms, 30000);
+        assert!((launch_cfg.rollback_eval_tolerance - 0.05).abs() < 1e-9);
+
+        // 3. Coordinator + Worker continuous CLI args match Python oflo-train contract 1-to-1
+        let tmp = TempDir::new().unwrap();
+        let token_file = tmp.path().join("tok.env");
+        write_private_token_env_file(&token_file, "0123456789abcdef0123456789abcdef").unwrap();
+
+        let coord_req = ContainerLaunchRequest {
+            run_id: "run-cont-1".into(),
+            role: ContainerLaunchRole::Coordinator,
+            node_id: "coord-0".into(),
+            model_id: "Qwen/Qwen2.5-7B-Instruct".into(),
+            workload: "sft".into(),
+            trainer_backend: "native".into(),
+            parallelism_mode: "pipeline_1f1b".into(),
+            expected_nodes: 2,
+            require_cluster: true,
+            allow_degraded: false,
+            advertise_ip: "169.254.42.10".into(),
+            coordinator_endpoint: None,
+            control_port: 29500,
+            tensor_port: 29510,
+            telemetry_port: 29520,
+            host_pid: 5555,
+            token_env_file: token_file.clone(),
+            oflo_state_dir: tmp.path().join("state"),
+            hf_cache_dir: tmp.path().join("hf"),
+            output_dir: tmp.path().join("out"),
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: HardwareBackend::Cuda,
+            runtime_mode: ContainerRuntimeMode::DockerNat,
+            image_tag: DEFAULT_IMAGE_CUDA.into(),
+            training_cluster_src_dir: None,
+            native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig {
+                continuous: true,
+                steps_per_round: 25,
+                max_rounds: 0,
+                max_consecutive_restarts: 5,
+                restart_backoff_base_ms: 2000,
+                restart_backoff_max_ms: 30000,
+                rollback_eval_tolerance: 0.05,
+                eval_every_rounds: 1,
+                resume_path: None,
+                pause_file: None,
+                stop_file: None,
+                schedule_start: Some("22:00".into()),
+                schedule_end: Some("07:00".into()),
+            },
+        };
+        let coord_spec = build_container_launch_spec(&coord_req);
+        let has_pair = |args: &[String], flag: &str, val: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+        assert!(coord_spec.args.contains(&"--continuous".to_string()));
+        assert!(has_pair(&coord_spec.args, "--steps-per-round", "25"));
+        assert!(has_pair(&coord_spec.args, "--max-rounds", "0"));
+        assert!(has_pair(&coord_spec.args, "--max-consecutive-failures", "5"));
+        assert!(has_pair(&coord_spec.args, "--rollback-eval-tolerance", "0.05"));
+        assert!(has_pair(&coord_spec.args, "--retry-base-sec", "2"));
+        assert!(has_pair(&coord_spec.args, "--retry-max-sec", "30"));
+        assert!(has_pair(
+            &coord_spec.args,
+            "--resume",
+            "/oflo/output/checkpoints/latest"
+        ));
+        assert!(has_pair(
+            &coord_spec.args,
+            "--pause-file",
+            "/oflo/state/pause-for-query.json"
+        ));
+        assert!(has_pair(
+            &coord_spec.args,
+            "--stop-file",
+            "/oflo/state/stop-requested.flag"
+        ));
+        assert!(has_pair(&coord_spec.args, "--schedule-start", "22:00"));
+        assert!(has_pair(&coord_spec.args, "--schedule-end", "07:00"));
+
+        // Worker native fallback also carries --continuous, --steps-per-round, --max-rounds, --resume, --pause-file, --stop-file
+        let mut worker_req = coord_req;
+        worker_req.role = ContainerLaunchRole::Worker;
+        worker_req.runtime_mode = ContainerRuntimeMode::Native;
+        worker_req.coordinator_endpoint = Some("169.254.42.10:29500".into());
+        let w_spec = build_container_launch_spec(&worker_req);
+        assert!(w_spec.args.contains(&"join".to_string()));
+        assert!(w_spec.args.contains(&"--continuous".to_string()));
+        assert!(has_pair(&w_spec.args, "--steps-per-round", "25"));
+        assert!(has_pair(&w_spec.args, "--max-rounds", "0"));
+        assert!(w_spec.args.contains(&"--resume".to_string()));
+        assert!(w_spec.args.contains(&"--pause-file".to_string()));
+        assert!(w_spec.args.contains(&"--stop-file".to_string()));
+    }
+
+    fn spawn_test_script_child(
+        stderr_msg: &str,
+        exit_code: i32,
+        sleep_ms: u64,
+        log_file: &Path,
+    ) -> Result<Option<ZeroZombieChildGuard>, String> {
+        let spec = if cfg!(windows) {
+            let cmd_line = if sleep_ms > 0 {
+                // `ping -n` or powershell sleep; powershell Start-Sleep is exact in ms
+                format!(
+                    "Start-Sleep -Milliseconds {sleep_ms}; [Console]::Error.WriteLine('{stderr_msg}'); exit {exit_code}"
+                )
+            } else {
+                format!("[Console]::Error.WriteLine('{stderr_msg}'); exit {exit_code}")
+            };
+            if sleep_ms == 0 {
+                ContainerLaunchSpec {
+                    program: "cmd.exe".into(),
+                    args: vec![
+                        "/C".into(),
+                        format!("echo {stderr_msg} 1>&2 & exit /B {exit_code}"),
+                    ],
+                    env: BTreeMap::new(),
+                    container_name: None,
+                    published_ports: Vec::new(),
+                    token_env_file: PathBuf::new(),
+                    runtime_mode: ContainerRuntimeMode::Native,
+                    hardware_backend: HardwareBackend::Cpu,
+                    working_dir: None,
+                }
+            } else {
+                ContainerLaunchSpec {
+                    program: "powershell.exe".into(),
+                    args: vec![
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        cmd_line,
+                    ],
+                    env: BTreeMap::new(),
+                    container_name: None,
+                    published_ports: Vec::new(),
+                    token_env_file: PathBuf::new(),
+                    runtime_mode: ContainerRuntimeMode::Native,
+                    hardware_backend: HardwareBackend::Cpu,
+                    working_dir: None,
+                }
+            }
+        } else {
+            let script = if sleep_ms > 0 {
+                format!(
+                    "sleep {:.3}; echo '{stderr_msg}' >&2; exit {exit_code}",
+                    (sleep_ms as f64) / 1000.0
+                )
+            } else {
+                format!("echo '{stderr_msg}' >&2; exit {exit_code}")
+            };
+            ContainerLaunchSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), script],
+                env: BTreeMap::new(),
+                container_name: None,
+                published_ports: Vec::new(),
+                token_env_file: PathBuf::new(),
+                runtime_mode: ContainerRuntimeMode::Native,
+                hardware_backend: HardwareBackend::Cpu,
+                working_dir: None,
+            }
+        };
+        spawn_launch_spec(&spec, log_file).map(Some)
+    }
+
+    #[tokio::test]
+    async fn continuous_supervisor_crash_restart_backoff_with_resume_and_worker_rewake() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CrashThenStayAliveLauncher {
+            launches: Arc<AtomicUsize>,
+            recorded_specs: Arc<Mutex<Vec<ContainerLaunchSpec>>>,
+            launch_times: Arc<Mutex<Vec<std::time::Instant>>>,
+            crash_count: usize,
+        }
+        impl ContainerProcessLauncher for CrashThenStayAliveLauncher {
+            fn launch(
+                &self,
+                spec: &ContainerLaunchSpec,
+                log_file: &Path,
+            ) -> Result<Option<ZeroZombieChildGuard>, String> {
+                let idx = self.launches.fetch_add(1, Ordering::SeqCst);
+                self.recorded_specs.lock().unwrap().push(spec.clone());
+                self.launch_times
+                    .lock()
+                    .unwrap()
+                    .push(std::time::Instant::now());
+                if idx < self.crash_count {
+                    spawn_test_script_child(&format!("TRANSIENT_CRASH_{idx}"), 1, 0, log_file)
+                } else {
+                    // Stay alive long enough for assertions + stop_run()
+                    spawn_test_script_child("HEALTHY_RECOVERED", 0, 15_000, log_file)
+                }
+            }
+            fn cleanup_container(&self, _name: &str) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let out_dir = tmp.path().join("out");
+        let ckpt_dir = out_dir.join("checkpoints");
+        fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let recorded_specs = Arc::new(Mutex::new(Vec::new()));
+        let launch_times = Arc::new(Mutex::new(Vec::new()));
+        let rewake_epochs: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let rewake_clone = Arc::clone(&rewake_epochs);
+
+        let orch = Arc::new(ContainerTrainOrchestrator::new(
+            Arc::new(NoopInferenceDrainHooks),
+            Arc::new(CrashThenStayAliveLauncher {
+                launches: Arc::clone(&launches),
+                recorded_specs: Arc::clone(&recorded_specs),
+                launch_times: Arc::clone(&launch_times),
+                crash_count: 2,
+            }),
+            true,
+        ));
+
+        let req = ContainerLaunchRequest {
+            run_id: "run-recover-1".into(),
+            role: ContainerLaunchRole::Coordinator,
+            node_id: "coord-0".into(),
+            model_id: "Qwen/Qwen2.5-0.5B".into(),
+            workload: "sft".into(),
+            trainer_backend: "native".into(),
+            parallelism_mode: "weighted_diloco".into(),
+            expected_nodes: 2,
+            require_cluster: false,
+            allow_degraded: true,
+            advertise_ip: "127.0.0.1".into(),
+            coordinator_endpoint: None,
+            control_port: 29500,
+            tensor_port: 29510,
+            telemetry_port: 1,
+            host_pid: std::process::id(),
+            token_env_file: state_dir.join("recover.env"),
+            oflo_state_dir: state_dir.clone(),
+            hf_cache_dir: tmp.path().join("hf"),
+            output_dir: out_dir.clone(),
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: HardwareBackend::Cpu,
+            runtime_mode: ContainerRuntimeMode::Native,
+            image_tag: DEFAULT_IMAGE_CPU.into(),
+            training_cluster_src_dir: None,
+            native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig {
+                continuous: true,
+                steps_per_round: 10,
+                max_rounds: 0,
+                max_consecutive_restarts: 5,
+                restart_backoff_base_ms: 80,
+                restart_backoff_max_ms: 320,
+                rollback_eval_tolerance: 0.05,
+                eval_every_rounds: 1,
+                resume_path: None,
+                pause_file: None,
+                stop_file: None,
+                schedule_start: None,
+                schedule_end: None,
+            },
+        };
+
+        orch.start_run_with_hooks(
+            req,
+            generate_cluster_token_hex(),
+            Vec::new(),
+            None,
+            Some(Arc::new(move |_rid: &str, ep: u32| {
+                rewake_clone.lock().unwrap().push(ep);
+            })),
+            None,
+        )
+        .await
+        .expect("start continuous run");
+
+        // Wait until launch #3 (index 2) is running after 2 transient crashes
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if launches.load(Ordering::SeqCst) >= 3
+                && orch.snapshot().state == ContainerTrainState::Running
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        let snap = orch.snapshot();
+        assert_eq!(snap.state, ContainerTrainState::Running);
+        assert_eq!(snap.restart_count, 2);
+        assert_eq!(snap.consecutive_failures, 2);
+        assert!(
+            snap.cluster_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("TRANSIENT_CRASH_1"),
+            "Expected stderr tail from crash #2, got: {:?}",
+            snap.cluster_error
+        );
+        assert_eq!(rewake_epochs.lock().unwrap().as_slice(), &[1, 2]);
+
+        // Verify exponential backoff timing (gap #2 >= gap #1 and >= 120ms for 160ms target)
+        {
+            let times = launch_times.lock().unwrap();
+            assert_eq!(times.len(), 3);
+            let gap1 = times[1].saturating_duration_since(times[0]).as_millis();
+            let gap2 = times[2].saturating_duration_since(times[1]).as_millis();
+            assert!(gap1 >= 60, "expected >=60ms backoff for attempt 1, got {gap1}ms");
+            assert!(
+                gap2 >= 120,
+                "expected >=120ms exponential backoff for attempt 2, got {gap2}ms"
+            );
+        }
+
+        // Verify relaunches explicitly pass --resume targeting checkpoints/latest
+        {
+            let specs = recorded_specs.lock().unwrap();
+            assert_eq!(specs.len(), 3);
+            let expected_resume = out_dir
+                .join("checkpoints")
+                .join("latest")
+                .to_string_lossy()
+                .into_owned();
+            for s in specs.iter() {
+                assert!(s.args.contains(&"--continuous".to_string()));
+                assert!(
+                    s.args
+                        .windows(2)
+                        .any(|w| w[0] == "--resume" && w[1] == expected_resume),
+                    "Expected --resume {expected_resume} in {:?}",
+                    s.args
+                );
+            }
+        }
+
+        // Clean stop tears down child, run-lock.json, and token file cleanly
+        let (stopped, _) = orch.stop_run("test_done").await;
+        assert!(stopped);
+        assert!(!state_dir.join("run-lock.json").exists());
+        assert!(!state_dir.join("recover.env").exists());
+    }
+
+    #[tokio::test]
+    async fn continuous_supervisor_resets_consecutive_failures_after_healthy_round() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct StagedCrashLauncher {
+            launches: Arc<AtomicUsize>,
+        }
+        impl ContainerProcessLauncher for StagedCrashLauncher {
+            fn launch(
+                &self,
+                _spec: &ContainerLaunchSpec,
+                log_file: &Path,
+            ) -> Result<Option<ZeroZombieChildGuard>, String> {
+                let idx = self.launches.fetch_add(1, Ordering::SeqCst);
+                if idx == 2 {
+                    // 3rd launch stays alive long enough for us to report a healthy completed round,
+                    // then crashes to prove consecutive_failures was reset to 0!
+                    spawn_test_script_child("POST_ROUND_CRASH", 1, 500, log_file)
+                } else {
+                    spawn_test_script_child(&format!("CRASH_{idx}"), 1, 0, log_file)
+                }
+            }
+            fn cleanup_container(&self, _name: &str) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let orch = Arc::new(ContainerTrainOrchestrator::new(
+            Arc::new(NoopInferenceDrainHooks),
+            Arc::new(StagedCrashLauncher {
+                launches: Arc::clone(&launches),
+            }),
+            true,
+        ));
+
+        let req = ContainerLaunchRequest {
+            run_id: "run-reset-1".into(),
+            role: ContainerLaunchRole::Coordinator,
+            node_id: "coord-0".into(),
+            model_id: "Qwen/Qwen2.5-0.5B".into(),
+            workload: "sft".into(),
+            trainer_backend: "native".into(),
+            parallelism_mode: "solo".into(),
+            expected_nodes: 1,
+            require_cluster: false,
+            allow_degraded: true,
+            advertise_ip: "127.0.0.1".into(),
+            coordinator_endpoint: None,
+            control_port: 29500,
+            tensor_port: 29510,
+            telemetry_port: 1,
+            host_pid: std::process::id(),
+            token_env_file: state_dir.join("reset.env"),
+            oflo_state_dir: state_dir.clone(),
+            hf_cache_dir: tmp.path().join("hf"),
+            output_dir: tmp.path().join("out"),
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: HardwareBackend::Cpu,
+            runtime_mode: ContainerRuntimeMode::Native,
+            image_tag: DEFAULT_IMAGE_CPU.into(),
+            training_cluster_src_dir: None,
+            native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig {
+                continuous: true,
+                steps_per_round: 10,
+                max_rounds: 0,
+                max_consecutive_restarts: 3, // Would trip on 3rd crash WITHOUT reset!
+                restart_backoff_base_ms: 40,
+                restart_backoff_max_ms: 120,
+                rollback_eval_tolerance: 0.05,
+                eval_every_rounds: 1,
+                resume_path: None,
+                pause_file: None,
+                stop_file: None,
+                schedule_start: None,
+                schedule_end: None,
+            },
+        };
+
+        orch.start_run(req, generate_cluster_token_hex(), Vec::new(), None)
+            .await
+            .expect("start reset test");
+
+        // Wait until launch #3 (index 2) is running after 2 crashes
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if launches.load(Ordering::SeqCst) >= 3
+                && orch.snapshot().state == ContainerTrainState::Running
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        let ep = orch.snapshot().run_epoch;
+        assert_eq!(orch.snapshot().consecutive_failures, 2);
+
+        // Deliver healthy completed round telemetry -> MUST reset consecutive_failures = 0 and loop_health = "healthy"!
+        orch.record_telemetry(
+            ep,
+            ContainerTelemetrySnapshot {
+                run_id: "run-reset-1".into(),
+                state: "running".into(),
+                continuous_enabled: true,
+                round: 1,
+                completed_rounds: 1,
+                loop_health: "healthy".into(),
+                best_eval_loss: Some(1.05),
+                best_adapter_version: Some("round_1".into()),
+                ..ContainerTelemetrySnapshot::default()
+            },
+        )
+        .unwrap();
+        let after_healthy = orch.snapshot();
+        assert_eq!(after_healthy.consecutive_failures, 0);
+        assert_eq!(after_healthy.loop_health, "healthy");
+        assert_eq!(after_healthy.completed_rounds, 1);
+
+        // Now let launch #3 crash after 500ms, followed by launches #4 and #5 -> circuit breaker opens AFTER 3 new consecutive crashes (5 total launches, not 3)!
+        let cb_deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < cb_deadline {
+            if orch.snapshot().state == ContainerTrainState::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let final_snap = orch.snapshot();
+        assert_eq!(final_snap.state, ContainerTrainState::Failed);
+        assert_eq!(final_snap.loop_health, "circuit_open");
+        assert_eq!(final_snap.consecutive_failures, 3);
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            5,
+            "Healthy round reset must allow 3 fresh crashes (5 total launches) before circuit opens"
+        );
+    }
+
+    #[tokio::test]
+    async fn continuous_supervisor_circuit_breaker_trips_and_guarantees_raii_drain_restore() {
+        use std::sync::atomic::AtomicUsize;
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CircuitDrainHooks {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl InferenceDrainHooks for CircuitDrainHooks {
+            fn drain_local(&self) -> BoxFuture<'_, InferenceDrainResult> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push("drain:coordinator".into());
+                    InferenceDrainResult {
+                        node_id: "coord-0".into(),
+                        target_ip: Some("127.0.0.1".into()),
+                        ok: true,
+                        stopped_processes: vec!["ollama.exe".into()],
+                        vram_free_mb_after: Some(16_000),
+                        error: None,
+                    }
+                })
+            }
+            fn drain_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, InferenceDrainResult> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push(format!("drain:{}", t.node_id));
+                    InferenceDrainResult {
+                        node_id: t.node_id,
+                        target_ip: Some(t.peer_ip),
+                        ok: true,
+                        stopped_processes: vec!["rpc-server.exe".into()],
+                        vram_free_mb_after: Some(12_000),
+                        error: None,
+                    }
+                })
+            }
+            fn restore_local(&self) -> BoxFuture<'_, Result<(), String>> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push("restore:coordinator".into());
+                    Ok(())
+                })
+            }
+            fn restore_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, Result<(), String>> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push(format!("restore:{}", t.node_id));
+                    Ok(())
+                })
+            }
+        }
+
+        struct PermanentCrashLauncher {
+            launches: Arc<AtomicUsize>,
+        }
+        impl ContainerProcessLauncher for PermanentCrashLauncher {
+            fn launch(
+                &self,
+                _spec: &ContainerLaunchSpec,
+                log_file: &Path,
+            ) -> Result<Option<ZeroZombieChildGuard>, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                spawn_test_script_child("PERMANENT_CUDA_FATAL_999", 1, 0, log_file)
+            }
+            fn cleanup_container(&self, _name: &str) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let token_file = state_dir.join("cb.env");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let terminal_called = Arc::new(AtomicUsize::new(0));
+        let term_clone = Arc::clone(&terminal_called);
+
+        let orch = Arc::new(ContainerTrainOrchestrator::new(
+            Arc::new(CircuitDrainHooks {
+                events: Arc::clone(&events),
+            }),
+            Arc::new(PermanentCrashLauncher {
+                launches: Arc::clone(&launches),
+            }),
+            true,
+        ));
+
+        let workers = vec![WorkerDrainTarget {
+            node_id: "worker-1".into(),
+            peer_ip: "169.254.42.11".into(),
+            port: 11438,
+            bearer_token: "tok".into(),
+        }];
+        let req = ContainerLaunchRequest {
+            run_id: "run-cb-1".into(),
+            role: ContainerLaunchRole::Coordinator,
+            node_id: "coord-0".into(),
+            model_id: "Qwen/Qwen2.5-7B".into(),
+            workload: "sft".into(),
+            trainer_backend: "native".into(),
+            parallelism_mode: "pipeline_1f1b".into(),
+            expected_nodes: 2,
+            require_cluster: true,
+            allow_degraded: false,
+            advertise_ip: "169.254.42.10".into(),
+            coordinator_endpoint: None,
+            control_port: 29500,
+            tensor_port: 29510,
+            telemetry_port: 1,
+            host_pid: std::process::id(),
+            token_env_file: token_file.clone(),
+            oflo_state_dir: state_dir.clone(),
+            hf_cache_dir: tmp.path().join("hf"),
+            output_dir: tmp.path().join("out"),
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: HardwareBackend::Cuda,
+            runtime_mode: ContainerRuntimeMode::Native,
+            image_tag: DEFAULT_IMAGE_CUDA.into(),
+            training_cluster_src_dir: None,
+            native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig {
+                continuous: true,
+                steps_per_round: 10,
+                max_rounds: 0,
+                max_consecutive_restarts: 3,
+                restart_backoff_base_ms: 40,
+                restart_backoff_max_ms: 160,
+                rollback_eval_tolerance: 0.05,
+                eval_every_rounds: 1,
+                resume_path: None,
+                pause_file: None,
+                stop_file: None,
+                schedule_start: None,
+                schedule_end: None,
+            },
+        };
+
+        orch.start_run_with_hooks(
+            req,
+            generate_cluster_token_hex(),
+            workers,
+            None,
+            None,
+            Some(Arc::new(move |_ep, st, _err| {
+                if st == ContainerTrainState::Failed {
+                    term_clone.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+        )
+        .await
+        .expect("start cb test");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if orch.snapshot().state == ContainerTrainState::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        // Sleep briefly to ensure supervisor stopped retrying completely
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let snap = orch.snapshot();
+        assert_eq!(snap.state, ContainerTrainState::Failed);
+        assert_eq!(snap.loop_health, "circuit_open");
+        assert_eq!(snap.consecutive_failures, 3);
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        assert_eq!(terminal_called.load(Ordering::SeqCst), 1);
+        assert!(snap
+            .cluster_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Circuit breaker OPEN"));
+        assert!(snap
+            .cluster_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("PERMANENT_CUDA_FATAL_999"));
+        assert!(!token_file.exists());
+        assert!(!state_dir.join("run-lock.json").exists());
+
+        // Guaranteed RAII InferenceDrainGuard restore on BOTH Coordinator AND Worker!
+        {
+            let ev = events.lock().unwrap();
+            assert!(ev.iter().any(|e| e == "restore:coordinator"), "events={ev:?}");
+            assert!(ev.iter().any(|e| e == "restore:worker-1"), "events={ev:?}");
+        }
+
+        // training-status.json carries loud circuit_open error
+        let disk: TrainingStatus = serde_json::from_str(
+            &fs::read_to_string(state_dir.join("training-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk.state, "failed");
+        assert_eq!(disk.loop_health, "circuit_open");
+        assert_eq!(disk.consecutive_failures, 3);
+        assert!(disk
+            .cluster_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("PERMANENT_CUDA_FATAL_999"));
+    }
+
+    #[tokio::test]
+    async fn continuous_supervisor_pause_for_query_restores_and_redrains_gpu_cleanly() {
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct PauseDrainHooks {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl InferenceDrainHooks for PauseDrainHooks {
+            fn drain_local(&self) -> BoxFuture<'_, InferenceDrainResult> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push("drain:coordinator".into());
+                    InferenceDrainResult {
+                        node_id: "coord-0".into(),
+                        target_ip: Some("127.0.0.1".into()),
+                        ok: true,
+                        stopped_processes: vec!["llama-server.exe".into()],
+                        vram_free_mb_after: Some(15_900),
+                        error: None,
+                    }
+                })
+            }
+            fn drain_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, InferenceDrainResult> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push(format!("drain:{}", t.node_id));
+                    InferenceDrainResult {
+                        node_id: t.node_id,
+                        target_ip: Some(t.peer_ip),
+                        ok: true,
+                        stopped_processes: vec!["rpc-server.exe".into()],
+                        vram_free_mb_after: Some(11_900),
+                        error: None,
+                    }
+                })
+            }
+            fn restore_local(&self) -> BoxFuture<'_, Result<(), String>> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push("restore:coordinator".into());
+                    Ok(())
+                })
+            }
+            fn restore_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, Result<(), String>> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push(format!("restore:{}", t.node_id));
+                    Ok(())
+                })
+            }
+        }
+
+        struct NoopAliveLauncher;
+        impl ContainerProcessLauncher for NoopAliveLauncher {
+            fn launch(
+                &self,
+                _spec: &ContainerLaunchSpec,
+                _log_file: &Path,
+            ) -> Result<Option<ZeroZombieChildGuard>, String> {
+                Ok(None)
+            }
+            fn cleanup_container(&self, _name: &str) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let pause_path = state_dir.join("pause-for-query.json");
+        let rewake_calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let rewake_cb = Arc::clone(&rewake_calls);
+
+        let orch = Arc::new(ContainerTrainOrchestrator::new(
+            Arc::new(PauseDrainHooks {
+                events: Arc::clone(&events),
+            }),
+            Arc::new(NoopAliveLauncher),
+            true,
+        ));
+        let workers = vec![WorkerDrainTarget {
+            node_id: "worker-1".into(),
+            peer_ip: "169.254.42.11".into(),
+            port: 11438,
+            bearer_token: "tok".into(),
+        }];
+        let req = ContainerLaunchRequest {
+            run_id: "run-pause-1".into(),
+            role: ContainerLaunchRole::Coordinator,
+            node_id: "coord-0".into(),
+            model_id: "Qwen/Qwen2.5-7B".into(),
+            workload: "sft".into(),
+            trainer_backend: "native".into(),
+            parallelism_mode: "weighted_diloco".into(),
+            expected_nodes: 2,
+            require_cluster: true,
+            allow_degraded: false,
+            advertise_ip: "169.254.42.10".into(),
+            coordinator_endpoint: None,
+            control_port: 29500,
+            tensor_port: 29510,
+            telemetry_port: 1,
+            host_pid: std::process::id(),
+            token_env_file: state_dir.join("pause.env"),
+            oflo_state_dir: state_dir.clone(),
+            hf_cache_dir: tmp.path().join("hf"),
+            output_dir: tmp.path().join("out"),
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: HardwareBackend::Cuda,
+            runtime_mode: ContainerRuntimeMode::Native,
+            image_tag: DEFAULT_IMAGE_CUDA.into(),
+            training_cluster_src_dir: None,
+            native_python_exe: None,
+            loop_config: ContainerTrainLaunchConfig::default(),
+        };
+
+        orch.start_run_with_hooks(
+            req,
+            generate_cluster_token_hex(),
+            workers,
+            None,
+            Some(Arc::new(move |_rid: &str, ep: u32| {
+                rewake_cb.lock().unwrap().push(ep);
+            })),
+            None,
+        )
+        .await
+        .expect("start pause test");
+        assert_eq!(orch.snapshot().state, ContainerTrainState::Running);
+
+        // 1. Live Oflo query writes pause-for-query.json -> supervisor pauses & restores GPU!
+        write_atomic(
+            &pause_path,
+            r#"{"reason":"live_user_chat","idleResumeSecs":120}"#,
+        )
+        .unwrap();
+        orch.notify_pause_file_changed();
+
+        let pause_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < pause_deadline {
+            if orch.is_paused() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let paused_snap = orch.snapshot();
+        assert_eq!(paused_snap.state, ContainerTrainState::Paused);
+        assert_eq!(paused_snap.loop_health, "paused");
+        assert_eq!(paused_snap.pause_reason.as_deref(), Some("live_user_chat"));
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(
+                ev.iter().filter(|e| *e == "restore:coordinator").count(),
+                1,
+                "Inference must be restored on coordinator during pause: {ev:?}"
+            );
+            assert_eq!(
+                ev.iter().filter(|e| *e == "restore:worker-1").count(),
+                1,
+                "Inference must be restored on worker during pause: {ev:?}"
+            );
+        }
+        let disk_paused: TrainingStatus = serde_json::from_str(
+            &fs::read_to_string(state_dir.join("training-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk_paused.state, "paused");
+        assert_eq!(disk_paused.loop_health, "paused");
+        assert_eq!(disk_paused.pause_reason.as_deref(), Some("live_user_chat"));
+
+        // 2. Query finishes and clears pause-for-query.json -> re-drains GPU & resumes!
+        fs::remove_file(&pause_path).unwrap();
+        orch.notify_pause_file_changed();
+
+        let resume_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < resume_deadline {
+            if orch.snapshot().state == ContainerTrainState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let resumed_snap = orch.snapshot();
+        assert_eq!(resumed_snap.state, ContainerTrainState::Running);
+        assert_eq!(resumed_snap.loop_health, "healthy");
+        assert!(resumed_snap.pause_reason.is_none());
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(
+                ev.iter().filter(|e| *e == "drain:coordinator").count(),
+                2,
+                "Coordinator must be re-drained on unpause: {ev:?}"
+            );
+            assert_eq!(
+                ev.iter().filter(|e| *e == "drain:worker-1").count(),
+                2,
+                "Worker must be re-drained on unpause: {ev:?}"
+            );
+        }
+        assert_eq!(
+            rewake_calls.lock().unwrap().as_slice(),
+            &[0],
+            "In-place unpause must preserve worker restart_epoch=0 so live paused workers are not killed"
+        );
+
+        let disk_resumed: TrainingStatus = serde_json::from_str(
+            &fs::read_to_string(state_dir.join("training-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk_resumed.state, "running");
+        assert_eq!(disk_resumed.loop_health, "healthy");
+        assert!(disk_resumed.pause_reason.is_none());
+
+        // 3. Final stop restores the re-acquired InferenceDrainGuard cleanly
+        let (stopped, _) = orch.stop_run("test_stop").await;
+        assert!(stopped);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.iter().filter(|e| *e == "restore:coordinator").count(), 2);
+            assert_eq!(ev.iter().filter(|e| *e == "restore:worker-1").count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_loop_telemetry_projects_all_fields_to_training_status_and_cluster_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let loop_sse = serde_json::json!({
+            "timestamp_utc": "2026-12-27T02:15:00Z",
+            "run_id": "run-loop-sse",
+            "state": "running",
+            "parallelism_mode": "pipeline_1f1b",
+            "workload": "dpo",
+            "trainer_backend": "native",
+            "step": 45,
+            "total_steps": 60,
+            "loss": 0.94,
+            "eval_loss": 0.91,
+            "tokens_per_sec": 420.0,
+            "continuous_enabled": true,
+            "round": 3,
+            "completed_rounds": 2,
+            "loop_health": "healthy",
+            "pause_reason": null,
+            "best_eval_loss": 0.89,
+            "best_adapter_version": "round_2",
+            "rollback_count": 1,
+            "consecutive_failures": 0,
+            "consecutive_rejections": 1,
+            "promoted_count": 2,
+            "nodes": [],
+            "host_pid": 9090
+        });
+
+        let app = Router::new().route(
+            "/api/v1/events",
+            get({
+                let payload = loop_sse.to_string();
+                move || {
+                    let p = payload.clone();
+                    async move {
+                        let stream = futures_util::stream::iter(vec![Ok::<Event, Infallible>(
+                            Event::default().id("1").event("status").data(p),
+                        )]);
+                        Sse::new(stream).keep_alive(KeepAlive::default())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let orch = Arc::new(ContainerTrainOrchestrator::new(
+            Arc::new(NoopInferenceDrainHooks),
+            Arc::new(LiveContainerProcessLauncher),
+            false,
+        ));
+        let ep = orch.fsm.lock().unwrap().begin_run("run-loop-sse").unwrap();
+        orch.fsm
+            .lock()
+            .unwrap()
+            .transition(ep, ContainerTrainState::DrainingInference, "d")
+            .unwrap();
+        orch.fsm
+            .lock()
+            .unwrap()
+            .transition(ep, ContainerTrainState::Launching, "l")
+            .unwrap();
+        orch.fsm
+            .lock()
+            .unwrap()
+            .transition(ep, ContainerTrainState::Running, "r")
+            .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let orch_cb = Arc::clone(&orch);
+        let state_dir_cb = state_dir.clone();
+        let sub = spawn_sse_telemetry_subscriber(
+            format!("http://{addr}"),
+            ep,
+            rx,
+            Arc::new(move |epoch, snap| {
+                let _ = orch_cb.record_telemetry(epoch, snap.clone());
+                let _ = write_training_status_from_telemetry(
+                    &state_dir_cb,
+                    &snap,
+                    "Qwen/Qwen2.5-14B",
+                    ContainerRuntimeMode::DockerNat,
+                    9090,
+                );
+            }),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if orch.snapshot().round == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = tx.send(true);
+        sub.abort();
+        srv.abort();
+
+        let orch_snap = orch.snapshot();
+        assert!(orch_snap.continuous_enabled);
+        assert_eq!(orch_snap.round, 3);
+        assert_eq!(orch_snap.completed_rounds, 2);
+        assert_eq!(orch_snap.loop_health, "healthy");
+        assert!(orch_snap.pause_reason.is_none());
+        assert_eq!(orch_snap.best_eval_loss, Some(0.89));
+        assert_eq!(orch_snap.best_adapter_version.as_deref(), Some("round_2"));
+        assert_eq!(orch_snap.rollback_count, 1);
+        assert_eq!(orch_snap.consecutive_failures, 0);
+        assert_eq!(orch_snap.consecutive_rejections, 1);
+
+        let disk_raw = fs::read_to_string(state_dir.join("training-status.json")).unwrap();
+        let disk_val: serde_json::Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_val["continuousEnabled"], true);
+        assert_eq!(disk_val["round"], 3);
+        assert_eq!(disk_val["completedRounds"], 2);
+        assert_eq!(disk_val["loopHealth"], "healthy");
+        assert!(disk_val.get("pauseReason").is_none() || disk_val["pauseReason"].is_null());
+        assert_eq!(disk_val["bestEvalLoss"], 0.89);
+        assert_eq!(disk_val["bestTestingLoss"], 0.89);
+        assert_eq!(disk_val["bestAdapterVersion"], "round_2");
+        assert_eq!(disk_val["rollbackCount"], 1);
+        assert_eq!(disk_val["consecutiveFailures"], 0);
+        assert_eq!(disk_val["consecutiveRejections"], 1);
+        assert_eq!(disk_val["promotedCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn continuous_sse_subscriber_stays_connected_across_transient_error_and_stops_on_circuit_open() {
+        let round1 = serde_json::json!({
+            "timestamp_utc": "2026-12-27T02:20:00Z",
+            "run_id": "run-cont-sse",
+            "state": "running",
+            "continuous_enabled": true,
+            "round": 1,
+            "completed_rounds": 1,
+            "loop_health": "healthy"
+        });
+        // Transient error frame (`event: error` maps to state="failed" without circuit_open!)
+        let transient_err = serde_json::json!({
+            "timestamp_utc": "2026-12-27T02:20:02Z",
+            "run_id": "run-cont-sse",
+            "code": "TRANSIENT_STEP_RETRY",
+            "message": "Simulated Wi-Fi TCP RST; recovering in-process"
+        });
+        let round2_recovered = serde_json::json!({
+            "timestamp_utc": "2026-12-27T02:20:05Z",
+            "run_id": "run-cont-sse",
+            "state": "running",
+            "continuous_enabled": true,
+            "round": 2,
+            "completed_rounds": 2,
+            "loop_health": "healthy",
+            "best_eval_loss": 0.84,
+            "best_adapter_version": "round_2"
+        });
+        let circuit_open = serde_json::json!({
+            "timestamp_utc": "2026-12-27T02:20:10Z",
+            "run_id": "run-cont-sse",
+            "state": "failed",
+            "continuous_enabled": true,
+            "round": 3,
+            "completed_rounds": 2,
+            "loop_health": "circuit_open",
+            "consecutive_failures": 5,
+            "cluster_error": "Circuit breaker open after 5 consecutive failures"
+        });
+
+        let app = Router::new().route(
+            "/api/v1/events",
+            get({
+                let f1 = round1.to_string();
+                let f2 = transient_err.to_string();
+                let f3 = round2_recovered.to_string();
+                let f4 = circuit_open.to_string();
+                move || {
+                    let s1 = f1.clone();
+                    let s2 = f2.clone();
+                    let s3 = f3.clone();
+                    let s4 = f4.clone();
+                    async move {
+                        let stream = futures_util::stream::iter(vec![
+                            Ok::<Event, Infallible>(Event::default().id("1").event("status").data(s1)),
+                            Ok::<Event, Infallible>(Event::default().id("2").event("error").data(s2)),
+                            Ok::<Event, Infallible>(Event::default().id("3").event("status").data(s3)),
+                            Ok::<Event, Infallible>(Event::default().id("4").event("status").data(s4)),
+                        ]);
+                        Sse::new(stream).keep_alive(KeepAlive::default())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let seen: Arc<Mutex<Vec<ContainerTelemetrySnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let (tx, rx) = watch::channel(false);
+        let sub = spawn_sse_telemetry_subscriber_with_options(
+            format!("http://{addr}"),
+            1,
+            rx,
+            Arc::new(move |_ep, snap| {
+                seen_cb.lock().unwrap().push(snap);
+            }),
+            true,
+        );
+
+        let completed_in_time = tokio::time::timeout(Duration::from_secs(3), sub).await;
+        let _ = tx.send(true);
+        srv.abort();
+
+        assert!(
+            completed_in_time.is_ok(),
+            "Continuous SSE subscriber must exit cleanly once circuit_open arrives"
+        );
+        let frames = seen.lock().unwrap();
+        assert_eq!(
+            frames.len(),
+            4,
+            "Must receive round 1, transient error, post-recovery round 2, AND terminal circuit_open without disconnecting early"
+        );
+        assert_eq!(frames[0].round, 1);
+        assert_eq!(frames[1].state, "failed");
+        assert!(frames[1]
+            .cluster_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("TRANSIENT_STEP_RETRY"));
+        assert_eq!(frames[2].round, 2);
+        assert_eq!(frames[2].completed_rounds, 2);
+        assert_eq!(frames[2].best_adapter_version.as_deref(), Some("round_2"));
+        assert_eq!(frames[3].loop_health, "circuit_open");
     }
 }

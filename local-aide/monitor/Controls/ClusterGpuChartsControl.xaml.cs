@@ -292,15 +292,15 @@ public partial class ClusterGpuChartsControl : UserControl
         SingleGpuCanvas.Visibility = Visibility.Collapsed;
         MultiNodeScroller.Visibility = Visibility.Visible;
         NodeCountBadge.Visibility = Visibility.Visible;
-        NodeCountBadgeText.Text = $"{_orderedKeys.Count} PCS";
-        HeaderTitleText.Text = "GPU & VRAM PER PC (REAL-TIME • 2M)";
+        NodeCountBadgeText.Text = $"{_orderedKeys.Count} GPUs";
+        HeaderTitleText.Text = "GPU & VRAM · Per PC";
 
         long pooledUsedMb = _orderedKeys.Sum(k => _seriesByNode.TryGetValue(k, out var st) ? Math.Max(0L, st.VramUsedMb) : 0L);
         long pooledTotalMb = _orderedKeys.Sum(k => _seriesByNode.TryGetValue(k, out var st) ? Math.Max(0L, st.VramTotalMb) : 0L);
         double pooledPct = pooledTotalMb > 0 ? Math.Clamp(pooledUsedMb * 100.0 / pooledTotalMb, 0.0, 100.0) : 0;
         SummaryMetricText.Text = string.Create(
             CultureInfo.InvariantCulture,
-            $"POOLED {pooledUsedMb / 1024.0:0.0}/{pooledTotalMb / 1024.0:0.0} GB ({pooledPct:0}%)");
+            $"Pooled {pooledUsedMb / 1024.0:0.0}/{pooledTotalMb / 1024.0:0.0} GB ({pooledPct:0}%)");
 
         RebuildMultiNodeCardsIfNeeded();
         UpdateCardHeaders();
@@ -344,6 +344,7 @@ public partial class ClusterGpuChartsControl : UserControl
         bool isCompactScroll = _layoutMode == ClusterGpuLayoutMode.ExpandedSideScroll;
         MultiNodeScroller.VerticalScrollBarVisibility = isCompactScroll ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
 
+        var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? FontFamily;
         foreach (string key in _orderedKeys)
         {
             if (!_seriesByNode.TryGetValue(key, out var st)) continue;
@@ -351,14 +352,15 @@ public partial class ClusterGpuChartsControl : UserControl
             var card = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(9, 7, 9, 7),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(12, 10, 12, 10),
                 Margin = new Thickness(4),
-                MinHeight = isCompactScroll ? 104 : 84,
-                Height = isCompactScroll ? 108 : double.NaN
+                MinHeight = isCompactScroll ? 108 : 92,
+                Height = isCompactScroll ? 112 : double.NaN,
+                SnapsToDevicePixels = true
             };
             card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-            card.SetResourceReference(Border.BorderBrushProperty, st.IsLocalMachine ? "SignalLocal" : "BorderHairline");
+            card.SetResourceReference(Border.BorderBrushProperty, "GlassCardBorder");
 
             var grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -367,25 +369,27 @@ public partial class ClusterGpuChartsControl : UserControl
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 2) };
+            var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
             var statText = new TextBlock
             {
-                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
-                FontSize = 9.5,
+                FontFamily = uiFont,
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            statText.SetResourceReference(TextBlock.ForegroundProperty, "AccentPrimary");
+            System.Windows.Documents.Typography.SetNumeralAlignment(statText, FontNumeralAlignment.Tabular);
+            statText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
             DockPanel.SetDock(statText, Dock.Right);
             hdr.Children.Add(statText);
 
             var titleText = new TextBlock
             {
-                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
-                FontSize = 10,
+                FontFamily = uiFont,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0)
+                Margin = new Thickness(0, 0, 8, 0)
             };
             titleText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
             hdr.Children.Add(titleText);
@@ -395,13 +399,13 @@ public partial class ClusterGpuChartsControl : UserControl
 
             var metaText = new TextBlock
             {
-                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
-                FontSize = 8.5,
+                FontFamily = uiFont,
+                FontSize = 10.5,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 0, 2),
+                Margin = new Thickness(0, 0, 0, 5),
                 Visibility = Visibility.Collapsed
             };
-            metaText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            metaText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
             Grid.SetRow(metaText, 1);
             grid.Children.Add(metaText);
 
@@ -409,8 +413,8 @@ public partial class ClusterGpuChartsControl : UserControl
             {
                 Minimum = 0,
                 Maximum = 100,
-                Height = 3,
-                Margin = new Thickness(0, 0, 0, 3),
+                Height = 4,
+                Margin = new Thickness(0, 0, 0, 6),
                 BorderThickness = new Thickness(0)
             };
             vramBar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
@@ -429,22 +433,21 @@ public partial class ClusterGpuChartsControl : UserControl
 
             var errText = new TextBlock
             {
-                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
-                FontSize = 8.5,
+                FontFamily = uiFont,
+                FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap
             };
             errText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
             var errBanner = new Border
             {
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 3, 6, 3),
-                Margin = new Thickness(0, 4, 0, 0),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 6, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = errText
             };
-            errBanner.SetResourceReference(Border.BorderBrushProperty, "SignalDanger");
-            errBanner.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+            errBanner.SetResourceReference(Border.BackgroundProperty, "TintDangerBg");
             Grid.SetRow(errBanner, 4);
             grid.Children.Add(errBanner);
 
@@ -480,16 +483,16 @@ public partial class ClusterGpuChartsControl : UserControl
             if (!_seriesByNode.TryGetValue(key, out var st)) continue;
             string roleTag = st.Role.ToLowerInvariant() switch
             {
-                "server" => "SRV",
-                "node" => "NODE",
-                _ => "HOST"
+                "server" => "Server",
+                "node" => "Node",
+                _ => "Host"
             };
-            titleText.Text = $"{st.MachineName} [{roleTag}]";
-            string baseTip = string.IsNullOrWhiteSpace(st.GpuName) ? st.MachineName : $"{st.MachineName} · {st.GpuName}";
+            titleText.Text = string.IsNullOrWhiteSpace(st.MachineName) ? roleTag : st.MachineName;
+            string baseTip = string.IsNullOrWhiteSpace(st.GpuName) ? $"{st.MachineName} · {roleTag}" : $"{st.MachineName} ({roleTag}) · {st.GpuName}";
             titleText.ToolTip = baseTip;
             statText.Text = string.Create(
                 CultureInfo.InvariantCulture,
-                $"G {st.UtilPct}% · V {st.VramUsedMb / 1024.0:0.0}/{st.VramTotalMb / 1024.0:0.0}G");
+                $"{st.UtilPct}% · {st.VramUsedMb / 1024.0:0.0}/{st.VramTotalMb / 1024.0:0.0} GB");
             vramBar.Value = st.VramPct;
 
             string meta = FormatNodeTelemetryMetaLine(st);
@@ -506,15 +509,14 @@ public partial class ClusterGpuChartsControl : UserControl
 
             bool hasErr = !string.IsNullOrWhiteSpace(st.WorkerError)
                 || string.Equals(st.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
-            card.SetResourceReference(
-                Border.BorderBrushProperty,
-                hasErr ? "SignalDanger" : (st.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+            card.SetResourceReference(Border.BackgroundProperty, hasErr ? "TintDangerBg" : "SurfaceWindow");
+            card.SetResourceReference(Border.BorderBrushProperty, hasErr ? "SignalDanger" : "GlassCardBorder");
             if (hasErr)
             {
                 string conciseErr = !string.IsNullOrWhiteSpace(st.WorkerError)
                     ? st.WorkerError!.Trim()
                     : "Worker reported error phase";
-                errText.Text = $"ERR: {conciseErr}";
+                errText.Text = conciseErr;
                 errText.ToolTip = conciseErr;
                 errBanner.ToolTip = conciseErr;
                 card.ToolTip = $"{baseTip}\nERROR: {conciseErr}";

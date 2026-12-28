@@ -880,6 +880,37 @@ public sealed class AutoUpdateService : IDisposable
                         AddFile(archive, f, $"local-aide/training-staging/{rel}");
                     }
                 }
+
+                // 7c. Containerized multi-PC training cluster package (training-cluster/)
+                string tcDir = Path.Combine(installRoot, "training-cluster");
+                if (!Directory.Exists(tcDir))
+                    tcDir = Path.Combine(installRoot, "dist", "training-cluster");
+                if (Directory.Exists(tcDir))
+                {
+                    foreach (string f in Directory.EnumerateFiles(tcDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(tcDir, f);
+                        var segs = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+                        bool skipTc = segs.Any(s =>
+                            s.Equals(".venv", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("venv", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("__pycache__", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".pytest_cache", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".mypy_cache", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".ruff_cache", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".git", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("tests", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("benchmarks", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("dist", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("build", StringComparison.OrdinalIgnoreCase)
+                            || s.EndsWith(".egg-info", StringComparison.OrdinalIgnoreCase))
+                            || f.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase)
+                            || f.EndsWith(".pyo", StringComparison.OrdinalIgnoreCase);
+                        if (skipTc)
+                            continue;
+                        AddFile(archive, f, $"training-cluster/{rel}");
+                    }
+                }
             }
 
             string sha256 = ComputeFileSha256Safe(outputZipPath);
@@ -1787,6 +1818,20 @@ if ($tsEntry) {{
     }}
 }}
 
+$tcCliEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cli.py' -Recurse -File | Where-Object {{ $_.FullName -match 'training-cluster[\\/]src[\\/]oflo_train[\\/]cli\.py$' }} | Select-Object -First 1
+if ($tcCliEntry) {{
+    $tcSrcRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $tcCliEntry.FullName))
+    $tcTargets = @((Join-Path $primaryRoot 'training-cluster'), (Join-Path $env:USERPROFILE 'local-aide\training-cluster'))
+    foreach ($tcDstDir in $tcTargets) {{
+        if (-not $tcDstDir) {{ continue }}
+        New-Item -ItemType Directory -Path $tcDstDir -Force | Out-Null
+        Get-ChildItem -LiteralPath $tcSrcRoot | Where-Object {{ $_.Name -notin @('.venv','venv','__pycache__','.pytest_cache','.git','dist','build') }} | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tcDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+        Write-ApplyLog ""Synced training-cluster -> $tcDstDir""
+    }}
+}}
+
 # Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports
 # scoped strictly to RFC1918 + RFC3927 link-local subnets across -Profile Any (public internet IPs stay blocked).
 try {{
@@ -1799,6 +1844,8 @@ try {{
         @{{ Name = 'Oflo Cluster Helper Draft (11440)'; Port = 11440; Proto = 'TCP' }},
         @{{ Name = 'Oflo Cluster Slot Guard (11442)'; Port = 11442; Proto = 'TCP' }},
         @{{ Name = 'Oflo Pipeline Rendezvous (29500)'; Port = 29500; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Container Tensor Plane (29510)'; Port = 29510; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Container Telemetry (29520)'; Port = 29520; Proto = 'TCP' }},
         @{{ Name = 'Oflo Cluster RPC Guard (50052)'; Port = 50052; Proto = 'TCP' }}
     )
     foreach ($cRule in $clusterFwRules) {{

@@ -6,10 +6,11 @@ use crate::cluster::container_train::{
     detect_local_hardware, discover_ranked_physical_nics, drain_local_inference_processes,
     generate_cluster_token_hex, normalize_container_parallelism, normalize_trainer_backend,
     normalize_workload, parallelism_mode_to_container_arg, probe_docker_runtime,
-    resolve_native_python_exe, resolve_training_cluster_dir, ContainerLaunchRequest,
-    ContainerLaunchRole, ContainerNodeTelemetryDto, ContainerTelemetrySnapshot,
-    ContainerTrainOrchestrator, LiveInferenceDrainHooks, WorkerDrainTarget, DEFAULT_CONTROL_PORT,
-    DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
+    resolve_effective_hf_cache_dir, resolve_native_python_exe, resolve_training_cluster_dir,
+    ContainerLaunchRequest, ContainerLaunchRole, ContainerNodeTelemetryDto,
+    ContainerTelemetrySnapshot, ContainerTrainLaunchConfig, ContainerTrainOrchestrator,
+    ContainerTrainState, LiveInferenceDrainHooks, TerminalCleanupCallback, WorkerDrainTarget,
+    WorkerRewakeCallback, DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
 };
 use crate::cluster::halda::{
     plan_cluster_training_shards, rebalance_after_node_drop, solve_placement,
@@ -303,6 +304,7 @@ fn build_merged_round_checkpoint_bytes(deltas: &[(String, u64, Vec<u8>)]) -> Vec
 pub struct ZeroZombieChildGuard {
     child: Child,
     pid: u32,
+    exit_status: Option<std::process::ExitStatus>,
     #[cfg(windows)]
     job_handle: isize,
 }
@@ -343,6 +345,7 @@ impl ZeroZombieChildGuard {
                         return Ok(Self {
                             child,
                             pid,
+                            exit_status: None,
                             job_handle: job as isize,
                         });
                     }
@@ -356,6 +359,7 @@ impl ZeroZombieChildGuard {
             Ok(Self {
                 child,
                 pid,
+                exit_status: None,
                 job_handle: 0,
             })
         }
@@ -378,7 +382,11 @@ impl ZeroZombieChildGuard {
             }
             let child = cmd.spawn()?;
             let pid = child.id();
-            Ok(Self { child, pid })
+            Ok(Self {
+                child,
+                pid,
+                exit_status: None,
+            })
         }
     }
 
@@ -386,9 +394,30 @@ impl ZeroZombieChildGuard {
         self.pid
     }
 
+    pub fn try_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        if let Some(st) = self.exit_status {
+            return Some(st);
+        }
+        if let Ok(Some(st)) = self.child.try_wait() {
+            self.exit_status = Some(st);
+            return Some(st);
+        }
+        None
+    }
+
+    pub fn try_exit_code(&mut self) -> Option<Option<i32>> {
+        self.try_exit_status().map(|st| st.code())
+    }
+
     pub fn is_alive(&mut self) -> bool {
+        if self.exit_status.is_some() {
+            return false;
+        }
         match self.child.try_wait() {
-            Ok(Some(_)) => false,
+            Ok(Some(st)) => {
+                self.exit_status = Some(st);
+                false
+            }
             Ok(None) => is_process_alive(self.pid),
             Err(_) => false,
         }
@@ -937,6 +966,10 @@ pub struct ClusterSupervisorState {
     pub last_device_order: Mutex<Vec<String>>,
     pub last_tensor_split: Mutex<Vec<f64>>,
     pub router_push_url: Mutex<String>,
+    router_push_gen: std::sync::atomic::AtomicU64,
+    router_push_last_sent_gen: std::sync::atomic::AtomicU64,
+    router_push_pending: Mutex<Option<(u64, RouterBackendsPushPayload)>>,
+    router_push_lock: tokio::sync::Mutex<()>,
     pub desired_model_digest: Mutex<Option<String>>,
     pub desired_model_tag: Mutex<Option<String>>,
     pub training_capable: bool,
@@ -1037,6 +1070,10 @@ impl ClusterSupervisorState {
             router_push_url: Mutex::new(
                 "http://127.0.0.1:11434/internal/cluster/backends".to_string(),
             ),
+            router_push_gen: std::sync::atomic::AtomicU64::new(0),
+            router_push_last_sent_gen: std::sync::atomic::AtomicU64::new(0),
+            router_push_pending: Mutex::new(None),
+            router_push_lock: tokio::sync::Mutex::new(()),
             desired_model_digest: Mutex::new(desired_digest),
             desired_model_tag: Mutex::new(desired_tag),
             training_capable: true,
@@ -1065,6 +1102,10 @@ impl ClusterSupervisorState {
 
     pub fn attach_worker_control(&self, handle: WorkerControlHandle) {
         *self.worker_control.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    pub fn clear_worker_control(&self) {
+        *self.worker_control.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Arms live containerized training execution (enabling live multi-PC inference drain +
@@ -1200,6 +1241,25 @@ impl ClusterSupervisorState {
             return false;
         }
         let now = Utc::now();
+        let child_exited = guard
+            .worker_child
+            .as_mut()
+            .is_some_and(|child| !child.is_alive());
+        if child_exited {
+            guard.worker_child = None;
+            guard.status.active = false;
+            guard.status.updated_utc = Some(now.to_rfc3339());
+            for p in &mut guard.status.participants {
+                if p.status == "running"
+                    || p.status == "training"
+                    || p.status == "ready"
+                    || p.status == "eval"
+                {
+                    p.status = "stopped".to_string();
+                }
+            }
+            return false;
+        }
         let is_stale = guard
             .status
             .updated_utc
@@ -1236,12 +1296,13 @@ impl ClusterSupervisorState {
 
     pub fn cluster_training_status_snapshot(&self) -> ClusterTrainingStatusSnapshot {
         let _ = self.is_cluster_training_active();
-        let mut snap = self
-            .cluster_training
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
-            .clone();
+        let (mut snap, has_local_worker_child) = {
+            let guard = self
+                .cluster_training
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (guard.status.clone(), guard.worker_child.is_some())
+        };
         let async_tel = self.train_coordinator.async_telemetry_snapshot();
         let guard_snap = self.train_coordinator.monotonic_guard_snapshot();
         if async_tel.accepted_count > 0
@@ -1279,9 +1340,17 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        // Overlay live container training telemetry & loud clusterError / degradedSoloReason
+        // Overlay live container training telemetry & loud clusterError / degradedSoloReason.
+        // Overlay when the container orchestrator is active, when no training is active, or when
+        // the current snapshot belongs to a container run (so completing a container run flips
+        // active -> false immediately while never masking an active non-container run).
         let orch = self.container_orchestrator.snapshot();
-        if orch.run_epoch > 0 {
+        let snap_belongs_to_container = snap.container_engine
+            && !has_local_worker_child
+            && !self.train_coordinator.has_active_round();
+        if orch.run_epoch > 0
+            && (orch.state.is_active() || !snap.active || snap_belongs_to_container)
+        {
             snap.container_engine = true;
             snap.run_id = orch.run_id.clone();
             snap.state = Some(orch.state.as_str().to_string());
@@ -1292,6 +1361,22 @@ impl ClusterSupervisorState {
             snap.runtime_mode = Some(orch.runtime_mode.as_str().to_string());
             snap.telemetry_url = orch.telemetry_url.clone();
             snap.active = orch.state.is_active();
+            snap.continuous_enabled = Some(orch.continuous_enabled);
+            snap.round = Some(orch.round);
+            if orch.round > 0 {
+                snap.current_round = orch.round;
+            }
+            snap.completed_rounds = Some(orch.completed_rounds);
+            if !orch.loop_health.trim().is_empty() {
+                snap.loop_health = Some(orch.loop_health.clone());
+            }
+            snap.pause_reason = orch.pause_reason.clone();
+            snap.best_eval_loss = orch.best_eval_loss;
+            snap.best_adapter_version = orch.best_adapter_version.clone();
+            snap.rollback_count = Some(orch.rollback_count);
+            snap.consecutive_failures = Some(orch.consecutive_failures);
+            snap.consecutive_rejections = Some(orch.consecutive_rejections);
+            snap.restart_count = Some(orch.restart_count);
             if let Some(ref err) = orch.cluster_error {
                 snap.cluster_error = Some(err.clone());
                 snap.last_error = Some(err.clone());
@@ -1300,7 +1385,7 @@ impl ClusterSupervisorState {
                 snap.degraded_solo_reason = Some(deg.clone());
             }
             if let Some(ref tel) = orch.latest_telemetry {
-                if !tel.state.trim().is_empty() {
+                if orch.state.is_active() && !tel.state.trim().is_empty() {
                     snap.state = Some(tel.state.clone());
                 }
                 if !tel.parallelism_mode.trim().is_empty() {
@@ -1317,6 +1402,34 @@ impl ClusterSupervisorState {
                 snap.loss = tel.loss;
                 snap.eval_loss = tel.eval_loss;
                 snap.tokens_per_sec = Some(tel.tokens_per_sec);
+                if tel.continuous_enabled {
+                    snap.continuous_enabled = Some(true);
+                }
+                if tel.round > 0 {
+                    snap.round = Some(tel.round);
+                    snap.current_round = tel.round;
+                }
+                if tel.completed_rounds > 0 {
+                    snap.completed_rounds = Some(tel.completed_rounds);
+                }
+                if !tel.loop_health.trim().is_empty() && snap.loop_health.is_none() {
+                    snap.loop_health = Some(tel.loop_health.clone());
+                }
+                if tel.pause_reason.is_some() && snap.pause_reason.is_none() {
+                    snap.pause_reason = tel.pause_reason.clone();
+                }
+                if tel.best_eval_loss.is_some() {
+                    snap.best_eval_loss = tel.best_eval_loss;
+                }
+                if tel.best_adapter_version.is_some() {
+                    snap.best_adapter_version = tel.best_adapter_version.clone();
+                }
+                if tel.rollback_count > 0 {
+                    snap.rollback_count = Some(snap.rollback_count.unwrap_or(0).max(tel.rollback_count));
+                }
+                if tel.consecutive_rejections > 0 {
+                    snap.consecutive_rejections = Some(tel.consecutive_rejections);
+                }
                 if let Some(ref ce) = tel.cluster_error {
                     if !ce.trim().is_empty() {
                         snap.cluster_error = Some(ce.clone());
@@ -1389,19 +1502,25 @@ impl ClusterSupervisorState {
         &self,
         expected_session_id: Option<&str>,
     ) -> (bool, ClusterTrainingStatusSnapshot) {
-        let cleared = self
-            .train_coordinator
-            .clear_active_session_scoped(expected_session_id);
-        if expected_session_id.is_some_and(|s| !s.trim().is_empty()) && !cleared {
-            let snap = self
-                .cluster_training
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .status
-                .clone();
-            return (false, snap);
-        }
         let had_active_round = self.train_coordinator.has_active_round();
+        let active_sid = self.train_coordinator.active_session_id();
+        let expected_trimmed = expected_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(exp_sid) = expected_trimmed {
+            if active_sid.as_deref().is_some_and(|cur| cur != exp_sid) {
+                let snap = self
+                    .cluster_training
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+                    .clone();
+                return (false, snap);
+            }
+        }
+        let _ = self
+            .train_coordinator
+            .clear_active_session_scoped(expected_trimmed);
         let (was_active_flag, snap) = {
             let mut guard = self
                 .cluster_training
@@ -1541,6 +1660,28 @@ impl ClusterSupervisorState {
         plan.control_port = DEFAULT_CONTROL_PORT;
         plan.tensor_port = DEFAULT_TENSOR_PORT;
         plan.telemetry_port = DEFAULT_TELEMETRY_PORT;
+        plan.continuous = req.continuous.unwrap_or(cfg.cluster.training.continuous);
+        plan.steps_per_round = req
+            .steps_per_round
+            .unwrap_or(cfg.cluster.training.steps_per_round)
+            .max(1);
+        plan.max_rounds = req.max_rounds.unwrap_or(cfg.cluster.training.max_rounds);
+        plan.max_consecutive_restarts = req
+            .max_consecutive_restarts
+            .unwrap_or(cfg.cluster.training.max_consecutive_restarts)
+            .max(1);
+        plan.restart_backoff_base_ms = req
+            .restart_backoff_base_ms
+            .unwrap_or(cfg.cluster.training.restart_backoff_base_ms)
+            .max(50);
+        plan.restart_backoff_max_ms = req
+            .restart_backoff_max_ms
+            .unwrap_or(cfg.cluster.training.restart_backoff_max_ms)
+            .max(plan.restart_backoff_base_ms);
+        plan.rollback_eval_tolerance = req
+            .rollback_eval_tolerance
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(cfg.cluster.training.rollback_eval_tolerance);
         plan
     }
 
@@ -1553,6 +1694,7 @@ impl ClusterSupervisorState {
     /// 4. Subscribes to `:29520/api/v1/events` SSE to bridge live per-device telemetry and loud
     ///    `clusterError` / `degradedSoloReason` into `ClusterSupervisorState`, `clusterErrors`, and
     ///    atomic `training-status.json`.
+    #[allow(clippy::result_large_err)]
     pub async fn start_container_training(
         self: &Arc<Self>,
         req: &ClusterTrainingPlanRequest,
@@ -1583,12 +1725,6 @@ impl ClusterSupervisorState {
             ));
         }
 
-        // Pause local inference orchestrator & cluster worker runtime immediately.
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.notify_orchestrator_training_started();
-        let _ = self.stop_worker_runtime().await;
-
         let cfg = self.config_store.load();
         let hw = detect_local_hardware();
         let force_native = !plan.container_engine;
@@ -1601,6 +1737,12 @@ impl ClusterSupervisorState {
             .first()
             .map(|n| n.ip.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let backup_advertise_ips: Vec<String> = ranked_nics
+            .iter()
+            .skip(1)
+            .map(|n| n.ip.clone())
+            .filter(|ip| ip != &advertise_ip)
+            .collect();
 
         let now = Utc::now();
         let auth_token = self.pairing.get_expected_host_token().unwrap_or_default();
@@ -1654,22 +1796,59 @@ impl ClusterSupervisorState {
             ));
         }
 
+        // Pause local inference orchestrator & cluster worker runtime after validation succeeds.
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.notify_orchestrator_training_started();
+        let _ = self.stop_worker_runtime().await;
+
         let run_id = format!("ct-{}", uuid::Uuid::new_v4().simple());
         let cluster_token = generate_cluster_token_hex();
         let train_dir = self.config_store.resolve_training_dir(Some(&cfg));
         let state_dir = train_dir.join("state");
-        let hf_cache_dir = train_dir.join("hf-cache");
+        let hf_cache_dir = resolve_effective_hf_cache_dir(&train_dir.join("hf-cache"));
         let output_dir = req
             .output_dir
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| train_dir.join("adapters").join(&run_id));
+        let resolved_dataset_path = req
+            .dataset_path
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| {
+                let prepared = train_dir.join("datasets").join("train.jsonl");
+                prepared.is_file().then_some(prepared)
+            });
         let _ = fs::create_dir_all(&state_dir);
         let _ = fs::create_dir_all(&hf_cache_dir);
         let _ = fs::create_dir_all(&output_dir);
         let token_env_file = state_dir.join(format!("oflo-train-{run_id}.env"));
 
         let repo_root = self.config_store.resolve_repo_root();
+        let (schedule_start, schedule_end) = if cfg.training.schedule.enabled {
+            (
+                Some(cfg.training.schedule.start_time_local.clone()),
+                Some(cfg.training.schedule.end_time_local.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        let loop_config = ContainerTrainLaunchConfig {
+            continuous: plan.continuous,
+            steps_per_round: plan.steps_per_round,
+            max_rounds: plan.max_rounds,
+            max_consecutive_restarts: plan.max_consecutive_restarts,
+            restart_backoff_base_ms: plan.restart_backoff_base_ms,
+            restart_backoff_max_ms: plan.restart_backoff_max_ms,
+            rollback_eval_tolerance: plan.rollback_eval_tolerance,
+            eval_every_rounds: 1,
+            resume_path: Some(output_dir.join("checkpoints").join("latest")),
+            pause_file: Some(state_dir.join("pause-for-query.json")),
+            stop_file: Some(state_dir.join("stop-requested.flag")),
+            schedule_start,
+            schedule_end,
+        };
         let launch_req = ContainerLaunchRequest {
             run_id: run_id.clone(),
             role: ContainerLaunchRole::Coordinator,
@@ -1691,7 +1870,7 @@ impl ClusterSupervisorState {
             oflo_state_dir: state_dir,
             hf_cache_dir,
             output_dir,
-            dataset_path: req.dataset_path.as_deref().map(PathBuf::from),
+            dataset_path: resolved_dataset_path,
             reward_plugin: req.reward_plugin.clone(),
             steps: req.total_rounds.map(|r| r.saturating_mul(plan.sync_every_steps.max(1))),
             max_seq_len: None,
@@ -1701,12 +1880,17 @@ impl ClusterSupervisorState {
             image_tag: docker_probe.image_tag.clone(),
             training_cluster_src_dir: resolve_training_cluster_dir(Some(&repo_root)),
             native_python_exe: resolve_native_python_exe(Some(&repo_root)),
+            loop_config,
         };
 
         // Bridge live `:29520` SSE telemetry and loud errors straight into ClusterSupervisorState & lease_registry.
         let sup_weak = Arc::downgrade(self);
-        let telemetry_sink = Arc::new(move |_epoch: u64, snap: ContainerTelemetrySnapshot| {
+        let telemetry_sink = Arc::new(move |epoch: u64, snap: ContainerTelemetrySnapshot| {
             if let Some(sup) = sup_weak.upgrade() {
+                let cur_orch = sup.container_orchestrator.snapshot();
+                if cur_orch.run_epoch != epoch || !cur_orch.state.is_active() {
+                    return;
+                }
                 let ts_now = Utc::now();
                 if let Some(ref ce) = snap.cluster_error {
                     if !ce.trim().is_empty() {
@@ -1739,11 +1923,48 @@ impl ClusterSupervisorState {
                     guard.status.state = Some(snap.state.clone());
                     guard.status.active = matches!(
                         snap.state.to_ascii_lowercase().as_str(),
-                        "starting" | "preflight" | "calibrating" | "running" | "stopping"
+                        "starting"
+                            | "preflight"
+                            | "calibrating"
+                            | "ready"
+                            | "running"
+                            | "syncing"
+                            | "evaluating"
+                            | "exporting"
+                            | "paused"
+                            | "recovering"
+                            | "degraded_solo"
+                            | "stopping"
                     );
                 }
                 if !snap.parallelism_mode.trim().is_empty() {
                     guard.status.parallelism_mode = Some(snap.parallelism_mode.clone());
+                }
+                if snap.continuous_enabled {
+                    guard.status.continuous_enabled = Some(true);
+                }
+                if snap.round > 0 {
+                    guard.status.round = Some(snap.round);
+                    guard.status.current_round = snap.round;
+                }
+                if snap.completed_rounds > 0 {
+                    guard.status.completed_rounds = Some(snap.completed_rounds);
+                }
+                if !snap.loop_health.trim().is_empty() {
+                    guard.status.loop_health = Some(snap.loop_health.clone());
+                }
+                guard.status.pause_reason = snap.pause_reason.clone();
+                if snap.best_eval_loss.is_some() {
+                    guard.status.best_eval_loss = snap.best_eval_loss;
+                }
+                if snap.best_adapter_version.is_some() {
+                    guard.status.best_adapter_version = snap.best_adapter_version.clone();
+                }
+                guard.status.rollback_count = Some(snap.rollback_count);
+                guard.status.consecutive_failures = Some(snap.consecutive_failures);
+                guard.status.consecutive_rejections = Some(snap.consecutive_rejections);
+                if snap.restart_count.is_some() {
+                    guard.status.restart_count = snap.restart_count;
                 }
                 if let Some(ref ce) = snap.cluster_error {
                     if !ce.trim().is_empty() {
@@ -1759,18 +1980,111 @@ impl ClusterSupervisorState {
             }
         });
 
+        // Re-wake paired remote workers whenever the continuous supervisor restarts after a crash
+        // or resumes from a pause-for-query cycle.
+        let sup_rewake = Arc::downgrade(self);
+        let rewake_worker_ids = remote_worker_ids.clone();
+        let rewake_advertise_ip = advertise_ip.clone();
+        let rewake_backup_ips = backup_advertise_ips.clone();
+        let rewake_control_port = plan.control_port;
+        let rewake_tensor_port = plan.tensor_port;
+        let rewake_expected_nodes = expected_nodes.max(2);
+        let rewake_model_id = plan.base_model.clone();
+        let rewake_workload = normalize_workload(&plan.method);
+        let rewake_trainer_backend = plan.trainer_backend.clone();
+        let rewake_parallelism = plan.parallelism_mode.clone();
+        let rewake_cluster_token = cluster_token.clone();
+        let rewake_continuous = plan.continuous;
+        let rewake_steps_per_round = plan.steps_per_round;
+        let rewake_max_rounds = plan.max_rounds;
+        let rewake_max_restarts = plan.max_consecutive_restarts;
+        let rewake_backoff_base = plan.restart_backoff_base_ms;
+        let rewake_backoff_max = plan.restart_backoff_max_ms;
+        let rewake_eval_tol = plan.rollback_eval_tolerance;
+        let worker_rewake_hook: WorkerRewakeCallback = Arc::new(move |rid: &str, restart_epoch: u32| {
+            if rewake_worker_ids.is_empty() {
+                return;
+            }
+            if let Some(sup) = sup_rewake.upgrade() {
+                for wid in &rewake_worker_ids {
+                    let wu = WorkUnitSpec::ContainerTrainWorker {
+                        run_id: rid.to_string(),
+                        coordinator_host: rewake_advertise_ip.clone(),
+                        coordinator_backup_hosts: rewake_backup_ips.clone(),
+                        control_port: rewake_control_port,
+                        tensor_port: rewake_tensor_port,
+                        expected_nodes: rewake_expected_nodes,
+                        model_id: Some(rewake_model_id.clone()),
+                        workload: rewake_workload.clone(),
+                        trainer_backend: rewake_trainer_backend.clone(),
+                        parallelism_mode: rewake_parallelism.clone(),
+                        cluster_token: rewake_cluster_token.clone(),
+                        image_tag: None,
+                        runtime_mode: None,
+                        advertise_ip: None,
+                        drain_inference_before_launch: true,
+                        continuous: rewake_continuous,
+                        steps_per_round: rewake_steps_per_round,
+                        max_rounds: rewake_max_rounds,
+                        max_consecutive_restarts: rewake_max_restarts,
+                        restart_backoff_base_ms: rewake_backoff_base,
+                        restart_backoff_max_ms: rewake_backoff_max,
+                        rollback_eval_tolerance: rewake_eval_tol,
+                        restart_epoch,
+                    };
+                    let _ = sup.lease_registry.assign_work_unit(
+                        wid,
+                        TrainingTier::FullGpu,
+                        InferenceRole::Offline,
+                        Some(rid.to_string()),
+                        wu,
+                    );
+                }
+                sup.wake_remote_workers(
+                    Some(&rewake_worker_ids),
+                    format!("container_train_restart_{restart_epoch}"),
+                );
+            }
+        });
+
+        let sup_term = Arc::downgrade(self);
+        let on_terminal_hook: TerminalCleanupCallback = Arc::new(
+            move |_ep: u64, state: ContainerTrainState, err: Option<String>| {
+                if let Some(sup) = sup_term.upgrade() {
+                    let reason = if state == ContainerTrainState::Failed {
+                        "container_train_circuit_open"
+                    } else {
+                        "container_train_completed"
+                    };
+                    if let Some(ref e) = err {
+                        sup.lease_registry.record_error(
+                            &sup.node_id,
+                            "container_train_terminal_error",
+                            e,
+                            Utc::now(),
+                        );
+                    }
+                    let _ = sup.end_training_session_scoped(reason, None);
+                    sup.notify_orchestrator_training_ended();
+                }
+            },
+        );
+
         let (_spec, _drain_receipt) = match self
             .container_orchestrator
-            .start_run(
+            .start_run_with_hooks(
                 launch_req,
                 cluster_token.clone(),
                 worker_drain_targets,
                 Some(telemetry_sink),
+                Some(worker_rewake_hook),
+                Some(on_terminal_hook),
             )
             .await
         {
             Ok(res) => res,
             Err(err) => {
+                self.notify_orchestrator_training_ended();
                 self.lease_registry.record_error(
                     &self.node_id,
                     "container_train_start_failed",
@@ -1798,9 +2112,11 @@ impl ClusterSupervisorState {
             let wu = WorkUnitSpec::ContainerTrainWorker {
                 run_id: run_id.clone(),
                 coordinator_host: advertise_ip.clone(),
+                coordinator_backup_hosts: backup_advertise_ips.clone(),
                 control_port: plan.control_port,
                 tensor_port: plan.tensor_port,
                 expected_nodes: expected_nodes.max(2),
+                model_id: Some(plan.base_model.clone()),
                 workload: normalize_workload(&plan.method),
                 trainer_backend: plan.trainer_backend.clone(),
                 parallelism_mode: plan.parallelism_mode.clone(),
@@ -1809,6 +2125,14 @@ impl ClusterSupervisorState {
                 runtime_mode: None, // Let each worker auto-match its own GPU vendor & Docker/native runtime!
                 advertise_ip: None,
                 drain_inference_before_launch: true,
+                continuous: plan.continuous,
+                steps_per_round: plan.steps_per_round,
+                max_rounds: plan.max_rounds,
+                max_consecutive_restarts: plan.max_consecutive_restarts,
+                restart_backoff_base_ms: plan.restart_backoff_base_ms,
+                restart_backoff_max_ms: plan.restart_backoff_max_ms,
+                rollback_eval_tolerance: plan.rollback_eval_tolerance,
+                restart_epoch: 0,
             };
             let _ = self.lease_registry.assign_work_unit(
                 wid,
@@ -3473,6 +3797,7 @@ impl ClusterSupervisorState {
             .get_expected_host_token()
             .unwrap_or_default();
 
+        let draft_demoted = self.is_orchestrator_draft_demoted();
         let opts = InferencePoolOptions {
             force_pipeline_pool: cfg.cluster.force_pipeline_pool,
             draft_model_hint: cfg
@@ -3480,7 +3805,7 @@ impl ClusterSupervisorState {
                 .draft_model_path
                 .clone()
                 .or_else(|| cfg.cluster.draft_model_tag.clone()),
-            draft_demoted: false,
+            draft_demoted,
             model_layers,
             is_moe,
             kv_cache_type: Some(effective_kv.to_string()),
@@ -3521,7 +3846,7 @@ impl ClusterSupervisorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = plan.tensor_split.clone();
 
-        if !self.is_cluster_training_active() {
+        if !self.is_cluster_training_active() && !self.is_inference_orchestrator_active() {
             for a in &plan.assignments {
                 if a.node_id != self.node_id {
                     let _ = self.lease_registry.assign_work_unit(
@@ -3535,6 +3860,21 @@ impl ClusterSupervisorState {
             }
         }
         plan.router_payload
+    }
+
+    pub fn is_inference_orchestrator_active(&self) -> bool {
+        self.inference_orchestrator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn is_orchestrator_draft_demoted(&self) -> bool {
+        self.inference_orchestrator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| h.is_draft_demoted())
     }
 
     /// Triggers asynchronous inference orchestration if the live orchestrator actor is attached.
@@ -3664,7 +4004,7 @@ impl ClusterSupervisorState {
                             .draft_model_path
                             .clone()
                             .or_else(|| cfg.cluster.draft_model_tag.clone()),
-                        draft_demoted: false,
+                        draft_demoted: st_collect.is_orchestrator_draft_demoted(),
                         model_layers,
                         is_moe,
                         kv_cache_type: Some(effective_kv.to_string()),
@@ -3769,23 +4109,69 @@ impl ClusterSupervisorState {
         join
     }
 
+    /// Serializes and coalesces router backend pushes using a monotonic generation counter so
+    /// bursty heartbeats or overlapping state transitions never deliver stale payloads out of order.
+    pub async fn flush_coalesced_router_push(&self, payload: RouterBackendsPushPayload) -> bool {
+        let generation = self
+            .router_push_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        {
+            let mut pending = self
+                .router_push_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending
+                .as_ref()
+                .is_none_or(|(prev_gen, _)| generation >= *prev_gen)
+            {
+                *pending = Some((generation, payload));
+            }
+        }
+
+        let _serial = self.router_push_lock.lock().await;
+        let mut last_ok = false;
+        loop {
+            let next = self
+                .router_push_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some((pending_gen, next_payload)) = next else {
+                break;
+            };
+            let last_sent = self
+                .router_push_last_sent_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+            if pending_gen <= last_sent {
+                continue;
+            }
+            let url = self
+                .router_push_url
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if url.trim().is_empty() {
+                self.router_push_last_sent_gen
+                    .store(pending_gen, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+            last_ok = shared_router_push_client()
+                .post(&url)
+                .json(&next_payload)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            self.router_push_last_sent_gen
+                .store(pending_gen, std::sync::atomic::Ordering::Release);
+        }
+        last_ok
+    }
+
     pub async fn push_inference_pool_to_router(&self) -> bool {
         self.notify_inference_reconcile(TransitionReason::LeaseChanged);
         let payload = self.recompute_inference_pool_payload(Utc::now());
-        let url = self
-            .router_push_url
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if url.trim().is_empty() {
-            return false;
-        }
-        shared_router_push_client()
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
+        self.flush_coalesced_router_push(payload).await
     }
 
     pub fn register_engine_bundle_for_relay(self: &Arc<Self>) {
@@ -4572,7 +4958,7 @@ pub async fn start_cluster_daemon(
             .await;
         reaper_task.abort();
         let _ = state.stop_worker_runtime().await;
-        let _ = state.stop_cluster_training();
+        let _ = state.stop_container_training("daemon_shutdown", None).await;
     });
 
     Ok((local_addr, tx, handle))
@@ -4634,11 +5020,10 @@ pub async fn start_cluster_daemon_multi_bind(
     }
 
     let (tx, rx) = oneshot::channel::<()>();
-    let shutdown_notify = Arc::new(Notify::new());
-    let sn_wait = Arc::clone(&shutdown_notify);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _ = rx.await;
-        sn_wait.notify_waiters();
+        let _ = shutdown_tx.send(true);
     });
 
     if cfg_now.cluster.effective_node_mode().is_server() {
@@ -4673,26 +5058,98 @@ pub async fn start_cluster_daemon_multi_bind(
         let app = build_cluster_router(Arc::clone(&state))
             .layer(Extension(meta))
             .into_make_service_with_connect_info::<SocketAddr>();
-        let sn = Arc::clone(&shutdown_notify);
+        let mut sr = shutdown_rx.clone();
         server_handles.push(tokio::spawn(async move {
             let nodelay_listener = listener.tap_io(|stream| {
                 let _ = stream.set_nodelay(true);
             });
             let _ = axum::serve(nodelay_listener, app)
                 .with_graceful_shutdown(async move {
-                    sn.notified().await;
+                    let _ = sr.wait_for(|&v| v).await;
                 })
                 .await;
         }));
     }
+
+    let actual_port = addrs.first().map(|a| a.port()).unwrap_or(port);
+    let enable_nic_hot_bind = actual_port > 0
+        && !bind_ips.iter().any(|ip| ip.is_unspecified())
+        && (bind_ips.len() > 1 || bind_ips.iter().any(|ip| !lan_policy::is_loopback(*ip)));
+
+    let mut initial_bound_ips: std::collections::HashSet<IpAddr> =
+        addrs.iter().map(|a| lan_policy::normalize_ip(a.ip())).collect();
+    let nic_watcher_task = if enable_nic_hot_bind {
+        let watch_state = Arc::clone(&state);
+        let mut watch_sr = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(8));
+            interval.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = watch_sr.wait_for(|&v| v) => break,
+                    _ = interval.tick() => {}
+                }
+                let cfg = watch_state.config_store.load();
+                let ifaces = lan_policy::get_local_cluster_interfaces(
+                    ClusterTransportMode::Auto,
+                    cfg.cluster.preferred_nic_name.as_deref(),
+                );
+                for cif in ifaces {
+                    let ip = IpAddr::V4(cif.iface.address);
+                    if initial_bound_ips.contains(&ip) {
+                        continue;
+                    }
+                    if let Ok(listener) =
+                        tokio::net::TcpListener::bind(SocketAddr::new(ip, actual_port)).await
+                    {
+                        if let Ok(local_addr) = listener.local_addr() {
+                            let meta = build_bound_listener_meta(
+                                local_addr,
+                                cfg.cluster.preferred_nic_name.as_deref(),
+                            );
+                            {
+                                let mut eps = watch_state
+                                    .bound_endpoints
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if !eps.iter().any(|e| e.local_ip == meta.local_ip && e.port == meta.port) {
+                                    eps.push(meta.clone());
+                                }
+                            }
+                            initial_bound_ips.insert(ip);
+                            let app = build_cluster_router(Arc::clone(&watch_state))
+                                .layer(Extension(meta))
+                                .into_make_service_with_connect_info::<SocketAddr>();
+                            let mut child_sr = watch_sr.clone();
+                            tokio::spawn(async move {
+                                let nodelay_listener = listener.tap_io(|stream| {
+                                    let _ = stream.set_nodelay(true);
+                                });
+                                let _ = axum::serve(nodelay_listener, app)
+                                    .with_graceful_shutdown(async move {
+                                        let _ = child_sr.wait_for(|&v| v).await;
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let handle = tokio::spawn(async move {
         for h in server_handles {
             let _ = h.await;
         }
         reaper_task.abort();
+        if let Some(wt) = nic_watcher_task {
+            wt.abort();
+        }
         let _ = state.stop_worker_runtime().await;
-        let _ = state.stop_cluster_training();
+        let _ = state.stop_container_training("daemon_shutdown", None).await;
     });
 
     Ok((addrs, tx, handle))
@@ -4708,7 +5165,6 @@ async fn handle_cluster_profile(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    st.notify_orchestrator_training_started();
     let cfg = st.config_store.load();
     let eff_mode = cfg.cluster.effective_node_mode();
     let mut profile = st
@@ -5933,6 +6389,7 @@ async fn handle_cluster_heartbeat(
     };
 
     st.train_coordinator.notify_topology_change();
+    let orchestrator_active = st.is_inference_orchestrator_active();
     let router_payload = st.recompute_inference_pool_payload(now);
     let desired_mode = *st
         .inference_pool_mode
@@ -5956,17 +6413,12 @@ async fn handle_cluster_heartbeat(
     if should_reconcile {
         st.notify_inference_reconcile(TransitionReason::LeaseChanged);
     }
-    let push_st = Arc::clone(&st);
-    tokio::spawn(async move {
-        let url = push_st
-            .router_push_url
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if !url.trim().is_empty() {
-            let _ = shared_router_push_client().post(&url).json(&router_payload).send().await;
-        }
-    });
+    if !orchestrator_active {
+        let push_st = Arc::clone(&st);
+        tokio::spawn(async move {
+            let _ = push_st.flush_coalesced_router_push(router_payload).await;
+        });
+    }
 
     let updated = st
         .lease_registry
@@ -6238,6 +6690,12 @@ async fn handle_cluster_config_patch(
     if let Some(dpath) = req.draft_model_path {
         cfg.cluster.draft_model_path = if dpath.trim().is_empty() { None } else { Some(dpath) };
     }
+    if let Some(te) = req.training_enabled {
+        cfg.cluster.training.enabled = te;
+    }
+    if let Some(ses) = req.sync_every_steps {
+        cfg.cluster.training.sync_every_steps = ses.clamp(1, 512);
+    }
     if let Some(ce) = req.container_engine {
         cfg.cluster.training.container_engine = ce;
     }
@@ -6254,6 +6712,29 @@ async fn handle_cluster_config_patch(
         cfg.cluster.training.parallelism_mode =
             crate::cluster::models::ParallelismMode::parse_loose(pm);
     }
+    if let Some(cont) = req.continuous {
+        cfg.cluster.training.continuous = cont;
+    }
+    if let Some(spr) = req.steps_per_round {
+        cfg.cluster.training.steps_per_round = spr.max(1);
+    }
+    if let Some(mr) = req.max_rounds {
+        cfg.cluster.training.max_rounds = mr;
+    }
+    if let Some(mcr) = req.max_consecutive_restarts {
+        cfg.cluster.training.max_consecutive_restarts = mcr.max(1);
+    }
+    if let Some(base) = req.restart_backoff_base_ms {
+        cfg.cluster.training.restart_backoff_base_ms = base.max(50);
+    }
+    if let Some(max_b) = req.restart_backoff_max_ms {
+        cfg.cluster.training.restart_backoff_max_ms = max_b.max(cfg.cluster.training.restart_backoff_base_ms);
+    }
+    if let Some(tol) = req.rollback_eval_tolerance {
+        if tol.is_finite() && tol >= 0.0 {
+            cfg.cluster.training.rollback_eval_tolerance = tol;
+        }
+    }
     let _ = st.config_store.save(cfg.clone(), false);
     st.lease_registry.notify_config_updated();
     st.worker_wake_notify.notify_waiters();
@@ -6266,11 +6747,20 @@ async fn handle_cluster_config_patch(
         "forcePipelinePool": cfg.cluster.force_pipeline_pool,
         "leaseTtlSec": cfg.cluster.lease_ttl_sec,
         "modelCacheCapGb": cfg.cluster.model_cache_cap_gb,
+        "trainingEnabled": cfg.cluster.training.enabled,
+        "syncEverySteps": cfg.cluster.training.sync_every_steps,
         "containerEngine": cfg.cluster.training.container_engine,
         "trainerBackend": cfg.cluster.training.trainer_backend,
         "requireCluster": cfg.cluster.training.require_cluster,
         "allowDegradedSolo": cfg.cluster.training.allow_degraded_solo,
         "parallelismMode": cfg.cluster.training.parallelism_mode,
+        "continuous": cfg.cluster.training.continuous,
+        "stepsPerRound": cfg.cluster.training.steps_per_round,
+        "maxRounds": cfg.cluster.training.max_rounds,
+        "maxConsecutiveRestarts": cfg.cluster.training.max_consecutive_restarts,
+        "restartBackoffBaseMs": cfg.cluster.training.restart_backoff_base_ms,
+        "restartBackoffMaxMs": cfg.cluster.training.restart_backoff_max_ms,
+        "rollbackEvalTolerance": cfg.cluster.training.rollback_eval_tolerance,
     }))
     .into_response()
 }
@@ -7715,7 +8205,7 @@ async fn handle_node_update_status(
         std::env::var("OFLO_NODE_APP_VERSION")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "3.0.0".to_string())
+            .unwrap_or_else(|| "5.0.0".to_string())
     };
     let is_node = is_standalone_node_installation(&install_dir, st.config_store.state_dir());
     Json(json!({
@@ -8039,7 +8529,7 @@ async fn handle_node_update_push(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().trim_start_matches('v').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "3.0.0".to_string());
+        .unwrap_or_else(|| "5.0.0".to_string());
     let expected_sha = headers
         .get("x-oflo-update-sha256")
         .and_then(|v| v.to_str().ok())
@@ -8743,7 +9233,6 @@ async fn handle_backend_telemetry(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    st.notify_orchestrator_training_started();
     let cfg = st.config_store.load();
     let training_dir = st.config_store.resolve_training_dir(Some(&cfg));
     let (gpus, ram_total_mb, ram_free_mb) = tokio::task::spawn_blocking(|| {
@@ -8758,11 +9247,18 @@ async fn handle_backend_telemetry(
     let training_lock = st.evaluate_training_lock();
     let cluster_training_active = st.is_cluster_training_active();
     let cluster_training = st.cluster_training_status_snapshot();
-    let training_status_json: Option<Value> = fs::read_to_string(
+    let mut training_status_json: Option<Value> = fs::read_to_string(
         training_dir.join("state").join("training-status.json"),
     )
     .ok()
     .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok());
+    if !cluster_training_active && !training_lock.active_locked {
+        if let Some(Value::Object(ref mut obj)) = training_status_json {
+            obj.insert("active".to_string(), json!(false));
+            obj.insert("clusterTrainingActive".to_string(), json!(false));
+            obj.insert("state".to_string(), json!("idle"));
+        }
+    }
 
     Json(json!({
         "ok": true,
@@ -9139,7 +9635,6 @@ async fn handle_backend_training_supervisor_stop(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    st.notify_orchestrator_training_started();
     let cfg = st.config_store.load();
     let state_dir = st.config_store.resolve_training_dir(Some(&cfg)).join("state");
     let _ = fs::create_dir_all(&state_dir);
@@ -9147,7 +9642,10 @@ async fn handle_backend_training_supervisor_stop(
         state_dir.join("stop-requested.flag"),
         Utc::now().to_rfc3339(),
     );
-    let (was_active, snap) = st.end_training_session("backend_supervisor_stop");
+    let (was_active, snap) = st
+        .stop_container_training("backend_supervisor_stop", None)
+        .await;
+    st.notify_orchestrator_training_ended();
     let cleaned_locks = clean_stale_training_lockfiles(&state_dir).unwrap_or_default();
     Json(json!({
         "ok": true,
@@ -12505,7 +13003,7 @@ mod tests {
         // 2. POST /oflo/node/update/push with empty body -> 400 Bad Request
         let empty_resp = client
             .post(format!("{base}/oflo/node/update/push"))
-            .header("X-Oflo-Update-Version", "3.0.0")
+            .header("X-Oflo-Update-Version", "5.0.0")
             .body(Vec::<u8>::new())
             .send()
             .await
@@ -12515,7 +13013,7 @@ mod tests {
         // 3. POST /oflo/node/update/push with SHA-256 mismatch -> 422 Unprocessable Entity
         let bad_sha_resp = client
             .post(format!("{base}/oflo/node/update/push"))
-            .header("X-Oflo-Update-Version", "3.0.0")
+            .header("X-Oflo-Update-Version", "5.0.0")
             .header("X-Oflo-Update-Sha256", "0".repeat(64))
             .body(b"not-a-valid-zip-payload".to_vec())
             .send()
@@ -12729,12 +13227,51 @@ mod tests {
             WorkUnitSpec::ContainerTrainWorker {
                 drain_inference_before_launch: true,
                 image_tag: None,
+                continuous: true,
                 ..
             }
         ));
 
-        // Verify terminal SSE state flips GET /oflo/cluster/train/status active -> false immediately
+        // Verify continuous loop telemetry projects 1-to-1 into GET /oflo/cluster/train/status
         let cur_epoch = sup.container_orchestrator.snapshot().run_epoch;
+        sup.container_orchestrator
+            .record_telemetry(
+                cur_epoch,
+                ContainerTelemetrySnapshot {
+                    state: "running".into(),
+                    continuous_enabled: true,
+                    round: 3,
+                    completed_rounds: 2,
+                    loop_health: "healthy".into(),
+                    pause_reason: None,
+                    best_eval_loss: Some(0.92),
+                    best_adapter_version: Some("round_2".into()),
+                    rollback_count: 1,
+                    consecutive_failures: 0,
+                    consecutive_rejections: 1,
+                    ..ContainerTelemetrySnapshot::default()
+                },
+            )
+            .unwrap();
+        let mid_run_json: serde_json::Value = client
+            .get(format!("{base}/oflo/cluster/train/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mid_run_json["continuousEnabled"], true);
+        assert_eq!(mid_run_json["round"], 3);
+        assert_eq!(mid_run_json["completedRounds"], 2);
+        assert_eq!(mid_run_json["loopHealth"], "healthy");
+        assert_eq!(mid_run_json["bestEvalLoss"], 0.92);
+        assert_eq!(mid_run_json["bestAdapterVersion"], "round_2");
+        assert_eq!(mid_run_json["rollbackCount"], 1);
+        assert_eq!(mid_run_json["consecutiveFailures"], 0);
+        assert_eq!(mid_run_json["consecutiveRejections"], 1);
+
+        // Verify terminal SSE state flips GET /oflo/cluster/train/status active -> false immediately
         sup.container_orchestrator
             .record_telemetry(
                 cur_epoch,
@@ -12812,6 +13349,112 @@ mod tests {
             assert!(ev.iter().any(|e| e == "restore:local"));
             assert!(ev.iter().any(|e| e == "restore:node-worker-1"));
         }
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn p0_cluster_training_stop_exited_child_telemetry_and_config_patch() {
+        let tmp = TempDir::new().unwrap();
+        let sup = make_test_supervisor(&tmp, None, false);
+
+        // 1. Session-scoped stop MUST stop prewarm/manual training when train_coordinator has no rounds.
+        {
+            let mut guard = sup.cluster_training.lock().unwrap();
+            guard.status.active = true;
+            guard.status.updated_utc = Some(Utc::now().to_rfc3339());
+        }
+        assert!(sup.is_cluster_training_active());
+        let (was_active, snap) = sup.stop_cluster_training_scoped(Some("session-no-round"));
+        assert!(was_active, "session-scoped stop must stop active non-round training");
+        assert!(!snap.active);
+        assert!(!sup.is_cluster_training_active());
+
+        // 2. Exited worker_child MUST immediately clear is_cluster_training_active() without waiting 20 min.
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("true");
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let child = ZeroZombieChildGuard::spawn(cmd).unwrap();
+        {
+            let mut guard = sup.cluster_training.lock().unwrap();
+            guard.status.active = true;
+            guard.status.updated_utc = Some(Utc::now().to_rfc3339());
+            guard.worker_child = Some(child);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !sup.is_cluster_training_active(),
+            "is_cluster_training_active() must return false once worker_child has exited"
+        );
+        assert!(!sup.cluster_training_status_snapshot().active);
+
+        // 3. Stale training-status.json on disk must be reported idle when training is inactive,
+        //    and /oflo/cluster/config must patch trainingEnabled & syncEverySteps.
+        let cfg = sup.config_store.load();
+        let state_dir = sup.config_store.resolve_training_dir(Some(&cfg)).join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("training-status.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "active": true,
+                "clusterTrainingActive": true,
+                "state": "running",
+                "globalStep": 32,
+                "completedRounds": 4,
+                "loopHealth": "healthy"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let telem: serde_json::Value = client
+            .get(format!("{base}/oflo/backend/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(telem["clusterTrainingActive"], false);
+        assert_eq!(telem["trainingStatus"]["active"], false);
+        assert_eq!(telem["trainingStatus"]["clusterTrainingActive"], false);
+        assert_eq!(telem["trainingStatus"]["state"], "idle");
+
+        let cfg_resp: serde_json::Value = client
+            .post(format!("{base}/oflo/cluster/config"))
+            .json(&serde_json::json!({
+                "trainingEnabled": false,
+                "syncEverySteps": 4
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp["ok"], true);
+        assert_eq!(cfg_resp["trainingEnabled"], false);
+        assert_eq!(cfg_resp["syncEverySteps"], 4);
+        let reloaded = sup.config_store.load();
+        assert!(!reloaded.cluster.training.enabled);
+        assert_eq!(reloaded.cluster.training.sync_every_steps, 4);
 
         let _ = tx.send(());
         let _ = handle.await;

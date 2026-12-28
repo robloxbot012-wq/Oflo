@@ -137,8 +137,9 @@ if ($Action -eq 'InstallHelper' -or $Action -eq 'UninstallHelper') {
 if ($Action -eq 'Status') {
     $raw = Read-JsonHashtable -Path $statePath
     $st = if ($raw) { $raw } else { New-DefaultServerModeState -CurrentBootIdUtc $bootId }
-    $kLive = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') -VerifyLive
-    $reconciled = Resolve-ReconciledState -State $st -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive
+    $kLive = Get-KernelLiveCheck -Config $cfg
+    $lockActive = Test-ServerModeLockActive -StateDir $StateDir
+    $reconciled = Resolve-ReconciledState -State $st -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive -HasActiveLock $lockActive
     $reconciled['helperInstalled'] = Get-HelperInstalledFlag
     $reconciled['currentBootIdUtc'] = $bootId
     $reconciled['rebootSafe'] = $true
@@ -197,8 +198,8 @@ $lock = if (-not $simOnly) { Enter-ServerModeLock -StateDir $StateDir } else { $
 try {
     $rawState = Read-JsonHashtable -Path $statePath
     $state = if ($rawState) { $rawState } else { New-DefaultServerModeState -CurrentBootIdUtc $bootId }
-    $kLive = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') -VerifyLive
-    $state = Resolve-ReconciledState -State $state -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive
+    $kLive = Get-KernelLiveCheck -Config $cfg
+    $state = Resolve-ReconciledState -State $state -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive -HasActiveLock $false
 
     if ($Action -eq 'SweepProcesses') {
         $hostAllowed = Test-ServerModeHostAllowed -ComputerName $env:COMPUTERNAME -Config $cfg -ForceHost:$ForceHost
@@ -330,8 +331,8 @@ try {
         exit $(if ($state['phase'] -eq 'Degraded') { 2 } else { 0 })
     }
 
-    $failedModules = @()
-    $allErrors = @()
+    $failedModules = New-Object 'System.Collections.Generic.List[string]'
+    $allErrors = New-Object 'System.Collections.Generic.List[string]'
     $modResults = [ordered]@{}
     $ramFreed = 0.0
     $procsTrimmed = 0
@@ -375,102 +376,197 @@ try {
         if ($ConfigPath) { $commonArgs['ConfigPath'] = $ConfigPath }
         if ($simOnly) { $commonArgs['DryRun'] = $true }
 
-        # 1. RAM & Startup Bloat Optimizer (tier-aware; Low keeps startup apps & desktop intact)
+        $succeededModules = New-Object 'System.Collections.Generic.List[string]'
+        $rolledBackModules = New-Object 'System.Collections.Generic.List[string]'
+        $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
         $stoppedSvcs = @()
-        if (-not $SkipRamCleanup) {
-            $ramArgs = @{} + $commonArgs + @{ CloseRunningBloat = $true; Level = $resolvedLevel }
-            if ([bool]$levelPlan['disableStartupBloat']) { $ramArgs['DisableStartupBloat'] = $true }
-            if ([bool]$levelPlan['allowWslShutdown']) { $ramArgs['IncludeWslShutdown'] = $true }
-            if (-not $NoTask -and $resolvedLevel -in @('Medium', 'Aggressive')) { $ramArgs['RegisterTask'] = $true }
-            $r = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @ramArgs
-            $modResults['ram'] = $r
-            $ramFreed = [double]$r['freedRamMb']
-            $procsTrimmed = if ($r.Contains('trimmedProcessCount')) { [int]$r['trimmedProcessCount'] } elseif ($r.Contains('processesTrimmedCount')) { [int]$r['processesTrimmedCount'] } elseif ($r.Contains('processesStopped')) { [int]$r['processesStopped'] } else { 0 }
-            $tasksDis = [int]$r['tasksDisabled']
-            if ($r['status'] -eq 'Failed') { $failedModules += 'ram'; $allErrors += @($r['errors']) }
-        }
-
-        # 2. Power Plan, PCIe ASPM, (Medium/Aggressive: CPU Unparking, Win32PrioritySeparation & Inference Priority)
-        if (-not $SkipPowerTune) {
-            $pArgs = @{} + $commonArgs + @{ Apply = $true; BoostInferencePriority = $true; Level = $resolvedLevel }
-            $r = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @pArgs
-            $modResults['power'] = $r
-            if ($r['status'] -eq 'Failed') { $failedModules += 'power'; $allErrors += @($r['errors']) }
-        }
-
-        # 3. Runtime-only Windows & Vendor Services Tuner (NEVER sets StartupType=Disabled / Start=4)
-        $sArgs = @{} + $commonArgs + @{ Apply = $true; Level = $resolvedLevel }
-        $r = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @sArgs
-        $modResults['services'] = $r
-        $svcsMod = if ($r.Contains('stoppedServiceCount')) { [int]$r['stoppedServiceCount'] } else { [int]$r['changes'] }
-        if ($r.Contains('stoppedServices')) { $stoppedSvcs = @($r['stoppedServices']) }
-        if ($r['status'] -eq 'Failed') { $failedModules += 'services'; $allErrors += @($r['errors']) }
-
-        # 4. Windows Defender Targeted AI Exclusions (Real-Time Protection stays ON)
-        $dArgs = @{} + $commonArgs + @{ Apply = $true }
-        $r = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @dArgs
-        $modResults['defender'] = $r
-        $defAdded = [int]$r['changes']
-        if ($r['status'] -eq 'Failed') { $failedModules += 'defender'; $allErrors += @($r['errors']) }
-
-        # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 11440/TCP, 50052/TCP on Private profile only)
-        if (-not $SkipFirewall) {
-            $fArgs = @{} + $commonArgs
-            if ($FirewallPorts -and $FirewallPorts.Count -gt 0) { $fArgs['Ports'] = $FirewallPorts }
-            $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @fArgs
-            $modResults['firewall'] = $r
-            if ($r['status'] -eq 'Failed') { $failedModules += 'firewall'; $allErrors += @($r['errors']) }
-        }
-
-        # 6. Cluster Appliance Aggressive VRAM/RAM Background Process Sweeper (allowlist-protected)
         $clusterSweep = $null
-        if ($isClusterAppliance) {
-            $clusterSweep = Invoke-ClusterApplianceProcessSweep -Config $cfg -DryRun:$simOnly
-            $modResults['clusterApplianceSweep'] = $clusterSweep
-            if ($simOnly) {
-                if (-not $Json) {
-                    Write-Host "[DryRun][ClusterAppliance] Sweep preview: $($clusterSweep['wouldKillCount']) process(es) would be stopped, est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (RAM $($clusterSweep['estimatedRamReclaimMb']) MB + VRAM $($clusterSweep['estimatedVramReclaimMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Cyan
-                    foreach ($wk in @($clusterSweep['wouldKill'])) {
-                        Write-Host "  [DryRun] Would sweep: $($wk['name']) (PID $($wk['pid']), RAM $($wk['ramMb']) MB, VRAM $($wk['vramMb']) MB)" -ForegroundColor DarkCyan
-                    }
-                }
-            } else {
-                $procsTrimmed += [int]$clusterSweep['killedCount']
-                if (-not $Json) {
-                    Write-Host "[ClusterAppliance] Swept $($clusterSweep['killedCount']) process(es), est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (actual RAM delta $($clusterSweep['actualRamReclaimedMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Green
+        $currentModule = 'init'
+
+        try {
+            # 1. RAM & Startup Bloat Optimizer (tier-aware; Low keeps startup apps & desktop intact)
+            if (-not $SkipRamCleanup) {
+                $currentModule = 'ram'
+                $ramArgs = @{} + $commonArgs + @{ CloseRunningBloat = $true; Level = $resolvedLevel }
+                if ([bool]$levelPlan['disableStartupBloat']) { $ramArgs['DisableStartupBloat'] = $true }
+                if ([bool]$levelPlan['allowWslShutdown']) { $ramArgs['IncludeWslShutdown'] = $true }
+                if (-not $NoTask -and $resolvedLevel -in @('Medium', 'Aggressive')) { $ramArgs['RegisterTask'] = $true }
+                $r = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @ramArgs
+                $modResults['ram'] = $r
+                $ramFreed = [double]$r['freedRamMb']
+                $procsTrimmed = if ($r.Contains('trimmedProcessCount')) { [int]$r['trimmedProcessCount'] } elseif ($r.Contains('processesTrimmedCount')) { [int]$r['processesTrimmedCount'] } elseif ($r.Contains('processesStopped')) { [int]$r['processesStopped'] } else { 0 }
+                $tasksDis = [int]$r['tasksDisabled']
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('ram')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
+                    $succeededModules.Add('ram')
                 }
             }
-            if ($clusterSweep['status'] -eq 'Failed') {
-                $failedModules += 'clusterApplianceSweep'
-                $allErrors += @($clusterSweep['errors'])
+
+            # 2. Power Plan, PCIe ASPM, (Medium/Aggressive: CPU Unparking, Win32PrioritySeparation & Inference Priority)
+            if (-not $SkipPowerTune -and ($simOnly -or $failedModules.Count -eq 0)) {
+                $currentModule = 'power'
+                $pArgs = @{} + $commonArgs + @{ Apply = $true; BoostInferencePriority = $true; Level = $resolvedLevel }
+                $r = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @pArgs
+                $modResults['power'] = $r
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('power')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
+                    $succeededModules.Add('power')
+                }
+            }
+
+            # 3. Runtime-only Windows & Vendor Services Tuner (NEVER sets StartupType=Disabled / Start=4)
+            if ($simOnly -or $failedModules.Count -eq 0) {
+                $currentModule = 'services'
+                $sArgs = @{} + $commonArgs + @{ Apply = $true; Level = $resolvedLevel }
+                $r = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @sArgs
+                $modResults['services'] = $r
+                $svcsMod = if ($r.Contains('stoppedServiceCount')) { [int]$r['stoppedServiceCount'] } else { [int]$r['changes'] }
+                if ($r.Contains('stoppedServices')) { $stoppedSvcs = @($r['stoppedServices']) }
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('services')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
+                    $succeededModules.Add('services')
+                }
+            }
+
+            # 4. Windows Defender Targeted AI Exclusions (Real-Time Protection stays ON)
+            if ($simOnly -or $failedModules.Count -eq 0) {
+                $currentModule = 'defender'
+                $dArgs = @{} + $commonArgs + @{ Apply = $true }
+                $r = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @dArgs
+                $modResults['defender'] = $r
+                $defAdded = [int]$r['changes']
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('defender')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
+                    $succeededModules.Add('defender')
+                }
+            }
+
+            # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 11440/TCP, 50052/TCP on Private profile only)
+            if (-not $SkipFirewall -and ($simOnly -or $failedModules.Count -eq 0)) {
+                $currentModule = 'firewall'
+                $fArgs = @{} + $commonArgs
+                if ($FirewallPorts -and $FirewallPorts.Count -gt 0) { $fArgs['Ports'] = $FirewallPorts }
+                $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @fArgs
+                $modResults['firewall'] = $r
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('firewall')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
+                    $succeededModules.Add('firewall')
+                }
+            }
+
+            # 6. Cluster Appliance Aggressive VRAM/RAM Background Process Sweeper (allowlist-protected)
+            if ($isClusterAppliance -and ($simOnly -or $failedModules.Count -eq 0)) {
+                $currentModule = 'clusterApplianceSweep'
+                $clusterSweep = Invoke-ClusterApplianceProcessSweep -Config $cfg -DryRun:$simOnly
+                $modResults['clusterApplianceSweep'] = $clusterSweep
+                if ($simOnly) {
+                    if (-not $Json) {
+                        Write-Host "[DryRun][ClusterAppliance] Sweep preview: $($clusterSweep['wouldKillCount']) process(es) would be stopped, est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (RAM $($clusterSweep['estimatedRamReclaimMb']) MB + VRAM $($clusterSweep['estimatedVramReclaimMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Cyan
+                        foreach ($wk in @($clusterSweep['wouldKill'])) {
+                            Write-Host "  [DryRun] Would sweep: $($wk['name']) (PID $($wk['pid']), RAM $($wk['ramMb']) MB, VRAM $($wk['vramMb']) MB)" -ForegroundColor DarkCyan
+                        }
+                    }
+                } else {
+                    $procsTrimmed += [int]$clusterSweep['killedCount']
+                    if (-not $Json) {
+                        Write-Host "[ClusterAppliance] Swept $($clusterSweep['killedCount']) process(es), est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (actual RAM delta $($clusterSweep['actualRamReclaimedMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Green
+                    }
+                }
+                if ($clusterSweep['status'] -eq 'Failed') {
+                    $failedModules.Add('clusterApplianceSweep')
+                    foreach ($e in @($clusterSweep['errors'])) { $allErrors.Add([string]$e) }
+                }
+            }
+        } catch {
+            if (-not $failedModules.Contains($currentModule)) { $failedModules.Add($currentModule) }
+            $allErrors.Add("Unhandled exception during Apply module '$currentModule': $_")
+        }
+
+        # Idempotent reverse-order transactional rollback for succeeded mutating modules on mid-apply failure (non-DryRun)
+        $rollbackExecuted = $false
+        if (-not $simOnly -and $failedModules.Count -gt 0 -and $succeededModules.Count -gt 0) {
+            $rollbackExecuted = $true
+            for ($rbIdx = $succeededModules.Count - 1; $rbIdx -ge 0; $rbIdx--) {
+                $rbMod = $succeededModules[$rbIdx]
+                try {
+                    $rbRes = $null
+                    switch ($rbMod) {
+                        'firewall' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @commonArgs -Remove
+                        }
+                        'defender' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @commonArgs -Restore
+                        }
+                        'services' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @commonArgs -Restore
+                        }
+                        'power' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @commonArgs -Restore
+                        }
+                        'ram' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @commonArgs -Restore
+                        }
+                    }
+                    if ($null -ne $rbRes -and $rbRes['status'] -eq 'Failed') {
+                        foreach ($re in @($rbRes['errors'])) { $rollbackErrors.Add("Rollback '$rbMod' failed: $re") }
+                    } else {
+                        $rolledBackModules.Add($rbMod)
+                    }
+                } catch {
+                    $rollbackErrors.Add("Rollback '$rbMod' threw: $_")
+                }
+            }
+            foreach ($re in $rollbackErrors) { $allErrors.Add($re) }
+            if ($rollbackErrors.Count -eq 0) {
+                $stoppedSvcs = @()
+                $svcsMod = 0
             }
         }
 
         # Reboot-safety invariant: never alter hypervisor launch type or mutate boot/kernel registry.
-        $nextPhase = if ($failedModules.Count -gt 0) {
-            'Degraded'
-        } else {
+        $applySucceeded = ($failedModules.Count -eq 0)
+        $nextPhase = if ($applySucceeded) {
             switch ($resolvedLevel) {
                 'Low'        { 'ServerModeLow' }
                 'Medium'     { 'ServerModeMedium' }
                 'Aggressive' { 'ServerModeAggressive' }
             }
+        } elseif ($rollbackExecuted -and $rollbackErrors.Count -eq 0) {
+            'NormalDesktop'
+        } else {
+            'Degraded'
         }
+        $effectiveEnabled = $applySucceeded
+        $effectiveActiveLevel = if ($applySucceeded) { $activeLevelName } else { 'desktop' }
 
         $metricsAfter = Get-SystemMetricsSnapshot
-        $opMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount $procsTrimmed -ServicesSuspendedCount $svcsMod -ActiveLevel $activeLevelName
+        $opMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount $procsTrimmed -ServicesSuspendedCount $svcsMod -ActiveLevel $effectiveActiveLevel
         $reportedRamReclaimed = [double]$opMetrics['ramReclaimedMb']
         if ($ramFreed -eq 0.0 -and $reportedRamReclaimed -ne 0.0) { $ramFreed = $reportedRamReclaimed }
+
+        $failedArr = @($failedModules.ToArray())
+        $allErrorsArr = @($allErrors.ToArray())
+        $rolledBackArr = @($rolledBackModules.ToArray())
 
         $newState = [ordered]@{
             schemaVersion          = 2
             phase                  = $nextPhase
-            enabled                = $true
-            activeLevel            = $activeLevelName
-            clusterAppliance       = $isClusterAppliance
+            enabled                = $effectiveEnabled
+            activeLevel            = $effectiveActiveLevel
+            clusterAppliance       = ($applySucceeded -and $isClusterAppliance)
             clusterSweep           = $clusterSweep
             rebootSafe             = $true
-            activeProfile          = $Profile
+            activeProfile          = if ($applySucceeded) { $Profile } else { $null }
             bootTierApplied        = $false
             rebootPending          = $false
             rebootReasons          = @()
@@ -483,7 +579,8 @@ try {
             lastUpdatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             machineName            = $env:COMPUTERNAME
             helperInstalled        = Get-HelperInstalledFlag
-            failedModules          = $failedModules
+            failedModules          = $failedArr
+            rolledBackModules      = $rolledBackArr
             moduleResults          = $modResults
             reclaimed              = $opMetrics
             metrics                = $opMetrics
@@ -504,7 +601,7 @@ try {
             servicesSuspendedCount = $opMetrics['servicesSuspendedCount']
             activePowerPlan        = $opMetrics['activePowerPlan']
             summary                = [ordered]@{
-                activeLevel             = $activeLevelName
+                activeLevel             = $effectiveActiveLevel
                 rebootSafe              = $true
                 ramFreedMb              = $ramFreed
                 beforeRamUsedMb         = $opMetrics['beforeRamUsedMb']
@@ -533,7 +630,7 @@ try {
             Write-AtomicJson -Path $statePath -Object $newState
         }
 
-        $exitCode = if ($failedModules.Count -gt 0) { 1 } else { 0 }
+        $exitCode = if ($failedArr.Count -gt 0) { 1 } else { 0 }
         $sweepNote = if ($null -ne $clusterSweep) {
             if ($simOnly) {
                 " [ClusterAppliance DryRun: $($clusterSweep['wouldKillCount']) would-kill, est. $($clusterSweep['estimatedReclaimedMb']) MB reclaim]"
@@ -545,8 +642,10 @@ try {
         }
         $msg = if ($simOnly) {
             "[DryRun] Previewed reboot-safe Apply (Level=$resolvedLevel, ClusterAppliance=$isClusterAppliance) -> $nextPhase$sweepNote"
-        } elseif ($failedModules.Count -gt 0) {
-            "Applied $resolvedLevel with module errors: $($failedModules -join ', ')."
+        } elseif ($failedArr.Count -gt 0 -and $rollbackExecuted) {
+            "Apply $resolvedLevel failed on ($($failedArr -join ', ')); rolled back ($($rolledBackArr -join ', ')) -> $nextPhase."
+        } elseif ($failedArr.Count -gt 0) {
+            "Applied $resolvedLevel with module errors: $($failedArr -join ', ')."
         } else {
             "Applied $resolvedLevel cleanly (reboot-safe, reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod runtime-stopped services, $defAdded Defender exclusions).$sweepNote"
         }
@@ -556,7 +655,7 @@ try {
             operationId            = $opId
             action                 = 'Apply'
             level                  = $resolvedLevel
-            activeLevel            = $activeLevelName
+            activeLevel            = $effectiveActiveLevel
             clusterAppliance       = $isClusterAppliance
             clusterSweep           = $clusterSweep
             rebootSafe             = $true
@@ -568,6 +667,7 @@ try {
             phaseAfter             = $nextPhase
             rebootPending          = $false
             stoppedServices        = $stoppedSvcs
+            rolledBackModules      = $rolledBackArr
             reclaimed              = $opMetrics
             metrics                = $opMetrics
             beforeRamUsedMb        = $opMetrics['beforeRamUsedMb']
@@ -587,7 +687,7 @@ try {
             servicesSuspendedCount = $opMetrics['servicesSuspendedCount']
             activePowerPlan        = $opMetrics['activePowerPlan']
             summary                = $msg
-            errors                 = $allErrors
+            errors                 = $allErrorsArr
         })
         exit $exitCode
     }
@@ -611,54 +711,83 @@ try {
         $sameBootPending = ($state['phase'] -eq 'ServerModeDedicatedAI_RebootPending') -and ([string]$state['appliedAtBootUtc'] -eq $bootId)
         $shouldRevertBootTier = [bool]($RevertBootTier -or $sameBootPending)
 
-        # 1. Restore startup entries, quarantined stubs, tasks, disable RamGuard
-        $ramArgs = @{} + $commonArgs + @{ Restore = $true }
-        if ($Scope -eq 'StartupOnly') { $ramArgs['StartupOnly'] = $true }
-        $r = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @ramArgs
-        $modResults['ram'] = $r
-        if ($r['status'] -eq 'Failed') { $failedModules += 'ram'; $allErrors += @($r['errors']) }
-
         $bootRevertedChanges = $false
         $rebootReasons = @()
-        if ($Scope -eq 'All') {
-            # 2. Restore Power Plan & Win32PrioritySeparation
-            $r = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @commonArgs -Restore
-            $modResults['power'] = $r
-            if ($r['status'] -eq 'Failed') { $failedModules += 'power'; $allErrors += @($r['errors']) }
-
-            # 3. Restore Services
-            $r = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @commonArgs -Restore
-            $modResults['services'] = $r
-            if ($r['status'] -eq 'Failed') { $failedModules += 'services'; $allErrors += @($r['errors']) }
-
-            # 4. Restore Defender Exclusions (only those added by Server Mode)
-            $r = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @commonArgs -Restore
-            $modResults['defender'] = $r
-            if ($r['status'] -eq 'Failed') { $failedModules += 'defender'; $allErrors += @($r['errors']) }
-
-            # 5. Restore Firewall Rules (remove rules added by Server Mode)
-            if (-not $SkipFirewall) {
-                $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @commonArgs -Remove
-                $modResults['firewall'] = $r
-                if ($r['status'] -eq 'Failed') { $failedModules += 'firewall'; $allErrors += @($r['errors']) }
+        $currentRestoreModule = 'ram'
+        try {
+            # 1. Restore startup entries, quarantined stubs, tasks, disable RamGuard
+            $currentRestoreModule = 'ram'
+            $ramArgs = @{} + $commonArgs + @{ Restore = $true }
+            if ($Scope -eq 'StartupOnly') { $ramArgs['StartupOnly'] = $true }
+            $r = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @ramArgs
+            $modResults['ram'] = $r
+            if ($r['status'] -eq 'Failed') {
+                $failedModules.Add('ram')
+                foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
             }
 
-            # 6. Optional Boot-Tier Kernel/Memory Restore
-            if ($shouldRevertBootTier) {
-                $r = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') @commonArgs -Restore
-                $modResults['kernelMemory'] = $r
+            if ($Scope -eq 'All') {
+                # 2. Restore Power Plan & Win32PrioritySeparation
+                $currentRestoreModule = 'power'
+                $r = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @commonArgs -Restore
+                $modResults['power'] = $r
                 if ($r['status'] -eq 'Failed') {
-                    $failedModules += 'kernelMemory'
-                    $allErrors += @($r['errors'])
-                } elseif ([int]$r['changes'] -gt 0) {
-                    $bootRevertedChanges = $true
-                    $rebootReasons = @($r['rebootReasons'])
+                    $failedModules.Add('power')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                }
+
+                # 3. Restore Services
+                $currentRestoreModule = 'services'
+                $r = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @commonArgs -Restore
+                $modResults['services'] = $r
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('services')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                }
+
+                # 4. Restore Defender Exclusions (only those added by Server Mode)
+                $currentRestoreModule = 'defender'
+                $r = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @commonArgs -Restore
+                $modResults['defender'] = $r
+                if ($r['status'] -eq 'Failed') {
+                    $failedModules.Add('defender')
+                    foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                }
+
+                # 5. Restore Firewall Rules (remove rules added by Server Mode)
+                if (-not $SkipFirewall) {
+                    $currentRestoreModule = 'firewall'
+                    $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @commonArgs -Remove
+                    $modResults['firewall'] = $r
+                    if ($r['status'] -eq 'Failed') {
+                        $failedModules.Add('firewall')
+                        foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                    }
+                }
+
+                # 6. Optional Boot-Tier Kernel/Memory Restore
+                if ($shouldRevertBootTier) {
+                    $currentRestoreModule = 'kernelMemory'
+                    $r = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') @commonArgs -Restore
+                    $modResults['kernelMemory'] = $r
+                    if ($r['status'] -eq 'Failed') {
+                        $failedModules.Add('kernelMemory')
+                        foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
+                    } elseif ([int]$r['changes'] -gt 0) {
+                        $bootRevertedChanges = $true
+                        $rebootReasons = @($r['rebootReasons'])
+                    }
                 }
             }
+        } catch {
+            if (-not $failedModules.Contains($currentRestoreModule)) { $failedModules.Add($currentRestoreModule) }
+            $allErrors.Add("Unhandled exception during Restore module '$currentRestoreModule': $_")
         }
 
+        $failedArr = @($failedModules.ToArray())
+        $allErrorsArr = @($allErrors.ToArray())
         $needsRebootAfterRestore = ($bootRevertedChanges -and -not $sameBootPending)
-        $nextPhase = if ($failedModules.Count -gt 0) {
+        $nextPhase = if ($failedArr.Count -gt 0) {
             'Degraded'
         } elseif ($needsRebootAfterRestore) {
             'NormalDesktop_RebootPending'
@@ -666,7 +795,7 @@ try {
             'NormalDesktop'
         }
 
-        $bootTierStillActive = if ($shouldRevertBootTier -and $failedModules -notcontains 'kernelMemory') {
+        $bootTierStillActive = if ($shouldRevertBootTier -and (-not $failedModules.Contains('kernelMemory'))) {
             $needsRebootAfterRestore
         } else {
             [bool]$state['bootTierApplied']
@@ -695,7 +824,7 @@ try {
             lastUpdatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             machineName            = $env:COMPUTERNAME
             helperInstalled        = Get-HelperInstalledFlag
-            failedModules          = $failedModules
+            failedModules          = $failedArr
             moduleResults          = $modResults
             reclaimed              = $restoreMetrics
             metrics                = $restoreMetrics
@@ -745,13 +874,13 @@ try {
             Write-AtomicJson -Path $statePath -Object $newState
         }
 
-        $exitCode = if ($failedModules.Count -gt 0) { 1 } else { 0 }
+        $exitCode = if ($failedArr.Count -gt 0) { 1 } else { 0 }
         $msg = if ($simOnly) {
             "[DryRun] Previewed Restore (Scope=$Scope, RevertBootTier=$shouldRevertBootTier) -> $nextPhase"
         } elseif ($needsRebootAfterRestore) {
             "Live settings restored; 1 reboot required to finalize kernel/memory baseline restore ($($rebootReasons -join ', '))."
-        } elseif ($failedModules.Count -gt 0) {
-            "Restore finished with errors: $($failedModules -join ', ')."
+        } elseif ($failedArr.Count -gt 0) {
+            "Restore finished with errors: $($failedArr -join ', ')."
         } else {
             "Normal desktop mode restored cleanly from baseline snapshot (PowerPlan=$($restoreMetrics['activePowerPlan']))."
         }
@@ -789,7 +918,7 @@ try {
             servicesSuspendedCount = 0
             activePowerPlan        = $restoreMetrics['activePowerPlan']
             summary                = $msg
-            errors                 = $allErrors
+            errors                 = $allErrorsArr
         })
         exit $exitCode
     }

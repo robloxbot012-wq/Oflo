@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
@@ -124,6 +126,12 @@ public sealed class LossHistoryStore
 {
     public const int CurrentAaSchemaVersion = 2;
     private static readonly DateTimeOffset AaV2CutoffUtc = new(2026, 12, 19, 7, 30, 0, TimeSpan.Zero);
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly object _lock = new();
     private readonly string _storagePath;
@@ -1010,34 +1018,226 @@ public sealed class LossHistoryStore
         return "";
     }
 
-    private void LoadFromDisk()
+    private static string ReadTextSharedWithRetry(string path)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                return sr.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                Thread.Sleep(25 * (attempt + 1));
+            }
+        }
+        using var finalFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var finalSr = new StreamReader(finalFs, Encoding.UTF8);
+        return finalSr.ReadToEnd();
+    }
+
+    private static void WriteAtomicBytes(string targetPath, byte[] bytes)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    File.Move(tmp, targetPath, overwrite: true);
+                    return;
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    Thread.Sleep(25 * (attempt + 1));
+                }
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+
+    private static void QuarantineCorruptFile(string path, string reason)
     {
         try
         {
-            if (!File.Exists(_storagePath)) return;
-            var raw = File.ReadAllText(_storagePath, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(raw)) return;
-            var loaded = JsonSerializer.Deserialize<SavedLossHistory>(raw);
+            Trace.WriteLine($"[LossHistoryStore] Quarantining corrupt file '{path}': {reason}");
+            if (!File.Exists(path)) return;
+            string? dir = Path.GetDirectoryName(path);
+            string fileName = Path.GetFileName(path);
+            string quarantinePath = $"{path}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfff}.{Guid.NewGuid():N}";
+            try
+            {
+                File.Move(path, quarantinePath);
+            }
+            catch
+            {
+                try { File.Copy(path, quarantinePath, overwrite: true); } catch { }
+            }
+
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                var obsolete = Directory.GetFiles(dir, $"{fileName}.corrupt.*")
+                    .Select(p => new FileInfo(p))
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .ThenByDescending(f => f.Name, StringComparer.Ordinal)
+                    .Skip(3)
+                    .ToList();
+                foreach (var old in obsolete)
+                {
+                    try { old.Delete(); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private bool TryRecoverFromBackup(string reason, bool quarantinePrimary, bool restorePrimary)
+    {
+        if (quarantinePrimary && File.Exists(_storagePath))
+        {
+            QuarantineCorruptFile(_storagePath, reason);
+        }
+
+        string bakPath = _storagePath + ".bak";
+        if (!File.Exists(bakPath))
+        {
+            Trace.WriteLine($"[LossHistoryStore] Primary loss history invalid ({reason}) and no backup found at '{bakPath}'.");
+            return false;
+        }
+
+        try
+        {
+            string bakRaw = ReadTextSharedWithRetry(bakPath).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(bakRaw))
+            {
+                Trace.WriteLine($"[LossHistoryStore] Backup loss history '{bakPath}' is empty; cannot recover ({reason}).");
+                return false;
+            }
+
+            var recovered = JsonSerializer.Deserialize<SavedLossHistory>(bakRaw, JsonOpts);
+            if (recovered == null || recovered.Sessions == null)
+            {
+                Trace.WriteLine($"[LossHistoryStore] Backup loss history '{bakPath}' deserialized to null; cannot recover ({reason}).");
+                return false;
+            }
+
+            recovered.Sessions.Sort(CompareSessionsChronologically);
+            _history = recovered;
+
+            if (restorePrimary)
+            {
+                try
+                {
+                    byte[] restoredBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(recovered, JsonOpts));
+                    WriteAtomicBytes(_storagePath, restoredBytes);
+                }
+                catch (Exception restoreEx)
+                {
+                    Trace.WriteLine($"[LossHistoryStore] Failed to restore primary '{_storagePath}' from backup: {restoreEx.Message}");
+                }
+            }
+
+            Trace.WriteLine($"[LossHistoryStore] Recovered {recovered.Sessions.Count} session(s) from '{bakPath}' ({reason}).");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LossHistoryStore] Backup loss history recovery failed ({reason}): {ex.Message}");
+            return false;
+        }
+    }
+
+    private void LoadFromDisk()
+    {
+        if (!File.Exists(_storagePath))
+        {
+            if (File.Exists(_storagePath + ".bak"))
+            {
+                TryRecoverFromBackup("primary missing", quarantinePrimary: false, restorePrimary: true);
+            }
+            return;
+        }
+
+        try
+        {
+            var fi = new FileInfo(_storagePath);
+            if (fi.Length == 0)
+            {
+                TryRecoverFromBackup("primary is 0 bytes", quarantinePrimary: true, restorePrimary: true);
+                return;
+            }
+
+            string raw = ReadTextSharedWithRetry(_storagePath).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                TryRecoverFromBackup("primary is empty/whitespace", quarantinePrimary: true, restorePrimary: true);
+                return;
+            }
+
+            var loaded = JsonSerializer.Deserialize<SavedLossHistory>(raw, JsonOpts);
             if (loaded != null && loaded.Sessions != null)
             {
                 loaded.Sessions.Sort(CompareSessionsChronologically);
                 _history = loaded;
+                return;
+            }
+
+            TryRecoverFromBackup("primary deserialized to null or missing sessions", quarantinePrimary: true, restorePrimary: true);
+        }
+        catch (JsonException ex)
+        {
+            TryRecoverFromBackup($"JsonException: {ex.Message}", quarantinePrimary: true, restorePrimary: true);
+        }
+        catch (NotSupportedException ex)
+        {
+            TryRecoverFromBackup($"NotSupportedException: {ex.Message}", quarantinePrimary: true, restorePrimary: true);
+        }
+        catch (IOException ex)
+        {
+            Trace.WriteLine($"[LossHistoryStore] Transient I/O error reading '{_storagePath}': {ex.Message}");
+            if (File.Exists(_storagePath + ".bak"))
+            {
+                TryRecoverFromBackup($"IOException: {ex.Message}", quarantinePrimary: false, restorePrimary: false);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LossHistoryStore] Unexpected error reading '{_storagePath}': {ex.Message}");
+        }
     }
 
     private void SaveToDisk()
     {
         try
         {
-            var dir = Path.GetDirectoryName(_storagePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(_history, new JsonSerializerOptions { WriteIndented = true });
-            var tmp = _storagePath + ".tmp";
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            File.Move(tmp, _storagePath, overwrite: true);
+            string json = JsonSerializer.Serialize(_history, JsonOpts);
+            byte[] bytes = Utf8NoBom.GetBytes(json);
+            WriteAtomicBytes(_storagePath, bytes);
+            try
+            {
+                WriteAtomicBytes(_storagePath + ".bak", bytes);
+            }
+            catch (Exception bakEx)
+            {
+                Trace.WriteLine($"[LossHistoryStore] Failed to update backup '{_storagePath}.bak': {bakEx.Message}");
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LossHistoryStore] Failed to save '{_storagePath}': {ex.Message}");
+        }
     }
 }

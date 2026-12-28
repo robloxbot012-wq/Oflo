@@ -26,8 +26,8 @@
         <!-- Legend Header collapsed (every tier carries its own icon and label directly) -->
         <StackPanel Grid.Row="1" Visibility="Collapsed"/>
 
-        <!-- Top Horizontal Bento Supervisor Summary Bar -->
-        <controls:SupervisorRailControl x:Name="SupervisorRail" Grid.Row="2" Margin="0,0,0,7"/>
+        <!-- Unified Top Bento Supervisor & Cluster GPU Hero Card -->
+        <controls:SupervisorRailControl x:Name="SupervisorRail" Grid.Row="2" Margin="0,0,0,10"/>
 
         <!-- Full-Width Adaptive 4-Tier Live Offloading Flow -->
         <Grid x:Name="WorkflowPane" Grid.Row="3" Margin="0,0,0,7">

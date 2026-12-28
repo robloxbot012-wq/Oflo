@@ -2616,6 +2616,14 @@ public sealed record ClusterTrainingConfigDto
     [JsonPropertyName("outerLr")] public double OuterLr { get; init; } = 0.7;
     [JsonPropertyName("outerMomentum")] public double OuterMomentum { get; init; } = 0.9;
     [JsonPropertyName("includeContributingHost")] public bool IncludeContributingHost { get; init; } = true;
+    [JsonPropertyName("continuous")] public bool Continuous { get; init; } = true;
+    [JsonPropertyName("stepsPerRound")] public int StepsPerRound { get; init; } = 32;
+    [JsonPropertyName("maxRounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxRounds { get; init; }
+    [JsonPropertyName("maxConsecutiveRestarts")] public int MaxConsecutiveRestarts { get; init; } = 5;
+    [JsonPropertyName("restartBackoffBaseMs")] public long RestartBackoffBaseMs { get; init; } = 3000;
+    [JsonPropertyName("restartBackoffMaxMs")] public long RestartBackoffMaxMs { get; init; } = 60000;
+    [JsonPropertyName("rollbackEvalTolerance")] public double RollbackEvalTolerance { get; init; } = 0.02;
 
     /// <summary>
     /// Resolves effective fail-loud <c>requireCluster</c> behavior: defaults to <c>true</c>
@@ -3076,6 +3084,17 @@ public sealed record ClusterTrainingStatusSnapshot
     private double? _gradNorm;
     private double? _tokensPerSec;
     private List<ClusterTrainingDeviceTelemetryDto>? _devices;
+    private bool? _continuousEnabled;
+    private int? _round;
+    private int? _completedRounds;
+    private string? _loopHealth;
+    private string? _pauseReason;
+    private double? _bestEvalLoss;
+    private string? _bestAdapterVersion;
+    private int? _rollbackCount;
+    private int? _consecutiveFailures;
+    private int? _consecutiveRejections;
+    private int? _restartCount;
 
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("baseModel")] public string BaseModel { get; init; } = "";
@@ -3255,6 +3274,59 @@ public sealed record ClusterTrainingStatusSnapshot
     public List<ClusterTrainingDeviceTelemetryDto>? Devices { get => _devices; init => _devices = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nodes"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<ClusterTrainingDeviceTelemetryDto>? NodesAlias { get => null; init { if (value is { Count: > 0 } && (_devices == null || _devices.Count == 0)) _devices = value; } }
+
+    [JsonPropertyName("continuousEnabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContinuousEnabled { get => _continuousEnabled; init => _continuousEnabled = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("continuous_enabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContinuousEnabledSnake { get => null; init { if (value.HasValue && !_continuousEnabled.HasValue) _continuousEnabled = value; } }
+
+    [JsonPropertyName("round"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Round { get => _round; init => _round = value; }
+
+    [JsonPropertyName("completedRounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CompletedRounds { get => _completedRounds; init => _completedRounds = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("completed_rounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CompletedRoundsSnake { get => null; init { if (value.HasValue && !_completedRounds.HasValue) _completedRounds = value; } }
+
+    [JsonPropertyName("loopHealth"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LoopHealth { get => _loopHealth; init => _loopHealth = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("loop_health"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LoopHealthSnake { get => null; init { if (value != null && _loopHealth == null) _loopHealth = value; } }
+
+    [JsonPropertyName("pauseReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PauseReason { get => _pauseReason; init => _pauseReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("pause_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PauseReasonSnake { get => null; init { if (value != null && _pauseReason == null) _pauseReason = value; } }
+
+    [JsonPropertyName("bestEvalLoss"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BestEvalLoss { get => _bestEvalLoss; init => _bestEvalLoss = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("best_eval_loss"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BestEvalLossSnake { get => null; init { if (value.HasValue && !_bestEvalLoss.HasValue) _bestEvalLoss = value; } }
+
+    [JsonPropertyName("bestAdapterVersion"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BestAdapterVersion { get => _bestAdapterVersion; init => _bestAdapterVersion = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("best_adapter_version"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BestAdapterVersionSnake { get => null; init { if (value != null && _bestAdapterVersion == null) _bestAdapterVersion = value; } }
+
+    [JsonPropertyName("rollbackCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RollbackCount { get => _rollbackCount; init => _rollbackCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("rollback_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RollbackCountSnake { get => null; init { if (value.HasValue && !_rollbackCount.HasValue) _rollbackCount = value; } }
+
+    [JsonPropertyName("consecutiveFailures"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ConsecutiveFailures { get => _consecutiveFailures; init => _consecutiveFailures = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("consecutive_failures"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ConsecutiveFailuresSnake { get => null; init { if (value.HasValue && !_consecutiveFailures.HasValue) _consecutiveFailures = value; } }
+
+    [JsonPropertyName("consecutiveRejections"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ConsecutiveRejections { get => _consecutiveRejections; init => _consecutiveRejections = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("consecutive_rejections"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ConsecutiveRejectionsSnake { get => null; init { if (value.HasValue && !_consecutiveRejections.HasValue) _consecutiveRejections = value; } }
+
+    [JsonPropertyName("restartCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RestartCount { get => _restartCount; init => _restartCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("restart_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RestartCountSnake { get => null; init { if (value.HasValue && !_restartCount.HasValue) _restartCount = value; } }
 }
 
 public sealed record ClusterTrainingPlanRequest
@@ -3271,6 +3343,13 @@ public sealed record ClusterTrainingPlanRequest
     [JsonPropertyName("syncEverySteps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? SyncEverySteps { get; init; }
     [JsonPropertyName("totalRounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? TotalRounds { get; init; }
     [JsonPropertyName("includeContributingHost"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? IncludeContributingHost { get; init; }
+    [JsonPropertyName("continuous"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Continuous { get; init; }
+    [JsonPropertyName("stepsPerRound"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? StepsPerRound { get; init; }
+    [JsonPropertyName("maxRounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxRounds { get; init; }
+    [JsonPropertyName("maxConsecutiveRestarts"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxConsecutiveRestarts { get; init; }
+    [JsonPropertyName("restartBackoffBaseMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? RestartBackoffBaseMs { get; init; }
+    [JsonPropertyName("restartBackoffMaxMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? RestartBackoffMaxMs { get; init; }
+    [JsonPropertyName("rollbackEvalTolerance"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RollbackEvalTolerance { get; init; }
     [JsonPropertyName("datasetPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? DatasetPath { get; init; }
     [JsonPropertyName("outputDir"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? OutputDir { get; init; }
     [JsonPropertyName("rewardPlugin"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RewardPlugin { get; init; }

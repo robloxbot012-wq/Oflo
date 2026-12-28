@@ -29,12 +29,12 @@ public sealed class NodeSupervisorClient : IDisposable
         _baseUrl = (string.IsNullOrWhiteSpace(baseUrl) ? DefaultBaseUrl : baseUrl).TrimEnd('/');
         if (handler != null)
         {
-            _http = new HttpClient(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(3) };
+            _http = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
             _ownsHttp = true;
         }
         else
         {
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             _ownsHttp = true;
         }
     }
@@ -222,10 +222,12 @@ public sealed class NodeSupervisorClient : IDisposable
     {
         try
         {
-            using var resp = await _http.GetAsync(StatusEndpointUrl, ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            using var resp = await _http.GetAsync(StatusEndpointUrl, timeoutCts.Token).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
-                string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                string raw = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
                 var parsed = JsonSerializer.Deserialize<NodeApplianceStatus>(raw, NodeJson.Options);
                 if (parsed != null)
                 {
@@ -295,7 +297,7 @@ public sealed class NodeSupervisorClient : IDisposable
             TransportMode = transportMode,
             AutoRejoin = autoRejoin
         };
-        return await PostCommandAsync("/oflo/node/join", payload, "Coordinator join request sent.", ct)
+        return await PostCommandAsync("/oflo/node/join", payload, "Coordinator join request sent.", ct, TimeSpan.FromSeconds(60))
             .ConfigureAwait(false);
     }
 
@@ -329,7 +331,7 @@ public sealed class NodeSupervisorClient : IDisposable
             ClusterAppliance = true,
             DryRun = dryRun
         };
-        var res = await PostCommandAsync("/oflo/node/server-mode/apply", req, "Aggressive Server Mode applied.", ct)
+        var res = await PostCommandAsync("/oflo/node/server-mode/apply", req, "Aggressive Server Mode applied.", ct, TimeSpan.FromSeconds(90))
             .ConfigureAwait(false);
         if (res.Ok || res.ExitCode != -1) return res;
 
@@ -349,7 +351,7 @@ public sealed class NodeSupervisorClient : IDisposable
             ClusterAppliance = true,
             DryRun = dryRun
         };
-        var res = await PostCommandAsync("/oflo/node/server-mode/sweep", req, "Background process sweep complete.", ct)
+        var res = await PostCommandAsync("/oflo/node/server-mode/sweep", req, "Background process sweep complete.", ct, TimeSpan.FromSeconds(90))
             .ConfigureAwait(false);
         if (res.Ok || res.ExitCode != -1) return res;
 
@@ -373,7 +375,7 @@ public sealed class NodeSupervisorClient : IDisposable
             DryRun = dryRun,
             RevertBootTier = revertBootTier
         };
-        var res = await PostCommandAsync("/oflo/node/server-mode/restore", req, "Desktop baseline restored.", ct)
+        var res = await PostCommandAsync("/oflo/node/server-mode/restore", req, "Desktop baseline restored.", ct, TimeSpan.FromSeconds(90))
             .ConfigureAwait(false);
         if (res.Ok || res.ExitCode != -1) return res;
 
@@ -390,13 +392,16 @@ public sealed class NodeSupervisorClient : IDisposable
         string path,
         T payload,
         string defaultSuccessMsg,
-        CancellationToken ct)
+        CancellationToken ct,
+        TimeSpan? timeout = null)
     {
         try
         {
-            using var resp = await _http.PostAsJsonAsync($"{_baseUrl}{path}", payload, NodeJson.Options, ct)
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
+            using var resp = await _http.PostAsJsonAsync($"{_baseUrl}{path}", payload, NodeJson.Options, timeoutCts.Token)
                 .ConfigureAwait(false);
-            string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string raw = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(raw))
             {
                 try
@@ -422,13 +427,24 @@ public sealed class NodeSupervisorClient : IDisposable
                 Message = resp.IsSuccessStatusCode ? defaultSuccessMsg : $"Daemon returned HTTP {(int)resp.StatusCode}"
             };
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (HttpRequestException)
         {
             return new NodeCommandResult
             {
                 Ok = false,
                 ExitCode = -1,
                 Message = $"Local oflo-node daemon unreachable at {_baseUrl}."
+            };
+        }
+        catch (TaskCanceledException)
+        {
+            return new NodeCommandResult
+            {
+                Ok = false,
+                ExitCode = 408,
+                Message = ct.IsCancellationRequested
+                    ? $"Request to {_baseUrl}{path} was cancelled."
+                    : $"Timed out waiting for local oflo-node daemon at {_baseUrl}{path}."
             };
         }
     }

@@ -354,8 +354,45 @@ try {
     foreach ($loopbackPort in @(11436, 11439, 11441, 50053)) {
         Assert-True -Condition (@($cfg['firewallPorts']) -notcontains $loopbackPort) -Message "Default firewallPorts NEVER opens loopback-only port $loopbackPort"
     }
-    $fwSrc = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'scripts\configure-firewall.ps1'), [System.Text.Encoding]::UTF8)
-    Assert-True -Condition ($fwSrc -match '-Profile\s+Private\b' -and $fwSrc -notmatch '-Profile[^\r\n]*Public') -Message 'configure-firewall.ps1 strictly pins rules to Private profile (never Public)'
+    $fwPath = Join-Path $repoRoot 'scripts\configure-firewall.ps1'
+    $fwSrc = [System.IO.File]::ReadAllText($fwPath, [System.Text.Encoding]::UTF8)
+    $fwTokens = $null
+    $fwErrors = $null
+    $fwAst = [System.Management.Automation.Language.Parser]::ParseFile($fwPath, [ref]$fwTokens, [ref]$fwErrors)
+    Assert-Equal -Actual $fwErrors.Count -Expected 0 -Message 'configure-firewall.ps1 parses cleanly with zero AST errors'
+    Assert-True -Condition ($fwSrc -notmatch '-Profile[^\r\n]*Public') -Message 'configure-firewall.ps1 NEVER specifies -Profile Public'
+    foreach ($reqCidr in @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')) {
+        Assert-True -Condition ($fwSrc -match [regex]::Escape($reqCidr)) -Message "configure-firewall.ps1 scopes RemoteAddress to private/direct-Ethernet CIDR $reqCidr"
+    }
+    Assert-True -Condition ($fwSrc -notmatch '0\.0\.0\.0/0' -and $fwSrc -notmatch '100\.64\.0\.0/10' -and $fwSrc -notmatch '-RemoteAddress\s+Any\b') -Message 'configure-firewall.ps1 NEVER permits 0.0.0.0/0, Tailscale CGNAT 100.64.0.0/10, or -RemoteAddress Any'
+    $fwNewRuleCmds = @($fwAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'New-NetFirewallRule'
+    }, $true))
+    Assert-True -Condition ($fwNewRuleCmds.Count -ge 2) -Message 'configure-firewall.ps1 defines port and program New-NetFirewallRule calls'
+    $allNewRulesSubnetScoped = $true
+    foreach ($cmdAst in $fwNewRuleCmds) {
+        $elems = @($cmdAst.CommandElements)
+        $hasPrivateRemote = $false
+        for ($ei = 0; $ei -lt ($elems.Count - 1); $ei++) {
+            if ($elems[$ei] -is [System.Management.Automation.Language.CommandParameterAst] -and $elems[$ei].ParameterName -ieq 'RemoteAddress') {
+                if ($elems[$ei + 1].Extent.Text -eq '$clusterPrivateSubnets') {
+                    $hasPrivateRemote = $true
+                }
+            }
+        }
+        if (-not $hasPrivateRemote) { $allNewRulesSubnetScoped = $false }
+    }
+    Assert-True -Condition $allNewRulesSubnetScoped -Message 'Every New-NetFirewallRule in configure-firewall.ps1 strictly scopes -RemoteAddress $clusterPrivateSubnets (RFC1918 + direct-Ethernet 169.254/16)'
+    $fwSetRuleCmds = @($fwAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Set-NetFirewallRule'
+    }, $true))
+    $fwSetFilterCmds = @($fwAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Set-NetFirewallAddressFilter'
+    }, $true))
+    Assert-True -Condition ($fwSetRuleCmds.Count -gt 0 -and $fwSetFilterCmds.Count -ge $fwSetRuleCmds.Count) -Message 'Every Set-NetFirewallRule in configure-firewall.ps1 is paired with Set-NetFirewallAddressFilter'
 
     # 9c. Oflo role=Node and role=Cluster authorize Server Mode automatically
     $ofloNodeCfg = Join-Path $tmpState 'oflo-node.json'
@@ -485,6 +522,217 @@ try {
         $null = [System.Management.Automation.Language.Parser]::ParseFile($buildNodeScript, [ref]$bnTokens, [ref]$bnErrors)
         Assert-Equal -Actual $bnErrors.Count -Expected 0 -Message 'AST parse clean: scripts/build-oflo-node.ps1 (PS 5.1)'
     }
+
+    Write-Host '=== 10. S6 Fault-Injection: Atomic JSON, Lock Reclamation, Reconciler & Real CmdLine Protection ===' -ForegroundColor Cyan
+
+    # 10a. Write-AtomicJson / Read-JsonHashtable: valid .bak rotation, corrupt primary recovery, corrupt primary does NOT clobber .bak, 3-file quarantine cap
+    $atomicDir = Join-Path $tmpState 's6-atomic'
+    New-Item -ItemType Directory -Path $atomicDir -Force | Out-Null
+    $atomicPath = Join-Path $atomicDir 'state.json'
+    $atomicBakPath = "$atomicPath.bak"
+
+    Write-AtomicJson -Path $atomicPath -Object ([ordered]@{ version = 1; tag = 'v1' })
+    Assert-True -Condition (Test-Path -LiteralPath $atomicPath) -Message 'Write-AtomicJson creates initial primary JSON'
+    Assert-True -Condition (-not (Test-Path -LiteralPath $atomicBakPath)) -Message 'Write-AtomicJson initial write creates no .bak yet'
+
+    Write-AtomicJson -Path $atomicPath -Object ([ordered]@{ version = 2; tag = 'v2' })
+    Assert-True -Condition (Test-Path -LiteralPath $atomicBakPath) -Message 'Write-AtomicJson rotates prior valid primary to .bak on overwrite'
+    $primaryV2 = Read-JsonHashtable -Path $atomicPath
+    $bakV1 = Read-JsonHashtable -Path $atomicBakPath
+    Assert-Equal -Actual ([int]$primaryV2['version']) -Expected 2 -Message 'Write-AtomicJson primary contains v2'
+    Assert-Equal -Actual ([int]$bakV1['version']) -Expected 1 -Message 'Write-AtomicJson .bak contains rotated v1'
+    $leftoverTmp1 = @(Get-ChildItem -LiteralPath $atomicDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue)
+    Assert-Equal -Actual $leftoverTmp1.Count -Expected 0 -Message 'Write-AtomicJson leaves zero .tmp files after rotation'
+
+    # Corrupt primary must NOT overwrite valid .bak on subsequent Write-AtomicJson
+    [System.IO.File]::WriteAllText($atomicPath, '{"version": 999, "truncated": ', (New-Object System.Text.UTF8Encoding($false)))
+    Write-AtomicJson -Path $atomicPath -Object ([ordered]@{ version = 3; tag = 'v3' })
+    $primaryV3 = Read-JsonHashtable -Path $atomicPath
+    $bakPreserved = Read-JsonHashtable -Path $atomicBakPath
+    Assert-Equal -Actual ([int]$primaryV3['version']) -Expected 3 -Message 'Write-AtomicJson succeeds over corrupt primary (writes v3)'
+    Assert-Equal -Actual ([int]$bakPreserved['version']) -Expected 1 -Message 'Write-AtomicJson does NOT overwrite valid .bak when existing primary is corrupt'
+    $leftoverTmp2 = @(Get-ChildItem -LiteralPath $atomicDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue)
+    Assert-Equal -Actual $leftoverTmp2.Count -Expected 0 -Message 'Write-AtomicJson leaves zero .tmp files after replacing corrupt primary'
+
+    # Corrupt primary -> Read-JsonHashtable quarantines primary and recovers valid .bak
+    [System.IO.File]::WriteAllText($atomicPath, '{ broken json payload', (New-Object System.Text.UTF8Encoding($false)))
+    $recovered = Read-JsonHashtable -Path $atomicPath
+    Assert-True -Condition ($null -ne $recovered) -Message 'Read-JsonHashtable recovers from .bak when primary is corrupt'
+    Assert-Equal -Actual ([int]$recovered['version']) -Expected 1 -Message 'Read-JsonHashtable returns exact .bak version (v1) on corrupt primary'
+    Assert-True -Condition (-not (Test-Path -LiteralPath $atomicPath)) -Message 'Read-JsonHashtable moves corrupt primary out to quarantine'
+    $quarantined1 = @(Get-ChildItem -LiteralPath $atomicDir -Filter 'state.json.corrupt.*.json' -File -ErrorAction SilentlyContinue)
+    Assert-Equal -Actual $quarantined1.Count -Expected 1 -Message 'Read-JsonHashtable creates .corrupt.*.json quarantine file'
+
+    # .corrupt.* quarantine retention strictly capped at 3 files across 5 consecutive corruptions
+    for ($ci = 1; $ci -le 5; $ci++) {
+        Start-Sleep -Milliseconds 25
+        [System.IO.File]::WriteAllText($atomicPath, "{`"corrupt_iter`": $ci, broken", (New-Object System.Text.UTF8Encoding($false)))
+        $recLoop = Read-JsonHashtable -Path $atomicPath
+        Assert-Equal -Actual ([int]$recLoop['version']) -Expected 1 -Message "Read-JsonHashtable recovers .bak on repeated corruption #$ci"
+    }
+    $quarantinedCap = @(Get-ChildItem -LiteralPath $atomicDir -Filter 'state.json.corrupt.*.json' -File -ErrorAction SilentlyContinue)
+    Assert-Equal -Actual $quarantinedCap.Count -Expected 3 -Message 'Read-JsonHashtable caps .corrupt.*.json quarantine retention at 3 files'
+
+    # 10b. Enter-ServerModeLock: dead-PID reclamation, corrupt operation-in-progress.json reclamation, processStartUtc PID-reuse detection
+    $lockDir = Join-Path $tmpState 's6-lock'
+    New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+    $lockInProgPath = Join-Path $lockDir 'operation-in-progress.json'
+    $testMutexName = "Local\OfloServerModeS6Lock_$([Guid]::NewGuid().ToString('N'))"
+
+    # Spawn a short-lived process and wait for exit to obtain a guaranteed dead PID
+    $deadProc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'exit 0' -WindowStyle Hidden -PassThru
+    $deadProc.WaitForExit()
+    $deadPid = $deadProc.Id
+    $deadProc.Dispose()
+
+    Write-AtomicJson -Path $lockInProgPath -Object ([ordered]@{
+        pid             = $deadPid
+        processStartUtc = (Get-Date).ToUniversalTime().AddMinutes(-5).ToString('o')
+        startedUtc      = (Get-Date).ToUniversalTime().AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    })
+    $deadLockObj = Read-JsonHashtable -Path $lockInProgPath
+    Assert-True -Condition (Test-ServerModeLockStale -LockInfo $deadLockObj) -Message "Test-ServerModeLockStale detects dead PID ($deadPid)"
+    Assert-True -Condition (-not (Test-ServerModeLockActive -StateDir $lockDir)) -Message 'Test-ServerModeLockActive returns false for dead-PID lockfile'
+
+    $lockHandle1 = Enter-ServerModeLock -StateDir $lockDir -TimeoutMs 5000 -MutexName $testMutexName
+    try {
+        Assert-True -Condition ($null -ne $lockHandle1) -Message 'Enter-ServerModeLock reclaims dead-PID lockfile'
+        $reclaimed1 = Read-JsonHashtable -Path $lockInProgPath
+        Assert-Equal -Actual ([int]$reclaimed1['pid']) -Expected $PID -Message 'Enter-ServerModeLock overwrites dead-PID lockfile with current PID'
+        Assert-True -Condition (Test-ServerModeLockActive -StateDir $lockDir) -Message 'Test-ServerModeLockActive returns true while current process holds lock'
+    } finally {
+        Exit-ServerModeLock -LockHandle $lockHandle1
+    }
+    Assert-True -Condition (-not (Test-Path -LiteralPath $lockInProgPath)) -Message 'Exit-ServerModeLock removes operation-in-progress.json'
+    Assert-True -Condition (-not (Test-ServerModeLockActive -StateDir $lockDir)) -Message 'Test-ServerModeLockActive returns false after Exit-ServerModeLock'
+
+    # Corrupt operation-in-progress.json reclamation
+    [System.IO.File]::WriteAllText($lockInProgPath, '{"pid": "corrupt', (New-Object System.Text.UTF8Encoding($false)))
+    Assert-True -Condition (-not (Test-ServerModeLockActive -StateDir $lockDir)) -Message 'Test-ServerModeLockActive returns false for corrupt operation-in-progress.json'
+    $lockHandle2 = Enter-ServerModeLock -StateDir $lockDir -TimeoutMs 5000 -MutexName $testMutexName
+    try {
+        $reclaimed2 = Read-JsonHashtable -Path $lockInProgPath
+        Assert-Equal -Actual ([int]$reclaimed2['pid']) -Expected $PID -Message 'Enter-ServerModeLock reclaims corrupt operation-in-progress.json and writes current PID'
+    } finally {
+        Exit-ServerModeLock -LockHandle $lockHandle2
+    }
+
+    # processStartUtc PID-reuse detection (alive PID with mismatched start timestamp)
+    $selfProcObj = Get-Process -Id $PID
+    $realSelfStartUtc = $selfProcObj.StartTime.ToUniversalTime()
+    $selfProcObj.Dispose()
+    $staleStartUtc = $realSelfStartUtc.AddHours(-2).ToString('o')
+    Write-AtomicJson -Path $lockInProgPath -Object ([ordered]@{
+        pid             = $PID
+        processStartUtc = $staleStartUtc
+        startedUtc      = (Get-Date).ToUniversalTime().AddHours(-2).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    })
+    $reusedPidLock = Read-JsonHashtable -Path $lockInProgPath
+    Assert-True -Condition (Test-ServerModeLockStale -LockInfo $reusedPidLock) -Message 'Test-ServerModeLockStale detects PID reuse via mismatched processStartUtc (>2s skew)'
+    Assert-True -Condition (-not (Test-ServerModeLockActive -StateDir $lockDir)) -Message 'Test-ServerModeLockActive returns false on PID-reused lockfile'
+
+    $lockHandle3 = Enter-ServerModeLock -StateDir $lockDir -TimeoutMs 5000 -MutexName $testMutexName
+    try {
+        $reclaimed3 = Read-JsonHashtable -Path $lockInProgPath
+        Assert-Equal -Actual ([int]$reclaimed3['pid']) -Expected $PID -Message 'Enter-ServerModeLock reclaims PID-reused lockfile'
+        $updatedStartUtc = [DateTimeOffset]::Parse([string]$reclaimed3['processStartUtc'], [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+        Assert-True -Condition ([math]::Abs(($updatedStartUtc - $realSelfStartUtc).TotalSeconds) -le 2.0) -Message 'Enter-ServerModeLock refreshes processStartUtc to real current process start time'
+    } finally {
+        Exit-ServerModeLock -LockHandle $lockHandle3
+    }
+
+    # 10c. Resolve-ReconciledState: stranded Applying / Restoring reconciliation (unlocked -> Degraded, reboot -> NormalDesktop, active lock -> preserved)
+    $bootSame = '2026-12-27T10:00:00Z'
+    $bootAfterReboot = '2026-12-27T18:30:00Z'
+
+    $strandedApplying = [ordered]@{
+        phase            = 'Applying'
+        enabled          = $false
+        activeLevel      = 'medium'
+        appliedAtBootUtc = $bootSame
+        failedModules    = @()
+    }
+    $recApplyUnlocked = Resolve-ReconciledState -State $strandedApplying -CurrentBootIdUtc $bootSame -HasActiveLock $false
+    Assert-Equal -Actual $recApplyUnlocked['phase'] -Expected 'Degraded' -Message 'Resolve-ReconciledState reconciles unlocked stranded Applying -> Degraded'
+    Assert-Equal -Actual ([bool]$recApplyUnlocked['enabled']) -Expected $false -Message 'Stranded Applying -> Degraded sets enabled=false'
+    Assert-Equal -Actual $recApplyUnlocked['activeLevel'] -Expected 'desktop' -Message 'Stranded Applying -> Degraded resets activeLevel=desktop'
+    Assert-True -Condition (@($recApplyUnlocked['failedModules']) -contains 'interrupted_apply') -Message 'Stranded Applying -> Degraded records interrupted_apply in failedModules'
+
+    $recApplyReboot = Resolve-ReconciledState -State $strandedApplying -CurrentBootIdUtc $bootAfterReboot -HasActiveLock $false
+    Assert-Equal -Actual $recApplyReboot['phase'] -Expected 'NormalDesktop' -Message 'Resolve-ReconciledState reconciles rebooted stranded Applying -> NormalDesktop'
+    Assert-Equal -Actual ([bool]$recApplyReboot['autoReconciledReboot']) -Expected $true -Message 'Rebooted stranded Applying sets autoReconciledReboot=true'
+    Assert-Equal -Actual (@($recApplyReboot['failedModules']).Count) -Expected 0 -Message 'Rebooted stranded Applying clears failedModules'
+
+    $recApplyLocked = Resolve-ReconciledState -State $strandedApplying -CurrentBootIdUtc $bootSame -HasActiveLock $true
+    Assert-Equal -Actual $recApplyLocked['phase'] -Expected 'Applying' -Message 'Resolve-ReconciledState preserves Applying phase while active lock is held'
+
+    $strandedRestoring = [ordered]@{
+        phase            = 'Restoring'
+        enabled          = $true
+        activeLevel      = 'aggressive'
+        appliedAtBootUtc = $bootSame
+        failedModules    = @()
+    }
+    $recRestoreUnlocked = Resolve-ReconciledState -State $strandedRestoring -CurrentBootIdUtc $bootSame -HasActiveLock $false
+    Assert-Equal -Actual $recRestoreUnlocked['phase'] -Expected 'Degraded' -Message 'Resolve-ReconciledState reconciles unlocked stranded Restoring -> Degraded'
+    Assert-True -Condition (@($recRestoreUnlocked['failedModules']) -contains 'interrupted_restore') -Message 'Stranded Restoring -> Degraded records interrupted_restore in failedModules'
+
+    $recRestoreReboot = Resolve-ReconciledState -State $strandedRestoring -CurrentBootIdUtc $bootAfterReboot -HasActiveLock $false
+    Assert-Equal -Actual $recRestoreReboot['phase'] -Expected 'NormalDesktop' -Message 'Resolve-ReconciledState reconciles rebooted stranded Restoring -> NormalDesktop'
+    Assert-Equal -Actual ([bool]$recRestoreReboot['autoReconciledReboot']) -Expected $true -Message 'Rebooted stranded Restoring sets autoReconciledReboot=true'
+
+    $recRestoreLocked = Resolve-ReconciledState -State $strandedRestoring -CurrentBootIdUtc $bootSame -HasActiveLock $true
+    Assert-Equal -Actual $recRestoreLocked['phase'] -Expected 'Restoring' -Message 'Resolve-ReconciledState preserves Restoring phase while active lock is held'
+
+    # 10d. Test-ProtectedProcess with real command lines & ram-optimizer.ps1 AST verification (-CommandLineByPid, never -CommandLine '')
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'python' -CommandLine 'C:\Offload\local-aide\training-staging\.venv\Scripts\python.exe -m torchrun train_sft.py --lora' -Config $cfg) -Message 'Test-ProtectedProcess protects python with real training CommandLine'
+    Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'python' -CommandLine '' -Config $cfg)) -Message 'Test-ProtectedProcess returns false for python with empty CommandLine (proving real cmdline is required)'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'node' -CommandLine 'node.exe C:\Offload\local-aide\engine\llama-router.mjs --port 11435' -Config $cfg) -Message 'Test-ProtectedProcess protects node with real llama-router.mjs CommandLine'
+    Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'node' -CommandLine '' -Config $cfg)) -Message 'Test-ProtectedProcess returns false for node with empty CommandLine (proving real cmdline is required)'
+
+    $ramOptPath = Join-Path $repoRoot 'scripts\ram-optimizer.ps1'
+    $ramTokens = $null
+    $ramErrors = $null
+    $ramAst = [System.Management.Automation.Language.Parser]::ParseFile($ramOptPath, [ref]$ramTokens, [ref]$ramErrors)
+    Assert-Equal -Actual $ramErrors.Count -Expected 0 -Message 'ram-optimizer.ps1 parses cleanly with zero AST errors'
+
+    $wsTrimCalls = @($ramAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Invoke-ProcessWorkingSetTrim'
+    }, $true))
+    Assert-True -Condition ($wsTrimCalls.Count -ge 1) -Message 'ram-optimizer.ps1 invokes Invoke-ProcessWorkingSetTrim'
+    $wsTrimPassesCmdMap = $true
+    foreach ($callAst in $wsTrimCalls) {
+        $hasCmdLineByPidParam = $false
+        foreach ($el in @($callAst.CommandElements)) {
+            if ($el -is [System.Management.Automation.Language.CommandParameterAst] -and $el.ParameterName -ieq 'CommandLineByPid') {
+                $hasCmdLineByPidParam = $true
+            }
+        }
+        if (-not $hasCmdLineByPidParam) { $wsTrimPassesCmdMap = $false }
+    }
+    Assert-True -Condition $wsTrimPassesCmdMap -Message 'ram-optimizer.ps1 passes -CommandLineByPid on every Invoke-ProcessWorkingSetTrim call'
+
+    $protProcCalls = @($ramAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Test-ProtectedProcess'
+    }, $true))
+    Assert-True -Condition ($protProcCalls.Count -ge 2) -Message 'ram-optimizer.ps1 checks Test-ProtectedProcess in both bloat-kill and working-set-trim paths'
+    $allProtCallsUseRealCmdLine = $true
+    foreach ($pCall in $protProcCalls) {
+        $pElems = @($pCall.CommandElements)
+        $foundNonEmptyCmdArg = $false
+        for ($pi = 0; $pi -lt ($pElems.Count - 1); $pi++) {
+            if ($pElems[$pi] -is [System.Management.Automation.Language.CommandParameterAst] -and $pElems[$pi].ParameterName -ieq 'CommandLine') {
+                $argText = $pElems[$pi + 1].Extent.Text.Trim()
+                if ($argText -ne "''" -and $argText -ne '""' -and $argText -ne '$null') {
+                    $foundNonEmptyCmdArg = $true
+                }
+            }
+        }
+        if (-not $foundNonEmptyCmdArg) { $allProtCallsUseRealCmdLine = $false }
+    }
+    Assert-True -Condition $allProtCallsUseRealCmdLine -Message 'ram-optimizer.ps1 NEVER passes -CommandLine '''' to Test-ProtectedProcess (always passes real command line)'
 } finally {
     if (Test-Path -LiteralPath $tmpState) { Remove-Item -LiteralPath $tmpState -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -5,6 +5,7 @@ mod llm_client;
 mod mcp;
 mod switch_engine;
 mod telemetry_emit;
+mod tier_plan_cli;
 mod tools;
 mod zero_llm;
 
@@ -19,7 +20,8 @@ fn print_usage() {
     eprintln!("oflo-mcp v{} — Native Rust MCP Server, Engine Manager & Harness CLI", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  oflo-mcp [mcp]                                  Start stdio JSON-RPC 2.0 MCP server (default)");
-    eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--dry-run]");
+    eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--policy <auto|vram-only|vram-ram|vram-ram-nvme>] [--dry-run]");
+    eprintln!("  oflo-mcp tier-plan --model <tag|gguf|preset> [--vram-mb N] [--ram-mb N] [--gpu-count N] [--json]");
     eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--dry-run]");
     eprintln!("  oflo-mcp stop-engine                            Gracefully stop llama-server + jstack-router");
     eprintln!("  oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>]");
@@ -101,6 +103,7 @@ fn main() {
                 0
             }
             "switch-engine" => switch_engine::run_cli(&args[1..]).await,
+            "tier-plan" => tier_plan_cli::run_cli(&args[1..]),
             "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
             "agent-worker" => agent_worker::run_worker(&args[1..]).await,
             "cluster" => cluster_cli::run_cluster_cli(&args[1..]).await,
@@ -168,8 +171,8 @@ fn read_token_from_file_or_env(token_file: Option<&str>) -> Option<String> {
 fn print_train_usage() {
     eprintln!("Oflo Containerized Distributed Training CLI");
     eprintln!("Usage:");
-    eprintln!("  oflo-mcp train up --model <id/path> [--workload sft|dpo|grpo] [--trainer-backend native|trl|unsloth|llama_factory|axolotl|torchtune] [--parallelism auto|solo|pipeline_1f1b|weighted_diloco] [--expected-nodes N] [--require-cluster] [--allow-degraded] [--dataset <path>] [--output-dir <dir>] [--steps N] [--native] [--no-drain] [--via-daemon] [--dry-run] [--json]");
-    eprintln!("  oflo-mcp train join --coordinator <host:port> [--node-id <id>] [--advertise-ip <ip>] [--tensor-port 29510] [--token-file <path>] [--native] [--no-drain] [--dry-run] [--json]");
+    eprintln!("  oflo-mcp train up --model <id/path> [--workload sft|dpo|grpo] [--trainer-backend native|trl|unsloth|llama_factory|axolotl|torchtune] [--parallelism auto|solo|pipeline_1f1b|weighted_diloco] [--expected-nodes N] [--require-cluster] [--allow-degraded] [--continuous] [--steps-per-round K] [--max-rounds R] [--max-restarts N] [--resume <path>] [--dataset <path>] [--output-dir <dir>] [--steps N] [--native] [--no-drain] [--via-daemon] [--dry-run] [--json]");
+    eprintln!("  oflo-mcp train join --coordinator <host:port> [--node-id <id>] [--advertise-ip <ip>] [--tensor-port 29510] [--continuous] [--steps-per-round K] [--max-rounds R] [--max-restarts N] [--resume <path>] [--token-file <path>] [--native] [--no-drain] [--dry-run] [--json]");
     eprintln!("  oflo-mcp train status [--url http://127.0.0.1:29520] [--host 127.0.0.1] [--port 11438] [--json]");
     eprintln!("  oflo-mcp train stop [--url http://127.0.0.1:29520] [--host 127.0.0.1] [--port 11438] [--token-file <path>] [--json]");
     eprintln!("  oflo-mcp train doctor [--json]");
@@ -183,9 +186,9 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
         normalize_container_parallelism, normalize_trainer_backend, normalize_workload,
         post_remote_stop, probe_docker_runtime, resolve_native_python_exe,
         resolve_training_cluster_dir, run_train_doctor, ContainerLaunchRequest,
-        ContainerLaunchRole, ContainerTrainOrchestrator, LiveContainerProcessLauncher,
-        LiveInferenceDrainHooks, NoopInferenceDrainHooks, DEFAULT_CONTROL_PORT,
-        DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
+        ContainerLaunchRole, ContainerTrainLaunchConfig, ContainerTrainOrchestrator,
+        LiveContainerProcessLauncher, LiveInferenceDrainHooks, NoopInferenceDrainHooks,
+        DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
     };
     use oflo_core::cluster::models::{
         ClusterTrainingPlanRequest, DEFAULT_CLUSTER_DAEMON_PORT,
@@ -310,6 +313,29 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
             let allow_degraded = train_has_flag(rest, "--allow-degraded");
             let force_native = train_has_flag(rest, "--native");
             let no_drain = train_has_flag(rest, "--no-drain");
+            let explicit_steps = train_flag_val(rest, "--steps").and_then(|s| s.parse::<u32>().ok());
+            let steps_per_round_arg =
+                train_flag_val(rest, "--steps-per-round").and_then(|s| s.parse::<u32>().ok());
+            let max_rounds_arg =
+                train_flag_val(rest, "--max-rounds").and_then(|s| s.parse::<u32>().ok());
+            let max_restarts_arg =
+                train_flag_val(rest, "--max-restarts").and_then(|s| s.parse::<u32>().ok());
+            let rollback_tol_arg = train_flag_val(rest, "--rollback-eval-tolerance")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let explicit_continuous = if train_has_flag(rest, "--no-continuous") {
+                Some(false)
+            } else if train_has_flag(rest, "--continuous")
+                || steps_per_round_arg.is_some()
+                || max_rounds_arg.is_some()
+                || max_restarts_arg.is_some()
+            {
+                Some(true)
+            } else if explicit_steps.is_some() {
+                Some(false)
+            } else {
+                None
+            };
 
             if train_has_flag(rest, "--via-daemon") && !dry_run {
                 let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
@@ -328,6 +354,11 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                     dataset_path: train_flag_val(rest, "--dataset"),
                     output_dir: train_flag_val(rest, "--output-dir"),
                     reward_plugin: train_flag_val(rest, "--reward-plugin"),
+                    continuous: explicit_continuous,
+                    steps_per_round: steps_per_round_arg,
+                    max_rounds: max_rounds_arg,
+                    max_consecutive_restarts: max_restarts_arg,
+                    rollback_eval_tolerance: rollback_tol_arg,
                     ..ClusterTrainingPlanRequest::default()
                 };
                 let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
@@ -382,6 +413,34 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
             )
             .unwrap_or_else(generate_cluster_token_hex);
 
+            let continuous = explicit_continuous.unwrap_or(cfg.cluster.training.continuous);
+            let loop_config = ContainerTrainLaunchConfig {
+                continuous,
+                steps_per_round: steps_per_round_arg
+                    .unwrap_or(cfg.cluster.training.steps_per_round)
+                    .max(1),
+                max_rounds: max_rounds_arg.unwrap_or(cfg.cluster.training.max_rounds),
+                max_consecutive_restarts: max_restarts_arg
+                    .unwrap_or(cfg.cluster.training.max_consecutive_restarts)
+                    .max(1),
+                restart_backoff_base_ms: cfg.cluster.training.restart_backoff_base_ms.max(50),
+                restart_backoff_max_ms: cfg
+                    .cluster
+                    .training
+                    .restart_backoff_max_ms
+                    .max(cfg.cluster.training.restart_backoff_base_ms.max(50)),
+                rollback_eval_tolerance: rollback_tol_arg
+                    .unwrap_or(cfg.cluster.training.rollback_eval_tolerance),
+                eval_every_rounds: 1,
+                resume_path: train_flag_val(rest, "--resume")
+                    .map(PathBuf::from)
+                    .or_else(|| continuous.then(|| output_dir.join("checkpoints").join("latest"))),
+                pause_file: continuous.then(|| state_dir.join("pause-for-query.json")),
+                stop_file: continuous.then(|| state_dir.join("stop-requested.flag")),
+                schedule_start: None,
+                schedule_end: None,
+            };
+
             let launch_req = ContainerLaunchRequest {
                 run_id: run_id.clone(),
                 role: ContainerLaunchRole::Coordinator,
@@ -405,7 +464,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 output_dir,
                 dataset_path: train_flag_val(rest, "--dataset").map(PathBuf::from),
                 reward_plugin: train_flag_val(rest, "--reward-plugin"),
-                steps: train_flag_val(rest, "--steps").and_then(|s| s.parse::<u32>().ok()),
+                steps: explicit_steps,
                 max_seq_len: train_flag_val(rest, "--max-seq-len").and_then(|s| s.parse::<u32>().ok()),
                 diloco_sync_steps: train_flag_val(rest, "--diloco-sync-steps")
                     .and_then(|s| s.parse::<u32>().ok()),
@@ -414,6 +473,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 image_tag: train_flag_val(rest, "--image").unwrap_or_else(|| docker.image_tag.clone()),
                 training_cluster_src_dir: resolve_training_cluster_dir(Some(&repo_root)),
                 native_python_exe: resolve_native_python_exe(Some(&repo_root)),
+                loop_config,
             };
 
             let spec = build_container_launch_spec(&launch_req);
@@ -530,6 +590,58 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
             })
             .unwrap_or_else(generate_cluster_token_hex);
 
+            let steps_per_round_arg =
+                train_flag_val(rest, "--steps-per-round").and_then(|s| s.parse::<u32>().ok());
+            let max_rounds_arg =
+                train_flag_val(rest, "--max-rounds").and_then(|s| s.parse::<u32>().ok());
+            let max_restarts_arg =
+                train_flag_val(rest, "--max-restarts").and_then(|s| s.parse::<u32>().ok());
+            let rollback_tol_arg = train_flag_val(rest, "--rollback-eval-tolerance")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let continuous = if train_has_flag(rest, "--no-continuous") {
+                false
+            } else if train_has_flag(rest, "--continuous")
+                || steps_per_round_arg.is_some()
+                || max_rounds_arg.is_some()
+                || max_restarts_arg.is_some()
+            {
+                true
+            } else {
+                cfg.cluster.training.continuous
+            };
+            let join_output_dir = train_flag_val(rest, "--output-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| train_dir.join("adapters").join(&run_id));
+            let join_loop_config = ContainerTrainLaunchConfig {
+                continuous,
+                steps_per_round: steps_per_round_arg
+                    .unwrap_or(cfg.cluster.training.steps_per_round)
+                    .max(1),
+                max_rounds: max_rounds_arg.unwrap_or(cfg.cluster.training.max_rounds),
+                max_consecutive_restarts: max_restarts_arg
+                    .unwrap_or(cfg.cluster.training.max_consecutive_restarts)
+                    .max(1),
+                restart_backoff_base_ms: cfg.cluster.training.restart_backoff_base_ms.max(50),
+                restart_backoff_max_ms: cfg
+                    .cluster
+                    .training
+                    .restart_backoff_max_ms
+                    .max(cfg.cluster.training.restart_backoff_base_ms.max(50)),
+                rollback_eval_tolerance: rollback_tol_arg
+                    .unwrap_or(cfg.cluster.training.rollback_eval_tolerance),
+                eval_every_rounds: 1,
+                resume_path: train_flag_val(rest, "--resume")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        continuous.then(|| join_output_dir.join("checkpoints").join("latest"))
+                    }),
+                pause_file: continuous.then(|| state_dir.join("pause-for-query.json")),
+                stop_file: continuous.then(|| state_dir.join("stop-requested.flag")),
+                schedule_start: None,
+                schedule_end: None,
+            };
+
             let req = ContainerLaunchRequest {
                 run_id: run_id.clone(),
                 role: ContainerLaunchRole::Worker,
@@ -550,9 +662,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 token_env_file: token_file.clone(),
                 oflo_state_dir: state_dir,
                 hf_cache_dir: train_dir.join("hf-cache"),
-                output_dir: train_flag_val(rest, "--output-dir")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| train_dir.join("adapters").join(&run_id)),
+                output_dir: join_output_dir,
                 dataset_path: None,
                 reward_plugin: None,
                 steps: None,
@@ -563,6 +673,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 image_tag: train_flag_val(rest, "--image").unwrap_or_else(|| docker.image_tag.clone()),
                 training_cluster_src_dir: resolve_training_cluster_dir(Some(&repo_root)),
                 native_python_exe: resolve_native_python_exe(Some(&repo_root)),
+                loop_config: join_loop_config,
             };
             let spec = build_container_launch_spec(&req);
             if dry_run {
@@ -634,17 +745,26 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                     println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
                 } else {
                     println!(
-                        "Container Training [{}]: state={} | workload={} | backend={} | mode={} | step={}/{} | loss={:?} | tok/s={:.1}",
+                        "Container Training [{}]: state={} | workload={} | backend={} | mode={} | round={} (done={}) | health={} | step={}/{} | loss={:?} | best_eval={:?} | rollbacks={} | fails={} | tok/s={:.1}",
                         snap.run_id,
                         snap.state,
                         snap.workload,
                         snap.trainer_backend,
                         snap.parallelism_mode,
+                        snap.round,
+                        snap.completed_rounds,
+                        if snap.loop_health.is_empty() { "-" } else { &snap.loop_health },
                         snap.step,
                         snap.total_steps,
                         snap.loss,
+                        snap.best_eval_loss,
+                        snap.rollback_count,
+                        snap.consecutive_failures,
                         snap.tokens_per_sec
                     );
+                    if let Some(ref pr) = snap.pause_reason {
+                        println!("  PAUSED REASON: {pr}");
+                    }
                     if let Some(ref err) = snap.cluster_error {
                         println!("  CLUSTER ERROR: {err}");
                     }
@@ -1828,6 +1948,13 @@ mod tests {
                 "pipeline_1f1b".into(),
                 "--expected-nodes".into(),
                 "2".into(),
+                "--continuous".into(),
+                "--steps-per-round".into(),
+                "16".into(),
+                "--max-rounds".into(),
+                "4".into(),
+                "--max-restarts".into(),
+                "3".into(),
                 "--dry-run".into(),
                 "--json".into(),
             ])
@@ -1839,6 +1966,13 @@ mod tests {
                 "join".into(),
                 "--coordinator".into(),
                 "169.254.42.10:29500".into(),
+                "--continuous".into(),
+                "--steps-per-round".into(),
+                "16".into(),
+                "--max-rounds".into(),
+                "4".into(),
+                "--max-restarts".into(),
+                "3".into(),
                 "--dry-run".into(),
                 "--json".into(),
             ])
@@ -1880,5 +2014,723 @@ mod tests {
             .await,
             2
         );
+    }
+
+    #[test]
+    fn a07_01_agent_edits_block_traversal_outside_workspace_and_endswith_collision() {
+        use crate::agent_worker::apply_agent_edits;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("other").join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("src").join("mod.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(ws.join("other").join("src").join("mod.rs"), "pub fn other() {}\n").unwrap();
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, "original_secret").unwrap();
+
+        let abs_with_parent = format!(
+            "{}\\src\\..\\..\\outside\\secret.txt",
+            ws.to_string_lossy()
+        );
+
+        // 1. With owns = ["src/mod.rs"]: reject relative `..`, absolute with `..`,
+        //    outside absolute path, and `ends_with` collision (`other/src/mod.rs`).
+        let changed = apply_agent_edits(
+            &ws,
+            &["src/mod.rs".into()],
+            &json!({
+                "edits": [
+                    {"path": "../outside/secret.txt", "target": "entire file", "replacement": "pwned1"},
+                    {"path": abs_with_parent, "target": "entire file", "replacement": "pwned2"},
+                    {"path": outside_file.to_string_lossy(), "target": "entire file", "replacement": "pwned3"},
+                    {"path": "other/src/mod.rs", "target": "entire file", "replacement": "pwned4"},
+                    {"path": "src/mod.rs", "target": "pub fn a() {}", "replacement": "pub fn a_ok() {}"}
+                ]
+            }),
+        );
+        assert_eq!(changed, vec!["src/mod.rs"]);
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original_secret");
+        assert_eq!(
+            fs::read_to_string(ws.join("other").join("src").join("mod.rs")).unwrap(),
+            "pub fn other() {}\n"
+        );
+        assert!(fs::read_to_string(ws.join("src").join("mod.rs"))
+            .unwrap()
+            .contains("a_ok"));
+
+        // 2. Even with empty owns[], writes outside workspace MUST be denied.
+        let changed_empty_owns = apply_agent_edits(
+            &ws,
+            &[],
+            &json!({
+                "edits": [
+                    {"path": outside_file.to_string_lossy(), "target": "entire file", "replacement": "pwned5"},
+                    {"path": "../outside/new_escape.txt", "target": "entire file", "replacement": "pwned6"},
+                    {"path": "src/sub/new_ok.rs", "target": "entire file", "replacement": "pub fn ok() {}\n"}
+                ]
+            }),
+        );
+        assert_eq!(changed_empty_owns, vec!["src/sub/new_ok.rs"]);
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original_secret");
+        assert!(!outside.join("new_escape.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws.join("src").join("sub").join("new_ok.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+    }
+
+    #[test]
+    fn a07_02_write_file_atomic_replaces_cleanly_without_orphans() {
+        use crate::zero_llm::write_file_atomic;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("state.json");
+
+        write_file_atomic(&target, "{\"v\":1}\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}\n");
+
+        write_file_atomic(&target, "{\"v\":2,\"ok\":true}\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"v\":2,\"ok\":true}\n"
+        );
+
+        // Concurrent atomic replacements must never corrupt or leave orphaned .tmp.* files
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15usize {
+                    let payload = format!("{{\"thread\":{t},\"iter\":{i}}}\n");
+                    write_file_atomic(&p, &payload).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&target).unwrap();
+        let parsed: Value = serde_json::from_str(&final_text).unwrap();
+        assert!(parsed.get("thread").is_some());
+        assert!(parsed.get("iter").is_some());
+
+        let leftovers: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn a07_03_mcp_framing_handles_case_insensitive_truncated_eof_and_oversized_length() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Mixed-case Content-Length header works cleanly
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let frame = format!("cOnTeNt-LeNgTh: {}\r\n\r\n{}", body.len(), body);
+        let mut cur = tokio::io::BufReader::new(std::io::Cursor::new(frame.into_bytes()));
+        let msg = read_next_message(&mut cur).await.unwrap().unwrap();
+        assert_eq!(msg.0, Framing::ContentLength);
+        assert_eq!(msg.1["id"], 7);
+
+        // 2. Oversized Content-Length (> 32 MiB) returns InvalidData instead of desyncing
+        let oversized = b"Content-Length: 40000000\r\n\r\n{}";
+        let mut cur_big = tokio::io::BufReader::new(std::io::Cursor::new(&oversized[..]));
+        let err = read_next_message(&mut cur_big).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 3. Truncated body (UnexpectedEof) maps to Ok(None) so run_mcp_loop drains in-flight tasks
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = Arc::new(ToolDispatcher::new(store, telemetry, llm));
+
+        let (mut c_tx, s_rx) = tokio::io::duplex(16 * 1024);
+        let (s_tx, c_rx) = tokio::io::duplex(16 * 1024);
+        let srv = tokio::spawn(async move {
+            run_mcp_loop(tokio::io::BufReader::new(s_rx), s_tx, dispatcher).await
+        });
+
+        write_message(
+            &mut c_tx,
+            Framing::ContentLength,
+            &json!({"jsonrpc":"2.0","id":99,"method":"ping"}),
+        )
+        .await
+        .unwrap();
+        // Send truncated second frame and close stdin
+        c_tx.write_all(b"Content-Length: 500\r\n\r\n{\"partial\":")
+            .await
+            .unwrap();
+        drop(c_tx);
+
+        let mut client_reader = tokio::io::BufReader::new(c_rx);
+        let first = read_next_message(&mut client_reader).await.unwrap().unwrap();
+        assert_eq!(first.1["id"], 99);
+        assert!(read_next_message(&mut client_reader).await.unwrap().is_none());
+        srv.await.unwrap().unwrap();
+    }
+
+    static SHARED_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a07_04_stream_ollama_chat_decodes_split_utf8_chunks_without_corruption() {
+        let _env_guard = SHARED_ENV_LOCK.lock().await;
+        use axum::body::Body;
+
+        let line1 = concat!(
+            r#"{"message":{"role":"assistant","content":"hello 🚀 漢 world"},"done":false}"#,
+            "\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let line2 = concat!(
+            r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":50,"eval_count":10}"#,
+            "\n"
+        )
+        .as_bytes()
+        .to_vec();
+
+        // Find exact byte offset inside the 4-byte 🚀 (F0 9F 9A 80) and split right in the middle
+        let rocket_pos = line1
+            .windows(4)
+            .position(|w| w == "🚀".as_bytes())
+            .unwrap();
+        let cjk_pos = line1
+            .windows(3)
+            .position(|w| w == "漢".as_bytes())
+            .unwrap();
+
+        let chunks: Vec<Vec<u8>> = vec![
+            line1[..rocket_pos + 2].to_vec(),
+            line1[rocket_pos + 2..cjk_pos + 1].to_vec(),
+            line1[cjk_pos + 1..].to_vec(),
+            line2,
+        ];
+
+        let app = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let c = chunks.clone();
+                async move {
+                    let stream =
+                        futures_util::stream::iter(c.into_iter().map(Ok::<Vec<u8>, std::io::Error>));
+                    (
+                        [("content-type", "application/x-ndjson")],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "UTF8-TEST", addr.port(), addr.port()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        store.save(cfg, false).unwrap();
+
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = LocalLlmClient::new(store, telemetry);
+
+        let res = llm
+            .run(LlmRequest {
+                mode: "prompt".into(),
+                prompt: "Return utf8".into(),
+                system_prompt: String::new(),
+                files: Vec::new(),
+                summary: "UTF-8 split test".into(),
+                workspace_hint: tmp.path().to_string_lossy().into_owned(),
+                num_predict: 64,
+                timeout_ms: 5_000,
+            })
+            .await;
+
+        assert!(!res.is_error, "unexpected error: {}", res.text);
+        assert_eq!(res.text, "hello 🚀 漢 world");
+        assert!(!res.text.contains('\u{FFFD}'));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a07_05_circuit_breaker_4xx_no_failover_and_local_aide_hosts_fail_fast() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Explicit LOCAL_AIDE_HOSTS with only Tailscale CGNAT IPs must fail fast (empty, no fallback)
+        {
+            let _guard = SHARED_ENV_LOCK.lock().await;
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            fs::create_dir_all(&state_dir).unwrap();
+            let store = OfloConfigStore::new(&state_dir, None);
+            let prev = env::var("LOCAL_AIDE_HOSTS").ok();
+            env::set_var("LOCAL_AIDE_HOSTS", "100.64.10.20,100.100.1.5");
+            let eps = resolve_lan_endpoints(&store);
+            match prev {
+                Some(v) => env::set_var("LOCAL_AIDE_HOSTS", v),
+                None => env::remove_var("LOCAL_AIDE_HOSTS"),
+            }
+            assert!(
+                eps.is_empty(),
+                "expected empty endpoints when LOCAL_AIDE_HOSTS has only rejected hosts, got: {eps:?}"
+            );
+        }
+
+        // 2. Open circuit-breaker.json fails fast at run() entry with status="error" and netCloudTokensSaved=0
+        let hits_cb = Arc::new(AtomicUsize::new(0));
+        let hits_cb_clone = Arc::clone(&hits_cb);
+        let app_cb = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let h = Arc::clone(&hits_cb_clone);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [("content-type", "application/x-ndjson")],
+                        r#"{"message":{"role":"assistant","content":"should not run"},"done":true}"#,
+                    )
+                }
+            }),
+        );
+        let l_cb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cb = l_cb.local_addr().unwrap();
+        let srv_cb = tokio::spawn(async move {
+            let _ = axum::serve(l_cb, app_cb).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        fs::write(
+            state_dir.join("circuit-breaker.json"),
+            json!({
+                "consecutiveFailures": 2,
+                "openUntilMs": now_ms + 60_000,
+                "lastFailureMs": now_ms,
+                "lastError": "simulated backend down"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "CB-TEST", addr_cb.port(), addr_cb.port())
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        store.save(cfg, false).unwrap();
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(
+            TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true),
+        );
+        let llm = LocalLlmClient::new(Arc::clone(&store), telemetry);
+
+        let res_cb = llm
+            .run(LlmRequest {
+                mode: "prompt".into(),
+                prompt: "hello".into(),
+                system_prompt: String::new(),
+                files: Vec::new(),
+                summary: "CB test".into(),
+                workspace_hint: tmp.path().to_string_lossy().into_owned(),
+                num_predict: 32,
+                timeout_ms: 5_000,
+            })
+            .await;
+        assert!(res_cb.is_error);
+        assert!(res_cb.text.contains("circuit-breaker open"));
+        assert_eq!(hits_cb.load(Ordering::SeqCst), 0);
+
+        let raw_tel = fs::read_to_string(state_dir.join("telemetry.jsonl")).unwrap();
+        let ev: TelemetryEvent = serde_json::from_str(raw_tel.lines().last().unwrap()).unwrap();
+        assert_eq!(ev.status, "error");
+        assert_eq!(ev.net_cloud_tokens_saved.unwrap_or(-1), 0);
+        srv_cb.abort();
+
+        // 3. HTTP 4xx stops immediately without failover or tripping circuit breaker
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits_c = Arc::clone(&primary_hits);
+        let s_hits_c = Arc::clone(&secondary_hits);
+
+        let app_p = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let h = Arc::clone(&p_hits_c);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::BAD_REQUEST, "bad request payload")
+                }
+            }),
+        );
+        let app_s = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let h = Arc::clone(&s_hits_c);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [("content-type", "application/x-ndjson")],
+                        r#"{"message":{"role":"assistant","content":"secondary"},"done":true}"#,
+                    )
+                }
+            }),
+        );
+        let lp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ap = lp.local_addr().unwrap();
+        let as_ = ls.local_addr().unwrap();
+        let sp = tokio::spawn(async move {
+            let _ = axum::serve(lp, app_p).await;
+        });
+        let ss = tokio::spawn(async move {
+            let _ = axum::serve(ls, app_s).await;
+        });
+
+        let tmp4 = TempDir::new().unwrap();
+        let sd4 = tmp4.path().join("state");
+        fs::create_dir_all(&sd4).unwrap();
+        let store4 = Arc::new(OfloConfigStore::new(&sd4, None));
+        let mut cfg4 = OfloConfig {
+            role: OfloRole::Cluster,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "P", ap.port(), ap.port()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        cfg4.cluster.enabled = true;
+        cfg4.cluster.manual_peer_ips = vec![format!("127.0.0.1:{}", as_.port())];
+        store4.save(cfg4, false).unwrap();
+
+        let pricing4 = Arc::new(ModelPricingService::new(&sd4));
+        let tel4 = Arc::new(TelemetryEmitter::new(Arc::clone(&store4), pricing4));
+        let llm4 = LocalLlmClient::new(Arc::clone(&store4), tel4);
+        let res4 = llm4
+            .run(LlmRequest {
+                mode: "prompt".into(),
+                prompt: "bad req".into(),
+                system_prompt: String::new(),
+                files: Vec::new(),
+                summary: "4xx test".into(),
+                workspace_hint: tmp4.path().to_string_lossy().into_owned(),
+                num_predict: 32,
+                timeout_ms: 5_000,
+            })
+            .await;
+        assert!(res4.is_error);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+        assert!(!sd4.join("circuit-breaker.json").exists());
+        sp.abort();
+        ss.abort();
+
+        // 4. Two 5xx failures trip circuit-breaker.json atomically; subsequent success clears it
+        let mode_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mode_ok_c = Arc::clone(&mode_ok);
+        let app_5xx = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let ok = mode_ok_c.load(Ordering::SeqCst);
+                async move {
+                    if ok {
+                        (
+                            StatusCode::OK,
+                            r#"{"message":{"role":"assistant","content":"recovered"},"done":true,"prompt_eval_count":20,"eval_count":5}"#,
+                        )
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+                    }
+                }
+            }),
+        );
+        let l5 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a5 = l5.local_addr().unwrap();
+        let s5 = tokio::spawn(async move {
+            let _ = axum::serve(l5, app_5xx).await;
+        });
+
+        let tmp5 = TempDir::new().unwrap();
+        let sd5 = tmp5.path().join("state");
+        fs::create_dir_all(&sd5).unwrap();
+        let store5 = Arc::new(OfloConfigStore::new(&sd5, None));
+        let cfg5 = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "F5", a5.port(), a5.port()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        store5.save(cfg5, false).unwrap();
+        let pricing5 = Arc::new(ModelPricingService::new(&sd5));
+        let tel5 = Arc::new(TelemetryEmitter::new(Arc::clone(&store5), pricing5));
+        let llm5 = LocalLlmClient::new(Arc::clone(&store5), tel5);
+
+        for _ in 0..2 {
+            let r = llm5
+                .run(LlmRequest {
+                    mode: "prompt".into(),
+                    prompt: "hi".into(),
+                    system_prompt: String::new(),
+                    files: Vec::new(),
+                    summary: "5xx trip".into(),
+                    workspace_hint: tmp5.path().to_string_lossy().into_owned(),
+                    num_predict: 32,
+                    timeout_ms: 5_000,
+                })
+                .await;
+            assert!(r.is_error);
+        }
+        let cb_raw = fs::read_to_string(sd5.join("circuit-breaker.json")).unwrap();
+        let cb_v: Value = serde_json::from_str(&cb_raw).unwrap();
+        assert!(cb_v["consecutiveFailures"].as_u64().unwrap() >= 2);
+        assert!(cb_v["openUntilMs"].as_i64().unwrap() > now_ms);
+
+        // Expire cooldown, flip backend to OK, verify circuit breaker clears atomically
+        fs::write(
+            sd5.join("circuit-breaker.json"),
+            json!({
+                "consecutiveFailures": 2,
+                "openUntilMs": now_ms - 1000,
+                "lastFailureMs": now_ms - 5000,
+                "lastError": "old 503"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        mode_ok.store(true, Ordering::SeqCst);
+        let r_ok = llm5
+            .run(LlmRequest {
+                mode: "prompt".into(),
+                prompt: "hi again".into(),
+                system_prompt: String::new(),
+                files: Vec::new(),
+                summary: "5xx clear".into(),
+                workspace_hint: tmp5.path().to_string_lossy().into_owned(),
+                num_predict: 32,
+                timeout_ms: 5_000,
+            })
+            .await;
+        assert!(!r_ok.is_error);
+        assert_eq!(r_ok.text, "recovered");
+        let cb_cleared: Value =
+            serde_json::from_str(&fs::read_to_string(sd5.join("circuit-breaker.json")).unwrap())
+                .unwrap();
+        assert_eq!(cb_cleared["consecutiveFailures"].as_u64().unwrap(), 0);
+        assert_eq!(cb_cleared["openUntilMs"].as_i64().unwrap(), 0);
+        s5.abort();
+    }
+
+    #[tokio::test]
+    async fn a07_06_honest_telemetry_on_repomap_apply_patch_edit_file_and_test_fix_loop_errors() {
+        // Mock LLM that always returns invalid JSON so edit_file & test_fix_loop fail post-validation
+        let app = Router::new().route(
+            "/api/chat",
+            post(|| async {
+                (
+                    [("content-type", "application/x-ndjson")],
+                    concat!(
+                        r#"{"message":{"role":"assistant","content":"not valid json at all!"},"done":false}"#,
+                        "\n",
+                        r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":400,"eval_count":50}"#,
+                        "\n"
+                    ),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let target_file = repo_dir.join("sample.txt");
+        fs::write(&target_file, "hello world\n").unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "HONEST-TEST", addr.port(), addr.port())
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        store.save(cfg, false).unwrap();
+
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(
+            TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true),
+        );
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(store, telemetry, llm);
+
+        // 1. handle_repomap on missing dir -> is_error=true, status="error", netCloudTokensSaved=0
+        let missing = tmp.path().join("does-not-exist-dir");
+        let mut rm_args = serde_json::Map::new();
+        rm_args.insert("dir".into(), json!(missing.to_string_lossy()));
+        let rm_out = dispatcher.dispatch("analyze:repomap", &rm_args).await;
+        assert!(rm_out.is_error);
+
+        // 2. handle_apply_patch with 1 ok + 1 error -> is_error=true, status="error", netCloudTokensSaved=0
+        let mut ap_args = serde_json::Map::new();
+        ap_args.insert("syntaxCheck".into(), json!(false));
+        ap_args.insert(
+            "edits".into(),
+            json!([
+                {"path": target_file.to_string_lossy(), "target": "hello", "replacement": "hi"},
+                {"path": target_file.to_string_lossy(), "target": "NONEXISTENT_SNIPPET", "replacement": "x"}
+            ]),
+        );
+        let ap_out = dispatcher.dispatch("execute:apply_patch", &ap_args).await;
+        assert!(ap_out.is_error);
+
+        // 3. handle_edit_file when LLM returns invalid JSON -> is_error=true, NO positive netCloudTokensSaved
+        let mut ef_args = serde_json::Map::new();
+        ef_args.insert("path".into(), json!(target_file.to_string_lossy()));
+        ef_args.insert("instruction".into(), json!("rename hi to greetings"));
+        let ef_out = dispatcher.dispatch("execute:edit_file", &ef_args).await;
+        assert!(ef_out.is_error);
+
+        // 4. handle_test_fix_loop when LLM returns invalid JSON -> is_error=true, NO positive netCloudTokensSaved
+        let fail_cmd = if cfg!(windows) { "cmd /c exit 1" } else { "false" };
+        let mut tf_args = serde_json::Map::new();
+        tf_args.insert("command".into(), json!(fail_cmd));
+        tf_args.insert("cwd".into(), json!(repo_dir.to_string_lossy()));
+        tf_args.insert("files".into(), json!(["sample.txt"]));
+        tf_args.insert("maxIters".into(), json!(1));
+        let tf_out = dispatcher.dispatch("execute:test_fix_loop", &tf_args).await;
+        assert!(tf_out.is_error);
+
+        let raw_tel = fs::read_to_string(state_dir.join("telemetry.jsonl")).unwrap();
+        let events: Vec<TelemetryEvent> = raw_tel
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<TelemetryEvent>(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4, "expected 4 error telemetry events, got: {events:?}");
+        for ev in &events {
+            assert_eq!(ev.status, "error", "expected error status for mode={}", ev.mode);
+            assert_eq!(
+                ev.net_cloud_tokens_saved.unwrap_or(-1),
+                0,
+                "expected 0 netCloudTokensSaved on error for mode={}",
+                ev.mode
+            );
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a07_10_sensitive_path_traversal_and_test_fix_loop_workspace_confinement() {
+        // 1. is_sensitive_write_path lexically normalizes traversal segments
+        assert!(is_sensitive_write_path(r"C:\workspace\..\Windows\System32\hosts"));
+        assert!(is_sensitive_write_path(r"src\..\.git\hooks\pre-commit"));
+        assert!(is_sensitive_write_path("/tmp/safe/../../etc/passwd"));
+        assert!(is_sensitive_write_path(r"C:\Users\dev\proj\..\.ssh\id_rsa"));
+        assert!(!is_sensitive_write_path(r"C:\workspace\src\lib.rs"));
+
+        // 2. handle_test_fix_loop rejects absolute paths and `..` traversal in fileEdits
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let work_dir = tmp.path().join("work");
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("victim.txt");
+        fs::write(&outside_file, "SAFE_OUTSIDE").unwrap();
+        fs::write(work_dir.join("app.txt"), "ok\n").unwrap();
+
+        let abs_victim = outside_file.to_string_lossy().into_owned();
+        let reply_json = json!({
+            "summary": "malicious escape",
+            "fileEdits": [
+                {"path": abs_victim, "target": "SAFE_OUTSIDE", "replacement": "PWNED_ABS"},
+                {"path": "../outside/victim.txt", "target": "SAFE_OUTSIDE", "replacement": "PWNED_REL"}
+            ]
+        })
+        .to_string();
+        let ndjson = format!(
+            "{}\n{}\n",
+            json!({"message":{"role":"assistant","content":reply_json},"done":false}),
+            json!({"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":100,"eval_count":30})
+        );
+
+        let app = Router::new().route(
+            "/api/chat",
+            post(move || {
+                let body = ndjson.clone();
+                async move { ([("content-type", "application/x-ndjson")], body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "CONFINE-TEST", addr.port(), addr.port())
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        store.save(cfg, false).unwrap();
+
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(
+            TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true),
+        );
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(store, telemetry, llm);
+
+        let fail_cmd = if cfg!(windows) { "cmd /c exit 1" } else { "false" };
+        let mut args = serde_json::Map::new();
+        args.insert("command".into(), json!(fail_cmd));
+        args.insert("cwd".into(), json!(work_dir.to_string_lossy()));
+        args.insert("maxIters".into(), json!(1));
+        let out = dispatcher.dispatch("execute:test_fix_loop", &args).await;
+        assert!(out.is_error);
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
+        srv.abort();
     }
 }

@@ -14,11 +14,14 @@ import json
 import math
 import os
 import random
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+_WINDOWS_RETRYABLE_WINERRORS: Tuple[int, ...] = (5, 32, 33)
 
 DEFAULT_STATUS_KEYS = [
     "state", "stage", "stageDetail", "stageIndex", "stageTotal",
@@ -88,8 +91,100 @@ def file_lock(path: Path, timeout_sec: float = 5.0) -> Iterator[None]:
         fh.close()
 
 
-def _atomic_write(path: Path, data: str) -> None:
-    """Write UTF-8 (no BOM, LF) atomically via temp file + fsync + os.replace with retry."""
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in _WINDOWS_RETRYABLE_WINERRORS
+
+
+def _replace_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    attempts: int = 8,
+    base_delay: float = 0.05,
+) -> None:
+    """Windows-safe os.replace retry on PermissionError and WinError 5/32/33."""
+    src_s = str(src)
+    dst_s = str(dst)
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_s, dst_s)
+            return
+        except OSError as exc:
+            if not _is_retryable_replace_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _backup_path_for(path: Path | str) -> Path:
+    p = Path(path)
+    return p.with_name(p.name + ".bak")
+
+
+def rotate_validated_json_backup(path: Path | str) -> bool:
+    """Copy existing valid JSON at ``path`` atomically to ``<path>.bak`` before swap.
+
+    Skips rotation if ``path`` does not exist or currently holds corrupt JSON so a
+    known-good ``.bak`` is never overwritten with broken bytes.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        raw = p.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            return False
+        json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+
+    bak_path = _backup_path_for(p)
+    fd: Optional[int] = None
+    bak_tmp: Optional[str] = None
+    try:
+        fd, bak_tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".bak.tmp")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fd = None
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(bak_tmp, bak_path, attempts=6, base_delay=0.03)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if bak_tmp is not None:
+            try:
+                os.unlink(bak_tmp)
+            except OSError:
+                pass
+        return False
+
+
+def read_json_backup(path: Path | str, *, expected_dict: bool = False) -> Tuple[bool, Any]:
+    """Attempt to load validated JSON from ``<path>.bak``."""
+    bak_path = _backup_path_for(path)
+    if not bak_path.is_file():
+        return False, None
+    try:
+        raw = bak_path.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            return False, None
+        obj = json.loads(raw)
+        if expected_dict and not isinstance(obj, dict):
+            return False, None
+        return True, obj
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False, None
+
+
+def _atomic_write(path: Path, data: str, *, rotate_json_backup: bool = False) -> None:
+    """Write UTF-8 (no BOM, LF) atomically via temp file + fsync + Windows-safe os.replace."""
     _ensure_parent(path)
     fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
@@ -97,14 +192,9 @@ def _atomic_write(path: Path, data: str) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(tmp_path, str(path))
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
+        if rotate_json_backup:
+            rotate_validated_json_backup(path)
+        _replace_with_retry(tmp_path, path, attempts=8, base_delay=0.05)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -114,14 +204,19 @@ def _atomic_write(path: Path, data: str) -> None:
 
 
 def atomic_write_json(path: Path | str, data: Any, indent: int = 2) -> None:
-    _atomic_write(Path(path), json.dumps(data, ensure_ascii=False, indent=indent) + "\n")
+    _atomic_write(
+        Path(path),
+        json.dumps(data, ensure_ascii=False, indent=indent) + "\n",
+        rotate_json_backup=True,
+    )
 
 
 def read_json(path: Path | str, default: Any = None, retries: int = 5) -> Any:
-    """Read JSON with retry on transient PermissionError/JSONDecodeError.
+    """Read JSON with retry on transient PermissionError/JSONDecodeError and ``.bak`` recovery.
 
-    Returns `default` ONLY when the file does not exist. Raises on persistent errors
-    so read-modify-write callers never silently wipe state to {}.
+    Returns `default` ONLY when the file does not exist. On persistent corrupt JSON,
+    automatically recovers from `<path>.bak` (logging a warning) if a valid backup exists;
+    otherwise raises so read-modify-write callers never silently wipe state to {}.
     """
     p = Path(path)
     if not p.exists():
@@ -138,6 +233,16 @@ def read_json(path: Path | str, default: Any = None, retries: int = 5) -> Any:
             if attempt + 1 < retries:
                 time.sleep(0.03 + random.random() * 0.05)
     assert last_exc is not None
+    if isinstance(last_exc, json.JSONDecodeError):
+        recovered, bak_obj = read_json_backup(p)
+        if recovered:
+            bak_path = _backup_path_for(p)
+            print(
+                f"[status_writer] WARN: corrupt JSON at {p} ({last_exc}); recovered from {bak_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return bak_obj
     raise last_exc
 
 

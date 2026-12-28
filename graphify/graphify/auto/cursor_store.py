@@ -8,6 +8,7 @@ from pathlib import Path
 from graphify.auto import SCHEMA_VERSION
 from graphify.auto.config import (
     auto_home_dir,
+    log_auto_error,
     read_json_resilient,
     write_json_atomic_stdlib,
     write_text_atomic_stdlib,
@@ -38,7 +39,10 @@ def load_cursor(
     path = cursor_path(host, project_id, conversation_id)
     raw = read_json_resilient(path)
     if raw:
-        return SessionCursor.from_dict(raw)
+        try:
+            return SessionCursor.from_dict(raw)
+        except (ValueError, TypeError, KeyError) as exc:
+            log_auto_error("load_cursor", exc)
     return SessionCursor(
         schema_version=SCHEMA_VERSION,
         host=host,
@@ -49,12 +53,18 @@ def load_cursor(
     )
 
 
-def save_cursor(cursor: SessionCursor) -> Path:
+def save_cursor(cursor: SessionCursor, *, best_effort: bool = True) -> Path | None:
     path = cursor_path(cursor.host, cursor.project_id, cursor.conversation_id)
     payload = cursor.to_dict()
     payload["updated_at"] = time.time()
-    write_json_atomic_stdlib(path, payload, compact=True)
-    return path
+    try:
+        write_json_atomic_stdlib(path, payload, compact=True)
+        return path
+    except OSError as exc:
+        if not best_effort:
+            raise
+        log_auto_error("save_cursor", exc)
+        return None
 
 
 def prune_stale_cursors(now: float | None = None, *, max_unlinks: int = _GC_MAX_UNLINKS) -> int:
@@ -71,21 +81,28 @@ def prune_stale_cursors(now: float | None = None, *, max_unlinks: int = _GC_MAX_
 
     removed = 0
     cutoff = ts - _CURSOR_TTL_S
-    for dirpath, _, filenames in os.walk(root):
-        for fname in filenames:
-            if not fname.endswith(".json"):
-                continue
-            fpath = Path(dirpath) / fname
-            try:
-                if fpath.stat().st_mtime < cutoff:
-                    fpath.unlink(missing_ok=True)
-                    removed += 1
-                    if removed >= max_unlinks:
-                        break
-            except OSError:
-                continue
-        if removed >= max_unlinks:
-            break
+    stack: list[str] = [str(root)]
+    while stack and removed < max_unlinks:
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                                try:
+                                    os.unlink(entry.path)
+                                    removed += 1
+                                    if removed >= max_unlinks:
+                                        break
+                                except FileNotFoundError:
+                                    pass
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
     try:
         write_text_atomic_stdlib(marker, f"{ts:.0f}\n")

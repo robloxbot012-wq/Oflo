@@ -29,12 +29,18 @@ public sealed class LanStatsServer : IDisposable
     internal const int MaxHeaderBytes = 32 * 1024;
     internal const long MaxUpdatePushBytes = 350L * 1024 * 1024;
     internal const int MaxSampleBodyBytes = 64 * 1024;
+    private static readonly UTF8Encoding Utf8NoBom = AtomicFileStore.Utf8NoBom;
+    private static readonly JsonSerializerOptions IndentedJsonOpts = AtomicFileStore.IndentedJsonOptions;
+    private static readonly byte[] ChunkedCrlf = Encoding.ASCII.GetBytes("\r\n");
+    private static readonly byte[] ChunkedFinal = Encoding.ASCII.GetBytes("0\r\n\r\n");
+    private static readonly TimeSpan ResponseWriteTimeout = TimeSpan.FromSeconds(5);
 
     private readonly TelemetryStore _store;
     private readonly int _port;
     private readonly bool _enableBackgroundServices;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(2) };
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _clientConcurrencyGate = new(64, 64);
     private TcpListener? _listener;
     private readonly object _sampleWriteLock = new();
 
@@ -58,6 +64,7 @@ public sealed class LanStatsServer : IDisposable
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
     internal Func<ClusterStatusSnapshot?>? ClusterStatusProviderOverride { get; set; }
     private readonly HttpClient _clusterProxyHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly HttpClient _clusterTrainHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
     internal bool BackgroundServicesEnabled => _enableBackgroundServices;
     internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
 
@@ -117,6 +124,7 @@ public sealed class LanStatsServer : IDisposable
     private readonly object _recoveryErrorLock = new();
     private string _lastRecoveryError = "";
     private readonly List<string> _recentRecoveryErrors = new();
+    private readonly ConcurrentDictionary<string, long> _throttledRecoveryTicks = new(StringComparer.Ordinal);
 
     internal int ConsecutiveInferenceFailures => Volatile.Read(ref _consecutiveInferenceFailures);
     internal Task? LastAutoRecoveryTask => Volatile.Read(ref _lastAutoRecoveryTask);
@@ -162,6 +170,21 @@ public sealed class LanStatsServer : IDisposable
         Trace.WriteLine($"[LanStatsServer] {msg}");
     }
 
+    private void RecordRecoveryErrorThrottled(string stage, Exception? ex, string? detail = null, int minIntervalSeconds = 10)
+    {
+        string key = ex != null ? $"{stage}|{ex.GetType().Name}" : stage;
+        long nowTicks = UtcNow().UtcTicks;
+        long minTicks = TimeSpan.FromSeconds(Math.Max(1, minIntervalSeconds)).Ticks;
+        if (_throttledRecoveryTicks.TryGetValue(key, out long prevTicks) && (nowTicks - prevTicks) < minTicks)
+            return;
+
+        if (_throttledRecoveryTicks.Count > 128)
+            _throttledRecoveryTicks.Clear();
+
+        _throttledRecoveryTicks[key] = nowTicks;
+        RecordRecoveryError(stage, ex, detail);
+    }
+
     internal static void MoveFileAtomicWithRetry(string tmpPath, string destPath, int maxAttempts = 5)
     {
         int attempts = Math.Max(1, maxAttempts);
@@ -179,6 +202,31 @@ public sealed class LanStatsServer : IDisposable
                 && attempt < attempts)
             {
                 Thread.Sleep(40 * attempt);
+            }
+        }
+    }
+
+    internal static async Task MoveFileAtomicWithRetryAsync(
+        string tmpPath,
+        string destPath,
+        int maxAttempts = 5,
+        CancellationToken ct = default)
+    {
+        int attempts = Math.Max(1, maxAttempts);
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                File.Move(tmpPath, destPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (
+                (ex is IOException || ex is UnauthorizedAccessException)
+                && ex is not FileNotFoundException
+                && ex is not DirectoryNotFoundException
+                && attempt < attempts)
+            {
+                await Task.Delay(40 * attempt, ct).ConfigureAwait(false);
             }
         }
     }
@@ -201,6 +249,29 @@ public sealed class LanStatsServer : IDisposable
             catch (Exception ex)
             {
                 RecordRecoveryError($"DeleteFileWithRetry({Path.GetFileName(path)})", ex);
+                return;
+            }
+        }
+    }
+
+    internal async Task DeleteFileWithRetryAsync(string path, int maxAttempts = 5, CancellationToken ct = default)
+    {
+        int attempts = Math.Max(1, maxAttempts);
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < attempts)
+            {
+                await Task.Delay(40 * attempt, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError($"DeleteFileWithRetryAsync({Path.GetFileName(path)})", ex);
                 return;
             }
         }
@@ -338,17 +409,32 @@ public sealed class LanStatsServer : IDisposable
         try
         {
             var path = EffectiveContinuousModePath;
-            if (!File.Exists(path)) return (false, "");
-            using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(path, Encoding.UTF8)));
-            bool enabled = doc.RootElement.TryGetProperty("continuousEnabled", out var ce)
-                && (ce.ValueKind == JsonValueKind.True || ce.ValueKind == JsonValueKind.False)
-                && ce.GetBoolean();
-            string reason = doc.RootElement.TryGetProperty("pauseReason", out var pr) && pr.ValueKind == JsonValueKind.String
-                ? (pr.GetString() ?? "")
-                : "";
-            return (enabled, reason);
+            if (!AtomicFileStore.TryReadJsonDocumentWithRecovery(path, out var doc, out bool recovered, out string? err)
+                || doc == null)
+            {
+                if (!string.IsNullOrWhiteSpace(err))
+                    RecordRecoveryErrorThrottled("ReadContinuousModeState", null, err);
+                return (false, "");
+            }
+
+            using (doc)
+            {
+                if (recovered)
+                    RecordRecoveryErrorThrottled("ReadContinuousModeState.RecoveredFromBackup", null, path);
+
+                bool enabled = doc.RootElement.TryGetProperty("continuousEnabled", out var ce)
+                    && (ce.ValueKind == JsonValueKind.True || ce.ValueKind == JsonValueKind.False)
+                    && ce.GetBoolean();
+                string reason = doc.RootElement.TryGetProperty("pauseReason", out var pr) && pr.ValueKind == JsonValueKind.String
+                    ? (pr.GetString() ?? "")
+                    : "";
+                return (enabled, reason);
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            RecordRecoveryErrorThrottled("ReadContinuousModeState", ex);
+        }
         return (false, "");
     }
 
@@ -356,24 +442,18 @@ public sealed class LanStatsServer : IDisposable
 
     private void WriteContinuousModeEnabled(bool enabled)
     {
-        string? tmp = null;
         try
         {
             var path = EffectiveContinuousModePath;
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var json = JsonSerializer.Serialize(new
             {
                 continuousEnabled = enabled,
                 updatedUtc = UtcNow().ToString("o")
-            }, new JsonSerializerOptions { WriteIndented = true });
-            tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            MoveFileAtomicWithRetry(tmp, path);
+            }, IndentedJsonOpts);
+            AtomicFileStore.WriteTextAtomic(path, json, AtomicFileStore.IsValidJson);
         }
         catch (Exception ex)
         {
-            if (tmp != null) TryCleanupTempFile(tmp);
             RecordRecoveryError("WriteContinuousModeEnabled", ex);
         }
     }
@@ -385,13 +465,14 @@ public sealed class LanStatsServer : IDisposable
             var path = EffectivePauseForQueryPath;
             if (!File.Exists(path)) return null;
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
             var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
             if (string.IsNullOrWhiteSpace(raw)) return null;
             return JsonSerializer.Deserialize<PauseForQueryState>(raw, _jsonOpts);
         }
-        catch
+        catch (Exception ex)
         {
+            RecordRecoveryErrorThrottled("ReadPauseForQueryState", ex);
             return null;
         }
     }
@@ -399,20 +480,8 @@ public sealed class LanStatsServer : IDisposable
     private void WritePauseForQueryState(PauseForQueryState state)
     {
         var path = EffectivePauseForQueryPath;
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
-        var tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-        try
-        {
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            MoveFileAtomicWithRetry(tmp, path);
-        }
-        catch
-        {
-            TryCleanupTempFile(tmp);
-            throw;
-        }
+        var json = JsonSerializer.Serialize(state, IndentedJsonOpts);
+        AtomicFileStore.WriteTextAtomic(path, json, AtomicFileStore.IsValidJson);
     }
 
     private void DeletePauseForQueryState()
@@ -1247,18 +1316,27 @@ public sealed class LanStatsServer : IDisposable
         try
         {
             var statusPath = EffectiveTrainingStatusPath;
-            if (File.Exists(statusPath))
+            if (AtomicFileStore.TryReadTextWithRecovery(
+                    statusPath,
+                    AtomicFileStore.IsValidJson,
+                    out string? raw,
+                    out bool recovered,
+                    out string? err)
+                && !string.IsNullOrWhiteSpace(raw))
             {
-                using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
-                var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
-                if (!string.IsNullOrWhiteSpace(raw))
-                {
-                    status = ParseTrainingStatusTolerant(raw);
-                }
+                if (recovered)
+                    RecordRecoveryErrorThrottled("ReadTrainingStatus.RecoveredFromBackup", null, statusPath);
+                status = ParseTrainingStatusTolerant(raw);
+            }
+            else if (!string.IsNullOrWhiteSpace(err))
+            {
+                RecordRecoveryErrorThrottled("ReadTrainingStatus", null, err);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            RecordRecoveryErrorThrottled("ReadTrainingStatus", ex);
+        }
 
         NormalizeTrainingStatus(status);
 
@@ -1300,6 +1378,9 @@ public sealed class LanStatsServer : IDisposable
                 {
                     status.State = hasPauseMarker ? "paused_for_query" : "stopped";
                     status.Pid = 0;
+                    status.ClusterTrainingActive = false;
+                    if (!hasPauseMarker)
+                        status.LoopHealth = "stopped";
                     isActiveState = false;
                 }
             }
@@ -1310,6 +1391,17 @@ public sealed class LanStatsServer : IDisposable
                 || string.Equals(status.State, "idle", StringComparison.OrdinalIgnoreCase))
             {
                 status.State = "paused_for_query";
+            }
+        }
+
+        if (!isActiveState && liveClusterStatus?.Training?.Active != true)
+        {
+            status.ClusterTrainingActive = false;
+            if ((string.Equals(status.State, "stopped", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status.State, "idle", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(status.LoopHealth, "healthy", StringComparison.OrdinalIgnoreCase))
+            {
+                status.LoopHealth = "stopped";
             }
         }
 
@@ -1352,29 +1444,46 @@ public sealed class LanStatsServer : IDisposable
         status.ContinuousEnabled = ReadContinuousModeEnabled();
         status.StopRequested = File.Exists(EffectiveStopFlagPath);
         var activeModelPath = EffectiveActiveModelPath;
-        if (File.Exists(activeModelPath))
+        try
         {
-            try
+            if (AtomicFileStore.TryReadJsonDocumentWithRecovery(
+                    activeModelPath,
+                    out var amDoc,
+                    out bool amRecovered,
+                    out string? amErr)
+                && amDoc != null)
             {
-                using var amDoc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(activeModelPath, Encoding.UTF8)));
-                var r = amDoc.RootElement;
-                if (r.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
+                using (amDoc)
                 {
-                    string activeVer = v.GetString()!.Trim();
-                    status.ActiveVersion = activeVer;
-                    if (string.IsNullOrWhiteSpace(status.AdapterVersion)
-                        || (string.Equals(status.AdapterVersion, "base", StringComparison.OrdinalIgnoreCase)
-                            && string.IsNullOrWhiteSpace(status.CandidateVersion)))
+                    if (amRecovered)
+                        RecordRecoveryErrorThrottled("ReadActiveModel.RecoveredFromBackup", null, activeModelPath);
+
+                    var r = amDoc.RootElement;
+                    if (r.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
                     {
-                        status.AdapterVersion = activeVer;
+                        string activeVer = v.GetString()!.Trim();
+                        status.ActiveVersion = activeVer;
+                        if (string.IsNullOrWhiteSpace(status.AdapterVersion)
+                            || (string.Equals(status.AdapterVersion, "base", StringComparison.OrdinalIgnoreCase)
+                                && string.IsNullOrWhiteSpace(status.CandidateVersion)))
+                        {
+                            status.AdapterVersion = activeVer;
+                        }
                     }
+                    if (r.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(d.GetString()))
+                        status.ActiveModelDigest = d.GetString()!;
+                    if (!status.LiveTestingLoss.HasValue && r.TryGetProperty("testingLoss", out var tl) && tl.TryGetDouble(out var tlv) && double.IsFinite(tlv))
+                        status.LiveTestingLoss = tlv;
                 }
-                if (r.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(d.GetString()))
-                    status.ActiveModelDigest = d.GetString()!;
-                if (!status.LiveTestingLoss.HasValue && r.TryGetProperty("testingLoss", out var tl) && tl.TryGetDouble(out var tlv) && double.IsFinite(tlv))
-                    status.LiveTestingLoss = tlv;
             }
-            catch { }
+            else if (!string.IsNullOrWhiteSpace(amErr))
+            {
+                RecordRecoveryErrorThrottled("ReadActiveModel", null, amErr);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryErrorThrottled("ReadActiveModel", ex);
         }
 
         ReconcileTrainingEvalAndVersionFields(status);
@@ -1405,9 +1514,9 @@ public sealed class LanStatsServer : IDisposable
                 status.TelemetryUrl = tr.TelemetryUrl.Trim();
             if (!string.IsNullOrWhiteSpace(tr.ParallelismMode) && string.IsNullOrWhiteSpace(status.ParallelismMode))
                 status.ParallelismMode = tr.ParallelismMode.Trim();
+            status.ClusterTrainingActive = tr.Active;
             if (tr.Active)
             {
-                status.ClusterTrainingActive = true;
                 if (!string.IsNullOrWhiteSpace(tr.State))
                     status.State = tr.State.Trim();
                 else if (string.Equals(status.State, "idle", StringComparison.OrdinalIgnoreCase)
@@ -1908,76 +2017,155 @@ public sealed class LanStatsServer : IDisposable
     }
 
     internal static string SerializeStatsSnapshot(StatsSnapshot snap)
+        => Utf8NoBom.GetString(SerializeStatsSnapshotUtf8(snap));
+
+    internal static byte[] SerializeStatsSnapshotUtf8(StatsSnapshot snap)
     {
         ReconcileTrainingEvalAndVersionFields(snap?.TrainingStatus);
+        byte[] baseBytes = JsonSerializer.SerializeToUtf8Bytes(snap);
         var telemetry = ClusterTrainingTelemetryStore.Get(snap?.TrainingStatus);
         if (telemetry == null || !telemetry.HasAnyMetric)
-            return JsonSerializer.Serialize(snap);
+            return baseBytes;
 
         try
         {
-            var node = JsonSerializer.SerializeToNode(snap) as JsonObject;
-            if (node != null && node["trainingStatus"] is JsonObject tsObj)
+            using var doc = JsonDocument.Parse(baseBytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return baseBytes;
+
+            var buffer = new ArrayBufferWriter<byte>(baseBytes.Length + 512);
+            using (var writer = new Utf8JsonWriter(buffer))
             {
-                if (telemetry.ClusterSamplesPerSec.HasValue && double.IsFinite(telemetry.ClusterSamplesPerSec.Value))
-                    tsObj["clusterSamplesPerSec"] = telemetry.ClusterSamplesPerSec.Value;
-                if (telemetry.ClusterTokensPerSec.HasValue && double.IsFinite(telemetry.ClusterTokensPerSec.Value))
-                    tsObj["clusterTokensPerSec"] = telemetry.ClusterTokensPerSec.Value;
-                if (telemetry.ClusterSpeedupRatio.HasValue && double.IsFinite(telemetry.ClusterSpeedupRatio.Value))
-                    tsObj["clusterSpeedupRatio"] = telemetry.ClusterSpeedupRatio.Value;
-                if (!string.IsNullOrWhiteSpace(telemetry.ParallelismMode))
-                    tsObj["parallelismMode"] = telemetry.ParallelismMode;
-                if (!string.IsNullOrWhiteSpace(telemetry.SyncCoupling))
-                    tsObj["syncCoupling"] = telemetry.SyncCoupling;
-                if (telemetry.AsyncReplica.HasValue)
-                    tsObj["asyncReplica"] = telemetry.AsyncReplica.Value;
-                if (telemetry.LeaseTtlSec.HasValue)
-                    tsObj["leaseTtlSec"] = telemetry.LeaseTtlSec.Value;
-                if (telemetry.LastStalenessTau.HasValue)
-                    tsObj["lastStalenessTau"] = telemetry.LastStalenessTau.Value;
-                if (telemetry.DeltaCompressionRatio.HasValue && double.IsFinite(telemetry.DeltaCompressionRatio.Value))
-                    tsObj["deltaCompressionRatio"] = telemetry.DeltaCompressionRatio.Value;
-                if (telemetry.AsyncAcceptedCount.HasValue)
-                    tsObj["asyncAcceptedCount"] = telemetry.AsyncAcceptedCount.Value;
-                if (telemetry.AsyncRejectedStaleCount.HasValue)
-                    tsObj["asyncRejectedStaleCount"] = telemetry.AsyncRejectedStaleCount.Value;
-                if (telemetry.AsyncRejectedCosineCount.HasValue)
-                    tsObj["asyncRejectedCosineCount"] = telemetry.AsyncRejectedCosineCount.Value;
-                if (telemetry.AsyncPendingCount.HasValue)
-                    tsObj["asyncPendingCount"] = telemetry.AsyncPendingCount.Value;
-                if (telemetry.BaselineStackSps.HasValue && double.IsFinite(telemetry.BaselineStackSps.Value))
-                    tsObj["baselineStackSps"] = telemetry.BaselineStackSps.Value;
-                if (telemetry.CurrentStackSps.HasValue && double.IsFinite(telemetry.CurrentStackSps.Value))
-                    tsObj["currentStackSps"] = telemetry.CurrentStackSps.Value;
-                if (telemetry.MonotonicSpeedupPct.HasValue && double.IsFinite(telemetry.MonotonicSpeedupPct.Value))
-                    tsObj["monotonicSpeedupPct"] = telemetry.MonotonicSpeedupPct.Value;
-                if (!string.IsNullOrWhiteSpace(telemetry.AutoReroutedReason))
-                    tsObj["autoReroutedReason"] = telemetry.AutoReroutedReason;
-                if (telemetry.BoundCoordinatorEndpoints is { Count: > 0 } eps)
-                    tsObj["boundCoordinatorEndpoints"] = JsonSerializer.SerializeToNode(eps);
-                if (telemetry.ContainerEngine.HasValue)
-                    tsObj["containerEngine"] = telemetry.ContainerEngine.Value;
-                if (!string.IsNullOrWhiteSpace(telemetry.TrainerBackend))
-                    tsObj["trainerBackend"] = telemetry.TrainerBackend;
-                if (!string.IsNullOrWhiteSpace(telemetry.HardwareBackend))
-                    tsObj["hardwareBackend"] = telemetry.HardwareBackend;
-                if (!string.IsNullOrWhiteSpace(telemetry.RuntimeMode))
-                    tsObj["runtimeMode"] = telemetry.RuntimeMode;
-                if (!string.IsNullOrWhiteSpace(telemetry.ActiveLinkClass))
-                    tsObj["activeLinkClass"] = telemetry.ActiveLinkClass;
-                if (telemetry.RttMs.HasValue && double.IsFinite(telemetry.RttMs.Value))
-                    tsObj["rttMs"] = telemetry.RttMs.Value;
-                if (telemetry.GoodputMbps.HasValue && double.IsFinite(telemetry.GoodputMbps.Value))
-                    tsObj["goodputMbps"] = telemetry.GoodputMbps.Value;
-                if (!string.IsNullOrWhiteSpace(telemetry.ClusterError) && string.IsNullOrWhiteSpace(snap?.TrainingStatus?.ClusterError))
-                    tsObj["clusterError"] = telemetry.ClusterError;
-                if (!string.IsNullOrWhiteSpace(telemetry.DegradedSoloReason) && string.IsNullOrWhiteSpace(snap?.TrainingStatus?.DegradedSoloReason))
-                    tsObj["degradedSoloReason"] = telemetry.DegradedSoloReason;
-                return node.ToJsonString();
+                writer.WriteStartObject();
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (prop.NameEquals("trainingStatus") && prop.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        writer.WritePropertyName("trainingStatus");
+                        writer.WriteStartObject();
+                        foreach (var tsProp in prop.Value.EnumerateObject())
+                        {
+                            if (!WillTelemetryOverrideTrainingStatusProp(tsProp.Name, telemetry, snap?.TrainingStatus))
+                                tsProp.WriteTo(writer);
+                        }
+                        WriteClusterTelemetryOverlayProperties(writer, telemetry, snap?.TrainingStatus);
+                        writer.WriteEndObject();
+                    }
+                    else
+                    {
+                        prop.WriteTo(writer);
+                    }
+                }
+                writer.WriteEndObject();
             }
+            return buffer.WrittenSpan.ToArray();
         }
-        catch { }
-        return JsonSerializer.Serialize(snap);
+        catch
+        {
+            return baseBytes;
+        }
+    }
+
+    private static bool WillTelemetryOverrideTrainingStatusProp(
+        string propName,
+        ClusterTrainingTelemetrySnapshot telemetry,
+        TrainingStatus? ts)
+    {
+        return propName switch
+        {
+            "clusterSamplesPerSec" => telemetry.ClusterSamplesPerSec.HasValue && double.IsFinite(telemetry.ClusterSamplesPerSec.Value),
+            "clusterTokensPerSec" => telemetry.ClusterTokensPerSec.HasValue && double.IsFinite(telemetry.ClusterTokensPerSec.Value),
+            "clusterSpeedupRatio" => telemetry.ClusterSpeedupRatio.HasValue && double.IsFinite(telemetry.ClusterSpeedupRatio.Value),
+            "parallelismMode" => !string.IsNullOrWhiteSpace(telemetry.ParallelismMode),
+            "syncCoupling" => !string.IsNullOrWhiteSpace(telemetry.SyncCoupling),
+            "asyncReplica" => telemetry.AsyncReplica.HasValue,
+            "leaseTtlSec" => telemetry.LeaseTtlSec.HasValue,
+            "lastStalenessTau" => telemetry.LastStalenessTau.HasValue,
+            "deltaCompressionRatio" => telemetry.DeltaCompressionRatio.HasValue && double.IsFinite(telemetry.DeltaCompressionRatio.Value),
+            "asyncAcceptedCount" => telemetry.AsyncAcceptedCount.HasValue,
+            "asyncRejectedStaleCount" => telemetry.AsyncRejectedStaleCount.HasValue,
+            "asyncRejectedCosineCount" => telemetry.AsyncRejectedCosineCount.HasValue,
+            "asyncPendingCount" => telemetry.AsyncPendingCount.HasValue,
+            "baselineStackSps" => telemetry.BaselineStackSps.HasValue && double.IsFinite(telemetry.BaselineStackSps.Value),
+            "currentStackSps" => telemetry.CurrentStackSps.HasValue && double.IsFinite(telemetry.CurrentStackSps.Value),
+            "monotonicSpeedupPct" => telemetry.MonotonicSpeedupPct.HasValue && double.IsFinite(telemetry.MonotonicSpeedupPct.Value),
+            "autoReroutedReason" => !string.IsNullOrWhiteSpace(telemetry.AutoReroutedReason),
+            "boundCoordinatorEndpoints" => telemetry.BoundCoordinatorEndpoints is { Count: > 0 },
+            "containerEngine" => telemetry.ContainerEngine.HasValue,
+            "trainerBackend" => !string.IsNullOrWhiteSpace(telemetry.TrainerBackend),
+            "hardwareBackend" => !string.IsNullOrWhiteSpace(telemetry.HardwareBackend),
+            "runtimeMode" => !string.IsNullOrWhiteSpace(telemetry.RuntimeMode),
+            "activeLinkClass" => !string.IsNullOrWhiteSpace(telemetry.ActiveLinkClass),
+            "rttMs" => telemetry.RttMs.HasValue && double.IsFinite(telemetry.RttMs.Value),
+            "goodputMbps" => telemetry.GoodputMbps.HasValue && double.IsFinite(telemetry.GoodputMbps.Value),
+            "clusterError" => !string.IsNullOrWhiteSpace(telemetry.ClusterError) && string.IsNullOrWhiteSpace(ts?.ClusterError),
+            "degradedSoloReason" => !string.IsNullOrWhiteSpace(telemetry.DegradedSoloReason) && string.IsNullOrWhiteSpace(ts?.DegradedSoloReason),
+            _ => false
+        };
+    }
+
+    private static void WriteClusterTelemetryOverlayProperties(
+        Utf8JsonWriter writer,
+        ClusterTrainingTelemetrySnapshot telemetry,
+        TrainingStatus? ts)
+    {
+        if (telemetry.ClusterSamplesPerSec.HasValue && double.IsFinite(telemetry.ClusterSamplesPerSec.Value))
+            writer.WriteNumber("clusterSamplesPerSec", telemetry.ClusterSamplesPerSec.Value);
+        if (telemetry.ClusterTokensPerSec.HasValue && double.IsFinite(telemetry.ClusterTokensPerSec.Value))
+            writer.WriteNumber("clusterTokensPerSec", telemetry.ClusterTokensPerSec.Value);
+        if (telemetry.ClusterSpeedupRatio.HasValue && double.IsFinite(telemetry.ClusterSpeedupRatio.Value))
+            writer.WriteNumber("clusterSpeedupRatio", telemetry.ClusterSpeedupRatio.Value);
+        if (!string.IsNullOrWhiteSpace(telemetry.ParallelismMode))
+            writer.WriteString("parallelismMode", telemetry.ParallelismMode);
+        if (!string.IsNullOrWhiteSpace(telemetry.SyncCoupling))
+            writer.WriteString("syncCoupling", telemetry.SyncCoupling);
+        if (telemetry.AsyncReplica.HasValue)
+            writer.WriteBoolean("asyncReplica", telemetry.AsyncReplica.Value);
+        if (telemetry.LeaseTtlSec.HasValue)
+            writer.WriteNumber("leaseTtlSec", telemetry.LeaseTtlSec.Value);
+        if (telemetry.LastStalenessTau.HasValue)
+            writer.WriteNumber("lastStalenessTau", telemetry.LastStalenessTau.Value);
+        if (telemetry.DeltaCompressionRatio.HasValue && double.IsFinite(telemetry.DeltaCompressionRatio.Value))
+            writer.WriteNumber("deltaCompressionRatio", telemetry.DeltaCompressionRatio.Value);
+        if (telemetry.AsyncAcceptedCount.HasValue)
+            writer.WriteNumber("asyncAcceptedCount", telemetry.AsyncAcceptedCount.Value);
+        if (telemetry.AsyncRejectedStaleCount.HasValue)
+            writer.WriteNumber("asyncRejectedStaleCount", telemetry.AsyncRejectedStaleCount.Value);
+        if (telemetry.AsyncRejectedCosineCount.HasValue)
+            writer.WriteNumber("asyncRejectedCosineCount", telemetry.AsyncRejectedCosineCount.Value);
+        if (telemetry.AsyncPendingCount.HasValue)
+            writer.WriteNumber("asyncPendingCount", telemetry.AsyncPendingCount.Value);
+        if (telemetry.BaselineStackSps.HasValue && double.IsFinite(telemetry.BaselineStackSps.Value))
+            writer.WriteNumber("baselineStackSps", telemetry.BaselineStackSps.Value);
+        if (telemetry.CurrentStackSps.HasValue && double.IsFinite(telemetry.CurrentStackSps.Value))
+            writer.WriteNumber("currentStackSps", telemetry.CurrentStackSps.Value);
+        if (telemetry.MonotonicSpeedupPct.HasValue && double.IsFinite(telemetry.MonotonicSpeedupPct.Value))
+            writer.WriteNumber("monotonicSpeedupPct", telemetry.MonotonicSpeedupPct.Value);
+        if (!string.IsNullOrWhiteSpace(telemetry.AutoReroutedReason))
+            writer.WriteString("autoReroutedReason", telemetry.AutoReroutedReason);
+        if (telemetry.BoundCoordinatorEndpoints is { Count: > 0 } eps)
+        {
+            writer.WritePropertyName("boundCoordinatorEndpoints");
+            JsonSerializer.Serialize(writer, eps);
+        }
+        if (telemetry.ContainerEngine.HasValue)
+            writer.WriteBoolean("containerEngine", telemetry.ContainerEngine.Value);
+        if (!string.IsNullOrWhiteSpace(telemetry.TrainerBackend))
+            writer.WriteString("trainerBackend", telemetry.TrainerBackend);
+        if (!string.IsNullOrWhiteSpace(telemetry.HardwareBackend))
+            writer.WriteString("hardwareBackend", telemetry.HardwareBackend);
+        if (!string.IsNullOrWhiteSpace(telemetry.RuntimeMode))
+            writer.WriteString("runtimeMode", telemetry.RuntimeMode);
+        if (!string.IsNullOrWhiteSpace(telemetry.ActiveLinkClass))
+            writer.WriteString("activeLinkClass", telemetry.ActiveLinkClass);
+        if (telemetry.RttMs.HasValue && double.IsFinite(telemetry.RttMs.Value))
+            writer.WriteNumber("rttMs", telemetry.RttMs.Value);
+        if (telemetry.GoodputMbps.HasValue && double.IsFinite(telemetry.GoodputMbps.Value))
+            writer.WriteNumber("goodputMbps", telemetry.GoodputMbps.Value);
+        if (!string.IsNullOrWhiteSpace(telemetry.ClusterError) && string.IsNullOrWhiteSpace(ts?.ClusterError))
+            writer.WriteString("clusterError", telemetry.ClusterError);
+        if (!string.IsNullOrWhiteSpace(telemetry.DegradedSoloReason) && string.IsNullOrWhiteSpace(ts?.DegradedSoloReason))
+            writer.WriteString("degradedSoloReason", telemetry.DegradedSoloReason);
     }
 
     internal static void NormalizeTrainingStatus(TrainingStatus status)
@@ -2110,20 +2298,14 @@ public sealed class LanStatsServer : IDisposable
 
     private void WriteTrainingStatusFile(TrainingStatus status)
     {
-        string? tmp = null;
         try
         {
             var path = EffectiveTrainingStatusPath;
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(status, new JsonSerializerOptions { WriteIndented = true });
-            tmp = path + ".monitor.tmp." + Guid.NewGuid().ToString("N")[..8];
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            MoveFileAtomicWithRetry(tmp, path);
+            var json = JsonSerializer.Serialize(status, IndentedJsonOpts);
+            AtomicFileStore.WriteTextAtomic(path, json, AtomicFileStore.IsValidJson);
         }
         catch (Exception ex)
         {
-            if (tmp != null) TryCleanupTempFile(tmp);
             RecordRecoveryError("WriteTrainingStatusFile", ex);
         }
     }
@@ -2156,7 +2338,7 @@ public sealed class LanStatsServer : IDisposable
         {
             if (!File.Exists(lockPath)) return 0;
             using var fs = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
             var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
             if (string.IsNullOrWhiteSpace(raw)) return 0;
             using var doc = JsonDocument.Parse(raw);
@@ -2180,7 +2362,7 @@ public sealed class LanStatsServer : IDisposable
         {
             if (!File.Exists(statusPath)) return (state, statusPid, childPid);
             using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
             var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
             if (string.IsNullOrWhiteSpace(raw)) return (state, statusPid, childPid);
             using var doc = JsonDocument.Parse(raw);
@@ -2214,21 +2396,15 @@ public sealed class LanStatsServer : IDisposable
 
     private void PatchTrainingStatusRecoveredStaleLock(string statusPath, int deadPid, DateTimeOffset now)
     {
-        string? tmp = null;
         try
         {
-            var dir = Path.GetDirectoryName(statusPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
             JsonObject node;
-            if (File.Exists(statusPath))
+            if (AtomicFileStore.TryReadTextWithRecovery(statusPath, AtomicFileStore.IsValidJson, out string? raw, out _, out _)
+                && !string.IsNullOrWhiteSpace(raw))
             {
                 try
                 {
-                    using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
-                    var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
-                    node = (!string.IsNullOrWhiteSpace(raw) ? JsonNode.Parse(raw) as JsonObject : null) ?? new JsonObject();
+                    node = (JsonNode.Parse(raw) as JsonObject) ?? new JsonObject();
                 }
                 catch
                 {
@@ -2251,13 +2427,10 @@ public sealed class LanStatsServer : IDisposable
             node["updatedUtc"] = nowIso;
             node["lastResult"] = "Recovered from stale training lock";
 
-            tmp = statusPath + ".reap.tmp." + Guid.NewGuid().ToString("N")[..8];
-            File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-            MoveFileAtomicWithRetry(tmp, statusPath);
+            AtomicFileStore.WriteTextAtomic(statusPath, node.ToJsonString(IndentedJsonOpts), AtomicFileStore.IsValidJson);
         }
         catch (Exception ex)
         {
-            if (tmp != null) TryCleanupTempFile(tmp);
             RecordRecoveryError("PatchTrainingStatusRecoveredStaleLock", ex);
         }
     }
@@ -2289,7 +2462,13 @@ public sealed class LanStatsServer : IDisposable
                 return false;
             }
 
-            bool anyPidAlive = (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
+            var liveClusterForReap = ClusterStatusProviderOverride != null
+                ? ClusterStatusProviderOverride()
+                : Volatile.Read(ref _cachedClusterStatus);
+            bool containerTrainingActive = liveClusterForReap?.Training?.Active == true;
+
+            bool anyPidAlive = containerTrainingActive
+                || (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
                 || (runLockPid > 0 && CheckProcessAlive(runLockPid))
                 || (statusPid > 0 && CheckProcessAlive(statusPid))
                 || (statusChildPid > 0 && CheckProcessAlive(statusChildPid));
@@ -2351,6 +2530,7 @@ public sealed class LanStatsServer : IDisposable
         bool hasPauseMarker = File.Exists(EffectivePauseForQueryPath);
         int livePid = 0;
         string state = "";
+        bool statusContainerEngine = false;
 
         if (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
         {
@@ -2368,7 +2548,7 @@ public sealed class LanStatsServer : IDisposable
             if (File.Exists(statusPath))
             {
                 using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+                using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
                 var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
                 if (!string.IsNullOrWhiteSpace(raw))
                 {
@@ -2383,6 +2563,11 @@ public sealed class LanStatsServer : IDisposable
                             if (prop.Name.Equals("state", StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
                             {
                                 state = (prop.Value.GetString() ?? "").Trim();
+                            }
+                            else if (prop.Name.Equals("containerEngine", StringComparison.OrdinalIgnoreCase)
+                                && (prop.Value.ValueKind == JsonValueKind.True || prop.Value.ValueKind == JsonValueKind.False))
+                            {
+                                statusContainerEngine = prop.Value.GetBoolean();
                             }
                             else if (prop.Name.Equals("pid", StringComparison.OrdinalIgnoreCase))
                             {
@@ -2418,14 +2603,23 @@ public sealed class LanStatsServer : IDisposable
         }
         catch { }
 
+        var liveClusterForLock = ClusterStatusProviderOverride != null
+            ? ClusterStatusProviderOverride()
+            : Volatile.Read(ref _cachedClusterStatus);
+        bool containerManagedActive = (statusContainerEngine || liveClusterForLock?.Training?.ContainerEngine == true)
+            && liveClusterForLock?.Training?.Active == true;
+
         bool pidAlive = livePid > 0;
-        bool pausedForQuery = !pidAlive && (hasPauseMarker || state.Equals("paused_for_query", StringComparison.OrdinalIgnoreCase));
+        bool activeLocked = pidAlive || containerManagedActive;
+        bool pausedForQuery = !activeLocked && (hasPauseMarker || state.Equals("paused_for_query", StringComparison.OrdinalIgnoreCase));
         string reason = pidAlive
             ? (hasPauseMarker ? "pausing_for_query" : "training_pid_alive")
-            : (pausedForQuery ? "paused_for_query" : "unlocked");
+            : (containerManagedActive
+                ? "container_cluster_training_active"
+                : (pausedForQuery ? "paused_for_query" : "unlocked"));
 
         return new TrainingLockState(
-            ActiveLocked: pidAlive,
+            ActiveLocked: activeLocked,
             PidAlive: pidAlive,
             LivePid: livePid,
             PausedForQuery: pausedForQuery,
@@ -2455,13 +2649,12 @@ public sealed class LanStatsServer : IDisposable
 
         var cluster = cfg?.Cluster;
         var trainCfg = cluster?.Training;
-        bool hasMultiGpuPool = activeParticipants != null && activeParticipants.Count >= 2;
         bool clusterTrainActive = !string.IsNullOrWhiteSpace(clusterRoleOverride)
             || (cfg != null
                 && cluster != null
                 && trainCfg != null
                 && (cfg.Role == OfloRole.Cluster || cluster.Enabled)
-                && (trainCfg.Enabled || hasMultiGpuPool));
+                && trainCfg.Enabled);
 
         if (clusterTrainActive)
         {
@@ -2713,12 +2906,17 @@ public sealed class LanStatsServer : IDisposable
     }
 
     internal List<ClusterPeerDto> BuildCombinedClusterPeersForTraining()
+        => MergeClusterPeersForTraining(TryFetchLiveClusterPeersSync());
+
+    internal async Task<List<ClusterPeerDto>> BuildCombinedClusterPeersForTrainingAsync(CancellationToken ct = default)
+        => MergeClusterPeersForTraining(await TryFetchLiveClusterPeersAsync(ct).ConfigureAwait(false));
+
+    private List<ClusterPeerDto> MergeClusterPeersForTraining(IReadOnlyList<ClusterPeerDto>? livePeers)
     {
         var merged = new List<ClusterPeerDto>();
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var livePeers = TryFetchLiveClusterPeersSync();
         if (livePeers != null)
         {
             foreach (var p in livePeers)
@@ -2777,6 +2975,34 @@ public sealed class LanStatsServer : IDisposable
         return merged;
     }
 
+    private async Task<IReadOnlyList<ClusterPeerDto>?> TryFetchLiveClusterPeersAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(600));
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/oflo/cluster/status");
+            string? token = ResolveExpectedHostToken();
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            var snap = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
+            return snap?.Peers;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryErrorThrottled("TryFetchLiveClusterPeersAsync", ex);
+            return null;
+        }
+    }
+
     private IReadOnlyList<ClusterPeerDto>? TryFetchLiveClusterPeersSync()
     {
         try
@@ -2793,10 +3019,98 @@ public sealed class LanStatsServer : IDisposable
             var snap = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
             return snap?.Peers;
         }
-        catch
+        catch (Exception ex)
         {
+            RecordRecoveryErrorThrottled("TryFetchLiveClusterPeersSync", ex);
             return null;
         }
+    }
+
+    internal async Task<(string HttpStatus, string JsonBody)> HandleTrainStartAsync(
+        bool autoResume = false,
+        bool? continuousOverride = null,
+        bool forceDisableCluster = false,
+        bool? freshSessionOverride = null,
+        string? parallelismModeOverride = null,
+        string? trainerBackendOverride = null,
+        bool? containerEngineOverride = null,
+        bool? requireClusterOverride = null,
+        CancellationToken ct = default)
+    {
+        bool enableContinuous = continuousOverride ?? true;
+        TrainingStatus current;
+        OfloConfig? preCfg;
+        bool preClusterRole;
+        bool preContainerEnabled;
+
+        lock (_trainLock)
+        {
+            current = ReadTrainingStatus();
+            var lockState = EvaluateTrainingLockState();
+            if (lockState.PidAlive || lockState.ActiveLocked)
+            {
+                if (enableContinuous) WriteContinuousModeEnabled(true);
+                return ("409 Conflict", JsonSerializer.Serialize(new { ok = false, error = "Training already running", pid = lockState.LivePid }));
+            }
+
+            if (TrainStartHandlerOverride != null)
+            {
+                DeletePauseForQueryState();
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                return TrainStartHandlerOverride(autoResume, enableContinuous);
+            }
+
+            preCfg = OfloConfigStore?.Load();
+            preClusterRole = !forceDisableCluster
+                && preCfg != null
+                && (((preCfg.Role == OfloRole.Cluster || preCfg.Cluster.Enabled) && preCfg.Cluster.Training.Enabled)
+                    || containerEngineOverride == true);
+            preContainerEnabled = containerEngineOverride ?? (preCfg?.Cluster?.Training?.ContainerEngine ?? true);
+        }
+
+        List<ClusterPeerDto>? prefetchedPeers = null;
+        if (preClusterRole && preCfg != null)
+        {
+            prefetchedPeers = await BuildCombinedClusterPeersForTrainingAsync(ct).ConfigureAwait(false);
+            if (preContainerEnabled)
+            {
+                bool hasPairedPeers = prefetchedPeers.Count >= 2
+                    || preCfg.LanHost != null
+                    || (PairingManager?.GetPairedClients().Count ?? 0) > 0;
+                bool effectiveRequireCluster = requireClusterOverride
+                    ?? preCfg.Cluster.Training.EffectiveRequireCluster(hasPairedPeers);
+                var planReq = OfloControlClient.BuildClusterTrainingPlanRequest(
+                    preCfg,
+                    hasPairedPeers: hasPairedPeers,
+                    freshSessionOverride: freshSessionOverride,
+                    parallelismModeOverride: parallelismModeOverride,
+                    trainerBackendOverride: trainerBackendOverride,
+                    containerEngineOverride: true,
+                    requireClusterOverride: effectiveRequireCluster);
+
+                var (handled, httpStatus, jsonBody) = await TryDispatchContainerClusterTrainStartAsync(
+                    planReq,
+                    current,
+                    enableContinuous,
+                    autoResume,
+                    effectiveRequireCluster,
+                    ct).ConfigureAwait(false);
+                if (handled)
+                    return (httpStatus, jsonBody);
+            }
+        }
+
+        return HandleTrainStartCore(
+            autoResume,
+            continuousOverride,
+            forceDisableCluster,
+            freshSessionOverride,
+            parallelismModeOverride,
+            trainerBackendOverride,
+            containerEngineOverride,
+            requireClusterOverride,
+            prefetchedPeers: prefetchedPeers,
+            skipContainerDispatch: true);
     }
 
     internal (string HttpStatus, string JsonBody) HandleTrainStart(
@@ -2809,11 +3123,98 @@ public sealed class LanStatsServer : IDisposable
         bool? containerEngineOverride = null,
         bool? requireClusterOverride = null)
     {
+        bool enableContinuous = continuousOverride ?? true;
+        TrainingStatus current;
+        OfloConfig? preCfg;
+        bool preClusterRole;
+        bool preContainerEnabled;
+
+        lock (_trainLock)
+        {
+            current = ReadTrainingStatus();
+            var lockState = EvaluateTrainingLockState();
+            if (lockState.PidAlive || lockState.ActiveLocked)
+            {
+                if (enableContinuous) WriteContinuousModeEnabled(true);
+                return ("409 Conflict", JsonSerializer.Serialize(new { ok = false, error = "Training already running", pid = lockState.LivePid }));
+            }
+
+            if (TrainStartHandlerOverride != null)
+            {
+                DeletePauseForQueryState();
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                return TrainStartHandlerOverride(autoResume, enableContinuous);
+            }
+
+            preCfg = OfloConfigStore?.Load();
+            preClusterRole = !forceDisableCluster
+                && preCfg != null
+                && (((preCfg.Role == OfloRole.Cluster || preCfg.Cluster.Enabled) && preCfg.Cluster.Training.Enabled)
+                    || containerEngineOverride == true);
+            preContainerEnabled = containerEngineOverride ?? (preCfg?.Cluster?.Training?.ContainerEngine ?? true);
+        }
+
+        List<ClusterPeerDto>? prefetchedPeers = null;
+        if (preClusterRole && preCfg != null)
+        {
+            prefetchedPeers = BuildCombinedClusterPeersForTraining();
+            if (preContainerEnabled)
+            {
+                bool hasPairedPeers = prefetchedPeers.Count >= 2
+                    || preCfg.LanHost != null
+                    || (PairingManager?.GetPairedClients().Count ?? 0) > 0;
+                bool effectiveRequireCluster = requireClusterOverride
+                    ?? preCfg.Cluster.Training.EffectiveRequireCluster(hasPairedPeers);
+                var planReq = OfloControlClient.BuildClusterTrainingPlanRequest(
+                    preCfg,
+                    hasPairedPeers: hasPairedPeers,
+                    freshSessionOverride: freshSessionOverride,
+                    parallelismModeOverride: parallelismModeOverride,
+                    trainerBackendOverride: trainerBackendOverride,
+                    containerEngineOverride: true,
+                    requireClusterOverride: effectiveRequireCluster);
+
+                var (handled, httpStatus, jsonBody) = TryDispatchContainerClusterTrainStart(
+                    planReq,
+                    current,
+                    enableContinuous,
+                    autoResume,
+                    effectiveRequireCluster);
+                if (handled)
+                    return (httpStatus, jsonBody);
+            }
+        }
+
+        return HandleTrainStartCore(
+            autoResume,
+            continuousOverride,
+            forceDisableCluster,
+            freshSessionOverride,
+            parallelismModeOverride,
+            trainerBackendOverride,
+            containerEngineOverride,
+            requireClusterOverride,
+            prefetchedPeers: prefetchedPeers,
+            skipContainerDispatch: true);
+    }
+
+    private (string HttpStatus, string JsonBody) HandleTrainStartCore(
+        bool autoResume,
+        bool? continuousOverride,
+        bool forceDisableCluster,
+        bool? freshSessionOverride,
+        string? parallelismModeOverride,
+        string? trainerBackendOverride,
+        bool? containerEngineOverride,
+        bool? requireClusterOverride,
+        List<ClusterPeerDto>? prefetchedPeers,
+        bool skipContainerDispatch)
+    {
         lock (_trainLock)
         {
             var current = ReadTrainingStatus();
             var lockState = EvaluateTrainingLockState();
-            bool isRunning = lockState.PidAlive;
+            bool isRunning = lockState.PidAlive || lockState.ActiveLocked;
             int existingPid = lockState.LivePid;
             bool enableContinuous = continuousOverride ?? true;
 
@@ -2834,9 +3235,10 @@ public sealed class LanStatsServer : IDisposable
             var preCfg = OfloConfigStore?.Load();
             bool preClusterRole = !forceDisableCluster
                 && preCfg != null
-                && (preCfg.Role == OfloRole.Cluster || preCfg.Cluster.Enabled || preCfg.Cluster.Training.Enabled || containerEngineOverride == true);
+                && (((preCfg.Role == OfloRole.Cluster || preCfg.Cluster.Enabled) && preCfg.Cluster.Training.Enabled)
+                    || containerEngineOverride == true);
             bool preContainerEnabled = containerEngineOverride ?? (preCfg?.Cluster?.Training?.ContainerEngine ?? true);
-            if (preClusterRole && preContainerEnabled && preCfg != null)
+            if (!skipContainerDispatch && preClusterRole && preContainerEnabled && preCfg != null)
             {
                 var preLivePeers = BuildCombinedClusterPeersForTraining();
                 bool hasPairedPeers = preLivePeers.Count >= 2
@@ -2921,17 +3323,10 @@ public sealed class LanStatsServer : IDisposable
                             ["currentReuseFraction"] = null,
                             ["fit"] = null
                         };
-                        var tmpM = EffectiveContinuousMetricsPath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-                        try
-                        {
-                            File.WriteAllText(tmpM, JsonSerializer.Serialize(resetObj, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-                            MoveFileAtomicWithRetry(tmpM, EffectiveContinuousMetricsPath);
-                        }
-                        catch
-                        {
-                            TryCleanupTempFile(tmpM);
-                            throw;
-                        }
+                        AtomicFileStore.WriteTextAtomic(
+                            EffectiveContinuousMetricsPath,
+                            JsonSerializer.Serialize(resetObj, IndentedJsonOpts),
+                            AtomicFileStore.IsValidJson);
                     }
                     catch { }
                 }
@@ -2950,17 +3345,15 @@ public sealed class LanStatsServer : IDisposable
 
                 if (isClusterRole && ofloCfg != null)
                 {
-                    var livePeers = BuildCombinedClusterPeersForTraining();
+                    var livePeers = prefetchedPeers ?? BuildCombinedClusterPeersForTraining();
                     clusterPool = ClusterTrainingParticipantPlanner.EvaluateParticipants(
                         ofloCfg,
                         localGpuName: _latestGpu.Available ? _latestGpu.Name : null,
                         localVramTotalMb: _latestGpu.Available ? _latestGpu.VramTotalMb : 0,
                         livePeers: livePeers);
 
-                    // Auto-engage multi-GPU cluster training whenever >=2 contributing GPUs are online
-                    // in Cluster Mode (e.g. ServerPC RTX PRO 4000 + Host RTX 5080) OR explicitly enabled.
-                    isClusterTraining = ofloCfg.Cluster.Training.Enabled
-                        || clusterPool.IncludedParticipants.Count >= 2;
+                    // Respect explicit cluster.training.enabled toggle instead of auto-forcing cluster mode on >=2 GPUs.
+                    isClusterTraining = ofloCfg.Cluster.Training.Enabled;
 
                     if (isClusterTraining)
                     {
@@ -2975,14 +3368,14 @@ public sealed class LanStatsServer : IDisposable
                         {
                             try
                             {
-                                Directory.CreateDirectory(EffectiveTrainingStateDir);
                                 clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
                                 string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
-                                string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-                                File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
-                                MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                                AtomicFileStore.WriteTextAtomic(clusterNodesFilePath, nodesJson, AtomicFileStore.IsValidJson);
                             }
-                            catch { }
+                            catch (Exception ex)
+                            {
+                                RecordRecoveryErrorThrottled("WriteClusterTrainingNodes", ex);
+                            }
                         }
 
                         bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(ofloCfg);
@@ -3196,6 +3589,63 @@ public sealed class LanStatsServer : IDisposable
             psi.Environment["OFLO_CLUSTER_TOKEN"] = clusterToken.Trim();
     }
 
+    internal async Task<(bool Handled, string HttpStatus, string JsonBody)> TryDispatchContainerClusterTrainStartAsync(
+        ClusterTrainingPlanRequest planReq,
+        TrainingStatus current,
+        bool enableContinuous,
+        bool autoResume,
+        bool effectiveRequireCluster,
+        CancellationToken ct = default)
+    {
+        string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+        string? token = ResolveExpectedHostToken();
+        if (string.IsNullOrWhiteSpace(token))
+            token = OfloConfigStore?.EnsureHostAuthToken();
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/cluster/train/start")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(planReq), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
+
+            using var resp = await _clusterTrainHttp.SendAsync(req, cts.Token).ConfigureAwait(false);
+            string rawBody = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            int code = (int)resp.StatusCode;
+            bool isSuccess = resp.IsSuccessStatusCode;
+
+            lock (_trainLock)
+            {
+                return FinalizeContainerClusterTrainStartResponseLocked(
+                    isSuccess,
+                    code,
+                    rawBody,
+                    baseUrl,
+                    planReq,
+                    current,
+                    enableContinuous,
+                    autoResume,
+                    effectiveRequireCluster);
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_trainLock)
+            {
+                return HandleContainerClusterTrainStartExceptionLocked(
+                    ex,
+                    baseUrl,
+                    planReq,
+                    current,
+                    effectiveRequireCluster);
+            }
+        }
+    }
+
     internal (bool Handled, string HttpStatus, string JsonBody) TryDispatchContainerClusterTrainStart(
         ClusterTrainingPlanRequest planReq,
         TrainingStatus current,
@@ -3218,20 +3668,59 @@ public sealed class LanStatsServer : IDisposable
             if (!string.IsNullOrWhiteSpace(token))
                 req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
 
-            using var resp = _http.SendAsync(req, cts.Token).GetAwaiter().GetResult();
+            using var resp = _clusterTrainHttp.SendAsync(req, cts.Token).GetAwaiter().GetResult();
             string rawBody = resp.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
             int code = (int)resp.StatusCode;
 
-            ClusterTrainingActionResponse? actionResp = null;
-            try
+            lock (_trainLock)
             {
-                if (!string.IsNullOrWhiteSpace(rawBody))
-                    actionResp = JsonSerializer.Deserialize<ClusterTrainingActionResponse>(rawBody, _jsonOpts);
+                return FinalizeContainerClusterTrainStartResponseLocked(
+                    resp.IsSuccessStatusCode,
+                    code,
+                    rawBody,
+                    baseUrl,
+                    planReq,
+                    current,
+                    enableContinuous,
+                    autoResume,
+                    effectiveRequireCluster);
             }
-            catch { }
-
-            if (resp.IsSuccessStatusCode && (actionResp == null || actionResp.Ok))
+        }
+        catch (Exception ex)
+        {
+            lock (_trainLock)
             {
+                return HandleContainerClusterTrainStartExceptionLocked(
+                    ex,
+                    baseUrl,
+                    planReq,
+                    current,
+                    effectiveRequireCluster);
+            }
+        }
+    }
+
+    private (bool Handled, string HttpStatus, string JsonBody) FinalizeContainerClusterTrainStartResponseLocked(
+        bool isSuccessStatusCode,
+        int code,
+        string rawBody,
+        string baseUrl,
+        ClusterTrainingPlanRequest planReq,
+        TrainingStatus current,
+        bool enableContinuous,
+        bool autoResume,
+        bool effectiveRequireCluster)
+    {
+        ClusterTrainingActionResponse? actionResp = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(rawBody))
+                actionResp = JsonSerializer.Deserialize<ClusterTrainingActionResponse>(rawBody, _jsonOpts);
+        }
+        catch { }
+
+        if (isSuccessStatusCode && (actionResp == null || actionResp.Ok))
+        {
                 if (enableContinuous) WriteContinuousModeEnabled(true);
                 DeletePauseForQueryState();
                 try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
@@ -3400,36 +3889,72 @@ public sealed class LanStatsServer : IDisposable
                 containerEngine = true,
                 requireCluster = effectiveRequireCluster
             }));
+    }
+
+    private (bool Handled, string HttpStatus, string JsonBody) HandleContainerClusterTrainStartExceptionLocked(
+        Exception ex,
+        string baseUrl,
+        ClusterTrainingPlanRequest planReq,
+        TrainingStatus current,
+        bool effectiveRequireCluster)
+    {
+        if (effectiveRequireCluster)
+        {
+            string errMsg = $"Container cluster orchestrator ({baseUrl}) unreachable: {ex.Message}";
+            const string soloReason = "Silent solo fallback disabled because paired cluster peers require strict cluster execution (requireCluster=true).";
+            RecordRecoveryError("ContainerClusterTrainUnreachable", ex, errMsg);
+            current.State = "failed";
+            current.Stage = "cluster_error";
+            current.StageDetail = errMsg;
+            current.LastResult = errMsg;
+            current.ContainerEngine = true;
+            current.TrainerBackend = ClusterTrainerBackendCatalog.Normalize(planReq.TrainerBackend);
+            current.ClusterError = errMsg;
+            current.DegradedSoloReason = soloReason;
+            current.Pid = 0;
+            current.UpdatedUtc = UtcNow().ToString("o");
+            WriteTrainingStatusFile(current);
+            return (true, "503 Service Unavailable", JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = errMsg,
+                clusterError = errMsg,
+                degradedSoloReason = soloReason,
+                containerEngine = true,
+                requireCluster = true
+            }));
+        }
+        // Orchestrator offline & not strict-cluster -> allow legacy script fallback when present.
+        return (false, "", "");
+    }
+
+    internal async Task<(bool Reached, bool Ok, string Error)> TryDispatchContainerClusterTrainStopAsync(
+        bool force,
+        CancellationToken ct = default)
+    {
+        string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+        string? token = ResolveExpectedHostToken();
+        if (string.IsNullOrWhiteSpace(token))
+            token = OfloConfigStore?.EnsureHostAuthToken();
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/cluster/train/stop")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { force }), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
+            using var resp = await _clusterTrainHttp.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+                return (true, true, "");
+            string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            return (true, false, $"HTTP {(int)resp.StatusCode}: {body}");
         }
         catch (Exception ex)
         {
-            if (effectiveRequireCluster)
-            {
-                string errMsg = $"Container cluster orchestrator ({baseUrl}) unreachable: {ex.Message}";
-                const string soloReason = "Silent solo fallback disabled because paired cluster peers require strict cluster execution (requireCluster=true).";
-                RecordRecoveryError("ContainerClusterTrainUnreachable", ex, errMsg);
-                current.State = "failed";
-                current.Stage = "cluster_error";
-                current.StageDetail = errMsg;
-                current.LastResult = errMsg;
-                current.ContainerEngine = true;
-                current.ClusterError = errMsg;
-                current.DegradedSoloReason = soloReason;
-                current.Pid = 0;
-                current.UpdatedUtc = UtcNow().ToString("o");
-                WriteTrainingStatusFile(current);
-                return (true, "503 Service Unavailable", JsonSerializer.Serialize(new
-                {
-                    ok = false,
-                    error = errMsg,
-                    clusterError = errMsg,
-                    degradedSoloReason = soloReason,
-                    containerEngine = true,
-                    requireCluster = true
-                }));
-            }
-            // Orchestrator offline & not strict-cluster -> allow legacy script fallback when present.
-            return (false, "", "");
+            return (false, false, ex.Message);
         }
     }
 
@@ -3441,14 +3966,14 @@ public sealed class LanStatsServer : IDisposable
             token = OfloConfigStore?.EnsureHostAuthToken();
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/cluster/train/stop")
             {
                 Content = new StringContent(JsonSerializer.Serialize(new { force }), Encoding.UTF8, "application/json")
             };
             if (!string.IsNullOrWhiteSpace(token))
                 req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
-            using var resp = _http.SendAsync(req, cts.Token).GetAwaiter().GetResult();
+            using var resp = _clusterTrainHttp.SendAsync(req, cts.Token).GetAwaiter().GetResult();
             if (resp.IsSuccessStatusCode)
                 return (true, true, "");
             string body = resp.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
@@ -3484,16 +4009,69 @@ public sealed class LanStatsServer : IDisposable
         }
     }
 
-    internal (string HttpStatus, string JsonBody) HandleTrainStop(bool force = false)
+    internal async Task<(string HttpStatus, string JsonBody)> HandleTrainStopAsync(bool force = false, CancellationToken ct = default)
     {
-        _ = NotifyRustClusterTrainSessionEndAsync();
+        _ = NotifyRustClusterTrainSessionEndAsync(ct);
+        bool needsContainerStop;
         lock (_trainLock)
         {
             WriteContinuousModeEnabled(false);
             DeletePauseForQueryState();
+            var pre = ReadTrainingStatus();
+            needsContainerStop = pre.ContainerEngine || pre.ClusterTrainingActive;
+        }
+
+        (bool Reached, bool Ok, string Error)? containerStopResult = null;
+        if (needsContainerStop)
+        {
+            containerStopResult = await TryDispatchContainerClusterTrainStopAsync(force, ct).ConfigureAwait(false);
+        }
+
+        return HandleTrainStopCore(force, containerStopResult, skipPreCleanup: true);
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainStop(bool force = false)
+    {
+        _ = NotifyRustClusterTrainSessionEndAsync();
+        bool needsContainerStop;
+        lock (_trainLock)
+        {
+            WriteContinuousModeEnabled(false);
+            DeletePauseForQueryState();
+            var pre = ReadTrainingStatus();
+            needsContainerStop = pre.ContainerEngine || pre.ClusterTrainingActive;
+        }
+
+        (bool Reached, bool Ok, string Error)? containerStopResult = needsContainerStop
+            ? TryDispatchContainerClusterTrainStopSync(force)
+            : null;
+        return HandleTrainStopCore(force, containerStopResult, skipPreCleanup: true);
+    }
+
+    private (string HttpStatus, string JsonBody) HandleTrainStopCore(
+        bool force,
+        (bool Reached, bool Ok, string Error)? containerStopResult,
+        bool skipPreCleanup)
+    {
+        lock (_trainLock)
+        {
+            if (!skipPreCleanup)
+            {
+                WriteContinuousModeEnabled(false);
+                DeletePauseForQueryState();
+            }
 
             var current = ReadTrainingStatus();
-            if (current.ContainerEngine || current.ClusterTrainingActive)
+            if (containerStopResult.HasValue)
+            {
+                var (reached, stopOk, stopErr) = containerStopResult.Value;
+                if (reached && !stopOk && !string.IsNullOrWhiteSpace(stopErr))
+                {
+                    RecordRecoveryError("ContainerClusterTrainStop", null, stopErr);
+                    current.ClusterError = $"Stop container cluster training warning: {stopErr}";
+                }
+            }
+            else if (!skipPreCleanup && (current.ContainerEngine || current.ClusterTrainingActive))
             {
                 var (reached, stopOk, stopErr) = TryDispatchContainerClusterTrainStopSync(force);
                 if (reached && !stopOk && !string.IsNullOrWhiteSpace(stopErr))
@@ -3519,9 +4097,12 @@ public sealed class LanStatsServer : IDisposable
                     var stopPath = EffectiveStopFlagPath;
                     var dir = Path.GetDirectoryName(stopPath);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(stopPath, UtcNow().ToString("o"), new UTF8Encoding(false));
+                    File.WriteAllText(stopPath, UtcNow().ToString("o"), Utf8NoBom);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    RecordRecoveryErrorThrottled("WriteStopFlag", ex);
+                }
 
                 current.ContinuousEnabled = false;
                 current.StopRequested = true;
@@ -3536,8 +4117,11 @@ public sealed class LanStatsServer : IDisposable
             {
                 _launchedTrainPid = 0;
                 try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                current.State = "stopped";
                 current.ContinuousEnabled = false;
                 current.StopRequested = false;
+                current.ClusterTrainingActive = false;
+                current.LoopHealth = "stopped";
                 WriteTrainingStatusFile(current);
                 return ("200 OK", "{\"ok\":true,\"state\":\"stopped\",\"disarmed\":true}");
             }
@@ -3621,6 +4205,8 @@ public sealed class LanStatsServer : IDisposable
                 ActiveModelDigest = current.ActiveModelDigest ?? "",
                 ContinuousEnabled = false,
                 StopRequested = false,
+                ClusterTrainingActive = false,
+                LoopHealth = "stopped",
                 LearningRate = current.LearningRate,
                 WeightDecay = current.WeightDecay,
                 RoundSteps = current.RoundSteps,
@@ -3751,9 +4337,12 @@ public sealed class LanStatsServer : IDisposable
                     var stopPath = EffectiveStopFlagPath;
                     var dir = Path.GetDirectoryName(stopPath);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(stopPath, nowIso, new UTF8Encoding(false));
+                    File.WriteAllText(stopPath, nowIso, Utf8NoBom);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    RecordRecoveryErrorThrottled("WritePauseStopFlag", ex);
+                }
 
                 current.StopRequested = true;
                 current.Stage = "pausing_for_query";
@@ -5262,11 +5851,35 @@ public sealed class LanStatsServer : IDisposable
         {
             var listener = Volatile.Read(ref _listener);
             if (listener == null) break;
+
+            bool permitAcquired = false;
+            TcpClient? client = null;
+            bool handedOff = false;
             try
             {
-                var client = await listener.AcceptTcpClientAsync(ct);
+                await _clientConcurrencyGate.WaitAsync(ct).ConfigureAwait(false);
+                permitAcquired = true;
+
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
                 try { client.NoDelay = true; } catch { }
-                _ = Task.Run(() => HandleClientAsync(client), ct);
+                var accepted = client;
+                handedOff = true;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await HandleClientAsync(accepted).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        try { _clientConcurrencyGate.Release(); } catch (ObjectDisposedException) { }
+                    }
+                }, CancellationToken.None);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -5282,9 +5895,23 @@ public sealed class LanStatsServer : IDisposable
             }
             catch (Exception ex)
             {
-                RecordRecoveryError("AcceptLoopAsync", ex);
+                RecordRecoveryErrorThrottled("AcceptLoopAsync", ex);
                 if (Volatile.Read(ref _listener) == null || ct.IsCancellationRequested) break;
                 try { await Task.Delay(100, ct); } catch { break; }
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    if (client != null)
+                    {
+                        try { client.Dispose(); } catch { }
+                    }
+                    if (permitAcquired)
+                    {
+                        try { _clientConcurrencyGate.Release(); } catch (ObjectDisposedException) { }
+                    }
+                }
             }
         }
     }
@@ -5537,30 +6164,35 @@ public sealed class LanStatsServer : IDisposable
             }
 
             await using var upstreamStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            byte[] buffer = new byte[81920];
-            if (useChunked)
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
+            try
             {
-                byte[] crlf = Encoding.ASCII.GetBytes("\r\n");
-                while (true)
+                if (useChunked)
                 {
-                    int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                    if (read <= 0) break;
-                    byte[] sizeLine = Encoding.ASCII.GetBytes(read.ToString("X") + "\r\n");
-                    await clientStream.WriteAsync(sizeLine, ct).ConfigureAwait(false);
-                    await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                    await clientStream.WriteAsync(crlf, ct).ConfigureAwait(false);
+                    while (true)
+                    {
+                        int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                        if (read <= 0) break;
+                        byte[] sizeLine = Encoding.ASCII.GetBytes(read.ToString("X") + "\r\n");
+                        await clientStream.WriteAsync(sizeLine, ct).ConfigureAwait(false);
+                        await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        await clientStream.WriteAsync(ChunkedCrlf, ct).ConfigureAwait(false);
+                    }
+                    await clientStream.WriteAsync(ChunkedFinal, ct).ConfigureAwait(false);
                 }
-                byte[] finalChunk = Encoding.ASCII.GetBytes("0\r\n\r\n");
-                await clientStream.WriteAsync(finalChunk, ct).ConfigureAwait(false);
+                else
+                {
+                    while (true)
+                    {
+                        int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                        if (read <= 0) break;
+                        await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    }
+                }
             }
-            else
+            finally
             {
-                while (true)
-                {
-                    int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                    if (read <= 0) break;
-                    await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                }
+                ArrayPool<byte>.Shared.Return(buffer);
             }
             await clientStream.FlushAsync(ct).ConfigureAwait(false);
         }
@@ -5976,6 +6608,47 @@ public sealed class LanStatsServer : IDisposable
             return ("200 OK", JsonSerializer.Serialize(new OfloTrainingConfigResponse(true, "Training configuration saved.", savedCfg)));
         }
 
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/cluster/training/config")
+        {
+            ClusterTrainingConfigDto? ctrReq = null;
+            try { ctrReq = JsonSerializer.Deserialize<ClusterTrainingConfigDto>(bodyPart, _jsonOpts); }
+            catch { }
+            if (ctrReq == null)
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_cluster_training_config\"}");
+
+            if (OfloConfigStore == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"config_store_unavailable\"}");
+
+            var currentCfg = OfloConfigStore.Load();
+            var updatedCluster = (currentCfg.Cluster ?? ClusterConfigDto.Default) with { Training = ctrReq };
+            var (savedCfg, _) = OfloConfigStore.SaveConfig(currentCfg with { Cluster = updatedCluster }, projectCompatFiles: true);
+
+            // Best-effort push updated cluster config to local Rust :11438 daemon when running
+            if (_enableBackgroundServices
+                || !string.Equals(ClusterDaemonBaseUrlOverride, "http://127.0.0.1:11438", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+                    string? hostToken = ResolveExpectedHostToken();
+                    if (string.IsNullOrWhiteSpace(hostToken))
+                        hostToken = OfloConfigStore.EnsureHostAuthToken();
+                    using var pushCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    pushCts.CancelAfter(TimeSpan.FromSeconds(2));
+                    using var pushReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/cluster/config")
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(savedCfg.Cluster), Encoding.UTF8, "application/json")
+                    };
+                    if (!string.IsNullOrWhiteSpace(hostToken))
+                        pushReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", hostToken.Trim());
+                    using var _ = await _http.SendAsync(pushReq, pushCts.Token).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            return ("200 OK", JsonSerializer.Serialize(new OfloTrainingConfigResponse(true, "Cluster training configuration saved.", savedCfg)));
+        }
+
         if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/update/status")
         {
             var upd = AutoUpdateService;
@@ -6099,9 +6772,9 @@ public sealed class LanStatsServer : IDisposable
             var statusPath = EffectiveTrainingStatusPath;
             try
             {
-                if (File.Exists(statusPath))
+                if (AtomicFileStore.TryReadTextWithRecovery(statusPath, AtomicFileStore.IsValidJson, out string? raw, out _, out _)
+                    && !string.IsNullOrWhiteSpace(raw))
                 {
-                    var raw = File.ReadAllText(statusPath, Encoding.UTF8);
                     var node = System.Text.Json.Nodes.JsonNode.Parse(raw) as System.Text.Json.Nodes.JsonObject;
                     if (node != null)
                     {
@@ -6119,22 +6792,15 @@ public sealed class LanStatsServer : IDisposable
                             node["bestLoss"] = null;
                             node["evalLoss"] = null;
                             node["updatedUtc"] = snap.ResetUtc;
-                            var tmp = statusPath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-                            try
-                            {
-                                File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-                                MoveFileAtomicWithRetry(tmp, statusPath);
-                            }
-                            catch
-                            {
-                                TryCleanupTempFile(tmp);
-                                throw;
-                            }
+                            AtomicFileStore.WriteTextAtomic(statusPath, node.ToJsonString(IndentedJsonOpts), AtomicFileStore.IsValidJson);
                         }
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                RecordRecoveryErrorThrottled("HandleTrainLossHistoryReset", ex);
+            }
 
             return ("200 OK", JsonSerializer.Serialize(new { ok = true, resetUtc = snap.ResetUtc }));
         }
@@ -6400,6 +7066,13 @@ public sealed class LanStatsServer : IDisposable
                         await WriteResponseAsync(stream, contribStatus, contribJson);
                         return;
                     }
+                    if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                        && cleanPath.Equals("/oflo/cluster/training/config", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (ctStatus, ctJson) = await HandleStrictOfloRouteAsync(method, cleanPath, bodyPart, _cts.Token);
+                        await WriteResponseAsync(stream, ctStatus, ctJson);
+                        return;
+                    }
                     await ProxyClusterStreamAsync(stream, method, path, bodyPart, req.Headers, _cts.Token);
                     return;
                 }
@@ -6587,8 +7260,8 @@ public sealed class LanStatsServer : IDisposable
 
                 if (method == "GET" && (path == "/stats" || path == "/"))
                 {
-                    var json = SerializeStatsSnapshot(GetSnapshot());
-                    await WriteResponseAsync(stream, "200 OK", json);
+                    var bodyBytes = SerializeStatsSnapshotUtf8(GetSnapshot());
+                    await WriteResponseUtf8Async(stream, "200 OK", bodyBytes);
                 }
                 else if (method == "GET" && path == "/train/loss-history")
                 {
@@ -6623,11 +7296,12 @@ public sealed class LanStatsServer : IDisposable
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                         lock (_sampleWriteLock)
                         {
-                            File.AppendAllText(inboxPath, compactLine + "\n", new UTF8Encoding(false));
+                            File.AppendAllText(inboxPath, compactLine + "\n", Utf8NoBom);
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        RecordRecoveryErrorThrottled("IngestSampleWrite", ex);
                         await WriteResponseAsync(stream, "500 Internal Server Error", "{\"error\":\"failed to persist sample\"}");
                         return;
                     }
@@ -6752,12 +7426,13 @@ public sealed class LanStatsServer : IDisposable
                         }
                         catch { }
                     }
-                    var (status, json) = HandleTrainStart(
+                    var (status, json) = await HandleTrainStartAsync(
                         freshSessionOverride: freshOverride,
                         parallelismModeOverride: parallelismOverride,
                         trainerBackendOverride: trainerBackendOverride,
                         containerEngineOverride: containerEngineOverride,
-                        requireClusterOverride: requireClusterOverride);
+                        requireClusterOverride: requireClusterOverride,
+                        ct: _cts.Token);
                     await WriteResponseAsync(stream, status, json);
                 }
                 else if (method == "POST" && path == "/train/pause-for-query")
@@ -6779,7 +7454,7 @@ public sealed class LanStatsServer : IDisposable
                 {
                     bool force = path.Contains("force=1", StringComparison.OrdinalIgnoreCase)
                                  || path.Contains("force=true", StringComparison.OrdinalIgnoreCase);
-                    var (status, json) = HandleTrainStop(force);
+                    var (status, json) = await HandleTrainStopAsync(force, _cts.Token);
                     await WriteResponseAsync(stream, status, json);
                 }
                 else
@@ -6787,7 +7462,12 @@ public sealed class LanStatsServer : IDisposable
                     await WriteResponseAsync(stream, "404 Not Found", "{\"error\":\"not found\"}");
                 }
             }
-            catch { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                RecordRecoveryErrorThrottled("HandleClientAsync", ex);
+            }
         }
     }
 
@@ -7189,13 +7869,24 @@ public sealed class LanStatsServer : IDisposable
         return new HttpReadResult(HttpReadOutcome.Ok, method, path, headers, finalBody);
     }
 
-    private static async Task WriteResponseAsync(
+    private Task WriteResponseAsync(
         NetworkStream stream,
         string status,
         string json,
-        IReadOnlyDictionary<string, string>? extraHeaders = null)
+        IReadOnlyDictionary<string, string>? extraHeaders = null,
+        CancellationToken ct = default)
     {
-        var bodyBytes = Encoding.UTF8.GetBytes(json);
+        var bodyBytes = Utf8NoBom.GetBytes(json);
+        return WriteResponseUtf8Async(stream, status, bodyBytes, extraHeaders, ct);
+    }
+
+    private async Task WriteResponseUtf8Async(
+        NetworkStream stream,
+        string status,
+        ReadOnlyMemory<byte> bodyBytes,
+        IReadOnlyDictionary<string, string>? extraHeaders = null,
+        CancellationToken ct = default)
+    {
         var sb = new StringBuilder(256);
         sb.Append("HTTP/1.1 ").Append(status).Append("\r\n");
         sb.Append("Content-Type: application/json; charset=utf-8\r\n");
@@ -7212,11 +7903,15 @@ public sealed class LanStatsServer : IDisposable
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
         int totalLen = headerBytes.Length + bodyBytes.Length;
         byte[] pooled = ArrayPool<byte>.Shared.Rent(totalLen);
+        using var writeCts = ct.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ct)
+            : CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        writeCts.CancelAfter(ResponseWriteTimeout);
         try
         {
             Buffer.BlockCopy(headerBytes, 0, pooled, 0, headerBytes.Length);
-            Buffer.BlockCopy(bodyBytes, 0, pooled, headerBytes.Length, bodyBytes.Length);
-            await stream.WriteAsync(pooled.AsMemory(0, totalLen)).ConfigureAwait(false);
+            bodyBytes.Span.CopyTo(pooled.AsSpan(headerBytes.Length, bodyBytes.Length));
+            await stream.WriteAsync(pooled.AsMemory(0, totalLen), writeCts.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -7233,6 +7928,8 @@ public sealed class LanStatsServer : IDisposable
         _prewarmHttp.Dispose();
         _livenessHttp.Dispose();
         _clusterProxyHttp.Dispose();
+        _clusterTrainHttp.Dispose();
+        _clientConcurrencyGate.Dispose();
         _cts.Dispose();
     }
 }

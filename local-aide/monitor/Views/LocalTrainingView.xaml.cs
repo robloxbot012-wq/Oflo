@@ -312,6 +312,29 @@ public partial class LocalTrainingView : UserControl
                 TrainingConfigSaved?.Invoke(saved);
                 UpdateClusterTrainingPoolPill(saved, _lastSnap.TrainingStatus);
                 UpdateCompactSummaryStrip();
+                _ = App.Instance?.StatsPoller?.PushLocalClusterConfigAsync(saved);
+
+                if (OfloConfigStore.UsesRemoteServerEngine(cur)
+                    && OfloConfigStore.ResolveEngineTargetMode(cur) == EngineTargetMode.ClientPaired)
+                {
+                    var trainToPush = nextTrain;
+                    _ = Task.Run(async () =>
+                    {
+                        OfloControlClient? owned = null;
+                        try
+                        {
+                            var client = App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(cfgStore));
+                            var remoteCfg = await client.ApplyClusterTrainingConfigAsync(trainToPush, CancellationToken.None).ConfigureAwait(false);
+                            if (remoteCfg != null)
+                            {
+                                var merged = OfloConfigStore.MergeRemoteHostConfig(cfgStore.Load(), remoteCfg);
+                                cfgStore.SaveConfig(merged, projectCompatFiles: true);
+                            }
+                        }
+                        catch { }
+                        finally { owned?.Dispose(); }
+                    });
+                }
             }
         }
         catch { }
@@ -739,7 +762,11 @@ public partial class LocalTrainingView : UserControl
 
         var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
         var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
-        bool showPill = (ts?.ClusterTrainingActive == true)
+        var tState = (ts?.State ?? "idle").Trim().ToLowerInvariant();
+        bool clusterTrainingLive = App.Instance?.StatsPoller?.LatestClusterStatus?.Training?.Active == true;
+        bool isTrainingActive = (tState == "running" || tState == "evaluating")
+            && (_lastSnap.PidAlive || _lastSnap.ActiveLocked || clusterTrainingLive);
+        bool showPill = (isTrainingActive && ts?.ClusterTrainingActive == true)
             || (cfg != null && (cfg.Role == OfloRole.Cluster || cluster.Enabled) && trainCfg.Enabled);
 
         ClusterTrainingPoolPill.Visibility = showPill ? Visibility.Visible : Visibility.Collapsed;
@@ -1290,7 +1317,7 @@ public partial class LocalTrainingView : UserControl
                 return;
             }
 
-            if (currentCfg.Role == OfloRole.Client
+            if (OfloConfigStore.UsesRemoteServerEngine(currentCfg)
                 && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired)
             {
                 bool remoteOk = false;
@@ -1336,7 +1363,7 @@ public partial class LocalTrainingView : UserControl
                 }
                 else
                 {
-                    string msg = currentCfg.Role == OfloRole.Client
+                    string msg = OfloConfigStore.UsesRemoteServerEngine(currentCfg)
                         ? "Training config saved locally (pair GPU Server to sync)"
                         : "Training config saved";
                     ShowSaveStatus(msg, isError: false);
@@ -1783,7 +1810,10 @@ public partial class LocalTrainingView : UserControl
 
         var ts = s.TrainingStatus ?? new TrainingStatus();
         var tState = (ts.State ?? "idle").Trim().ToLowerInvariant();
-        bool isActive = tState == "running" || tState == "evaluating";
+        bool clusterTrainingLive = App.Instance?.StatsPoller?.LatestClusterStatus?.Training?.Active == true;
+        bool isActive = (tState == "running" || tState == "evaluating")
+            && (s.PidAlive || s.ActiveLocked || clusterTrainingLive);
+        bool clusterMetricsActive = isActive && ts.ClusterTrainingActive;
         var lossHist = ts.LossHistory ?? new List<double>();
 
         // Refresh advisor banner only when relevant GPU/model/fit telemetry changes
@@ -1947,10 +1977,10 @@ public partial class LocalTrainingView : UserControl
         TrainKpiStepSub.Text = $"Promoted {ts.PromotedCount} • {pct:0.#}% • ETA {etaStr}";
 
         var clusterSpeedTel = ClusterTrainingTelemetryStore.Get(ts);
-        double effectiveTokPerSec = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterTokensPerSec is > 0.05)
+        double effectiveTokPerSec = (clusterMetricsActive && clusterSpeedTel?.ClusterTokensPerSec is > 0.05)
             ? clusterSpeedTel.ClusterTokensPerSec.Value
             : ts.TrainTokensPerSec;
-        double effectiveSampPerSec = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001)
+        double effectiveSampPerSec = (clusterMetricsActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001)
             ? clusterSpeedTel.ClusterSamplesPerSec.Value
             : ts.SamplesPerSec;
 
@@ -1963,7 +1993,7 @@ public partial class LocalTrainingView : UserControl
         else if (effectiveSampPerSec > 0.001)
         {
             TrainKpiSpeed.Text = $"{effectiveSampPerSec:0.00}";
-            TrainKpiSpeedUnit.Text = ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001 ? " samp/s" : " it/s";
+            TrainKpiSpeedUnit.Text = clusterMetricsActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001 ? " samp/s" : " it/s";
             TrainKpiSpeed.Foreground = (Brush)FindResource("SignalLocal");
         }
         else
@@ -2004,9 +2034,9 @@ public partial class LocalTrainingView : UserControl
         string lrStr = FormatLearningRate(ts.LearningRate);
         string gradStr = ts.GradNorm.HasValue ? $"{ts.GradNorm.Value:0.00}" : "—";
         string speedupPrefix = "";
-        if (ts.ClusterTrainingActive && clusterSpeedTel?.EffectiveMonotonicSpeedupPct is double mPct && double.IsFinite(mPct))
+        if (clusterMetricsActive && clusterSpeedTel?.EffectiveMonotonicSpeedupPct is double mPct && double.IsFinite(mPct))
             speedupPrefix = string.Create(CultureInfo.InvariantCulture, $"{(mPct >= 0 ? "+" : "")}{mPct:0.#}% vs prior • ");
-        else if (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSpeedupRatio is double sr && sr > 0.05)
+        else if (clusterMetricsActive && clusterSpeedTel?.ClusterSpeedupRatio is double sr && sr > 0.05)
             speedupPrefix = string.Create(CultureInfo.InvariantCulture, $"{sr:0.0}x • ");
         TrainKpiSpeedSub.Text = $"{speedupPrefix}LR {lrStr} • Grad {gradStr}";
 

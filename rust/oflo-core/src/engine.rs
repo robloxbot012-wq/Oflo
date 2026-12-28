@@ -1,13 +1,19 @@
+use crate::army::ModelTier;
 use crate::config::{resolve_engine_target_mode, write_atomic, OfloConfigStore};
 use crate::gguf;
 use crate::lan_policy;
 use crate::lan_server::is_process_alive;
 use crate::models::{
-    ActiveModelSelection, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags, OfloConfig,
-    OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
+    ActiveModelSelection, EngineKind, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags,
+    OfloConfig, OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
 };
 use crate::ollama::OllamaCatalogService;
+use crate::resilience;
 use crate::slots;
+use crate::tiered_offload::{
+    ExpertProfileStore, HotLayerPriority, ResolvedMemoryTier, TieredOffloadInput,
+    TieredOffloadPlan, TieredOffloadPlanner, TieredOffloadPolicy,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -34,6 +40,12 @@ pub struct EnginePlanOptions {
     pub kv_cache_type_override: Option<String>,
     pub context_mode_override: Option<crate::models::ContextWindowMode>,
     pub manual_context_tokens_override: Option<i32>,
+    pub slot_mode_override: Option<SlotAllocationMode>,
+    pub engine_kind_override: Option<EngineKind>,
+    pub tier_override: Option<ModelTier>,
+    pub tiered_policy_override: Option<TieredOffloadPolicy>,
+    pub hot_layer_priority_override: Option<HotLayerPriority>,
+    pub ram_mb_override: Option<u64>,
     pub dry_run: bool,
 }
 
@@ -66,6 +78,8 @@ pub struct EngineRuntimePlan {
     pub llama_server_args: Vec<String>,
     pub engine_config: Value,
     pub wrote_config: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiered_offload: Option<TieredOffloadPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +198,10 @@ pub fn build_engine_plan_with_options(
     let engine_config_path = engine_dir.join("engine-config.json");
     let engine_config_backup_path = backup_path_for(&engine_config_path);
 
+    let requested_engine_kind = opts
+        .engine_kind_override
+        .unwrap_or_else(|| config.active_model.engine_kind());
+
     let (
         resolved_tag,
         digest,
@@ -263,9 +281,14 @@ pub fn build_engine_plan_with_options(
         ));
     }
 
-    let (slot_mode, manual_count) = match slots_override {
-        Some(n) => (SlotAllocationMode::Manual, n.clamp(1, 8)),
-        None => (config.slots.mode, config.slots.manual_count.clamp(1, 8)),
+    let (slot_mode, manual_count) = match (opts.slot_mode_override, slots_override) {
+        (Some(SlotAllocationMode::Auto), _) => (
+            SlotAllocationMode::Auto,
+            config.slots.manual_count.clamp(1, 8),
+        ),
+        (_, Some(n)) => (SlotAllocationMode::Manual, n.clamp(1, 8)),
+        (Some(mode), None) => (mode, config.slots.manual_count.clamp(1, 8)),
+        (None, None) => (config.slots.mode, config.slots.manual_count.clamp(1, 8)),
     };
     let kv_type = opts
         .kv_cache_type_override
@@ -353,11 +376,31 @@ pub fn build_engine_plan_with_options(
         opts.repo_root_override.as_deref(),
     );
 
-    let engine_mode = if capabilities.can_stage_for_llama_server {
-        "llama-server".to_string()
-    } else {
-        "ollama".to_string()
+    let engine_mode = match requested_engine_kind {
+        EngineKind::Ollama => "ollama".to_string(),
+        EngineKind::LlamaServer => {
+            if capabilities.can_stage_for_llama_server {
+                "llama-server".to_string()
+            } else {
+                "ollama".to_string()
+            }
+        }
     };
+    if let Some(tier) = opts.tier_override {
+        eng_obj.insert("tier".into(), json!(tier.as_str()));
+    }
+
+    let prior_tag = eng_obj
+        .get("modelTag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !prior_tag.is_empty() && !prior_tag.eq_ignore_ascii_case(&resolved_tag) {
+        eng_obj.remove("loraPath");
+        eng_obj.remove("loraScale");
+        eng_obj.remove("modelDraft");
+        eng_obj.remove("tensorOverrides");
+    }
 
     eng_obj.insert("mode".into(), json!(engine_mode));
     eng_obj.insert("routerImpl".into(), json!("rust"));
@@ -408,6 +451,189 @@ pub fn build_engine_plan_with_options(
         json!(models_dir.join("blobs").to_string_lossy()),
     );
 
+    let mut slot_plan = slot_plan;
+    let mut tiered_offload: Option<TieredOffloadPlan> = None;
+    if engine_mode == "llama-server" && !gguf_paths.is_empty() {
+        let mut tier_cfg = config.tiered_offload.sanitized();
+        if let Some(p) = opts.tiered_policy_override {
+            tier_cfg.policy = p;
+        }
+        if let Some(ref prio) = opts.hot_layer_priority_override {
+            tier_cfg.hot_layer_priority = prio.clone();
+        }
+        let local_gpus = if let Some(ov_mb) = opts.vram_mb_override {
+            if ov_mb > 0 {
+                vec![crate::cluster::models::GpuDeviceSpec {
+                    index: 0,
+                    name: "CUDA0".to_string(),
+                    vram_total_mb: ov_mb as u64,
+                    vram_free_mb: ov_mb as u64,
+                    mem_bw_gbps: 600.0,
+                    compute_tflops_fp16: 60.0,
+                    pcie_gen: 4,
+                    pcie_lanes: 16,
+                    bw_provenance: "override".to_string(),
+                }]
+            } else {
+                Vec::new()
+            }
+        } else {
+            crate::slots::query_all_nvidia_gpus()
+        };
+        let (ram_total_mb, ram_free_mb) = if let Some(rm) = opts.ram_mb_override {
+            (rm, rm)
+        } else {
+            let (tot, free) = crate::slots::probe_total_and_free_ram_mb();
+            (tot.max(free), free.max(free_ram_mb.max(0) as u64))
+        };
+        let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+        let profile_override = ExpertProfileStore::load_for_model(
+            &state_dir_guess,
+            tier_cfg.expert_profile_dir.as_deref(),
+            &resolved_tag,
+        );
+        let model_profile = crate::gguf::build_moe_model_profile_from_paths(
+            &resolved_tag,
+            &gguf_paths,
+        )
+        .unwrap_or_else(|| {
+            let layers = gguf_header
+                .as_ref()
+                .map(|g| g.block_count.max(1) as u32)
+                .unwrap_or(32);
+            let total_b = (size_bytes.max(0) as u64).max(1);
+            crate::cluster::models::MoEModelProfile {
+                model_id: resolved_tag.clone(),
+                architecture: family.clone(),
+                quantization: quant.clone(),
+                total_params_b: gguf_header
+                    .as_ref()
+                    .map(|g| g.param_billions_est)
+                    .unwrap_or(7.0),
+                active_params_b: gguf_header
+                    .as_ref()
+                    .map(|g| g.param_billions_est)
+                    .unwrap_or(7.0),
+                total_layers: layers,
+                kv_layer_count: gguf_header
+                    .as_ref()
+                    .map(|g| g.kv_layer_count.max(1) as u32)
+                    .unwrap_or(layers),
+                embedding_length: gguf_header
+                    .as_ref()
+                    .map(|g| g.embedding_length.max(2048) as u32)
+                    .unwrap_or(4096),
+                expert_count: gguf_header
+                    .as_ref()
+                    .map(|g| g.expert_count.max(0) as u32)
+                    .unwrap_or(0),
+                expert_used_count: gguf_header
+                    .as_ref()
+                    .map(|g| g.expert_used_count.max(0) as u32)
+                    .unwrap_or(0),
+                expert_shared_count: gguf_header
+                    .as_ref()
+                    .map(|g| g.expert_shared_count.max(0) as u32)
+                    .unwrap_or(0),
+                encoder_block_count: gguf_header
+                    .as_ref()
+                    .map(|g| g.encoder_block_count.max(0) as u32)
+                    .unwrap_or(0),
+                has_mtp_tensors: capabilities.supports_draft_mtp,
+                has_engram: gguf_header.as_ref().is_some_and(|g| g.has_engram_tensors),
+                engram_bytes: gguf_header.as_ref().map(|g| g.engram_bytes).unwrap_or(0),
+                engram_tensor_names: gguf_header
+                    .as_ref()
+                    .map(|g| g.engram_tensor_names.clone())
+                    .unwrap_or_default(),
+                total_model_bytes: total_b,
+                routed_expert_bytes: gguf_header
+                    .as_ref()
+                    .map(|g| g.routed_expert_bytes)
+                    .unwrap_or(0),
+                non_expert_bytes: gguf_header
+                    .as_ref()
+                    .map(|g| g.non_expert_bytes)
+                    .filter(|&b| b > 0)
+                    .unwrap_or(total_b),
+                backbone_bytes: total_b,
+                bytes_per_layer_routed: gguf_header
+                    .as_ref()
+                    .map(|g| g.routed_expert_bytes / layers as u64)
+                    .unwrap_or(0),
+                bytes_per_layer_non_expert: total_b / layers as u64,
+                activation_bytes_per_token: 8192,
+                engram_lookup_bytes_per_token: 32_768,
+            }
+        });
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let tier_input = TieredOffloadInput {
+            model: &model_profile,
+            gguf: gguf_header.as_ref(),
+            local_gpus: &local_gpus,
+            ram_total_mb,
+            ram_free_mb,
+            ram_bw_gbps: 80.0,
+            drives: &drives,
+            cluster_nodes: &[],
+            cluster_config: Some(&config.cluster),
+            logical_cores,
+            slot_mode,
+            manual_slots: slots_override.or(Some(manual_count)),
+            requested_kv: opts.kv_cache_type_override.as_deref(),
+            context_mode: opts
+                .context_mode_override
+                .unwrap_or(config.slots.context_mode),
+            manual_context_tokens: opts
+                .manual_context_tokens_override
+                .or(config.slots.manual_context_tokens),
+            config: &tier_cfg,
+            profile_override: profile_override.as_ref(),
+            tier_override: opts.tier_override,
+        };
+        if let Ok(tplan) = TieredOffloadPlanner::solve(&tier_input) {
+            eng_obj.insert("resolvedMemoryTier".into(), json!(tplan.resolved_tier.as_str()));
+            eng_obj.insert("tier".into(), json!(tplan.recommended_army_tier.as_str()));
+            eng_obj.insert("tieredOffload".into(), json!(&tplan));
+            if tplan.resolved_tier != ResolvedMemoryTier::LocalVram {
+                eng_obj.insert("nGpuLayers".into(), json!(tplan.n_gpu_layers));
+                eng_obj.insert("loadMode".into(), json!(tplan.load_mode.as_cli_str()));
+                eng_obj.insert("fitOff".into(), json!(tplan.disable_llama_fit));
+                eng_obj.insert("nParallel".into(), json!(tplan.recommended_slots));
+                eng_obj.insert("ctxTotal".into(), json!(tplan.recommended_ctx_total));
+                eng_obj.insert("kvUnifiedPerSlot".into(), json!(tplan.recommended_ctx_per_slot));
+                eng_obj.insert("kvType".into(), json!(tplan.recommended_kv_type));
+                eng_obj.insert("specType".into(), json!(tplan.recommended_spec_type));
+                if let Some(dmax) = tplan.spec_draft_n_max {
+                    eng_obj.insert("specDraftNMax".into(), json!(dmax));
+                }
+                eng_obj.insert("threads".into(), json!(tplan.decode_threads));
+                eng_obj.insert("threadsBatch".into(), json!(tplan.batch_threads));
+                if !tplan.tensor_overrides.is_empty() {
+                    eng_obj.insert("tensorOverrides".into(), json!(tplan.tensor_overrides));
+                } else {
+                    eng_obj.remove("tensorOverrides");
+                }
+                if !tplan.device_order.is_empty() {
+                    eng_obj.insert("deviceOrder".into(), json!(tplan.device_order));
+                }
+                if let Some(ref sm) = tplan.split_mode {
+                    eng_obj.insert("splitMode".into(), json!(sm));
+                }
+                if let Some(ref ts) = tplan.tensor_split {
+                    eng_obj.insert("tensorSplit".into(), json!(ts));
+                }
+                slot_plan.resolved_count = tplan.recommended_slots;
+                slot_plan.kv_per_slot_tokens = tplan.recommended_ctx_per_slot;
+                slot_plan.ctx_total_tokens = tplan.recommended_ctx_total;
+                slot_plan.kv_cache_type = tplan.recommended_kv_type.clone();
+            }
+            tiered_offload = Some(tplan);
+        }
+    }
+
     let engine_config = Value::Object(eng_obj);
     let primary_model_path = if gguf_paths.len() == 1 {
         gguf_paths[0].clone()
@@ -454,52 +680,27 @@ pub fn build_engine_plan_with_options(
         llama_server_args,
         engine_config,
         wrote_config,
+        tiered_offload,
     })
 }
 
 /// Computes the `.bak` path adjacent to `engine-config.json` (`engine-config.json.bak`).
 pub fn backup_path_for(config_path: &Path) -> PathBuf {
-    let mut name = config_path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_else(|| "engine-config.json".into());
-    name.push(".bak");
-    config_path.with_file_name(name)
+    resilience::backup_path_for(config_path)
 }
 
-/// Atomically backs up an existing `engine-config.json` to `engine-config.json.bak` and writes
+/// Atomically backs up an existing valid `engine-config.json` to `engine-config.json.bak` and writes
 /// the new JSON atomically. Returns `Ok(Some(backup_path))` when a backup was created.
 pub fn write_engine_config_with_backup(
     config_path: &Path,
     engine_config: &Value,
 ) -> io::Result<Option<PathBuf>> {
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let backup = backup_path_for(config_path);
-    let created_backup = if config_path.is_file() {
-        let prev_raw = fs::read_to_string(config_path)?;
-        write_atomic(&backup, &prev_raw)?;
-        Some(backup)
-    } else {
-        None
-    };
-
-    let json_text = serde_json::to_string_pretty(engine_config)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    write_atomic(config_path, &(json_text + "\n"))?;
-    Ok(created_backup)
+    resilience::write_json_atomic_with_backup(config_path, engine_config)
 }
 
-/// Restores `engine-config.json` atomically from `engine-config.json.bak` if present.
+/// Restores `engine-config.json` atomically from `engine-config.json.bak` if present and valid JSON.
 pub fn restore_engine_config_backup(config_path: &Path) -> io::Result<bool> {
-    let backup = backup_path_for(config_path);
-    if !backup.is_file() {
-        return Ok(false);
-    }
-    let prev_raw = fs::read_to_string(&backup)?;
-    write_atomic(config_path, &prev_raw)?;
-    Ok(true)
+    resilience::restore_backup_if_valid(config_path, resilience::is_valid_json_bytes)
 }
 
 /// Builds `llama-server.exe` CLI arguments matching `engine-config.json`.
@@ -511,6 +712,11 @@ pub fn build_llama_server_args(
 ) -> Vec<String> {
     let log_verbosity = cfg.get("logVerbosity").and_then(Value::as_i64).unwrap_or(1);
     let load_mode = cfg.get("loadMode").and_then(Value::as_str).unwrap_or("none");
+    let n_gpu_layers = cfg
+        .get("nGpuLayers")
+        .and_then(Value::as_i64)
+        .unwrap_or(999)
+        .clamp(0, 999);
     let n_parallel = cfg.get("nParallel").and_then(Value::as_i64).unwrap_or(4);
     let ctx_total = cfg
         .get("ctxTotal")
@@ -543,7 +749,7 @@ pub fn build_llama_server_args(
         "--log-verbosity".into(),
         log_verbosity.to_string(),
         "-ngl".into(),
-        "999".into(),
+        n_gpu_layers.to_string(),
         "-np".into(),
         n_parallel.to_string(),
         "-c".into(),
@@ -668,6 +874,7 @@ pub fn build_llama_server_args(
 
     // LAN Cluster pooling & speculative draft extensions (--rpc MUST precede --device so
     // llama.cpp registers RPC0..RPCn backends before validating --device names!)
+    let mut emitted_fit_off = false;
     if let Some(rpc_val) = cfg.get("rpcEndpoints") {
         let joined = match rpc_val {
             Value::String(s) => s.trim().to_string(),
@@ -687,7 +894,12 @@ pub fn build_llama_server_args(
             // physics-calculated --device / --tensor-split topology (avoids 160s repeated RPC retries).
             a.push("--fit".into());
             a.push("off".into());
+            emitted_fit_off = true;
         }
+    }
+    if !emitted_fit_off && cfg.get("fitOff").and_then(Value::as_bool).unwrap_or(false) {
+        a.push("--fit".into());
+        a.push("off".into());
     }
     if let Some(dev_val) = cfg.get("deviceOrder") {
         let joined = match dev_val {
@@ -771,6 +983,74 @@ pub fn build_llama_server_args(
     a
 }
 
+/// Atomically stages a multi-shard GGUF directory (`active-shards.tmp-<pid>-<seq>` ->
+/// atomic swap with `active-shards` preserving rollback on failure) and returns
+/// `(first_shard_path, total_bytes, staged_entries_json)`.
+fn stage_shards_dir_atomic(
+    engine_dir: &Path,
+    shard_paths: &[String],
+) -> Result<(String, u64, Vec<Value>), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if shard_paths.is_empty() {
+        return Err("No shard paths provided for atomic staging.".to_string());
+    }
+    fs::create_dir_all(engine_dir).map_err(|e| e.to_string())?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = engine_dir.join(format!("active-shards.tmp-{}-{seq}", std::process::id()));
+    let cur_dir = engine_dir.join("active-shards");
+    let prev_dir = engine_dir.join("active-shards.prev");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let mut staged = Vec::with_capacity(shard_paths.len());
+    let mut total_bytes = 0u64;
+    let total_count = shard_paths.len();
+    for (idx, src) in shard_paths.iter().enumerate() {
+        let src_path = Path::new(src);
+        let sz = match fs::metadata(src_path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(format!("Missing GGUF shard '{src}': {e}"));
+            }
+        };
+        let name = format!("model-{:05}-of-{:05}.gguf", idx + 1, total_count);
+        let dst = tmp_dir.join(&name);
+        if fs::hard_link(src_path, &dst).is_err() {
+            if let Err(e) = fs::copy(src_path, &dst) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(format!("Failed staging shard '{src}': {e}"));
+            }
+        }
+        total_bytes = total_bytes.saturating_add(sz);
+        staged.push(json!({ "name": name, "size": sz }));
+    }
+
+    let _ = fs::remove_dir_all(&prev_dir);
+    if cur_dir.exists() {
+        if let Err(e) = fs::rename(&cur_dir, &prev_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("Failed rotating prior active-shards directory: {e}"));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_dir, &cur_dir) {
+        if prev_dir.exists() && !cur_dir.exists() {
+            let _ = fs::rename(&prev_dir, &cur_dir);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("Failed swapping active-shards directory: {e}"));
+    }
+    let _ = fs::remove_dir_all(&prev_dir);
+
+    let first_shard = cur_dir
+        .join(format!("model-00001-of-{total_count:05}.gguf"))
+        .to_string_lossy()
+        .into_owned();
+    Ok((first_shard, total_bytes, staged))
+}
+
 /// Stages single or multi-shard GGUF blobs atomically and writes `active-shards.manifest.json`.
 pub fn stage_model_shards_atomic(
     engine_dir: &Path,
@@ -811,46 +1091,8 @@ pub fn stage_model_shards_atomic(
         return Ok(p0.clone());
     }
 
-    let tmp_dir = engine_dir.join(format!("active-shards.tmp-{}", std::process::id()));
-    let cur_dir = engine_dir.join("active-shards");
-    let prev_dir = engine_dir.join("active-shards.prev");
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-
-    let mut staged = Vec::new();
-    let mut total_bytes = 0u64;
     let total_count = plan.gguf_paths.len();
-    for (idx, src) in plan.gguf_paths.iter().enumerate() {
-        let src_path = Path::new(src);
-        let sz = fs::metadata(src_path)
-            .map_err(|e| format!("Missing GGUF shard '{src}': {e}"))?
-            .len();
-        let name = format!("model-{:05}-of-{:05}.gguf", idx + 1, total_count);
-        let dst = tmp_dir.join(&name);
-        if fs::hard_link(src_path, &dst).is_err() {
-            fs::copy(src_path, &dst).map_err(|e| format!("Failed staging shard '{src}': {e}"))?;
-        }
-        total_bytes += sz;
-        staged.push(json!({ "name": name, "size": sz }));
-    }
-
-    let _ = fs::remove_dir_all(&prev_dir);
-    if cur_dir.exists() {
-        fs::rename(&cur_dir, &prev_dir).map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = fs::rename(&tmp_dir, &cur_dir) {
-        if prev_dir.exists() && !cur_dir.exists() {
-            let _ = fs::rename(&prev_dir, &cur_dir);
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(format!("Failed swapping active-shards directory: {e}"));
-    }
-    let _ = fs::remove_dir_all(&prev_dir);
-
-    let first_shard = cur_dir
-        .join(format!("model-00001-of-{total_count:05}.gguf"))
-        .to_string_lossy()
-        .into_owned();
+    let (first_shard, total_bytes, staged) = stage_shards_dir_atomic(engine_dir, &plan.gguf_paths)?;
     let manifest = json!({
         "model": plan.model_tag,
         "version": "active",
@@ -1477,14 +1719,12 @@ pub async fn start_engine_stack(
 ) -> Result<EngineStackStartResult, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
     let staged_model_path = stage_model_shards_atomic(engine_dir, plan)?;
-
     if !plan.engine_exe.is_file() {
         return Err(format!(
             "llama-server executable not found at '{}'.",
             plan.engine_exe.display()
         ));
     }
-
     let engine_pid = spawn_llama_server_configured(
         state_dir,
         &plan.engine_exe,
@@ -1493,8 +1733,9 @@ pub async fn start_engine_stack(
         plan.engine_port,
         &staged_model_path,
     )?;
-
     let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let engine_label = "llama-server";
+
     let engine_healthy =
         match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
             .await
@@ -1503,7 +1744,7 @@ pub async fn start_engine_stack(
             Ok(false) => {
                 kill_pid_best_effort(engine_pid);
                 return Err(format!(
-                    "llama-server (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
+                    "{engine_label} (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
                 ));
             }
             Err(e) => {
@@ -1579,7 +1820,7 @@ pub async fn start_engine_stack(
         engine_healthy,
         router_healthy,
         message: format!(
-            "Started llama-server (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
+            "Started {engine_label} (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
             plan.engine_port, plan.router_port
         ),
     })
@@ -1603,7 +1844,8 @@ pub async fn switch_engine_atomic(
         ..EnginePlanOptions::default()
     };
     let state_dir = config_store.state_dir().to_path_buf();
-    switch_engine_atomic_with_starter(
+    let recovery_state_dir = state_dir.clone();
+    switch_engine_atomic_with_recovery(
         config_store,
         model_tag,
         slots_override,
@@ -1617,8 +1859,56 @@ pub async fn switch_engine_atomic(
                 start_engine_stack(&sd, &plan.engine_dir, &plan).await
             }
         },
+        Some(move |prior_plan: EngineRuntimePlan| {
+            let sd = recovery_state_dir.clone();
+            async move {
+                stop_engine_stack();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                start_engine_stack(&sd, &prior_plan.engine_dir, &prior_plan).await
+            }
+        }),
     )
     .await
+}
+
+/// Builds a non-destructive (`dry_run = true`) plan for restarting the previously active stack
+/// after `engine-config.json` has been restored from `.bak`.
+fn build_prior_recovery_plan(
+    prev_cfg: &OfloConfig,
+    restored_config_path: &Path,
+    catalog: &OllamaCatalogService,
+    opts: &EnginePlanOptions,
+) -> Option<EngineRuntimePlan> {
+    let restored_val: Option<Value> = fs::read_to_string(restored_config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(resilience::strip_utf8_bom(&raw)).ok());
+    let restored_tag = restored_val
+        .as_ref()
+        .and_then(|v| v.get("modelTag").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let t = prev_cfg.active_model.tag.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })?;
+
+    let mut dry_opts = opts.clone();
+    dry_opts.dry_run = true;
+    let slots_hint = restored_val
+        .as_ref()
+        .and_then(|v| v.get("nParallel").and_then(Value::as_i64))
+        .map(|n| n as i32)
+        .or_else(|| {
+            (prev_cfg.slots.resolved_count > 0).then_some(prev_cfg.slots.resolved_count)
+        });
+    let mut prior_plan =
+        build_engine_plan_with_options(prev_cfg, &restored_tag, slots_hint, catalog, &dry_opts)
+            .ok()?;
+    if let Some(val) = restored_val {
+        prior_plan.engine_config = val;
+    }
+    Some(prior_plan)
 }
 
 /// Testable core of `switch_engine_atomic` accepting an injected async stack starter closure
@@ -1634,6 +1924,35 @@ pub async fn switch_engine_atomic_with_starter<F, Fut>(
 where
     F: FnOnce(EngineRuntimePlan) -> Fut,
     Fut: Future<Output = Result<EngineStackStartResult, String>>,
+{
+    switch_engine_atomic_with_recovery(
+        config_store,
+        model_tag,
+        slots_override,
+        catalog,
+        opts,
+        starter,
+        None::<fn(EngineRuntimePlan) -> std::future::Ready<Result<EngineStackStartResult, String>>>,
+    )
+    .await
+}
+
+/// Core atomic switch supporting an optional rollback recovery starter that restarts the prior
+/// engine stack after restoring `engine-config.json` from `.bak`.
+pub async fn switch_engine_atomic_with_recovery<F, Fut, R, RFut>(
+    config_store: &OfloConfigStore,
+    model_tag: &str,
+    slots_override: Option<i32>,
+    catalog: &OllamaCatalogService,
+    opts: &EnginePlanOptions,
+    starter: F,
+    recover_prior: Option<R>,
+) -> Result<SwitchEngineOutcome, String>
+where
+    F: FnOnce(EngineRuntimePlan) -> Fut,
+    Fut: Future<Output = Result<EngineStackStartResult, String>>,
+    R: FnOnce(EngineRuntimePlan) -> RFut,
+    RFut: Future<Output = Result<EngineStackStartResult, String>>,
 {
     let prev_cfg = config_store.load();
     let mut live_opts = opts.clone();
@@ -1686,16 +2005,53 @@ where
         }
         Err(err) => {
             let restored = restore_engine_config_backup(&plan.engine_config_path).unwrap_or(false);
+            let mut recovered_stack: Option<EngineStackStartResult> = None;
+            let mut recovery_note = String::new();
+
+            if restored {
+                if let Some(recover_fn) = recover_prior {
+                    if let Some(prior_plan) = build_prior_recovery_plan(
+                        &prev_cfg,
+                        &plan.engine_config_path,
+                        catalog,
+                        opts,
+                    ) {
+                        match recover_fn(prior_plan).await {
+                            Ok(stack) => {
+                                recovery_note = format!(
+                                    " and restarted prior stack ({}).",
+                                    stack.message
+                                );
+                                recovered_stack = Some(stack);
+                            }
+                            Err(rec_err) => {
+                                recovery_note = format!(
+                                    "; prior stack restart failed ({rec_err})."
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let message = if restored {
+                if recovery_note.is_empty() {
+                    format!("Engine switch failed ({err}); restored engine-config.json from .bak.")
+                } else {
+                    format!(
+                        "Engine switch failed ({err}); restored engine-config.json from .bak{recovery_note}"
+                    )
+                }
+            } else {
+                format!("Engine switch failed ({err}); no prior .bak backup existed.")
+            };
+
             Ok(SwitchEngineOutcome {
                 ok: false,
                 rolled_back: restored,
-                message: if restored {
-                    format!("Engine switch failed ({err}); restored engine-config.json from .bak.")
-                } else {
-                    format!("Engine switch failed ({err}); no prior .bak backup existed.")
-                },
+                message,
                 plan,
-                stack: None,
+                stack: recovered_stack,
                 error_detail: Some(err),
             })
         }
@@ -1804,36 +2160,42 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
             .iter()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        if !shards.is_empty() {
+            let missing: Vec<&str> = shards
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !Path::new(s).is_file())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "engine-config.json modelShardPaths has {} missing shard(s): {}",
+                    missing.len(),
+                    missing.join(", ")
+                ));
+            }
+        }
         if shards.len() >= 2 {
             let total_count = shards.len();
-            let cur_dir = engine_dir.join("active-shards");
-            let _ = fs::remove_dir_all(&cur_dir);
-            let _ = fs::create_dir_all(&cur_dir);
-            let mut total_bytes: u64 = 0;
-            for (idx, src) in shards.iter().enumerate() {
-                total_bytes = total_bytes.saturating_add(fs::metadata(src).map(|m| m.len()).unwrap_or(0));
-                let dst = cur_dir.join(format!("model-{:05}-of-{:05}.gguf", idx + 1, total_count));
-                if fs::hard_link(src, &dst).is_err() {
-                    let _ = fs::copy(src, &dst);
-                }
+            let (first_shard, total_bytes, staged) = stage_shards_dir_atomic(engine_dir, &shards)?;
+            if !desired_digest.is_empty() {
+                let manifest = json!({
+                    "digest": desired_digest,
+                    "modelPath": first_shard,
+                    "totalBytes": total_bytes,
+                    "shardCount": total_count,
+                    "shards": staged,
+                    "version": cfg_val.get("modelTag").and_then(Value::as_str).unwrap_or("active"),
+                    "updatedUtc": Utc::now().to_rfc3339(),
+                });
+                let _ = write_atomic(
+                    &manifest_path,
+                    &(serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n"),
+                );
             }
-            let first_shard = cur_dir.join(format!("model-00001-of-{total_count:05}.gguf"));
-            if first_shard.is_file() {
-                if !desired_digest.is_empty() {
-                    let manifest = json!({
-                        "digest": desired_digest,
-                        "modelPath": first_shard.to_string_lossy(),
-                        "totalBytes": total_bytes,
-                        "shardCount": total_count,
-                        "version": cfg_val.get("modelTag").and_then(Value::as_str).unwrap_or("active"),
-                    });
-                    let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default());
-                }
-                return Ok(first_shard.to_string_lossy().into_owned());
-            }
+            return Ok(first_shard);
         } else if let Some(first) = shards.first() {
             // Update active-shards.manifest.json so jstack-router immediately serves the switched model's digest/size.
             if !desired_digest.is_empty() {
@@ -1844,8 +2206,12 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
                     "totalBytes": total_bytes,
                     "shardCount": 1,
                     "version": cfg_val.get("modelTag").and_then(Value::as_str).unwrap_or("active"),
+                    "updatedUtc": Utc::now().to_rfc3339(),
                 });
-                let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default());
+                let _ = write_atomic(
+                    &manifest_path,
+                    &(serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n"),
+                );
             }
             return Ok(first.clone());
         }
@@ -2291,8 +2657,13 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     router_port,
                 )
                 .await;
+                let probe_host = if engine_host == "0.0.0.0" || engine_host == "::" {
+                    "127.0.0.1"
+                } else {
+                    engine_host.as_str()
+                };
                 match wait_for_health_or_exit(
-                    &format!("http://{engine_host}:{engine_port}/health"),
+                    &format!("http://{probe_host}:{engine_port}/health"),
                     Some(pid),
                     load_timeout,
                 )
@@ -2468,6 +2839,8 @@ where
                 "tensorSplit".to_string(),
                 Value::Array(ts.iter().copied().map(|v| json!(v)).collect()),
             );
+        } else {
+            obj.remove("tensorSplit");
         }
     }
 
@@ -3238,5 +3611,45 @@ mod cluster_engine_tests {
         .unwrap();
         assert!(!outcome.ok && outcome.rolled_back);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stage_shards_dir_atomic_preserves_existing_dir_on_missing_shard_error() {
+        let tmp = TempDir::new().unwrap();
+        let engine_dir = tmp.path().join("engine");
+        let blobs = tmp.path().join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let s1 = blobs.join("s1.gguf");
+        let s2 = blobs.join("s2.gguf");
+        fs::write(&s1, b"shard-one-data").unwrap();
+        fs::write(&s2, b"shard-two-data").unwrap();
+
+        let (first, total, staged) = stage_shards_dir_atomic(
+            &engine_dir,
+            &[
+                s1.to_string_lossy().into_owned(),
+                s2.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        assert!(Path::new(&first).is_file());
+        assert_eq!(total, (b"shard-one-data".len() + b"shard-two-data".len()) as u64);
+        assert_eq!(staged.len(), 2);
+
+        // Failing staging with a missing shard MUST NOT destroy the existing active-shards dir!
+        let missing = blobs.join("does-not-exist.gguf");
+        let err = stage_shards_dir_atomic(
+            &engine_dir,
+            &[
+                s1.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+        );
+        assert!(err.is_err());
+        assert!(
+            Path::new(&first).is_file(),
+            "existing staged shards must remain intact when new staging fails"
+        );
     }
 }

@@ -1,10 +1,12 @@
 use crate::models::{ActiveJob, GpuInfo, ModeStat, OllamaModelInfo, StatsSnapshot, TelemetryEvent};
 use crate::pricing::ModelPricingService;
+use crate::resilience::strip_utf8_bom;
 use chrono::{DateTime, Local, Utc};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -179,19 +181,29 @@ impl TelemetryStore {
             ev.avoided_cloud_usd = Some(0.0);
         }
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_jobs.remove(&ev.job_id);
-        let key = format!("{}|{}|{}", ev.job_id, ev.ts, ev.mode);
-        if guard.seen_keys.insert(key) {
-            if persist_to_disk {
-                if let Ok(line) = serde_json::to_string(&ev) {
-                    let _ = append_line_utf8(&self.telemetry_path, &(line + "\n"));
-                    if let Ok(meta) = fs::metadata(&self.telemetry_path) {
-                        guard.last_file_len = Some(meta.len());
-                    }
-                }
+        let serialized_line = if persist_to_disk {
+            serde_json::to_string(&ev).ok()
+        } else {
+            None
+        };
+
+        let inserted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_jobs.remove(&ev.job_id);
+            let key = format!("{}|{}|{}", ev.job_id, ev.ts, ev.mode);
+            if guard.seen_keys.insert(key) {
+                guard.events.push(ev);
+                true
+            } else {
+                false
             }
-            guard.events.push(ev);
+        };
+
+        // Blocking disk append stays strictly outside `self.inner.lock()`.
+        if inserted {
+            if let Some(line) = serialized_line {
+                let _ = append_line_utf8(&self.telemetry_path, &(line + "\n"));
+            }
         }
     }
 
@@ -226,30 +238,76 @@ impl TelemetryStore {
         push_capped(&mut guard.vram_series, vram_pct);
     }
 
+    /// Incrementally reloads newly appended events from `telemetry.jsonl` starting at `prev_len`
+    /// (resetting to byte 0 on file truncation), performing all blocking disk I/O outside `self.inner.lock()`.
     pub fn reload_from_disk(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(meta) = fs::metadata(&self.telemetry_path) else {
             return;
         };
-        if guard.last_file_len == Some(meta.len()) {
-            return;
-        }
-        guard.last_file_len = Some(meta.len());
-        let Ok(file) = File::open(&self.telemetry_path) else {
+        let file_len = meta.len();
+
+        let prev_len = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.last_file_len == Some(file_len) {
+                return;
+            }
+            guard.last_file_len
+        };
+
+        // Seek incrementally from `prev_len` when file grew; reset to 0 on truncation/rotation.
+        let start_offset = match prev_len {
+            Some(prev) if file_len >= prev => prev,
+            _ => 0,
+        };
+
+        let Ok(mut file) = File::open(&self.telemetry_path) else {
             return;
         };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+            return;
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut cursor = start_offset;
+        let mut line = String::new();
+        let mut parsed: Vec<(String, TelemetryEvent)> = Vec::new();
+
+        loop {
+            line.clear();
+            let Ok(bytes_read) = reader.read_line(&mut line) else {
+                break;
+            };
+            if bytes_read == 0 {
+                break;
+            }
+            let has_newline = line.ends_with('\n');
+            let trimmed = strip_utf8_bom(&line).trim();
             if trimmed.is_empty() {
+                if has_newline {
+                    cursor = cursor.saturating_add(bytes_read as u64);
+                }
                 continue;
             }
             if let Ok(ev) = serde_json::from_str::<TelemetryEvent>(trimmed) {
                 let key = format!("{}|{}|{}", ev.job_id, ev.ts, ev.mode);
-                if guard.seen_keys.insert(key) {
-                    guard.events.push(ev);
-                }
+                parsed.push((key, ev));
+                cursor = cursor.saturating_add(bytes_read as u64);
+            } else if has_newline {
+                // Advance past complete malformed lines so we never re-scan them forever.
+                cursor = cursor.saturating_add(bytes_read as u64);
+            } else {
+                // Incomplete trailing line without '\n' — leave cursor before it so next tick retries.
+                break;
             }
         }
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, ev) in parsed {
+            if guard.seen_keys.insert(key) {
+                guard.events.push(ev);
+            }
+        }
+        guard.last_file_len = Some(cursor);
     }
 
     pub fn all_events(&self) -> Vec<TelemetryEvent> {
@@ -267,6 +325,20 @@ impl TelemetryStore {
         loaded_models: Vec<OllamaModelInfo>,
     ) -> StatsSnapshot {
         self.reload_from_disk();
+        // Perform filesystem reads strictly outside `self.inner.lock()`.
+        let lock_count = fs::read_dir(&self.slots_dir)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        name.starts_with("slot-") && name.ends_with(".lock")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let configured_max_slots = self.resolve_configured_max_slots();
+
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now();
 
@@ -292,18 +364,6 @@ impl TelemetryStore {
             })
             .collect();
         active_list.sort_by_key(|j| j.slot);
-
-        let lock_count = fs::read_dir(&self.slots_dir)
-            .ok()
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        name.starts_with("slot-") && name.ends_with(".lock")
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
 
         let real_events: Vec<&TelemetryEvent> =
             guard.events.iter().filter(|e| !e.synthetic).collect();
@@ -417,7 +477,7 @@ impl TelemetryStore {
             pid_alive: false,
             paused_for_query: false,
             server_host: server_host.to_string(),
-            max_slots: self.resolve_configured_max_slots(),
+            max_slots: configured_max_slots,
             active_slots: active_list.len().max(lock_count) as i32,
             current_tps,
             avg_tps,
@@ -441,17 +501,27 @@ impl TelemetryStore {
     }
 
     fn resolve_configured_max_slots(&self) -> i32 {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SlotsOnly {
+            resolved_count: Option<i64>,
+            manual_count: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        struct ConfigSlotsOnly {
+            slots: Option<SlotsOnly>,
+        }
+
         let cfg_path = self.state_dir.join("oflo-config.json");
         if let Ok(raw) = fs::read_to_string(cfg_path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
-            {
-                if let Some(slots) = v.get("slots") {
-                    if let Some(rc) = slots.get("resolvedCount").and_then(|x| x.as_i64()) {
+            if let Ok(cfg) = serde_json::from_str::<ConfigSlotsOnly>(strip_utf8_bom(&raw)) {
+                if let Some(slots) = cfg.slots {
+                    if let Some(rc) = slots.resolved_count {
                         if (1..=8).contains(&rc) {
                             return rc as i32;
                         }
                     }
-                    if let Some(mc) = slots.get("manualCount").and_then(|x| x.as_i64()) {
+                    if let Some(mc) = slots.manual_count {
                         if (1..=8).contains(&mc) {
                             return mc as i32;
                         }
@@ -577,4 +647,60 @@ fn default_machine_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "oflo-pc".to_string())
+}
+
+#[cfg(test)]
+mod a09_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn telemetry_reload_seeks_incrementally_and_resets_on_truncation() {
+        let tmp = TempDir::new().unwrap();
+        let store = TelemetryStore::new(tmp.path(), None);
+
+        let ev1 = TelemetryEvent {
+            job_id: "job-1".into(),
+            ts: Utc::now().to_rfc3339(),
+            mode: "edit_file".into(),
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            ..TelemetryEvent::default()
+        };
+        let ev2 = TelemetryEvent {
+            job_id: "job-2".into(),
+            ts: Utc::now().to_rfc3339(),
+            mode: "edit_file".into(),
+            prompt_tokens: 1200,
+            completion_tokens: 120,
+            ..TelemetryEvent::default()
+        };
+        let ev3 = TelemetryEvent {
+            job_id: "job-3".into(),
+            ts: Utc::now().to_rfc3339(),
+            mode: "edit_file".into(),
+            prompt_tokens: 900,
+            completion_tokens: 80,
+            ..TelemetryEvent::default()
+        };
+
+        let path = tmp.path().join("telemetry.jsonl");
+        append_line_utf8(&path, &(serde_json::to_string(&ev1).unwrap() + "\n")).unwrap();
+        assert_eq!(store.all_events().len(), 1);
+        let len_after_1 = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            store.inner.lock().unwrap().last_file_len,
+            Some(len_after_1)
+        );
+
+        // Append second line -> incremental seek picks up ONLY ev2
+        append_line_utf8(&path, &(serde_json::to_string(&ev2).unwrap() + "\n")).unwrap();
+        assert_eq!(store.all_events().len(), 2);
+
+        // Truncate file to a single shorter event -> resets seek offset to 0 and ingests ev3
+        fs::write(&path, serde_json::to_string(&ev3).unwrap() + "\n").unwrap();
+        let all = store.all_events();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|e| e.job_id == "job-3"));
+    }
 }

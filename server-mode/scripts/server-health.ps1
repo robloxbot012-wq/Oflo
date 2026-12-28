@@ -30,47 +30,78 @@ if (-not $StateDir) {
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
 $bootId = Get-CurrentBootIdUtc
 
-# --- RAM ---
-$os = Get-CimInstance -ClassName Win32_OperatingSystem
-$totalRamMb = [math]::Round($os.TotalVisibleMemorySize / 1024, 1)
-$freeRamMb = [math]::Round($os.FreePhysicalMemory / 1024, 1)
-$usedRamMb = [math]::Round($totalRamMb - $freeRamMb, 1)
-$usedPct = if ($totalRamMb -gt 0) { [math]::Round(($usedRamMb / $totalRamMb) * 100, 1) } else { 0 }
-$memCompProc = Get-Process -Name 'Memory Compression' -ErrorAction SilentlyContinue
-$memCompMb = if ($memCompProc) { [math]::Round($memCompProc.WorkingSet64 / 1MB, 1) } else { 0 }
+# --- RAM & Single-Pass Process Scan ---
+$memSnap = Get-PhysicalMemorySnapshot -Decimals 1
+$totalRamMb = [double]$memSnap['totalMb']
+$freeRamMb = [double]$memSnap['freeMb']
+$usedRamMb = [double]$memSnap['usedMb']
+$usedPct = [double]$memSnap['usedPct']
+$osBuild = [string][Environment]::OSVersion.Version.Build
 
-$topProcs = @(Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 | ForEach-Object {
-    [ordered]@{
-        name = $_.Name
-        pid  = $_.Id
-        wsMb = [math]::Round($_.WorkingSet64 / 1MB, 1)
-        pmMb = [math]::Round($_.PrivateMemorySize64 / 1MB, 1)
+$memCompMb = 0
+$procSnapshots = New-Object 'System.Collections.Generic.List[object]'
+$rawProcs = @(Get-Process -ErrorAction SilentlyContinue)
+foreach ($p in $rawProcs) {
+    if ($null -eq $p) { continue }
+    try {
+        $ws = $p.WorkingSet64
+        $pm = $p.PrivateMemorySize64
+        $pName = $p.Name
+        if ($pName -eq 'Memory Compression') {
+            $memCompMb = [math]::Round($ws / 1MB, 1)
+        }
+        $procSnapshots.Add([pscustomobject]@{
+            name = $pName
+            pid  = $p.Id
+            ws   = $ws
+            pm   = $pm
+        })
+    } catch {
+    } finally {
+        $p.Dispose()
     }
-})
+}
+$topProcsList = New-Object 'System.Collections.Generic.List[object]'
+foreach ($tp in ($procSnapshots | Sort-Object ws -Descending | Select-Object -First 10)) {
+    $topProcsList.Add([ordered]@{
+        name = $tp.name
+        pid  = $tp.pid
+        wsMb = [math]::Round($tp.ws / 1MB, 1)
+        pmMb = [math]::Round($tp.pm / 1MB, 1)
+    })
+}
+$topProcs = @($topProcsList.ToArray())
 
-# --- Power & Scheduler ---
-$activeScheme = Parse-PowerCfgActiveGuid -PowerCfgText ((& powercfg /getactivescheme 2>&1) -join "`n")
-$acSleepSec = Parse-PowerCfgAcIndex -QueryOutput ((& powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>&1) -join "`n")
-$acHibSec = Parse-PowerCfgAcIndex -QueryOutput ((& powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>&1) -join "`n")
-$acAspm = Parse-PowerCfgAcIndex -QueryOutput ((& powercfg /query SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>&1) -join "`n")
-$acMinCores = Parse-PowerCfgAcIndex -QueryOutput ((& powercfg /query SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 2>&1) -join "`n")
-$acMinProc = Parse-PowerCfgAcIndex -QueryOutput ((& powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 2>&1) -join "`n")
+# --- Power & Scheduler (in-process powrprof.dll with single-spawn fallback) ---
+$powerSnap = Get-ActivePowerSchemeSnapshot
+$activeSchemeGuid = $powerSnap['activeSchemeGuid']
+$activeSchemeName = $powerSnap['activeSchemeName']
+$acSleepSec = $powerSnap['acSleepSec']
+$acHibSec = $powerSnap['acHibernateSec']
+$acAspm = $powerSnap['acPcieAspm']
+$acMinCores = $powerSnap['acCpuMinCoresPct']
+$acMinProc = $powerSnap['acCpuMinProcPct']
 $win32Prio = $null
 try { $win32Prio = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation } catch {}
 
-# --- Kernel / Memory / VBS ---
-$kernelLive = & (Join-Path $PSScriptRoot 'kernel-memory-tune.ps1') -VerifyLive
+# --- Kernel / Memory / VBS (in-process from ServerMode.Core.psm1) ---
+$kernelLive = Get-KernelLiveCheck -Config $cfg
 
-# --- Defender ---
+# --- Defender (direct CIM query avoids CDXML module load overhead) ---
 $defenderInfo = [ordered]@{ available = $false; realtimeEnabled = $null; exclusionPathCount = 0; exclusionProcessCount = 0; serverModeManagedPaths = 0; serverModeManagedProcs = 0 }
-if (Get-Command Get-MpPreference -ErrorAction SilentlyContinue) {
-    try {
-        $mp = Get-MpPreference -ErrorAction Stop
-        $defenderInfo['available'] = $true
-        $defenderInfo['realtimeEnabled'] = -not [bool]$mp.DisableRealtimeMonitoring
-        $defenderInfo['exclusionPathCount'] = @($mp.ExclusionPath | Where-Object { $_ }).Count
-        $defenderInfo['exclusionProcessCount'] = @($mp.ExclusionProcess | Where-Object { $_ }).Count
-    } catch {}
+$mp = $null
+try {
+    $mp = Get-CimInstance -Namespace 'root\Microsoft\Windows\Defender' -ClassName MSFT_MpPreference -ErrorAction Stop | Select-Object -First 1
+} catch {
+    if (Get-Command Get-MpPreference -ErrorAction SilentlyContinue) {
+        try { $mp = Get-MpPreference -ErrorAction Stop } catch {}
+    }
+}
+if ($null -ne $mp) {
+    $defenderInfo['available'] = $true
+    $defenderInfo['realtimeEnabled'] = -not [bool]$mp.DisableRealtimeMonitoring
+    $defenderInfo['exclusionPathCount'] = @($mp.ExclusionPath | Where-Object { $_ }).Count
+    $defenderInfo['exclusionProcessCount'] = @($mp.ExclusionProcess | Where-Object { $_ }).Count
 }
 $baseline = Read-BaselineSnapshot -StateDir $StateDir
 if ($baseline['defenderAdded'] -is [System.Collections.IDictionary]) {
@@ -79,13 +110,15 @@ if ($baseline['defenderAdded'] -is [System.Collections.IDictionary]) {
 }
 
 # --- GPU via nvidia-smi -q -x (Compute + Graphics clients) with CSV fallback ---
-$gpus = @()
+$gpusList = New-Object 'System.Collections.Generic.List[object]'
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
     $xmlOut = (& nvidia-smi -q -x 2>&1) -join "`n"
     if ($LASTEXITCODE -eq 0 -and $xmlOut) {
-        $gpus = @(Parse-NvidiaSmiXml -XmlText $xmlOut)
+        foreach ($gItem in @(Parse-NvidiaSmiXml -XmlText $xmlOut)) {
+            $gpusList.Add($gItem)
+        }
     }
-    if ($gpus.Count -eq 0) {
+    if ($gpusList.Count -eq 0) {
         $csvOut = (& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.free,memory.total,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,temperature.gpu,clocks_event_reasons.active --format=csv,noheader,nounits 2>&1) -join "`n"
         if ($LASTEXITCODE -ne 0) {
             $csvOut = (& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.free,memory.total,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,temperature.gpu,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>&1) -join "`n"
@@ -95,46 +128,100 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
             foreach ($line in ($csvOut -split "`r?`n" | Where-Object { $_.Trim() })) {
                 $f = $line -split ',\s*'
                 if ($f.Count -ge 11) {
-                    $gpus += [ordered]@{
+                    $gpusList.Add([ordered]@{
                         index = $i; name = $f[0]; utilPct = [double]$f[1]; vramUsedMb = [double]$f[2]; vramFreeMb = [double]$f[3]
                         vramTotalMb = [double]$f[4]; powerDrawW = [double]$f[5]; powerLimitW = [double]$f[6]
                         graphicsClockMhz = [double]$f[7]; memClockMhz = [double]$f[8]; tempC = [double]$f[9]
                         eventReasons = $f[10]; clients = @()
-                    }
+                    })
                     $i++
                 }
             }
         }
     }
 }
+$gpus = @($gpusList.ToArray())
 
 # --- Server Mode State (reconciled live) ---
 $statePath = Join-Path $StateDir 'server-mode-state.json'
 $rawState = Read-JsonHashtable -Path $statePath
+$lockActive = Test-ServerModeLockActive -StateDir $StateDir
 $serverModeState = if ($rawState) {
-    Resolve-ReconciledState -State $rawState -CurrentBootIdUtc $bootId -KernelLiveCheck $kernelLive
+    Resolve-ReconciledState -State $rawState -CurrentBootIdUtc $bootId -KernelLiveCheck $kernelLive -HasActiveLock $lockActive
 } else {
     New-DefaultServerModeState -CurrentBootIdUtc $bootId
 }
 
-# --- Scheduled Tasks ---
-$ramGuard = Get-ScheduledTask -TaskName 'ServerModeRamGuard' -ErrorAction SilentlyContinue
-$helperTasks = @(Get-ScheduledTask -TaskPath '\LocalAideServerMode\' -ErrorAction SilentlyContinue)
+# --- Scheduled Tasks (fast Schedule.Service COM avoids ~1.1s ScheduledTasks CDXML load) ---
+$ramGuardState = 'NotRegistered'
+$helperTasksCount = 0
+$usedComScheduler = $false
+try {
+    $sched = New-Object -ComObject 'Schedule.Service'
+    $sched.Connect()
+    try {
+        $rootFolder = $sched.GetFolder('\')
+        try {
+            $rgTask = $rootFolder.GetTask('ServerModeRamGuard')
+            $ramGuardState = switch ([int]$rgTask.State) {
+                1 { 'Disabled' }
+                2 { 'Queued' }
+                3 { 'Ready' }
+                4 { 'Running' }
+                default { 'Unknown' }
+            }
+        } catch {
+            $ramGuardState = 'NotRegistered'
+        }
+        try {
+            $helperFolder = $sched.GetFolder('\LocalAideServerMode')
+            $helperTasksCount = [int]$helperFolder.GetTasks(1).Count
+        } catch {
+            $helperTasksCount = 0
+        }
+        $usedComScheduler = $true
+    } finally {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sched) } catch {}
+    }
+} catch {
+    $usedComScheduler = $false
+}
+if (-not $usedComScheduler) {
+    $ramGuard = Get-ScheduledTask -TaskName 'ServerModeRamGuard' -ErrorAction SilentlyContinue
+    $ramGuardState = if ($ramGuard) { $ramGuard.State.ToString() } else { 'NotRegistered' }
+    $helperTasksCount = @(Get-ScheduledTask -TaskPath '\LocalAideServerMode\' -ErrorAction SilentlyContinue).Count
+}
 
-# --- Protected Services Health ---
-$protectedHealth = @()
-foreach ($svcPat in @('sshd', 'Tailscale', 'SharedAccess', 'NVDisplay.ContainerLocalSystem')) {
-    $svc = Get-Service -Name $svcPat -ErrorAction SilentlyContinue
-    if ($svc) {
-        $protectedHealth += [ordered]@{ name = $svc.Name; status = $svc.Status.ToString(); healthy = ($svc.Status -eq 'Running') }
+# --- Protected Services Health (single batched Get-Service call) ---
+$protectedOrder = @('sshd', 'Tailscale', 'SharedAccess', 'NVDisplay.ContainerLocalSystem')
+$svcByLower = @{}
+$batchedSvcs = @(Get-Service -Name $protectedOrder -ErrorAction SilentlyContinue)
+foreach ($svc in $batchedSvcs) {
+    if ($null -eq $svc) { continue }
+    try {
+        $svcByLower[$svc.Name.ToLowerInvariant()] = [ordered]@{
+            name    = $svc.Name
+            status  = $svc.Status.ToString()
+            healthy = ($svc.Status -eq 'Running')
+        }
+    } finally {
+        $svc.Dispose()
     }
 }
+$protectedHealthList = New-Object 'System.Collections.Generic.List[object]'
+foreach ($svcPat in $protectedOrder) {
+    $k = $svcPat.ToLowerInvariant()
+    if ($svcByLower.ContainsKey($k)) {
+        $protectedHealthList.Add($svcByLower[$k])
+    }
+}
+$protectedHealth = @($protectedHealthList.ToArray())
 
 $snapshot = [ordered]@{
     schemaVersion     = 2
     timestampUtc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     machineName       = $env:COMPUTERNAME
-    osBuild           = [string]$os.BuildNumber
+    osBuild           = $osBuild
     bootIdUtc         = $bootId
     isAdmin           = (Test-ServerModeAdmin)
     serverMode        = [ordered]@{
@@ -154,8 +241,8 @@ $snapshot = [ordered]@{
         topProcesses        = $topProcs
     }
     power             = [ordered]@{
-        activeSchemeGuid        = if ($activeScheme) { $activeScheme.Guid } else { $null }
-        activeSchemeName        = if ($activeScheme) { $activeScheme.Name } else { 'Unknown' }
+        activeSchemeGuid        = $activeSchemeGuid
+        activeSchemeName        = $activeSchemeName
         acSleepSec              = $acSleepSec
         acHibernateSec          = $acHibSec
         acPcieAspm              = $acAspm
@@ -167,8 +254,8 @@ $snapshot = [ordered]@{
     defender          = $defenderInfo
     gpus              = $gpus
     scheduledTasks    = [ordered]@{
-        ramGuardState       = if ($ramGuard) { $ramGuard.State.ToString() } else { 'NotRegistered' }
-        helperTasksCount    = $helperTasks.Count
+        ramGuardState       = $ramGuardState
+        helperTasksCount    = $helperTasksCount
     }
     protectedServices = $protectedHealth
 }

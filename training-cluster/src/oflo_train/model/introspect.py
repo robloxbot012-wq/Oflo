@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,14 +14,23 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import transformers
 from accelerate import init_empty_weights
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+
+try:
+    from transformers import AutoModelForImageTextToText
+except ImportError:  # pragma: no cover - older transformers
+    AutoModelForImageTextToText = None
 
 from oflo_train.schemas import LoraConfigSpec, ModelParityDigest
 
 _CACHE_KWARG_CANDIDATES = ("cache", "past_key_value", "past_key_values", "layer_past")
 _KNOWN_BACKBONE_LAYOUTS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("model", "layers", ("embed_tokens",), ("norm", "final_layernorm")),
+    ("model.language_model", "layers", ("embed_tokens",), ("norm", "final_layernorm")),
+    ("language_model.model", "layers", ("embed_tokens",), ("norm", "final_layernorm")),
+    ("language_model", "layers", ("embed_tokens",), ("norm", "final_layernorm")),
     ("transformer", "h", ("wte", "word_embeddings"), ("ln_f", "norm_f")),
     ("gpt_neox", "layers", ("embed_in",), ("final_layer_norm",)),
 )
@@ -92,6 +103,8 @@ class ModelArchitectureSpec:
     config: PretrainedConfig
     safetensors_weight_map: dict[str, str] = field(default_factory=dict)
     model_dir: Path | None = None
+    hf_repo_id: str | None = None
+    hf_revision: str | None = None
 
     @property
     def backbone_prefix(self) -> str:
@@ -116,6 +129,64 @@ def _count_module_params(module: nn.Module | None) -> int:
     return sum(int(p.numel()) for p in module.parameters())
 
 
+def get_effective_text_config(config: PretrainedConfig) -> PretrainedConfig:
+    """Return the underlying text sub-config for composite VLM/multimodal configs, else `config`."""
+    if hasattr(config, "get_text_config"):
+        try:
+            tc = config.get_text_config()
+            if tc is not None:
+                return tc
+        except Exception:
+            pass
+    tc_attr = getattr(config, "text_config", None)
+    if tc_attr is not None:
+        return tc_attr
+    return config
+
+
+def resolve_dotted_module(root: nn.Module, dotted_path: str) -> nn.Module | None:
+    """Traverse a single or dotted attribute path (`model` or `model.language_model`) on `root`."""
+    cur: Any = root
+    for part in dotted_path.split("."):
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return None
+    return cur if isinstance(cur, nn.Module) else None
+
+
+def build_meta_model_from_config(
+    config: PretrainedConfig,
+    *,
+    trust_remote_code: bool = False,
+) -> nn.Module:
+    """Instantiate an empty-weight HF CausalLM or multimodal ConditionalGeneration meta skeleton."""
+    last_err: Exception | None = None
+    try:
+        return AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
+    except ValueError as exc:
+        last_err = exc
+
+    if AutoModelForImageTextToText is not None:
+        try:
+            return AutoModelForImageTextToText.from_config(
+                config,
+                trust_remote_code=trust_remote_code,
+            )
+        except ValueError as exc:
+            last_err = exc
+
+    for arch_name in getattr(config, "architectures", None) or ():
+        arch_cls = getattr(transformers, str(arch_name), None)
+        if arch_cls is not None:
+            if hasattr(arch_cls, "_from_config"):
+                return arch_cls._from_config(config)
+            return arch_cls(config)
+
+    if last_err is not None:
+        raise last_err
+    raise ValueError(f"Unsupported HuggingFace model config class: {type(config).__name__}")
+
+
 def _find_child_attr(parent: nn.Module, candidates: tuple[str, ...]) -> str | None:
     children = dict(parent.named_children())
     for cand in candidates:
@@ -131,7 +202,7 @@ def _detect_backbone_and_layers(
     top_children = dict(meta_model.named_children())
 
     for backbone_attr, layers_attr, embed_cands, norm_cands in _KNOWN_BACKBONE_LAYOUTS:
-        backbone = top_children.get(backbone_attr)
+        backbone = resolve_dotted_module(meta_model, backbone_attr)
         if backbone is None:
             continue
         layers = getattr(backbone, layers_attr, None)
@@ -149,8 +220,12 @@ def _detect_backbone_and_layers(
             norm_attr = _find_child_attr(backbone, norm_cands)
             return backbone_attr, backbone, layers_attr, layers, embed_attr, norm_attr
 
-    # Generic fallback: scan top-level children for a container holding an nn.ModuleList
-    for b_name, b_mod in top_children.items():
+    # Generic fallback: scan depth 1 and depth 2 containers holding a decoder nn.ModuleList + Embedding
+    scan_containers: list[tuple[str, nn.Module]] = list(top_children.items())
+    for p_name, p_mod in top_children.items():
+        for c_name, c_mod in p_mod.named_children():
+            scan_containers.append((f"{p_name}.{c_name}", c_mod))
+    for b_name, b_mod in scan_containers:
         b_children = dict(b_mod.named_children())
         for l_name, l_mod in b_children.items():
             if isinstance(l_mod, nn.ModuleList) and len(l_mod) > 0:
@@ -343,7 +418,7 @@ def inspect_hf_config(
 ) -> ModelArchitectureSpec:
     """Inspect a HuggingFace CausalLM strictly via `init_empty_weights()` (zero weight RAM/VRAM)."""
     with init_empty_weights():
-        meta_model = AutoModelForCausalLM.from_config(
+        meta_model = build_meta_model_from_config(
             config,
             trust_remote_code=trust_remote_code,
         )
@@ -358,8 +433,9 @@ def inspect_hf_config(
         attr for attr in _ROTARY_CANDIDATES if attr in dict(backbone.named_children())
     )
 
+    text_cfg = get_effective_text_config(config)
     num_layers = len(layers)
-    layer_call_spec = _inspect_layer_call_spec(layers[0], layers, config)
+    layer_call_spec = _inspect_layer_call_spec(layers[0], layers, text_cfg)
     (
         hidden_size,
         vocab_size,
@@ -368,7 +444,7 @@ def inspect_hf_config(
         head_dim,
         intermediate_size,
         max_pos,
-    ) = _extract_config_geometry(config, num_layers)
+    ) = _extract_config_geometry(text_cfg, num_layers)
 
     embed_mod = getattr(backbone, embed_attr)
     pos_mod = getattr(backbone, pos_embed_attr) if pos_embed_attr else None
@@ -380,7 +456,9 @@ def inspect_hf_config(
     norm_param_count = _count_module_params(norm_mod)
     per_layer_param_counts = [_count_module_params(layer) for layer in layers]
 
-    tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
+    tie_word_embeddings = bool(
+        getattr(text_cfg, "tie_word_embeddings", getattr(config, "tie_word_embeddings", False))
+    )
     total_param_count = (
         embed_param_count
         + sum(per_layer_param_counts)
@@ -388,13 +466,13 @@ def inspect_hf_config(
         + (0 if tie_word_embeddings else lm_head_param_count)
     )
 
-    model_type = str(getattr(config, "model_type", "unknown"))
+    model_type = str(getattr(text_cfg, "model_type", getattr(config, "model_type", "unknown")))
     # Gemma/Gemma2/Gemma3 scale token embeddings by sqrt(hidden_size) unless handled inside embed module
     embed_scale: float | None = None
     if model_type in ("gemma", "gemma2", "gemma3_text") and not hasattr(embed_mod, "embed_scale"):
         embed_scale = float(hidden_size ** 0.5)
 
-    raw_softcap = getattr(config, "final_logit_softcapping", None)
+    raw_softcap = getattr(text_cfg, "final_logit_softcapping", getattr(config, "final_logit_softcapping", None))
     logit_softcap = float(raw_softcap) if raw_softcap is not None and float(raw_softcap) > 0 else None
 
     weight_map = (
@@ -426,7 +504,7 @@ def inspect_hf_config(
         intermediate_size=intermediate_size,
         max_position_embeddings=max_pos,
         tie_word_embeddings=tie_word_embeddings,
-        is_moe=_detect_is_moe(config, layers[0]),
+        is_moe=_detect_is_moe(text_cfg, layers[0]),
         hybrid_layer_types=layer_call_spec.hybrid_layer_types,
         layer_call_spec=layer_call_spec,
         embed_param_count=embed_param_count,
@@ -441,6 +519,312 @@ def inspect_hf_config(
     )
 
 
+@dataclass(frozen=True)
+class ResolvedModelSource:
+    """Resolved HuggingFace safetensors directory / repo identity for any local or Ollama/GGUF spec."""
+
+    raw_spec: str
+    load_source: str
+    canonical_id: str
+    model_dir: Path | None = None
+    hf_repo_id: str | None = None
+    hf_revision: str | None = None
+    resolution_note: str = ""
+
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GGUF_SUFFIX_RE = re.compile(r"(?i)(?:[-_.]gguf)$")
+
+
+def _extract_hf_snapshot_meta(model_dir: Path | None) -> tuple[str | None, str | None]:
+    """Extract `(repo_id, commit_sha)` if `model_dir` is a HuggingFace Hub `snapshots/<sha>` folder."""
+    if model_dir is None:
+        return None, None
+    try:
+        resolved = model_dir.resolve()
+    except OSError:
+        resolved = model_dir
+    if resolved.parent.name != "snapshots":
+        return None, None
+    rev = resolved.name
+    repo_folder = resolved.parent.parent.name
+    if not repo_folder.startswith("models--"):
+        return None, None
+    parts = repo_folder[len("models--") :].split("--", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None, None
+    repo_id = f"{parts[0]}/{parts[1]}"
+    return repo_id, (rev if _HEX40_RE.match(rev) else rev)
+
+
+def _iter_local_hf_hub_dirs() -> list[Path]:
+    """Return existing HuggingFace Hub cache directories (`HF_HOME/hub`, `~/.cache/huggingface/hub`)."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in (
+        Path(os.environ["HF_HOME"]) / "hub" if os.environ.get("HF_HOME", "").strip() else None,
+        Path(os.environ["HUGGINGFACE_HUB_CACHE"]) if os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip() else None,
+        Path.home() / ".cache" / "huggingface" / "hub",
+    ):
+        if candidate is None:
+            continue
+        try:
+            key = str(candidate.resolve()).lower()
+        except OSError:
+            key = str(candidate).lower()
+        if key not in seen and candidate.is_dir():
+            seen.add(key)
+            roots.append(candidate)
+    return roots
+
+
+def _pick_valid_snapshot_dir(repo_cache_dir: Path) -> Path | None:
+    """Return the newest snapshot directory containing `config.json` and safetensors metadata."""
+    snaps_root = repo_cache_dir / "snapshots"
+    if not snaps_root.is_dir():
+        return None
+    # Honor refs/main when present so we pick the active Hub revision deterministically.
+    ref_main = repo_cache_dir / "refs" / "main"
+    ordered: list[Path] = []
+    if ref_main.is_file():
+        try:
+            rev = ref_main.read_text(encoding="utf-8").strip()
+            if rev and (snaps_root / rev).is_dir():
+                ordered.append(snaps_root / rev)
+        except OSError:
+            pass
+    for child in sorted(snaps_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if child.is_dir() and child not in ordered:
+            ordered.append(child)
+    for cand in ordered:
+        if not (cand / "config.json").is_file():
+            continue
+        has_st = (
+            (cand / "model.safetensors.index.json").is_file()
+            or (cand / "model.safetensors").is_file()
+            or any(cand.glob("*.safetensors"))
+        )
+        if has_st:
+            return cand
+    return None
+
+
+def _find_cached_hf_snapshot(query: str) -> tuple[Path, str, str] | None:
+    """Locate a cached safetensors HF Hub snapshot matching an exact `org/repo` or short Ollama tag."""
+    q_norm = re.sub(r"[^a-z0-9]+", "", query.lower())
+    if not q_norm:
+        return None
+
+    exact_folder = f"models--{query.replace('/', '--')}".lower() if "/" in query else None
+    best_fuzzy: tuple[int, Path, str, str] | None = None
+
+    for hub_dir in _iter_local_hf_hub_dirs():
+        for entry in hub_dir.iterdir():
+            if not entry.is_dir() or not entry.name.startswith("models--"):
+                continue
+            name_low = entry.name.lower()
+            if "gguf" in name_low:
+                continue
+            parts = entry.name[len("models--") :].split("--", 1)
+            if len(parts) != 2:
+                continue
+            repo_id = f"{parts[0]}/{parts[1]}"
+            snap = _pick_valid_snapshot_dir(entry)
+            if snap is None:
+                continue
+            if exact_folder is not None and name_low == exact_folder:
+                return snap, repo_id, snap.name
+            repo_leaf_norm = re.sub(r"[^a-z0-9]+", "", parts[1].lower())
+            full_norm = re.sub(r"[^a-z0-9]+", "", repo_id.lower())
+            score = 0
+            if repo_leaf_norm == q_norm or full_norm == q_norm:
+                score = 100
+            elif q_norm in repo_leaf_norm or repo_leaf_norm in q_norm:
+                score = 70
+            if score > 0:
+                # Prefer full safetensors base models over pre-quantized bnb-4bit when matching short tags.
+                if "bnb4bit" not in repo_leaf_norm and "4bit" not in repo_leaf_norm:
+                    score += 10
+                if best_fuzzy is None or score > best_fuzzy[0]:
+                    best_fuzzy = (score, snap, repo_id, snap.name)
+
+    if best_fuzzy is not None:
+        return best_fuzzy[1], best_fuzzy[2], best_fuzzy[3]
+    return None
+
+
+def _normalize_ollama_or_hf_spec(raw: str) -> tuple[str, str | None]:
+    """Normalize Ollama / `hf.co/...-GGUF:Q8_0` tags into `(candidate_repo_or_name, gguf_repo_id)`."""
+    cleaned = raw.strip()
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf.co/"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    cleaned = cleaned.strip("/")
+    # Strip trailing Ollama quant tag (e.g. `:Q8_0`, `:iq4xs`, `:latest`) when not a Windows drive letter.
+    if ":" in cleaned and not (len(cleaned) >= 2 and cleaned[1] == ":"):
+        cleaned = cleaned.split(":", 1)[0].strip()
+
+    gguf_repo: str | None = None
+    if "/" in cleaned and _GGUF_SUFFIX_RE.search(cleaned):
+        gguf_repo = cleaned
+        cleaned = _GGUF_SUFFIX_RE.sub("", cleaned)
+    return cleaned, gguf_repo
+
+
+def _query_hf_gguf_base_model(gguf_repo: str) -> str | None:
+    """Inspect a GGUF repo card on HuggingFace Hub to recover its upstream safetensors `base_model`."""
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(gguf_repo, timeout=8)
+        card = getattr(info, "card_data", None)
+        base = getattr(card, "base_model", None) if card is not None else None
+        if isinstance(base, list) and base:
+            base = base[0]
+        if isinstance(base, str) and "/" in base.strip():
+            return base.strip()
+    except Exception:
+        return None
+    return None
+
+
+def _download_hf_metadata_snapshot(repo_id: str) -> tuple[Path, str] | None:
+    """Download lightweight config/tokenizer/safetensors-index metadata so stage_loader can pull only needed shards."""
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap_str = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=[
+                "config.json",
+                "generation_config.json",
+                "model.safetensors.index.json",
+                "tokenizer*",
+                "vocab*",
+                "merges*",
+                "special_tokens_map.json",
+                "added_tokens.json",
+                "chat_template*",
+                "*.model",
+            ],
+        )
+        snap = Path(snap_str)
+        if (snap / "config.json").is_file():
+            # Single-shard models have no index.json; fetch model.safetensors directly when present.
+            if not (snap / "model.safetensors.index.json").is_file() and not any(snap.glob("*.safetensors")):
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    hf_hub_download(repo_id=repo_id, filename="model.safetensors", revision=snap.name if _HEX40_RE.match(snap.name) else None)
+                except Exception:
+                    pass
+            return snap, snap.name
+    except Exception:
+        return None
+    return None
+
+
+def resolve_model_source(
+    model_spec: str | Path,
+    *,
+    allow_hub_lookup: bool = True,
+) -> ResolvedModelSource:
+    """Resolve a local path, HuggingFace repo ID, or Ollama/GGUF tag to a safetensors model source.
+
+    - Local directories containing `config.json` are returned directly.
+    - `hf.co/<org>/<name>-GGUF:<quant>` tags strip `hf.co/`, `:<quant>`, and `-GGUF`, check local
+      HuggingFace Hub caches first, and fall back to HuggingFace metadata download (plus GGUF
+      model-card `base_model` lookup if needed).
+    - Short Ollama tags (e.g. `qwen4-35b-a3b:iq4xs`) match local cached safetensors snapshots.
+    """
+    raw = str(model_spec).strip()
+    if not raw:
+        raise FileNotFoundError("Model specification is empty.")
+
+    local_path = Path(raw)
+    if local_path.is_dir():
+        repo_id, rev = _extract_hf_snapshot_meta(local_path)
+        canonical = repo_id if repo_id else local_path.name
+        return ResolvedModelSource(
+            raw_spec=raw,
+            load_source=str(local_path),
+            canonical_id=canonical,
+            model_dir=local_path,
+            hf_repo_id=repo_id,
+            hf_revision=rev,
+            resolution_note="local_dir",
+        )
+
+    candidate, gguf_repo = _normalize_ollama_or_hf_spec(raw)
+
+    # 1. Check local HuggingFace Hub caches first (zero network latency & works offline).
+    cached = _find_cached_hf_snapshot(candidate)
+    if cached is not None:
+        snap, repo_id, rev = cached
+        return ResolvedModelSource(
+            raw_spec=raw,
+            load_source=str(snap),
+            canonical_id=repo_id,
+            model_dir=snap,
+            hf_repo_id=repo_id,
+            hf_revision=rev,
+            resolution_note=f"local_hf_cache({repo_id})",
+        )
+
+    # 2. Try HuggingFace Hub metadata snapshot for `org/repo` (and GGUF card `base_model` fallback).
+    if allow_hub_lookup:
+        repo_candidates: list[str] = []
+        if "/" in candidate:
+            repo_candidates.append(candidate)
+        if gguf_repo is not None:
+            card_base = _query_hf_gguf_base_model(gguf_repo)
+            if card_base and card_base not in repo_candidates:
+                repo_candidates.append(card_base)
+        for repo_id in repo_candidates:
+            cached_alt = _find_cached_hf_snapshot(repo_id)
+            if cached_alt is not None:
+                snap, cid, rev = cached_alt
+                return ResolvedModelSource(
+                    raw_spec=raw,
+                    load_source=str(snap),
+                    canonical_id=cid,
+                    model_dir=snap,
+                    hf_repo_id=cid,
+                    hf_revision=rev,
+                    resolution_note=f"local_hf_cache({cid})",
+                )
+            downloaded = _download_hf_metadata_snapshot(repo_id)
+            if downloaded is not None:
+                snap, rev = downloaded
+                return ResolvedModelSource(
+                    raw_spec=raw,
+                    load_source=str(snap),
+                    canonical_id=repo_id,
+                    model_dir=snap,
+                    hf_repo_id=repo_id,
+                    hf_revision=rev if _HEX40_RE.match(rev) else None,
+                    resolution_note=f"hf_hub_metadata({repo_id})",
+                )
+
+    if "/" in candidate:
+        return ResolvedModelSource(
+            raw_spec=raw,
+            load_source=candidate,
+            canonical_id=candidate,
+            model_dir=None,
+            hf_repo_id=candidate,
+            hf_revision=None,
+            resolution_note="hf_repo_id_passthrough",
+        )
+
+    raise FileNotFoundError(
+        f"Cannot resolve Ollama/model tag '{raw}' to a HuggingFace safetensors model. "
+        f"Download the HuggingFace safetensors repo into ~/.cache/huggingface/hub or pass a "
+        f"HuggingFace repo ID (e.g. 'org/model-name') or local safetensors directory."
+    )
+
+
 def inspect_hf_model(
     model_id_or_path: str | Path,
     *,
@@ -450,18 +834,24 @@ def inspect_hf_model(
     """Load HF config and inspect the CausalLM meta skeleton with zero weight materialization."""
     path_candidate = Path(model_id_or_path)
     model_dir = path_candidate if path_candidate.is_dir() else None
+    hf_repo_id, hf_revision = _extract_hf_snapshot_meta(model_dir)
+    if hf_repo_id is None and model_dir is None and "/" in str(model_id_or_path):
+        hf_repo_id = str(model_id_or_path).strip()
     cfg = config
     if cfg is None:
         cfg = AutoConfig.from_pretrained(
             str(model_id_or_path),
             trust_remote_code=trust_remote_code,
         )
-    return inspect_hf_config(
+    spec = inspect_hf_config(
         cfg,
         model_id_or_path=str(model_id_or_path),
         model_dir=model_dir,
         trust_remote_code=trust_remote_code,
     )
+    spec.hf_repo_id = hf_repo_id
+    spec.hf_revision = hf_revision
+    return spec
 
 
 def _hash_safetensors_file_fingerprint(path: Path) -> str:
@@ -498,6 +888,12 @@ def _hash_weights_manifest(
             index_bytes = index_path.read_bytes()
             h.update(b"index:")
             h.update(hashlib.sha256(index_bytes).digest())
+            hf_repo_id, hf_rev = _extract_hf_snapshot_meta(model_dir)
+            if hf_repo_id is not None and hf_rev is not None and _HEX40_RE.match(hf_rev):
+                # Content-addressed HF Hub Git LFS commit snapshot: shard-selective workers that
+                # only pull their assigned stage shards match a fully-cached coordinator identically.
+                h.update(f"|hf_hub_snapshot:{hf_repo_id}@{hf_rev}".encode("utf-8"))
+                return h.hexdigest()
             index_data = json.loads(index_bytes.decode("utf-8"))
             shard_names = sorted(set(index_data.get("weight_map", {}).values()))
             for shard_name in shard_names:
@@ -602,9 +998,16 @@ def compute_model_parity_digest(
         if candidate.is_dir():
             model_dir = candidate
 
-    cfg_dict = resolved_spec.config.to_dict()
-    # Strip runtime-only paths that differ between nodes
+    # Prefer canonical on-disk config.json when present (immune to minor transformers default drift
+    # across physical PCs); fall back to config.to_dict() for in-memory configs.
+    cfg_json_path = (model_dir / "config.json") if model_dir is not None else None
+    if cfg_json_path is not None and cfg_json_path.is_file():
+        cfg_dict = json.loads(cfg_json_path.read_text(encoding="utf-8-sig"))
+    else:
+        cfg_dict = resolved_spec.config.to_dict()
+    # Strip runtime-only metadata that differs across host paths or minor library versions
     cfg_dict.pop("_name_or_path", None)
+    cfg_dict.pop("transformers_version", None)
     canonical_cfg = json.dumps(cfg_dict, sort_keys=True, separators=(",", ":"), default=str)
     config_sha256 = hashlib.sha256(canonical_cfg.encode("utf-8")).hexdigest()
 
@@ -614,8 +1017,21 @@ def compute_model_parity_digest(
     resolved_lora = lora_config if lora_config is not None else LoraConfigSpec()
     lora_config_sha256 = resolved_lora.canonical_sha256()
 
+    # Normalize local filesystem paths and HF Hub snapshots so identical models mounted at
+    # different paths across physical PCs (e.g. C:\... vs A:\... or ~/.cache/huggingface/hub)
+    # produce identical Stage 5 parity identifiers.
+    hf_repo_id, _ = _extract_hf_snapshot_meta(model_dir)
+    if hf_repo_id is not None:
+        resolved_model_id = hf_repo_id
+    elif resolved_spec.hf_repo_id:
+        resolved_model_id = resolved_spec.hf_repo_id
+    elif model_dir is not None:
+        resolved_model_id = model_dir.name
+    else:
+        resolved_model_id = str(model_id_or_path)
+
     return ModelParityDigest(
-        model_id=str(model_id_or_path),
+        model_id=resolved_model_id,
         weights_manifest_sha256=weights_manifest_sha256,
         config_sha256=config_sha256,
         tokenizer_sha256=tokenizer_sha256,
@@ -632,6 +1048,11 @@ def compute_model_parity_digest(
 __all__ = [
     "LayerCallSpec",
     "ModelArchitectureSpec",
+    "ResolvedModelSource",
+    "build_meta_model_from_config",
+    "get_effective_text_config",
+    "resolve_dotted_module",
+    "resolve_model_source",
     "inspect_hf_config",
     "inspect_hf_model",
     "compute_model_parity_digest",

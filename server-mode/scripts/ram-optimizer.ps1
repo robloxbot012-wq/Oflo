@@ -16,6 +16,7 @@ param(
     [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
     [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$DryRun,
+    [switch]$Json,
     [int]$TerminalThresholdMb = 0,
     [string]$ConfigPath,
     [string]$StateDir,
@@ -54,15 +55,14 @@ function Write-RamLog {
     if (-not $simOnly) {
         try { Add-Content -Path $logFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
     }
-    Write-Host $line
+    if (-not $Json) {
+        Write-Host $line
+    }
 }
 
 function Get-RamUsageSnapshot {
-    $os = Get-CimInstance -ClassName Win32_OperatingSystem
-    $totalMb = [math]::Round(([double]$os.TotalVisibleMemorySize) / 1024.0, 2)
-    $freeMb = [math]::Round(([double]$os.FreePhysicalMemory) / 1024.0, 2)
-    $usedMb = [math]::Round([math]::Max(0.0, $totalMb - $freeMb), 2)
-    return [ordered]@{ totalMb = $totalMb; freeMb = $freeMb; usedMb = $usedMb }
+    $mem = Get-PhysicalMemorySnapshot -Decimals 2
+    return [ordered]@{ totalMb = [double]$mem['totalMb']; freeMb = [double]$mem['freeMb']; usedMb = [double]$mem['usedMb'] }
 }
 
 function Get-FreeRamMb {
@@ -70,46 +70,69 @@ function Get-FreeRamMb {
 }
 
 function Ensure-WorkingSetTrimApi {
-    if (-not ('ServerModeNativeMem' -as [type])) {
-        $sig = @'
-using System;
-using System.Runtime.InteropServices;
-public static class ServerModeNativeMem {
-    [DllImport("psapi.dll", SetLastError = true)]
-    public static extern bool EmptyWorkingSet(IntPtr hProcess);
-
-    [DllImport("ntdll.dll")]
-    public static extern int NtSetSystemInformation(int SystemInformationClass, IntPtr SystemInformation, int SystemInformationLength);
-}
-'@
-        Add-Type -TypeDefinition $sig -Language CSharp -ErrorAction SilentlyContinue
-    }
+    Ensure-ServerModeNativeApi
 }
 
 function Invoke-ProcessWorkingSetTrim {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('Low', 'Medium', 'Aggressive')][string]$TrimLevel,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config,
+        [hashtable]$CommandLineByPid,
+        [object[]]$AllWmiProcesses,
         [switch]$DryRunMode
     )
     if ($TrimLevel -eq 'Low') { return 0 }
     $minBytes = if ($TrimLevel -eq 'Aggressive') { 25MB } else { 100MB }
     $trimmed = 0
+
+    $wmiProcs = $AllWmiProcesses
+    $cmdMap = $CommandLineByPid
+    if ($null -eq $cmdMap) {
+        $cmdMap = @{}
+        if ($null -eq $wmiProcs) {
+            $wmiProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+        }
+        foreach ($wp in $wmiProcs) {
+            if ($null -eq $wp -or $null -eq $wp.ProcessId) { continue }
+            $cmdMap[[int]$wp.ProcessId] = [string]$wp.CommandLine
+        }
+    }
+    $parentByPid = @{}
+    if ($null -ne $wmiProcs) {
+        foreach ($wp in $wmiProcs) {
+            if ($null -eq $wp -or $null -eq $wp.ProcessId) { continue }
+            if ($null -ne $wp.ParentProcessId) {
+                $parentByPid[[int]$wp.ProcessId] = [int]$wp.ParentProcessId
+            }
+        }
+    }
+
     if (-not $DryRunMode) { Ensure-WorkingSetTrimApi }
     $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
     foreach ($proc in $allProcs) {
-        if ($proc.Id -le 4 -or $proc.Id -eq $PID) { continue }
-        if ($proc.WorkingSet64 -lt $minBytes) { continue }
-        if (Test-ProtectedProcess -ProcessName $proc.ProcessName -CommandLine '' -Config $Config) { continue }
-        if ($DryRunMode) {
-            $trimmed++
-            continue
-        }
+        if ($null -eq $proc) { continue }
         try {
-            if ([ServerModeNativeMem]::EmptyWorkingSet($proc.Handle)) {
-                $trimmed++
+            $procId = $proc.Id
+            if ($procId -le 4 -or $procId -eq $PID) { continue }
+            if ($proc.WorkingSet64 -lt $minBytes) { continue }
+            $procName = [string]$proc.ProcessName
+            $cmdLine = if ($cmdMap.ContainsKey($procId)) { [string]$cmdMap[$procId] } else { '' }
+            if (Test-ProtectedProcess -ProcessName $procName -CommandLine $cmdLine -Config $Config) { continue }
+            if ($procName -ieq 'msedgewebview2' -and $null -ne $wmiProcs -and $parentByPid.ContainsKey($procId)) {
+                if (Test-ProtectedWebView2 -ParentProcessId $parentByPid[$procId] -AllProcesses $wmiProcs -Config $Config) { continue }
             }
-        } catch {}
+            if ($DryRunMode) {
+                $trimmed++
+                continue
+            }
+            try {
+                if ([ServerModeNativeApi]::EmptyWorkingSet($proc.Handle)) {
+                    $trimmed++
+                }
+            } catch {}
+        } finally {
+            $proc.Dispose()
+        }
     }
     return $trimmed
 }
@@ -124,7 +147,7 @@ function Invoke-StandbyListPurge {
         $ptr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal(4)
         try {
             [System.Runtime.InteropServices.Marshal]::WriteInt32($ptr, 4)
-            $ntStatus = [ServerModeNativeMem]::NtSetSystemInformation(80, $ptr, 4)
+            $ntStatus = [ServerModeNativeApi]::NtSetSystemInformation(80, $ptr, 4)
             return ($ntStatus -eq 0)
         } finally {
             [System.Runtime.InteropServices.Marshal]::FreeHGlobal($ptr)
@@ -144,8 +167,8 @@ $tasksDisabled = 0
 $processesStopped = 0
 $workingSetTrimmed = 0
 $standbyPurged = $false
-$warnings = @()
-$errors = @()
+$warnings = New-Object 'System.Collections.Generic.List[string]'
+$errors = New-Object 'System.Collections.Generic.List[string]'
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $startupDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
@@ -189,7 +212,7 @@ if ($Restore) {
                 $changes++
             }
         } catch {
-            $warnings += "Failed to restore HKCU Run '$entryName': $_"
+            $warnings.Add("Failed to restore HKCU Run '$entryName': $_")
         }
     }
 
@@ -208,7 +231,7 @@ if ($Restore) {
         try {
             $actualHash = Get-FileSha256Hex -Path $qPath
             if ($expectedHash -and $actualHash -ne $expectedHash) {
-                $warnings += "SHA-256 mismatch on quarantined file $qPath; restoring anyway with warning."
+                $warnings.Add("SHA-256 mismatch on quarantined file $qPath; restoring anyway with warning.")
             }
             $origDir = Split-Path -Parent $origPath
             if ($origDir -and -not (Test-Path -LiteralPath $origDir)) { New-Item -ItemType Directory -Path $origDir -Force | Out-Null }
@@ -216,7 +239,7 @@ if ($Restore) {
             Write-RamLog "Restored Startup stub: $($item['fileName'])"
             $changes++
         } catch {
-            $warnings += "Failed to restore Startup stub '$($item['fileName'])': $_"
+            $warnings.Add("Failed to restore Startup stub '$($item['fileName'])': $_")
         }
     }
 
@@ -236,7 +259,7 @@ if ($Restore) {
                     Write-RamLog "Re-enabled ScheduledTask: $tk"
                     $changes++
                 } catch {
-                    $warnings += "Could not re-enable task ${tk}: $_"
+                    $warnings.Add("Could not re-enable task ${tk}: $_")
                 }
             }
         }
@@ -253,14 +276,14 @@ if ($Restore) {
                     Write-RamLog 'Disabled ServerModeRamGuard task (NormalDesktop mode).'
                     $changes++
                 } catch {
-                    $warnings += "Could not disable ServerModeRamGuard: $_"
+                    $warnings.Add("Could not disable ServerModeRamGuard: $_")
                 }
             }
         }
     }
 
     $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
-    return [ordered]@{
+    $restoreResult = [ordered]@{
         status                = $status
         changes               = $changes
         beforeRamUsedMb       = 0.0
@@ -270,9 +293,14 @@ if ($Restore) {
         tasksDisabled         = 0
         processesStopped      = 0
         processesTrimmedCount = 0
-        warnings              = $warnings
-        errors                = $errors
+        warnings              = @($warnings.ToArray())
+        errors                = @($errors.ToArray())
     }
+    if ($Json) {
+        Write-Output ($restoreResult | ConvertTo-Json -Depth 6)
+        return
+    }
+    return $restoreResult
 }
 
 # --- APPLY: DISABLE STARTUP BLOAT & TASKS ---
@@ -288,7 +316,7 @@ if ($DisableStartupBloat -and [bool]$plan['disableStartupBloat']) {
                     $val = $regKeyObj.GetValue($entry, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                     if ($null -eq $val) { continue }
                     if (Test-ProtectedProcess -ProcessName $entry -CommandLine ([string]$val) -Config $cfg) {
-                        $warnings += "Skipped protected startup entry: $entry"
+                        $warnings.Add("Skipped protected startup entry: $entry")
                         continue
                     }
                     $kind = $regKeyObj.GetValueKind($entry).ToString()
@@ -316,7 +344,7 @@ if ($DisableStartupBloat -and [bool]$plan['disableStartupBloat']) {
         $src = Join-Path $startupDir ([string]$fileName)
         if (-not (Test-Path -LiteralPath $src)) { continue }
         if (Test-ProtectedProcess -ProcessName ([System.IO.Path]::GetFileNameWithoutExtension($fileName)) -CommandLine $src -Config $cfg) {
-            $warnings += "Skipped protected Startup stub: $fileName"
+            $warnings.Add("Skipped protected Startup stub: $fileName")
             continue
         }
         $dst = Join-Path $quarantineDir ([string]$fileName)
@@ -338,15 +366,52 @@ if ($DisableStartupBloat -and [bool]$plan['disableStartupBloat']) {
     }
     $baseline['startupQuarantine'] = @($quarantineList.ToArray())
 
-    # Disable non-essential scheduled tasks (allowlist checked first)
+    # Disable non-essential scheduled tasks (allowlist checked first; fast Schedule.Service COM avoids ~700ms CDXML load)
     $uniqueTaskPatterns = @($plan['disableTasks'])
 
-    $allTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
+    $allTasksList = New-Object 'System.Collections.Generic.List[object]'
+    $comTasksOk = $false
+    try {
+        $sched = New-Object -ComObject 'Schedule.Service'
+        $sched.Connect()
+        try {
+            $folderQueue = New-Object 'System.Collections.Generic.Queue[object]'
+            $folderQueue.Enqueue($sched.GetFolder('\'))
+            while ($folderQueue.Count -gt 0) {
+                $curFolder = $folderQueue.Dequeue()
+                $fPath = [string]$curFolder.Path
+                if (-not $fPath.EndsWith('\')) { $fPath = "$fPath\" }
+                foreach ($t in @($curFolder.GetTasks(1))) {
+                    $stStr = switch ([int]$t.State) {
+                        1 { 'Disabled' }
+                        2 { 'Queued' }
+                        3 { 'Ready' }
+                        4 { 'Running' }
+                        default { 'Unknown' }
+                    }
+                    $allTasksList.Add([pscustomobject]@{
+                        TaskPath = $fPath
+                        TaskName = [string]$t.Name
+                        State    = $stStr
+                    })
+                }
+                foreach ($sub in @($curFolder.GetFolders(0))) {
+                    $folderQueue.Enqueue($sub)
+                }
+            }
+            $comTasksOk = $true
+        } finally {
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sched) } catch {}
+        }
+    } catch {
+        $comTasksOk = $false
+    }
+    $allTasks = if ($comTasksOk) { @($allTasksList.ToArray()) } else { @(Get-ScheduledTask -ErrorAction SilentlyContinue) }
     foreach ($pat in $uniqueTaskPatterns) {
         $matched = @($allTasks | Where-Object { $_.TaskName -like $pat -or ("$($_.TaskPath)$($_.TaskName)") -like $pat })
         foreach ($task in $matched) {
             if (Test-ProtectedTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Config $cfg) {
-                $warnings += "Skipped protected task: $($task.TaskPath)$($task.TaskName)"
+                $warnings.Add("Skipped protected task: $($task.TaskPath)$($task.TaskName)")
                 continue
             }
             if ($task.State -eq 'Disabled') { continue }
@@ -365,7 +430,7 @@ if ($DisableStartupBloat -and [bool]$plan['disableStartupBloat']) {
                     $tasksDisabled++
                     $changes++
                 } catch {
-                    $warnings += "Could not disable task ${fullKey}: $_"
+                    $warnings.Add("Could not disable task ${fullKey}: $_")
                 }
             }
         }
@@ -381,17 +446,23 @@ if ($CloseRunningBloat) {
     $afterRamUsedMb = $beforeRamUsedMb
     Write-RamLog "Free RAM before: $freeBefore MB (Used: $beforeRamUsedMb MB)"
 
-    $killList = New-Object System.Collections.ArrayList
-    foreach ($p in @($plan['killProcesses'])) { [void]$killList.Add([string]$p) }
+    $killList = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($p in @($plan['killProcesses'])) { $killList.Add([string]$p) }
     if ($resolvedLevel -eq 'Medium' -and [bool]$cfg['closeBrowsersInSafe']) {
-        foreach ($b in @('chrome', 'msedge')) { [void]$killList.Add($b) }
+        foreach ($b in @('chrome', 'msedge')) { $killList.Add($b) }
     }
     if ($resolvedLevel -eq 'Aggressive' -and [bool]$cfg['closeBrowsersInDedicatedAI']) {
-        foreach ($b in @('chrome', 'msedge')) { [void]$killList.Add($b) }
+        foreach ($b in @('chrome', 'msedge')) { $killList.Add($b) }
     }
     $uniqueKills = Merge-UniqueStringArray @() $killList.ToArray()
 
     $allWmiProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+    $commandLineByPid = @{}
+    foreach ($wpMeta in $allWmiProcs) {
+        if ($null -ne $wpMeta -and $null -ne $wpMeta.ProcessId) {
+            $commandLineByPid[[int]$wpMeta.ProcessId] = [string]$wpMeta.CommandLine
+        }
+    }
     $killedPids = New-Object 'System.Collections.Generic.HashSet[int]'
 
     foreach ($wp in $allWmiProcs) {
@@ -419,7 +490,7 @@ if ($CloseRunningBloat) {
 
         # Strict allowlist check FIRST (process name + command line patterns)
         if (Test-ProtectedProcess -ProcessName $pNameNoExt -CommandLine $cmdLine -Config $cfg) {
-            $warnings += "Protected allowlist blocked stopping $pNameNoExt (PID $procId)"
+            $warnings.Add("Protected allowlist blocked stopping $pNameNoExt (PID $procId)")
             continue
         }
         if ($pNameNoExt -ieq 'msedgewebview2' -and (Test-ProtectedWebView2 -ParentProcessId ([int]$wp.ParentProcessId) -AllProcesses $allWmiProcs -Config $cfg)) {
@@ -438,7 +509,7 @@ if ($CloseRunningBloat) {
                 $changes++
                 Write-RamLog "Closed process: $pNameNoExt (PID $procId)"
             } catch {
-                $warnings += "Could not stop $pNameNoExt (PID $procId): $_"
+                $warnings.Add("Could not stop $pNameNoExt (PID $procId): $_")
             }
         }
     }
@@ -446,7 +517,9 @@ if ($CloseRunningBloat) {
     # Optional WSL shutdown
     if ($IncludeWslShutdown) {
         $vmmem = @(Get-Process -Name 'vmmemWSL', 'vmmem' -ErrorAction SilentlyContinue)
-        if ($vmmem.Count -gt 0) {
+        $hasVmmem = ($vmmem.Count -gt 0)
+        foreach ($vp in $vmmem) { if ($null -ne $vp) { $vp.Dispose() } }
+        if ($hasVmmem) {
             if ($simOnly) {
                 Write-RamLog '[DryRun] Would run wsl --shutdown (vmmemWSL detected)'
                 $changes++
@@ -458,7 +531,7 @@ if ($CloseRunningBloat) {
                     Write-RamLog 'WSL shutdown complete.'
                     $changes++
                 } catch {
-                    $warnings += "wsl --shutdown failed: $_"
+                    $warnings.Add("wsl --shutdown failed: $_")
                 } finally {
                     $ErrorActionPreference = $prevEap
                 }
@@ -469,27 +542,32 @@ if ($CloseRunningBloat) {
     # Close runaway idle WindowsTerminal instances (PS 5.1 safe)
     $terminals = @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)
     foreach ($term in $terminals) {
-        if (Test-IdleRunawayTerminal -TerminalPid $term.Id -PrivateMemoryBytes $term.PrivateMemorySize64 -ThresholdMb $TerminalThresholdMb -AllProcesses $allWmiProcs) {
-            if ($simOnly) {
-                Write-RamLog "[DryRun] Would close idle runaway WindowsTerminal PID=$($term.Id)"
-                $processesStopped++
-                $changes++
-            } else {
-                try {
-                    Stop-Process -Id $term.Id -Force -ErrorAction Stop
+        if ($null -eq $term) { continue }
+        try {
+            if (Test-IdleRunawayTerminal -TerminalPid $term.Id -PrivateMemoryBytes $term.PrivateMemorySize64 -ThresholdMb $TerminalThresholdMb -AllProcesses $allWmiProcs) {
+                if ($simOnly) {
+                    Write-RamLog "[DryRun] Would close idle runaway WindowsTerminal PID=$($term.Id)"
                     $processesStopped++
                     $changes++
-                    Write-RamLog "Closed idle runaway WindowsTerminal PID=$($term.Id) (PM=$([math]::Round($term.PrivateMemorySize64 / 1MB, 1)) MB)"
-                } catch {
-                    $warnings += "Could not close WindowsTerminal PID=$($term.Id): $_"
+                } else {
+                    try {
+                        Stop-Process -Id $term.Id -Force -ErrorAction Stop
+                        $processesStopped++
+                        $changes++
+                        Write-RamLog "Closed idle runaway WindowsTerminal PID=$($term.Id) (PM=$([math]::Round($term.PrivateMemorySize64 / 1MB, 1)) MB)"
+                    } catch {
+                        $warnings.Add("Could not close WindowsTerminal PID=$($term.Id): $_")
+                    }
                 }
             }
+        } finally {
+            $term.Dispose()
         }
     }
 
     # Working-set RAM trim (Medium/Aggressive) & best-effort standby memory reclaim (Aggressive)
     if ([bool]$plan['trimWorkingSet']) {
-        $workingSetTrimmed = Invoke-ProcessWorkingSetTrim -TrimLevel $resolvedLevel -Config $cfg -DryRunMode:$simOnly
+        $workingSetTrimmed = Invoke-ProcessWorkingSetTrim -TrimLevel $resolvedLevel -Config $cfg -CommandLineByPid $commandLineByPid -AllWmiProcesses $allWmiProcs -DryRunMode:$simOnly
         if ($workingSetTrimmed -gt 0) {
             Write-RamLog "$(if ($simOnly) { '[DryRun] Would trim' } else { 'Trimmed' }) working set on $workingSetTrimmed non-protected process(es) (Level=$resolvedLevel)."
             $changes += $workingSetTrimmed
@@ -519,11 +597,17 @@ if ($CloseRunningBloat) {
 if ($RegisterTask) {
     $taskName = 'ServerModeRamGuard'
     $scriptPath = Join-Path $PSScriptRoot 'ram-optimizer.ps1'
-    $argParts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$scriptPath`"", '-CloseRunningBloat', '-Level', $resolvedLevel, '-StateDir', "`"$StateDir`"")
-    if ([bool]$plan['disableStartupBloat']) { $argParts += '-DisableStartupBloat' }
-    if ($IncludeWslShutdown) { $argParts += '-IncludeWslShutdown' }
-    if ($ConfigPath) { $argParts += @('-ConfigPath', "`"$ConfigPath`"") }
-    $argLine = $argParts -join ' '
+    $argParts = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($a in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$scriptPath`"", '-CloseRunningBloat', '-Level', $resolvedLevel, '-StateDir', "`"$StateDir`"")) {
+        $argParts.Add($a)
+    }
+    if ([bool]$plan['disableStartupBloat']) { $argParts.Add('-DisableStartupBloat') }
+    if ($IncludeWslShutdown) { $argParts.Add('-IncludeWslShutdown') }
+    if ($ConfigPath) {
+        $argParts.Add('-ConfigPath')
+        $argParts.Add("`"$ConfigPath`"")
+    }
+    $argLine = ($argParts.ToArray()) -join ' '
 
     if ($simOnly) {
         Write-RamLog "[DryRun] Would register logon task '$taskName' (delay $($cfg['ramGuardDelaySec'])s)"
@@ -547,7 +631,7 @@ if ($baselineDirty -and -not $simOnly) {
 
 $totalTrimmed = $processesStopped + $workingSetTrimmed
 $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
-return [ordered]@{
+$finalResult = [ordered]@{
     status                = $status
     level                 = $resolvedLevel
     changes               = $changes
@@ -561,6 +645,11 @@ return [ordered]@{
     standbyPurged         = $standbyPurged
     trimmedProcessCount   = $totalTrimmed
     processesTrimmedCount = $totalTrimmed
-    warnings              = $warnings
-    errors                = $errors
+    warnings              = @($warnings.ToArray())
+    errors                = @($errors.ToArray())
 }
+if ($Json) {
+    Write-Output ($finalResult | ConvertTo-Json -Depth 6)
+    return
+}
+return $finalResult

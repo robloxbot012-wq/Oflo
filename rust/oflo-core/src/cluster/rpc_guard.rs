@@ -89,6 +89,7 @@ pub struct RpcGuardStatsSnapshot {
 struct GuardPolicyState {
     coordinator_ips: Vec<IpAddr>,
     cluster_epoch: u64,
+    bind_link_class: LinkClass,
     lease_expires_at: Instant,
     shutdown: bool,
 }
@@ -171,6 +172,7 @@ impl RpcGuardHandle {
             }
             state.coordinator_ips = vec![norm];
             state.cluster_epoch = cluster_epoch;
+            state.bind_link_class = bind_link_class;
             state.lease_expires_at = new_deadline;
             true
         });
@@ -274,6 +276,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
     let (policy_tx, mut policy_rx) = watch::channel(GuardPolicyState {
         coordinator_ips,
         cluster_epoch: cfg.cluster_epoch,
+        bind_link_class: cfg.bind_link_class,
         lease_expires_at: Instant::now() + cfg.lease_ttl,
         shutdown: false,
     });
@@ -287,7 +290,6 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
 
     let metrics_loop = Arc::clone(&metrics);
     let backend_addr = cfg.backend_addr;
-    let bind_link_class = cfg.bind_link_class;
 
     let task = tokio::spawn(async move {
         loop {
@@ -332,7 +334,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                         }
                     };
                     let cur = policy_rx.borrow().clone();
-                    match is_peer_allowed_any(peer.ip(), &cur.coordinator_ips, bind_link_class, cur.lease_expires_at, Instant::now()) {
+                    match is_peer_allowed_any(peer.ip(), &cur.coordinator_ips, cur.bind_link_class, cur.lease_expires_at, Instant::now()) {
                         Ok(()) => {
                             let _ = configure_rpc_tcp_nodelay(&inbound);
                             metrics_loop.accepted_streams.fetch_add(1, Ordering::Relaxed);
@@ -344,7 +346,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                                 let outbound_res = tokio::select! {
                                     res = connect_rpc_backend(backend_addr) => Some(res),
                                     _ = cancel_deadman.wait_for(|&dead| dead) => None,
-                                    _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips) => None,
+                                    _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips || p.cluster_epoch != cur.cluster_epoch) => None,
                                 };
                                 if let Some(Ok(mut outbound)) = outbound_res {
                                     let _ = configure_rpc_tcp_nodelay(&inbound);
@@ -357,7 +359,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                                             RPC_COPY_BUF_BYTES,
                                         ) => {}
                                         _ = cancel_deadman.wait_for(|&dead| dead) => {}
-                                        _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips) => {}
+                                        _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips || p.cluster_epoch != cur.cluster_epoch) => {}
                                     }
                                 }
                                 m.active_streams.fetch_sub(1, Ordering::Relaxed);

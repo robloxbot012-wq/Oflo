@@ -156,16 +156,26 @@ public partial class LocalView : UserControl
             LocalSubView.LossGraph => 2,
             _ => 0
         };
-        SubViewSegmented.SelectIndex(idx, raiseEvent: false);
-        ApplySubView();
+        if (SubViewSegmented.SelectedIndex != idx)
+            SubViewSegmented.SelectIndex(idx, raiseEvent: false);
 
-        if (subView == LocalSubView.Inference) InferencePanel.DrawCharts(_lastSnap);
-        else if (subView == LocalSubView.Training) TrainingPanel.Render(_lastSnap);
-        else
+        void CommitSubViewContent()
         {
-            EmbeddedLossView.RenderFromStore();
-            _ = EmbeddedLossView.RefreshFromServerAsync();
+            if (_subView != subView) return;
+            ApplySubView();
+            if (subView == LocalSubView.Inference) InferencePanel.DrawCharts(_lastSnap);
+            else if (subView == LocalSubView.Training) TrainingPanel.Render(_lastSnap);
+            else
+            {
+                EmbeddedLossView.RenderFromStore();
+                _ = EmbeddedLossView.RefreshFromServerAsync();
+            }
         }
+
+        if (userInitiated && !ThemeManager.Instance.IsHeadlessCapture)
+            Dispatcher.BeginInvoke(new Action(CommitSubViewContent), System.Windows.Threading.DispatcherPriority.Loaded);
+        else
+            CommitSubViewContent();
     }
 
     public void RenderSnapshot(StatsSnapshot s)

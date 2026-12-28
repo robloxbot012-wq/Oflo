@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,6 +18,7 @@ namespace LocalAideMonitor.Services;
 /// </summary>
 public sealed class TrainingOrchestratorService
 {
+    private const long TelemetryTailBytes = 128 * 1024;
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true
@@ -30,6 +32,7 @@ public sealed class TrainingOrchestratorService
     private double _observedGpuVramGb;
     private string _observedLoadedModelTag = "";
     private TrainingStatus? _observedTrainingStatus;
+    private int _scheduleTickInFlight;
 
     public TrainingOrchestratorService(
         OfloConfigStore configStore,
@@ -50,6 +53,12 @@ public sealed class TrainingOrchestratorService
     /// to the paired Host PC (:11435/oflo/training/config).
     /// </summary>
     public Func<TrainingSelectionConfig, CancellationToken, Task<(bool Ok, string Message)>>? RemoteApplyDelegate { get; set; }
+
+    /// <summary>
+    /// Optional callback returning the authoritative Server PC <see cref="OfloConfig"/> alongside status
+    /// so local mirroring preserves Server PC's <c>ConfigVersion</c> instead of bumping independently.
+    /// </summary>
+    public Func<TrainingSelectionConfig, CancellationToken, Task<(bool Ok, string Message, OfloConfig? Config)>>? RemoteApplyWithConfigDelegate { get; set; }
 
     /// <summary>
     /// Optional provider returning total GPU VRAM in GB (overrides observed telemetry when > 0).
@@ -97,37 +106,47 @@ public sealed class TrainingOrchestratorService
         OfloConfig? configOverride = null,
         CancellationToken ct = default)
     {
-        var cfg = configOverride ?? _configStore.Load();
-        if (OfloConfigStore.UsesRemoteServerEngine(cfg))
+        if (Interlocked.CompareExchange(ref _scheduleTickInFlight, 1, 0) != 0)
             return ScheduleSupervisorAction.Noop;
 
-        var action = _scheduleSupervisor.EvaluateTick(
-            cfg.Training.EffectiveSchedule,
-            localNow ?? DateTime.Now,
-            trainingCurrentlyRunning,
-            hasActiveInferenceQuery);
-
-        switch (action)
+        try
         {
-            case ScheduleSupervisorAction.StartTraining:
-                if (StartTrainingCallback != null)
-                    await StartTrainingCallback(ct).ConfigureAwait(false);
-                break;
-            case ScheduleSupervisorAction.StopTrainingAndRestoreInference:
-                if (StopTrainingCallback != null)
-                    await StopTrainingCallback(false, ct).ConfigureAwait(false);
-                break;
-            case ScheduleSupervisorAction.PauseForQuery:
-                if (PauseForQueryCallback != null)
-                    await PauseForQueryCallback(ct).ConfigureAwait(false);
-                break;
-            case ScheduleSupervisorAction.ResumeFromQuery:
-                if (ResumeFromQueryCallback != null)
-                    await ResumeFromQueryCallback(ct).ConfigureAwait(false);
-                break;
-        }
+            var cfg = configOverride ?? _configStore.Load();
+            if (OfloConfigStore.UsesRemoteServerEngine(cfg))
+                return ScheduleSupervisorAction.Noop;
 
-        return action;
+            var action = _scheduleSupervisor.EvaluateTick(
+                cfg.Training.EffectiveSchedule,
+                localNow ?? DateTime.Now,
+                trainingCurrentlyRunning,
+                hasActiveInferenceQuery);
+
+            switch (action)
+            {
+                case ScheduleSupervisorAction.StartTraining:
+                    if (StartTrainingCallback != null)
+                        await StartTrainingCallback(ct).ConfigureAwait(false);
+                    break;
+                case ScheduleSupervisorAction.StopTrainingAndRestoreInference:
+                    if (StopTrainingCallback != null)
+                        await StopTrainingCallback(false, ct).ConfigureAwait(false);
+                    break;
+                case ScheduleSupervisorAction.PauseForQuery:
+                    if (PauseForQueryCallback != null)
+                        await PauseForQueryCallback(ct).ConfigureAwait(false);
+                    break;
+                case ScheduleSupervisorAction.ResumeFromQuery:
+                    if (ResumeFromQueryCallback != null)
+                        await ResumeFromQueryCallback(ct).ConfigureAwait(false);
+                    break;
+            }
+
+            return action;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _scheduleTickInFlight, 0);
+        }
     }
 
     private IReadOnlyList<TelemetryEvent> ReadRecentTelemetryEventsForAutoPacks()
@@ -137,9 +156,38 @@ public sealed class TrainingOrchestratorService
         {
             string path = Path.Combine(_configStore.StateDir, "telemetry.jsonl");
             if (!File.Exists(path)) return list;
-            foreach (var raw in File.ReadLines(path).TakeLast(250))
+
+            using var fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            bool seekedMidFile = false;
+            if (fs.Length > TelemetryTailBytes)
             {
-                string line = raw.TrimStart('\uFEFF').Trim();
+                fs.Seek(-TelemetryTailBytes, SeekOrigin.End);
+                seekedMidFile = true;
+            }
+
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: !seekedMidFile);
+            if (seekedMidFile)
+            {
+                // Discard partial leading line after seeking into the middle of the file.
+                sr.ReadLine();
+            }
+
+            var recentLines = new Queue<string>(256);
+            string? raw;
+            while ((raw = sr.ReadLine()) != null)
+            {
+                if (recentLines.Count >= 250)
+                    recentLines.Dequeue();
+                recentLines.Enqueue(raw);
+            }
+
+            foreach (var rawLine in recentLines)
+            {
+                string line = rawLine.TrimStart('\uFEFF').Trim();
                 if (string.IsNullOrEmpty(line)) continue;
                 try
                 {
@@ -287,6 +335,25 @@ public sealed class TrainingOrchestratorService
             AutoPackRationale: rationale);
     }
 
+    private TrainingSelectionConfig PrepareFinalSelection(TrainingSelectionConfig selection, OfloConfig current)
+    {
+        var preNormalized = NormalizeSelection(selection, current, advisorSnapshot: null);
+        var recommendation = ComputeRecommendation(
+            configOverride: current,
+            datasetsOverride: preNormalized.Datasets);
+        return preNormalized with { LastAdvisorSnapshot = recommendation };
+    }
+
+    private (bool Ok, string Message, OfloConfig Config) PersistSelectionLocal(
+        OfloConfig current,
+        TrainingSelectionConfig finalSelection)
+    {
+        var saved = _configStore.Save(current with { Training = finalSelection }, projectCompatFiles: true);
+        string methodLabel = TrainingMethodAdvisor.ToMethodKey(finalSelection.Method).ToUpperInvariant();
+        string packsLabel = string.Join("+", finalSelection.Datasets.Select(d => d.PackId));
+        return (true, $"Saved {methodLabel} ({packsLabel}) · config v{saved.ConfigVersion}.", saved);
+    }
+
     /// <summary>
     /// Validates, snapshots advisor output, and persists TrainingSelectionConfig locally via OfloConfigStore
     /// (which bumps ConfigVersion and projects &lt;trainingDir&gt;\config.json automatically).
@@ -300,17 +367,8 @@ public sealed class TrainingOrchestratorService
             return (false, validationError, current);
         }
 
-        var preNormalized = NormalizeSelection(selection, current, advisorSnapshot: null);
-        var recommendation = ComputeRecommendation(
-            configOverride: current,
-            datasetsOverride: preNormalized.Datasets);
-
-        var finalSelection = preNormalized with { LastAdvisorSnapshot = recommendation };
-        var saved = _configStore.Save(current with { Training = finalSelection }, projectCompatFiles: true);
-
-        string methodLabel = TrainingMethodAdvisor.ToMethodKey(finalSelection.Method).ToUpperInvariant();
-        string packsLabel = string.Join("+", finalSelection.Datasets.Select(d => d.PackId));
-        return (true, $"Saved {methodLabel} ({packsLabel}) · config v{saved.ConfigVersion}.", saved);
+        var finalSelection = PrepareFinalSelection(selection, current);
+        return PersistSelectionLocal(current, finalSelection);
     }
 
     /// <summary>
@@ -327,14 +385,38 @@ public sealed class TrainingOrchestratorService
             return (false, validationError, current);
         }
 
-        var preNormalized = NormalizeSelection(selection, current, advisorSnapshot: null);
-        var recommendation = ComputeRecommendation(
-            configOverride: current,
-            datasetsOverride: preNormalized.Datasets);
-        var finalSelection = preNormalized with { LastAdvisorSnapshot = recommendation };
+        var finalSelection = PrepareFinalSelection(selection, current);
 
         if (OfloConfigStore.UsesRemoteServerEngine(current))
         {
+            if (RemoteApplyWithConfigDelegate != null)
+            {
+                try
+                {
+                    var (ok, remoteMsg, remoteCfg) = await RemoteApplyWithConfigDelegate(finalSelection, ct).ConfigureAwait(false);
+                    if (!ok)
+                    {
+                        string err = string.IsNullOrWhiteSpace(remoteMsg)
+                            ? "Server PC rejected training config update."
+                            : remoteMsg;
+                        return (false, err, current);
+                    }
+
+                    var mirroredInput = remoteCfg != null
+                        ? OfloConfigStore.MergeRemoteHostConfig(current, remoteCfg)
+                        : (current with { Training = finalSelection });
+                    var mirrored = _configStore.Save(mirroredInput, projectCompatFiles: true);
+                    string okMsg = string.IsNullOrWhiteSpace(remoteMsg)
+                        ? $"Synced {TrainingMethodAdvisor.ToMethodKey(finalSelection.Method).ToUpperInvariant()} config to Server PC."
+                        : remoteMsg;
+                    return (true, okMsg, mirrored);
+                }
+                catch (Exception ex)
+                {
+                    return (false, $"Remote Server sync failed: {ex.Message}", current);
+                }
+            }
+
             if (RemoteApplyDelegate != null)
             {
                 try
@@ -367,7 +449,7 @@ public sealed class TrainingOrchestratorService
             return (true, unpairedMsg, localClientSave);
         }
 
-        return ApplySelectionLocal(finalSelection);
+        return PersistSelectionLocal(current, finalSelection);
     }
 
     public static bool TryValidateSelection(TrainingSelectionConfig? selection, out string error)

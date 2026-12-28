@@ -11,69 +11,95 @@
             <RowDefinition Height="*" MinHeight="155"/>
         </Grid.RowDefinitions>
 
-        <!-- Live Cluster Mesh Telemetry Strip (visible only when LAN Cluster is active) -->
+        <!-- Cluster Contributing GPU Pool Card (Borderless Apple Liquid Glass + Orthographic GPU Boxes) -->
         <Border x:Name="ClusterTelemetryStrip"
                 Grid.Row="0"
                 Style="{DynamicResource AppleCardStyle}"
-                BorderBrush="{DynamicResource SignalLocal}"
-                Padding="14,10"
+                Padding="20,16"
                 Margin="0,0,0,14"
                 Visibility="Collapsed">
-            <DockPanel>
-                <Border x:Name="ClusterVerifyBadge"
-                        DockPanel.Dock="Right"
-                        Background="{DynamicResource SurfaceControl}"
-                        BorderBrush="{DynamicResource BorderHairline}"
-                        BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusCapsule}"
-                        Padding="8,2"
-                        VerticalAlignment="Center"
-                        Margin="10,0,0,0">
-                    <TextBlock x:Name="ClusterVerifyBadgeText"
-                               Text="oflo-verifyd"
-                               Style="{DynamicResource TypeCaption}"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource SignalLocal}"/>
-                </Border>
-                <StackPanel VerticalAlignment="Center">
-                    <DockPanel>
+            <StackPanel>
+                <!-- Strict 2-Column Orthographic Header -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="ClusterStatusDot"
+                                 Width="7"
+                                 Height="7"
+                                 Fill="{DynamicResource SignalLocal}"
+                                 VerticalAlignment="Center"
+                                 Margin="0,1,9,0"/>
                         <TextBlock x:Name="ClusterMeshHeadlineText"
-                                   Text="LAN Cluster Mesh · Active"
+                                   Text="Cluster Contributing GPU Pool"
                                    Style="{DynamicResource TypeHeadline}"
-                                   Foreground="{DynamicResource SignalLocal}"/>
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ClusterMeshSubtitleText"
+                                   Text=""
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   VerticalAlignment="Center"
+                                   Margin="9,1,0,0"/>
                         <TextBlock x:Name="ClusterMeshDegradedText"
                                    Text=""
                                    Style="{DynamicResource TypeCaption}"
                                    Foreground="{DynamicResource SignalDanger}"
-                                   Margin="10,0,0,0"
+                                   VerticalAlignment="Center"
+                                   Margin="10,1,0,0"
                                    Visibility="Collapsed"/>
-                    </DockPanel>
-                    <TextBox x:Name="ClusterMeshMetricsText"
-                             Style="{DynamicResource SelectableReadOnlyText}"
-                             Text="Live 0.0 / Pred 0.0 tok/s • α 0% • Saguaro 0% • k*=0 • 0 rollbacks • 0 Backbone / 0 Helpers"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource TextPrimary}"
-                             Margin="0,2,0,0"/>
-                    <WrapPanel x:Name="ClusterInferenceWorkerCards"
-                               Orientation="Horizontal"
-                               Margin="0,4,0,0"
-                               Visibility="Collapsed"/>
-                    <Border x:Name="ClusterInferenceErrorBanner"
+                    </StackPanel>
+
+                    <Border x:Name="ClusterVerifyBadge"
+                            Grid.Column="1"
                             Background="{DynamicResource SurfaceControl}"
-                            BorderBrush="{DynamicResource SignalDanger}"
-                            BorderThickness="1"
-                            CornerRadius="{StaticResource RadiusControl}"
-                            Padding="9,5"
-                            Margin="0,4,0,0"
-                            Visibility="Collapsed">
-                        <TextBox x:Name="ClusterInferenceErrorText"
-                                 Style="{DynamicResource SelectableReadOnlyText}"
-                                 FontSize="11"
-                                 Foreground="{DynamicResource SignalDanger}"
-                                 TextWrapping="Wrap"/>
+                            BorderThickness="0"
+                            CornerRadius="8"
+                            Padding="10,4"
+                            VerticalAlignment="Center"
+                            Margin="12,0,0,0">
+                        <TextBlock x:Name="ClusterVerifyBadgeText"
+                                   Text="oflo-verifyd"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource SignalLocal}"/>
                     </Border>
-                </StackPanel>
-            </DockPanel>
+                </Grid>
+
+                <!-- Compact Mesh Speed Strip (shown only when Mesh telemetry active or waiting offline with no GPU boxes) -->
+                <TextBox x:Name="ClusterMeshMetricsText"
+                         Style="{DynamicResource SelectableReadOnlyText}"
+                         Text=""
+                         FontSize="11.5"
+                         Foreground="{DynamicResource TextSecondary}"
+                         Margin="0,8,0,0"
+                         Visibility="Collapsed"/>
+
+                <!-- Equal-Width Orthographic Per-GPU Pool Boxes -->
+                <UniformGrid x:Name="ClusterInferenceWorkerCards"
+                             Columns="2"
+                             Margin="-5,12,-5,0"
+                             Visibility="Collapsed"/>
+
+                <!-- Actionable Worker Error Callout -->
+                <Border x:Name="ClusterInferenceErrorBanner"
+                        Background="{DynamicResource TintDangerBg}"
+                        BorderThickness="0"
+                        CornerRadius="10"
+                        Padding="12,8"
+                        Margin="0,10,0,0"
+                        Visibility="Collapsed">
+                    <TextBox x:Name="ClusterInferenceErrorText"
+                             Style="{DynamicResource SelectableReadOnlyText}"
+                             FontSize="11.5"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource SignalDanger}"
+                             TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
         </Border>
 
         <!-- Primary Rebuilt Local Telemetry Stage: Live Throughput Hero Card | Host GPU & Offload Capacity Card -->

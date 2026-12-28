@@ -16,8 +16,8 @@ public readonly record struct SpringSpec(double DampingRatio, double ResponseSec
     /// <summary>Under-damped momentum spring: ONLY for flick/drag release (MiniBar snap).</summary>
     public static readonly SpringSpec MomentumSnap = new(0.80, 0.36);
 
-    /// <summary>Apple Liquid Glass droplet glide: crisp, tightly connected, zero sluggishness.</summary>
-    public static readonly SpringSpec LiquidGlass = new(0.92, 0.15);
+    /// <summary>Apple Liquid Glass droplet glide: crisp, clearly legible glide with soft fluid settle.</summary>
+    public static readonly SpringSpec LiquidGlass = new(0.90, 0.19);
 
     /// <summary>Viscous optical light refraction spring for cursor-tracked specular caustics and Fresnel rims.</summary>
     public static readonly SpringSpec LiquidLight = new(1.0, 0.22);

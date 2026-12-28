@@ -1,4 +1,6 @@
-use crate::config::{with_file_lock, write_atomic_file};
+use crate::config::with_file_lock;
+use crate::resilience::{read_json_or_restore_backup, strip_utf8_bom, CachedJsonFile};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -27,16 +29,19 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Normalizes a repo-relative path to POSIX lowercase form for `GCUE` hashing and comparison.
+/// Normalizes a repo-relative path to POSIX form for `GCUE` hashing and comparison
+/// without repeated loop reallocations.
 pub fn normalize_rel_path(rel_path: &str) -> String {
-    let mut s = rel_path.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
+    let mut s = rel_path.trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix(".\\")) {
+        s = rest;
     }
-    while let Some(rest) = s.strip_prefix('/') {
-        s = rest.to_string();
+    s = s.trim_start_matches(['/', '\\']);
+    if s.as_bytes().contains(&b'\\') {
+        s.replace('\\', "/")
+    } else {
+        s.to_string()
     }
-    s
 }
 
 /// Code-calibrated token estimator: `max(ceil(bytes / 3.6), ceil(1.35 * words))`.
@@ -50,17 +55,20 @@ pub fn estimate_code_tokens(text: &str) -> u32 {
     by_bytes.max(by_words).max(1)
 }
 
-/// Tokenizes a code/query string into lowercase identifier tokens matching Python `cues.py`.
+/// Tokenizes a code/query string into lowercase identifier tokens matching Python `cues.py`
+/// in O(N) time using `FxHashSet<u64>` deduplication and in-place lowercasing.
 pub fn tokenize_cue_query(input: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
     let mut cur = String::new();
     let mut prev_is_lower = false;
 
-    let flush = |cur: &mut String, out: &mut Vec<String>| {
-        if cur.len() >= 2 {
-            let tok = cur.to_ascii_lowercase();
-            if !is_stop_token(&tok) && !out.contains(&tok) {
-                out.push(tok);
+    let flush = |cur: &mut String, out: &mut Vec<String>, seen: &mut FxHashSet<u64>| {
+        if cur.len() >= 2 && !is_stop_token(cur.as_str()) {
+            let h = fnv1a_64(cur.as_bytes());
+            if seen.insert(h) {
+                out.push(std::mem::take(cur));
+                return;
             }
         }
         cur.clear();
@@ -68,17 +76,17 @@ pub fn tokenize_cue_query(input: &str) -> Vec<String> {
 
     for ch in input.chars() {
         if !ch.is_ascii_alphanumeric() {
-            flush(&mut cur, &mut out);
+            flush(&mut cur, &mut out, &mut seen);
             prev_is_lower = false;
             continue;
         }
         if prev_is_lower && ch.is_ascii_uppercase() && !cur.is_empty() {
-            flush(&mut cur, &mut out);
+            flush(&mut cur, &mut out, &mut seen);
         }
         prev_is_lower = ch.is_ascii_lowercase();
-        cur.push(ch);
+        cur.push(ch.to_ascii_lowercase());
     }
-    flush(&mut cur, &mut out);
+    flush(&mut cur, &mut out, &mut seen);
     out
 }
 
@@ -267,27 +275,43 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MaybeSidecarEntry {
+    Entry(SidecarEntry),
+    Ignored(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SidecarFileSchema {
+    WrappedEntries {
+        entries: HashMap<String, MaybeSidecarEntry>,
+    },
+    WrappedFiles {
+        files: HashMap<String, MaybeSidecarEntry>,
+    },
+    Flat(HashMap<String, MaybeSidecarEntry>),
+}
+
 fn load_sidecar_map(path: &Path) -> HashMap<String, SidecarEntry> {
-    let mut out = HashMap::new();
     let Ok(raw) = fs::read_to_string(path) else {
-        return out;
+        return HashMap::new();
     };
-    let clean = raw.trim_start_matches('\u{feff}');
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) else {
-        return out;
+    let clean = strip_utf8_bom(&raw);
+    let Ok(schema) = serde_json::from_str::<SidecarFileSchema>(clean) else {
+        return HashMap::new();
     };
-    let map_obj = val
-        .get("entries")
-        .or_else(|| val.get("files"))
-        .and_then(|v| v.as_object())
-        .or_else(|| val.as_object());
-    let Some(obj) = map_obj else {
-        return out;
+    let raw_map = match schema {
+        SidecarFileSchema::WrappedEntries { entries } => entries,
+        SidecarFileSchema::WrappedFiles { files } => files,
+        SidecarFileSchema::Flat(flat) => flat,
     };
-    for (k, v) in obj {
-        if let Ok(entry) = serde_json::from_value::<SidecarEntry>(v.clone()) {
+    let mut out = HashMap::with_capacity(raw_map.len());
+    for (k, v) in raw_map {
+        if let MaybeSidecarEntry::Entry(entry) = v {
             if !entry.sig_hash.trim().is_empty() && !entry.summary.trim().is_empty() {
-                let norm = normalize_rel_path(k).to_ascii_lowercase();
+                let norm = normalize_rel_path(&k).to_ascii_lowercase();
                 out.insert(norm, entry);
             }
         }
@@ -308,8 +332,27 @@ impl GraphCueReader {
         )
     }
 
+    /// Fast-path opener for file-lookup / centrality / hub callers that do NOT need the inverted
+    /// `token_dir` table. Optionally skips loading `cues-sidecar.json` when `load_sidecar == false`.
+    pub fn open_file_dir_only(repo_root: &Path, load_sidecar: bool) -> Result<Self, String> {
+        let out_dir = repo_root.join("graphify-out");
+        let gidx_path = out_dir.join("cues.gidx");
+        let sidecar_path = out_dir.join("cues-sidecar.json");
+        let sidecar_opt = (load_sidecar && sidecar_path.exists()).then_some(sidecar_path.as_path());
+        Self::open_gidx_with_options(&gidx_path, sidecar_opt, false)
+    }
+
     /// Opens an explicit `cues.gidx` path with an optional `cues-sidecar.json` path.
     pub fn open_gidx(gidx_path: &Path, sidecar_path: Option<&Path>) -> Result<Self, String> {
+        Self::open_gidx_with_options(gidx_path, sidecar_path, true)
+    }
+
+    /// Opens an explicit `cues.gidx` path with control over whether `token_dir` is loaded.
+    pub fn open_gidx_with_options(
+        gidx_path: &Path,
+        sidecar_path: Option<&Path>,
+        load_token_dir: bool,
+    ) -> Result<Self, String> {
         let mut f = File::open(gidx_path)
             .map_err(|e| format!("failed to open {}: {e}", gidx_path.display()))?;
         let file_len = f
@@ -378,22 +421,25 @@ impl GraphCueReader {
             file_dir.push(entry);
         }
 
-        let mut raw_tdir = vec![0u8; tdir_bytes as usize];
-        if tdir_bytes > 0 {
+        let token_dir = if load_token_dir && tdir_bytes > 0 {
+            let mut raw_tdir = vec![0u8; tdir_bytes as usize];
             f.seek(SeekFrom::Start(header.token_dir_offset))
                 .map_err(|e| format!("seek token_dir failed: {e}"))?;
             f.read_exact(&mut raw_tdir)
                 .map_err(|e| format!("read token_dir failed: {e}"))?;
-        }
-        let mut token_dir = Vec::with_capacity(header.token_count as usize);
-        for i in 0..(header.token_count as usize) {
-            let base = i * GCUE_TOKEN_DIR_ENTRY_SIZE;
-            token_dir.push(TokenDirEntry {
-                token_hash: read_u64_le(&raw_tdir, base),
-                posting_offset: read_u64_le(&raw_tdir, base + 8),
-                posting_count: read_u16_le(&raw_tdir, base + 16),
-            });
-        }
+            let mut dir = Vec::with_capacity(header.token_count as usize);
+            for i in 0..(header.token_count as usize) {
+                let base = i * GCUE_TOKEN_DIR_ENTRY_SIZE;
+                dir.push(TokenDirEntry {
+                    token_hash: read_u64_le(&raw_tdir, base),
+                    posting_offset: read_u64_le(&raw_tdir, base + 8),
+                    posting_count: read_u16_le(&raw_tdir, base + 16),
+                });
+            }
+            dir
+        } else {
+            Vec::new()
+        };
 
         let sidecar = sidecar_path.map(load_sidecar_map).unwrap_or_default();
 
@@ -573,14 +619,43 @@ impl GraphCueReader {
         hits
     }
 
-    /// Returns up to `limit` highest-connectivity architectural hub records (for session seeding).
+    /// Returns up to `limit` highest-connectivity architectural hub records (for session seeding),
+    /// batch-reading payload slices under a single file lock sorted by offset.
     pub fn top_hub_records(&self, limit: usize) -> Vec<FileCueRecord> {
         if limit == 0 || self.file_dir.is_empty() {
             return Vec::new();
         }
-        let mut recs = Vec::with_capacity(self.file_dir.len().min(512));
-        for entry in self.file_dir.iter().take(512) {
-            if let Some(rec) = self.read_record_at(*entry) {
+        let mut entries: Vec<FileDirEntry> = self.file_dir.iter().copied().take(512).collect();
+        entries.sort_by_key(|e| e.record_offset);
+
+        let mut slab: Vec<u8> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
+        {
+            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in entries {
+                let Some(end) = entry.record_offset.checked_add(u64::from(entry.record_len)) else {
+                    continue;
+                };
+                if end > self.file_len || entry.record_len == 0 {
+                    continue;
+                }
+                let start_off = slab.len();
+                let len = entry.record_len as usize;
+                slab.resize(start_off + len, 0);
+                if f.seek(SeekFrom::Start(entry.record_offset)).is_ok()
+                    && f.read_exact(&mut slab[start_off..start_off + len]).is_ok()
+                {
+                    spans.push((start_off, start_off + len));
+                } else {
+                    slab.truncate(start_off);
+                }
+            }
+        }
+
+        let mut recs = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Ok(mut rec) = serde_json::from_slice::<FileCueRecord>(&slab[start..end]) {
+                self.apply_sidecar_overlay(&mut rec);
                 recs.push(rec);
             }
         }
@@ -1092,6 +1167,7 @@ impl SessionRoiState {
 pub struct SessionRoiLedger {
     file_path: PathBuf,
     lock_path: PathBuf,
+    cache: CachedJsonFile<SessionRoiState>,
 }
 
 fn sanitize_session_key(key: &str) -> String {
@@ -1118,9 +1194,12 @@ impl SessionRoiLedger {
     pub fn new(state_dir: impl AsRef<Path>, session_key: &str) -> Self {
         let safe = sanitize_session_key(session_key);
         let dir = state_dir.as_ref().join("sessions");
+        let file_path = dir.join(format!("{safe}.graphify-roi.json"));
+        let cache = CachedJsonFile::new(&file_path);
         Self {
-            file_path: dir.join(format!("{safe}.graphify-roi.json")),
+            file_path,
             lock_path: dir.join(format!("{safe}.graphify-roi.lock")),
+            cache,
         }
     }
 
@@ -1129,10 +1208,7 @@ impl SessionRoiLedger {
     }
 
     pub fn load(&self) -> SessionRoiState {
-        fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        self.cache.load_or_restore().unwrap_or_default()
     }
 
     pub fn current_beta(&self) -> f64 {
@@ -1141,7 +1217,8 @@ impl SessionRoiLedger {
 
     pub fn record_decision(&self, decision: &NetTokenDecision) -> SessionRoiState {
         with_file_lock(&self.lock_path, || {
-            let mut st = self.load();
+            let mut st: SessionRoiState =
+                read_json_or_restore_backup(&self.file_path).unwrap_or_default();
             if decision.action == CueTier::Suppress {
                 st.suppressions = st.suppressions.saturating_add(1);
             } else {
@@ -1157,16 +1234,15 @@ impl SessionRoiLedger {
                     .saturating_add(u64::from(decision.projected_saved_tokens));
             }
             st.recompute_beta();
-            if let Ok(json) = serde_json::to_string_pretty(&st) {
-                let _ = write_atomic_file(&self.file_path, &(json + "\n"));
-            }
+            let _ = self.cache.save_with_backup(&st);
             st
         })
     }
 
     pub fn record_feedback(&self, cue_was_helpful: bool, realized_saved_tokens: u32) -> SessionRoiState {
         with_file_lock(&self.lock_path, || {
-            let mut st = self.load();
+            let mut st: SessionRoiState =
+                read_json_or_restore_backup(&self.file_path).unwrap_or_default();
             if cue_was_helpful {
                 st.hits = st.hits.saturating_add(1);
                 st.total_realized_saved_tokens = st
@@ -1174,9 +1250,7 @@ impl SessionRoiLedger {
                     .saturating_add(u64::from(realized_saved_tokens));
             }
             st.recompute_beta();
-            if let Ok(json) = serde_json::to_string_pretty(&st) {
-                let _ = write_atomic_file(&self.file_path, &(json + "\n"));
-            }
+            let _ = self.cache.save_with_backup(&st);
             st
         })
     }
@@ -1204,7 +1278,7 @@ pub fn evaluate_warm_pre_read(
         return dec;
     };
 
-    // 100% small-file suppression: never inject framing overhead for short files!
+    // 100% small-file suppression: never inject framing overhead or format cards for short files!
     let projected_saved = if rec.lines <= 100 || rec.raw_tokens <= 300 {
         0
     } else {
@@ -1212,6 +1286,13 @@ pub fn evaluate_warm_pre_read(
         let hop_save = (rec.cues.len().min(3) as u32).saturating_mul(80);
         base_save.saturating_add(hop_save)
     };
+    if projected_saved == 0 {
+        let dec = gate.evaluate_tiers(CueSurface::PreToolRead, 0, "", "", "");
+        if let Some(l) = ledger {
+            l.record_decision(&dec);
+        }
+        return dec;
+    }
 
     let full = GraphCueReader::format_cue_card(&rec, CueTier::EmitFull);
     let compact = GraphCueReader::format_cue_card(&rec, CueTier::EmitCompact);
@@ -1425,5 +1506,95 @@ pub fn evaluate_warm_turn_delta(
         l.record_decision(&dec);
     }
     dec
+}
+
+#[cfg(test)]
+mod a09_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn normalize_tokenize_file_dir_only_sidecar_and_top_hub_batch() {
+        assert_eq!(normalize_rel_path("././src\\foo\\bar.rs"), "src/foo/bar.rs");
+        assert_eq!(normalize_rel_path("///leading/path.rs"), "leading/path.rs");
+        assert_eq!(normalize_rel_path(".\\win\\rel.rs"), "win/rel.rs");
+
+        let toks = tokenize_cue_query("GraphCueReader readRecordAt readRecordAt the and src");
+        assert_eq!(toks, vec!["graph", "cue", "reader", "read", "record", "at"]);
+
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("graphify-out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let gidx_path = out_dir.join("cues.gidx");
+        let sidecar_path = out_dir.join("cues-sidecar.json");
+
+        let small_rec = FileCueRecord {
+            rel_path: "src/tiny.rs".into(),
+            lines: 40,
+            bytes: 420,
+            raw_tokens: 120,
+            community_id: 0,
+            in_degree: 2,
+            out_degree: 1,
+            affected_files_est: 2,
+            summary: "tiny helper".into(),
+            summary_source: "ast".into(),
+            sig_hash: "sig-tiny".into(),
+            symbols: vec![],
+            cues: vec![],
+        };
+        let hub_rec = FileCueRecord {
+            rel_path: "src/hub.rs".into(),
+            lines: 420,
+            bytes: 6400,
+            raw_tokens: 1800,
+            community_id: 1,
+            in_degree: 18,
+            out_degree: 9,
+            affected_files_est: 12,
+            summary: "core hub".into(),
+            summary_source: "ast".into(),
+            sig_hash: "sig-hub".into(),
+            symbols: vec![],
+            cues: vec![],
+        };
+        GraphCueReader::write_gidx_for_test(&gidx_path, 1, 10, 100, 0, &[small_rec, hub_rec])
+            .unwrap();
+
+        // Typed sidecar deserialization with sibling metadata keys (no Value DOM / clone)
+        fs::write(
+            &sidecar_path,
+            r#"{"version":1,"entries":{"src\\hub.rs":{"sigHash":"sig-hub","summary":"enriched hub","summarySource":"sidecar-llm"},"meta":123}}"#,
+        )
+        .unwrap();
+
+        // open_file_dir_only(false) skips token_dir and sidecar
+        let reader_no_sc = GraphCueReader::open_file_dir_only(tmp.path(), false).unwrap();
+        assert!(reader_no_sc.token_dir.is_empty());
+        assert_eq!(
+            reader_no_sc.lookup_file("src/hub.rs").unwrap().summary,
+            "core hub"
+        );
+
+        // open_file_dir_only(true) skips token_dir but loads typed sidecar
+        let reader_sc = GraphCueReader::open_file_dir_only(tmp.path(), true).unwrap();
+        assert!(reader_sc.token_dir.is_empty());
+        assert_eq!(
+            reader_sc.lookup_file("src/hub.rs").unwrap().summary,
+            "enriched hub"
+        );
+
+        // Batch-read top_hub_records returns highest-degree hub first
+        let hubs = reader_sc.top_hub_records(2);
+        assert_eq!(hubs.len(), 2);
+        assert_eq!(hubs[0].rel_path, "src/hub.rs");
+
+        // evaluate_warm_pre_read short-circuits small files (projected_saved == 0)
+        let ledger = SessionRoiLedger::new(tmp.path(), "sess-1");
+        let small_dec = evaluate_warm_pre_read(&reader_sc, "src/tiny.rs", 20, Some(&ledger));
+        assert_eq!(small_dec.action, CueTier::Suppress);
+        assert_eq!(small_dec.projected_saved_tokens, 0);
+        assert!(small_dec.payload.is_empty());
+    }
 }
 

@@ -114,7 +114,10 @@ public partial class MainWindow : Window
                 2 => TimeWindow.Days30,
                 _ => TimeWindow.AllTime
             };
-            RenderCloudAndGitHub();
+            if (ThemeManager.Instance.IsHeadlessCapture)
+                RenderCloudAndGitHub();
+            else
+                Dispatcher.BeginInvoke(new Action(RenderCloudAndGitHub), System.Windows.Threading.DispatcherPriority.Loaded);
         };
 
         OverviewPanel.NavigateRequested += sec => NavigateTo(sec);
@@ -129,7 +132,10 @@ public partial class MainWindow : Window
                 _ => 3
             };
             TimeWindowSegmented.SelectIndex(idx, raiseEvent: false);
-            RenderCloudAndGitHub();
+            if (ThemeManager.Instance.IsHeadlessCapture)
+                RenderCloudAndGitHub();
+            else
+                Dispatcher.BeginInvoke(new Action(RenderCloudAndGitHub), System.Windows.Threading.DispatcherPriority.Loaded);
         };
         GitHubPanel.RefreshRequested += async () =>
         {
@@ -461,16 +467,26 @@ public partial class MainWindow : Window
         // Launch GPU slide BEFORE toggling heavy page subtrees for zero perceived input latency
         MoveNavPillToButton(buttons[idx], animate);
 
-        WorkflowPanel.Visibility = _activeSection == NavSection.Workflow ? Visibility.Visible : Visibility.Collapsed;
-        OverviewPanel.Visibility = _activeSection == NavSection.Overview ? Visibility.Visible : Visibility.Collapsed;
-        LocalPanel.Visibility = _activeSection == NavSection.Local ? Visibility.Visible : Visibility.Collapsed;
-        CloudPanel.Visibility = _activeSection == NavSection.Cloud ? Visibility.Visible : Visibility.Collapsed;
-        GitHubPanel.Visibility = _activeSection == NavSection.GitHub ? Visibility.Visible : Visibility.Collapsed;
+        var targetSection = _activeSection;
+        void SwapSectionContent()
+        {
+            if (_activeSection != targetSection) return;
+            WorkflowPanel.Visibility = _activeSection == NavSection.Workflow ? Visibility.Visible : Visibility.Collapsed;
+            OverviewPanel.Visibility = _activeSection == NavSection.Overview ? Visibility.Visible : Visibility.Collapsed;
+            LocalPanel.Visibility = _activeSection == NavSection.Local ? Visibility.Visible : Visibility.Collapsed;
+            CloudPanel.Visibility = _activeSection == NavSection.Cloud ? Visibility.Visible : Visibility.Collapsed;
+            GitHubPanel.Visibility = _activeSection == NavSection.GitHub ? Visibility.Visible : Visibility.Collapsed;
 
-        // TimeWindow segmented picker applies to Overview, Cloud, and GitHub (Workflow & Local are real-time)
-        TimeWindowSegmented.Visibility = (_activeSection == NavSection.Local || _activeSection == NavSection.Workflow)
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+            // TimeWindow segmented picker applies to Overview, Cloud, and GitHub (Workflow & Local are real-time)
+            TimeWindowSegmented.Visibility = (_activeSection == NavSection.Local || _activeSection == NavSection.Workflow)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+        }
+
+        if (animate && !ThemeManager.Instance.IsHeadlessCapture)
+            Dispatcher.BeginInvoke(new Action(SwapSectionContent), System.Windows.Threading.DispatcherPriority.Loaded);
+        else
+            SwapSectionContent();
 
         PageTitleText.Text = _activeSection switch
         {

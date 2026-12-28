@@ -618,16 +618,29 @@ fn tokenize_shell_unquoted(cmd: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// Splits a shell command into segments on `;`, `&&`, or `||` outside quotes.
+/// Splits a shell command into segments on `;`, `&&`, `||`, `|`, or `\n` outside quotes.
 fn split_shell_segments(cmd: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
         if ch == '\'' && !in_double {
             in_single = !in_single;
             cur.push(ch);
@@ -641,7 +654,7 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
-            if ch == ';' {
+            if ch == ';' || ch == '\n' {
                 let s = cur.trim().to_string();
                 if !s.is_empty() {
                     segs.push(s);
@@ -650,13 +663,26 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            if (ch == '&' || ch == '|') && i + 1 < chars.len() && chars[i + 1] == ch {
+            if ch == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
                 let s = cur.trim().to_string();
                 if !s.is_empty() {
                     segs.push(s);
                 }
                 cur.clear();
                 i += 2;
+                continue;
+            }
+            if ch == '|' {
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    segs.push(s);
+                }
+                cur.clear();
+                i += if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    2
+                } else {
+                    1
+                };
                 continue;
             }
         }
@@ -702,6 +728,8 @@ fn parse_git_segment(segment: &str) -> Option<(String, Vec<(String, bool)>)> {
 
 /// Returns `true` when `cmd` contains destructive or force git operations that MUST stay on Cloud:
 /// `--force`, `--force-with-lease`, `-f`, `push --delete`, `reset --hard`, `clean -fd`, `filter-branch`, etc.
+/// Quoted flags/refspecs (e.g. `git push "--force"`, `git push origin "+main"`, `git reset "--hard"`)
+/// are strictly inspected; ONLY `-m`/`--message` argument values are skipped.
 pub fn is_destructive_or_force_git(cmd: &str) -> bool {
     for seg in split_shell_segments(cmd) {
         let Some((sub, args)) = parse_git_segment(&seg) else {
@@ -711,19 +739,30 @@ pub fn is_destructive_or_force_git(cmd: &str) -> bool {
             return true;
         }
         let mut skip_next_value = false;
-        for (tok, quoted) in &args {
+        for (tok, _quoted) in &args {
             if skip_next_value {
                 skip_next_value = false;
                 continue;
             }
             let lower = tok.to_ascii_lowercase();
-            // Skip message values following -m / --message
-            if !*quoted && sub == "commit" && (lower == "-m" || lower == "--message") {
-                skip_next_value = true;
-                continue;
-            }
-            if *quoted {
-                continue;
+            // Skip ONLY message argument values following `-m` / `--message` (and inline `--message=...` / `-m...` / `-am`)
+            if matches!(sub.as_str(), "commit" | "tag" | "notes") {
+                if lower == "-m" || lower == "--message" {
+                    skip_next_value = true;
+                    continue;
+                }
+                if lower.starts_with("--message=") {
+                    continue;
+                }
+                if sub == "commit" && lower.starts_with('-') && !lower.starts_with("--") {
+                    if lower.starts_with("-m") && lower.len() > 2 {
+                        continue;
+                    }
+                    if lower.ends_with('m') && !lower[1..].contains('f') {
+                        skip_next_value = true;
+                        continue;
+                    }
+                }
             }
             if lower == "--force"
                 || lower == "--force-with-lease"
@@ -756,7 +795,7 @@ pub fn is_destructive_or_force_git(cmd: &str) -> bool {
             if sub == "reset" && (lower == "--hard" || lower == "--merge") {
                 return true;
             }
-            if sub == "branch" && lower == "-d" && tok == "-D" {
+            if sub == "branch" && tok == "-D" {
                 return true;
             }
             if sub == "rebase" && (lower == "-i" || lower == "--interactive" || lower == "--onto") {
@@ -968,4 +1007,43 @@ pub fn has_frontier_math_or_reasoning_keywords(text: &str) -> bool {
         "counterexample proof",
     ];
     FRONTIER_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+#[cfg(test)]
+mod a09_tests {
+    use super::*;
+
+    #[test]
+    fn destructive_git_catches_quoted_flags_refspecs_pipes_and_newlines_while_allowing_commit_messages() {
+        // Quoted flags & refspecs MUST be caught
+        assert!(is_destructive_or_force_git(r#"git push "--force""#));
+        assert!(is_destructive_or_force_git(r#"git push '--force-with-lease'"#));
+        assert!(is_destructive_or_force_git(r#"git push origin "+main""#));
+        assert!(is_destructive_or_force_git(r#"git push origin ":old-branch""#));
+        assert!(is_destructive_or_force_git(r#"git reset "--hard" HEAD~1"#));
+        assert!(is_destructive_or_force_git(r#"git clean "-fd""#));
+        assert!(is_destructive_or_force_git(r#"git branch "-D" feature"#));
+
+        // Pipes and newlines outside quotes MUST split segments
+        assert!(is_destructive_or_force_git("git status | git push --force"));
+        assert!(is_destructive_or_force_git("git status\ngit reset --hard"));
+        assert!(is_destructive_or_force_git("echo ok\ngit push origin +main"));
+
+        // Commit messages via -m / --message MUST NOT false-positive
+        assert!(!is_destructive_or_force_git(
+            r#"git commit -m "fix --force and reset --hard handling""#
+        ));
+        assert!(!is_destructive_or_force_git(
+            r#"git commit --message "handle +main | pipe""#
+        ));
+        assert!(!is_destructive_or_force_git(
+            r#"git commit --message="fix --force flag""#
+        ));
+        assert!(!is_destructive_or_force_git(
+            r#"git commit -am "fix --force handling""#
+        ));
+        assert!(is_routine_git_push_or_commit(
+            r#"git add -A && git commit -m "safe --force text" && git push"#
+        ));
+    }
 }

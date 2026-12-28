@@ -14,27 +14,36 @@
     "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
   ],
   "base_model": "unsloth/Qwen4-35B-A3B-GGUF",
-  "base_model_digest": "sha256:7ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
+  "base_model_digest": "sha256:d7d5e4c0ca0ca05b43aef05882c38dae712cedc29c5160f968a4408e7278da76",
   "base_model_gguf_paths": [
-    "C:\\Users\\Jaydon\\.ollama\\models\\blobs\\sha256-6762535a5d5a73ff6c04c1989776f238583a9b013b628ae21b2f49ecb806ba7c",
-    "C:\\Users\\Jaydon\\.ollama\\models\\blobs\\sha256-419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    "C:\\Users\\Jaydon\\.ollama\\models\\blobs\\sha256-3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
   ],
-  "base_model_tag": "qwen4-35b-a3b:iq4xs",
+  "base_model_tag": "hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
   "batch_size": 2,
   "c_drive_warn_free_gb": 40.0,
   "clean_hf_cache_on_exit": true,
   "clusterNetworkLinkMode": "lan",
   "clusterNodeMode": "server",
   "clusterTraining": {
-    "contributeHostHardware": true,
     "enabled": false,
-    "includeContributingHost": true,
+    "contributeHostHardware": true,
     "networkLinkMode": "lan",
-    "nodeMode": "server",
+    "syncStrategy": "diLoCo",
+    "parallelismMode": "auto",
+    "requireCluster": false,
+    "freshSession": false,
+    "syncEverySteps": 8,
     "outerLr": 0.7,
     "outerMomentum": 0.9,
-    "syncEverySteps": 8,
-    "syncStrategy": "diLoCo"
+    "includeContributingHost": true,
+    "containerEngine": true,
+    "trainerBackend": "native",
+    "continuous": true,
+    "stepsPerRound": 32,
+    "maxConsecutiveRestarts": 5,
+    "restartBackoffBaseMs": 3000,
+    "restartBackoffMaxMs": 60000,
+    "rollbackEvalTolerance": 0.02
   },
   "continuous_metrics_file": "A:\\qwen4-lora\\state\\continuous-metrics.json",
   "continuous_state_file": "A:\\qwen4-lora\\state\\continuous-mode.json",
@@ -197,7 +206,7 @@
   "offload_layers": 0,
   "ollama_base_tag": "qwen4-35b-a3b:iq4xs-base",
   "ollama_candidate_tag": "qwen4-35b-a3b:iq4xs-candidate",
-  "ollama_live_tag": "qwen4-35b-a3b:iq4xs",
+  "ollama_live_tag": "hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
   "ollama_parameters": {
     "num_ctx": 262144,
     "num_gpu": 99,
@@ -214,6 +223,9 @@
   "round_steps": 20,
   "round_tmp_dir": "A:\\qwen4-lora\\state\\round_tmp",
   "schedule": {
+    "enabled": false,
+    "startTimeLocal": "08:00",
+    "endTimeLocal": "12:00",
     "daysOfWeek": [
       "Mon",
       "Tue",
@@ -223,10 +235,7 @@
       "Sat",
       "Sun"
     ],
-    "enabled": false,
-    "endTimeLocal": "12:00",
-    "pauseOnActiveQuery": true,
-    "startTimeLocal": "08:00"
+    "pauseOnActiveQuery": true
   },
   "schedule_enabled": false,
   "status_file": "A:\\qwen4-lora\\state\\training-status.json",

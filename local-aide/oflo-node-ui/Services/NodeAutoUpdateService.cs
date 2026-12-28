@@ -231,9 +231,15 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return true;
             if (doc.RootElement.TryGetProperty("workerPhase", out var wp))
             {
-                string phase = (wp.GetString() ?? "").Trim();
+                string phase = (wp.GetString() ?? "").Trim().Replace("_", "").Replace("-", "");
                 if (phase.Equals("training", StringComparison.OrdinalIgnoreCase)
-                    || phase.Equals("syncing", StringComparison.OrdinalIgnoreCase))
+                    || phase.Equals("syncing", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("pullingshard", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("uploadingdelta", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("evaloffload", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("syncingscripts", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("provisioningvenv", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("syncingmodel", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -516,6 +522,7 @@ $stagedDaemon = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-node.exe' -
 $stagedVerifyd = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-verifyd.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
+$trainClusterDir = Get-ChildItem -LiteralPath $extractDir -Filter 'training-cluster' -Recurse -Directory | Select-Object -First 1
 $trainEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cluster_worker_runner.py' -Recurse -File | Select-Object -First 1
 
 $allOk = $true
@@ -540,6 +547,16 @@ foreach ($targetExe in $targets) {{
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $smDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
         }}
     }}
+    if ($trainClusterDir) {{
+        $tcDst = Join-Path $dir 'training-cluster'
+        if (Test-Path -LiteralPath $tcDst) {{
+            Remove-Item -LiteralPath $tcDst -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+        New-Item -ItemType Directory -Path $tcDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $trainClusterDir.FullName | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tcDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
     if ($trainEntry) {{
         $trDst = Join-Path $dir 'local-aide\training-staging'
         New-Item -ItemType Directory -Path $trDst -Force | Out-Null
@@ -561,7 +578,7 @@ if (Test-Path -LiteralPath $primaryExe) {{
 
 $healthy = $false
 if ($launched -and $allOk) {{
-    for ($h = 0; $h -lt 24; $h++) {{
+    for ($h = 0; $h -lt 90; $h++) {{
         Start-Sleep -Milliseconds 500
         try {{
             $r = Invoke-RestMethod -Uri 'http://127.0.0.1:11438/oflo/node/status' -TimeoutSec 2 -ErrorAction Stop

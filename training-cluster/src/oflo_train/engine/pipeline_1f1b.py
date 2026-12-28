@@ -34,6 +34,8 @@ class PipelineStepResult:
     aborted_retries: int = 0
     oom_stepdowns: int = 0
     grad_checkpointing: bool = False
+    rolled_back: bool = False
+    rollback_reason: str = ""
 
     def get(self, key: str, default: Any = None) -> Any:
         mapping: dict[str, Any] = {
@@ -48,6 +50,8 @@ class PipelineStepResult:
             "aborted_retries": self.aborted_retries,
             "oom_stepdowns": self.oom_stepdowns,
             "grad_checkpointing": self.grad_checkpointing,
+            "rolled_back": self.rolled_back,
+            "rollback_reason": self.rollback_reason,
         }
         return mapping.get(key, default)
 
@@ -84,12 +88,44 @@ def rechunk_microbatches(
     microbatches: Sequence[Mapping[str, Any]],
     new_micro_batch_size: int,
 ) -> list[dict[str, Any]]:
-    """Re-slice microbatches along dim 0 to `new_micro_batch_size` preserving global batch size."""
+    """Re-slice microbatches along dim 0 to `new_micro_batch_size` preserving global batch size.
+
+    Pair-aware for DPO `[chosen; rejected]` batches carrying `pair_batch_size`: keeps
+    chosen/rejected halves strictly paired and never splits a single preference pair.
+    """
     if not microbatches:
         return []
     new_m = max(1, int(new_micro_batch_size))
     out: list[dict[str, Any]] = []
     for mb in microbatches:
+        # Pair-aware DPO rechunking when `[chosen; rejected]` is concatenated along dim 0
+        raw_pair_b = mb.get("pair_batch_size")
+        if raw_pair_b is not None:
+            pair_b = int(raw_pair_b.item()) if isinstance(raw_pair_b, torch.Tensor) else int(raw_pair_b)
+            if pair_b <= new_m or pair_b <= 1:
+                out.append(dict(mb))
+                continue
+            doubled_b = 2 * pair_b
+            for start in range(0, pair_b, new_m):
+                end = min(start + new_m, pair_b)
+                sub_pair_b = end - start
+                sub: dict[str, Any] = {}
+                for k, v in mb.items():
+                    if k == "pair_batch_size":
+                        sub[k] = (
+                            torch.tensor(sub_pair_b, dtype=v.dtype, device=v.device)
+                            if isinstance(v, torch.Tensor)
+                            else sub_pair_b
+                        )
+                    elif isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == doubled_b:
+                        sub[k] = torch.cat([v[start:end], v[pair_b + start : pair_b + end]], dim=0)
+                    elif isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == pair_b:
+                        sub[k] = v[start:end]
+                    else:
+                        sub[k] = v
+                out.append(sub)
+            continue
+
         # Determine batch dimension from first tensor with ndim >= 1
         cur_b = 0
         for v in mb.values():
@@ -101,7 +137,7 @@ def rechunk_microbatches(
             continue
         for start in range(0, cur_b, new_m):
             end = min(start + new_m, cur_b)
-            sub: dict[str, Any] = {}
+            sub = {}
             for k, v in mb.items():
                 if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == cur_b:
                     sub[k] = v[start:end]
@@ -156,6 +192,7 @@ class Asymmetric1F1BEngine:
         chunk_size: int = 512,
         enforce_min_microbatches: bool = True,
         oom_controller: OomRecoveryController | None = None,
+        nan_guard: Any | None = None,
         fwd_codec: WireCodec | None = None,
         bwd_codec: WireCodec | None = None,
         max_oom_retries: int = 4,
@@ -176,6 +213,7 @@ class Asymmetric1F1BEngine:
         self.chunk_size = int(chunk_size)
         self.enforce_min_microbatches = bool(enforce_min_microbatches)
         self.oom_controller = oom_controller
+        self.nan_guard = nan_guard
         self.fwd_codec = fwd_codec
         self.bwd_codec = bwd_codec
         self.max_oom_retries = max(1, int(max_oom_retries))
@@ -226,6 +264,9 @@ class Asymmetric1F1BEngine:
     def _get_microbatch_size(self, microbatches: Sequence[Mapping[str, Any]]) -> int:
         if not microbatches:
             return 1
+        raw_pair_b = microbatches[0].get("pair_batch_size")
+        if raw_pair_b is not None:
+            return int(raw_pair_b.item()) if isinstance(raw_pair_b, torch.Tensor) else int(raw_pair_b)
         for key in ("input_ids", "labels", "attention_mask"):
             val = microbatches[0].get(key)
             if isinstance(val, torch.Tensor) and val.ndim >= 1:
@@ -251,6 +292,10 @@ class Asymmetric1F1BEngine:
             step_id=wire_step,
             tag="grad_norm_sq",
         )
+        if math.isnan(global_sq_sum):
+            return float("nan")
+        if math.isinf(global_sq_sum):
+            return float("inf")
         global_norm = math.sqrt(max(0.0, global_sq_sum))
 
         if max_grad_norm > 0.0 and global_norm > max_grad_norm:
@@ -270,12 +315,26 @@ class Asymmetric1F1BEngine:
         max_grad_norm: float | None = None,
         step_optimizer: bool = True,
         inject_oom_hook: Callable[[int, int], None] | None = None,
+        nan_guard: Any | None = None,
     ) -> PipelineStepResult:
         """Execute one synchronized Asymmetric 1F1B step with coordinated ABORT_STEP OOM recovery."""
         t0 = time.perf_counter()
         active_mbs = list(microbatches)
         if not active_mbs:
             raise ValueError("run_step requires at least 1 microbatch.")
+
+        active_nan_guard = nan_guard if nan_guard is not None else self.nan_guard
+        if active_nan_guard is not None:
+            active_nan_guard.capture_pre_step_snapshot(self.stage)
+
+        # Honor prior intra-round OOM step-downs so subsequent steps on pre-built mbs never re-OOM
+        if self.oom_controller is not None:
+            if self.oom_controller.grad_checkpointing and not self.stage.gradient_checkpointing:
+                self.stage.set_gradient_checkpointing(True)
+            if self.oom_controller.total_stepdowns > 0:
+                init_m = self._get_microbatch_size(active_mbs)
+                if init_m > self.oom_controller.micro_batch_size:
+                    active_mbs = rechunk_microbatches(active_mbs, self.oom_controller.micro_batch_size)
 
         P = self.num_stages
         s = self.stage_index
@@ -458,16 +517,57 @@ class Asymmetric1F1BEngine:
                     )
 
                 # Apply synchronized OOM step-down preserving global_batch_size
+                local_unrecoverable = 0.0
+                local_oom_err: str | None = None
+                local_target_m = cur_m
                 if self.oom_controller is not None:
-                    decision = self.oom_controller.on_oom(step_id)
-                    self.stage.set_gradient_checkpointing(decision.grad_checkpointing)
-                    if decision.micro_batch_size < cur_m:
-                        active_mbs = rechunk_microbatches(active_mbs, decision.micro_batch_size)
+                    try:
+                        decision = self.oom_controller.on_oom(step_id)
+                        self.stage.set_gradient_checkpointing(decision.grad_checkpointing)
+                        local_target_m = int(decision.micro_batch_size)
+                    except RuntimeError as exc:
+                        local_unrecoverable = 1.0
+                        local_oom_err = str(exc)
+                        local_target_m = 1
                 else:
                     if not self.stage.gradient_checkpointing:
                         self.stage.set_gradient_checkpointing(True)
                     elif cur_m > 1:
-                        active_mbs = rechunk_microbatches(active_mbs, max(1, cur_m // 2))
+                        local_target_m = max(1, cur_m // 2)
+
+                any_unrecoverable = self.transport.allreduce_scalar_f64(
+                    local_unrecoverable,
+                    op="max",
+                    step_id=wire_step,
+                    tag="oom_unrecoverable",
+                )
+                if any_unrecoverable > 0.0:
+                    raise RuntimeError(
+                        local_oom_err
+                        or f"Unrecoverable OOM on peer stage during coordinated ABORT_STEP at step {step_id}."
+                    )
+
+                global_new_m = max(
+                    1,
+                    int(
+                        round(
+                            self.transport.allreduce_scalar_f64(
+                                float(local_target_m),
+                                op="min",
+                                step_id=wire_step,
+                                tag="oom_sync_m",
+                            )
+                        )
+                    ),
+                )
+                if self.oom_controller is not None and global_new_m < self.oom_controller.micro_batch_size:
+                    self.oom_controller.micro_batch_size = global_new_m
+                    (
+                        self.oom_controller.num_microbatches,
+                        self.oom_controller.grad_accum_steps,
+                    ) = self.oom_controller._recompute_counts_preserving_global_batch(global_new_m)
+                if global_new_m < cur_m:
+                    active_mbs = rechunk_microbatches(active_mbs, global_new_m)
                 continue
 
             # Synchronize tied embedding gradients if trainable
@@ -508,7 +608,23 @@ class Asymmetric1F1BEngine:
                 )
             )
 
-            if step_optimizer:
+            rolled_back = False
+            rollback_reason = ""
+            if active_nan_guard is not None:
+                ng_res = active_nan_guard.inspect_before_step(
+                    model=self.stage,
+                    optimizer=self.optimizer,
+                    loss=global_loss,
+                    grad_norm=global_grad_norm,
+                    step_id=step_id,
+                    transport=self.transport,
+                    wire_step=wire_step,
+                )
+                if not ng_res.ok:
+                    rolled_back = True
+                    rollback_reason = ng_res.reason
+
+            if step_optimizer and not rolled_back:
                 self.optimizer.step()
                 if self.scheduler is not None:
                     self.scheduler.step()
@@ -517,7 +633,7 @@ class Asymmetric1F1BEngine:
             self._completed_steps += 1
 
             # Check 25-step clean step-up recovery (synchronized across stages via min mem headroom)
-            if self.oom_controller is not None:
+            if self.oom_controller is not None and not rolled_back:
                 mem_ratio = self._current_mem_ratio()
                 max_mem_ratio = self.transport.allreduce_scalar_f64(
                     mem_ratio if mem_ratio is not None else 0.0,
@@ -543,6 +659,8 @@ class Asymmetric1F1BEngine:
                 aborted_retries=retries,
                 oom_stepdowns=self._total_oom_stepdowns,
                 grad_checkpointing=self.stage.gradient_checkpointing,
+                rolled_back=rolled_back,
+                rollback_reason=rollback_reason,
             )
 
         raise RuntimeError(f"Unreachable retry exit on step {step_id}.")
@@ -699,8 +817,16 @@ class Asymmetric1F1BEngine:
                     tok_wire = self._next_wire_step()
                     if self.stage.is_last_stage:
                         assert next_logits is not None
+                        next_logits = torch.nan_to_num(
+                            next_logits, nan=0.0, posinf=1e4, neginf=-1e4
+                        )
                         if temperature > 0.0:
-                            scaled = next_logits / float(temperature)
+                            scaled = torch.nan_to_num(
+                                next_logits / float(temperature),
+                                nan=0.0,
+                                posinf=1e4,
+                                neginf=-1e4,
+                            )
                             probs = F.softmax(scaled, dim=-1)
                             if 0.0 < top_p < 1.0:
                                 sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)

@@ -41,6 +41,87 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const HEADER_CLUSTER_FAILOVER: &str = "x-oflo-cluster-failover";
 
+/// Strictly validates a loopback-only HTTP base URL using `reqwest::Url::parse`.
+/// Enforces `scheme == "http"`, empty credentials (`username`/`password`), no path/query/fragment
+/// smuggling, and a strictly loopback host (`127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.1]`, or `"localhost"`).
+pub(crate) fn validate_loopback_http_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("{label} URL '{trimmed}' is invalid: {e}"))?;
+    if url.scheme() != "http" {
+        return Err(format!(
+            "{label} URL must use http:// scheme (got '{}')",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{label} URL must not contain credentials"));
+    }
+    if url.query().is_some() || url.fragment().is_some() || (url.path() != "/" && !url.path().is_empty()) {
+        return Err(format!(
+            "{label} URL must be a bare origin without path, query, or fragment"
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("{label} URL missing host"))?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_allowed = match unbracketed.parse::<IpAddr>() {
+        Ok(ip) => oflo_core::lan_policy::is_loopback(ip),
+        Err(_) => unbracketed.eq_ignore_ascii_case("localhost"),
+    };
+    if !is_allowed {
+        return Err(format!("{label} URL must be loopback: '{trimmed}'"));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Strictly validates a fallback upstream HTTP base URL using `reqwest::Url::parse`.
+/// Enforces `scheme == "http"`, empty credentials (`username`/`password`), bare origin, and a host
+/// permitted by `oflo_core::lan_policy::is_trusted_lan_or_loopback` (loopback, `[::1]`, `"localhost"`,
+/// or RFC1918 private LAN; strictly rejecting Tailscale `100.64.0.0/10`, cloud metadata `169.254/16`,
+/// and all public IPs/domains).
+pub(crate) fn validate_fallback_upstream_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("fallbackUpstreamUrl '{trimmed}' is invalid: {e}"))?;
+    if url.scheme() != "http" {
+        return Err(format!(
+            "fallbackUpstreamUrl must use http:// scheme (got '{}')",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("fallbackUpstreamUrl must not contain credentials".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() || (url.path() != "/" && !url.path().is_empty()) {
+        return Err(
+            "fallbackUpstreamUrl must be a bare origin without path, query, or fragment"
+                .to_string(),
+        );
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "fallbackUpstreamUrl missing host".to_string())?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_allowed = match unbracketed.parse::<IpAddr>() {
+        Ok(ip) => oflo_core::lan_policy::is_trusted_lan_or_loopback(ip),
+        Err(_) => unbracketed.eq_ignore_ascii_case("localhost"),
+    };
+    if !is_allowed {
+        return Err(format!(
+            "fallbackUpstreamUrl host '{host}' is outside trusted loopback/RFC1918 LAN allowlist"
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterHelperEndpoint {
@@ -297,11 +378,11 @@ impl ClusterRouterBridge {
 
         let resolved_fallback = match cfg.fallback_upstream_url {
             Some(s) => {
-                let trimmed = s.trim().trim_end_matches('/').to_string();
+                let trimmed = s.trim();
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(trimmed)
+                    Some(validate_fallback_upstream_url(trimmed)?)
                 }
             }
             None => cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")),
@@ -356,10 +437,7 @@ impl ClusterRouterBridge {
         client: &reqwest::Client,
         daemon_url: &str,
     ) -> Result<bool, String> {
-        let base = daemon_url.trim().trim_end_matches('/');
-        if !base.starts_with("http://127.0.0.1:") && !base.starts_with("http://localhost:") {
-            return Err(format!("cluster-daemon URL must be loopback: '{base}'"));
-        }
+        let base = validate_loopback_http_url(daemon_url, "cluster-daemon")?;
         let resp = client
             .get(format!("{base}/oflo/cluster/status"))
             .timeout(Duration::from_millis(1200))
@@ -531,7 +609,6 @@ impl ClusterRouterBridge {
             Err(err) => {
                 let msg = format!("backbone tokenize failed: {err}");
                 self.record_backbone_degraded(msg.clone());
-                drop(slot_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -542,6 +619,7 @@ impl ClusterRouterBridge {
                         &model_name,
                         want_stream,
                         slot_id,
+                        slot_guard,
                         http_client,
                         &msg,
                     )
@@ -584,7 +662,24 @@ impl ClusterRouterBridge {
         let sampler_clone = sampler_cfg.clone();
         let session_clone = session_id.clone();
 
-        let gen_handle = tokio::spawn(async move {
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl AbortOnDrop {
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+            fn abort(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.abort();
+            }
+        }
+
+        let mut gen_handle = AbortOnDrop(Some(tokio::spawn(async move {
             let coord = NetcodeCoordinator::new(coord_cfg);
             let res = coord
                 .generate(
@@ -598,7 +693,7 @@ impl ClusterRouterBridge {
                 )
                 .await;
             let _ = done_tx.send(res);
-        });
+        })));
 
         let t0 = Instant::now();
 
@@ -610,7 +705,6 @@ impl ClusterRouterBridge {
                 gen_handle.abort();
                 let msg = format!("backbone prefill failed before first token: {err}");
                 self.record_backbone_degraded(msg.clone());
-                drop(slot_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -621,6 +715,7 @@ impl ClusterRouterBridge {
                         &model_name,
                         want_stream,
                         slot_id,
+                        slot_guard,
                         http_client,
                         &msg,
                     )
@@ -631,8 +726,8 @@ impl ClusterRouterBridge {
                     Ok(Err(e)) => format!("backbone failed before first token: {e}"),
                     _ => "backbone task terminated before first token".to_string(),
                 };
+                gen_handle.abort();
                 self.record_backbone_degraded(err_detail.clone());
-                drop(slot_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -643,6 +738,7 @@ impl ClusterRouterBridge {
                         &model_name,
                         want_stream,
                         slot_id,
+                        slot_guard,
                         http_client,
                         &err_detail,
                     )
@@ -665,13 +761,18 @@ impl ClusterRouterBridge {
         if !want_stream {
             drop(delta_rx);
             let res = match done_rx.await {
-                Ok(Ok(r)) => r,
+                Ok(Ok(r)) => {
+                    gen_handle.disarm();
+                    r
+                }
                 Ok(Err(e)) => {
+                    gen_handle.disarm();
                     self.record_backbone_degraded(e.to_string());
                     drop(slot_guard);
                     return backbone_degraded_response(kind, &e.to_string());
                 }
                 Err(_) => {
+                    gen_handle.disarm();
                     self.record_backbone_degraded("cluster coordinator dropped".into());
                     drop(slot_guard);
                     return backbone_degraded_response(kind, "cluster coordinator dropped");
@@ -799,15 +900,18 @@ impl ClusterRouterBridge {
 
             let (finish_reason, clean_eof) = match done_rx.await {
                 Ok(Ok(res)) => {
+                    gen_handle.disarm();
                     let fr = if res.eog_hit { "stop" } else { "length" };
                     bridge.record_telemetry_update(res.telemetry, backbone_nodes);
                     (fr, true)
                 }
                 Ok(Err(err)) => {
+                    gen_handle.disarm();
                     bridge.record_backbone_degraded(err.to_string());
                     ("error", false)
                 }
                 Err(_) => {
+                    gen_handle.disarm();
                     bridge.record_backbone_degraded("cluster coordinator stopped".into());
                     ("error", false)
                 }
@@ -846,7 +950,7 @@ impl ClusterRouterBridge {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn fail_open_before_first_token(
+    async fn fail_open_before_first_token<G>(
         &self,
         kind: ClusterEndpointKind,
         fallback_base: Option<&str>,
@@ -856,9 +960,13 @@ impl ClusterRouterBridge {
         model_name: &str,
         want_stream: bool,
         slot_id: usize,
+        slot_guard: G,
         http_client: &reqwest::Client,
         reason: &str,
-    ) -> Response {
+    ) -> Response
+    where
+        G: Send + 'static,
+    {
         let Some(base_url) = fallback_base.map(str::trim).filter(|s| !s.is_empty()) else {
             return backbone_degraded_response(kind, reason);
         };
@@ -986,9 +1094,20 @@ impl ClusterRouterBridge {
                     builder = builder.header(hn, hv);
                 }
             }
-            let stream = up_res
-                .bytes_stream()
-                .map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+            let mut guard_opt = Some(slot_guard);
+            let mut inner_stream = Box::pin(up_res.bytes_stream());
+            let stream = futures_util::stream::poll_fn(move |cx| {
+                match futures_util::Stream::poll_next(inner_stream.as_mut(), cx) {
+                    std::task::Poll::Ready(Some(res)) => std::task::Poll::Ready(Some(
+                        res.map_err(|e| std::io::Error::other(e.to_string())),
+                    )),
+                    std::task::Poll::Ready(None) => {
+                        guard_opt.take();
+                        std::task::Poll::Ready(None)
+                    }
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            });
             return builder.body(Body::from_stream(stream)).unwrap();
         }
 
@@ -1059,6 +1178,7 @@ impl ClusterRouterBridge {
         // Streaming OpenAI SSE -> Ollama NDJSON translation for fail-open fallback
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
+            let _guard = slot_guard;
             let mut byte_stream = up_res.bytes_stream();
             let mut buf = String::new();
             let mut finish_reason = "stop".to_string();
@@ -1743,5 +1863,69 @@ fn format_non_stream_json(
             "eval_count": completion_tokens,
             "eval_duration": total_ns
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_and_fallback_url_validators_reject_ssrf_and_allow_safe_origins() {
+        // Valid loopback origins (IPv4, IPv6 [::1], localhost)
+        assert_eq!(
+            validate_loopback_http_url("http://127.0.0.1:11438/", "cluster-daemon").unwrap(),
+            "http://127.0.0.1:11438"
+        );
+        assert_eq!(
+            validate_loopback_http_url("http://[::1]:11438", "cluster-daemon").unwrap(),
+            "http://[::1]:11438"
+        );
+        assert_eq!(
+            validate_loopback_http_url("http://localhost:11438", "cluster-daemon").unwrap(),
+            "http://localhost:11438"
+        );
+
+        // SSRF bypasses that raw `starts_with("http://127.0.0.1:")` previously allowed!
+        assert!(validate_loopback_http_url("http://127.0.0.1:11438@evil.com", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://localhost:11438@169.254.169.254", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://user:pass@127.0.0.1:11438", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://localhost.evil.com:11438", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("https://127.0.0.1:11438", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://192.168.1.20:11438", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://100.64.0.5:11438", "cluster-daemon").is_err());
+        assert!(validate_loopback_http_url("http://127.0.0.1:11438/smuggled?x=1", "cluster-daemon").is_err());
+
+        // Fallback upstream validator allows loopback + RFC1918 LAN, rejects SSRF/Tailscale/public/metadata.
+        assert_eq!(
+            validate_fallback_upstream_url("http://127.0.0.1:11436/").unwrap(),
+            "http://127.0.0.1:11436"
+        );
+        assert_eq!(
+            validate_fallback_upstream_url("http://[::1]:11436").unwrap(),
+            "http://[::1]:11436"
+        );
+        assert_eq!(
+            validate_fallback_upstream_url("http://192.168.1.40:11436").unwrap(),
+            "http://192.168.1.40:11436"
+        );
+        assert!(validate_fallback_upstream_url("http://169.254.169.254").is_err());
+        assert!(validate_fallback_upstream_url("http://100.64.10.20:11436").is_err());
+        assert!(validate_fallback_upstream_url("http://8.8.8.8:11436").is_err());
+        assert!(validate_fallback_upstream_url("http://127.0.0.1:11436@evil.com").is_err());
+        assert!(validate_fallback_upstream_url("https://192.168.1.40:11436").is_err());
+        assert!(validate_fallback_upstream_url("http://evil.example.com:11436").is_err());
+
+        // apply_runtime_config rejects untrusted fallback_upstream_url.
+        let bridge = ClusterRouterBridge::inactive();
+        let err = bridge
+            .apply_runtime_config(ClusterRuntimeConfig {
+                active: true,
+                stock_llama_port: Some(11436),
+                fallback_upstream_url: Some("http://169.254.169.254".to_string()),
+                ..Default::default()
+            })
+            .expect_err("metadata SSRF fallback URL must be rejected");
+        assert!(err.contains("allowlist") || err.contains("fallbackUpstreamUrl"));
     }
 }

@@ -29,6 +29,83 @@ public sealed class TelemetryStore
     private long _lastTelemetryFileLen = -1;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
+    private TelemetryEvent? _lastNonZeroTpsEvent;
+    private DateTime? _lastNonZeroTpsUtc;
+    private TelemetryEvent? _lastRealNonZeroTpsEvent;
+    private DateTime? _lastRealNonZeroTpsUtc;
+    private int _realEventCount;
+    private int _realTpsCount;
+    private double _realTpsSum;
+    private double _realTpsPeak;
+    private long _totalTokensSaved;
+    private int _realCacheHits;
+    private readonly Dictionary<string, (int count, long saved)> _modeStats = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<DateTime, long> _savedByUtc8Date = new();
+
+    private void ResetAggregatesLocked()
+    {
+        _seenKeys.Clear();
+        _events.Clear();
+        _lastNonZeroTpsEvent = null;
+        _lastNonZeroTpsUtc = null;
+        _lastRealNonZeroTpsEvent = null;
+        _lastRealNonZeroTpsUtc = null;
+        _realEventCount = 0;
+        _realTpsCount = 0;
+        _realTpsSum = 0;
+        _realTpsPeak = 0;
+        _totalTokensSaved = 0;
+        _realCacheHits = 0;
+        _modeStats.Clear();
+        _savedByUtc8Date.Clear();
+    }
+
+    private void IngestEventLocked(TelemetryEvent ev)
+    {
+        _events.Add(ev);
+
+        bool hasTs = DateTimeOffset.TryParse(ev.Ts, out var dto);
+        DateTime? parsedUtc = hasTs ? dto.UtcDateTime : null;
+
+        if (ev.TokensPerSec > 0.1)
+        {
+            _lastNonZeroTpsEvent = ev;
+            _lastNonZeroTpsUtc = parsedUtc;
+        }
+
+        if (ev.Synthetic)
+            return;
+
+        _realEventCount++;
+
+        if (ev.TokensPerSec > 0.1)
+        {
+            _realTpsCount++;
+            _realTpsSum += ev.TokensPerSec;
+            if (ev.TokensPerSec > _realTpsPeak)
+                _realTpsPeak = ev.TokensPerSec;
+            _lastRealNonZeroTpsEvent = ev;
+            _lastRealNonZeroTpsUtc = parsedUtc;
+        }
+
+        long saved = ComputeNetCloudTokensSaved(ev);
+        _totalTokensSaved += saved;
+        if (ev.CacheHit)
+            _realCacheHits++;
+
+        if (saved > 0 && hasTs)
+        {
+            var utc8Date = dto.ToOffset(TimeSpan.FromHours(8)).Date;
+            _savedByUtc8Date[utc8Date] = _savedByUtc8Date.TryGetValue(utc8Date, out var existing)
+                ? existing + saved
+                : saved;
+        }
+
+        var mode = string.IsNullOrWhiteSpace(ev.Mode) ? "prompt" : ev.Mode;
+        if (!_modeStats.TryGetValue(mode, out var cur)) cur = (0, 0);
+        _modeStats[mode] = (cur.count + 1, cur.saved + saved);
+    }
+
     internal int ActiveJobCount
     {
         get
@@ -58,7 +135,14 @@ public sealed class TelemetryStore
     {
         lock (_lock)
         {
-            return _events.AsEnumerable().Reverse().Take(Math.Max(1, maxCount)).ToList();
+            int limit = Math.Max(1, maxCount);
+            int take = Math.Min(limit, _events.Count);
+            var result = new List<TelemetryEvent>(take);
+            for (int i = _events.Count - 1; i >= _events.Count - take; i--)
+            {
+                result.Add(_events[i]);
+            }
+            return result;
         }
     }
 
@@ -102,13 +186,16 @@ public sealed class TelemetryStore
         lock (_lock)
         {
             var now = DateTime.UtcNow;
-            double liveTps = _activeJobs.Values.Sum(j => j.LiveTps);
-            if (liveTps <= 0.05)
+            double liveTps = 0;
+            foreach (var job in _activeJobs.Values)
             {
-                var last = _events.LastOrDefault(e => e.TokensPerSec > 0.1);
-                if (last != null && DateTimeOffset.TryParse(last.Ts, out var dto) && (now - dto.UtcDateTime).TotalSeconds <= 2.5)
+                liveTps += job.LiveTps;
+            }
+            if (liveTps <= 0.05 && _lastNonZeroTpsEvent != null && _lastNonZeroTpsUtc.HasValue)
+            {
+                if ((now - _lastNonZeroTpsUtc.Value).TotalSeconds <= 2.5)
                 {
-                    liveTps = last.TokensPerSec;
+                    liveTps = _lastNonZeroTpsEvent.TokensPerSec;
                 }
             }
             EnqueueCapped(_tpsSeries, Math.Round(liveTps, 1));
@@ -169,7 +256,7 @@ public sealed class TelemetryStore
             var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
             if (_seenKeys.Add(key))
             {
-                _events.Add(ev);
+                IngestEventLocked(ev);
                 if (persistToDisk)
                 {
                     try
@@ -287,8 +374,7 @@ public sealed class TelemetryStore
                     bool incremental = len > prevLen && prevLen > 0;
                     if (!incremental && len < prevLen)
                     {
-                        _seenKeys.Clear();
-                        _events.Clear();
+                        ResetAggregatesLocked();
                     }
                     _lastTelemetryFileLen = len;
                     try
@@ -307,7 +393,7 @@ public sealed class TelemetryStore
                                 var ev = JsonSerializer.Deserialize<TelemetryEvent>(line);
                                 if (ev == null) continue;
                                 var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
-                                if (_seenKeys.Add(key)) _events.Add(ev);
+                                if (_seenKeys.Add(key)) IngestEventLocked(ev);
                             }
                             catch { }
                         }
@@ -383,40 +469,35 @@ public sealed class TelemetryStore
                 try { lockCount = Directory.GetFiles(_slotsDir, "slot-*.lock").Length; } catch { }
             }
 
-            var realEvents = _events.Where(e => !e.Synthetic).ToList();
-            var tpsEvents = realEvents.Where(e => e.TokensPerSec > 0.1).ToList();
             var tpsHistory = _tpsSeries.ToList();
             var gpuHistory = _gpuSeries.ToList();
             var vramHistory = _vramSeries.ToList();
             int effectiveActive = Math.Max(activeList.Count, lockCount);
             double streamingTps = activeList.Sum(j => j.LiveTps);
-            double lastTps = tpsEvents.Count > 0 ? Math.Round(tpsEvents[^1].TokensPerSec, 1) : 0;
-            bool recentlyActive = tpsEvents.Count > 0 && DateTimeOffset.TryParse(tpsEvents[^1].Ts, out var lastDto) && (now - lastDto.UtcDateTime).TotalSeconds <= 2.5;
+            double lastTps = _lastRealNonZeroTpsEvent != null ? Math.Round(_lastRealNonZeroTpsEvent.TokensPerSec, 1) : 0;
+            bool recentlyActive = _lastRealNonZeroTpsEvent != null
+                && _lastRealNonZeroTpsUtc.HasValue
+                && (now - _lastRealNonZeroTpsUtc.Value).TotalSeconds <= 2.5;
             double currentTps = streamingTps > 0.1 ? Math.Round(streamingTps, 1) : (recentlyActive ? lastTps : 0);
-            double avgTps = tpsEvents.Count > 0 ? Math.Round(tpsEvents.Average(e => e.TokensPerSec), 1) : 0;
-            double peakTps = Math.Max(tpsEvents.Count > 0 ? Math.Round(tpsEvents.Max(e => e.TokensPerSec), 1) : 0, tpsHistory.Count > 0 ? tpsHistory.Max() : 0);
+            double avgTps = _realTpsCount > 0 ? Math.Round(_realTpsSum / _realTpsCount, 1) : 0;
+            double peakTps = Math.Max(_realTpsCount > 0 ? Math.Round(_realTpsPeak, 1) : 0, tpsHistory.Count > 0 ? tpsHistory.Max() : 0);
 
             var todayUtc8 = now.AddHours(8).Date;
-            long todaySaved = 0;
-            long totalSaved = 0;
-            int cacheHits = 0;
-            var modeMap = new Dictionary<string, (int count, long saved)>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var ev in realEvents)
-            {
-                long saved = ComputeNetCloudTokensSaved(ev);
-                totalSaved += saved;
-                if (ev.CacheHit) cacheHits++;
-                if (saved > 0 && DateTimeOffset.TryParse(ev.Ts, out var dto) && dto.ToOffset(TimeSpan.FromHours(8)).Date == todayUtc8)
-                    todaySaved += saved;
-
-                var m = string.IsNullOrWhiteSpace(ev.Mode) ? "prompt" : ev.Mode;
-                if (!modeMap.TryGetValue(m, out var cur)) cur = (0, 0);
-                modeMap[m] = (cur.count + 1, cur.saved + saved);
-            }
-
-            int totalCalls = realEvents.Count;
+            long todaySaved = _savedByUtc8Date.TryGetValue(todayUtc8, out var savedToday) ? savedToday : 0;
+            long totalSaved = _totalTokensSaved;
+            int cacheHits = _realCacheHits;
+            int totalCalls = _realEventCount;
             double hitRate = totalCalls > 0 ? Math.Round((cacheHits * 100.0) / totalCalls, 1) : 0;
+
+            var recentJobs = new List<TelemetryEvent>(Math.Min(40, totalCalls));
+            for (int i = _events.Count - 1; i >= 0 && recentJobs.Count < 40; i--)
+            {
+                var ev = _events[i];
+                if (!ev.Synthetic)
+                {
+                    recentJobs.Add(ev);
+                }
+            }
 
             return new StatsSnapshot
             {
@@ -427,7 +508,7 @@ public sealed class TelemetryStore
                 QuietHours = false,
                 ServerHost = serverHost,
                 MaxSlots = ResolveConfiguredMaxSlots(),
-                ActiveSlots = Math.Max(activeList.Count, lockCount),
+                ActiveSlots = effectiveActive,
                 CurrentTps = currentTps,
                 AvgTps = avgTps,
                 PeakTps = peakTps,
@@ -442,12 +523,12 @@ public sealed class TelemetryStore
                 Gpu = gpu,
                 LoadedModels = loadedModels,
                 ActiveJobs = activeList,
-                ModeBreakdown = modeMap
+                ModeBreakdown = _modeStats
                     .OrderByDescending(kv => kv.Value.count)
                     .Take(8)
                     .Select(kv => new ModeStat { Mode = kv.Key, Count = kv.Value.count, TokensSaved = kv.Value.saved })
                     .ToList(),
-                RecentJobs = realEvents.AsEnumerable().Reverse().Take(40).ToList()
+                RecentJobs = recentJobs
             };
         }
     }

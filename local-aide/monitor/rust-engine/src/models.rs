@@ -38,8 +38,6 @@ pub struct RawGraphFile {
     pub nodes: Vec<RawGraphNode>,
     #[serde(default, alias = "edges", deserialize_with = "de_null_default")]
     pub links: Vec<RawGraphLink>,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub built_at_commit: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,8 +68,6 @@ pub struct RawGraphLink {
     pub target: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub relation: String,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub confidence: String,
     #[serde(default = "default_weight", deserialize_with = "de_null_weight")]
     pub weight: f32,
 }
@@ -201,6 +197,8 @@ pub struct GraphProjectionDto {
     pub ok: bool,
     pub status: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
     pub repo_root: String,
     pub repo_name: String,
     pub revision: u64,

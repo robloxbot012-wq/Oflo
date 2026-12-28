@@ -1,16 +1,18 @@
 use crate::dialect::{find_jstack_root, NormalizedEvent};
 use chrono::Utc;
 use oflo_core::{
-    write_atomic_file, ModelCapabilityProfile, OfloConfigStore, RoutingConfig, RoutingMode,
-    RuntimeHealth,
+    write_atomic_file, ModelCapabilityProfile, OfloConfig, OfloConfigStore, RoutingConfig,
+    RoutingMode, RuntimeHealth,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const OPTOUT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
@@ -103,138 +105,151 @@ pub fn user_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn load_oflo_config_json() -> Option<Value> {
-    let mut candidates = Vec::new();
-    if let Ok(sd) = env::var("LOCAL_AIDE_STATE_DIR") {
-        let t = sd.trim();
-        if !t.is_empty() {
-            candidates.push(PathBuf::from(t).join("oflo-config.json"));
-        }
-    }
-    candidates.push(user_home().join("local-aide").join("state").join("oflo-config.json"));
-    candidates.push(find_jstack_root().join("local-aide").join("state").join("oflo-config.json"));
-    for p in candidates {
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                return Some(v);
+fn load_oflo_config_json() -> Option<&'static Value> {
+    static CACHE: OnceLock<Option<Value>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut candidates = Vec::new();
+            if let Ok(sd) = env::var("LOCAL_AIDE_STATE_DIR") {
+                let t = sd.trim();
+                if !t.is_empty() {
+                    candidates.push(PathBuf::from(t).join("oflo-config.json"));
+                }
             }
-        }
-    }
-    None
+            candidates.push(user_home().join("local-aide").join("state").join("oflo-config.json"));
+            candidates.push(find_jstack_root().join("local-aide").join("state").join("oflo-config.json"));
+            for p in candidates {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
 }
 
+fn cached_jstack_local_config() -> &'static JStackLocalConfig {
+    static CACHE: OnceLock<JStackLocalConfig> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = JStackLocalConfig::default();
+        let cfg_path = env::var("JSTACK_LOCAL_CONFIG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| find_jstack_root().join("jstack.local.json"));
+
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Some(n) = v.get("node").and_then(Value::as_str).map(str::trim) {
+                    if !n.is_empty() {
+                        out.node = n.to_string();
+                    }
+                }
+                if let Some(la) = v.get("localAide").and_then(Value::as_object) {
+                    if let Some(arr) = la.get("lanHosts").and_then(Value::as_array) {
+                        let parsed: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !parsed.is_empty() {
+                            out.lan_hosts = parsed;
+                        }
+                    }
+                    if let Some(ts) = la.get("tailscaleHost").and_then(Value::as_str).map(str::trim) {
+                        if !ts.is_empty() {
+                            out.tailscale_host = Some(ts.to_string());
+                        }
+                    }
+                    if let Some(ports) = la.get("ports").and_then(Value::as_object) {
+                        if let Some(rp) = ports.get("router").and_then(Value::as_u64) {
+                            if rp > 0 && rp <= 65535 {
+                                out.router_port = rp as u16;
+                            }
+                        }
+                        if let Some(mp) = ports.get("monitor").and_then(Value::as_u64) {
+                            if mp > 0 && mp <= 65535 {
+                                out.monitor_port = mp as u16;
+                            }
+                        }
+                    }
+                    if let Some(m) = la.get("model").and_then(Value::as_str).map(str::trim) {
+                        if !m.is_empty() {
+                            out.model = m.to_string();
+                        }
+                    }
+                    if let Some(sd) = la.get("stateDir").and_then(Value::as_str).map(str::trim) {
+                        if !sd.is_empty() {
+                            out.state_dir = Some(PathBuf::from(sd));
+                        }
+                    }
+                    if let Some(ld) = la.get("loraDir").and_then(Value::as_str).map(str::trim) {
+                        if !ld.is_empty() {
+                            out.lora_dir = ld.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(oflo) = load_oflo_config_json() {
+            out.tailscale_host = None;
+            if let Some(tag) = oflo
+                .get("activeModel")
+                .and_then(|m| m.get("tag"))
+                .or_else(|| oflo.get("model").and_then(|m| m.get("activeTag")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                if !tag.is_empty() {
+                    out.model = tag.to_string();
+                }
+            }
+            if let Some(td) = oflo
+                .get("trainingDir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                if !td.is_empty() {
+                    out.lora_dir = td.to_string();
+                }
+            }
+            let router_port = oflo
+                .get("lanHost")
+                .and_then(|l| l.get("routerPort"))
+                .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("routerPort")))
+                .and_then(Value::as_u64);
+            if let Some(rp) = router_port {
+                if rp > 0 && rp <= 65535 {
+                    out.router_port = rp as u16;
+                }
+            }
+            let monitor_port = oflo
+                .get("lanHost")
+                .and_then(|l| l.get("monitorPort"))
+                .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("monitorPort")))
+                .and_then(Value::as_u64);
+            if let Some(mp) = monitor_port {
+                if mp > 0 && mp <= 65535 {
+                    out.monitor_port = mp as u16;
+                }
+            }
+            let hosts = prioritize_hosts_from_oflo_json(Some(oflo), &out.lan_hosts, &[]);
+            if !hosts.is_empty() {
+                out.lan_hosts = hosts;
+            }
+        }
+
+        out
+    })
+}
+
+#[allow(dead_code)]
 pub fn load_jstack_local_config() -> JStackLocalConfig {
-    let mut out = JStackLocalConfig::default();
-    let cfg_path = env::var("JSTACK_LOCAL_CONFIG")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| find_jstack_root().join("jstack.local.json"));
-
-    if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-            if let Some(n) = v.get("node").and_then(Value::as_str).map(str::trim) {
-                if !n.is_empty() {
-                    out.node = n.to_string();
-                }
-            }
-            if let Some(la) = v.get("localAide").and_then(Value::as_object) {
-                if let Some(arr) = la.get("lanHosts").and_then(Value::as_array) {
-                    let parsed: Vec<String> = arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !parsed.is_empty() {
-                        out.lan_hosts = parsed;
-                    }
-                }
-                if let Some(ts) = la.get("tailscaleHost").and_then(Value::as_str).map(str::trim) {
-                    if !ts.is_empty() {
-                        out.tailscale_host = Some(ts.to_string());
-                    }
-                }
-                if let Some(ports) = la.get("ports").and_then(Value::as_object) {
-                    if let Some(rp) = ports.get("router").and_then(Value::as_u64) {
-                        if rp > 0 && rp <= 65535 {
-                            out.router_port = rp as u16;
-                        }
-                    }
-                    if let Some(mp) = ports.get("monitor").and_then(Value::as_u64) {
-                        if mp > 0 && mp <= 65535 {
-                            out.monitor_port = mp as u16;
-                        }
-                    }
-                }
-                if let Some(m) = la.get("model").and_then(Value::as_str).map(str::trim) {
-                    if !m.is_empty() {
-                        out.model = m.to_string();
-                    }
-                }
-                if let Some(sd) = la.get("stateDir").and_then(Value::as_str).map(str::trim) {
-                    if !sd.is_empty() {
-                        out.state_dir = Some(PathBuf::from(sd));
-                    }
-                }
-                if let Some(ld) = la.get("loraDir").and_then(Value::as_str).map(str::trim) {
-                    if !ld.is_empty() {
-                        out.lora_dir = ld.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(oflo) = load_oflo_config_json() {
-        out.tailscale_host = None;
-        if let Some(tag) = oflo
-            .get("activeModel")
-            .and_then(|m| m.get("tag"))
-            .or_else(|| oflo.get("model").and_then(|m| m.get("activeTag")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            if !tag.is_empty() {
-                out.model = tag.to_string();
-            }
-        }
-        if let Some(td) = oflo
-            .get("trainingDir")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            if !td.is_empty() {
-                out.lora_dir = td.to_string();
-            }
-        }
-        let router_port = oflo
-            .get("lanHost")
-            .and_then(|l| l.get("routerPort"))
-            .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("routerPort")))
-            .and_then(Value::as_u64);
-        if let Some(rp) = router_port {
-            if rp > 0 && rp <= 65535 {
-                out.router_port = rp as u16;
-            }
-        }
-        let monitor_port = oflo
-            .get("lanHost")
-            .and_then(|l| l.get("monitorPort"))
-            .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("monitorPort")))
-            .and_then(Value::as_u64);
-        if let Some(mp) = monitor_port {
-            if mp > 0 && mp <= 65535 {
-                out.monitor_port = mp as u16;
-            }
-        }
-        let hosts = prioritize_hosts_from_oflo_json(Some(&oflo), &out.lan_hosts, &[]);
-        if !hosts.is_empty() {
-            out.lan_hosts = hosts;
-        }
-    }
-
-    out
+    cached_jstack_local_config().clone()
 }
 
 pub fn resolve_node_exe() -> String {
@@ -244,33 +259,59 @@ pub fn resolve_node_exe() -> String {
             return t.to_string();
         }
     }
-    let cfg = load_jstack_local_config();
+    let cfg = cached_jstack_local_config();
     if cfg.node != "node" && Path::new(&cfg.node).is_file() {
-        return cfg.node;
+        return cfg.node.clone();
     }
     "node".into()
 }
 
 pub fn resolve_state_dir() -> PathBuf {
-    if let Ok(d) = env::var("LOCAL_AIDE_STATE_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
+    static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    STATE_DIR
+        .get_or_init(|| {
+            if let Ok(d) = env::var("LOCAL_AIDE_STATE_DIR") {
+                if !d.trim().is_empty() {
+                    return PathBuf::from(d);
+                }
+            }
+            if env::var("LOCAL_AIDE_TEST").map(|v| v == "1").unwrap_or(false) {
+                return user_home().join("local-aide").join("state");
+            }
+            let cfg = cached_jstack_local_config();
+            if let Some(ref sd) = cfg.state_dir {
+                return sd.clone();
+            }
+            user_home().join("local-aide").join("state")
+        })
+        .clone()
+}
+
+fn load_oflo_config_for_state_cached(state_dir: &Path) -> Option<OfloConfig> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<OfloConfig>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(cached) = guard.get(state_dir) {
+            return cached.clone();
         }
     }
-    if env::var("LOCAL_AIDE_TEST").map(|v| v == "1").unwrap_or(false) {
-        return user_home().join("local-aide").join("state");
+    let loaded = if state_dir.join("oflo-config.json").is_file() {
+        Some(OfloConfigStore::new(state_dir, None).load())
+    } else {
+        None
+    };
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(state_dir.to_path_buf(), loaded.clone());
     }
-    let cfg = load_jstack_local_config();
-    if let Some(sd) = cfg.state_dir {
-        return sd;
-    }
-    user_home().join("local-aide").join("state")
+    loaded
 }
 
 /// Pure in-process (<1 ms, zero network I/O) loader for `RoutingConfig` from
 /// `<stateDir>/oflo-config.json`, honoring `OFLO_ROUTING_MODE` env override for fast testing.
 pub fn load_routing_config(state_dir: &Path) -> RoutingConfig {
-    let mut cfg = OfloConfigStore::new(state_dir, None).load().routing;
+    let mut cfg = load_oflo_config_for_state_cached(state_dir)
+        .map(|c| c.routing)
+        .unwrap_or_default();
     if let Ok(raw) = env::var("OFLO_ROUTING_MODE") {
         if let Some(mode) = RoutingMode::parse_loose(&raw) {
             cfg.mode = mode;
@@ -586,7 +627,7 @@ pub fn configured_hosts() -> Vec<String> {
         }
     }
 
-    let jcfg = load_jstack_local_config();
+    let jcfg = cached_jstack_local_config();
     let mut extra_hosts = Vec::new();
     let cfg_path = user_home().join("local-aide").join("config.json");
     if let Ok(raw) = fs::read_to_string(cfg_path) {
@@ -604,7 +645,7 @@ pub fn configured_hosts() -> Vec<String> {
     }
 
     let oflo = load_oflo_config_json();
-    prioritize_hosts_from_oflo_json(oflo.as_ref(), &jcfg.lan_hosts, &extra_hosts)
+    prioritize_hosts_from_oflo_json(oflo, &jcfg.lan_hosts, &extra_hosts)
 }
 
 fn parse_host_port(entry: &str, default_port: u16) -> (String, u16) {
@@ -637,12 +678,24 @@ pub fn http_get_json_fast_timeouts(
     io_timeout_ms: u64,
     bearer: Option<&str>,
 ) -> Option<Value> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
-    let addr = *addrs.first()?;
     let connect_dur = Duration::from_millis(connect_timeout_ms.max(1));
     let io_dur = Duration::from_millis(io_timeout_ms.max(1));
-    let mut stream = TcpStream::connect_timeout(&addr, connect_dur).ok()?;
+    let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut stream = if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), connect_dur).ok()?
+    } else {
+        let mut addrs: Vec<SocketAddr> = (trimmed_host, port).to_socket_addrs().ok()?.collect();
+        // Prefer IPv4 addresses first so Windows `localhost` tries 127.0.0.1 before [::1]
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, connect_dur) {
+                connected = Some(s);
+                break;
+            }
+        }
+        connected?
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(io_dur));
     let _ = stream.set_write_timeout(Some(io_dur));
@@ -797,8 +850,8 @@ fn probe_endpoint_router_status(
     None
 }
 
-fn read_cached_resolved_endpoint() -> Option<Value> {
-    let p = resolve_state_dir().join("resolved-endpoint.json");
+fn read_cached_resolved_endpoint(state_dir: &Path) -> Option<Value> {
+    let p = state_dir.join("resolved-endpoint.json");
     let raw = fs::read_to_string(&p).ok()?;
     let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let now = now_unix_ms();
@@ -861,8 +914,8 @@ fn check_local_training_lock_for_state(state_dir: &Path) -> Option<String> {
     if let Some(lock) = check_local_training_lock_dir(state_dir) {
         return Some(lock);
     }
-    let jcfg = load_jstack_local_config();
-    let train_root = env::var("LOCAL_AIDE_TRAINING_DIR").unwrap_or(jcfg.lora_dir);
+    let jcfg = cached_jstack_local_config();
+    let train_root = env::var("LOCAL_AIDE_TRAINING_DIR").unwrap_or_else(|_| jcfg.lora_dir.clone());
     let local_train_state = Path::new(&train_root).join("state");
     if local_train_state.is_dir() && local_train_state != state_dir {
         if let Some(lock) = check_local_training_lock_dir(&local_train_state) {
@@ -1057,13 +1110,14 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
                     )
                     .is_some()
                 {
+                    let is_locked = local_training_lock.is_some();
                     return Some(RouterStatusFast {
                         router: "stub".into(),
-                        locked: local_training_lock.is_some(),
+                        locked: is_locked,
                         lock_reason: local_training_lock,
                         backend_ready: true,
                         circuit_open: local_circuit_open,
-                        free_slots: 5,
+                        free_slots: if is_locked { 0 } else { 5 },
                         total_slots: 5,
                         slot_ctx_cap: None,
                         endpoint: u.to_string(),
@@ -1092,7 +1146,7 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
     // 3. Shared state/resolved-endpoint.json (15s TTL — enables Rust HTTPS sharing!)
     let mut probed: Option<RouterStatusFast> = None;
     let mut resolved_http_cand: Option<(String, u16, Option<String>, bool)> = None;
-    if let Some(cached) = read_cached_resolved_endpoint() {
+    if let Some(cached) = read_cached_resolved_endpoint(state_dir) {
         let url_str = cached
             .get("ollamaBaseUrl")
             .or_else(|| cached.get("url"))
@@ -1147,7 +1201,7 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
 
     // 4. Parallel probe across prioritized Cluster Ethernet / LAN / Loopback candidates (<=40ms connect)
     if probed.is_none() {
-        let jcfg = load_jstack_local_config();
+        let jcfg = cached_jstack_local_config();
         let default_port = env::var("LOCAL_AIDE_OLLAMA_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
@@ -1211,6 +1265,7 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
     })
 }
 
+#[allow(dead_code)]
 pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
     fetch_router_status_fast_in(&resolve_state_dir())
 }
@@ -1303,7 +1358,10 @@ fn parse_monitor_stats_lock(snap: &Value) -> Option<String> {
     None
 }
 
-pub fn get_local_ai_disabled_reason() -> Option<String> {
+fn get_local_ai_disabled_reason_with_train_dir(
+    state_dir: &Path,
+    local_train_state: Option<&Path>,
+) -> Option<String> {
     if env::var("LOCAL_AIDE_FORCE_TRAINING").map(|v| v == "1").unwrap_or(false) {
         return Some("LoRA training is currently active on Oflo host (running: forced_test)".into());
     }
@@ -1312,15 +1370,14 @@ pub fn get_local_ai_disabled_reason() -> Option<String> {
     }
 
     // Fast path on local GPU host: OS-verified PID check on training state dir
-    let jcfg = load_jstack_local_config();
-    let train_root = env::var("LOCAL_AIDE_TRAINING_DIR").unwrap_or(jcfg.lora_dir);
-    let local_train_state = Path::new(&train_root).join("state");
-    if local_train_state.is_dir() {
-        return check_local_training_lock_dir(&local_train_state);
+    if let Some(train_state) = local_train_state {
+        if train_state.is_dir() {
+            return check_local_training_lock_dir(train_state);
+        }
     }
 
     // Remote check via router /router/status first (authoritative PID-verified lock)
-    if let Some(rs) = fetch_router_status_fast() {
+    if let Some(rs) = fetch_router_status_fast_in(state_dir) {
         if rs.locked {
             let reason = rs.lock_reason.unwrap_or_else(|| "lora_training_active".into());
             return Some(format!("LoRA training is currently active on Oflo host ({reason})"));
@@ -1328,11 +1385,20 @@ pub fn get_local_ai_disabled_reason() -> Option<String> {
         return None;
     }
 
+    // A06-05: If router-health-cache has a fresh negative entry (GPU offline), skip uncached :11435/stats TCP probes!
+    if !has_env_health_bypass() {
+        if let Some(rec) = read_router_health_cache(state_dir, now_unix_ms()) {
+            if !rec.gpu_online {
+                return None;
+            }
+        }
+    }
+
     // Fallback: Monitor :11435/stats (strictly PID-verified / activeLocked, never quiet hours)
     if env::var("LOCAL_AIDE_FORCE_REMOTE").map(|v| v == "1").unwrap_or(false) {
         return None;
     }
-    let mon_port = jcfg.monitor_port;
+    let mon_port = cached_jstack_local_config().monitor_port;
     for raw_entry in configured_hosts() {
         let (host, _) = parse_host_port(&raw_entry, mon_port);
         let timeout = if is_loopback_host(&host) { 90 } else { ROUTER_STATUS_TIMEOUT_MS };
@@ -1341,6 +1407,14 @@ pub fn get_local_ai_disabled_reason() -> Option<String> {
         }
     }
     None
+}
+
+pub fn get_local_ai_disabled_reason() -> Option<String> {
+    let jcfg = cached_jstack_local_config();
+    let train_root = env::var("LOCAL_AIDE_TRAINING_DIR").unwrap_or_else(|_| jcfg.lora_dir.clone());
+    let local_train_state = Path::new(&train_root).join("state");
+    let state_dir = resolve_state_dir();
+    get_local_ai_disabled_reason_with_train_dir(&state_dir, Some(&local_train_state))
 }
 
 pub fn get_guard_bypass_reason() -> Option<String> {
@@ -1397,13 +1471,23 @@ pub fn runtime_health_from_status(
     }
 }
 
-/// Builds live `RuntimeHealth` using `<0.1 ms` local circuit-breaker + training-lock checks
-/// and `<2 ms` warm `router-health-cache.json` (with parallel `<= 40 ms` probe on miss).
-pub fn build_live_runtime_health(state_dir: &Path) -> RuntimeHealth {
+/// Builds live `(RuntimeHealth, Option<RouterStatusFast>)` in a single probe/cache read so
+/// callers never invoke `fetch_router_status_fast_in` twice per hook call.
+pub fn build_live_runtime_health_and_status(
+    state_dir: &Path,
+) -> (RuntimeHealth, Option<RouterStatusFast>) {
     let local_circuit_open = check_circuit_breaker_reason_in(state_dir).is_some();
     let local_training_locked = check_local_training_lock_for_state(state_dir).is_some();
     let status = fetch_router_status_fast_in(state_dir);
-    runtime_health_from_status(status.as_ref(), local_training_locked, local_circuit_open)
+    let health = runtime_health_from_status(status.as_ref(), local_training_locked, local_circuit_open);
+    (health, status)
+}
+
+/// Builds live `RuntimeHealth` using `<0.1 ms` local circuit-breaker + training-lock checks
+/// and `<2 ms` warm `router-health-cache.json` (with parallel `<= 40 ms` probe on miss).
+#[allow(dead_code)]
+pub fn build_live_runtime_health(state_dir: &Path) -> RuntimeHealth {
+    build_live_runtime_health_and_status(state_dir).0
 }
 
 /// Loads real `ActiveModelSelection` + `SlotConfig` from `oflo-config.json` into
@@ -1413,9 +1497,7 @@ pub fn load_model_capability_profile(
     state_dir: &Path,
     live_slot_ctx_cap: Option<u32>,
 ) -> ModelCapabilityProfile {
-    let local_cfg_path = state_dir.join("oflo-config.json");
-    if local_cfg_path.is_file() {
-        let cfg = OfloConfigStore::new(state_dir, None).load();
+    if let Some(cfg) = load_oflo_config_for_state_cached(state_dir) {
         if !cfg.active_model.tag.trim().is_empty() || cfg.slots.kv_per_slot_tokens > 0 {
             return ModelCapabilityProfile::from_config(
                 &cfg.active_model,
@@ -1758,6 +1840,65 @@ mod tests {
         // load_model_capability_profile honors live_slot_ctx_cap = 4096 even when config missing
         let prof = load_model_capability_profile(&tmp, Some(4096));
         assert_eq!(prof.effective_kv_tokens, 4096);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn negative_health_cache_skips_monitor_probe_and_ipv4_localhost_connects() {
+        use std::net::TcpListener;
+
+        // A06-05: Fresh negative router-health-cache entry returns None immediately without blocking on :11435/stats
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-neg-cache-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        write_router_health_cache(
+            &tmp,
+            &RouterHealthCacheRecord {
+                checked_at_ms: now_unix_ms(),
+                gpu_online: false,
+                backend_ready: false,
+                locked: false,
+                lock_reason: None,
+                free_slots: 0,
+                total_slots: 0,
+                slot_ctx_cap: None,
+                circuit_open: false,
+                endpoint: String::new(),
+            },
+        );
+        let t0 = std::time::Instant::now();
+        let res = get_local_ai_disabled_reason_with_train_dir(&tmp, None);
+        assert!(res.is_none());
+        assert!(
+            t0.elapsed().as_millis() < 25,
+            "fresh negative cache must skip blocking :11435/stats probes, took {:?}",
+            t0.elapsed()
+        );
+
+        // A06-10: http_get_json_fast_timeouts fast-paths IpAddr and prefers IPv4 for `localhost`
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+                    );
+                }
+            }
+        });
+
+        let v_ip = http_get_json_fast_timeouts("127.0.0.1", port, "/ping", 150, 150, None);
+        assert_eq!(v_ip.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool), Some(true));
+        let v_host = http_get_json_fast_timeouts("localhost", port, "/ping", 150, 150, None);
+        assert_eq!(v_host.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool), Some(true));
+        let _ = handle.join();
 
         let _ = fs::remove_dir_all(&tmp);
     }

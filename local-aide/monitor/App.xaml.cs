@@ -1441,6 +1441,43 @@ public partial class App : System.Windows.Application
             {
                 new() { Name = "qwen2.5-coder:14b", SizeVramMb = 9200, ContextLength = 32768 }
             },
+            ContributingNodes = new List<ContributingGpuNodeDto>
+            {
+                new()
+                {
+                    NodeId = "server-main",
+                    MachineName = "OFLO-SERVER",
+                    Role = "server",
+                    GpuName = "NVIDIA GeForce RTX 5090",
+                    VramTotalMb = 32768,
+                    VramUsedMb = 14848,
+                    UtilPct = 58,
+                    Online = true,
+                    IsLocalMachine = true,
+                    WorkerPhase = "active",
+                    AssignedInferenceRole = "backbone",
+                    LinkClass = "ethernetDirect",
+                    EstimatedBandwidthMbps = 1000,
+                    ThroughputMetric = 52.4
+                },
+                new()
+                {
+                    NodeId = "host-workstation",
+                    MachineName = "WORKSTATION-01",
+                    Role = "host",
+                    GpuName = "NVIDIA GeForce RTX 5080",
+                    VramTotalMb = 16384,
+                    VramUsedMb = 7168,
+                    UtilPct = 34,
+                    Online = true,
+                    IsLocalMachine = false,
+                    WorkerPhase = "active",
+                    AssignedInferenceRole = "draft",
+                    LinkClass = "lanWifi",
+                    EstimatedBandwidthMbps = 860,
+                    ThroughputMetric = 31.8
+                }
+            },
             TrainingStatus = new TrainingStatus
             {
                 State = "idle",

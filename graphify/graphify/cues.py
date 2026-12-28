@@ -22,13 +22,19 @@ GCUE_VERSION = 1
 FLAG_SIDECAR_MERGED = 1 << 0
 
 HEADER_FMT = "<4sHHQQQIIQQQ"
-HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 64 bytes
+_HEADER_STRUCT = struct.Struct(HEADER_FMT)
+HEADER_SIZE = _HEADER_STRUCT.size  # 64 bytes
 FILE_DIR_FMT = "<QQII"
-FILE_DIR_SIZE = struct.calcsize(FILE_DIR_FMT)  # 24 bytes
+_FILE_DIR_STRUCT = struct.Struct(FILE_DIR_FMT)
+FILE_DIR_SIZE = _FILE_DIR_STRUCT.size  # 24 bytes
 TOKEN_DIR_FMT = "<QQHH"
-TOKEN_DIR_SIZE = struct.calcsize(TOKEN_DIR_FMT)  # 20 bytes
+_TOKEN_DIR_STRUCT = struct.Struct(TOKEN_DIR_FMT)
+TOKEN_DIR_SIZE = _TOKEN_DIR_STRUCT.size  # 20 bytes
 POSTING_FMT = "<IH"
-POSTING_SIZE = struct.calcsize(POSTING_FMT)  # 6 bytes
+_POSTING_STRUCT = struct.Struct(POSTING_FMT)
+POSTING_SIZE = _POSTING_STRUCT.size  # 6 bytes
+_U64_STRUCT = struct.Struct("<Q")
+_COMPACT_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
 
 FNV_OFFSET_BASIS = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
@@ -121,7 +127,19 @@ _STOP_TOKENS = frozenset({
 # ---------------------------------------------------------------------------
 def normalize_rel_path(path: str | Path) -> str:
     """Normalize a repository-relative path to POSIX form without leading './' or '/'."""
-    norm = str(path or "").replace("\\", "/").strip()
+    if type(path) is str:
+        if not path:
+            return ""
+        if (
+            "\\" not in path
+            and not path.startswith(("/", "./"))
+            and not path[0].isspace()
+            and not path[-1].isspace()
+        ):
+            return path
+        norm = path.replace("\\", "/").strip()
+    else:
+        norm = str(path or "").replace("\\", "/").strip()
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.lstrip("/")
@@ -131,14 +149,24 @@ def normalize_rel_path(path: str | Path) -> str:
 def fnv1a_64(text: str) -> int:
     """FNV-1a 64-bit hash over UTF-8 bytes (exact match with Rust oflo-core)."""
     h = FNV_OFFSET_BASIS
-    for b in text.encode("utf-8"):
-        h ^= b
-        h = (h * FNV_PRIME) & MASK64
+    prime = FNV_PRIME
+    mask = MASK64
+    for b in text.encode():
+        h = ((h ^ b) * prime) & mask
     return h
 
 
 def hash_rel_path(rel_path: str) -> int:
     """FNV-1a 64-bit hash of lowercase POSIX relative path."""
+    if (
+        type(rel_path) is str
+        and rel_path
+        and "\\" not in rel_path
+        and not rel_path.startswith(("/", "./"))
+        and not rel_path[0].isspace()
+        and not rel_path[-1].isspace()
+    ):
+        return fnv1a_64(rel_path.lower())
     return fnv1a_64(normalize_rel_path(rel_path).lower())
 
 
@@ -1104,87 +1132,133 @@ def compile_gidx_bytes(
     sidecar_merged: bool = False,
 ) -> bytes:
     """Serialize FileCueRecords and TokenDir posting lists into GCUE v1 binary format."""
+    _fnv1a = fnv1a_64
+    _norm = normalize_rel_path
+    _json_encode = _COMPACT_JSON_ENCODE
+
     # Sort FileDir ascending by (path_hash, relPath) so binary search + collision scan works cleanly
-    indexed_records = sorted(
-        ((hash_rel_path(rec["relPath"]), rec["relPath"].lower(), rec) for rec in records),
-        key=lambda item: (item[0], item[1]),
-    )
+    indexed_records: list[tuple[int, str, dict[str, Any]]] = []
+    for rec in records:
+        rel = rec["relPath"]
+        rel_low = rel.lower()
+        if (
+            type(rel) is str
+            and rel
+            and "\\" not in rel
+            and not rel.startswith(("/", "./"))
+            and not rel[0].isspace()
+            and not rel[-1].isspace()
+        ):
+            phash = _fnv1a(rel_low)
+        else:
+            phash = _fnv1a(_norm(rel).lower())
+        indexed_records.append((phash, rel_low, rec))
+    indexed_records.sort(key=lambda item: (item[0], item[1]))
 
     file_count = len(indexed_records)
     rel_to_fidx: dict[str, int] = {}
     encoded_records: list[tuple[int, int, bytes]] = []  # (path_hash, file_idx, json_bytes)
+    total_record_bytes = 0
 
     for fidx, (phash, _rel_low, rec) in enumerate(indexed_records):
         rel_to_fidx[rec["relPath"]] = fidx
-        payload_bytes = json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload_bytes = _json_encode(rec).encode()
+        total_record_bytes += len(payload_bytes)
         encoded_records.append((phash, fidx, payload_bytes))
 
     # Build deduplicated token postings keyed by token_hash (sorted asc by token_hash)
-    hash_to_postings: dict[int, dict[int, int]] = defaultdict(dict)
+    token_hash_cache: dict[str, int] = {}
+    hash_to_postings: dict[int, dict[int, int]] = {}
+
     for tok, plist in token_postings.items():
-        thash = hash_token(tok)
-        bucket = hash_to_postings[thash]
+        key = tok.strip().lower()
+        thash = token_hash_cache.get(key)
+        if thash is None:
+            thash = _fnv1a(key)
+            token_hash_cache[key] = thash
+        bucket = hash_to_postings.get(thash)
+        if bucket is None:
+            bucket = {}
+            hash_to_postings[thash] = bucket
         for rel, weight in plist:
             fidx = rel_to_fidx.get(rel)
             if fidx is None:
                 continue
-            w_u16 = max(1, min(65535, int(round(weight * 10000.0))))
-            if w_u16 > bucket.get(fidx, 0):
+            w_u16 = int(round(weight * 10000.0))
+            if w_u16 < 1:
+                w_u16 = 1
+            elif w_u16 > 65535:
+                w_u16 = 65535
+            prev_w = bucket.get(fidx, 0)
+            if w_u16 > prev_w:
                 bucket[fidx] = w_u16
 
     # Also index exact lowercase symbol labels and file basenames so lookups like `def` / `cues` hit O(log T)
-    for fidx, (_phash, _rel_low, rec) in enumerate(indexed_records):
-        base = rec["relPath"].rsplit("/", 1)[-1].lower()
+    for fidx, (_phash, rel_low, rec) in enumerate(indexed_records):
+        base = rel_low.rsplit("/", 1)[-1]
         stem = base.rsplit(".", 1)[0] if "." in base else base
         for exact_tok, exact_w in ((base, 60000), (stem, 50000)):
             if exact_tok:
-                th = hash_token(exact_tok)
-                if exact_w > hash_to_postings[th].get(fidx, 0):
-                    hash_to_postings[th][fidx] = exact_w
-        for sym in rec.get("symbols") or ():
-            lbl = str(sym.get("label") or "").strip().rstrip("()").lstrip(".").lower()
-            if len(lbl) >= 2:
-                th = hash_token(lbl)
-                sym_w = min(65000, 30000 + int(sym.get("degree") or 0) * 50)
-                if sym_w > hash_to_postings[th].get(fidx, 0):
-                    hash_to_postings[th][fidx] = sym_w
+                key = exact_tok.strip()
+                th = token_hash_cache.get(key)
+                if th is None:
+                    th = _fnv1a(key)
+                    token_hash_cache[key] = th
+                bucket = hash_to_postings.get(th)
+                if bucket is None:
+                    hash_to_postings[th] = {fidx: exact_w}
+                elif exact_w > bucket.get(fidx, 0):
+                    bucket[fidx] = exact_w
+        syms = rec.get("symbols")
+        if syms:
+            for sym in syms:
+                lbl = str(sym.get("label") or "").strip().rstrip("()").lstrip(".").lower()
+                if len(lbl) >= 2:
+                    key = lbl.strip()
+                    th = token_hash_cache.get(key)
+                    if th is None:
+                        th = _fnv1a(key)
+                        token_hash_cache[key] = th
+                    sym_w = 30000 + int(sym.get("degree") or 0) * 50
+                    if sym_w > 65000:
+                        sym_w = 65000
+                    bucket = hash_to_postings.get(th)
+                    if bucket is None:
+                        hash_to_postings[th] = {fidx: sym_w}
+                    elif sym_w > bucket.get(fidx, 0):
+                        bucket[fidx] = sym_w
 
     sorted_tokens: list[tuple[int, list[tuple[int, int]]]] = []
-    for thash in sorted(hash_to_postings.keys()):
-        pairs = sorted(
-            hash_to_postings[thash].items(),
-            key=lambda kv: (-kv[1], kv[0]),
-        )[:MAX_POSTINGS_PER_TOKEN]
-        if pairs:
-            sorted_tokens.append((thash, pairs))
+    total_postings = 0
+    for thash in sorted(hash_to_postings):
+        bucket = hash_to_postings[thash]
+        blen = len(bucket)
+        if blen == 0:
+            continue
+        if blen == 1:
+            pairs = list(bucket.items())
+        else:
+            pairs = sorted(
+                bucket.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            if blen > MAX_POSTINGS_PER_TOKEN:
+                pairs = pairs[:MAX_POSTINGS_PER_TOKEN]
+        sorted_tokens.append((thash, pairs))
+        total_postings += len(pairs)
 
     token_count = len(sorted_tokens)
     file_dir_offset = HEADER_SIZE
     token_dir_offset = file_dir_offset + file_count * FILE_DIR_SIZE
     payload_offset = token_dir_offset + token_count * TOKEN_DIR_SIZE
+    total_size = payload_offset + total_record_bytes + total_postings * POSTING_SIZE
 
-    # Lay out payload: FileCueRecord JSONs first, then packed PostingLists
-    cursor = payload_offset
-    file_dir_entries: list[bytes] = []
-    record_blobs: list[bytes] = []
-
-    for phash, fidx, blob in encoded_records:
-        file_dir_entries.append(struct.pack(FILE_DIR_FMT, phash, cursor, len(blob), fidx))
-        record_blobs.append(blob)
-        cursor += len(blob)
-
-    token_dir_entries: list[bytes] = []
-    posting_blobs: list[bytes] = []
-
-    for thash, pairs in sorted_tokens:
-        pblob = b"".join(struct.pack(POSTING_FMT, fidx, weight) for fidx, weight in pairs)
-        token_dir_entries.append(struct.pack(TOKEN_DIR_FMT, thash, cursor, len(pairs), 0))
-        posting_blobs.append(pblob)
-        cursor += len(pblob)
+    buf = bytearray(total_size)
 
     flags = FLAG_SIDECAR_MERGED if sidecar_merged else 0
-    header = struct.pack(
-        HEADER_FMT,
+    _HEADER_STRUCT.pack_into(
+        buf,
+        0,
         GCUE_MAGIC,
         GCUE_VERSION,
         flags,
@@ -1198,7 +1272,29 @@ def compile_gidx_bytes(
         payload_offset,
     )
 
-    return b"".join([header, *file_dir_entries, *token_dir_entries, *record_blobs, *posting_blobs])
+    # Lay out payload: FileCueRecord JSONs first, then packed PostingLists
+    pack_file_dir = _FILE_DIR_STRUCT.pack_into
+    fdir_pos = file_dir_offset
+    cursor = payload_offset
+    for phash, fidx, blob in encoded_records:
+        blen = len(blob)
+        pack_file_dir(buf, fdir_pos, phash, cursor, blen, fidx)
+        fdir_pos += FILE_DIR_SIZE
+        end = cursor + blen
+        buf[cursor:end] = blob
+        cursor = end
+
+    pack_token_dir = _TOKEN_DIR_STRUCT.pack_into
+    pack_posting = _POSTING_STRUCT.pack_into
+    tdir_pos = token_dir_offset
+    for thash, pairs in sorted_tokens:
+        pack_token_dir(buf, tdir_pos, thash, cursor, len(pairs), 0)
+        tdir_pos += TOKEN_DIR_SIZE
+        for fidx, weight in pairs:
+            pack_posting(buf, cursor, fidx, weight)
+            cursor += POSTING_SIZE
+
+    return bytes(buf)
 
 
 def write_gidx_atomic(path: str | Path, data: bytes) -> Path:
@@ -1292,7 +1388,7 @@ def _unpack_header(raw_header: bytes) -> dict[str, Any]:
         file_dir_offset,
         token_dir_offset,
         payload_offset,
-    ) = struct.unpack(HEADER_FMT, raw_header[:HEADER_SIZE])
+    ) = _HEADER_STRUCT.unpack_from(raw_header, 0)
     if magic != GCUE_MAGIC:
         raise ValueError(f"invalid GCUE magic: {magic!r}")
     if version != GCUE_VERSION:
@@ -1313,33 +1409,82 @@ def _unpack_header(raw_header: bytes) -> dict[str, Any]:
     }
 
 
+def _is_gidx_header_valid(
+    gidx_path: str | Path,
+    sidecar_path: str | Path | None = None,
+    graph_size: int = 0,
+    graph_mtime_ns: int = 0,
+) -> bool:
+    """Validate 64-byte GCUE v1 header, offset bounds, and optional graph/sidecar freshness."""
+    p = Path(gidx_path)
+    try:
+        st_gidx = p.stat()
+    except OSError:
+        return False
+    if st_gidx.st_size < HEADER_SIZE:
+        return False
+
+    if sidecar_path is not None:
+        sp = Path(sidecar_path)
+        try:
+            st_sc = sp.stat()
+            if st_sc.st_mtime_ns > st_gidx.st_mtime_ns:
+                return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+
+    try:
+        with open(p, "rb") as fh:
+            raw_header = fh.read(HEADER_SIZE)
+        hdr = _unpack_header(raw_header)
+    except (OSError, ValueError):
+        return False
+
+    expected_tdir = HEADER_SIZE + hdr["fileCount"] * FILE_DIR_SIZE
+    expected_payload = expected_tdir + hdr["tokenCount"] * TOKEN_DIR_SIZE
+    if (
+        hdr["fileDirOffset"] != HEADER_SIZE
+        or hdr["tokenDirOffset"] != expected_tdir
+        or hdr["payloadOffset"] != expected_payload
+        or expected_payload > st_gidx.st_size
+    ):
+        return False
+
+    if graph_size > 0 and hdr["graphSize"] != graph_size:
+        return False
+    if graph_mtime_ns > 0 and hdr["graphMtimeNs"] != graph_mtime_ns:
+        return False
+    return True
+
+
 def read_gidx(path: str | Path) -> dict[str, Any]:
     """Read and decode an entire GCUE v1 cues.gidx file for tests and inspection."""
     p = Path(path)
     data = p.read_bytes()
-    hdr = _unpack_header(data[:HEADER_SIZE])
+    hdr = _unpack_header(data)
 
     files: list[dict[str, Any]] = []
     fdir_off = hdr["fileDirOffset"]
+    unpack_fdir = _FILE_DIR_STRUCT.unpack_from
     for i in range(hdr["fileCount"]):
         entry_off = fdir_off + i * FILE_DIR_SIZE
-        _phash, rec_off, rec_len, _fidx = struct.unpack(
-            FILE_DIR_FMT, data[entry_off : entry_off + FILE_DIR_SIZE]
-        )
+        _phash, rec_off, rec_len, _fidx = unpack_fdir(data, entry_off)
         rec = json.loads(data[rec_off : rec_off + rec_len].decode("utf-8"))
         files.append(rec)
 
     tokens: dict[int, list[tuple[int, int]]] = {}
     tdir_off = hdr["tokenDirOffset"]
+    unpack_tdir = _TOKEN_DIR_STRUCT.unpack_from
+    unpack_post = _POSTING_STRUCT.unpack_from
     for i in range(hdr["tokenCount"]):
         entry_off = tdir_off + i * TOKEN_DIR_SIZE
-        thash, post_off, post_cnt, _res = struct.unpack(
-            TOKEN_DIR_FMT, data[entry_off : entry_off + TOKEN_DIR_SIZE]
-        )
+        thash, post_off, post_cnt, _res = unpack_tdir(data, entry_off)
         postings: list[tuple[int, int]] = []
         for j in range(post_cnt):
             poff = post_off + j * POSTING_SIZE
-            fidx, w = struct.unpack(POSTING_FMT, data[poff : poff + POSTING_SIZE])
+            fidx, w = unpack_post(data, poff)
             postings.append((fidx, w))
         tokens[thash] = postings
 
@@ -1353,7 +1498,7 @@ def _read_record_by_idx(fh: Any, hdr: dict[str, Any], fidx: int) -> dict[str, An
     raw_entry = fh.read(FILE_DIR_SIZE)
     if len(raw_entry) < FILE_DIR_SIZE:
         return None
-    _phash, rec_off, rec_len, _idx = struct.unpack(FILE_DIR_FMT, raw_entry)
+    _phash, rec_off, rec_len, _idx = _FILE_DIR_STRUCT.unpack_from(raw_entry, 0)
     fh.seek(rec_off)
     blob = fh.read(rec_len)
     if len(blob) < rec_len:
@@ -1378,6 +1523,8 @@ def lookup_file_gidx(path: str | Path, rel_path: str) -> dict[str, Any] | None:
             if n == 0:
                 return None
             fdir_off = hdr["fileDirOffset"]
+            unpack_u64 = _U64_STRUCT.unpack_from
+            unpack_fdir = _FILE_DIR_STRUCT.unpack_from
 
             # Lower-bound binary search for target_hash
             lo, hi = 0, n
@@ -1387,7 +1534,7 @@ def lookup_file_gidx(path: str | Path, rel_path: str) -> dict[str, Any] | None:
                 entry = fh.read(FILE_DIR_SIZE)
                 if len(entry) < FILE_DIR_SIZE:
                     return None
-                phash = struct.unpack("<Q", entry[:8])[0]
+                phash = unpack_u64(entry, 0)[0]
                 if phash < target_hash:
                     lo = mid + 1
                 else:
@@ -1400,7 +1547,7 @@ def lookup_file_gidx(path: str | Path, rel_path: str) -> dict[str, Any] | None:
                 entry = fh.read(FILE_DIR_SIZE)
                 if len(entry) < FILE_DIR_SIZE:
                     break
-                phash, rec_off, rec_len, _fidx = struct.unpack(FILE_DIR_FMT, entry)
+                phash, rec_off, rec_len, _fidx = unpack_fdir(entry, 0)
                 if phash != target_hash:
                     break
                 fh.seek(rec_off)
@@ -1432,6 +1579,7 @@ def search_token_gidx(path: str | Path, token: str, *, limit: int = 12) -> list[
             if t_count == 0:
                 return []
             tdir_off = hdr["tokenDirOffset"]
+            unpack_u64 = _U64_STRUCT.unpack_from
 
             lo, hi = 0, t_count
             while lo < hi:
@@ -1440,7 +1588,7 @@ def search_token_gidx(path: str | Path, token: str, *, limit: int = 12) -> list[
                 entry = fh.read(TOKEN_DIR_SIZE)
                 if len(entry) < TOKEN_DIR_SIZE:
                     return []
-                thash = struct.unpack("<Q", entry[:8])[0]
+                thash = unpack_u64(entry, 0)[0]
                 if thash < target_hash:
                     lo = mid + 1
                 else:
@@ -1452,18 +1600,19 @@ def search_token_gidx(path: str | Path, token: str, *, limit: int = 12) -> list[
             entry = fh.read(TOKEN_DIR_SIZE)
             if len(entry) < TOKEN_DIR_SIZE:
                 return []
-            thash, post_off, post_cnt, _res = struct.unpack(TOKEN_DIR_FMT, entry)
+            thash, post_off, post_cnt, _res = _TOKEN_DIR_STRUCT.unpack_from(entry, 0)
             if thash != target_hash or post_cnt == 0:
                 return []
 
             fh.seek(post_off)
             raw_post = fh.read(post_cnt * POSTING_SIZE)
             results: list[tuple[dict[str, Any], int]] = []
+            unpack_post = _POSTING_STRUCT.unpack_from
             for j in range(min(post_cnt, limit)):
                 poff = j * POSTING_SIZE
                 if poff + POSTING_SIZE > len(raw_post):
                     break
-                fidx, weight = struct.unpack(POSTING_FMT, raw_post[poff : poff + POSTING_SIZE])
+                fidx, weight = unpack_post(raw_post, poff)
                 rec = _read_record_by_idx(fh, hdr, fidx)
                 if rec is not None:
                     results.append((rec, weight))

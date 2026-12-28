@@ -1,3 +1,4 @@
+pub mod army;
 pub mod auto_packs;
 pub mod cluster;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod lan_server;
 pub mod models;
 pub mod ollama;
 pub mod pricing;
+pub mod resilience;
 pub mod routing;
 pub mod routing_calibration;
 pub mod routing_profile;
@@ -26,9 +28,14 @@ pub mod server_mode;
 pub mod sessions;
 pub mod slots;
 pub mod telemetry;
+pub mod tiered_offload;
 pub mod training_advisor;
 pub mod usage;
 
+pub use army::{
+    compute_effective_army_capacity, ArmyConfig, BackpressureGate, BackpressureState, ModelTier,
+    NodeCapabilitySnapshot, NodePoolSnapshot,
+};
 pub use cluster::{
     build_cluster_router, plan_cluster_training_shards, start_cluster_daemon,
     ClusterActionResponse, ClusterConfig, ClusterMachineRole, ClusterNetworkLinkMode,
@@ -56,17 +63,18 @@ pub use engine::{
     build_engine_plan, build_engine_plan_with_options, build_llama_server_args,
     probe_http_health, resolve_rpc_server_exe, resolve_verifyd_exe, restore_engine_config_backup,
     run_doctor, run_doctor_with_options, stage_model_shards_atomic, start_engine_stack,
-    stop_engine_stack, switch_engine_atomic, switch_engine_atomic_with_starter,
-    write_engine_config_with_backup, DoctorCheck, DoctorReport, DoctorStatus, EnginePlanOptions,
-    EngineRuntimePlan, EngineStackStartResult, EngineStopResult, SwitchEngineOutcome,
+    stop_engine_stack, switch_engine_atomic, switch_engine_atomic_with_recovery,
+    switch_engine_atomic_with_starter, write_engine_config_with_backup, DoctorCheck, DoctorReport,
+    DoctorStatus, EnginePlanOptions, EngineRuntimePlan, EngineStackStartResult, EngineStopResult,
+    SwitchEngineOutcome,
 };
 pub use github::{DeviceFlowPollOutcome, DeviceFlowStartResponse, GitHubAuthService, GitHubCollector};
 pub use harnesses::{embedded_registry, EnvPathOverrides, HarnessRegistryService};
 pub use lan_discovery::LanDiscoveryService;
 pub use lan_pairing::{LanPairingManager, PairClaimOutcome, PairClaimResult};
 pub use lan_server::{
-    build_lan_router, start_lan_server, InferenceWatchdogState, LanServerState,
-    WatchdogRecoveryDecision, DEFAULT_LAN_PORT,
+    build_lan_router, start_lan_server, start_lan_server_on_ips, InferenceWatchdogState,
+    LanServerState, WatchdogRecoveryDecision, DEFAULT_LAN_PORT,
 };
 pub use graph_cues::{
     estimate_code_tokens, evaluate_warm_pre_grep, evaluate_warm_pre_read,
@@ -79,6 +87,10 @@ pub use graph_cues::{
 pub use models::*;
 pub use ollama::{pull_via_http_endpoint, OllamaCatalogService, PipeRingBuffer};
 pub use pricing::ModelPricingService;
+pub use resilience::{
+    is_pid_alive, read_json_or_restore_backup, write_atomic_file_safe, write_atomic_with_backup,
+    CachedJsonFile, CircuitBreaker, CircuitState,
+};
 pub use routing::{
     classify_prompt_class, classify_task_class, classify_task_prompt, classify_tool_call,
     decide_route, decide_route_for_tier, decide_route_v2, derive_escalation_key,
@@ -105,5 +117,12 @@ pub use server_mode::ServerModeController;
 pub use sessions::{SafeSqliteSnapshot, ScanSnapshot, SessionUsageScanner};
 pub use telemetry::{
     compute_net_cloud_tokens_saved, is_countable_for_savings, TelemetryStore,
+};
+pub use tiered_offload::{
+    build_moe_cpu_tensor_overrides, order_layers_by_priority, synthetic_gguf_from_profile,
+    ExpertLayerProfile, ExpertProfileStore, HotLayerPriority, KvQuantRung, MemoryBudget,
+    ModelOffloadStrategy, ResolvedMemoryTier, SafeLoadMode, SpeculativeSelection,
+    TieredOffloadConfig, TieredOffloadInput, TieredOffloadPlan, TieredOffloadPlanner,
+    TieredOffloadPolicy,
 };
 pub use usage::aggregate_dashboard;

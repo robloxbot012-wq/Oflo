@@ -53,7 +53,7 @@ public partial class WorkflowChatBody : UserControl
     public void UpdateClusterGpus(
         IReadOnlyList<WorkflowClusterGpuCard> nodes,
         string? modeBadge = null,
-        string? summaryText = null) => WorkflowTree.UpdateClusterGpus(nodes, modeBadge, summaryText);
+        string? summaryText = null) => SupervisorRail.UpdateClusterGpus(nodes, modeBadge, summaryText);
 
     public void UpdateLiveStats(StatsSnapshot snap)
     {
@@ -81,6 +81,8 @@ public partial class WorkflowChatBody : UserControl
         }
 
         SupervisorRail.Render(snap.Supervisor);
+        if (snap.GpuNodes.Count > 0)
+            SupervisorRail.UpdateClusterGpus(snap.GpuNodes);
         WorkflowTree.Render(snap);
         LogStream.Render(snap.SessionLogs);
         PromptCmdText.Text = snap.PromptBarCommand;

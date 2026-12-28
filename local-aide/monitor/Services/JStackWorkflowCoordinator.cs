@@ -33,6 +33,10 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private static readonly ConcurrentDictionary<string, (long Ticks, long Len, int Nodes, int Edges)> GraphCountsCache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private const long TouchedPathRepoCacheTtlMs = 10_000;
+    private static readonly ConcurrentDictionary<string, (long ExpiresTickMs, string GraphRepo, string GitRepo)> TouchedPathRepoCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private static readonly string[] UnsafeAutoGraphFragments =
     {
         @"\windows",
@@ -55,15 +59,18 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private readonly NativeTelemetryConfigDto _telemetryConfig;
     private readonly SemaphoreSlim _telemetryGate = new(1, 1);
     private readonly SemaphoreSlim _graphBuildConcurrencyGate = new(1, 1);
-    private readonly ConcurrentDictionary<string, RepoGraphSlot> _repoGraphs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<RepoGraphSlot?>> _repoGraphs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _autoGraphAttemptedRepos = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _graphBuildsInFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
 
     private SafeTelemetryHandle? _telemetryHandle;
+    private Task? _loopTask;
     private long _revision;
     private volatile bool _isVisible = true;
     private int _pollInFlight;
+    private int _started;
+    private int _disposed;
 
     public event Action<WorkflowFleetSnapshot>? SnapshotUpdated;
     public WorkflowFleetSnapshot Latest { get; private set; } = WorkflowFleetSnapshot.Empty;
@@ -101,32 +108,44 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     public async Task<LocalAgentStopResult> StopLocalAgentAsync(string? jobId, int? slotNumber, CancellationToken ct = default)
     {
         var res = await _agentStopper.StopSlotOrJobAsync(jobId, slotNumber, _poller, ct);
-        _ = Task.Run(async () =>
-        {
-            try { await _poller.PollOnceAsync(); } catch { }
-            try { await PollOnceAsync(CancellationToken.None); } catch { }
-        });
+        SchedulePostStopPoll();
         return res;
     }
 
     public async Task<LocalAgentStopResult> StopAllLocalAgentsAsync(CancellationToken ct = default)
     {
         var res = await _agentStopper.StopAllAsync(_poller, ct);
+        SchedulePostStopPoll();
+        return res;
+    }
+
+    private void SchedulePostStopPoll()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        CancellationToken stopToken;
+        try { stopToken = _cts.Token; }
+        catch (ObjectDisposedException) { return; }
+
         _ = Task.Run(async () =>
         {
+            if (stopToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
             try { await _poller.PollOnceAsync(); } catch { }
-            try { await PollOnceAsync(CancellationToken.None); } catch { }
-        });
-        return res;
+            if (stopToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+            try { await PollOnceAsync(stopToken); } catch { }
+        }, stopToken);
     }
 
     public void Start()
     {
-        _ = Task.Run(() => LoopAsync(_cts.Token));
+        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0) return;
+        _loopTask = Task.Run(() => LoopAsync(_cts.Token));
     }
 
     public async Task<WorkflowFleetSnapshot> PollOnceAsync(CancellationToken ct = default)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return Latest;
         if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
             return Latest;
         try
@@ -140,6 +159,9 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             await _telemetryGate.WaitAsync(ct);
             try
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return Latest;
+
                 if (NativeGraphEngine.IsAvailable)
                 {
                     _telemetryHandle ??= NativeGraphEngine.OpenTelemetry(_telemetryConfig);
@@ -157,7 +179,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             }
             finally
             {
-                _telemetryGate.Release();
+                try { _telemetryGate.Release(); } catch (ObjectDisposedException) { }
             }
 
             // Graphify stays active in the backend stack: auto-index active workspace repos reported by Rust sessions.
@@ -237,6 +259,9 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     /// </summary>
     public async Task<bool> TriggerGraphifyBuildAsync(string repoRoot, CancellationToken ct = default)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
         string norm = WorkspacePathUtils.NormalizePath(repoRoot);
         if (!IsSafeRepoForAutoGraphify(norm))
             return false;
@@ -256,9 +281,12 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
         try
         {
-            await _graphBuildConcurrencyGate.WaitAsync(ct);
+            using var gateCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+            await _graphBuildConcurrencyGate.WaitAsync(gateCts.Token);
             try
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return false;
                 if (HasGraphifyIndex(norm))
                     return true;
 
@@ -291,14 +319,26 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
                 var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                 var stderrTask = proc.StandardError.ReadToEndAsync();
-                await proc.WaitForExitAsync(linkedCts.Token);
-                try { await Task.WhenAll(stdoutTask, stderrTask); } catch { }
+                try
+                {
+                    await proc.WaitForExitAsync(linkedCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    await ObserveProcessPipesAsync(stdoutTask, stderrTask, 500);
+                    return false;
+                }
 
-                return proc.ExitCode == 0 && HasGraphifyIndex(norm);
+                await ObserveProcessPipesAsync(stdoutTask, stderrTask, 2000);
+                bool built = proc.ExitCode == 0 && HasGraphifyIndex(norm);
+                if (built)
+                    TouchedPathRepoCache.Clear();
+                return built;
             }
             finally
             {
-                _graphBuildConcurrencyGate.Release();
+                try { _graphBuildConcurrencyGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
         catch
@@ -417,21 +457,14 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         return null;
     }
 
-    private IReadOnlyList<GraphifySessionDto>? PollInitialGraphifySessions()
-    {
-        if (_telemetryHandle == null || _telemetryHandle.IsInvalid) return null;
-        var r = NativeGraphEngine.PollTelemetry(_telemetryHandle, new NativeTelemetryPollRequestDto
-        {
-            NowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        });
-        return r?.GraphifySessions;
-    }
-
     public async Task<GraphProjectionDto> ProjectGraphAsync(
         string repoRoot,
         GraphProjectionRequestDto request,
         CancellationToken ct = default)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return GraphProjectionDto.Empty("disposed", "Workflow coordinator disposed.", repoRoot);
+
         if (string.IsNullOrWhiteSpace(repoRoot))
             return GraphProjectionDto.Empty("no_repo");
 
@@ -440,25 +473,37 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return GraphProjectionDto.Empty("error", $"Rust engine unavailable: {NativeGraphEngine.LastLoadError}", repoRoot);
 
         string norm = WorkspacePathUtils.NormalizePath(repoRoot);
-        var slot = _repoGraphs.GetOrAdd(norm, key =>
+        var lazySlot = _repoGraphs.GetOrAdd(norm, static key => new Lazy<RepoGraphSlot?>(() =>
         {
             var h = NativeGraphEngine.OpenGraph(key);
-            return h != null ? new RepoGraphSlot(h) : null!;
-        });
+            return h != null ? new RepoGraphSlot(h) : null;
+        }, LazyThreadSafetyMode.ExecutionAndPublication));
+
+        RepoGraphSlot? slot = lazySlot.Value;
         if (slot == null)
         {
-            _repoGraphs.TryRemove(norm, out _);
+            _repoGraphs.TryRemove(new KeyValuePair<string, Lazy<RepoGraphSlot?>>(norm, lazySlot));
             return GraphProjectionDto.Empty("error", "Failed to open Rust graph handle", norm);
         }
 
-        await slot.Gate.WaitAsync(ct);
         try
         {
+            await slot.Gate.WaitAsync(ct);
+        }
+        catch (ObjectDisposedException)
+        {
+            return GraphProjectionDto.Empty("disposed", "Graph handle disposed.", norm);
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return GraphProjectionDto.Empty("disposed", "Workflow coordinator disposed.", norm);
             return await Task.Run(() => NativeGraphEngine.ProjectGraph(slot.Handle, request), ct);
         }
         finally
         {
-            slot.Gate.Release();
+            try { slot.Gate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -481,12 +526,17 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
     public async Task<(bool Ok, string Message)> RefreshGraphifyAstAsync(string repoRoot, CancellationToken ct = default)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return (false, "Workflow coordinator disposed.");
         if (string.IsNullOrWhiteSpace(repoRoot) || !Directory.Exists(repoRoot))
             return (false, "Workspace directory does not exist.");
 
         string pyExe = ResolveGraphifyPythonPath();
         try
         {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+            linkedCts.CancelAfter(TimeSpan.FromMinutes(3));
+
             var psi = new ProcessStartInfo
             {
                 FileName = pyExe,
@@ -501,16 +551,57 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             if (proc == null) return (false, "Failed to start python process.");
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
-            await proc.WaitForExitAsync(ct);
-            string stderr = await stderrTask;
-            try { await stdoutTask; } catch { }
-            return proc.ExitCode == 0
-                ? (true, "Graphify AST refreshed.")
-                : (false, string.IsNullOrWhiteSpace(stderr) ? $"Exit {proc.ExitCode}" : stderr.Trim());
+            try
+            {
+                await proc.WaitForExitAsync(linkedCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                await ObserveProcessPipesAsync(stdoutTask, stderrTask, 500);
+                return (false, ct.IsCancellationRequested ? "Graphify AST refresh canceled." : "Graphify AST refresh timed out.");
+            }
+
+            await ObserveProcessPipesAsync(stdoutTask, stderrTask, 2000);
+            string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : "";
+            if (proc.ExitCode == 0)
+            {
+                TouchedPathRepoCache.Clear();
+                return (true, "Graphify AST refreshed.");
+            }
+            return (false, string.IsNullOrWhiteSpace(stderr) ? $"Exit {proc.ExitCode}" : stderr.Trim());
         }
         catch (Exception ex)
         {
             return (false, ex.Message);
+        }
+    }
+
+    private static async Task ObserveProcessPipesAsync(Task<string> stdoutTask, Task<string> stderrTask, int drainTimeoutMs)
+    {
+        try
+        {
+            await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(drainTimeoutMs));
+        }
+        catch { }
+
+        ObservePipeTask(stdoutTask);
+        ObservePipeTask(stderrTask);
+    }
+
+    private static void ObservePipeTask(Task<string> task)
+    {
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+        }
+        else if (!task.IsCompleted)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -520,7 +611,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return false;
         try
         {
-            Process.Start(new ProcessStartInfo(htmlPath) { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo(htmlPath) { UseShellExecute = true });
             return true;
         }
         catch
@@ -546,9 +637,11 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         var supDto = rollup?.Supervisor ?? new SupervisorRollupDto();
         var train = stats.TrainingStatus;
         string trainState = (train?.State ?? "idle").Trim().ToLowerInvariant();
-        bool trainingLockout = stats.ActiveLocked
-            || ((trainState == "running" || trainState == "evaluating") && (train?.Pid ?? 0) > 0)
-            || (stats.RouterStatus?.Locked == true && (stats.RouterStatus.LockReason ?? "").Contains("train", StringComparison.OrdinalIgnoreCase));
+        bool trainingLockout = stats.ServerOnline
+            && (stats.ActiveLocked
+                || stats.PidAlive
+                || (train?.ClusterTrainingActive == true && (trainState == "running" || trainState == "evaluating"))
+                || (stats.RouterStatus?.Locked == true && (stats.RouterStatus.LockReason ?? "").Contains("train", StringComparison.OrdinalIgnoreCase)));
         bool quietLockout = false;
 
         string loraVer = !string.IsNullOrWhiteSpace(train?.ActiveVersion)
@@ -564,7 +657,9 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 : $"GPU {stats.Gpu.UtilizationPct}% compute · VRAM {vramPct:0}% ({stats.Gpu.VramUsedMb / 1024.0:0.0}/{stats.Gpu.VramTotalMb / 1024.0:0.0}GB) · {stats.Gpu.TempC:0.#}°C")
             : "GPU unavailable";
 
-        SupervisorAlertTrigger? alert = ComputeSupervisorAlert(supDto, trainingLockout, quietLockout, trainState, stats.ServerOnline);
+        bool isClientUnpaired = ofloConfig != null
+            && OfloConfigStore.ResolveEngineTargetMode(ofloConfig) == EngineTargetMode.ClientUnpaired;
+        SupervisorAlertTrigger? alert = ComputeSupervisorAlert(supDto, trainingLockout, quietLockout, trainState, stats.ServerOnline, isClientUnpaired);
 
         var perChatMap = (rollup?.PerChat ?? new List<PerChatTelemetryDto>())
             .GroupBy(c => c.ChatId, StringComparer.OrdinalIgnoreCase)
@@ -582,8 +677,6 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         // Compute relevant live Supervisor Rail telemetry fields
         var (offloadedCallsToday, savedTokensToday, avoidedCloudUsdToday) = ComputeTodayOffloadTotals(stats, effectiveSettings);
         string activeModelDisplay = ResolveActiveModelDisplay(stats, ofloConfig, supDto);
-        bool isClientUnpaired = ofloConfig != null
-            && OfloConfigStore.ResolveEngineTargetMode(ofloConfig) == EngineTargetMode.ClientUnpaired;
         string routerStatusLabel = isClientUnpaired ? "UNPAIRED" : (stats.ServerOnline ? "ONLINE" : "OFFLINE");
         string activeSlotsSummary = BuildActiveSlotsSummary(stats, ofloConfig, isClientUnpaired);
 
@@ -671,7 +764,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         {
             perChatMap.TryGetValue(tab.ChatId, out var chatTel);
             var cloudLead = BuildCloudLead(tab, tabs, chatTel, perChatMap);
-            var localSlots = BuildFiveSlots(tab, stats, rollup?.LocalAgents, supDto.SlotLocksActive, chatTel, activeRepoCounts, trainingLockout, quietLockout, ofloConfig);
+            var localSlots = BuildFiveSlots(tab, stats, rollup?.LocalAgents, supDto.SlotLocksActive, chatTel, activeRepoCounts, trainingLockout, quietLockout, ofloConfig, isClientUnpaired);
             var activeLeads = BuildActiveCloudLeads(tab, tabs, stats, rollup?.LocalAgents, localSlots, perChatMap);
             var touchedFiles = BuildTouchedFiles(tab, chatTel, rollup?.LocalAgents);
             var logs = BuildChatLogs(tab, chatTel, rollup?.FleetLogs);
@@ -939,7 +1032,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         bool trainingLockout,
         bool quietLockout,
         string trainState,
-        bool serverOnline)
+        bool serverOnline,
+        bool isClientUnpaired = false)
     {
         if (string.Equals(trainState, "paused_rejections", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("REJECTION PAUSE", "Continuous LoRA paused after max rejections", "danger", 3);
@@ -949,7 +1043,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return new SupervisorAlertTrigger("SCHEDULE LOCKOUT", "Scheduled training window active", "warning", 3);
         if (string.Equals(sup.LocalAideCircuit.State, "open", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("LOCAL CB OPEN", $"Cooldown {sup.LocalAideCircuit.RemainingSec}s ({sup.LocalAideCircuit.LastError})", "danger", 3);
-        if (!serverOnline)
+        if (!serverOnline && !isClientUnpaired)
             return new SupervisorAlertTrigger("SERVER OFFLINE", "Local AI server disconnected · Open Oflo on ServerPC to reconnect", "danger", 3);
         if (sup.LastHookBlock != null && sup.LastHookAgeSec >= 0 && sup.LastHookAgeSec <= 120)
             return new SupervisorAlertTrigger($"GUARD: {sup.LastHookBlock.Hook.ToUpperInvariant()}", sup.LastHookBlock.Reason, "warning", 4);
@@ -1180,7 +1274,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         Dictionary<string, int> activeRepoCounts,
         bool trainingLockout,
         bool quietLockout,
-        OfloConfig? ofloConfig = null)
+        OfloConfig? ofloConfig = null,
+        bool isClientUnpaired = false)
     {
         int slotCount = Math.Clamp(ResolveDisplaySlotCount(stats, ofloConfig), 1, 8);
 
@@ -1228,7 +1323,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             runningAgentBySlot.TryGetValue(s, out var agent);
 
             bool busy = (rSlot?.Busy == true) || job != null || agent != null || lockSet.Contains(s);
-            string status = !stats.ServerOnline && !busy ? "offline"
+            string status = isClientUnpaired && !busy ? "unpaired"
+                          : !stats.ServerOnline && !busy ? "offline"
                           : locked && !busy ? "locked"
                           : busy ? "running"
                           : "idle";
@@ -1502,12 +1598,26 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private static string InferRepoFromTouchedFiles(IReadOnlyList<TouchedFileInputDto> touchedFiles)
     {
         if (touchedFiles == null || touchedFiles.Count == 0) return "";
+        long nowTickMs = Environment.TickCount64;
         string? gitFallback = null;
+
         foreach (var tf in touchedFiles.Take(24))
         {
             if (string.IsNullOrWhiteSpace(tf.Path)) continue;
             string p = WorkspacePathUtils.NormalizePath(tf.Path);
             if (p.Length < 3 || p[1] != ':') continue;
+
+            if (TouchedPathRepoCache.TryGetValue(p, out var cached) && cached.ExpiresTickMs > nowTickMs)
+            {
+                if (!string.IsNullOrEmpty(cached.GraphRepo))
+                    return cached.GraphRepo;
+                if (gitFallback == null && !string.IsNullOrEmpty(cached.GitRepo))
+                    gitFallback = cached.GitRepo;
+                continue;
+            }
+
+            string foundGraph = "";
+            string foundGit = "";
             try
             {
                 string? dir = Directory.Exists(p) ? p : Path.GetDirectoryName(p);
@@ -1515,13 +1625,28 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 while (!string.IsNullOrWhiteSpace(dir) && hops++ < 10)
                 {
                     if (File.Exists(Path.Combine(dir, "graphify-out", "graph.json")))
-                        return WorkspacePathUtils.NormalizePath(dir);
-                    if (gitFallback == null && (Directory.Exists(Path.Combine(dir, ".git")) || File.Exists(Path.Combine(dir, ".git"))))
-                        gitFallback = WorkspacePathUtils.NormalizePath(dir);
+                    {
+                        foundGraph = WorkspacePathUtils.NormalizePath(dir);
+                        break;
+                    }
+                    if (string.IsNullOrEmpty(foundGit)
+                        && (Directory.Exists(Path.Combine(dir, ".git")) || File.Exists(Path.Combine(dir, ".git"))))
+                    {
+                        foundGit = WorkspacePathUtils.NormalizePath(dir);
+                    }
                     dir = Path.GetDirectoryName(dir);
                 }
             }
             catch { }
+
+            if (TouchedPathRepoCache.Count > 4096)
+                TouchedPathRepoCache.Clear();
+            TouchedPathRepoCache[p] = (nowTickMs + TouchedPathRepoCacheTtlMs, foundGraph, foundGit);
+
+            if (!string.IsNullOrEmpty(foundGraph))
+                return foundGraph;
+            if (gitFallback == null && !string.IsNullOrEmpty(foundGit))
+                gitFallback = foundGit;
         }
         return gitFallback ?? "";
     }
@@ -1544,13 +1669,47 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
     public void Dispose()
     {
-        _cts.Cancel();
-        _telemetryGate.Dispose();
-        _graphBuildConcurrencyGate.Dispose();
-        _telemetryHandle?.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _cts.Cancel(); } catch { }
+
+        var loopTask = _loopTask;
+        if (loopTask != null)
+        {
+            try { loopTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+
+        bool telemetryGateHeld = false;
+        try { telemetryGateHeld = _telemetryGate.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        try
+        {
+            _telemetryHandle?.Dispose();
+            _telemetryHandle = null;
+        }
+        catch { }
+        finally
+        {
+            if (telemetryGateHeld)
+            {
+                try { _telemetryGate.Release(); } catch { }
+            }
+        }
+
         foreach (var kv in _repoGraphs)
-            kv.Value.Dispose();
+        {
+            try
+            {
+                if (!kv.Value.IsValueCreated) continue;
+                var slot = kv.Value.Value;
+                if (slot == null) continue;
+                try { slot.Gate.Wait(TimeSpan.FromSeconds(1)); } catch { }
+                try { slot.Dispose(); } catch { }
+            }
+            catch { }
+        }
         _repoGraphs.Clear();
-        _cts.Dispose();
+
+        try { _telemetryGate.Dispose(); } catch { }
+        try { _graphBuildConcurrencyGate.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 }

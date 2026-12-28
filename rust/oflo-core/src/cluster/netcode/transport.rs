@@ -347,13 +347,21 @@ struct VerifydPrefillWireResp {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum VerifydDraftProbWire<'a> {
+    Full(&'a [f32]),
+    Scalar(f32),
+    Sparse(Vec<(i32, f32)>),
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VerifydSpecVerifyPayload {
+struct VerifydSpecVerifyPayload<'a> {
     slot_id: u32,
     kv_pos: usize,
     anchor_token: i32,
     draft_tokens: Vec<i32>,
-    draft_probs: Vec<serde_json::Value>,
+    draft_probs: Vec<VerifydDraftProbWire<'a>>,
     sampler_cfg: VerifydSamplerWire,
     seed: u64,
     history_tokens: Vec<i32>,
@@ -479,19 +487,31 @@ impl VerifyBackend for HttpVerifydBackend {
             let safe_tokens = &req.draft_tokens[..safe_len];
             let safe_dists = &req.draft_dists[..safe_len.min(req.draft_dists.len())];
 
-            let draft_probs: Vec<serde_json::Value> = safe_tokens
+            let draft_probs: Vec<VerifydDraftProbWire<'_>> = safe_tokens
                 .iter()
                 .enumerate()
                 .map(|(idx, _)| match safe_dists.get(idx) {
-                    Some(DraftTokenDist::Full { probs }) => serde_json::json!(probs),
-                    Some(DraftTokenDist::GreedyOneHot { .. }) | None => serde_json::json!(1.0_f32),
+                    Some(DraftTokenDist::Full { probs }) => VerifydDraftProbWire::Full(probs),
+                    Some(DraftTokenDist::GreedyOneHot { .. }) | None => {
+                        VerifydDraftProbWire::Scalar(1.0_f32)
+                    }
                     Some(DraftTokenDist::SparseTopM { entries, .. }) => {
                         let pairs: Vec<(i32, f32)> =
                             entries.iter().map(|&(t, p)| (t as i32, p)).collect();
-                        serde_json::json!(pairs)
+                        VerifydDraftProbWire::Sparse(pairs)
                     }
                 })
                 .collect();
+
+            let history_window: &[u32] = if req.sampler_cfg.repeat_last_n == 0 {
+                &[]
+            } else {
+                let start = req
+                    .sampler_state_tokens
+                    .len()
+                    .saturating_sub(req.sampler_cfg.repeat_last_n);
+                &req.sampler_state_tokens[start..]
+            };
 
             let payload = VerifydSpecVerifyPayload {
                 slot_id: session_id_to_slot_id(&req.session_id),
@@ -501,7 +521,7 @@ impl VerifyBackend for HttpVerifydBackend {
                 draft_probs,
                 sampler_cfg: VerifydSamplerWire::from(&req.sampler_cfg),
                 seed: req.seed,
-                history_tokens: req.sampler_state_tokens.iter().map(|&t| t as i32).collect(),
+                history_tokens: history_window.iter().map(|&t| t as i32).collect(),
             };
 
             let resp = self
@@ -891,19 +911,17 @@ impl DraftBackend for HttpDraftHelperBackend {
             if !self.api_key.is_empty() {
                 builder = builder.bearer_auth(&self.api_key);
             }
-            let resp = builder.send().await.map_err(|e| {
-                self.healthy.store(false, Ordering::Relaxed);
-                NetcodeError::Transport(e.to_string())
-            })?;
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| NetcodeError::Transport(e.to_string()))?;
             if !resp.status().is_success() {
-                self.healthy.store(false, Ordering::Relaxed);
                 return Err(NetcodeError::Transport(format!(
                     "helper '{}' returned HTTP {}",
                     self.helper_id,
                     resp.status()
                 )));
             }
-            self.healthy.store(true, Ordering::Relaxed);
             let body: serde_json::Value = resp
                 .json()
                 .await
@@ -1103,17 +1121,13 @@ impl DraftBackend for LocalNgramDraftBackend {
                     if req.sampler_cfg.is_greedy() {
                         DraftTokenDist::GreedyOneHot { token: tok }
                     } else {
-                        // Exact full-vocab smooth distribution centered on proposed token
-                        // so Leviathan/Chen rejection + residual sampling stays 100% lossless!
-                        let mut probs = vec![0.2 / (self.vocab_size as f32); self.vocab_size];
-                        if (tok as usize) < probs.len() {
-                            probs[tok as usize] += 0.8;
+                        // Exact zero-tail sparse 1-hot distribution: q(tok)=1.0, q(other)=0.0.
+                        // Leviathan/Chen rejection accepts with prob p(tok) and samples residual
+                        // proportional to p(v) for v != tok (100% lossless, zero dense vocab alloc).
+                        DraftTokenDist::SparseTopM {
+                            entries: vec![(tok, 1.0)],
+                            tail_mass: 0.0,
                         }
-                        let s: f32 = probs.iter().sum();
-                        for p in &mut probs {
-                            *p /= s;
-                        }
-                        DraftTokenDist::Full { probs }
                     }
                 })
                 .collect();
@@ -1800,6 +1814,89 @@ mod tests {
         );
         assert_eq!(greedy_len, 3);
 
+        // Verify history_tokens is sliced to trailing repeat_last_n window.
+        let mut small_win_cfg = stoch_cfg.clone();
+        small_win_cfg.repeat_last_n = 3;
+        let req2 = SpecVerifyRequest {
+            session_id: "slot-43".into(),
+            kv_pos: 10,
+            anchor_token: 99,
+            draft_tokens: vec![2],
+            draft_dists: vec![DraftTokenDist::SparseTopM {
+                entries: vec![(2, 1.0)],
+                tail_mass: 0.0,
+            }],
+            sampler_cfg: small_win_cfg,
+            sampler_state_tokens: vec![10, 20, 30, 40, 50],
+            seed: 100,
+        };
+        let _ = backend.spec_verify(req2).await.unwrap();
+        let sent2 = captured.lock().unwrap().clone().expect("captured payload 2");
+        assert_eq!(sent2["historyTokens"], serde_json::json!([30, 40, 50]));
+        assert_eq!(sent2["draftProbs"], serde_json::json!([[[2, 1.0]]]));
+
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_draft_helper_keeps_healthy_on_transient_error_and_local_ngram_uses_sparse_dist() {
+        // Spin up a local loopback mock returning HTTP 503 to simulate transient helper failure.
+        let app = Router::new().route(
+            "/completion",
+            post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Transient HTTP error must NOT mutate healthy=false (circuit breaker owns recovery).
+        let helper = HttpDraftHelperBackend::new(
+            "h-wifi",
+            addr.ip(),
+            addr.port(),
+            LinkClass::Loopback,
+            "",
+        )
+        .unwrap();
+        assert!(helper.is_healthy());
+        let err = helper
+            .draft_speculate(DraftRequest {
+                prefix_tokens: vec![1, 2, 3],
+                prefix_hash: PrefixCommitmentHash::compute(&[1, 2, 3]),
+                k: 2,
+                sampler_cfg: SamplerConfig::greedy(),
+                seed: 1,
+            })
+            .await;
+        assert!(err.is_err());
+        assert!(
+            helper.is_healthy(),
+            "Transient draft_speculate failure must not permanently blackhole helper"
+        );
+        srv.abort();
+
+        // LocalNgramDraftBackend in stochastic mode must emit SparseTopM (never dense 151k array).
+        let ngram = LocalNgramDraftBackend::new(151_936, "qwen-tok");
+        let chain = ngram
+            .draft_speculate(DraftRequest {
+                prefix_tokens: vec![10, 20, 30, 40, 10, 20],
+                prefix_hash: PrefixCommitmentHash::compute(&[10, 20, 30, 40, 10, 20]),
+                k: 2,
+                sampler_cfg: SamplerConfig {
+                    temperature: 0.7,
+                    ..SamplerConfig::default()
+                },
+                seed: 7,
+            })
+            .await
+            .unwrap();
+        assert_eq!(chain.tokens, vec![30, 40]);
+        assert!(chain.dists.iter().all(|d| matches!(
+            d,
+            DraftTokenDist::SparseTopM { entries, tail_mass }
+                if entries.len() == 1 && *tail_mass == 0.0
+        )));
     }
 }

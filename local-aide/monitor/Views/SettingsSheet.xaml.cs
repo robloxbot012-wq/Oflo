@@ -62,6 +62,7 @@ public partial class SettingsSheet : UserControl
     private string _selectedThemePref = "dark";
     private string _originalThemePref = "dark";
     private bool _originalReduceTransparency;
+    private bool _originalAdvancedMode;
     private bool _isAdvancedMode;
     private string _activeTabKey = "general";
 
@@ -364,6 +365,7 @@ public partial class SettingsSheet : UserControl
         _originalThemePref = string.IsNullOrWhiteSpace(_working.ThemePreference) ? "dark" : _working.ThemePreference;
         _selectedThemePref = _originalThemePref;
         _originalReduceTransparency = _working.ReduceTransparency;
+        _originalAdvancedMode = _working.SettingsAdvancedMode;
 
         _suppressUiEvents = true;
         try
@@ -448,14 +450,23 @@ public partial class SettingsSheet : UserControl
         AnimateSectionPill(targetY, immediate);
         UpdateSectionButtonStyles();
 
-        GeneralTabPanel.Visibility = _activeTabKey == "general" ? Visibility.Visible : Visibility.Collapsed;
-        EngineTabPanel.Visibility = _activeTabKey == "models" ? Visibility.Visible : Visibility.Collapsed;
-        NetworkClusterTabPanel.Visibility = _activeTabKey == "network" ? Visibility.Visible : Visibility.Collapsed;
-        HarnessesTabPanel.Visibility = _activeTabKey == "harnesses" ? Visibility.Visible : Visibility.Collapsed;
-        TrainingTabPanel.Visibility = _activeTabKey == "training" ? Visibility.Visible : Visibility.Collapsed;
-        ServerTabPanel.Visibility = _activeTabKey == "server" ? Visibility.Visible : Visibility.Collapsed;
+        string tabKey = _activeTabKey;
+        void SwapSettingsTabPanel()
+        {
+            if (!string.Equals(_activeTabKey, tabKey, StringComparison.OrdinalIgnoreCase)) return;
+            GeneralTabPanel.Visibility = _activeTabKey == "general" ? Visibility.Visible : Visibility.Collapsed;
+            EngineTabPanel.Visibility = _activeTabKey == "models" ? Visibility.Visible : Visibility.Collapsed;
+            NetworkClusterTabPanel.Visibility = _activeTabKey == "network" ? Visibility.Visible : Visibility.Collapsed;
+            HarnessesTabPanel.Visibility = _activeTabKey == "harnesses" ? Visibility.Visible : Visibility.Collapsed;
+            TrainingTabPanel.Visibility = _activeTabKey == "training" ? Visibility.Visible : Visibility.Collapsed;
+            ServerTabPanel.Visibility = _activeTabKey == "server" ? Visibility.Visible : Visibility.Collapsed;
+            SheetScrollViewer?.ScrollToHome();
+        }
 
-        SheetScrollViewer?.ScrollToHome();
+        if (immediate || ThemeManager.Instance.IsHeadlessCapture)
+            SwapSettingsTabPanel();
+        else
+            Dispatcher.BeginInvoke(new Action(SwapSettingsTabPanel), System.Windows.Threading.DispatcherPriority.Loaded);
 
         if (_ofloPanelsWired)
         {
@@ -689,6 +700,15 @@ public partial class SettingsSheet : UserControl
         }
     }
 
+    private bool HasPairedServer()
+    {
+        var cfg = _ofloConfigStore?.Load();
+        return cfg != null
+            && (cfg.Role == OfloRole.Client || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg)))
+            && cfg.LanHost != null
+            && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+    }
+
     private void RefreshAutoUpdateStatus()
     {
         var updater = App.Instance?.AutoUpdateService;
@@ -700,10 +720,7 @@ public partial class SettingsSheet : UserControl
                 ?? $"Running Oflo v{ver} · Auto-updates taskbar-pinned app & paired Server PC automatically.";
 
         var cfg = _ofloConfigStore?.Load();
-        bool hasPairedServer = cfg != null
-            && (cfg.Role == OfloRole.Client || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg)))
-            && cfg.LanHost != null
-            && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        bool hasPairedServer = HasPairedServer();
 
         if (SyncServerUpdateBtn != null)
             SyncServerUpdateBtn.Visibility = (hasPairedServer && _isAdvancedMode) ? Visibility.Visible : Visibility.Collapsed;
@@ -750,7 +767,7 @@ public partial class SettingsSheet : UserControl
             var res = await updater.CheckAndApplyUpdateAsync(forceManual: true, CancellationToken.None);
             string feedback = res.Message;
             bool ok = res.Ok;
-            if (!res.RestartInitiated && SyncServerUpdateBtn?.Visibility == Visibility.Visible)
+            if (!res.RestartInitiated && HasPairedServer())
             {
                 var peerRes = await updater.SyncPairedServerUpdateAsync(forcePush: false, CancellationToken.None);
                 if (!string.IsNullOrWhiteSpace(peerRes.Message) && !peerRes.Message.Contains("No paired", StringComparison.OrdinalIgnoreCase))
@@ -883,16 +900,20 @@ public partial class SettingsSheet : UserControl
     {
         ThemeManager.Instance.SetUserPreference(_originalThemePref);
         ThemeManager.Instance.SetReduceTransparency(_originalReduceTransparency);
+        SetAdvancedMode(_originalAdvancedMode, persist: false);
         if (_settingsStore != null
             && (!string.Equals(_working.ThemePreference, _originalThemePref, StringComparison.OrdinalIgnoreCase)
-                || _working.ReduceTransparency != _originalReduceTransparency))
+                || _working.ReduceTransparency != _originalReduceTransparency
+                || _working.SettingsAdvancedMode != _originalAdvancedMode))
         {
             _working = _working with
             {
                 ThemePreference = _originalThemePref,
-                ReduceTransparency = _originalReduceTransparency
+                ReduceTransparency = _originalReduceTransparency,
+                SettingsAdvancedMode = _originalAdvancedMode
             };
             _settingsStore.SaveSettings(_working);
+            SettingsSaved?.Invoke(_working);
         }
         Dismiss();
     }

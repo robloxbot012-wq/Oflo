@@ -557,11 +557,14 @@ pub fn estimate_roofline_for_stages(
     }
 }
 
-/// Built-in calibrated MoE / Engram model preset catalog for `oflo-mcp cluster sim|plan`.
+/// Built-in calibrated MoE / Engram / Dense model preset catalog for `oflo-mcp cluster sim|plan`
+/// and `oflo-mcp tier-plan`.
 pub fn preset_catalog() -> Vec<MoEModelProfile> {
     vec![
+        preset_deepseek_v4_1_1214_iq1_s(),
         preset_deepseek_v4_1_flash_ud_iq2_xxs(),
         preset_deepseek_v4_1_flash_q4_k_xl(),
+        preset_llama_3_3_70b_q4_k_m(),
         preset_glm_4_5_air_106b_iq4_xs(),
         preset_llama_4_scout_109b_iq3_xs(),
         preset_qwen3_30b_a3b_iq4_xs(),
@@ -575,6 +578,73 @@ pub fn find_preset(query: &str) -> Option<MoEModelProfile> {
         let id = p.model_id.to_ascii_lowercase();
         id == q || id.contains(&q)
     })
+}
+
+pub fn preset_deepseek_v4_1_1214_iq1_s() -> MoEModelProfile {
+    let gb = 1024u64 * 1024 * 1024;
+    let engram_bytes = 42 * gb;
+    let non_expert_bytes = 2 * gb;
+    let routed_expert_bytes = 53 * gb;
+    let backbone_bytes = non_expert_bytes + routed_expert_bytes;
+    let layers = 40;
+    MoEModelProfile {
+        model_id: "deepseek-v4.1-1214:iq1_s".to_string(),
+        architecture: "deepseek2".to_string(),
+        quantization: "IQ1_S".to_string(),
+        total_params_b: 748.0,
+        active_params_b: 16.0,
+        total_layers: layers,
+        kv_layer_count: layers,
+        embedding_length: 7168,
+        expert_count: 384,
+        expert_used_count: 6,
+        expert_shared_count: 1,
+        encoder_block_count: 0,
+        has_mtp_tensors: true,
+        has_engram: true,
+        engram_bytes,
+        engram_tensor_names: vec!["engram.ngram_table.0.weight".to_string()],
+        total_model_bytes: backbone_bytes + engram_bytes,
+        routed_expert_bytes,
+        non_expert_bytes,
+        backbone_bytes,
+        bytes_per_layer_routed: routed_expert_bytes / layers as u64,
+        bytes_per_layer_non_expert: non_expert_bytes / layers as u64,
+        activation_bytes_per_token: 7168 * 2,
+        engram_lookup_bytes_per_token: 32_768,
+    }
+}
+
+pub fn preset_llama_3_3_70b_q4_k_m() -> MoEModelProfile {
+    let mb = 1024u64 * 1024;
+    let total_model_bytes = 43_520 * mb; // 42.5 GiB
+    let layers = 80;
+    MoEModelProfile {
+        model_id: "llama-3.3-70b:q4_k_m".to_string(),
+        architecture: "llama".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        total_params_b: 70.6,
+        active_params_b: 70.6,
+        total_layers: layers,
+        kv_layer_count: layers,
+        embedding_length: 8192,
+        expert_count: 0,
+        expert_used_count: 0,
+        expert_shared_count: 0,
+        encoder_block_count: 0,
+        has_mtp_tensors: false,
+        has_engram: false,
+        engram_bytes: 0,
+        engram_tensor_names: Vec::new(),
+        total_model_bytes,
+        routed_expert_bytes: 0,
+        non_expert_bytes: total_model_bytes,
+        backbone_bytes: total_model_bytes,
+        bytes_per_layer_routed: 0,
+        bytes_per_layer_non_expert: total_model_bytes / layers as u64,
+        activation_bytes_per_token: 8192 * 2,
+        engram_lookup_bytes_per_token: 0,
+    }
 }
 
 pub fn preset_deepseek_v4_1_flash_ud_iq2_xxs() -> MoEModelProfile {

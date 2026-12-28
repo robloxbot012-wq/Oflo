@@ -56,10 +56,19 @@ RunState = Literal[
     "syncing",
     "evaluating",
     "exporting",
+    "paused",
+    "recovering",
     "degraded_solo",
     "stopping",
     "completed",
     "failed",
+]
+LoopHealth = Literal[
+    "healthy",
+    "recovering",
+    "paused",
+    "circuit_open",
+    "degraded",
 ]
 
 
@@ -538,12 +547,23 @@ class TelemetrySnapshot(BaseModel):
     grad_norm: float | None = None
     learning_rate: float | None = None
     tokens_per_sec: float = Field(default=0.0, ge=0.0)
-    workload_metrics: dict[str, float | int | str] = Field(default_factory=dict)
+    workload_metrics: dict[str, float | int | str | None] = Field(default_factory=dict)
     nodes: list[NodeTelemetry] = Field(default_factory=list)
     cluster_error: str | None = None
     cluster_error_detail: DiagnosticError | None = None
     degraded_solo_reason: str | None = None
     host_pid: int | None = None
+    continuous_enabled: bool = False
+    round: int = Field(default=0, ge=0)
+    completed_rounds: int = Field(default=0, ge=0)
+    loop_health: LoopHealth = "healthy"
+    pause_reason: str | None = None
+    best_eval_loss: float | None = None
+    best_adapter_version: str | None = None
+    rollback_count: int = Field(default=0, ge=0)
+    consecutive_failures: int = Field(default=0, ge=0)
+    consecutive_rejections: int = Field(default=0, ge=0)
+    promoted_count: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _sync_error_summary(self) -> TelemetrySnapshot:
@@ -559,14 +579,16 @@ class InvalidStateTransitionError(RuntimeError):
 _LEGAL_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
     "idle": frozenset({"starting", "preflight", "stopping", "failed"}),
     "starting": frozenset({"preflight", "stopping", "failed"}),
-    "preflight": frozenset({"calibrating", "degraded_solo", "stopping", "failed"}),
-    "calibrating": frozenset({"ready", "running", "degraded_solo", "stopping", "failed"}),
-    "ready": frozenset({"running", "stopping", "failed"}),
-    "degraded_solo": frozenset({"calibrating", "ready", "running", "stopping", "failed"}),
-    "running": frozenset({"syncing", "evaluating", "exporting", "stopping", "completed", "failed"}),
-    "syncing": frozenset({"running", "evaluating", "stopping", "failed"}),
-    "evaluating": frozenset({"running", "exporting", "stopping", "completed", "failed"}),
-    "exporting": frozenset({"completed", "stopping", "failed"}),
+    "preflight": frozenset({"calibrating", "degraded_solo", "recovering", "stopping", "failed"}),
+    "calibrating": frozenset({"ready", "running", "degraded_solo", "recovering", "stopping", "failed"}),
+    "ready": frozenset({"running", "paused", "recovering", "stopping", "failed"}),
+    "degraded_solo": frozenset({"calibrating", "ready", "running", "paused", "recovering", "stopping", "failed"}),
+    "running": frozenset({"syncing", "evaluating", "exporting", "paused", "recovering", "stopping", "completed", "failed"}),
+    "syncing": frozenset({"running", "evaluating", "paused", "recovering", "stopping", "failed"}),
+    "evaluating": frozenset({"running", "exporting", "paused", "recovering", "stopping", "completed", "failed"}),
+    "exporting": frozenset({"running", "paused", "completed", "stopping", "failed"}),
+    "paused": frozenset({"running", "evaluating", "exporting", "recovering", "stopping", "completed", "failed"}),
+    "recovering": frozenset({"preflight", "calibrating", "ready", "running", "paused", "stopping", "failed"}),
     "stopping": frozenset({"completed", "failed"}),
     "completed": frozenset(),
     "failed": frozenset(),
@@ -639,6 +661,7 @@ __all__ = [
     "CollectiveBackend",
     "TrainerBackendName",
     "RunState",
+    "LoopHealth",
     "utc_now_iso",
     "DiagnosticError",
     "DeviceDescriptor",

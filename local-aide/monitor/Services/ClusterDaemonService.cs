@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -19,17 +21,24 @@ namespace LocalAideMonitor.Services;
 public sealed class ClusterDaemonService : IDisposable
 {
     public const int DefaultDaemonPort = ClusterConfigDto.DefaultCoordinatorPort;
+    private const int MaxConsecutiveCrashRestarts = 5;
+    private static readonly TimeSpan CircuitBreakerCooldown = TimeSpan.FromMinutes(5);
 
     private readonly OfloConfigStore _configStore;
     private readonly HttpClient _http;
     private readonly object _procLock = new();
     private readonly SemaphoreSlim _activateGate = new(1, 1);
+    private readonly SemaphoreSlim _startGate = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
     private Process? _daemonProcess;
     private string _activeLaunchSignature = "";
-    private bool _disposed;
+    private volatile bool _daemonReady;
+    private int _disposedFlag;
+    private bool _disposed => Volatile.Read(ref _disposedFlag) != 0;
     private volatile bool _intentionalStop;
     private int _crashRestartStreak;
     private int _crashRestartInFlight;
+    private long _circuitOpenUntilUtcTicks;
 
     public Func<string?>? RustMcpExeResolverOverride { get; set; }
     internal string? BaseUrlOverride { get; set; }
@@ -66,15 +75,27 @@ public sealed class ClusterDaemonService : IDisposable
 
     public async Task<bool> ProbeHealthAsync(CancellationToken ct = default)
     {
+        if (_disposed) return false;
         try
         {
             using var resp = await _http.GetAsync($"{BaseUrl}/oflo/cluster/status", ct);
-            return resp.IsSuccessStatusCode || (int)resp.StatusCode == 401;
+            bool healthy = resp.IsSuccessStatusCode || (int)resp.StatusCode == 401;
+            if (healthy)
+            {
+                ResetCrashCircuitBreaker();
+            }
+            return healthy;
         }
         catch
         {
             return false;
         }
+    }
+
+    private void ResetCrashCircuitBreaker()
+    {
+        Interlocked.Exchange(ref _crashRestartStreak, 0);
+        Interlocked.Exchange(ref _circuitOpenUntilUtcTicks, 0);
     }
 
     private string ResolveClusterStateDir()
@@ -169,133 +190,196 @@ public sealed class ClusterDaemonService : IDisposable
     {
         if (_disposed) return (false, "ClusterDaemonService disposed.");
 
-        cfg ??= _configStore.Load();
-        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool isServer = cluster.EffectiveIsServer();
-        DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
-            ? cluster.CoordinatorPort
-            : DefaultDaemonPort;
-        string stateDir = ResolveClusterStateDir();
-        string? bundleSource = ResolveBundleSourceDir(cfg);
-        string? daemonToken = ResolveDaemonToken(cfg, isServer);
-        string desiredSig = BuildLaunchSignature(cfg, DaemonPort, daemonToken, stateDir, bundleSource);
-
-        bool signatureChanged = false;
-        lock (_procLock)
+        CancellationTokenSource? linkedCts = null;
+        try
         {
-            if (!string.IsNullOrEmpty(_activeLaunchSignature)
-                && !string.Equals(_activeLaunchSignature, desiredSig, StringComparison.OrdinalIgnoreCase))
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (false, "ClusterDaemonService disposed.");
+        }
+
+        using (linkedCts)
+        {
+            CancellationToken effectiveCt = linkedCts.Token;
+            bool gateAcquired = false;
+            try
             {
-                signatureChanged = true;
+                await _startGate.WaitAsync(effectiveCt);
+                gateAcquired = true;
             }
-        }
-        if (signatureChanged)
-        {
-            Stop();
-        }
-
-        bool hasOwnedProcess;
-        lock (_procLock)
-        {
-            hasOwnedProcess = _daemonProcess != null && !_daemonProcess.HasExited;
-        }
-        if (!hasOwnedProcess)
-        {
-            // On cold boot, recycle any orphaned pre-update oflo-mcp cluster-daemon/worker holding DaemonPort
-            // so we never adopt a stale binary or mismatched flags from an older Oflo version.
-            TryStopOrphanedSidecarOnPort(DaemonPort);
-        }
-
-        if (!signatureChanged && await ProbeHealthAsync(ct))
-        {
-            lock (_procLock)
+            catch (OperationCanceledException)
             {
-                if (string.IsNullOrEmpty(_activeLaunchSignature))
-                    _activeLaunchSignature = desiredSig;
+                return (false, _disposed ? "ClusterDaemonService disposed." : "Cluster daemon start canceled.");
             }
-            LastError = "";
-            return (true, $"oflo-mcp cluster-daemon already listening on 127.0.0.1:{DaemonPort}.");
-        }
-
-        string? mcpExe = ResolveRustMcpExe();
-        if (string.IsNullOrWhiteSpace(mcpExe) || !File.Exists(mcpExe))
-        {
-            LastError = "oflo-mcp.exe not found; build or stage Rust binaries first.";
-            return (false, LastError);
-        }
-
-        lock (_procLock)
-        {
-            if (_daemonProcess != null)
+            catch (ObjectDisposedException)
             {
-                try
-                {
-                    if (!_daemonProcess.HasExited && string.Equals(_activeLaunchSignature, desiredSig, StringComparison.OrdinalIgnoreCase))
-                        return (true, $"Cluster daemon PID {_daemonProcess.Id} starting on :{DaemonPort}.");
-                }
-                catch { }
-                try { if (!_daemonProcess.HasExited) _daemonProcess.Kill(entireProcessTree: true); } catch { }
-                try { _daemonProcess.Dispose(); } catch { }
-                _daemonProcess = null;
-            }
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = mcpExe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                RedirectStandardOutput = false,
-                RedirectStandardError = false,
-                WorkingDirectory = Path.GetDirectoryName(mcpExe) ?? Environment.CurrentDirectory
-            };
-
-            try { Directory.CreateDirectory(stateDir); } catch { }
-            foreach (string arg in BuildDaemonArguments(cfg, DaemonPort, daemonToken, stateDir, bundleSource))
-            {
-                psi.ArgumentList.Add(arg);
+                return (false, "ClusterDaemonService disposed.");
             }
 
             try
             {
-                _intentionalStop = false;
-                _daemonProcess = Process.Start(psi);
-                if (_daemonProcess == null)
+                if (_disposed) return (false, "ClusterDaemonService disposed.");
+
+                cfg ??= _configStore.Load();
+                var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+                bool isServer = cluster.EffectiveIsServer();
+                DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
+                    ? cluster.CoordinatorPort
+                    : DefaultDaemonPort;
+                string stateDir = ResolveClusterStateDir();
+                string? bundleSource = ResolveBundleSourceDir(cfg);
+                string? daemonToken = ResolveDaemonToken(cfg, isServer);
+                string desiredSig = BuildLaunchSignature(cfg, DaemonPort, daemonToken, stateDir, bundleSource);
+
+                bool signatureChanged = false;
+                lock (_procLock)
                 {
-                    LastError = $"Failed to spawn oflo-mcp.exe {(isServer ? "cluster-daemon" : "worker")}.";
+                    if (!string.IsNullOrEmpty(_activeLaunchSignature)
+                        && !string.Equals(_activeLaunchSignature, desiredSig, StringComparison.OrdinalIgnoreCase))
+                    {
+                        signatureChanged = true;
+                    }
+                }
+                if (signatureChanged)
+                {
+                    ResetCrashCircuitBreaker();
+                    Stop();
+                }
+
+                bool hasOwnedProcess;
+                lock (_procLock)
+                {
+                    hasOwnedProcess = _daemonProcess != null && !_daemonProcess.HasExited;
+                }
+                if (!hasOwnedProcess)
+                {
+                    // On cold boot, recycle any orphaned pre-update oflo-mcp/oflo-node listener holding DaemonPort
+                    // so we never adopt a stale binary or mismatched flags from an older Oflo version.
+                    TryStopOrphanedSidecarOnPort(DaemonPort);
+                }
+
+                if (!signatureChanged && await ProbeHealthAsync(effectiveCt))
+                {
+                    lock (_procLock)
+                    {
+                        if (string.IsNullOrEmpty(_activeLaunchSignature))
+                            _activeLaunchSignature = desiredSig;
+                        _daemonReady = true;
+                    }
+                    LastError = "";
+                    return (true, $"oflo-mcp cluster-daemon already listening on 127.0.0.1:{DaemonPort}.");
+                }
+
+                string? mcpExe = ResolveRustMcpExe();
+                if (string.IsNullOrWhiteSpace(mcpExe) || !File.Exists(mcpExe))
+                {
+                    LastError = "oflo-mcp.exe not found; build or stage Rust binaries first.";
                     return (false, LastError);
                 }
-                var watchedProc = _daemonProcess;
+
+                lock (_procLock)
+                {
+                    if (_daemonProcess != null)
+                    {
+                        try
+                        {
+                            if (!_daemonProcess.HasExited
+                                && _daemonReady
+                                && string.Equals(_activeLaunchSignature, desiredSig, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return (true, $"Cluster daemon PID {_daemonProcess.Id} running on :{DaemonPort}.");
+                            }
+                        }
+                        catch { }
+                        try { if (!_daemonProcess.HasExited) _daemonProcess.Kill(entireProcessTree: true); } catch { }
+                        try { _daemonProcess.Dispose(); } catch { }
+                        _daemonProcess = null;
+                        _daemonReady = false;
+                        _activeLaunchSignature = "";
+                    }
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = mcpExe,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        RedirectStandardOutput = false,
+                        RedirectStandardError = false,
+                        WorkingDirectory = Path.GetDirectoryName(mcpExe) ?? Environment.CurrentDirectory
+                    };
+
+                    try { Directory.CreateDirectory(stateDir); } catch { }
+                    foreach (string arg in BuildDaemonArguments(cfg, DaemonPort, daemonToken, stateDir, bundleSource))
+                    {
+                        psi.ArgumentList.Add(arg);
+                    }
+
+                    try
+                    {
+                        _intentionalStop = false;
+                        _daemonReady = false;
+                        _daemonProcess = Process.Start(psi);
+                        if (_daemonProcess == null)
+                        {
+                            LastError = $"Failed to spawn oflo-mcp.exe {(isServer ? "cluster-daemon" : "worker")}.";
+                            return (false, LastError);
+                        }
+                        var watchedProc = _daemonProcess;
+                        try
+                        {
+                            watchedProc.EnableRaisingEvents = true;
+                            watchedProc.Exited += (_, _) => OnDaemonProcessExitedUnexpectedly(watchedProc);
+                        }
+                        catch { }
+                        _activeLaunchSignature = desiredSig;
+                    }
+                    catch (Exception ex)
+                    {
+                        LastError = $"Failed to spawn cluster daemon: {ex.Message}";
+                        return (false, LastError);
+                    }
+                }
+
                 try
                 {
-                    watchedProc.EnableRaisingEvents = true;
-                    watchedProc.Exited += (_, _) => OnDaemonProcessExitedUnexpectedly(watchedProc);
+                    for (int i = 0; i < 45 && !effectiveCt.IsCancellationRequested; i++)
+                    {
+                        await Task.Delay(40, effectiveCt);
+                        if (await ProbeHealthAsync(effectiveCt))
+                        {
+                            _daemonReady = true;
+                            ResetCrashCircuitBreaker();
+                            LastError = "";
+                            return (true, $"Started oflo-mcp cluster-daemon on 127.0.0.1:{DaemonPort}.");
+                        }
+                        if (!IsProcessAlive)
+                            break;
+                    }
                 }
-                catch { }
-                _activeLaunchSignature = desiredSig;
-            }
-            catch (Exception ex)
-            {
-                LastError = $"Failed to spawn cluster daemon: {ex.Message}";
+                catch (OperationCanceledException)
+                {
+                    KillAndDisposeOwnedProcess();
+                    LastError = _disposed
+                        ? "ClusterDaemonService disposed during startup."
+                        : $"Cluster daemon startup canceled on 127.0.0.1:{DaemonPort}.";
+                    return (false, LastError);
+                }
+
+                KillAndDisposeOwnedProcess();
+                LastError = $"Cluster daemon did not become ready on 127.0.0.1:{DaemonPort}.";
                 return (false, LastError);
             }
-        }
-
-        for (int i = 0; i < 45 && !ct.IsCancellationRequested; i++)
-        {
-            await Task.Delay(40, ct);
-            if (await ProbeHealthAsync(ct))
+            finally
             {
-                Interlocked.Exchange(ref _crashRestartStreak, 0);
-                LastError = "";
-                return (true, $"Started oflo-mcp cluster-daemon on 127.0.0.1:{DaemonPort}.");
+                if (gateAcquired)
+                {
+                    try { _startGate.Release(); } catch (ObjectDisposedException) { }
+                }
             }
-            if (!IsProcessAlive)
-                break;
         }
-
-        LastError = $"Cluster daemon did not become ready on 127.0.0.1:{DaemonPort}.";
-        return (false, LastError);
     }
 
     /// <summary>
@@ -359,6 +443,7 @@ public sealed class ClusterDaemonService : IDisposable
                     catch { }
                 }
 
+                ResetCrashCircuitBreaker();
                 LastError = "";
                 return (true, $"Pushed cluster config to {BaseUrl}/oflo/cluster/config.");
             }
@@ -446,71 +531,103 @@ public sealed class ClusterDaemonService : IDisposable
     public async Task<(bool Ok, string Message)> EnsureClusterActiveAsync(OfloConfig? cfg = null, CancellationToken ct = default)
     {
         if (_disposed) return (false, "ClusterDaemonService disposed.");
-        await _activateGate.WaitAsync(ct);
+        CancellationTokenSource? linkedCts = null;
         try
         {
-            cfg ??= _configStore.Load();
-            if (cfg.Role != OfloRole.Cluster && cfg.Cluster?.Enabled != true)
-                return (false, "Cluster mode is not active.");
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (false, "ClusterDaemonService disposed.");
+        }
 
-            var (started, startMsg) = await EnsureStartedAsync(cfg, ct);
-            if (!started) return (false, startMsg);
-
-            await PushLocalConfigAsync(cfg, ct).ConfigureAwait(false);
-
-            if (OfloConfigStore.IsClusterConsumerHost(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
-                return (true, $"Cluster Host daemon active (paired to {cfg.LanHost.Ip}).");
-
-            string? token = ResolveLocalControlToken();
+        using (linkedCts)
+        {
+            CancellationToken effectiveCt = linkedCts.Token;
+            bool gateAcquired = false;
             try
             {
-                using var statusReq = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/cluster/status");
-                if (!string.IsNullOrWhiteSpace(token))
-                    statusReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                using var statusResp = await _http.SendAsync(statusReq, ct);
-                if (statusResp.IsSuccessStatusCode)
+                await _activateGate.WaitAsync(effectiveCt);
+                gateAcquired = true;
+            }
+            catch (OperationCanceledException)
+            {
+                return (false, _disposed ? "ClusterDaemonService disposed." : "Cluster activation canceled.");
+            }
+            catch (ObjectDisposedException)
+            {
+                return (false, "ClusterDaemonService disposed.");
+            }
+
+            try
+            {
+                if (_disposed) return (false, "ClusterDaemonService disposed.");
+                cfg ??= _configStore.Load();
+                if (cfg.Role != OfloRole.Cluster && cfg.Cluster?.Enabled != true)
+                    return (false, "Cluster mode is not active.");
+
+                var (started, startMsg) = await EnsureStartedAsync(cfg, effectiveCt);
+                if (!started) return (false, startMsg);
+
+                await PushLocalConfigAsync(cfg, effectiveCt).ConfigureAwait(false);
+
+                if (OfloConfigStore.IsClusterConsumerHost(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                    return (true, $"Cluster Host daemon active (paired to {cfg.LanHost.Ip}).");
+
+                string? token = ResolveLocalControlToken();
+                try
                 {
-                    string statusBody = await statusResp.Content.ReadAsStringAsync(ct);
-                    using var doc = JsonDocument.Parse(statusBody);
-                    if (doc.RootElement.TryGetProperty("active", out var actEl) && actEl.ValueKind == JsonValueKind.True)
+                    using var statusReq = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/cluster/status");
+                    if (!string.IsNullOrWhiteSpace(token))
+                        statusReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    using var statusResp = await _http.SendAsync(statusReq, effectiveCt);
+                    if (statusResp.IsSuccessStatusCode)
                     {
-                        LastError = "";
-                        return (true, $"Cluster pool already active on 127.0.0.1:{DaemonPort}.");
+                        string statusBody = await statusResp.Content.ReadAsStringAsync(effectiveCt);
+                        using var doc = JsonDocument.Parse(statusBody);
+                        if (doc.RootElement.TryGetProperty("active", out var actEl) && actEl.ValueKind == JsonValueKind.True)
+                        {
+                            LastError = "";
+                            return (true, $"Cluster pool already active on 127.0.0.1:{DaemonPort}.");
+                        }
                     }
                 }
-            }
-            catch { }
+                catch { }
 
-            try
-            {
-                using var activateReq = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/oflo/cluster/start")
+                try
                 {
-                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
-                };
-                if (!string.IsNullOrWhiteSpace(token))
-                    activateReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                using var activateResp = await _http.SendAsync(activateReq, ct);
-                if (activateResp.IsSuccessStatusCode)
-                {
-                    LastError = "";
-                    return (true, $"Cluster pool auto-activated on 127.0.0.1:{DaemonPort}.");
+                    using var activateReq = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/oflo/cluster/start")
+                    {
+                        Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                    };
+                    if (!string.IsNullOrWhiteSpace(token))
+                        activateReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    using var activateResp = await _http.SendAsync(activateReq, effectiveCt);
+                    if (activateResp.IsSuccessStatusCode)
+                    {
+                        LastError = "";
+                        return (true, $"Cluster pool auto-activated on 127.0.0.1:{DaemonPort}.");
+                    }
+                    if ((int)activateResp.StatusCode == 409)
+                    {
+                        return (true, "Cluster paused while LoRA training holds the GPU.");
+                    }
+                    LastError = $"Cluster auto-activate returned HTTP {(int)activateResp.StatusCode}.";
+                    return (false, LastError);
                 }
-                if ((int)activateResp.StatusCode == 409)
+                catch (Exception ex)
                 {
-                    return (true, "Cluster paused while LoRA training holds the GPU.");
+                    LastError = $"Cluster auto-activate failed: {ex.Message}";
+                    return (false, LastError);
                 }
-                LastError = $"Cluster auto-activate returned HTTP {(int)activateResp.StatusCode}.";
-                return (false, LastError);
             }
-            catch (Exception ex)
+            finally
             {
-                LastError = $"Cluster auto-activate failed: {ex.Message}";
-                return (false, LastError);
+                if (gateAcquired)
+                {
+                    try { _activateGate.Release(); } catch (ObjectDisposedException) { }
+                }
             }
-        }
-        finally
-        {
-            _activateGate.Release();
         }
     }
 
@@ -548,54 +665,90 @@ public sealed class ClusterDaemonService : IDisposable
         }
     }
 
+    private const int AF_INET = 2;
+    private const int AF_INET6 = 23;
+    private const int TCP_TABLE_OWNER_PID_LISTENER = 3;
+    private const uint ERROR_INSUFFICIENT_BUFFER = 122;
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(
+        IntPtr pTcpTable,
+        ref int dwOutBufLen,
+        [MarshalAs(UnmanagedType.Bool)] bool sort,
+        int ipVersion,
+        int tblClass,
+        uint reserved);
+
+    private static void CollectTcpListenerPids(int ipVersion, int rowSize, int localPortOffset, int owningPidOffset, int targetPort, HashSet<int> pids)
+    {
+        int bufSize = 0;
+        uint ret = GetExtendedTcpTable(IntPtr.Zero, ref bufSize, false, ipVersion, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if (ret != ERROR_INSUFFICIENT_BUFFER || bufSize < 4)
+            return;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            IntPtr buffer = Marshal.AllocHGlobal(bufSize);
+            try
+            {
+                ret = GetExtendedTcpTable(buffer, ref bufSize, false, ipVersion, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                if (ret == ERROR_INSUFFICIENT_BUFFER)
+                    continue;
+                if (ret != 0)
+                    return;
+
+                int count = Marshal.ReadInt32(buffer, 0);
+                if (count <= 0 || 4L + (long)count * rowSize > bufSize)
+                    return;
+
+                for (int i = 0; i < count; i++)
+                {
+                    int rowOffset = 4 + i * rowSize;
+                    uint rawPort = (uint)Marshal.ReadInt32(buffer, rowOffset + localPortOffset);
+                    int localPort = (int)(((rawPort & 0xFF) << 8) | ((rawPort >> 8) & 0xFF));
+                    if (localPort != targetPort)
+                        continue;
+
+                    int pid = Marshal.ReadInt32(buffer, rowOffset + owningPidOffset);
+                    if (pid > 0 && pid != Environment.ProcessId)
+                        pids.Add(pid);
+                }
+                return;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+
     private static void TryStopOrphanedSidecarOnPort(int port)
     {
         try
         {
-            // Fast native check (<1 ms): skip PowerShell CIM scan completely if nothing is bound to the daemon port.
-            bool portBound = false;
-            try
+            // In-process iphlpapi.dll lookup (<1 ms, zero child processes): resolve the exact PID listening on `port`.
+            var listenerPids = new HashSet<int>();
+            // MIB_TCPROW_OWNER_PID: 24 bytes (dwLocalPort @ +8, dwOwningPid @ +20)
+            CollectTcpListenerPids(AF_INET, rowSize: 24, localPortOffset: 8, owningPidOffset: 20, targetPort: port, listenerPids);
+            // MIB_TCP6ROW_OWNER_PID: 56 bytes (dwLocalPort @ +20, dwOwningPid @ +52)
+            CollectTcpListenerPids(AF_INET6, rowSize: 56, localPortOffset: 20, owningPidOffset: 52, targetPort: port, listenerPids);
+
+            foreach (int pid in listenerPids)
             {
-                foreach (var ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                try
                 {
-                    if (ep.Port == port) { portBound = true; break; }
+                    using var proc = Process.GetProcessById(pid);
+                    string procName = proc.ProcessName;
+                    if (!procName.Equals("oflo-mcp", StringComparison.OrdinalIgnoreCase)
+                        && !procName.Equals("oflo-node", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (!proc.HasExited)
+                        proc.Kill(entireProcessTree: true);
                 }
+                catch { }
             }
-            catch { portBound = true; }
-
-            var nodeProcs = Process.GetProcessesByName("oflo-node");
-            foreach (var np in nodeProcs)
-            {
-                try { if (!np.HasExited) np.Kill(entireProcessTree: true); } catch { }
-                finally { try { np.Dispose(); } catch { } }
-            }
-
-            if (!portBound)
-                return;
-
-            var mcpProcs = Process.GetProcessesByName("oflo-mcp");
-            bool hasMcp = mcpProcs.Length > 0;
-            foreach (var mp in mcpProcs) { try { mp.Dispose(); } catch { } }
-
-            if (!hasMcp)
-                return;
-
-            // Only invoke PowerShell CIM inspection if the daemon port is actually bound and an oflo-mcp process exists.
-            var psi = new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            psi.ArgumentList.Add("-NoProfile");
-            psi.ArgumentList.Add("-Command");
-            psi.ArgumentList.Add(
-                $"Get-CimInstance Win32_Process -Filter \"Name='oflo-mcp.exe'\" -ErrorAction SilentlyContinue | " +
-                $"Where-Object {{ $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b' }} | " +
-                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }");
-            using var p = Process.Start(psi);
-            p?.WaitForExit(1500);
         }
         catch { }
     }
@@ -606,26 +759,62 @@ public sealed class ClusterDaemonService : IDisposable
         lock (_procLock)
         {
             if (!ReferenceEquals(_daemonProcess, exitedProc)) return;
+            _daemonReady = false;
         }
         if (Interlocked.CompareExchange(ref _crashRestartInFlight, 1, 0) != 0) return;
 
-        int streak = Interlocked.Increment(ref _crashRestartStreak);
-        int delayMs = streak switch
+        DateTime nowUtc = DateTime.UtcNow;
+        long openUntilTicks = Interlocked.Read(ref _circuitOpenUntilUtcTicks);
+        if (openUntilTicks > nowUtc.Ticks)
         {
-            1 => 800,
-            2 => 2000,
-            3 => 5000,
-            _ => 10000
-        };
-        LastError = $"Cluster daemon exited unexpectedly; auto-restarting in {delayMs}ms (attempt #{streak}).";
+            TimeSpan remaining = new DateTime(openUntilTicks, DateTimeKind.Utc) - nowUtc;
+            LastError = $"Cluster daemon auto-restart circuit breaker open ({(int)Math.Ceiling(remaining.TotalSeconds)}s remaining).";
+            Interlocked.Exchange(ref _crashRestartInFlight, 0);
+            return;
+        }
+        if (openUntilTicks != 0)
+        {
+            Interlocked.Exchange(ref _circuitOpenUntilUtcTicks, 0);
+            Interlocked.Exchange(ref _crashRestartStreak, 0);
+        }
+
+        int streak = Interlocked.Increment(ref _crashRestartStreak);
+        if (streak > MaxConsecutiveCrashRestarts)
+        {
+            DateTime openUntil = nowUtc + CircuitBreakerCooldown;
+            Interlocked.Exchange(ref _circuitOpenUntilUtcTicks, openUntil.Ticks);
+            LastError = $"Cluster daemon crashed {MaxConsecutiveCrashRestarts} times consecutively; circuit breaker open for 5 minutes until {openUntil:HH:mm:ss} UTC.";
+            Interlocked.Exchange(ref _crashRestartInFlight, 0);
+            return;
+        }
+
+        // Exponential jittered backoff: 1s -> 2s -> 4s -> 8s -> 16s (+0..20% jitter).
+        int baseDelayMs = 1000 << (streak - 1);
+        int jitterMs = Random.Shared.Next(0, Math.Max(1, baseDelayMs / 5));
+        int delayMs = baseDelayMs + jitterMs;
+
+        LastError = $"Cluster daemon exited unexpectedly; auto-restarting in {delayMs}ms (attempt {streak}/{MaxConsecutiveCrashRestarts}).";
+        CancellationToken disposeToken;
+        try
+        {
+            disposeToken = _disposeCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _crashRestartInFlight, 0);
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delayMs).ConfigureAwait(false);
+                await Task.Delay(delayMs, disposeToken).ConfigureAwait(false);
                 if (_disposed || _intentionalStop) return;
-                await EnsureClusterActiveAsync(_configStore.Load()).ConfigureAwait(false);
+                await EnsureClusterActiveAsync(_configStore.Load(), disposeToken).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
             catch { }
             finally
             {
@@ -634,15 +823,15 @@ public sealed class ClusterDaemonService : IDisposable
         });
     }
 
-    public void Stop()
+    private void KillAndDisposeOwnedProcess()
     {
-        _intentionalStop = true;
         Process? proc;
         lock (_procLock)
         {
             proc = _daemonProcess;
             _daemonProcess = null;
             _activeLaunchSignature = "";
+            _daemonReady = false;
         }
         if (proc == null) return;
         try
@@ -654,12 +843,20 @@ public sealed class ClusterDaemonService : IDisposable
         try { proc.Dispose(); } catch { }
     }
 
+    public void Stop()
+    {
+        _intentionalStop = true;
+        KillAndDisposeOwnedProcess();
+    }
+
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
+        try { _disposeCts.Cancel(); } catch { }
         Stop();
-        _activateGate.Dispose();
-        _http.Dispose();
+        try { _activateGate.Dispose(); } catch { }
+        try { _startGate.Dispose(); } catch { }
+        try { _http.Dispose(); } catch { }
+        try { _disposeCts.Dispose(); } catch { }
     }
 }

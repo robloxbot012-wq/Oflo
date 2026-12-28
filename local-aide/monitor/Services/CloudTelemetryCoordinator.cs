@@ -16,6 +16,7 @@ public sealed class CloudTelemetryCoordinator : IDisposable
     private readonly IReadOnlyList<IUsageCollector> _collectors;
     private readonly OfloConfigStore _ofloConfigStore;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private CancellationTokenSource? _cts;
     private CloudDashboardSnapshot _latest = CloudDashboardSnapshot.Empty;
 
@@ -57,73 +58,99 @@ public sealed class CloudTelemetryCoordinator : IDisposable
 
     public void Start()
     {
-        if (_cts != null) return;
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        CancellationToken ct;
+        lock (_gate)
+        {
+            if (_cts != null) return;
+            _cts = new CancellationTokenSource();
+            ct = _cts.Token;
+        }
+
         _ = Task.Run(async () =>
         {
-            await RefreshAsync(ct);
-            int intervalSec = Math.Max(15, _settingsStore.LoadSettings().CloudRefreshIntervalSeconds);
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSec));
-            while (await timer.WaitForNextTickAsync(ct))
+            try
             {
                 await RefreshAsync(ct);
+                int intervalSec = Math.Max(15, _settingsStore.LoadSettings().CloudRefreshIntervalSeconds);
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSec));
+                while (await timer.WaitForNextTickAsync(ct))
+                {
+                    await RefreshAsync(ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"[CloudTelemetryCoordinator] Background refresh loop terminated unexpectedly: {ex}");
             }
         }, ct);
     }
 
     public async Task<CloudDashboardSnapshot> RefreshAsync(CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
-        var settings = _settingsStore.LoadSettings();
-        var allRecords = new List<UsageRecord>(512);
-        var allWarnings = new List<string>();
-
-        var optedOut = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await _refreshGate.WaitAsync(ct);
         try
         {
-            var cfg = _ofloConfigStore.Load();
-            foreach (var h in cfg.OptedOutHarnesses ?? new List<string>())
-            {
-                if (!string.IsNullOrWhiteSpace(h))
-                    optedOut.Add(h.Trim().ToLowerInvariant());
-            }
-        }
-        catch { }
+            var sw = Stopwatch.StartNew();
+            var settings = _settingsStore.LoadSettings();
+            var allRecords = new List<UsageRecord>(512);
+            var allWarnings = new List<string>();
 
-        foreach (var collector in _collectors)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (collector is AntigravityCollector && optedOut.Contains("antigravity"))
-                continue;
-            if (collector is GeminiCliCollector && optedOut.Contains("gemini-cli"))
-                continue;
+            var optedOut = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                var res = await collector.CollectAsync(settings, _cache, ct);
-                allRecords.AddRange(res.Records);
-                allWarnings.AddRange(res.Warnings);
+                var cfg = _ofloConfigStore.Load();
+                foreach (var h in cfg.OptedOutHarnesses ?? new List<string>())
+                {
+                    if (!string.IsNullOrWhiteSpace(h))
+                        optedOut.Add(h.Trim().ToLowerInvariant());
+                }
             }
-            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                allWarnings.Add($"{collector.Name}: {ex.Message}");
+                Trace.WriteLine($"[CloudTelemetryCoordinator] Failed to load opted-out harnesses: {ex.Message}");
             }
+
+            foreach (var collector in _collectors)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (collector is AntigravityCollector && optedOut.Contains("antigravity"))
+                    continue;
+                if (collector is GeminiCliCollector && optedOut.Contains("gemini-cli"))
+                    continue;
+                try
+                {
+                    var res = await collector.CollectAsync(settings, _cache, ct);
+                    allRecords.AddRange(res.Records);
+                    allWarnings.AddRange(res.Warnings);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    allWarnings.Add($"{collector.Name}: {ex.Message}");
+                }
+            }
+
+            _cache.Save();
+            sw.Stop();
+
+            var snapshot = UsageAggregator.Aggregate(
+                allRecords,
+                settings,
+                DateTimeOffset.UtcNow,
+                allWarnings,
+                sw.ElapsedMilliseconds);
+
+            lock (_gate) _latest = snapshot;
+            SnapshotUpdated?.Invoke(snapshot);
+            return snapshot;
         }
-
-        _cache.Save();
-        sw.Stop();
-
-        var snapshot = UsageAggregator.Aggregate(
-            allRecords,
-            settings,
-            DateTimeOffset.UtcNow,
-            allWarnings,
-            sw.ElapsedMilliseconds);
-
-        lock (_gate) _latest = snapshot;
-        SnapshotUpdated?.Invoke(snapshot);
-        return snapshot;
+        finally
+        {
+            _refreshGate.Release();
+        }
     }
 
     public void ClearCache()
@@ -138,7 +165,13 @@ public sealed class CloudTelemetryCoordinator : IDisposable
 
     public void Dispose()
     {
-        _cts?.Cancel();
-        _cts?.Dispose();
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            cts = _cts;
+            _cts = null;
+        }
+        cts?.Cancel();
+        cts?.Dispose();
     }
 }

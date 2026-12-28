@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -511,18 +512,46 @@ public sealed class LanPairingManager
         return record;
     }
 
+    private static bool IsValidPairedClientsJson(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        try
+        {
+            return JsonSerializer.Deserialize<List<PairedClientRecord>>(raw, JsonOpts) != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private List<PairedClientRecord> LoadPairedClientsFromDisk()
     {
         try
         {
-            if (File.Exists(_pairedClientsPath))
+            if (AtomicFileStore.TryReadTextWithRecovery(
+                    _pairedClientsPath,
+                    IsValidPairedClientsJson,
+                    out string? raw,
+                    out bool recoveredFromBackup,
+                    out string? err)
+                && !string.IsNullOrWhiteSpace(raw))
             {
-                string raw = File.ReadAllText(_pairedClientsPath, Encoding.UTF8).TrimStart('\uFEFF');
+                if (recoveredFromBackup)
+                    Trace.WriteLine($"[LanPairingManager] Recovered paired-clients.json from .bak ({_pairedClientsPath}).");
+
                 var parsed = JsonSerializer.Deserialize<List<PairedClientRecord>>(raw, JsonOpts);
                 if (parsed != null) return parsed;
             }
+            else if (!string.IsNullOrWhiteSpace(err))
+            {
+                Trace.WriteLine($"[LanPairingManager] LoadPairedClients failed ({_pairedClientsPath}): {err}");
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LanPairingManager] LoadPairedClients unexpected error: {ex.GetType().Name}: {ex.Message}");
+        }
         return new List<PairedClientRecord>();
     }
 
@@ -530,12 +559,13 @@ public sealed class LanPairingManager
     {
         try
         {
-            Directory.CreateDirectory(_configStore.StateDir);
-            string tmp = _pairedClientsPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_pairedClients, JsonOpts), new UTF8Encoding(false));
-            File.Move(tmp, _pairedClientsPath, overwrite: true);
+            string json = JsonSerializer.Serialize(_pairedClients, JsonOpts);
+            AtomicFileStore.WriteTextAtomic(_pairedClientsPath, json, IsValidPairedClientsJson);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LanPairingManager] SavePairedClients failed ({_pairedClientsPath}): {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private static bool FixedTimeStringEquals(string a, string b)

@@ -88,14 +88,15 @@ pub fn parse_http_range(header_val: &str, total_len: u64) -> Result<(u64, u64), 
 }
 
 pub fn streaming_file_sha256(path: &Path) -> io::Result<(String, u64)> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, f);
+    let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 { break; }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
         hasher.update(&buf[..n]);
         total += n as u64;
     }
@@ -138,12 +139,16 @@ pub async fn stream_file_response(
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": e.to_string() }))).into_response();
         }
     }
+    const RESPONSE_CHUNK_BYTES: usize = 256 * 1024;
     let body_stream = stream::unfold((file, content_len), |(mut f, rem)| async move {
-        if rem == 0 { return None; }
-        let mut buf = vec![0u8; (rem as usize).min(STREAM_CHUNK_BYTES)];
-        match f.read(&mut buf).await {
+        if rem == 0 {
+            return None;
+        }
+        let to_read = (rem as usize).min(RESPONSE_CHUNK_BYTES);
+        let mut buf = Vec::with_capacity(to_read);
+        match (&mut f).take(to_read as u64).read_buf(&mut buf).await {
             Ok(0) => None,
-            Ok(n) => { buf.truncate(n); Some((Ok::<Vec<u8>, io::Error>(buf), (f, rem - n as u64))) }
+            Ok(n) => Some((Ok::<Vec<u8>, io::Error>(buf), (f, rem - n as u64))),
             Err(e) => Some((Err(e), (f, 0))),
         }
     });
@@ -719,7 +724,10 @@ pub fn extract_ustar_archive(archive_path: &Path, dest_dir: &Path) -> io::Result
         }
         let target = dest_dir.join(rel_name.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-        let mut out = BufWriter::with_capacity(STREAM_CHUNK_BYTES, File::create(&target)?);
+        let mut out = BufWriter::with_capacity(
+            file_size.min(64 * 1024) as usize,
+            File::create(&target)?,
+        );
         let mut remaining = file_size;
         while remaining > 0 {
             let chunk = remaining.min(buf.len() as u64) as usize;
@@ -810,18 +818,32 @@ impl ModelCacheManager {
 
     pub fn enforce_lru_cap(&self, pinned_digest: Option<&str>) -> io::Result<Vec<String>> {
         let mut evicted = Vec::new();
-        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let total: u64 = idx.entries.values().map(|e| e.total_bytes).sum();
-            if total <= self.cap_bytes { break; }
-            let victim = idx.entries.values()
-                .filter(|e| Some(e.digest.as_str()) != pinned_digest)
-                .min_by_key(|e| (e.last_accessed_utc, e.digest.clone()))
-                .map(|e| (e.digest.clone(), e.local_dir.clone()));
-            let Some((v_digest, v_dir)) = victim else { break; };
-            idx.entries.remove(&v_digest);
-            if v_dir.exists() { let _ = fs::remove_dir_all(&v_dir); }
-            evicted.push(v_digest);
+        let mut dirs_to_remove = Vec::new();
+        {
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let total: u64 = idx.entries.values().map(|e| e.total_bytes).sum();
+                if total <= self.cap_bytes {
+                    break;
+                }
+                let victim = idx
+                    .entries
+                    .values()
+                    .filter(|e| Some(e.digest.as_str()) != pinned_digest)
+                    .min_by_key(|e| (e.last_accessed_utc, e.digest.clone()))
+                    .map(|e| (e.digest.clone(), e.local_dir.clone()));
+                let Some((v_digest, v_dir)) = victim else {
+                    break;
+                };
+                idx.entries.remove(&v_digest);
+                evicted.push(v_digest);
+                dirs_to_remove.push(v_dir);
+            }
+        }
+        for v_dir in dirs_to_remove {
+            if v_dir.exists() {
+                let _ = fs::remove_dir_all(&v_dir);
+            }
         }
         Ok(evicted)
     }
@@ -904,8 +926,11 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
     expected_sha256: &str, expected_total_bytes: u64, mut on_progress: F,
 ) -> Result<u64, String> {
     if dest_path.is_file() {
-        let matches = streaming_file_sha256(dest_path)
+        let dest_for_hash = dest_path.to_path_buf();
+        let matches = tokio::task::spawn_blocking(move || streaming_file_sha256(&dest_for_hash))
+            .await
             .ok()
+            .and_then(Result::ok)
             .is_some_and(|(sha, len)| {
                 sha.eq_ignore_ascii_case(expected_sha256)
                     && (expected_total_bytes == 0 || len == expected_total_bytes)
@@ -927,9 +952,15 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
 
     let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let mut resume_offset = if existing_len > 0 && expected_total_bytes > 0 && existing_len == expected_total_bytes {
-        let already_complete = streaming_file_sha256(&part_path)
-            .ok()
-            .is_some_and(|(sha, len)| sha.eq_ignore_ascii_case(expected_sha256) && len == expected_total_bytes);
+        let part_for_hash = part_path.clone();
+        let already_complete =
+            tokio::task::spawn_blocking(move || streaming_file_sha256(&part_for_hash))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|(sha, len)| {
+                    sha.eq_ignore_ascii_case(expected_sha256) && len == expected_total_bytes
+                });
         if already_complete {
             if dest_path.exists() { let _ = fs::remove_file(dest_path); }
             fs::rename(&part_path, dest_path).map_err(|e| e.to_string())?;
@@ -993,7 +1024,11 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
     let (actual_sha, actual_len) = if let Some(h) = inline_hasher {
         (hex::encode(h.finalize()), written)
     } else {
-        streaming_file_sha256(&part_path).map_err(|e| e.to_string())?
+        let part_for_hash = part_path.clone();
+        tokio::task::spawn_blocking(move || streaming_file_sha256(&part_for_hash))
+            .await
+            .map_err(|e| format!("SHA-256 blocking task failed: {e}"))?
+            .map_err(|e| e.to_string())?
     };
     if !actual_sha.eq_ignore_ascii_case(expected_sha256)
         || (expected_total_bytes > 0 && actual_len != expected_total_bytes)

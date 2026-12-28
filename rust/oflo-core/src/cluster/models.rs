@@ -294,6 +294,26 @@ fn default_telemetry_port() -> u16 {
     crate::cluster::container_train::DEFAULT_TELEMETRY_PORT
 }
 
+fn default_steps_per_round() -> u32 {
+    20
+}
+
+fn default_max_consecutive_restarts() -> u32 {
+    5
+}
+
+fn default_restart_backoff_base_ms() -> u64 {
+    2000
+}
+
+fn default_restart_backoff_max_ms() -> u64 {
+    30000
+}
+
+fn default_rollback_eval_tolerance() -> f64 {
+    0.05
+}
+
 /// Multi-GPU / Multi-PC cluster training configuration mirrored 1-to-1 in C# and Python.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -322,6 +342,20 @@ pub struct ClusterTrainingConfig {
     pub outer_momentum: f64,
     #[serde(default = "default_true")]
     pub include_contributing_host: bool,
+    #[serde(default = "default_true")]
+    pub continuous: bool,
+    #[serde(default = "default_steps_per_round")]
+    pub steps_per_round: u32,
+    #[serde(default)]
+    pub max_rounds: u32,
+    #[serde(default = "default_max_consecutive_restarts")]
+    pub max_consecutive_restarts: u32,
+    #[serde(default = "default_restart_backoff_base_ms")]
+    pub restart_backoff_base_ms: u64,
+    #[serde(default = "default_restart_backoff_max_ms")]
+    pub restart_backoff_max_ms: u64,
+    #[serde(default = "default_rollback_eval_tolerance")]
+    pub rollback_eval_tolerance: f64,
 }
 
 impl Default for ClusterTrainingConfig {
@@ -339,6 +373,13 @@ impl Default for ClusterTrainingConfig {
             outer_lr: default_outer_lr(),
             outer_momentum: default_outer_momentum(),
             include_contributing_host: true,
+            continuous: true,
+            steps_per_round: default_steps_per_round(),
+            max_rounds: 0,
+            max_consecutive_restarts: default_max_consecutive_restarts(),
+            restart_backoff_base_ms: default_restart_backoff_base_ms(),
+            restart_backoff_max_ms: default_restart_backoff_max_ms(),
+            rollback_eval_tolerance: default_rollback_eval_tolerance(),
         }
     }
 }
@@ -493,6 +534,28 @@ pub struct ClusterTrainingStatusSnapshot {
     pub auto_rerouted_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_coordinator_endpoints: Vec<BoundListenerMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_eval_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_adapter_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_failures: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_rejections: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
 }
 
 impl Default for ClusterTrainingStatusSnapshot {
@@ -540,6 +603,17 @@ impl Default for ClusterTrainingStatusSnapshot {
             monotonic_speedup_pct: None,
             auto_rerouted_reason: None,
             bound_coordinator_endpoints: Vec::new(),
+            continuous_enabled: None,
+            round: None,
+            completed_rounds: None,
+            loop_health: None,
+            pause_reason: None,
+            best_eval_loss: None,
+            best_adapter_version: None,
+            rollback_count: None,
+            consecutive_failures: None,
+            consecutive_rejections: None,
+            restart_count: None,
         }
     }
 }
@@ -579,6 +653,20 @@ pub struct ClusterTrainingPlanRequest {
     pub reward_plugin: Option<String>,
     #[serde(default)]
     pub nodes: Option<Vec<NodeHardwareProfile>>,
+    #[serde(default)]
+    pub continuous: Option<bool>,
+    #[serde(default)]
+    pub steps_per_round: Option<u32>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    #[serde(default)]
+    pub max_consecutive_restarts: Option<u32>,
+    #[serde(default)]
+    pub restart_backoff_base_ms: Option<u64>,
+    #[serde(default)]
+    pub restart_backoff_max_ms: Option<u64>,
+    #[serde(default)]
+    pub rollback_eval_tolerance: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -632,6 +720,20 @@ pub struct ClusterTrainingPlan {
     pub tensor_port: u16,
     #[serde(default = "default_telemetry_port")]
     pub telemetry_port: u16,
+    #[serde(default = "default_true")]
+    pub continuous: bool,
+    #[serde(default = "default_steps_per_round")]
+    pub steps_per_round: u32,
+    #[serde(default)]
+    pub max_rounds: u32,
+    #[serde(default = "default_max_consecutive_restarts")]
+    pub max_consecutive_restarts: u32,
+    #[serde(default = "default_restart_backoff_base_ms")]
+    pub restart_backoff_base_ms: u64,
+    #[serde(default = "default_restart_backoff_max_ms")]
+    pub restart_backoff_max_ms: u64,
+    #[serde(default = "default_rollback_eval_tolerance")]
+    pub rollback_eval_tolerance: f64,
 }
 
 impl Default for ClusterTrainingPlan {
@@ -661,6 +763,13 @@ impl Default for ClusterTrainingPlan {
             control_port: default_control_port(),
             tensor_port: default_tensor_port(),
             telemetry_port: default_telemetry_port(),
+            continuous: true,
+            steps_per_round: default_steps_per_round(),
+            max_rounds: 0,
+            max_consecutive_restarts: default_max_consecutive_restarts(),
+            restart_backoff_base_ms: default_restart_backoff_base_ms(),
+            restart_backoff_max_ms: default_restart_backoff_max_ms(),
+            rollback_eval_tolerance: default_rollback_eval_tolerance(),
         }
     }
 }
@@ -1971,6 +2080,8 @@ mod tests {
             gpu_layers: 99,
             coordinator_ip: "192.168.137.1".into(),
             kv_cache_type: "q8_0".into(),
+            engine_kind: crate::models::EngineKind::LlamaServer,
+            tier: crate::army::ModelTier::Auto,
         };
         let slot_json = serde_json::to_string(&slot).unwrap();
         assert!(slot_json.contains("\"kind\":\"slotWorker\""));
@@ -2032,6 +2143,12 @@ mod tests {
                 weight: 1.5,
                 auth_token: String::new(),
                 link_class: WireLinkClass::EthernetDirect,
+                engine_kind: crate::models::EngineKind::LlamaServer,
+                model_id: String::new(),
+                tier: crate::army::ModelTier::Auto,
+                mgpu_device_count: 1,
+                kv_occupancy_pct: 0.0,
+                vram_free_mb: None,
             },
             workers: vec![RouterBackendEntry {
                 node_id: "host-1".into(),
@@ -2040,6 +2157,12 @@ mod tests {
                 weight: 1.0,
                 auth_token: "tok".into(),
                 link_class: WireLinkClass::EthernetDirect,
+                engine_kind: crate::models::EngineKind::LlamaServer,
+                model_id: String::new(),
+                tier: crate::army::ModelTier::Auto,
+                mgpu_device_count: 1,
+                kv_occupancy_pct: 0.0,
+                vram_free_mb: None,
             }],
         };
         let rp_json = serde_json::to_string(&router_push).unwrap();
@@ -2439,6 +2562,10 @@ pub enum WorkUnitSpec {
         coordinator_ip: String,
         #[serde(default = "default_work_unit_kv_cache_type")]
         kv_cache_type: String,
+        #[serde(default)]
+        engine_kind: crate::models::EngineKind,
+        #[serde(default)]
+        tier: crate::army::ModelTier,
     },
     DraftHelper {
         target_model_digest: String,
@@ -2540,12 +2667,16 @@ pub enum WorkUnitSpec {
     ContainerTrainWorker {
         run_id: String,
         coordinator_host: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        coordinator_backup_hosts: Vec<String>,
         #[serde(default = "default_control_port")]
         control_port: u16,
         #[serde(default = "default_tensor_port")]
         tensor_port: u16,
         #[serde(default)]
         expected_nodes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
         #[serde(default = "default_train_method")]
         workload: String,
         #[serde(default = "default_trainer_backend")]
@@ -2562,6 +2693,22 @@ pub enum WorkUnitSpec {
         advertise_ip: Option<String>,
         #[serde(default = "default_true")]
         drain_inference_before_launch: bool,
+        #[serde(default)]
+        continuous: bool,
+        #[serde(default = "default_steps_per_round")]
+        steps_per_round: u32,
+        #[serde(default)]
+        max_rounds: u32,
+        #[serde(default = "default_max_consecutive_restarts")]
+        max_consecutive_restarts: u32,
+        #[serde(default = "default_restart_backoff_base_ms")]
+        restart_backoff_base_ms: u64,
+        #[serde(default = "default_restart_backoff_max_ms")]
+        restart_backoff_max_ms: u64,
+        #[serde(default = "default_rollback_eval_tolerance")]
+        rollback_eval_tolerance: f64,
+        #[serde(default)]
+        restart_epoch: u32,
     },
 }
 
@@ -2890,6 +3037,10 @@ pub struct ClusterConfigPatchRequest {
     #[serde(default)]
     pub draft_model_path: Option<String>,
     #[serde(default)]
+    pub training_enabled: Option<bool>,
+    #[serde(default)]
+    pub sync_every_steps: Option<u32>,
+    #[serde(default)]
     pub container_engine: Option<bool>,
     #[serde(default)]
     pub trainer_backend: Option<String>,
@@ -2899,6 +3050,20 @@ pub struct ClusterConfigPatchRequest {
     pub allow_degraded_solo: Option<bool>,
     #[serde(default)]
     pub parallelism_mode: Option<String>,
+    #[serde(default)]
+    pub continuous: Option<bool>,
+    #[serde(default)]
+    pub steps_per_round: Option<u32>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    #[serde(default)]
+    pub max_consecutive_restarts: Option<u32>,
+    #[serde(default)]
+    pub restart_backoff_base_ms: Option<u64>,
+    #[serde(default)]
+    pub restart_backoff_max_ms: Option<u64>,
+    #[serde(default)]
+    pub rollback_eval_tolerance: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2924,6 +3089,22 @@ pub struct RouterBackendEntry {
     pub weight: f64,
     pub auth_token: String,
     pub link_class: WireLinkClass,
+    #[serde(default)]
+    pub engine_kind: crate::models::EngineKind,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub tier: crate::army::ModelTier,
+    #[serde(default = "default_one_u32")]
+    pub mgpu_device_count: u32,
+    #[serde(default)]
+    pub kv_occupancy_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_free_mb: Option<u64>,
+}
+
+fn default_one_u32() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -242,6 +242,8 @@ foreach ($targetExe in $deployTargets) {
 
 if ($stagedTrainingCluster) {
     [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir $DistTrainingCluster)
+    $localAideTc = Join-Path $env:USERPROFILE 'local-aide\training-cluster'
+    [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir $localAideTc)
 }
 
 if (-not $SkipStartupRegistration) {

@@ -1,8 +1,53 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace LocalAideMonitor.Models;
+
+/// <summary>
+/// Tolerates JSON <c>null</c> (e.g. from Rust <c>Option&lt;f64&gt;</c> serialized as <c>null</c>)
+/// by deserializing to <c>0.0</c> without throwing <see cref="JsonException"/>.
+/// </summary>
+internal sealed class NullSafeDoubleConverter : JsonConverter<double>
+{
+    public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return 0.0;
+        if (reader.TokenType == JsonTokenType.Number) return reader.TryGetDouble(out var d) ? d : 0.0;
+        if (reader.TokenType == JsonTokenType.String && double.TryParse(reader.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return 0.0;
+    }
+
+    public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        => writer.WriteNumberValue(double.IsFinite(value) ? value : 0.0);
+}
+
+/// <summary>
+/// Tolerates JSON <c>null</c> (e.g. from Rust <c>Option&lt;i32&gt;</c> serialized as <c>null</c>)
+/// by deserializing to <c>0</c> without throwing <see cref="JsonException"/>.
+/// </summary>
+internal sealed class NullSafeInt32Converter : JsonConverter<int>
+{
+    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return 0;
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (reader.TryGetInt32(out var iv)) return iv;
+            if (reader.TryGetDouble(out var dv) && double.IsFinite(dv)) return (int)Math.Round(dv);
+            return 0;
+        }
+        if (reader.TokenType == JsonTokenType.String && int.TryParse(reader.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return 0;
+    }
+
+    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options)
+        => writer.WriteNumberValue(value);
+}
 
 public enum ServerModePhase
 {
@@ -46,29 +91,29 @@ public enum ServerModeActionKind
 
 public sealed class ServerModeSummary
 {
-    [JsonPropertyName("ramFreedMb")] public double RamFreedMb { get; set; }
-    [JsonPropertyName("ramReclaimedMb")] public double RamReclaimedMb { get; set; }
-    [JsonPropertyName("beforeRamUsedMb")] public double BeforeRamUsedMb { get; set; }
-    [JsonPropertyName("afterRamUsedMb")] public double AfterRamUsedMb { get; set; }
-    [JsonPropertyName("cpuDeltaPct")] public double CpuDeltaPct { get; set; }
-    [JsonPropertyName("gpuVramFreedMb")] public double GpuVramFreedMb { get; set; }
-    [JsonPropertyName("processesTrimmedCount")] public int ProcessesTrimmedCount { get; set; }
-    [JsonPropertyName("servicesSuspendedCount")] public int ServicesSuspendedCount { get; set; }
+    [JsonPropertyName("ramFreedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double RamFreedMb { get; set; }
+    [JsonPropertyName("ramReclaimedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double RamReclaimedMb { get; set; }
+    [JsonPropertyName("beforeRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double BeforeRamUsedMb { get; set; }
+    [JsonPropertyName("afterRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double AfterRamUsedMb { get; set; }
+    [JsonPropertyName("cpuDeltaPct"), JsonConverter(typeof(NullSafeDoubleConverter))] public double CpuDeltaPct { get; set; }
+    [JsonPropertyName("gpuVramFreedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double GpuVramFreedMb { get; set; }
+    [JsonPropertyName("processesTrimmedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ProcessesTrimmedCount { get; set; }
+    [JsonPropertyName("servicesSuspendedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ServicesSuspendedCount { get; set; }
     [JsonPropertyName("activePowerPlan")] public string ActivePowerPlan { get; set; } = "";
-    [JsonPropertyName("servicesModified")] public int ServicesModified { get; set; }
-    [JsonPropertyName("tasksDisabled")] public int TasksDisabled { get; set; }
-    [JsonPropertyName("defenderExclusionsAdded")] public int DefenderExclusionsAdded { get; set; }
+    [JsonPropertyName("servicesModified"), JsonConverter(typeof(NullSafeInt32Converter))] public int ServicesModified { get; set; }
+    [JsonPropertyName("tasksDisabled"), JsonConverter(typeof(NullSafeInt32Converter))] public int TasksDisabled { get; set; }
+    [JsonPropertyName("defenderExclusionsAdded"), JsonConverter(typeof(NullSafeInt32Converter))] public int DefenderExclusionsAdded { get; set; }
 }
 
 public sealed class ServerModeMetricsSnapshot
 {
-    [JsonPropertyName("beforeRamUsedMb")] public double BeforeRamUsedMb { get; set; }
-    [JsonPropertyName("afterRamUsedMb")] public double AfterRamUsedMb { get; set; }
-    [JsonPropertyName("ramReclaimedMb")] public double RamReclaimedMb { get; set; }
-    [JsonPropertyName("cpuDeltaPct")] public double CpuDeltaPct { get; set; }
-    [JsonPropertyName("gpuVramFreedMb")] public double GpuVramFreedMb { get; set; }
-    [JsonPropertyName("processesTrimmedCount")] public int ProcessesTrimmedCount { get; set; }
-    [JsonPropertyName("servicesSuspendedCount")] public int ServicesSuspendedCount { get; set; }
+    [JsonPropertyName("beforeRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double BeforeRamUsedMb { get; set; }
+    [JsonPropertyName("afterRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double AfterRamUsedMb { get; set; }
+    [JsonPropertyName("ramReclaimedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double RamReclaimedMb { get; set; }
+    [JsonPropertyName("cpuDeltaPct"), JsonConverter(typeof(NullSafeDoubleConverter))] public double CpuDeltaPct { get; set; }
+    [JsonPropertyName("gpuVramFreedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double GpuVramFreedMb { get; set; }
+    [JsonPropertyName("processesTrimmedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ProcessesTrimmedCount { get; set; }
+    [JsonPropertyName("servicesSuspendedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ServicesSuspendedCount { get; set; }
     [JsonPropertyName("activePowerPlan")] public string ActivePowerPlan { get; set; } = "";
 }
 
@@ -93,13 +138,13 @@ public sealed class ServerModeSnapshot
     [JsonPropertyName("metrics")] public ServerModeMetricsSnapshot? Metrics { get; set; }
 
     // V2 flat metrics promoted from either metrics/summary/root for direct binding
-    [JsonPropertyName("ramReclaimedMb")] public double RamReclaimedMb { get; set; }
-    [JsonPropertyName("beforeRamUsedMb")] public double BeforeRamUsedMb { get; set; }
-    [JsonPropertyName("afterRamUsedMb")] public double AfterRamUsedMb { get; set; }
-    [JsonPropertyName("cpuDeltaPct")] public double CpuDeltaPct { get; set; }
-    [JsonPropertyName("gpuVramFreedMb")] public double GpuVramFreedMb { get; set; }
-    [JsonPropertyName("processesTrimmedCount")] public int ProcessesTrimmedCount { get; set; }
-    [JsonPropertyName("servicesSuspendedCount")] public int ServicesSuspendedCount { get; set; }
+    [JsonPropertyName("ramReclaimedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double RamReclaimedMb { get; set; }
+    [JsonPropertyName("beforeRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double BeforeRamUsedMb { get; set; }
+    [JsonPropertyName("afterRamUsedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double AfterRamUsedMb { get; set; }
+    [JsonPropertyName("cpuDeltaPct"), JsonConverter(typeof(NullSafeDoubleConverter))] public double CpuDeltaPct { get; set; }
+    [JsonPropertyName("gpuVramFreedMb"), JsonConverter(typeof(NullSafeDoubleConverter))] public double GpuVramFreedMb { get; set; }
+    [JsonPropertyName("processesTrimmedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ProcessesTrimmedCount { get; set; }
+    [JsonPropertyName("servicesSuspendedCount"), JsonConverter(typeof(NullSafeInt32Converter))] public int ServicesSuspendedCount { get; set; }
     [JsonPropertyName("activePowerPlan")] public string ActivePowerPlan { get; set; } = "";
 
     // V2.1 3-mode live hardware & safety telemetry

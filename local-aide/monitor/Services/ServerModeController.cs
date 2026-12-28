@@ -36,7 +36,7 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
 
         if (helperInstalled)
         {
-            var taskRun = await RunProcessAsync("schtasks.exe", $"/Run /TN \"\\LocalAideServerMode\\{taskName}\"", useShellExecute: false, verb: null, ct);
+            var taskRun = await RunProcessAsync("schtasks.exe", $"/Run /TN \"\\LocalAideServerMode\\{taskName}\"", useShellExecute: false, verb: null, TimeSpan.FromSeconds(30), ct);
             if (taskRun.ExitCode == 0)
             {
                 var waited = await WaitForOperationResultAsync(lastOpPath, beforeWriteUtc, TimeSpan.FromSeconds(90), ct);
@@ -67,7 +67,7 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
         string psArgs = ServerModeController.BuildFallbackPowerShellArgs(action, toolkitRoot, stateDir, tempResult);
         try
         {
-            var uacRun = await RunProcessAsync("powershell.exe", psArgs, useShellExecute: true, verb: "runas", ct);
+            var uacRun = await RunProcessAsync("powershell.exe", psArgs, useShellExecute: true, verb: "runas", TimeSpan.FromSeconds(120), ct);
             if (File.Exists(tempResult))
             {
                 try
@@ -77,7 +77,6 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
                     if (parsed != null) return parsed;
                 }
                 catch { }
-                finally { try { File.Delete(tempResult); } catch { } }
             }
             return new ServerModeOperationResult
             {
@@ -86,7 +85,9 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
                 ExitCode = uacRun.ExitCode,
                 Summary = uacRun.ExitCode == 0
                     ? $"Server Mode action {action} completed."
-                    : $"Server Mode action {action} failed (exit {uacRun.ExitCode})."
+                    : (uacRun.ExitCode == 124
+                        ? $"Server Mode action {action} timed out after 120s."
+                        : $"Server Mode action {action} failed (exit {uacRun.ExitCode}).")
             };
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
@@ -100,13 +101,18 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
                 Summary = "Server Mode toggle cancelled (UAC prompt declined)."
             };
         }
+        finally
+        {
+            try { if (File.Exists(tempResult)) File.Delete(tempResult); } catch { }
+        }
     }
 
-    private static async Task<(int ExitCode, string StdOut)> RunProcessAsync(
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
         string fileName,
         string arguments,
         bool useShellExecute,
         string? verb,
+        TimeSpan timeout,
         CancellationToken ct)
     {
         var psi = new ProcessStartInfo
@@ -122,12 +128,65 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
         if (!string.IsNullOrEmpty(verb)) psi.Verb = verb;
 
         using var proc = Process.Start(psi);
-        if (proc == null) return (-1, "");
-        string stdout = "";
+        if (proc == null) return (-1, "", "");
+
+        // Drain stdout and stderr concurrently to prevent classic 4KB OS pipe buffer deadlocks.
         Task<string>? outTask = !useShellExecute ? proc.StandardOutput.ReadToEndAsync() : null;
-        await proc.WaitForExitAsync(ct);
-        if (outTask != null) stdout = await outTask;
-        return (proc.ExitCode, stdout);
+        Task<string>? errTask = !useShellExecute ? proc.StandardError.ReadToEndAsync() : null;
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            await ObservePipeTasksAsync(outTask, errTask, 500);
+            if (ct.IsCancellationRequested)
+                throw;
+            return (124, "", $"{fileName} timed out after {(int)timeout.TotalSeconds}s.");
+        }
+
+        await ObservePipeTasksAsync(outTask, errTask, 2000);
+        string stdout = outTask != null && outTask.IsCompletedSuccessfully ? outTask.Result : "";
+        string stderr = errTask != null && errTask.IsCompletedSuccessfully ? errTask.Result : "";
+        return (proc.ExitCode, stdout, stderr);
+    }
+
+    private static async Task ObservePipeTasksAsync(Task<string>? outTask, Task<string>? errTask, int drainTimeoutMs)
+    {
+        if (outTask == null && errTask == null) return;
+        try
+        {
+            Task drain = (outTask != null && errTask != null)
+                ? Task.WhenAll(outTask, errTask)
+                : (outTask ?? errTask)!;
+            await Task.WhenAny(drain, Task.Delay(drainTimeoutMs));
+        }
+        catch { }
+
+        ObservePipeTask(outTask);
+        ObservePipeTask(errTask);
+    }
+
+    private static void ObservePipeTask(Task<string>? task)
+    {
+        if (task == null) return;
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+        }
+        else if (!task.IsCompleted)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     private static async Task<ServerModeOperationResult?> WaitForOperationResultAsync(
@@ -342,6 +401,15 @@ public sealed class ServerModeController
     public ServerModeSnapshot ReadStatus(DateTime? currentBootUtcOverride = null)
     {
         var (toolkitRoot, stateDir, helperBinPresent) = DiscoverPaths();
+        return ReadStatusCore(toolkitRoot, stateDir, helperBinPresent, currentBootUtcOverride);
+    }
+
+    private ServerModeSnapshot ReadStatusCore(
+        string? toolkitRoot,
+        string stateDir,
+        bool helperBinPresent,
+        DateTime? currentBootUtcOverride)
+    {
         string statePath = Path.Combine(stateDir, "server-mode-state.json");
         ServerModeSnapshot snap;
         if (File.Exists(statePath))
@@ -628,7 +696,7 @@ public sealed class ServerModeController
         try
         {
             var (toolkitRoot, stateDir, helperBinPresent) = DiscoverPaths();
-            var current = ReadStatus();
+            var current = ReadStatusCore(toolkitRoot, stateDir, helperBinPresent, currentBootUtcOverride: null);
             bool useHelper = helperBinPresent || current.HelperInstalled;
             return await _executor.ExecuteAsync(action, toolkitRoot, stateDir, useHelper, ct);
         }

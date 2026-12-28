@@ -103,6 +103,21 @@ public sealed record RoutingPolicyConfig
     [JsonPropertyName("zeroLlmAlwaysOn")]
     public bool ZeroLlmAlwaysOn { get; set; } = true;
 
+    [JsonPropertyName("safeKvPercent"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SafeKvPercent { get; set; }
+
+    [JsonPropertyName("calibrationEnabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? CalibrationEnabled { get; set; }
+
+    [JsonPropertyName("oscillationGuardEnabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? OscillationGuardEnabled { get; set; }
+
+    [JsonPropertyName("netTokenMargin"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? NetTokenMargin { get; set; }
+
+    [JsonPropertyName("lambdaOverrideBps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LambdaOverrideBps { get; set; }
+
     [JsonIgnore]
     public OffloadRoutingMode ParsedMode => ParseEnum(Mode);
 
@@ -173,9 +188,37 @@ public sealed record OfloConfig
     [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();
     [JsonPropertyName("serverMode")] public ServerModeConfig ServerMode { get; init; } = ServerModeConfig.Default;
     [JsonPropertyName("cluster")] public ClusterConfigDto Cluster { get; init; } = ClusterConfigDto.Default;
+    [JsonPropertyName("army")] public ArmyConfigDto Army { get; init; } = ArmyConfigDto.Default;
+    [JsonPropertyName("tieredOffload")] public TieredOffloadConfigDto TieredOffload { get; init; } = TieredOffloadConfigDto.Default;
     [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
 
     public static OfloConfig Default { get; } = new();
+}
+
+public sealed record TieredOffloadConfigDto
+{
+    [JsonPropertyName("policy")] public string Policy { get; init; } = "auto";
+    [JsonPropertyName("vramReserveMb")] public ulong VramReserveMb { get; init; } = 1024;
+    [JsonPropertyName("safeRamFraction")] public double SafeRamFraction { get; init; } = 0.75;
+    [JsonPropertyName("ramBudgetMbOverride")] public ulong? RamBudgetMbOverride { get; init; }
+    [JsonPropertyName("adaptiveKv")] public bool AdaptiveKv { get; init; } = true;
+    [JsonPropertyName("autoSpeculative")] public bool AutoSpeculative { get; init; } = true;
+    [JsonPropertyName("enableMultiGpuCudaSplit")] public bool EnableMultiGpuCudaSplit { get; init; } = true;
+    [JsonPropertyName("enableClusterRpcEscalation")] public bool EnableClusterRpcEscalation { get; init; } = true;
+
+    public static TieredOffloadConfigDto Default { get; } = new();
+}
+
+public sealed record ArmyConfigDto
+{
+    [JsonPropertyName("dynamicScaling")] public bool DynamicScaling { get; init; } = true;
+    [JsonPropertyName("hardUpperCap")] public int HardUpperCap { get; init; } = 32;
+    [JsonPropertyName("kvSoftThrottlePct")] public float KvSoftThrottlePct { get; init; } = 80f;
+    [JsonPropertyName("kvShedPct")] public float KvShedPct { get; init; } = 92f;
+    [JsonPropertyName("vramHeadroomFloorMb")] public ulong VramHeadroomFloorMb { get; init; } = 1024;
+    [JsonPropertyName("defaultTier")] public string DefaultTier { get; init; } = "auto";
+
+    public static ArmyConfigDto Default { get; } = new();
 }
 
 public sealed record ServerModeConfig

@@ -13,11 +13,23 @@ pub enum Framing {
     ContentLength,
 }
 
+const MAX_MCP_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn is_mcp_header_line(trimmed: &str) -> bool {
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let name = name.trim();
+    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("content-type")
+}
+
 /// Reads the next JSON-RPC message from `reader`, supporting BOTH:
 /// - Newline-delimited JSON (`{...}\n`)
 /// - LSP / MCP `Content-Length: N\r\n\r\n<N bytes>` framed messages
 ///
-/// Returns `Ok(None)` cleanly on EOF.
+/// Returns `Ok(None)` cleanly on EOF (including truncated mid-frame EOF).
+/// Returns `Err(ErrorKind::InvalidData)` if `Content-Length` exceeds 32 MiB.
 pub async fn read_next_message<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<(Framing, Value)>> {
@@ -32,9 +44,8 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
             continue;
         }
 
-        // Check for Content-Length (or Content-Type) header framing
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("content-length:") || lower.starts_with("content-type:") {
+        // Zero-alloc case-insensitive check for Content-Length (or Content-Type) header framing
+        if is_mcp_header_line(trimmed) {
             let mut content_length: Option<usize> = parse_content_length_header(trimmed);
             loop {
                 let mut hdr = String::new();
@@ -53,11 +64,23 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
             let Some(len) = content_length else {
                 continue;
             };
-            if len == 0 || len > 32 * 1024 * 1024 {
+            if len > MAX_MCP_CONTENT_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "MCP Content-Length {len} exceeds maximum allowed frame size ({MAX_MCP_CONTENT_LENGTH} bytes)"
+                    ),
+                ));
+            }
+            if len == 0 {
                 continue;
             }
             let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).await?;
+            match reader.read_exact(&mut body).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e),
+            }
             let clean = std::str::from_utf8(&body)
                 .unwrap_or("")
                 .trim_start_matches('\u{feff}')
@@ -226,19 +249,25 @@ where
     let writer = Arc::new(Mutex::new(writer));
     let mut in_flight: JoinSet<()> = JoinSet::new();
 
-    while let Some((framing, req)) = read_next_message(&mut reader).await? {
-        let disp = Arc::clone(&dispatcher);
-        let w = Arc::clone(&writer);
-        in_flight.spawn(async move {
-            if let Some(resp) = handle_jsonrpc_request(&req, &disp).await {
-                let mut guard = w.lock().await;
-                let _ = write_message(&mut *guard, framing, &resp).await;
+    let loop_res: io::Result<()> = loop {
+        match read_next_message(&mut reader).await {
+            Ok(Some((framing, req))) => {
+                let disp = Arc::clone(&dispatcher);
+                let w = Arc::clone(&writer);
+                in_flight.spawn(async move {
+                    if let Some(resp) = handle_jsonrpc_request(&req, &disp).await {
+                        let mut guard = w.lock().await;
+                        let _ = write_message(&mut *guard, framing, &resp).await;
+                    }
+                });
             }
-        });
-    }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
 
     while in_flight.join_next().await.is_some() {}
-    Ok(())
+    loop_res
 }
 
 pub async fn run_stdio_server(dispatcher: Arc<ToolDispatcher>) -> io::Result<()> {

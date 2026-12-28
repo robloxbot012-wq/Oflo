@@ -134,6 +134,13 @@ pub fn read_gguf_header_from_path(path: &Path) -> Option<GgufHeaderInfo> {
 }
 
 pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Option<GgufHeaderInfo> {
+    read_gguf_header_with_layers(reader, total_len).map(|(info, _, _)| info)
+}
+
+fn read_gguf_header_with_layers<R: Read + Seek>(
+    reader: &mut R,
+    total_len: u64,
+) -> Option<(GgufHeaderInfo, FxHashSet<i32>, FxHashSet<i32>)> {
     if total_len < 24 {
         return None;
     }
@@ -365,7 +372,7 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
     let param_b = estimate_param_billions(total_len as i64, &quant);
     let has_engram_tensors = !engram_tensor_names.is_empty() || engram_bytes > 0;
 
-    Some(GgufHeaderInfo {
+    Some((GgufHeaderInfo {
         gguf_version: version,
         architecture: arch,
         quantization: quant,
@@ -389,7 +396,7 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         has_mtp_tensors: has_mtp,
         has_chat_template,
         param_billions_est: param_b,
-    })
+    }, linear_layers, attn_layers))
 }
 
 /// Builds a `MoEModelProfile` from a parsed `GgufHeaderInfo` and optional total on-disk bytes
@@ -451,7 +458,14 @@ pub fn build_moe_model_profile(
         .saturating_add(engram_bytes)
         .max(total_file_bytes.unwrap_or(0));
 
-    let total_params_b = if gguf.param_billions_est > 0.0 {
+    let total_params_b = if total_file_bytes.is_some_and(|t| t > 0) && total_model_bytes > 0 {
+        let est = estimate_param_billions(total_model_bytes as i64, &gguf.quantization);
+        if gguf.param_billions_est <= 0.0 || est > gguf.param_billions_est * 1.15 {
+            est
+        } else {
+            gguf.param_billions_est
+        }
+    } else if gguf.param_billions_est > 0.0 {
         gguf.param_billions_est
     } else {
         estimate_param_billions(total_model_bytes as i64, &gguf.quantization)
@@ -508,12 +522,18 @@ pub fn build_moe_model_profile_from_paths<P: AsRef<Path>>(
 ) -> Option<MoEModelProfile> {
     let mut primary: Option<GgufHeaderInfo> = None;
     let mut total_bytes: u64 = 0;
+    let mut all_linear_layers: FxHashSet<i32> = FxHashSet::default();
+    let mut all_attn_layers: FxHashSet<i32> = FxHashSet::default();
 
     for p in shard_paths {
         let path = p.as_ref();
         let file_len = std::fs::metadata(path).ok()?.len();
         total_bytes = total_bytes.saturating_add(file_len);
-        if let Some(info) = read_gguf_header_from_path(path) {
+        let file = File::open(path).ok()?;
+        let mut reader = BufReader::with_capacity(65536, file);
+        if let Some((info, lin, attn)) = read_gguf_header_with_layers(&mut reader, file_len) {
+            all_linear_layers.extend(lin);
+            all_attn_layers.extend(attn);
             if let Some(ref mut base) = primary {
                 base.engram_bytes = base.engram_bytes.saturating_add(info.engram_bytes);
                 base.routed_expert_bytes = base
@@ -535,7 +555,19 @@ pub fn build_moe_model_profile_from_paths<P: AsRef<Path>>(
         }
     }
 
-    let merged = primary?;
+    let mut merged = primary?;
+    if !all_linear_layers.is_empty() {
+        merged.kv_layer_count = if !all_attn_layers.is_empty() {
+            all_attn_layers.len() as i32
+        } else {
+            (merged.block_count - all_linear_layers.len() as i32).max(1)
+        }
+        .max(1);
+    }
+    if shard_paths.len() > 1 && total_bytes > 0 {
+        merged.param_billions_est =
+            estimate_param_billions(total_bytes as i64, &merged.quantization);
+    }
     Some(build_moe_model_profile(model_id, &merged, Some(total_bytes)))
 }
 

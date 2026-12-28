@@ -781,13 +781,15 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                         println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
                     } else {
                         println!(
-                            "Cluster Training: {} | model={} | method={} | strategy={:?} | round={}/{} | sync_every={} | participants={} ({} MB VRAM)",
+                            "Cluster Training: {} | model={} | method={} | strategy={:?} | round={}/{} (done={}) | health={} | sync_every={} | participants={} ({} MB VRAM)",
                             if st.active { "ACTIVE" } else { "IDLE" },
                             if st.base_model.is_empty() { "-" } else { &st.base_model },
                             st.method,
                             st.sync_strategy,
                             st.current_round,
                             st.total_rounds,
+                            st.completed_rounds.unwrap_or(0),
+                            st.loop_health.as_deref().unwrap_or("-"),
                             st.sync_every_steps,
                             st.participants.len(),
                             st.combined_vram_mb
@@ -934,6 +936,13 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
             0
         }
         "start" => {
+            let explicit_continuous = if has_flag(rest, "--no-continuous") {
+                Some(false)
+            } else if has_flag(rest, "--continuous") {
+                Some(true)
+            } else {
+                None
+            };
             let req = ClusterTrainingPlanRequest {
                 base_model: flag_value(rest, "--model"),
                 method: flag_value(rest, "--method"),
@@ -943,6 +952,15 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                 total_rounds: flag_value(rest, "--rounds").and_then(|s| s.parse::<u32>().ok()),
                 include_contributing_host: None,
                 nodes: None,
+                continuous: explicit_continuous,
+                steps_per_round: flag_value(rest, "--steps-per-round")
+                    .and_then(|s| s.parse::<u32>().ok()),
+                max_rounds: flag_value(rest, "--max-rounds").and_then(|s| s.parse::<u32>().ok()),
+                max_consecutive_restarts: flag_value(rest, "--max-restarts")
+                    .and_then(|s| s.parse::<u32>().ok()),
+                rollback_eval_tolerance: flag_value(rest, "--rollback-eval-tolerance")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0),
                 ..ClusterTrainingPlanRequest::default()
             };
             let res = client
@@ -1176,9 +1194,21 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                 store.resolve_engine_dir(),
             );
             for extra_ip in &cfg.cluster.manual_peer_ips {
-                let cand = format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", extra_ip.trim());
-                if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
-                    wcfg.backup_coordinator_urls.push(cand);
+                let trimmed = extra_ip.trim();
+                if !trimmed.is_empty() {
+                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
+                    if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                        wcfg.backup_coordinator_urls.push(cand);
+                    }
+                }
+            }
+            for h in [&cfg.lan_host, &cfg.last_known_lan_host].into_iter().flatten() {
+                let trimmed = h.ip.trim();
+                if !trimmed.is_empty() {
+                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
+                    if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                        wcfg.backup_coordinator_urls.push(cand);
+                    }
                 }
             }
             wcfg.bundle_source_dir = Some(bundle_dir.clone());
@@ -1230,6 +1260,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         bound_label
     );
     let _ = tokio::signal::ctrl_c().await;
+    let _ = sup.stop_container_training("daemon_shutdown", None).await;
     if let Some(discovery) = discovery_opt {
         discovery.stop_host_beacon();
     }

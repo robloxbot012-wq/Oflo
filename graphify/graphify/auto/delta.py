@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections import defaultdict
 from typing import Any
@@ -12,6 +13,7 @@ from graphify.auto.models import estimate_tokens
 _MAX_FILES_PER_REV = 30
 _MAX_SYMS_PER_REV = 25
 _MAX_EDGES_PER_REV = 20
+_SYM_TAG_WITH_LINE_RE = re.compile(r"^(.*):\d+ (.*)$")
 
 
 def _symbol_kind(node: dict[str, Any]) -> str:
@@ -186,9 +188,19 @@ def compute_structural_delta(
 
 
 def _symbol_key(tag: str) -> tuple[str, str]:
-    loc, _, name = tag.partition(" ")
-    file_part = loc.split(":", 1)[0]
+    m = _SYM_TAG_WITH_LINE_RE.match(tag)
+    if m:
+        return (m.group(1), m.group(2))
+    file_part, sep, name = tag.rpartition(" ")
+    if not sep:
+        return (tag, "")
     return (file_part, name)
+
+
+def _iter_str_items(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item for item in raw if isinstance(item, str) and item]
 
 
 def fold_revisions(
@@ -204,9 +216,23 @@ def fold_revisions(
     if not epoch_mismatch and from_rev >= to_rev:
         return ""
 
-    min_rev = int(revisions[0]["rev"]) if revisions else to_rev + 1
-    if epoch_mismatch or not revisions or (from_rev + 1) < min_rev:
-        st = stats or {}
+    valid_revs: list[tuple[int, dict[str, Any]]] = []
+    if isinstance(revisions, (list, tuple)):
+        for r in revisions:
+            if not isinstance(r, dict):
+                continue
+            raw_rev = r.get("rev")
+            if isinstance(raw_rev, bool) or raw_rev is None:
+                continue
+            try:
+                rev_num = int(raw_rev)
+            except (ValueError, TypeError):
+                continue
+            valid_revs.append((rev_num, r))
+
+    min_rev = min((rev_num for rev_num, _ in valid_revs), default=to_rev + 1)
+    if epoch_mismatch or not valid_revs or (from_rev + 1) < min_rev:
+        st = stats if isinstance(stats, dict) else {}
         files_n = st.get("code_files", "?")
         nodes_n = st.get("nodes", "?")
         edges_n = st.get("edges", "?")
@@ -217,7 +243,7 @@ def fold_revisions(
         )
         return _clamp_tokens(text, budget)
 
-    slice_revs = [r for r in revisions if from_rev < int(r.get("rev", 0)) <= to_rev]
+    slice_revs = [r for rev_num, r in valid_revs if from_rev < rev_num <= to_rev]
     if not slice_revs:
         return ""
 
@@ -231,25 +257,30 @@ def fold_revisions(
     extra_overflow = 0
 
     for entry in slice_revs:
-        extra_overflow += int(entry.get("overflow_symbols") or 0)
-        for fp in entry.get("changed_files") or ():
+        raw_ov = entry.get("overflow_symbols")
+        if not isinstance(raw_ov, bool) and raw_ov is not None:
+            try:
+                extra_overflow += max(0, int(raw_ov))
+            except (ValueError, TypeError):
+                pass
+        for fp in _iter_str_items(entry.get("changed_files")):
             if fp not in seen_files:
                 seen_files.add(fp)
                 changed_files.append(fp)
-        for tag in entry.get("added_symbols") or ():
+        for tag in _iter_str_items(entry.get("added_symbols")):
             k = _symbol_key(tag)
             if k in removed_map:
                 del removed_map[k]
                 modified_map[k] = tag
             else:
                 added_map[k] = tag
-        for tag in entry.get("modified_symbols") or ():
+        for tag in _iter_str_items(entry.get("modified_symbols")):
             k = _symbol_key(tag)
             if k in added_map:
                 added_map[k] = tag
             else:
                 modified_map[k] = tag
-        for tag in entry.get("removed_symbols") or ():
+        for tag in _iter_str_items(entry.get("removed_symbols")):
             k = _symbol_key(tag)
             if k in added_map:
                 # Added then removed across folded revisions -> cancel out completely
@@ -258,7 +289,7 @@ def fold_revisions(
             else:
                 modified_map.pop(k, None)
                 removed_map[k] = tag
-        for edge in entry.get("changed_edges_summary") or ():
+        for edge in _iter_str_items(entry.get("changed_edges_summary")):
             if edge not in seen_edges:
                 seen_edges.add(edge)
                 edge_changes.append(edge)

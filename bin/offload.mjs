@@ -6,16 +6,22 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   cpSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -246,34 +252,138 @@ function computeSemanticHash(configObj) {
   return createHash("sha256").update(canonicalJson, "utf8").digest("hex");
 }
 
-function loadOfloConfig(stateDir) {
-  const configPath = join(stateDir, "oflo-config.json");
-  if (!existsSync(configPath)) {
-    return { exists: false, configPath, config: buildDefaultOfloConfig() };
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+let _quarantineSeq = 0;
+
+function renameSyncWithRetry(src, dest, maxAttempts = 6) {
+  let delayMs = 25;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      renameSync(src, dest);
+      return;
+    } catch (err) {
+      if (!RETRYABLE_RENAME_CODES.has(err?.code) || attempt === maxAttempts) {
+        throw err;
+      }
+      sleepSyncMs(delayMs);
+      delayMs = Math.min(delayMs * 2, 400);
+    }
   }
-  const raw = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
-  const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Invalid JSON object in ${configPath}`);
-  }
-  return { exists: true, configPath, config: parsed };
 }
 
-function writeFileAtomic(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+function quarantineCorruptJsonFile(filePath, maxQuarantined = 3) {
+  if (!filePath || !existsSync(filePath)) return null;
+  const dir = dirname(filePath);
+  const base = basename(filePath);
+  const seq = String(++_quarantineSeq).padStart(4, "0");
+  const qPath = join(dir, `${base}.corrupt-${Date.now()}-${seq}-${randomBytes(2).toString("hex")}`);
   try {
-    writeFileSync(tmpPath, content, "utf8");
+    renameSyncWithRetry(filePath, qPath);
+  } catch {
     try {
-      renameSync(tmpPath, filePath);
+      copyFileSync(filePath, qPath);
+      try { unlinkSync(filePath); } catch {}
     } catch {
-      copyFileSync(tmpPath, filePath);
-      rmSync(tmpPath, { force: true });
+      return null;
     }
+  }
+  try {
+    const prefix = `${base}.corrupt-`;
+    const entries = readdirSync(dir)
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => {
+        const full = join(dir, name);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(full).mtimeMs; } catch {}
+        return { name, full, mtimeMs };
+      })
+      .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+    for (const stale of entries.slice(maxQuarantined)) {
+      try { unlinkSync(stale.full); } catch {}
+    }
+  } catch {}
+  return qPath;
+}
+
+function parseJsonObjectFile(filePath) {
+  const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid JSON object in ${filePath}`);
+  }
+  return parsed;
+}
+
+function loadOfloConfig(stateDir) {
+  const configPath = join(stateDir, "oflo-config.json");
+  const bakPath = `${configPath}.bak`;
+  let primaryErr = null;
+  if (existsSync(configPath)) {
+    try {
+      return { exists: true, configPath, config: parseJsonObjectFile(configPath) };
+    } catch (err) {
+      primaryErr = err;
+      quarantineCorruptJsonFile(configPath, 3);
+    }
+  }
+  if (existsSync(bakPath)) {
+    try {
+      const recovered = parseJsonObjectFile(bakPath);
+      try {
+        writeFileAtomic(configPath, JSON.stringify(recovered, null, 2) + "\n", { skipBak: true });
+      } catch {
+        // Best effort self-heal write; still return recovered config.
+      }
+      return { exists: true, configPath, config: recovered };
+    } catch (bakErr) {
+      if (primaryErr) throw primaryErr;
+      throw bakErr;
+    }
+  }
+  if (primaryErr) {
+    throw primaryErr;
+  }
+  return { exists: false, configPath, config: buildDefaultOfloConfig() };
+}
+
+function writeFileAtomic(filePath, content, { skipBak = false } = {}) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const payload = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const fd = openSync(tmpPath, "wx");
+    try {
+      let offset = 0;
+      while (offset < payload.length) {
+        offset += writeSync(fd, payload, offset, payload.length - offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+
+    if (!skipBak && filePath.toLowerCase().endsWith(".json") && existsSync(filePath)) {
+      try {
+        JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+        const bakTmp = `${filePath}.bak.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          copyFileSync(filePath, bakTmp);
+          renameSyncWithRetry(bakTmp, `${filePath}.bak`);
+        } finally {
+          if (existsSync(bakTmp)) {
+            try { unlinkSync(bakTmp); } catch {}
+          }
+        }
+      } catch {
+        // Existing target is corrupt or unreadable; preserve any prior valid .bak.
+      }
+    }
+
+    renameSyncWithRetry(tmpPath, filePath);
   } finally {
     if (existsSync(tmpPath)) {
       try {
-        rmSync(tmpPath, { force: true });
+        unlinkSync(tmpPath);
       } catch {
         // Best effort temp cleanup.
       }

@@ -145,4 +145,24 @@ public sealed class SpringSolverTests
         Assert.InRange(extreme.MajorScale, 1.08, 1.086);
         Assert.True(extreme.MinorScale < 1.0);
     }
+
+    [Fact]
+    public void SpringClock_ClampFrameDelta_PreventsHeavySlideStallFromTeleportingPill()
+    {
+        // Even if switching to a content-heavy slide stalls the UI thread for 250ms before Frame 1,
+        // Frame 1 steps by FirstFrameStepSeconds and subsequent frames clamp to MaxFrameStepSeconds.
+        double firstDt = SpringClock.ClampFrameDelta(0.250, isFirstFrameAfterHook: true);
+        double stalledDt = SpringClock.ClampFrameDelta(0.250, isFirstFrameAfterHook: false);
+
+        Assert.Equal(SpringClock.FirstFrameStepSeconds, firstDt, 6);
+        Assert.Equal(SpringClock.MaxFrameStepSeconds, stalledDt, 6);
+
+        var frame1 = SpringSolver.Step(0.0, 0.0, 160.0, firstDt, SpringSpec.LiquidGlass);
+        Assert.False(frame1.IsSettled);
+        Assert.True(frame1.Position < 25.0, $"Frame 1 should launch smoothly rather than teleporting, got {frame1.Position:0.1}px");
+
+        var frame2 = SpringSolver.Step(frame1.Position, frame1.Velocity, 160.0, stalledDt, SpringSpec.LiquidGlass);
+        Assert.False(frame2.IsSettled);
+        Assert.True(frame2.Position < 75.0, $"Frame 2 after a layout stall should stay mid-glide, got {frame2.Position:0.1}px");
+    }
 }

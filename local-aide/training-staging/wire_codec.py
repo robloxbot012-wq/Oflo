@@ -16,6 +16,7 @@ Guarantees:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import hmac
 import io
@@ -81,18 +82,27 @@ class WireEncodedPayload:
     compression_ratio: float
 
 
+_TORCH_MISSING = object()
+_TORCH_IMPORT_CACHE: Any = None
+
+
 def _try_import_torch() -> Any:
+    global _TORCH_IMPORT_CACHE
     mod = sys.modules.get("torch")
     if mod is not None:
         return mod
+    if _TORCH_IMPORT_CACHE is _TORCH_MISSING:
+        return None
     try:
         import torch  # type: ignore
 
         return torch
     except Exception:
+        _TORCH_IMPORT_CACHE = _TORCH_MISSING
         return None
 
 
+@functools.lru_cache(maxsize=1)
 def _try_import_safetensors_torch() -> Any:
     try:
         from safetensors import torch as st_torch  # type: ignore
@@ -107,6 +117,7 @@ def _is_torch_tensor(obj: Any) -> bool:
     return torch_mod is not None and isinstance(obj, torch_mod.Tensor)
 
 
+@functools.lru_cache(maxsize=1)
 def _get_zstd_backend() -> Tuple[Optional[str], Any]:
     """Resolve Zstd implementation: Python 3.14+ ``compression.zstd`` first, then ``zstandard``."""
     try:

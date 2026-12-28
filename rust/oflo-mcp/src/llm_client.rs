@@ -1,6 +1,8 @@
 use crate::telemetry_emit::{
     estimate_bpe_tokens, is_local_aide_test_mode, new_job_id, TelemetryEmitter, TelemetryParams,
 };
+use crate::zero_llm::write_file_atomic;
+use chrono::Utc;
 use futures_util::StreamExt;
 use oflo_core::{allows_wired_link_local, lan_policy, OfloConfigStore, OfloRole};
 use serde_json::{json, Value};
@@ -8,9 +10,9 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MODEL: &str = "qwen4-35b-a3b:iq4xs";
 pub const DEFAULT_ROUTER_PORT: u16 = 11434;
@@ -194,7 +196,10 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_MONITOR_PORT);
 
-    // 2. Explicit LOCAL_AIDE_HOSTS env override (filtered strictly through lan_policy)
+    let allow_link_local = allows_wired_link_local(&cfg);
+
+    // 2. Explicit LOCAL_AIDE_HOSTS env override (filtered strictly through lan_policy;
+    //    never fall through to config/loopback if explicitly set and all hosts fail validation)
     if let Ok(env_hosts) = env::var("LOCAL_AIDE_HOSTS") {
         let trimmed = env_hosts.trim();
         if !trimmed.is_empty() {
@@ -209,11 +214,16 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
             };
             for item in list {
                 let (h, p) = split_host_port(&item, router_port_default);
-                push_resolved_endpoint(&mut out, &h, p, monitor_port_default, default_token.clone());
+                push_resolved_endpoint_with_policy(
+                    &mut out,
+                    &h,
+                    p,
+                    monitor_port_default,
+                    default_token.clone(),
+                    allow_link_local,
+                );
             }
-            if !out.is_empty() {
-                return out;
-            }
+            return out;
         }
     }
 
@@ -223,7 +233,6 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
     //    - Client / paired LAN (`role == Client || (lan_host present && network_link_mode == lan)`):
     //      `lan_host` / `last_known_lan_host` FIRST, then loopback.
     //    - Standalone / Host: loopback `127.0.0.1` FIRST, then RFC1918 fallback routes.
-    let allow_link_local = allows_wired_link_local(&cfg);
     let is_cluster_priority = cfg.role == OfloRole::Cluster || cfg.cluster.enabled;
     let is_client_or_lan_priority = cfg.role == OfloRole::Client
         || (cfg.lan_host.is_some()
@@ -461,6 +470,209 @@ fn prompt_cache_hash(model: &str, sys: &str, usr: &str) -> String {
     hex::encode(h.finalize())
 }
 
+const CIRCUIT_FAILURE_WINDOW_MS: i64 = 3 * 60 * 1000;
+const CIRCUIT_DEFAULT_COOLDOWN_MS: i64 = 120 * 1000;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn circuit_breaker_path(state_dir: &Path) -> PathBuf {
+    env::var("LOCAL_AIDE_CIRCUIT_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("circuit-breaker.json"))
+}
+
+fn is_isolated_prod_circuit(state_dir: &Path) -> bool {
+    if !is_local_aide_test_mode() {
+        return false;
+    }
+    if env::var("LOCAL_AIDE_CIRCUIT_FILE")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let default_state = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("local-aide")
+        .join("state");
+    state_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&default_state.to_string_lossy())
+}
+
+#[derive(Debug, Default)]
+struct CircuitState {
+    consecutive_failures: u64,
+    open_until_ms: i64,
+    last_failure_ms: i64,
+    last_probe_ms: i64,
+    last_error: String,
+}
+
+fn read_circuit_state(state_dir: &Path) -> CircuitState {
+    let path = circuit_breaker_path(state_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return CircuitState::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return CircuitState::default();
+    };
+    CircuitState {
+        consecutive_failures: v
+            .get("consecutiveFailures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        open_until_ms: v.get("openUntilMs").and_then(Value::as_i64).unwrap_or(0),
+        last_failure_ms: v.get("lastFailureMs").and_then(Value::as_i64).unwrap_or(0),
+        last_probe_ms: v.get("lastProbeMs").and_then(Value::as_i64).unwrap_or(0),
+        last_error: v
+            .get("lastError")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn write_circuit_state_atomic(state_dir: &Path, st: &CircuitState) {
+    if is_isolated_prod_circuit(state_dir) {
+        return;
+    }
+    let path = circuit_breaker_path(state_dir);
+    let payload = json!({
+        "consecutiveFailures": st.consecutive_failures,
+        "openUntilMs": st.open_until_ms,
+        "lastFailureMs": st.last_failure_ms,
+        "lastProbeMs": st.last_probe_ms,
+        "lastError": st.last_error,
+        "updatedUtc": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let _ = write_file_atomic(&path, &format!("{text}\n"));
+    }
+}
+
+pub fn check_circuit_breaker_open(state_dir: &Path) -> Option<String> {
+    if env::var("LOCAL_AIDE_IGNORE_CIRCUIT").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if env::var("LOCAL_AIDE_FORCE_CIRCUIT").ok().as_deref() == Some("1") {
+        return Some("circuit-breaker open (forced test)".into());
+    }
+    let st = read_circuit_state(state_dir);
+    let rem_ms = st.open_until_ms - now_unix_ms();
+    if rem_ms > 0 {
+        let rem_sec = ((rem_ms + 999) / 1000).max(1);
+        let detail = if st.last_error.is_empty() {
+            String::new()
+        } else {
+            let mut end = st.last_error.len().min(80);
+            while end > 0 && !st.last_error.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!(": {}", &st.last_error[..end])
+        };
+        return Some(format!("circuit-breaker open ({rem_sec}s remaining{detail})"));
+    }
+    None
+}
+
+fn record_circuit_success(state_dir: &Path) {
+    if is_isolated_prod_circuit(state_dir) {
+        return;
+    }
+    let st = read_circuit_state(state_dir);
+    if st.consecutive_failures > 0
+        || st.open_until_ms > 0
+        || st.last_probe_ms > 0
+        || !st.last_error.is_empty()
+    {
+        write_circuit_state_atomic(state_dir, &CircuitState::default());
+    }
+}
+
+fn record_circuit_failure(state_dir: &Path, reason: &str) {
+    if is_isolated_prod_circuit(state_dir) {
+        return;
+    }
+    let now = now_unix_ms();
+    let prev = read_circuit_state(state_dir);
+    let within_window =
+        prev.last_failure_ms > 0 && now.saturating_sub(prev.last_failure_ms) <= CIRCUIT_FAILURE_WINDOW_MS;
+    let failures = if within_window {
+        prev.consecutive_failures.saturating_add(1)
+    } else {
+        1
+    };
+    let cooldown_ms = env::var("LOCAL_AIDE_CIRCUIT_COOLDOWN_MS")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v >= 1000)
+        .unwrap_or(CIRCUIT_DEFAULT_COOLDOWN_MS);
+    let should_open = failures >= 2;
+    let clean_err: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect();
+    let next = CircuitState {
+        consecutive_failures: failures,
+        open_until_ms: if should_open {
+            now.saturating_add(cooldown_ms)
+        } else {
+            prev.open_until_ms
+        },
+        last_failure_ms: now,
+        last_probe_ms: prev.last_probe_ms,
+        last_error: clean_err,
+    };
+    write_circuit_state_atomic(state_dir, &next);
+}
+
+fn jittered_backoff(seed: &str, attempt: usize) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = nanos ^ ((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for b in seed.as_bytes() {
+        h = h
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(*b as u64);
+    }
+    Duration::from_millis(50 + (h % 101))
+}
+
+/// Deferred telemetry + cache record returned by `LocalLlmClient::run_deferred`
+/// so callers that perform post-generation validation (JSON parsing, patch apply, syntax check)
+/// only credit `netCloudTokensSaved` when validation succeeds.
+#[derive(Debug, Clone)]
+pub struct PendingLlmTelemetry {
+    params: TelemetryParams,
+    event_kind: String,
+    in_bytes: usize,
+    out_bytes: usize,
+    monitor_url: Option<String>,
+    bearer_token: Option<String>,
+    cache_file: Option<PathBuf>,
+    cache_content: Option<String>,
+}
+
+enum StreamChatError {
+    /// Non-retryable HTTP 4xx client error.
+    ClientError(String),
+    /// Retryable transport error, timeout, HTTP 5xx, or empty completion.
+    Retryable(String),
+}
+
 pub struct LocalLlmClient {
     store: Arc<OfloConfigStore>,
     telemetry: Arc<TelemetryEmitter>,
@@ -496,18 +708,100 @@ impl LocalLlmClient {
             .map(|e| (e.monitor_base_url, e.bearer_token))
     }
 
+    pub fn finalize_deferred_telemetry(
+        &self,
+        pending: Option<PendingLlmTelemetry>,
+        succeeded: bool,
+    ) {
+        let Some(mut p) = pending else {
+            return;
+        };
+        if !succeeded {
+            p.params.status = "error".into();
+        }
+        let ev = self.telemetry.build_event(p.params);
+        self.telemetry
+            .persist_finish_event(&ev, &p.event_kind, p.in_bytes, p.out_bytes);
+        if let Some(mon_url) = p.monitor_url {
+            self.telemetry.post_ingest_nonblocking(
+                Some(mon_url),
+                p.bearer_token,
+                "/ingest/finish",
+                ev,
+            );
+        }
+        if succeeded && !is_local_aide_test_mode() {
+            if let (Some(cf), Some(content)) = (p.cache_file, p.cache_content) {
+                let _ = write_file_atomic(&cf, &content);
+            }
+        }
+    }
+
     pub async fn run(&self, req: LlmRequest) -> LlmResponse {
+        let (resp, pending) = self.run_deferred(req).await;
+        self.finalize_deferred_telemetry(pending, !resp.is_error);
+        resp
+    }
+
+    pub async fn run_deferred(
+        &self,
+        req: LlmRequest,
+    ) -> (LlmResponse, Option<PendingLlmTelemetry>) {
         if let Some(reason) = check_training_disabled_reason(&self.store) {
-            return LlmResponse {
-                is_error: true,
-                text: format!(
-                    "Local AI disabled ({reason}). Local models cannot be used right now—proceed directly on the cloud model."
-                ),
+            return (
+                LlmResponse {
+                    is_error: true,
+                    text: format!(
+                        "Local AI disabled ({reason}). Local models cannot be used right now—proceed directly on the cloud model."
+                    ),
+                    tier: "local-llm".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    is_transport_error: true,
+                },
+                None,
+            );
+        }
+
+        if let Some(cb_reason) = check_circuit_breaker_open(self.store.state_dir()) {
+            let model = resolve_active_model_name(&self.store);
+            let err_ev = self.telemetry.build_event(TelemetryParams {
+                job_id: new_job_id(),
+                slot: 0,
+                target_host: "circuit-breaker".into(),
+                model,
+                mode: req.mode.clone(),
                 tier: "local-llm".into(),
+                summary: req.summary,
                 prompt_tokens: 0,
                 completion_tokens: 0,
-                is_transport_error: true,
-            };
+                raw_prompt_tokens: 0,
+                cached_kv_tokens: 0,
+                unique_context_tokens: 0,
+                returned_cloud_tokens: 0,
+                written_tokens: 0,
+                tokens_per_sec: 0.0,
+                duration_ms: 1,
+                cache_hit: false,
+                status: "error".into(),
+                workspace_hint: req.workspace_hint,
+                plugin_overhead: false,
+            });
+            self.telemetry
+                .persist_finish_event(&err_ev, &req.mode, req.prompt.len(), 0);
+            return (
+                LlmResponse {
+                    is_error: true,
+                    text: format!(
+                        "oflo-mcp: {cb_reason}. Proceed directly on the cloud model."
+                    ),
+                    tier: "local-llm".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    is_transport_error: true,
+                },
+                None,
+            );
         }
 
         let mut prompt = req.prompt.clone();
@@ -517,14 +811,17 @@ impl LocalLlmClient {
             for f in &req.files {
                 let p = Path::new(f);
                 if !p.exists() {
-                    return LlmResponse {
-                        is_error: true,
-                        text: format!("oflo-mcp: file not found: {f}"),
-                        tier: "local-llm".into(),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        is_transport_error: true,
-                    };
+                    return (
+                        LlmResponse {
+                            is_error: true,
+                            text: format!("oflo-mcp: file not found: {f}"),
+                            tier: "local-llm".into(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            is_transport_error: true,
+                        },
+                        None,
+                    );
                 }
                 if remaining <= 500 {
                     blocks.push(format!("=== FILE: {f} ===\n...(omitted: 80KB budget reached)"));
@@ -536,14 +833,17 @@ impl LocalLlmClient {
                         blocks.push(format!("=== FILE: {f} ===\n{chunk}"));
                     }
                     Err(e) => {
-                        return LlmResponse {
-                            is_error: true,
-                            text: format!("oflo-mcp: read error for {f}: {e}"),
-                            tier: "local-llm".into(),
-                            prompt_tokens: 0,
-                            completion_tokens: 0,
-                            is_transport_error: true,
-                        };
+                        return (
+                            LlmResponse {
+                                is_error: true,
+                                text: format!("oflo-mcp: read error for {f}: {e}"),
+                                tier: "local-llm".into(),
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                is_transport_error: true,
+                            },
+                            None,
+                        );
                     }
                 }
             }
@@ -558,26 +858,32 @@ impl LocalLlmClient {
         }
 
         if prompt.trim().is_empty() {
-            return LlmResponse {
-                is_error: true,
-                text: "oflo-mcp: empty prompt".into(),
-                tier: "local-llm".into(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                is_transport_error: true,
-            };
+            return (
+                LlmResponse {
+                    is_error: true,
+                    text: "oflo-mcp: empty prompt".into(),
+                    tier: "local-llm".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    is_transport_error: true,
+                },
+                None,
+            );
         }
 
         if env::var("LOCAL_AIDE_OFFLINE").ok().as_deref() == Some("1") {
-            return LlmResponse {
-                is_error: true,
-                text: "oflo-mcp: offline (LOCAL_AIDE_OFFLINE=1) — proceed directly on the cloud model."
-                    .into(),
-                tier: "local-llm".into(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                is_transport_error: true,
-            };
+            return (
+                LlmResponse {
+                    is_error: true,
+                    text: "oflo-mcp: offline (LOCAL_AIDE_OFFLINE=1) — proceed directly on the cloud model."
+                        .into(),
+                    tier: "local-llm".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    is_transport_error: true,
+                },
+                None,
+            );
         }
 
         let model = resolve_active_model_name(&self.store);
@@ -589,15 +895,18 @@ impl LocalLlmClient {
 
         let endpoints = resolve_lan_endpoints(&self.store);
         if endpoints.is_empty() {
-            return LlmResponse {
-                is_error: true,
-                text: "oflo-mcp: no valid LAN or loopback inference endpoints configured (Tailscale is disabled). Proceed directly on the cloud model."
-                    .into(),
-                tier: "local-llm".into(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                is_transport_error: true,
-            };
+            return (
+                LlmResponse {
+                    is_error: true,
+                    text: "oflo-mcp: no valid LAN or loopback inference endpoints configured (Tailscale is disabled). Proceed directly on the cloud model."
+                        .into(),
+                    tier: "local-llm".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    is_transport_error: true,
+                },
+                None,
+            );
         }
 
         // Check normalized local cache
@@ -611,7 +920,7 @@ impl LocalLlmClient {
                 let trimmed = cached.trim_end();
                 if !trimmed.is_empty() {
                     let ret_tok = estimate_bpe_tokens(trimmed);
-                    let ev = self.telemetry.build_event(TelemetryParams {
+                    let params = TelemetryParams {
                         job_id: job_id.clone(),
                         slot: 0,
                         target_host: "cache".into(),
@@ -632,29 +941,32 @@ impl LocalLlmClient {
                         status: "done".into(),
                         workspace_hint: req.workspace_hint.clone(),
                         plugin_overhead: false,
-                    });
-                    self.telemetry.persist_finish_event(
-                        &ev,
-                        &format!("cache-hit:{}", req.mode),
-                        prompt_bytes,
-                        trimmed.len(),
-                    );
-                    if let Some(ep) = endpoints.first() {
-                        self.telemetry.post_ingest_nonblocking(
-                            Some(ep.monitor_base_url.clone()),
-                            ep.bearer_token.clone(),
-                            "/ingest/finish",
-                            ev,
-                        );
-                    }
-                    return LlmResponse {
-                        is_error: false,
-                        text: trimmed.to_string(),
-                        tier: "cache-hit".into(),
-                        prompt_tokens: est_prompt_tokens.max(0) as u64,
-                        completion_tokens: ret_tok.max(0) as u64,
-                        is_transport_error: false,
                     };
+                    let (mon_url, mon_tok) = endpoints
+                        .first()
+                        .map(|ep| (Some(ep.monitor_base_url.clone()), ep.bearer_token.clone()))
+                        .unwrap_or((None, None));
+                    let pending = PendingLlmTelemetry {
+                        params,
+                        event_kind: format!("cache-hit:{}", req.mode),
+                        in_bytes: prompt_bytes,
+                        out_bytes: trimmed.len(),
+                        monitor_url: mon_url,
+                        bearer_token: mon_tok,
+                        cache_file: None,
+                        cache_content: None,
+                    };
+                    return (
+                        LlmResponse {
+                            is_error: false,
+                            text: trimmed.to_string(),
+                            tier: "cache-hit".into(),
+                            prompt_tokens: est_prompt_tokens.max(0) as u64,
+                            completion_tokens: ret_tok.max(0) as u64,
+                            is_transport_error: false,
+                        },
+                        Some(pending),
+                    );
                 }
             }
         }
@@ -700,17 +1012,41 @@ impl LocalLlmClient {
         );
 
         let started = Instant::now();
-        let timeout = Duration::from_millis(req.timeout_ms.clamp(3000, 95_000));
+        let total_timeout = Duration::from_millis(req.timeout_ms.clamp(3000, 95_000));
+        let deadline = started + total_timeout;
+        let candidates: Vec<&ResolvedEndpoint> = endpoints.iter().take(3).collect();
         let mut last_err = String::from("no reachable endpoint");
         let mut chosen_ep = primary_ep.clone();
+        let mut hit_client_error = false;
+        let mut had_retryable_failure = false;
 
-        for ep in endpoints.iter().take(3) {
-            chosen_ep = ep.clone();
+        for (idx, ep) in candidates.iter().enumerate() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                last_err = format!("shared timeout ({}ms) exhausted", total_timeout.as_millis());
+                had_retryable_failure = true;
+                break;
+            };
+            if remaining.is_zero() {
+                last_err = format!("shared timeout ({}ms) exhausted", total_timeout.as_millis());
+                had_retryable_failure = true;
+                break;
+            }
+            chosen_ep = (*ep).clone();
             match self
-                .stream_ollama_chat(ep, &payload, &prefix_hash, &cache_key, timeout, &job_id, &req, &model)
+                .stream_ollama_chat(
+                    ep,
+                    &payload,
+                    &prefix_hash,
+                    &cache_key,
+                    remaining,
+                    &job_id,
+                    &req,
+                    &model,
+                )
                 .await
             {
                 Ok(stream_res) => {
+                    record_circuit_success(self.store.state_dir());
                     let dur_ms = started.elapsed().as_millis().max(1) as i64;
                     let p_tok = if stream_res.prompt_tokens > 0 {
                         stream_res.prompt_tokens
@@ -742,7 +1078,7 @@ impl LocalLlmClient {
                     } else {
                         0
                     };
-                    let done_ev = self.telemetry.build_event(TelemetryParams {
+                    let params = TelemetryParams {
                         job_id: job_id.clone(),
                         slot: stream_res.slot,
                         target_host: ep.host.clone(),
@@ -763,40 +1099,56 @@ impl LocalLlmClient {
                         status: "done".into(),
                         workspace_hint: req.workspace_hint.clone(),
                         plugin_overhead: false,
-                    });
-                    self.telemetry.persist_finish_event(
-                        &done_ev,
-                        &req.mode,
-                        prompt_bytes,
-                        stream_res.content.len(),
-                    );
-                    self.telemetry.post_ingest_nonblocking(
-                        Some(ep.monitor_base_url.clone()),
-                        ep.bearer_token.clone(),
-                        "/ingest/finish",
-                        done_ev,
-                    );
-
-                    if !is_local_aide_test_mode() {
-                        if let Some(parent) = cache_file.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let _ = fs::write(&cache_file, &stream_res.content);
-                    }
-
-                    return LlmResponse {
-                        is_error: false,
-                        text: stream_res.content,
-                        tier: tier.into(),
-                        prompt_tokens: p_tok.max(0) as u64,
-                        completion_tokens: c_tok.max(0) as u64,
-                        is_transport_error: false,
                     };
+                    let pending = PendingLlmTelemetry {
+                        params,
+                        event_kind: req.mode.clone(),
+                        in_bytes: prompt_bytes,
+                        out_bytes: stream_res.content.len(),
+                        monitor_url: Some(ep.monitor_base_url.clone()),
+                        bearer_token: ep.bearer_token.clone(),
+                        cache_file: Some(cache_file),
+                        cache_content: Some(stream_res.content.clone()),
+                    };
+
+                    return (
+                        LlmResponse {
+                            is_error: false,
+                            text: stream_res.content,
+                            tier: tier.into(),
+                            prompt_tokens: p_tok.max(0) as u64,
+                            completion_tokens: c_tok.max(0) as u64,
+                            is_transport_error: false,
+                        },
+                        Some(pending),
+                    );
                 }
-                Err(e) => {
+                Err(StreamChatError::ClientError(e)) => {
                     last_err = e;
+                    hit_client_error = true;
+                    break;
+                }
+                Err(StreamChatError::Retryable(e)) => {
+                    last_err = e;
+                    had_retryable_failure = true;
+                    if idx + 1 < candidates.len() {
+                        let backoff = jittered_backoff(&job_id, idx);
+                        if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                            if rem > backoff {
+                                tokio::time::sleep(backoff).await;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
+        }
+
+        if had_retryable_failure && !hit_client_error {
+            record_circuit_failure(self.store.state_dir(), &last_err);
         }
 
         let dur_ms = started.elapsed().as_millis().max(1) as i64;
@@ -831,16 +1183,19 @@ impl LocalLlmClient {
             err_ev,
         );
 
-        LlmResponse {
-            is_error: true,
-            text: format!(
-                "oflo-mcp: local inference unreachable ({last_err}). Proceed directly on the cloud model."
-            ),
-            tier: "local-llm".into(),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            is_transport_error: true,
-        }
+        (
+            LlmResponse {
+                is_error: true,
+                text: format!(
+                    "oflo-mcp: local inference unreachable ({last_err}). Proceed directly on the cloud model."
+                ),
+                tier: "local-llm".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_transport_error: !hit_client_error,
+            },
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -854,9 +1209,13 @@ impl LocalLlmClient {
         job_id: &str,
         req: &LlmRequest,
         model: &str,
-    ) -> Result<StreamChatResult, String> {
+    ) -> Result<StreamChatResult, StreamChatError> {
         let url = format!("{}/api/chat", ep.ollama_base_url);
-        let task_tier = match req.mode.trim().to_ascii_lowercase().as_str() {
+        let (base_mode, explicit_tier) = match req.mode.split_once("|tier:") {
+            Some((m, t)) => (m, Some(t.trim())),
+            None => (req.mode.as_str(), None),
+        };
+        let task_tier = match base_mode.trim().to_ascii_lowercase().as_str() {
             "compact" | "git" => "easy",
             "swarm" | "test-fix" => "complex",
             _ => "routine",
@@ -871,11 +1230,19 @@ impl LocalLlmClient {
             .header("X-Aide-Cache-Key", cache_key)
             .header("X-Oflo-Task-Tier", task_tier)
             .json(payload);
+        if let Some(t) = explicit_tier {
+            if !t.is_empty() {
+                rb = rb.header("X-Oflo-Tier", t);
+            }
+        }
         if let Some(ref tok) = ep.bearer_token {
             rb = rb.bearer_auth(tok);
         }
 
-        let resp = rb.send().await.map_err(|e| e.to_string())?;
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| StreamChatError::Retryable(e.to_string()))?;
         let status = resp.status();
         let slot = resp
             .headers()
@@ -890,9 +1257,18 @@ impl LocalLlmClient {
             .is_some_and(|s| s.eq_ignore_ascii_case("hit"));
 
         if !status.is_success() {
+            let bp_shed = resp
+                .headers()
+                .get("x-oflo-backpressure")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.eq_ignore_ascii_case("shed"));
             let err_body = resp.text().await.unwrap_or_default();
             let snippet: String = err_body.chars().take(240).collect();
-            return Err(format!("HTTP {} {}", status.as_u16(), snippet));
+            let msg = format!("HTTP {} {}", status.as_u16(), snippet);
+            if bp_shed || status.is_client_error() {
+                return Err(StreamChatError::ClientError(msg));
+            }
+            return Err(StreamChatError::Retryable(msg));
         }
 
         let mut content = String::new();
@@ -904,19 +1280,23 @@ impl LocalLlmClient {
         let mut prev_tick_chunks = 0u64;
         let mut first_tok: Option<Instant> = None;
         let mut last_tick = Instant::now();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
 
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let bytes = chunk_res.map_err(|e| e.to_string())?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
+            let bytes = chunk_res.map_err(|e| StreamChatError::Retryable(e.to_string()))?;
+            buf.extend_from_slice(&bytes);
+            let mut cursor = 0usize;
+            while let Some(rel_nl) = buf[cursor..].iter().position(|&b| b == b'\n') {
+                let end = cursor + rel_nl;
+                let line_slice = &buf[cursor..end];
+                cursor = end + 1;
+                let line_str = String::from_utf8_lossy(line_slice);
+                let line = line_str.trim();
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
                     continue;
                 };
                 if let Some(msg) = v.get("message") {
@@ -987,37 +1367,45 @@ impl LocalLlmClient {
                     }
                 }
             }
+            if cursor > 0 {
+                buf.drain(..cursor);
+            }
         }
 
         // Trailing single JSON object (non-streaming or without trailing newline)
-        let rem = buf.trim();
-        if !rem.is_empty() {
-            if let Ok(v) = serde_json::from_str::<Value>(rem) {
-                if let Some(c) = v
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                {
-                    content.push_str(c);
-                }
-                if let Some(p) = v.get("prompt_eval_count").and_then(Value::as_i64) {
-                    prompt_tokens = p;
-                }
-                if let Some(c) = v.get("prompt_cached_count").and_then(Value::as_i64) {
-                    cached_kv_tokens = c;
-                }
-                if let Some(e) = v.get("eval_count").and_then(Value::as_i64) {
-                    completion_tokens = e;
-                }
-                if let Some(d) = v.get("eval_duration").and_then(Value::as_u64) {
-                    eval_duration_ns = d;
+        if !buf.is_empty() {
+            let rem_str = String::from_utf8_lossy(&buf);
+            let rem = rem_str.trim();
+            if !rem.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(rem) {
+                    if let Some(c) = v
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                    {
+                        content.push_str(c);
+                    }
+                    if let Some(p) = v.get("prompt_eval_count").and_then(Value::as_i64) {
+                        prompt_tokens = p;
+                    }
+                    if let Some(c) = v.get("prompt_cached_count").and_then(Value::as_i64) {
+                        cached_kv_tokens = c;
+                    }
+                    if let Some(e) = v.get("eval_count").and_then(Value::as_i64) {
+                        completion_tokens = e;
+                    }
+                    if let Some(d) = v.get("eval_duration").and_then(Value::as_u64) {
+                        eval_duration_ns = d;
+                    }
                 }
             }
         }
 
         let trimmed = content.trim().to_string();
         if trimmed.is_empty() {
-            return Err("empty completion from local model".into());
+            return Err(StreamChatError::Retryable(
+                "empty completion from local model".into(),
+            ));
         }
 
         Ok(StreamChatResult {

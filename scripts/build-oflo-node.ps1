@@ -309,18 +309,28 @@ try {
     Copy-Item -Force -LiteralPath $StageDaemonExe -Destination $isoDaemonExe
     Copy-CleanServerModeBundle -SourceDir $StageServerModeDir -TargetDir $isoSmDir
 
-    $daemonProc = Start-Process -FilePath $isoDaemonExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -Wait -PassThru -NoNewWindow
+    $daemonProc = Start-Process -FilePath $isoDaemonExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -PassThru -NoNewWindow
+    if (-not $daemonProc.WaitForExit(45000)) {
+        try { Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+        throw "Isolated oflo-node.exe --self-test timed out after 45s"
+    }
+    $daemonProc.WaitForExit()
     if ($daemonProc.ExitCode -ne 0) {
         throw "Isolated oflo-node.exe --self-test failed (exit $($daemonProc.ExitCode))"
     }
 
-    $uiProc = Start-Process -FilePath $isoUiExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -Wait -PassThru
+    $uiProc = Start-Process -FilePath $isoUiExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -PassThru
+    if (-not $uiProc.WaitForExit(45000)) {
+        try { Stop-Process -Id $uiProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+        throw "Isolated OfloNode.exe --self-test timed out after 45s"
+    }
+    $uiProc.WaitForExit()
     if ($uiProc.ExitCode -ne 0) {
         throw "Isolated OfloNode.exe --self-test failed (exit $($uiProc.ExitCode))"
     }
 
     $smCtl = Join-Path $isoSmDir 'server-mode.ps1'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $smCtl -Action Apply -Level Aggressive -ClusterAppliance -DryRun -StateDir $isolatedStateDir | Out-Null
+    & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $smCtl -Action Apply -Level Aggressive -ClusterAppliance -DryRun -StateDir $isolatedStateDir | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Staged server-mode.ps1 -Action Apply -Level Aggressive -ClusterAppliance -DryRun failed (exit $LASTEXITCODE)"
     }

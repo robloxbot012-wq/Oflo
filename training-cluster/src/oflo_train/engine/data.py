@@ -360,7 +360,10 @@ class PrefetchAsyncDataLoader:
         self.pin_memory = torch.cuda.is_available() if pin_memory is None else bool(pin_memory)
         self.drop_last = bool(drop_last)
 
-        self._stop_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_stop_event: threading.Event | None = None
+        self._active_queue: queue.Queue[tuple[Any, DataCursor] | Exception | None] | None = None
+        self._active_worker: threading.Thread | None = None
         self._consumed_cursor: DataCursor = self.sampler.get_cursor()
 
     def get_cursor(self) -> DataCursor:
@@ -368,15 +371,48 @@ class PrefetchAsyncDataLoader:
         return DataCursor.from_dict(self._consumed_cursor.to_dict())
 
     def load_cursor(self, cursor: DataCursor) -> None:
+        self._stop_active_worker()
         self.sampler.load_cursor(cursor)
         self._consumed_cursor = DataCursor.from_dict(cursor.to_dict())
 
     def set_epoch(self, epoch: int, *, reset_offset: bool = True) -> None:
+        self._stop_active_worker()
         self.sampler.set_epoch(epoch, reset_offset=reset_offset)
         self._consumed_cursor = self.sampler.get_cursor()
 
+    def _stop_worker(
+        self,
+        stop_event: threading.Event,
+        q: queue.Queue[tuple[Any, DataCursor] | Exception | None],
+        worker: threading.Thread,
+    ) -> None:
+        stop_event.set()
+        while worker.is_alive():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                if worker is threading.current_thread():
+                    break
+                worker.join(timeout=0.02)
+        with self._active_lock:
+            if self._active_worker is worker:
+                self._active_stop_event = None
+                self._active_queue = None
+                self._active_worker = None
+
+    def _stop_active_worker(self) -> None:
+        with self._active_lock:
+            stop_event = self._active_stop_event
+            q = self._active_queue
+            worker = self._active_worker
+            self._active_stop_event = None
+            self._active_queue = None
+            self._active_worker = None
+        if stop_event is not None and q is not None and worker is not None:
+            self._stop_worker(stop_event, q, worker)
+
     def close(self) -> None:
-        self._stop_event.set()
+        self._stop_active_worker()
 
     def __enter__(self) -> PrefetchAsyncDataLoader:
         return self
@@ -384,17 +420,53 @@ class PrefetchAsyncDataLoader:
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.close()
 
+    def _consume(
+        self,
+        stop_event: threading.Event,
+        q: queue.Queue[tuple[Any, DataCursor] | Exception | None],
+        worker: threading.Thread,
+    ) -> Iterator[Any]:
+        try:
+            while True:
+                if stop_event.is_set():
+                    break
+                try:
+                    item = q.get(timeout=0.02)
+                except queue.Empty:
+                    if not worker.is_alive() and q.empty():
+                        break
+                    continue
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                batch, snap = item
+                self._consumed_cursor = snap
+                yield batch
+        finally:
+            self._stop_worker(stop_event, q, worker)
+
     def __iter__(self) -> Iterator[Any]:
-        self._stop_event.clear()
+        self._stop_active_worker()
+        stop_event = threading.Event()
         q: queue.Queue[tuple[Any, DataCursor] | Exception | None] = queue.Queue(
             maxsize=self.prefetch_factor
         )
+
+        def _put_with_stop(item: tuple[Any, DataCursor] | Exception | None) -> bool:
+            while not stop_event.is_set():
+                try:
+                    q.put(item, timeout=0.02)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _producer() -> None:
             try:
                 batch_items: list[Any] = []
                 for idx in self.sampler:
-                    if self._stop_event.is_set():
+                    if stop_event.is_set():
                         return
                     batch_items.append(self.dataset[idx])
                     if len(batch_items) == self.batch_size:
@@ -406,10 +478,11 @@ class PrefetchAsyncDataLoader:
                         if self.pin_memory:
                             batch = _pin_batch_tensors(batch)
                         snap = self.sampler.get_cursor()
-                        q.put((batch, snap))
+                        if not _put_with_stop((batch, snap)):
+                            return
                         batch_items = []
 
-                if batch_items and not self.drop_last and not self._stop_event.is_set():
+                if batch_items and not self.drop_last and not stop_event.is_set():
                     batch = (
                         self.collate_fn(batch_items)
                         if self.collate_fn is not None
@@ -418,37 +491,28 @@ class PrefetchAsyncDataLoader:
                     if self.pin_memory:
                         batch = _pin_batch_tensors(batch)
                     snap = self.sampler.get_cursor()
-                    q.put((batch, snap))
+                    _put_with_stop((batch, snap))
             except Exception as exc:  # pragma: no cover - surfaced to consumer thread
-                q.put(exc)
+                _put_with_stop(exc)
             finally:
-                q.put(None)
+                if not _put_with_stop(None):
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
 
         worker = threading.Thread(
             target=_producer,
             name=f"oflo-prefetch-r{self.sampler.rank}",
             daemon=True,
         )
+        with self._active_lock:
+            self._active_stop_event = stop_event
+            self._active_queue = q
+            self._active_worker = worker
         worker.start()
 
-        try:
-            while True:
-                item = q.get()
-                if item is None:
-                    break
-                if isinstance(item, Exception):
-                    raise item
-                batch, snap = item
-                self._consumed_cursor = snap
-                yield batch
-        finally:
-            self._stop_event.set()
-            # Drain queue so producer unblocks cleanly if caller broke out early
-            while worker.is_alive():
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    worker.join(timeout=0.05)
+        return self._consume(stop_event, q, worker)
 
 
 __all__ = [

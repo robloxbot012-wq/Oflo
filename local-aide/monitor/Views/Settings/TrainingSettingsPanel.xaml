@@ -422,12 +422,10 @@
             </StackPanel>
         </Border>
 
-        <!-- Card 3: Cluster Multi-GPU Training (Advanced Mode) -->
+        <!-- Card 3: Cluster Multi-GPU Training (always visible so users can turn Cluster Training off in Basic mode) -->
         <Border x:Name="ClusterTrainingCard"
                 Style="{DynamicResource AppleCardStyle}"
                 Padding="20,18"
-                theming:SettingsDisclosure.IsAdvanced="True"
-                Visibility="Collapsed"
                 Margin="0,0,0,6">
             <StackPanel>
                 <Grid Margin="0,0,0,12">
