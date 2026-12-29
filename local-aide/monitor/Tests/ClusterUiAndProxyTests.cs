@@ -3028,9 +3028,10 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("new(\"harnesses\", \"Harnesses\", 3)", sheetCs, StringComparison.Ordinal);
         Assert.Contains("new(\"training\", \"Training\", 4)", sheetCs, StringComparison.Ordinal);
         Assert.Contains("new(\"server\", \"Server\", 5)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"quick-test\", \"Quick Test\", 6)", sheetCs, StringComparison.Ordinal);
         Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetCs, StringComparison.Ordinal);
         Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("TestTabPanel", sheetXaml, StringComparison.Ordinal);
+        Assert.Contains("QuickTestTabPanel", sheetXaml, StringComparison.Ordinal);
     }
 
     [Fact]

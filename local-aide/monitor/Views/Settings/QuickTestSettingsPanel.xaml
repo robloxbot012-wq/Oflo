@@ -1,0 +1,128 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.QuickTestSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <StackPanel>
+        <Border Style="{DynamicResource AppleCardStyle}" Padding="20,18" Margin="0,0,0,14">
+            <StackPanel>
+                <Grid Margin="0,0,0,12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Quick Test" Style="{DynamicResource TypeHeadline}"/>
+                        <TextBlock x:Name="TargetEndpointText"
+                                   Text="Probing active Oflo inference endpoint..."
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="ProbeBtn"
+                                Content="Refresh"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Margin="0,0,8,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ProbeBtn_Click"/>
+                        <Button x:Name="ClearBtn"
+                                Content="Clear"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ClearBtn_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Active Model & Metrics Strip -->
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="ModelTagBox"
+                             Grid.Column="0"
+                             Style="{StaticResource TerminalInputStyle}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Padding="8,6"
+                             ToolTip="Model tag sent to /v1/chat/completions (auto-populated from Server PC or Local PC)"/>
+                    <Border x:Name="MetricsBadge"
+                            Grid.Column="1"
+                            Background="{DynamicResource SurfaceControl}"
+                            CornerRadius="8"
+                            Padding="10,5"
+                            Margin="10,0,0,0"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="MetricsBadgeText"
+                                   Text="Ready"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource TextSecondary}"/>
+                    </Border>
+                </Grid>
+
+                <!-- 1-Click Quick Smoke Prompts -->
+                <WrapPanel Margin="0,0,0,10">
+                    <Button Content="Ping (16 tok)" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetPing_Click"/>
+                    <Button Content="Code FizzBuzz" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetCode_Click"/>
+                    <Button Content="Math Check" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,0,4" Click="PresetMath_Click"/>
+                </WrapPanel>
+
+                <!-- Streaming Transcript -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12,10"
+                        Margin="0,0,0,10">
+                    <ScrollViewer x:Name="TranscriptScroll"
+                                  Height="260"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <TextBox x:Name="TranscriptBox"
+                                 Style="{DynamicResource SelectableReadOnlyText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 TextWrapping="Wrap"
+                                 Text="Send a prompt below to test live streaming inference and tok/s."/>
+                    </ScrollViewer>
+                </Border>
+
+                <!-- Prompt Composer -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="PromptBox"
+                             Grid.Column="0"
+                             Style="{StaticResource TerminalInputStyle}"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             MinHeight="46"
+                             MaxHeight="120"
+                             Padding="10,8"
+                             VerticalScrollBarVisibility="Auto"
+                             KeyDown="PromptBox_KeyDown"
+                             ToolTip="Enter to send, Shift+Enter for newline"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="10,0,0,0">
+                        <Button x:Name="StopBtn"
+                                Content="Stop"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Visibility="Collapsed"
+                                Margin="0,0,6,0"
+                                Click="StopBtn_Click"/>
+                        <Button x:Name="SendBtn"
+                                Content="Send"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="SendBtn_Click"/>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

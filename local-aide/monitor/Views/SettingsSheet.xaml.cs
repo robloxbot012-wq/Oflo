@@ -29,7 +29,8 @@ public partial class SettingsSheet : UserControl
         new("network", "Network & Cluster", 2),
         new("harnesses", "Harnesses", 3),
         new("training", "Training", 4),
-        new("server", "Server", 5)
+        new("server", "Server", 5),
+        new("quick-test", "Quick Test", 6)
     };
 
     private const double SidebarRowPitch = 40.0; // 36px button height + 4px margin
@@ -76,6 +77,7 @@ public partial class SettingsSheet : UserControl
     public EngineSettingsPanel EnginePanel => EngineTabPanel;
     public TrainingSettingsPanel TrainingPanel => TrainingTabPanel;
     public ServerSettingsPanel ServerPanel => ServerTabPanel;
+    public QuickTestSettingsPanel QuickTestPanel => QuickTestTabPanel;
 
     public bool IsAdvancedMode => _isAdvancedMode;
     public IReadOnlyList<string> SectionKeys => Sections.Select(s => s.Key).ToArray();
@@ -94,6 +96,7 @@ public partial class SettingsSheet : UserControl
         _sectionButtons["harnesses"] = NavHarnessesBtn;
         _sectionButtons["training"] = NavTrainingBtn;
         _sectionButtons["server"] = NavServerBtn;
+        _sectionButtons["quick-test"] = NavQuickTestBtn;
 
         ApplyTabKey("general", immediate: true);
 
@@ -315,6 +318,7 @@ public partial class SettingsSheet : UserControl
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
             serverModeController: _serverModeController);
+        QuickTestTabPanel.Configure(_ofloConfigStore);
         NetworkClusterTabPanel.Configure(
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
@@ -465,6 +469,7 @@ public partial class SettingsSheet : UserControl
             HarnessesTabPanel.Visibility = _activeTabKey == "harnesses" ? Visibility.Visible : Visibility.Collapsed;
             TrainingTabPanel.Visibility = _activeTabKey == "training" ? Visibility.Visible : Visibility.Collapsed;
             ServerTabPanel.Visibility = _activeTabKey == "server" ? Visibility.Visible : Visibility.Collapsed;
+            QuickTestTabPanel.Visibility = _activeTabKey == "quick-test" ? Visibility.Visible : Visibility.Collapsed;
             SheetScrollViewer?.ScrollToHome();
         }
 
@@ -504,6 +509,10 @@ public partial class SettingsSheet : UserControl
                 else if (tabToRefresh == "server")
                 {
                     ServerTabPanel.RefreshView();
+                }
+                else if (tabToRefresh == "quick-test")
+                {
+                    QuickTestTabPanel.RefreshView();
                 }
             }
 

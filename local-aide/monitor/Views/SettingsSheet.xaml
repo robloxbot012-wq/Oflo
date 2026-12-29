@@ -175,12 +175,21 @@
                                     </StackPanel>
                                 </Button>
 
-                                <Button x:Name="NavServerBtn" Tag="server" Style="{StaticResource SettingsSidebarItemStyle}" Click="SectionNavBtn_Click">
+                                <Button x:Name="NavServerBtn" Tag="server" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <Path Data="{StaticResource IconTrainingServer}" Width="15" Height="15" Stretch="Uniform"
                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                                               StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
                                         <TextBlock Text="Server" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="NavQuickTestBtn" Tag="quick-test" Style="{StaticResource SettingsSidebarItemStyle}" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconNavLocal}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Quick Test" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                             </StackPanel>
@@ -422,6 +431,9 @@
 
                                 <!-- Section 6: Server -->
                                 <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
+
+                                <!-- Section 7: Quick Test -->
+                                <settings:QuickTestSettingsPanel x:Name="QuickTestTabPanel" Visibility="Collapsed"/>
                             </Grid>
                         </ScrollViewer>
 
