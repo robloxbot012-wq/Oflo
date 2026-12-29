@@ -616,4 +616,76 @@ public sealed class ContainerClusterTrainingTests
             await Task.WhenAny(serveTask, Task.Delay(300));
         }
     }
+
+    [Fact]
+    public void StrataTrainingPolicy_AndTelemetryDto_RoundTripCamelAndSnakeCaseWithMixedLanParity()
+    {
+        var def = ClusterTrainingConfigDto.Default;
+        Assert.Equal("auto", def.StrataOffload);
+        Assert.Equal(0, def.StrataVramCacheMb);
+        Assert.Equal(0, def.StrataRamCacheMb);
+        Assert.Equal("", def.StrataNvmeCacheDir);
+        Assert.Equal(96, def.StrataNvmeCacheCapGb);
+        Assert.False(def.RoutedExpertLora);
+        Assert.True(def.AutoExportGgufLora);
+        Assert.True(def.HotReloadStrataInference);
+
+        var custom = def with
+        {
+            StrataOffload = "OFF",
+            StrataVramCacheMb = 14336,
+            StrataRamCacheMb = 10240,
+            StrataNvmeCacheDir = @"E:\Oflo\strata-train-cache",
+            RoutedExpertLora = true
+        };
+        string cfgJson = JsonSerializer.Serialize(custom);
+        Assert.Contains("\"strataOffload\":\"off\"", cfgJson);
+        Assert.Contains("\"strataVramCacheMb\":14336", cfgJson);
+        Assert.Contains("\"routedExpertLora\":true", cfgJson);
+        var cfgRoundTrip = JsonSerializer.Deserialize<ClusterTrainingConfigDto>(cfgJson);
+        Assert.NotNull(cfgRoundTrip);
+        Assert.Equal("off", cfgRoundTrip!.StrataOffload);
+        Assert.Equal(14336, cfgRoundTrip.StrataVramCacheMb);
+        Assert.Equal(10240, cfgRoundTrip.StrataRamCacheMb);
+        Assert.Equal(@"E:\Oflo\strata-train-cache", cfgRoundTrip.StrataNvmeCacheDir);
+        Assert.True(cfgRoundTrip.RoutedExpertLora);
+
+        // Mixed-LAN link class enum & badge parity
+        var nodeFromMixed = JsonSerializer.Deserialize<ClusterNodeCapabilityDto>(@"{""nodeId"":""n1"",""linkClass"":""mixed_lan""}");
+        Assert.NotNull(nodeFromMixed);
+        Assert.Equal(ClusterCapabilityLinkClass.LanWifi, nodeFromMixed!.LinkClass);
+        Assert.Equal("MIXED LAN", ClusterTelemetryFormatter.FormatLinkClassBadge("mixed_lan"));
+
+        // Both Python snake_case and Rust camelCase strataTraining payloads parse cleanly
+        const string snakeStatus = @"{
+          ""state"": ""running"",
+          ""strata_training"": {
+            ""active"": true,
+            ""fit_tier"": ""cluster_strata_1f1b"",
+            ""vram_hit_rate"": 0.64,
+            ""ram_hit_rate"": 0.21,
+            ""nvme_hit_rate"": 0.15,
+            ""nvme_read_mbps"": 5840.5,
+            ""h2d_overlap_pct"": 89.2,
+            ""vram_cache_used_mb"": 14100.0,
+            ""vram_cache_budget_mb"": 15000.0,
+            ""ram_cache_used_mb"": 9800.0,
+            ""ram_cache_budget_mb"": 12288.0,
+            ""nvme_cache_used_mb"": 42000.0,
+            ""cache_oom_evictions"": 1,
+            ""routed_expert_lora"": true,
+            ""exported_gguf_lora_path"": ""E:\\Oflo\\adapter-lora-f16.gguf""
+          }
+        }";
+        var parsed = LanStatsServer.ParseTrainingStatusTolerant(snakeStatus);
+        Assert.NotNull(parsed.StrataTraining);
+        Assert.True(parsed.StrataTraining!.Active);
+        Assert.Equal("cluster_strata_1f1b", parsed.StrataTraining.FitTier);
+        Assert.Equal(0.64, parsed.StrataTraining.VramHitRate, 3);
+        Assert.Equal(5840.5, parsed.StrataTraining.NvmeReadMbps, 1);
+        Assert.True(parsed.StrataTraining.RoutedExpertLora);
+        Assert.Equal(@"E:\Oflo\adapter-lora-f16.gguf", parsed.ExportedGgufLoraPath);
+        Assert.Contains("VRAM 64%", parsed.StrataTraining.FormatSummaryLine());
+        Assert.Contains("5840.5 MB/s", parsed.StrataTraining.FormatSummaryLine());
+    }
 }

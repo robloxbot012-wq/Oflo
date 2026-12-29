@@ -25,7 +25,16 @@ from oflo_train.model.introspect import (
     get_effective_text_config,
     resolve_dotted_module,
 )
-from oflo_train.schemas import ComputeDtype, LoraConfigSpec, QuantizationMode
+from oflo_train.model.strata_experts import (
+    ExpertDiskLocator,
+    MoELayerTopology,
+    StrataExpertStore,
+    StrataOffloadProxy,
+    attach_strata_proxies_to_stage_layers,
+    is_router_module,
+    resolve_disk_key_with_renamings,
+)
+from oflo_train.schemas import ComputeDtype, LoraConfigSpec, QuantizationMode, StrataOffloadConfig
 from oflo_train.transport.base import TensorTransport
 
 try:
@@ -440,6 +449,8 @@ class PipelineStageModule(nn.Module):
         self.gradient_checkpointing = bool(grad_checkpointing)
         self.adapter_name = adapter_name
         self.lora_injected = False
+        self.strata_store: StrataExpertStore | None = None
+        self.strata_proxies: list[StrataOffloadProxy] = []
 
         # Preserve EXACT top-level HF attribute names (including nested VLM paths like `model.language_model`)
         parts = spec.backbone_attr.split(".")
@@ -510,15 +521,46 @@ class PipelineStageModule(nn.Module):
                 was_disabled = bool(getattr(mod, "disable_adapters", False))
                 tuner_layers.append((mod, was_disabled))
                 mod.enable_adapters(False)
+        proxy_prev = [(p, p.adapters_disabled) for p in self.strata_proxies]
+        for p, _ in proxy_prev:
+            p.adapters_disabled = True
         try:
             yield
         finally:
             for mod, was_disabled in tuner_layers:
                 mod.enable_adapters(not was_disabled)
+            for p, prev in proxy_prev:
+                p.adapters_disabled = prev
+
+    def release_strata_gpu(self) -> None:
+        if self.strata_store is not None:
+            self.strata_store.release_all_gpu()
+
+    def close_strata(self) -> None:
+        if self.strata_store is not None:
+            self.strata_store.close()
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         """Deterministic list of trainable parameters on this stage."""
         return [p for _, p in sorted(self.named_parameters()) if p.requires_grad]
+
+    def global_grad_norm_sq_local(self) -> float:
+        """Exact IEEE-754 FP64 sum of squared gradients across GPU dense LoRA + CPU routed LoRA."""
+        total = 0.0
+        for p in self.trainable_parameters():
+            if p.grad is not None:
+                total += float(p.grad.detach().double().pow(2).sum().item())
+        if self.strata_store is not None and self.strata_store.lora_bank is not None:
+            total += self.strata_store.lora_bank.grad_norm_sq_f64()
+        return total
+
+    def scale_all_grads(self, coef: float) -> None:
+        """Scale gradients across BOTH GPU trainable params and CPU routed-expert LoRA bank."""
+        for p in self.trainable_parameters():
+            if p.grad is not None:
+                p.grad.mul_(coef)
+        if self.strata_store is not None and self.strata_store.lora_bank is not None:
+            self.strata_store.lora_bank.scale_grads_(coef)
 
     def adapter_state_dict(
         self,
@@ -539,6 +581,13 @@ class PipelineStageModule(nn.Module):
                     key = f"base_model.model.{key}"
             tensor = param.detach().cpu().clone() if detach_cpu else param.detach().clone()
             out[key] = tensor
+        if self.strata_store is not None and self.strata_store.lora_bank is not None:
+            if self.strata_store.sparse_optimizer is not None:
+                self.strata_store.sparse_optimizer.flush_lazy_weight_decay()
+            routed_sd = self.strata_store.lora_bank.export_state_dict(
+                canonical_peft_keys=canonical_peft_keys
+            )
+            out.update(routed_sd)
         return out
 
     def load_adapter_state_dict(
@@ -558,13 +607,22 @@ class PipelineStageModule(nn.Module):
                 canonical_to_local[stripped] = local_name
                 canonical_to_local[f"base_model.model.{stripped}"] = local_name
 
+        routed_loaded_keys: set[str] = set()
+        if self.strata_store is not None and self.strata_store.lora_bank is not None:
+            routed_sd = {k: v for k, v in state_dict.items() if k not in canonical_to_local}
+            if routed_sd:
+                n_routed = self.strata_store.lora_bank.load_state_dict(routed_sd)
+                if n_routed > 0:
+                    routed_loaded_keys = set(routed_sd.keys())
+
         loaded: set[str] = set()
         unexpected: list[str] = []
         with torch.no_grad():
             for incoming_key, tensor in state_dict.items():
                 target_name = canonical_to_local.get(incoming_key)
                 if target_name is None:
-                    unexpected.append(incoming_key)
+                    if incoming_key not in routed_loaded_keys:
+                        unexpected.append(incoming_key)
                     continue
                 param = local_params[target_name]
                 param.copy_(tensor.to(device=param.device, dtype=param.dtype))
@@ -704,11 +762,23 @@ class PipelineStageModule(nn.Module):
             mask_kwargs["cache_position"] = (
                 torch.arange(hidden_states.shape[1], device=hidden_states.device, dtype=torch.long) + past_seen
             )
-        if self.spec.hybrid_layer_types is not None and create_sliding_window_causal_mask is not None:
-            return {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-            }
+        if self.spec.hybrid_layer_types is not None:
+            full_mask = create_causal_mask(**mask_kwargs)
+            masks: dict[str, torch.Tensor | None] = {"full_attention": full_mask}
+            if (
+                "sliding_attention" in self.spec.hybrid_layer_types
+                and create_sliding_window_causal_mask is not None
+                and getattr(get_effective_text_config(self.spec.config), "sliding_window", None) is not None
+            ):
+                masks["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
+            if "chunked_attention" in self.spec.hybrid_layer_types:
+                try:
+                    from transformers.masking_utils import create_chunked_causal_mask
+
+                    masks["chunked_attention"] = create_chunked_causal_mask(**mask_kwargs)
+                except Exception:
+                    masks["chunked_attention"] = full_mask
+            return masks
         return create_causal_mask(**mask_kwargs)
 
     def _compute_rotary_embeddings(
@@ -735,12 +805,17 @@ class PipelineStageModule(nn.Module):
         rotary_map: dict[str, tuple[torch.Tensor, torch.Tensor]],
         past_key_values: Any | None,
         use_cache: bool,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         call_spec = self.spec.layer_call_spec
         kwargs: dict[str, Any] = {}
 
         if call_spec.accepts_attention_mask:
-            if isinstance(prepared_mask, dict):
+            if call_spec.dict_attention_mask:
+                kwargs["attention_mask"] = (
+                    prepared_mask if isinstance(prepared_mask, dict) else {"full_attention": prepared_mask}
+                )
+            elif isinstance(prepared_mask, dict):
                 ltype = (
                     self.spec.hybrid_layer_types[layer_idx]
                     if self.spec.hybrid_layer_types is not None
@@ -758,8 +833,12 @@ class PipelineStageModule(nn.Module):
             kwargs["use_cache"] = use_cache
         if call_spec.cache_kwarg is not None:
             kwargs[call_spec.cache_kwarg] = past_key_values
+        if call_spec.accepts_input_ids and input_ids is not None:
+            kwargs["input_ids"] = input_ids
         if call_spec.accepts_position_embeddings and rotary_map:
-            if (
+            if call_spec.dict_position_embeddings:
+                kwargs["position_embeddings"] = rotary_map
+            elif (
                 self.spec.hybrid_layer_types is not None
                 and self.spec.hybrid_layer_types[layer_idx] == "sliding_attention"
                 and "rotary_emb_local" in rotary_map
@@ -848,6 +927,19 @@ class PipelineStageModule(nn.Module):
 
         for idx in range(self.layer_start, self.layer_end):
             layer = layers[str(idx)]
+            if (
+                self.strata_store is not None
+                and self.spec.has_hash_moe
+                and input_ids is not None
+                and (idx + 1) < self.layer_end
+            ):
+                nxt_layer = layers[str(idx + 1)]
+                for _, child_m in nxt_layer.named_modules():
+                    tid2eid = getattr(child_m, "tid2eid", None)
+                    if isinstance(tid2eid, torch.Tensor):
+                        self.strata_store.prefetch_hash_moe_forward(idx + 1, input_ids, tid2eid)
+                        break
+
             if use_ckpt:
                 # PyTorch checkpoint requires at least one tensor input with requires_grad=True
                 if not hidden_states.requires_grad:
@@ -868,6 +960,7 @@ class PipelineStageModule(nn.Module):
                         rotary_map=rotary_map,
                         past_key_values=None,
                         use_cache=False,
+                        input_ids=input_ids,
                     )
 
                 hidden_states = grad_checkpoint(_ckpt_fn, hidden_states, use_reentrant=False)
@@ -882,6 +975,7 @@ class PipelineStageModule(nn.Module):
                     rotary_map=rotary_map,
                     past_key_values=past_key_values,
                     use_cache=use_cache,
+                    input_ids=input_ids,
                 )
 
         logits: torch.Tensor | None = None
@@ -935,6 +1029,8 @@ def _quantize_decoder_linears_nf4(
         targets: list[tuple[nn.Module, str, str, nn.Linear]] = []
         for sub_name, sub_mod in layer_mod.named_modules():
             if type(sub_mod) is nn.Linear:
+                if is_router_module(sub_name, sub_mod, sub_mod.in_features):
+                    continue
                 parts = sub_name.rsplit(".", 1)
                 if len(parts) == 2:
                     parent = layer_mod.get_submodule(parts[0])
@@ -990,12 +1086,20 @@ def _load_selective_safetensors_keys(
 
     shard_to_keys: dict[str, list[tuple[str, str]]] = {}
     for target_key in sorted(owned_keys):
-        source_key = target_key
-        if source_key not in spec.safetensors_weight_map:
+        source_key = resolve_disk_key_with_renamings(
+            target_key,
+            spec.safetensors_weight_map,
+            spec.weight_renamings,
+        )
+        if source_key is None:
             if fallback_tied_lm_head and target_key == spec.lm_head_weight_key:
-                source_key = spec.embed_weight_key
-            else:
-                continue
+                source_key = resolve_disk_key_with_renamings(
+                    spec.embed_weight_key,
+                    spec.safetensors_weight_map,
+                    spec.weight_renamings,
+                )
+        if source_key is None:
+            continue
         shard_name = spec.safetensors_weight_map.get(source_key)
         if shard_name is None:
             continue
@@ -1045,6 +1149,22 @@ def _reinitialize_rotary_modules(
         setattr(backbone, attr, fresh)
 
 
+def _select_stage_strata_topologies(
+    spec: ModelArchitectureSpec,
+    layer_start: int,
+    layer_end: int,
+    strata_config: StrataOffloadConfig | None,
+) -> list[MoELayerTopology]:
+    if strata_config is None or not strata_config.active:
+        return []
+    moe_stage = [t for t in spec.moe_topologies if layer_start <= t.layer_idx < layer_end]
+    if moe_stage:
+        return moe_stage
+    if strata_config.offload_dense_ffn or not spec.moe_topologies:
+        return [t for t in spec.dense_ffn_topologies if layer_start <= t.layer_idx < layer_end]
+    return []
+
+
 def load_pipeline_stage(
     spec: ModelArchitectureSpec,
     *,
@@ -1060,6 +1180,10 @@ def load_pipeline_stage(
     source_model: nn.Module | None = None,
     backend: DeviceBackend | None = None,
     trust_remote_code: bool = False,
+    strata_config: StrataOffloadConfig | None = None,
+    strata_vram_cache_mb: int | None = None,
+    strata_ram_cache_mb: int | None = None,
+    strata_nvme_cache_dir: str | None = None,
 ) -> PipelineStageModule:
     """Build a zero-monkey-patch `PipelineStageModule` selectively loading ONLY this stage's weights."""
     target_device = torch.device(device)
@@ -1076,6 +1200,52 @@ def load_pipeline_stage(
             can_nf4 = can_nf4 and desc.supports_nf4
         if not can_nf4:
             effective_quant = "none"
+
+    stage_strata_topos = _select_stage_strata_topologies(spec, layer_start, layer_end, strata_config)
+
+    def _build_and_attach_strata(
+        stage_mod: PipelineStageModule,
+        mem_source: nn.Module | None,
+    ) -> None:
+        if not stage_strata_topos or strata_config is None:
+            return
+        topo_map = {t.layer_idx: t for t in stage_strata_topos}
+        locator = ExpertDiskLocator(
+            topo_map,
+            model_dir=spec.model_dir,
+            safetensors_weight_map=spec.safetensors_weight_map,
+            hf_repo_id=spec.hf_repo_id,
+            hf_revision=spec.hf_revision,
+            layers_prefix=spec.layers_prefix,
+            renamings=spec.weight_renamings,
+            source_model=mem_source,
+        )
+        eff_vram_mb = strata_vram_cache_mb if strata_vram_cache_mb is not None else strata_config.vram_cache_mb
+        eff_ram_mb = strata_ram_cache_mb if strata_ram_cache_mb is not None else strata_config.ram_cache_mb
+        eff_nvme_dir = strata_nvme_cache_dir if strata_nvme_cache_dir is not None else strata_config.nvme_cache_dir
+        strata_quant: str = "nf4" if effective_quant == "nf4" else "none"
+        model_hash = f"{spec.model_type}_{spec.num_layers}l_{spec.hidden_size}h"
+        store = StrataExpertStore(
+            topo_map,
+            locator,
+            device=target_device,
+            compute_dtype=torch_dtype,
+            quantization_mode="nf4" if strata_quant == "nf4" else "none",
+            vram_cache_mb=eff_vram_mb,
+            ram_cache_mb=eff_ram_mb,
+            nvme_cache_dir=eff_nvme_dir,
+            nvme_cache_cap_gb=strata_config.nvme_cache_cap_gb,
+            model_hash=model_hash,
+            routed_expert_lora=strata_config.routed_expert_lora,
+            lora_r=lora_config.r if lora_config is not None else 16,
+            lora_alpha=lora_config.alpha if lora_config is not None else 32,
+            lora_use_rslora=lora_config.use_rslora if lora_config is not None else True,
+            layers_prefix=spec.layers_prefix,
+            fit_tier=strata_config.fit_tier,
+        )
+        proxies = attach_strata_proxies_to_stage_layers(stage_mod.layers_dict, stage_strata_topos, store)
+        stage_mod.strata_store = store
+        stage_mod.strata_proxies = proxies
 
     if source_model is not None:
         # Fast in-memory slice (used for unit/equivalence tests and in-memory models)
@@ -1114,6 +1284,7 @@ def load_pipeline_stage(
             quantization_mode=effective_quant,
             grad_checkpointing=grad_checkpointing,
         )
+        _build_and_attach_strata(stage, source_model)
         if effective_quant == "nf4":
             src_sd = {k: v.detach().cpu() for k, v in stage.state_dict().items()}
             _quantize_decoder_linears_nf4(
@@ -1179,6 +1350,9 @@ def load_pipeline_stage(
             quantization_mode=effective_quant,
             grad_checkpointing=grad_checkpointing,
         )
+
+    # Swap StrataOffloadProxy AFTER exiting init_empty_weights() and BEFORE enumerating owned_keys
+    _build_and_attach_strata(stage, None)
 
     # Enumerate exact owned parameter & buffer keys on this stage
     owned_param_keys = {k for k, _ in stage.named_parameters()}

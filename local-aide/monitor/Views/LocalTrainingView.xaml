@@ -479,6 +479,57 @@
                         </DockPanel>
                     </Border>
 
+                    <!-- Sub-row A2b: Compact Strata 3-Tier Training Telemetry Pill (shown only when Strata offload is active) -->
+                    <Border x:Name="StrataTrainingTelemetryPill"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource TintBlueBg}"
+                            BorderBrush="{DynamicResource SignalBlue}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="9,4"
+                            Margin="0,0,0,6">
+                        <DockPanel>
+                            <Border x:Name="StrataGgufLoraBadge"
+                                    DockPanel.Dock="Right"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="7,1"
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0">
+                                <TextBlock x:Name="StrataGgufLoraBadgeText"
+                                           Text="GGUF LoRA READY"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                            </Border>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Rectangle Width="6"
+                                           Height="6"
+                                           Fill="{DynamicResource SignalBlue}"
+                                           Margin="0,0,7,0"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock Text="STRATA 3-TIER:"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10.5"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource SignalBlue}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,7,0"/>
+                                <TextBox x:Name="StrataTelemetrySummaryText"
+                                         Style="{DynamicResource SelectableReadOnlyText}"
+                                         Text=""
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="10.5"
+                                         Foreground="{DynamicResource TextPrimary}"
+                                         VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
                     <!-- Sub-row A3: Live Per-Node Cluster Training Worker Cards & Actionable Error Banner -->
                     <WrapPanel x:Name="ClusterTrainWorkerCardsPanel"
                                Orientation="Horizontal"

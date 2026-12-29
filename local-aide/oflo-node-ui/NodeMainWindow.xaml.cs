@@ -164,11 +164,7 @@ public partial class NodeMainWindow : Window
             : (!string.IsNullOrWhiteSpace(status.WorkerPhase) && !status.WorkerPhase.Equals("idle", StringComparison.OrdinalIgnoreCase)
                 ? $"{workerTelemetry}  ·  {leaseLine}"
                 : leaseLine);
-        StrataStreamingBadgeText.Text = status.OperatingState == NodeOperatingState.ActiveBackbone
-            ? $"STRATA: CLUSTER RPC CONTRIBUTOR ({status.Network.LinkClass}) · SERVER-PC PRIMARY NVMe STREAM"
-            : (status.Coordinator.Paired
-                ? $"STRATA: PAIRED TO SERVER PC ({status.Coordinator.HostName}) · SERVER-PC PRIMARY NVMe"
-                : "STRATA: SERVER-PC PRIMARY NVMe · STANDBY FOR WIRED RPC0");
+        StrataStreamingBadgeText.Text = NodeApplianceFormatting.FormatStrataBadge(status);
 
         // Proprietary Server Mode status
         ServerModeHeaderText.Text = NodeApplianceFormatting.FormatServerModeHeader(status.ServerMode);

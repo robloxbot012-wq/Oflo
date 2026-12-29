@@ -39,7 +39,8 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
                     return (T)(object)ClusterCapabilityLinkClass.EthernetSwitch;
                 if (compact.Equals("directethernet", StringComparison.OrdinalIgnoreCase))
                     return (T)(object)ClusterCapabilityLinkClass.EthernetDirect;
-                if (compact.Equals("wifi", StringComparison.OrdinalIgnoreCase))
+                if (compact.Equals("wifi", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("mixedlan", StringComparison.OrdinalIgnoreCase))
                     return (T)(object)ClusterCapabilityLinkClass.LanWifi;
             }
             if (typeof(T) == typeof(ClusterParallelismMode))
@@ -250,6 +251,100 @@ public sealed record BoundEndpointDto
 }
 
 /// <summary>
+/// Live 3-tier Strata training cache hit-rate and NVMe streaming telemetry DTO
+/// mirroring Rust <c>oflo_core::strata::StrataTrainingTelemetryDto</c> (accepts camelCase and snake_case).
+/// </summary>
+public sealed record StrataTrainingTelemetryDto
+{
+    private bool _active;
+    private string _fitTier = "";
+    private double _vramHitRate;
+    private double _ramHitRate;
+    private double _nvmeHitRate;
+    private double _nvmeReadMbps;
+    private double _h2dOverlapPct;
+    private double _vramCacheUsedMb;
+    private double _vramCacheBudgetMb;
+    private double _ramCacheUsedMb;
+    private double _ramCacheBudgetMb;
+    private double _nvmeCacheUsedMb;
+    private int _cacheOomEvictions;
+    private bool _routedExpertLora;
+    private string? _exportedGgufLoraPath;
+
+    [JsonPropertyName("active")] public bool Active { get => _active; init => _active = value; }
+
+    [JsonPropertyName("fitTier")] public string FitTier { get => _fitTier; init => _fitTier = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("fit_tier"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FitTierSnake { get => null; init { if (value != null && string.IsNullOrEmpty(_fitTier)) _fitTier = value; } }
+
+    [JsonPropertyName("vramHitRate")] public double VramHitRate { get => _vramHitRate; init => _vramHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("vram_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? VramHitRateSnake { get => null; init { if (value.HasValue) _vramHitRate = value.Value; } }
+
+    [JsonPropertyName("ramHitRate")] public double RamHitRate { get => _ramHitRate; init => _ramHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("ram_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RamHitRateSnake { get => null; init { if (value.HasValue) _ramHitRate = value.Value; } }
+
+    [JsonPropertyName("nvmeHitRate")] public double NvmeHitRate { get => _nvmeHitRate; init => _nvmeHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nvme_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? NvmeHitRateSnake { get => null; init { if (value.HasValue) _nvmeHitRate = value.Value; } }
+
+    [JsonPropertyName("nvmeReadMbps")] public double NvmeReadMbps { get => _nvmeReadMbps; init => _nvmeReadMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nvme_read_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? NvmeReadMbpsSnake { get => null; init { if (value.HasValue) _nvmeReadMbps = value.Value; } }
+
+    [JsonPropertyName("h2dOverlapPct")] public double H2dOverlapPct { get => _h2dOverlapPct; init => _h2dOverlapPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("h2d_overlap_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? H2dOverlapPctSnake { get => null; init { if (value.HasValue) _h2dOverlapPct = value.Value; } }
+
+    [JsonPropertyName("vramCacheUsedMb")] public double VramCacheUsedMb { get => _vramCacheUsedMb; init => _vramCacheUsedMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("vram_cache_used_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? VramCacheUsedMbSnake { get => null; init { if (value.HasValue) _vramCacheUsedMb = value.Value; } }
+
+    [JsonPropertyName("vramCacheBudgetMb")] public double VramCacheBudgetMb { get => _vramCacheBudgetMb; init => _vramCacheBudgetMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("vram_cache_budget_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? VramCacheBudgetMbSnake { get => null; init { if (value.HasValue) _vramCacheBudgetMb = value.Value; } }
+
+    [JsonPropertyName("ramCacheUsedMb")] public double RamCacheUsedMb { get => _ramCacheUsedMb; init => _ramCacheUsedMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("ram_cache_used_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RamCacheUsedMbSnake { get => null; init { if (value.HasValue) _ramCacheUsedMb = value.Value; } }
+
+    [JsonPropertyName("ramCacheBudgetMb")] public double RamCacheBudgetMb { get => _ramCacheBudgetMb; init => _ramCacheBudgetMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("ram_cache_budget_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RamCacheBudgetMbSnake { get => null; init { if (value.HasValue) _ramCacheBudgetMb = value.Value; } }
+
+    [JsonPropertyName("nvmeCacheUsedMb")] public double NvmeCacheUsedMb { get => _nvmeCacheUsedMb; init => _nvmeCacheUsedMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nvme_cache_used_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? NvmeCacheUsedMbSnake { get => null; init { if (value.HasValue) _nvmeCacheUsedMb = value.Value; } }
+
+    [JsonPropertyName("cacheOomEvictions")] public int CacheOomEvictions { get => _cacheOomEvictions; init => _cacheOomEvictions = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cache_oom_evictions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CacheOomEvictionsSnake { get => null; init { if (value.HasValue) _cacheOomEvictions = value.Value; } }
+
+    [JsonPropertyName("routedExpertLora")] public bool RoutedExpertLora { get => _routedExpertLora; init => _routedExpertLora = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("routed_expert_lora"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? RoutedExpertLoraSnake { get => null; init { if (value.HasValue) _routedExpertLora = value.Value; } }
+
+    [JsonPropertyName("exportedGgufLoraPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPath { get => _exportedGgufLoraPath; init => _exportedGgufLoraPath = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("exported_gguf_lora_path"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPathSnake { get => null; init { if (value != null && _exportedGgufLoraPath == null) _exportedGgufLoraPath = value; } }
+
+    public string FormatSummaryLine()
+    {
+        double vramPct = Math.Clamp(VramHitRate * 100.0, 0.0, 100.0);
+        double ramPct = Math.Clamp(RamHitRate * 100.0, 0.0, 100.0);
+        double nvmePct = Math.Clamp(NvmeHitRate * 100.0, 0.0, 100.0);
+        string tierTag = string.IsNullOrWhiteSpace(FitTier) ? "strata_3tier" : FitTier.Trim();
+        string routedTag = RoutedExpertLora ? " · Routed LoRA" : "";
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"VRAM {vramPct:0.#}% · RAM {ramPct:0.#}% · NVMe {nvmePct:0.#}% · {NvmeReadMbps:0.#} MB/s · H2D {H2dOverlapPct:0.#}% · {tierTag}{routedTag}");
+    }
+}
+
+/// <summary>
 /// Optional cluster training throughput/speedup and mixed-link async telemetry metrics parsed from
 /// <c>training-status.json</c> (supports both camelCase and snake_case keys from Python trainers,
 /// Rust control plane, and remote <c>/stats</c>).
@@ -284,6 +379,8 @@ public sealed record ClusterTrainingTelemetrySnapshot
     private double? _goodputMbps;
     private string? _clusterError;
     private string? _degradedSoloReason;
+    private StrataTrainingTelemetryDto? _strataTraining;
+    private string? _exportedGgufLoraPath;
 
     [JsonPropertyName("clusterSamplesPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? ClusterSamplesPerSec { get => _clusterSamplesPerSec; init => _clusterSamplesPerSec = value; }
@@ -425,6 +522,16 @@ public sealed record ClusterTrainingTelemetrySnapshot
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("degraded_solo_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DegradedSoloReasonSnake { get => null; init { if (value != null && _degradedSoloReason == null) _degradedSoloReason = value; } }
 
+    [JsonPropertyName("strataTraining"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StrataTrainingTelemetryDto? StrataTraining { get => _strataTraining; init => _strataTraining = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("strata_training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StrataTrainingTelemetryDto? StrataTrainingSnake { get => null; init { if (value != null && _strataTraining == null) _strataTraining = value; } }
+
+    [JsonPropertyName("exportedGgufLoraPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPath { get => _exportedGgufLoraPath; init => _exportedGgufLoraPath = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("exported_gguf_lora_path"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPathSnake { get => null; init { if (value != null && _exportedGgufLoraPath == null) _exportedGgufLoraPath = value; } }
+
     [JsonIgnore]
     public double? EffectiveMonotonicSpeedupPct
     {
@@ -468,6 +575,8 @@ public sealed record ClusterTrainingTelemetrySnapshot
         || GoodputMbps.HasValue
         || !string.IsNullOrWhiteSpace(ClusterError)
         || !string.IsNullOrWhiteSpace(DegradedSoloReason)
+        || StrataTraining != null
+        || !string.IsNullOrWhiteSpace(ExportedGgufLoraPath)
         || (BoundCoordinatorEndpoints is { Count: > 0 });
 }
 
@@ -581,6 +690,22 @@ public static class ClusterTrainingTelemetryStore
         double? goodputMbps = ReadDouble(el, "goodputMbps", "goodput_mbps");
         string? clusterError = ReadString(el, "clusterError", "cluster_error");
         string? degradedSoloReason = ReadString(el, "degradedSoloReason", "degraded_solo_reason");
+        string? exportedGgufLoraPath = ReadString(el, "exportedGgufLoraPath", "exported_gguf_lora_path");
+        StrataTrainingTelemetryDto? strataTraining = null;
+        foreach (string key in new[] { "strataTraining", "strata_training" })
+        {
+            if (el.TryGetProperty(key, out var stEl) && stEl.ValueKind == JsonValueKind.Object)
+            {
+                try
+                {
+                    strataTraining = JsonSerializer.Deserialize<StrataTrainingTelemetryDto>(stEl.GetRawText());
+                }
+                catch { }
+                if (strataTraining != null) break;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(exportedGgufLoraPath) && !string.IsNullOrWhiteSpace(strataTraining?.ExportedGgufLoraPath))
+            exportedGgufLoraPath = strataTraining!.ExportedGgufLoraPath;
 
         var nodes = new List<string>();
         foreach (string key in new[] { "participatingNodes", "participating_nodes" })
@@ -662,7 +787,9 @@ public static class ClusterTrainingTelemetryStore
             RttMs = rttMs,
             GoodputMbps = goodputMbps,
             ClusterError = clusterError,
-            DegradedSoloReason = degradedSoloReason
+            DegradedSoloReason = degradedSoloReason,
+            StrataTraining = strataTraining,
+            ExportedGgufLoraPath = exportedGgufLoraPath
         };
 
         return snapshot.HasAnyMetric || nodes.Count > 0 ? snapshot : null;
@@ -1947,6 +2074,7 @@ public static class ClusterTelemetryFormatter
         {
             "ethernetdirect" or "ethernet_direct" or "direct_ethernet" or "directethernet" => "ETH DIRECT",
             "ethernetswitch" or "ethernet_switch" or "wiredethernet" or "lan_ethernet" or "lanethernet" => "ETH SWITCH",
+            "mixed_lan" or "mixedlan" => "MIXED LAN",
             "lanwifi" or "lan_wifi" or "wifi" => "LAN WI-FI",
             "loopback" => "LOCAL",
             _ => ""
@@ -2625,6 +2753,27 @@ public sealed record ClusterTrainingConfigDto
     [JsonPropertyName("restartBackoffMaxMs")] public long RestartBackoffMaxMs { get; init; } = 60000;
     [JsonPropertyName("rollbackEvalTolerance")] public double RollbackEvalTolerance { get; init; } = 0.02;
 
+    private string _strataOffload = "auto";
+    [JsonPropertyName("strataOffload")]
+    public string StrataOffload
+    {
+        get => _strataOffload;
+        init => _strataOffload = NormalizeStrataOffload(value);
+    }
+    [JsonPropertyName("strataVramCacheMb")] public int StrataVramCacheMb { get; init; } = 0;
+    [JsonPropertyName("strataRamCacheMb")] public int StrataRamCacheMb { get; init; } = 0;
+    [JsonPropertyName("strataNvmeCacheDir")] public string StrataNvmeCacheDir { get; init; } = "";
+    [JsonPropertyName("strataNvmeCacheCapGb")] public int StrataNvmeCacheCapGb { get; init; } = 96;
+    [JsonPropertyName("routedExpertLora")] public bool RoutedExpertLora { get; init; } = false;
+    [JsonPropertyName("autoExportGgufLora")] public bool AutoExportGgufLora { get; init; } = true;
+    [JsonPropertyName("hotReloadStrataInference")] public bool HotReloadStrataInference { get; init; } = true;
+
+    public static string NormalizeStrataOffload(string? raw)
+    {
+        string norm = (raw ?? "").Trim().ToLowerInvariant();
+        return norm is "off" or "disabled" or "false" or "0" or "none" ? "off" : "auto";
+    }
+
     /// <summary>
     /// Resolves effective fail-loud <c>requireCluster</c> behavior: defaults to <c>true</c>
     /// whenever peers are paired unless the user explicitly opted into <see cref="AllowDegradedSolo"/>.
@@ -3077,6 +3226,8 @@ public sealed record ClusterTrainingStatusSnapshot
     private string? _telemetryUrl;
     private string? _clusterError;
     private string? _degradedSoloReason;
+    private StrataTrainingTelemetryDto? _strataTraining;
+    private string? _exportedGgufLoraPath;
     private int? _step;
     private int? _totalSteps;
     private double? _loss;
@@ -3327,6 +3478,16 @@ public sealed record ClusterTrainingStatusSnapshot
     public int? RestartCount { get => _restartCount; init => _restartCount = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("restart_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? RestartCountSnake { get => null; init { if (value.HasValue && !_restartCount.HasValue) _restartCount = value; } }
+
+    [JsonPropertyName("strataTraining"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StrataTrainingTelemetryDto? StrataTraining { get => _strataTraining; init => _strataTraining = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("strata_training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StrataTrainingTelemetryDto? StrataTrainingSnake { get => null; init { if (value != null && _strataTraining == null) _strataTraining = value; } }
+
+    [JsonPropertyName("exportedGgufLoraPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPath { get => _exportedGgufLoraPath; init => _exportedGgufLoraPath = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("exported_gguf_lora_path"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPathSnake { get => null; init { if (value != null && _exportedGgufLoraPath == null) _exportedGgufLoraPath = value; } }
 }
 
 public sealed record ClusterTrainingPlanRequest

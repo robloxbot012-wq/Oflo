@@ -273,8 +273,13 @@ pub fn emit_llama_server_args(
             .and_then(|c| c.get("loraScale"))
             .and_then(Value::as_f64)
             .unwrap_or(1.0);
-        args.push("--lora-scaled".to_string());
-        args.push(format!("{lora}:{scale}"));
+        if (scale - 1.0).abs() < 1e-6 {
+            args.push("--lora".to_string());
+            args.push(lora.to_string());
+        } else {
+            args.push("--lora-scaled".to_string());
+            args.push(format!("{lora}:{scale}"));
+        }
     }
 
     args

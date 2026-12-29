@@ -50,6 +50,11 @@ public partial class TrainingSettingsPanel : UserControl
     private bool _clusterTrainEnabled;
     private ClusterTrainSyncStrategy _clusterSyncStrategy = ClusterTrainSyncStrategy.DiLoCo;
     private int _clusterSyncEverySteps = 8;
+    private string _strataOffload = "auto";
+    private int _strataVramCacheMb;
+    private int _strataRamCacheMb;
+    private string _strataNvmeCacheDir = "";
+    private bool _strataRoutedExpertLora;
     private List<ClusterPeerDto>? _liveClusterPeers;
 
     public event Action<OfloConfig>? ConfigUpdated;
@@ -318,6 +323,7 @@ public partial class TrainingSettingsPanel : UserControl
             _clusterSyncStrategy = clusterTrain.SyncStrategy;
             _clusterSyncEverySteps = Math.Clamp(clusterTrain.SyncEverySteps > 0 ? clusterTrain.SyncEverySteps : 8, 1, 256);
             SelectSyncCadenceInCombo(_clusterSyncEverySteps);
+            ApplyStrataTrainingFieldsToUi(clusterTrain);
 
             _hasUnsavedEdits = false;
             if (clearFeedback && ScheduleSaveFeedbackText != null)
@@ -345,7 +351,12 @@ public partial class TrainingSettingsPanel : UserControl
             Enabled = _clusterTrainEnabled,
             SyncStrategy = _clusterSyncStrategy,
             SyncEverySteps = Math.Clamp(_clusterSyncEverySteps > 0 ? _clusterSyncEverySteps : 8, 1, 256),
-            IncludeContributingHost = curCluster.ContributeHostHardware
+            IncludeContributingHost = curCluster.ContributeHostHardware,
+            StrataOffload = _strataOffload,
+            StrataVramCacheMb = Math.Max(0, _strataVramCacheMb),
+            StrataRamCacheMb = Math.Max(0, _strataRamCacheMb),
+            StrataNvmeCacheDir = _strataNvmeCacheDir.Trim(),
+            RoutedExpertLora = _strataRoutedExpertLora
         };
         return currentCfg with
         {
@@ -420,6 +431,74 @@ public partial class TrainingSettingsPanel : UserControl
         }
     }
 
+    private void ApplyStrataTrainingFieldsToUi(ClusterTrainingConfigDto trainCfg)
+    {
+        _strataOffload = ClusterTrainingConfigDto.NormalizeStrataOffload(trainCfg.StrataOffload);
+        _strataVramCacheMb = Math.Max(0, trainCfg.StrataVramCacheMb);
+        _strataRamCacheMb = Math.Max(0, trainCfg.StrataRamCacheMb);
+        _strataNvmeCacheDir = (trainCfg.StrataNvmeCacheDir ?? "").Trim();
+        _strataRoutedExpertLora = trainCfg.RoutedExpertLora;
+
+        if (StrataOffloadCombo != null)
+        {
+            int targetIdx = string.Equals(_strataOffload, "off", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            if (targetIdx < StrataOffloadCombo.Items.Count)
+                StrataOffloadCombo.SelectedIndex = targetIdx;
+        }
+        if (StrataVramCacheMbBox != null)
+            StrataVramCacheMbBox.Text = _strataVramCacheMb.ToString(CultureInfo.InvariantCulture);
+        if (StrataRamCacheMbBox != null)
+            StrataRamCacheMbBox.Text = _strataRamCacheMb.ToString(CultureInfo.InvariantCulture);
+        if (StrataNvmeCacheDirBox != null)
+            StrataNvmeCacheDirBox.Text = _strataNvmeCacheDir;
+        if (StrataRoutedLoraToggle != null)
+            StrataRoutedLoraToggle.IsChecked = _strataRoutedExpertLora;
+    }
+
+    private void ReadStrataAdvancedInputs()
+    {
+        if (StrataVramCacheMbBox != null)
+        {
+            if (int.TryParse(StrataVramCacheMbBox.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int vram) && vram >= 0)
+                _strataVramCacheMb = vram;
+            else
+                StrataVramCacheMbBox.Text = _strataVramCacheMb.ToString(CultureInfo.InvariantCulture);
+        }
+        if (StrataRamCacheMbBox != null)
+        {
+            if (int.TryParse(StrataRamCacheMbBox.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ram) && ram >= 0)
+                _strataRamCacheMb = ram;
+            else
+                StrataRamCacheMbBox.Text = _strataRamCacheMb.ToString(CultureInfo.InvariantCulture);
+        }
+        if (StrataNvmeCacheDirBox != null)
+            _strataNvmeCacheDir = (StrataNvmeCacheDirBox.Text ?? "").Trim();
+    }
+
+    private void StrataOffloadCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents || StrataOffloadCombo == null) return;
+        if (StrataOffloadCombo.SelectedItem is ComboBoxItem item)
+        {
+            _strataOffload = ClusterTrainingConfigDto.NormalizeStrataOffload(item.Tag?.ToString());
+            PersistClusterTrainingSettingsImmediate();
+        }
+    }
+
+    private void StrataAdvancedField_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        ReadStrataAdvancedInputs();
+        PersistClusterTrainingSettingsImmediate();
+    }
+
+    private void StrataRoutedLoraToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents || StrataRoutedLoraToggle == null) return;
+        _strataRoutedExpertLora = StrataRoutedLoraToggle.IsChecked == true;
+        PersistClusterTrainingSettingsImmediate();
+    }
+
     private void PersistClusterTrainingSettingsImmediate()
     {
         _ = PersistClusterTrainingSettingsImmediateAsync();
@@ -430,12 +509,18 @@ public partial class TrainingSettingsPanel : UserControl
         var store = ResolveConfigStore();
         var cur = store?.Load() ?? OfloConfig.Default;
         var prevTrain = cur.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
+        ReadStrataAdvancedInputs();
         var nextTrain = prevTrain with
         {
             Enabled = _clusterTrainEnabled,
             SyncStrategy = _clusterSyncStrategy,
             SyncEverySteps = _clusterSyncEverySteps,
-            IncludeContributingHost = cur.Cluster?.ContributeHostHardware ?? true
+            IncludeContributingHost = cur.Cluster?.ContributeHostHardware ?? true,
+            StrataOffload = _strataOffload,
+            StrataVramCacheMb = Math.Max(0, _strataVramCacheMb),
+            StrataRamCacheMb = Math.Max(0, _strataRamCacheMb),
+            StrataNvmeCacheDir = _strataNvmeCacheDir.Trim(),
+            RoutedExpertLora = _strataRoutedExpertLora
         };
         var previewCluster = (cur.Cluster ?? ClusterConfigDto.Default) with { Training = nextTrain };
         var previewCfg = cur with { Cluster = previewCluster };
@@ -508,6 +593,7 @@ public partial class TrainingSettingsPanel : UserControl
             _clusterSyncStrategy = prevTrain.SyncStrategy;
             _clusterSyncEverySteps = Math.Clamp(prevTrain.SyncEverySteps > 0 ? prevTrain.SyncEverySteps : 8, 1, 256);
             SelectSyncCadenceInCombo(_clusterSyncEverySteps);
+            ApplyStrataTrainingFieldsToUi(prevTrain);
         }
         finally
         {

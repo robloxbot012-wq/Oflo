@@ -612,6 +612,12 @@ fn compute_max_safe_lora_r_inner(
     } else {
         node.ram_total_mb as f64 * 0.70
     };
+    let is_moe = model.num_experts > 1;
+    let resident_frac = if is_moe {
+        ((model.active_param_count_b / model.param_count_b.max(0.1)) * 0.5).clamp(0.015, 0.30)
+    } else {
+        1.0
+    };
     for cand in [req, 64, 32, 24, 16, 12, 8, 4] {
         if cand > req {
             continue;
@@ -620,7 +626,12 @@ fn compute_max_safe_lora_r_inner(
         let min_gpu_layers = (model.num_layers / 4).max(4).min(model.num_layers);
         let max_offload = model.num_layers.saturating_sub(min_gpu_layers) as f64;
         let max_total_pool = usable_vram_mb + (max_offload * b.per_layer_weights_mb) + b.embedding_mb;
-        if b.total_full_gpu_mb <= max_total_pool && (b.lora_optimizer_mb + 256.0) <= usable_vram_mb
+        let strata_resident_ok = is_moe
+            && ((b.base_weights_mb * resident_frac) + b.lora_optimizer_mb + b.cuda_overhead_mb + 256.0)
+                <= usable_vram_mb
+            && usable_ram_mb >= 4096.0;
+        if (b.total_full_gpu_mb <= max_total_pool || strata_resident_ok)
+            && (b.lora_optimizer_mb + 256.0) <= usable_vram_mb
             && usable_ram_mb >= 4096.0
         {
             return cand;
@@ -1024,6 +1035,55 @@ fn classify_node_training_fit_inner(
                 model.num_layers, offloaded_bytes_mb, est_vram
             ),
         };
+    }
+
+    // --- Tier 2B: Strata 3-Tier MoE Offload (VRAM hot cache + Pinned RAM + NVMe streaming) ---
+    // Keeps frontier MoEs (e.g. DeepSeek-V4.1-Flash, Qwen3-235B) trainable on 16-24 GB GPUs
+    // instead of rejecting them to Tier-3 EvalOffload pre-launch.
+    if model.num_experts > 1 && allow_disk_offload && usable_ram_mb >= 4096.0 {
+        let resident_frac =
+            ((model.active_param_count_b / model.param_count_b.max(0.1)) * 0.5).clamp(0.015, 0.30);
+        let b_strata = estimate_training_memory_mb(
+            model,
+            1,
+            req_seq.min(2048),
+            max_safe_lora_r,
+            node.unsloth_available,
+        );
+        let resident_vram_mb = (b_strata.base_weights_mb * resident_frac)
+            + b_strata.embedding_mb
+            + b_strata.lora_optimizer_mb
+            + b_strata.vocab_logits_mb.min(512.0)
+            + b_strata.moe_mlp_activation_mb
+            + b_strata.cuda_overhead_mb
+            + 180.0; // double-buffered Flat-NF4 tile staging + BF16 workspace
+        if resident_vram_mb <= usable_vram_mb {
+            let vram_cache_mb = (usable_vram_mb - resident_vram_mb).max(0.0);
+            let ram_offload_mb = (b_strata.base_weights_mb * (1.0 - resident_frac))
+                .min(usable_ram_mb.min(12_288.0));
+            let weight = estimate_sku_free_throughput_weight(node, TrainingTier::CpuOffload, 0.55);
+            return NodeTrainingFit {
+                node_id: node.node_id.clone(),
+                tier: TrainingTier::CpuOffload,
+                batch_size: 1,
+                grad_accum_steps: target_eff,
+                max_seq_len: req_seq.min(2048),
+                offload_layers: model.num_layers,
+                offload_embedding: false,
+                use_unsloth_native_offload: false,
+                unsloth_tiled_mlp: false,
+                estimated_vram_mb: (resident_vram_mb + vram_cache_mb).round(),
+                estimated_ram_offload_mb: ram_offload_mb.round(),
+                initial_throughput_weight: weight,
+                max_safe_lora_r,
+                allow_disk_offload,
+                gpu_device_index: node.gpu_device_index,
+                max_seq_len_cap: dem_seq_cap,
+                reason: format!(
+                    "tier2_strata_3tier_moe_offload (resident={resident_vram_mb:.0} MiB + tier1Cache={vram_cache_mb:.0} MiB VRAM, tier2Ram={ram_offload_mb:.0} MiB, nvmeStream=true)"
+                ),
+            };
+        }
     }
 
     // --- Tier 3: EvalOffload (GRPO rollouts, blind-audit eval, dataset scoring) ---

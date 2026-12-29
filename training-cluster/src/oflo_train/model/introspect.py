@@ -10,7 +10,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
@@ -50,6 +50,14 @@ _TOKENIZER_FILES = (
 )
 
 
+from oflo_train.model.strata_experts import (
+    MoELayerTopology,
+    discover_dense_ffn_topologies,
+    discover_model_moe_topologies,
+    extract_weight_renamings,
+    is_router_module,
+)
+
 @dataclass(frozen=True)
 class LayerCallSpec:
     """Introspected decoder-layer forward contract (zero monkey-patching)."""
@@ -63,6 +71,10 @@ class LayerCallSpec:
     accepts_kwargs: bool
     hybrid_layer_types: tuple[str, ...] | None = None
     uses_sliding_window: bool = False
+    accepts_input_ids: bool = False
+    uses_hyper_connections: bool = False
+    dict_attention_mask: bool = False
+    dict_position_embeddings: bool = False
 
 
 @dataclass
@@ -105,6 +117,14 @@ class ModelArchitectureSpec:
     model_dir: Path | None = None
     hf_repo_id: str | None = None
     hf_revision: str | None = None
+    moe_topologies: list[MoELayerTopology] = field(default_factory=list)
+    dense_ffn_topologies: list[MoELayerTopology] = field(default_factory=list)
+    resident_per_layer_param_counts: list[int] = field(default_factory=list)
+    routed_expert_per_layer_param_counts: list[int] = field(default_factory=list)
+    total_resident_param_count: int = 0
+    total_routed_expert_param_count: int = 0
+    has_hash_moe: bool = False
+    weight_renamings: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def backbone_prefix(self) -> str:
@@ -291,6 +311,24 @@ def _inspect_layer_call_spec(
         or (hybrid_layer_types is not None and "sliding_attention" in hybrid_layer_types)
     )
 
+    accepts_input_ids = "input_ids" in params
+    if not accepts_input_ids:
+        for lyr in layers:
+            if "input_ids" in inspect.signature(lyr.forward).parameters:
+                accepts_input_ids = True
+                break
+
+    hc_mult = getattr(config, "hc_mult", None)
+    uses_hyper_connections = bool(
+        (isinstance(hc_mult, int) and hc_mult > 1)
+        or any(hasattr(lyr, "hc_mult") or hasattr(lyr, "hyper_conn") for lyr in layers[: min(4, len(layers))])
+    )
+
+    ann_mask = str(params["attention_mask"].annotation) if "attention_mask" in params else ""
+    ann_pe = str(params["position_embeddings"].annotation) if "position_embeddings" in params else ""
+    dict_attention_mask = "dict" in ann_mask.lower()
+    dict_position_embeddings = "dict" in ann_pe.lower()
+
     return LayerCallSpec(
         cache_kwarg=cache_kwarg,
         accepts_position_embeddings="position_embeddings" in params,
@@ -301,35 +339,62 @@ def _inspect_layer_call_spec(
         accepts_kwargs=accepts_kwargs,
         hybrid_layer_types=hybrid_layer_types,
         uses_sliding_window=uses_sliding_window,
+        accepts_input_ids=accepts_input_ids,
+        uses_hyper_connections=uses_hyper_connections,
+        dict_attention_mask=dict_attention_mask,
+        dict_position_embeddings=dict_position_embeddings,
     )
 
 
-def _discover_linear_target_modules(layer0: nn.Module) -> list[str]:
-    """Discover leaf Linear/Conv1D module names inside a decoder layer for default LoRA targeting."""
+def _discover_linear_target_modules(
+    layers: nn.ModuleList | nn.Module,
+    moe_topologies: Sequence[MoELayerTopology] = (),
+    hidden_size: int = 0,
+) -> list[str]:
+    """Discover leaf Linear/Conv1D module names across ALL decoder layers excluding routers & routed experts."""
+    layer_list: list[nn.Module] = list(layers) if isinstance(layers, (nn.ModuleList, list, tuple)) else [layers]
+    topo_by_layer = {t.layer_idx: t for t in moe_topologies}
+    expert_counts = {t.num_experts for t in moe_topologies}
     names: list[str] = []
     seen: set[str] = set()
-    for mod_name, mod in layer0.named_modules():
-        cls_name = type(mod).__name__
-        if isinstance(mod, nn.Linear) or cls_name == "Conv1D":
-            leaf = mod_name.rsplit(".", 1)[-1]
-            # Exclude MoE router gates by default unless explicitly targeted by user
-            if leaf in ("gate", "router") and "gate_proj" not in leaf:
+    for l_idx, layer in enumerate(layer_list):
+        topo = topo_by_layer.get(l_idx)
+        routed_pfx = topo.module_path if topo is not None else None
+        for mod_name, mod in layer.named_modules():
+            if not mod_name:
                 continue
-            if leaf and leaf not in seen:
-                seen.add(leaf)
-                names.append(leaf)
+            if routed_pfx is not None and (mod_name == routed_pfx or mod_name.startswith(f"{routed_pfx}.")):
+                continue
+            cls_name = type(mod).__name__
+            if isinstance(mod, nn.Linear) or cls_name == "Conv1D":
+                if is_router_module(mod_name, mod, hidden_size, expert_counts):
+                    continue
+                leaf = mod_name.rsplit(".", 1)[-1]
+                if leaf in ("gate", "router") and "gate_proj" not in leaf and "shared_expert" not in mod_name.lower():
+                    continue
+                if leaf and leaf not in seen:
+                    seen.add(leaf)
+                    names.append(leaf)
     return names
 
 
-def _detect_is_moe(config: PretrainedConfig, layer0: nn.Module) -> bool:
+def _detect_is_moe(
+    config: PretrainedConfig,
+    layers: nn.ModuleList | nn.Module,
+    moe_topologies: Sequence[MoELayerTopology] = (),
+) -> bool:
+    if moe_topologies:
+        return True
     for attr in ("num_local_experts", "num_experts", "n_routed_experts", "moe_num_experts"):
         val = getattr(config, attr, None)
         if isinstance(val, int) and val > 1:
             return True
-    for name, _ in layer0.named_modules():
-        lower = name.lower()
-        if "experts" in lower or "sparse_moe" in lower or "block_sparse_moe" in lower:
-            return True
+    layer_list: list[nn.Module] = list(layers) if isinstance(layers, (nn.ModuleList, list, tuple)) else [layers]
+    for layer in layer_list:
+        for name, _ in layer.named_modules():
+            lower = name.lower()
+            if "experts" in lower or "sparse_moe" in lower or "block_sparse_moe" in lower:
+                return True
     return False
 
 
@@ -456,6 +521,31 @@ def inspect_hf_config(
     norm_param_count = _count_module_params(norm_mod)
     per_layer_param_counts = [_count_module_params(layer) for layer in layers]
 
+    layers_pfx = f"{backbone_attr}.{layers_attr}"
+    moe_topologies = discover_model_moe_topologies(
+        layers,
+        hidden_size=hidden_size,
+        config=text_cfg,
+        layers_prefix=layers_pfx,
+    )
+    moe_layer_set = {t.layer_idx for t in moe_topologies}
+    dense_ffn_topologies = discover_dense_ffn_topologies(
+        layers,
+        hidden_size=hidden_size,
+        layers_prefix=layers_pfx,
+        exclude_layer_indices=moe_layer_set,
+    )
+    moe_by_layer = {t.layer_idx: t for t in moe_topologies}
+    routed_per_layer = [
+        moe_by_layer[i].total_expert_params if i in moe_by_layer else 0
+        for i in range(num_layers)
+    ]
+    resident_per_layer = [
+        max(0, per_layer_param_counts[i] - routed_per_layer[i])
+        for i in range(num_layers)
+    ]
+    weight_renamings = extract_weight_renamings(meta_model)
+
     tie_word_embeddings = bool(
         getattr(text_cfg, "tie_word_embeddings", getattr(config, "tie_word_embeddings", False))
     )
@@ -465,6 +555,8 @@ def inspect_hf_config(
         + norm_param_count
         + (0 if tie_word_embeddings else lm_head_param_count)
     )
+    total_routed_expert_param_count = sum(routed_per_layer)
+    total_resident_param_count = max(0, total_param_count - total_routed_expert_param_count)
 
     model_type = str(getattr(text_cfg, "model_type", getattr(config, "model_type", "unknown")))
     # Gemma/Gemma2/Gemma3 scale token embeddings by sqrt(hidden_size) unless handled inside embed module
@@ -504,7 +596,7 @@ def inspect_hf_config(
         intermediate_size=intermediate_size,
         max_position_embeddings=max_pos,
         tie_word_embeddings=tie_word_embeddings,
-        is_moe=_detect_is_moe(text_cfg, layers[0]),
+        is_moe=_detect_is_moe(text_cfg, layers, moe_topologies),
         hybrid_layer_types=layer_call_spec.hybrid_layer_types,
         layer_call_spec=layer_call_spec,
         embed_param_count=embed_param_count,
@@ -512,10 +604,18 @@ def inspect_hf_config(
         norm_param_count=norm_param_count,
         per_layer_param_counts=per_layer_param_counts,
         total_param_count=total_param_count,
-        linear_target_modules=_discover_linear_target_modules(layers[0]),
+        linear_target_modules=_discover_linear_target_modules(layers, moe_topologies, hidden_size),
         config=config,
         safetensors_weight_map=weight_map,
         model_dir=model_dir,
+        moe_topologies=moe_topologies,
+        dense_ffn_topologies=dense_ffn_topologies,
+        resident_per_layer_param_counts=resident_per_layer,
+        routed_expert_per_layer_param_counts=routed_per_layer,
+        total_resident_param_count=total_resident_param_count,
+        total_routed_expert_param_count=total_routed_expert_param_count,
+        has_hash_moe=any(t.is_hash_moe for t in moe_topologies),
+        weight_renamings=weight_renamings,
     )
 
 

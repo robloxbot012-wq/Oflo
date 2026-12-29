@@ -96,6 +96,7 @@ from oflo_train.model.introspect import (
     resolve_model_source,
 )
 from oflo_train.model.stage_loader import load_pipeline_stage
+from oflo_train.model.strata_experts import build_stage_optimizer
 from oflo_train.oflo_bridge import InboxCursorReader, OfloStatusBridge, RunLockError, RunLockManager
 from oflo_train.schemas import (
     AdvertisedEndpoint,
@@ -1008,6 +1009,10 @@ def _run_training_loop(
             lora_config=plan.lora_config,
             grad_checkpointing=my_assign.grad_checkpointing,
             backend=backend,
+            strata_config=plan.strata_offload if plan.strata_offload.active else None,
+            strata_vram_cache_mb=my_assign.strata_vram_cache_mb if my_assign.strata_active else None,
+            strata_ram_cache_mb=my_assign.strata_ram_cache_mb if my_assign.strata_active else None,
+            strata_nvme_cache_dir=my_assign.strata_nvme_cache_dir if my_assign.strata_active else None,
         )
 
     # Optional resume from atomic checkpoint or legacy canonical PEFT adapter directory
@@ -1039,6 +1044,11 @@ def _run_training_loop(
             for nid, ntel in ctrl_srv.get_node_telemetry().items():
                 if nid != node_id:
                     all_nodes.append(ntel)
+        strata_snap = (
+            stage.strata_store.telemetry_snapshot()
+            if getattr(stage, "strata_store", None) is not None
+            else None
+        )
         hub.update_status(
             {
                 "state": "running",
@@ -1053,6 +1063,7 @@ def _run_training_loop(
                 "tokens_per_sec": res.tokens_per_sec,
                 "workload_metrics": dict(res.workload_metrics),
                 "nodes": [n.model_dump(mode="json") for n in all_nodes],
+                **({"strata_training": strata_snap} if strata_snap is not None else {}),
             }
         )
 
@@ -1069,7 +1080,7 @@ def _run_training_loop(
 
         # ---------------- Mode A: Solo ----------------
         if mode == "solo":
-            opt = torch.optim.AdamW(stage.trainable_parameters(), lr=float(lr), weight_decay=0.01)
+            opt = build_stage_optimizer(stage, lr=float(lr), weight_decay=0.01)
             if workload == "sft":
                 sft = SFTWorkload(SFTWorkloadConfig())
                 batches = _build_sft_batches(
@@ -1601,21 +1612,41 @@ def _run_solo_guarded_step(
             if workload == "sft":
                 assert sft is not None
                 mb = {k: v.to(device) for k, v in batch.items()}
-                out = stage(
-                    input_ids=mb["input_ids"],
-                    attention_mask=mb.get("attention_mask"),
-                    use_cache=False,
-                    return_logits=True,
-                )
-                logits = out.logits if hasattr(out, "logits") else out
-                loss_t, valid_tokens = sft.compute_loss(logits, mb["labels"])
+                if hasattr(stage, "is_last_stage"):
+                    out = stage(
+                        input_ids=mb["input_ids"],
+                        attention_mask=mb.get("attention_mask"),
+                        labels=mb["labels"],
+                        use_cache=False,
+                        return_logits=False,
+                        chunk_size=sft.config.chunk_size,
+                        loss_reduction="mean",
+                    )
+                    assert out.loss is not None
+                    loss_t = out.loss
+                    valid_tokens = int(out.valid_tokens)
+                else:
+                    out = stage(
+                        input_ids=mb["input_ids"],
+                        attention_mask=mb.get("attention_mask"),
+                        use_cache=False,
+                        return_logits=True,
+                    )
+                    logits = out.logits if hasattr(out, "logits") else out
+                    loss_t, valid_tokens = sft.compute_loss(logits, mb["labels"])
                 loss_t.backward()
-                trainable = [p for p in stage.parameters() if p.requires_grad and p.grad is not None]
-                gn = float(
-                    torch.nn.utils.clip_grad_norm_(trainable, sft.config.max_grad_norm).item()
-                    if trainable
-                    else 0.0
-                )
+                if hasattr(stage, "global_grad_norm_sq_local"):
+                    sq = float(stage.global_grad_norm_sq_local())
+                    gn = _math.sqrt(max(0.0, sq)) if _math.isfinite(sq) else sq
+                    if sft.config.max_grad_norm > 0.0 and _math.isfinite(gn) and gn > sft.config.max_grad_norm:
+                        stage.scale_all_grads(sft.config.max_grad_norm / (gn + 1e-6))
+                else:
+                    trainable = [p for p in stage.parameters() if p.requires_grad and p.grad is not None]
+                    gn = float(
+                        torch.nn.utils.clip_grad_norm_(trainable, sft.config.max_grad_norm).item()
+                        if trainable
+                        else 0.0
+                    )
                 loss_val = float(loss_t.detach().item())
                 ng_res = nan_guard.guarded_optimizer_step(
                     model=stage,
@@ -1647,12 +1678,18 @@ def _run_solo_guarded_step(
                     label_smoothing=dpo.config.label_smoothing,
                 )
                 loss_t.backward()
-                trainable = [p for p in stage.parameters() if p.requires_grad and p.grad is not None]
-                gn = float(
-                    torch.nn.utils.clip_grad_norm_(trainable, dpo.config.max_grad_norm).item()
-                    if trainable
-                    else 0.0
-                )
+                if hasattr(stage, "global_grad_norm_sq_local"):
+                    sq = float(stage.global_grad_norm_sq_local())
+                    gn = _math.sqrt(max(0.0, sq)) if _math.isfinite(sq) else sq
+                    if dpo.config.max_grad_norm > 0.0 and _math.isfinite(gn) and gn > dpo.config.max_grad_norm:
+                        stage.scale_all_grads(dpo.config.max_grad_norm / (gn + 1e-6))
+                else:
+                    trainable = [p for p in stage.parameters() if p.requires_grad and p.grad is not None]
+                    gn = float(
+                        torch.nn.utils.clip_grad_norm_(trainable, dpo.config.max_grad_norm).item()
+                        if trainable
+                        else 0.0
+                    )
                 loss_val = float(loss_t.detach().item())
                 ng_res = nan_guard.guarded_optimizer_step(
                     model=stage,
@@ -1752,6 +1789,10 @@ def _run_continuous_coordinator_loop(
             lora_config=plan.lora_config,
             grad_checkpointing=my_assign.grad_checkpointing,
             backend=backend,
+            strata_config=plan.strata_offload if plan.strata_offload.active else None,
+            strata_vram_cache_mb=my_assign.strata_vram_cache_mb if my_assign.strata_active else None,
+            strata_ram_cache_mb=my_assign.strata_ram_cache_mb if my_assign.strata_active else None,
+            strata_nvme_cache_dir=my_assign.strata_nvme_cache_dir if my_assign.strata_active else None,
         )
 
     adapter_cfg = _lora_spec_to_peft_dict(plan.lora_config)
@@ -2637,6 +2678,10 @@ def _run_continuous_worker_loop(
             lora_config=plan.lora_config,
             grad_checkpointing=my_assign.grad_checkpointing,
             backend=backend,
+            strata_config=plan.strata_offload if plan.strata_offload.active else None,
+            strata_vram_cache_mb=my_assign.strata_vram_cache_mb if my_assign.strata_active else None,
+            strata_ram_cache_mb=my_assign.strata_ram_cache_mb if my_assign.strata_active else None,
+            strata_nvme_cache_dir=my_assign.strata_nvme_cache_dir if my_assign.strata_active else None,
         )
 
     mode = plan.parallelism_mode
@@ -2662,9 +2707,14 @@ def _run_continuous_worker_loop(
         max_seq_len=plan.max_seq_len,
         num_stages=num_stages if mode == "pipeline_1f1b" else 1,
         parallelism_mode=mode,
+        strata_vram_cache_shrink_cb=(
+            stage.strata_store.shrink_vram_cache
+            if getattr(stage, "strata_store", None) is not None
+            else None
+        ),
     )
     nan_guard = NanGuard(lr_backoff_factor=0.5, min_lr=1e-7)
-    opt = torch.optim.AdamW(stage.trainable_parameters(), lr=float(args.lr), weight_decay=0.01)
+    opt = build_stage_optimizer(stage, lr=float(args.lr), weight_decay=0.01)
 
     transport: Optional[NatTcpTransport] = initial_transport
     pipe_eng: Optional[Asymmetric1F1BEngine] = None
@@ -3560,6 +3610,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                     run_id=run_id,
                     verified_preflight=True,
                     local_backend=backend,
+                    strata_mode=str(getattr(args, "strata_offload", "auto")),  # type: ignore[arg-type]
+                    strata_vram_cache_mb=int(getattr(args, "strata_vram_cache_mb", 0)),
+                    strata_ram_cache_mb=int(getattr(args, "strata_ram_cache_mb", 0)),
+                    strata_nvme_cache_dir=str(getattr(args, "strata_nvme_cache_dir", "") or ""),
+                    strata_nvme_cache_cap_gb=int(getattr(args, "strata_nvme_cache_cap_gb", 96)),
+                    routed_expert_lora=bool(getattr(args, "routed_expert_lora", False)),
+                    auto_export_gguf_lora=bool(getattr(args, "auto_export_gguf_lora", True)),
+                    hot_reload_strata_inference=bool(getattr(args, "hot_reload_strata_inference", True)),
                 )
                 active_plan = cal.plan
                 hub.set_plan(active_plan)
@@ -3958,6 +4016,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                                 verified_preflight=True,
                                 probe_overrides=probe_overrides or None,
                                 local_backend=backend,
+                                strata_mode=str(getattr(args, "strata_offload", "auto")),  # type: ignore[arg-type]
+                                strata_vram_cache_mb=int(getattr(args, "strata_vram_cache_mb", 0)),
+                                strata_ram_cache_mb=int(getattr(args, "strata_ram_cache_mb", 0)),
+                                strata_nvme_cache_dir=str(getattr(args, "strata_nvme_cache_dir", "") or ""),
+                                strata_nvme_cache_cap_gb=int(getattr(args, "strata_nvme_cache_cap_gb", 96)),
+                                routed_expert_lora=bool(getattr(args, "routed_expert_lora", False)),
+                                auto_export_gguf_lora=bool(getattr(args, "auto_export_gguf_lora", True)),
+                                hot_reload_strata_inference=bool(getattr(args, "hot_reload_strata_inference", True)),
                             )
                             active_plan = cal.plan
                             # Align coordinator transport default codecs with negotiated ClusterPlan
@@ -4071,8 +4137,15 @@ def cmd_up(args: argparse.Namespace) -> int:
                     print(f"CLUSTER ERROR: {loop_result.cluster_error}", file=sys.stderr)
                 return int(loop_result.exit_code or 6)
 
-            # Optional GGUF / Ollama export
+            # Optional GGUF / GGUF-LoRA / Ollama export
             export_out = None
+            exported_gguf_lora_path: Optional[str] = None
+            want_gguf_lora = bool(
+                peft_dir is not None
+                and active_plan is not None
+                and active_plan.strata_offload.auto_export_gguf_lora
+                and (active_plan.strata_offload.active or getattr(args, "export_gguf_lora", False))
+            )
             if peft_dir is not None and (args.export_gguf or args.ollama_tag):
                 hub.update_status({"state": "exporting"})
                 export_out = export_pipeline(
@@ -4084,6 +4157,20 @@ def cmd_up(args: argparse.Namespace) -> int:
                     ollama_url=args.ollama_url,
                     convert_script=args.convert_script,
                 )
+            elif want_gguf_lora and peft_dir is not None:
+                hub.update_status({"state": "exporting"})
+                try:
+                    export_out = export_pipeline(
+                        base_model_dir=args.model,
+                        adapter_dir=peft_dir,
+                        output_dir=out_dir / "export",
+                        fmt="gguf_lora",
+                    )
+                    if export_out.gguf_path is not None:
+                        exported_gguf_lora_path = str(export_out.gguf_path)
+                        hub.update_status({"exported_gguf_lora_path": exported_gguf_lora_path})
+                except Exception as exc:
+                    print(f"[oflo-train] gguf_lora export warning: {exc}", file=sys.stderr)
 
             if loop_result is not None:
                 hub.update_status(
@@ -4589,6 +4676,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--no-rslora", dest="use_rslora", action="store_false")
     p_up.add_argument("--prefer-qlora", dest="prefer_qlora", action="store_true", default=False)
     p_up.add_argument("--no-qlora", dest="prefer_qlora", action="store_false")
+    p_up.add_argument("--strata-offload", choices=("auto", "off"), default="auto")
+    p_up.add_argument("--strata-vram-cache-mb", type=int, default=0)
+    p_up.add_argument("--strata-ram-cache-mb", type=int, default=0)
+    p_up.add_argument("--strata-nvme-cache-dir", default="")
+    p_up.add_argument("--strata-nvme-cache-cap-gb", type=int, default=96)
+    p_up.add_argument("--routed-expert-lora", action="store_true", default=False)
+    p_up.add_argument("--export-gguf-lora", action="store_true", default=False)
+    p_up.add_argument("--auto-export-gguf-lora", dest="auto_export_gguf_lora", action="store_true", default=True)
+    p_up.add_argument("--no-auto-export-gguf-lora", dest="auto_export_gguf_lora", action="store_false")
+    p_up.add_argument("--hot-reload-strata-inference", dest="hot_reload_strata_inference", action="store_true", default=True)
+    p_up.add_argument("--no-hot-reload-strata-inference", dest="hot_reload_strata_inference", action="store_false")
     p_up.add_argument("--diloco-sync-steps", type=int, default=20)
     p_up.add_argument("--dpo-beta", type=float, default=0.1)
     p_up.add_argument("--dpo-ref-cache", default=None)
@@ -4634,6 +4732,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("--lora-alpha", type=float, default=32.0)
     p_join.add_argument("--use-rslora", dest="use_rslora", action="store_true", default=True)
     p_join.add_argument("--no-rslora", dest="use_rslora", action="store_false")
+    p_join.add_argument("--strata-offload", choices=("auto", "off"), default="auto")
+    p_join.add_argument("--strata-vram-cache-mb", type=int, default=0)
+    p_join.add_argument("--strata-ram-cache-mb", type=int, default=0)
+    p_join.add_argument("--strata-nvme-cache-dir", default="")
+    p_join.add_argument("--strata-nvme-cache-cap-gb", type=int, default=96)
+    p_join.add_argument("--routed-expert-lora", action="store_true", default=False)
     p_join.add_argument("--dpo-beta", type=float, default=0.1)
     p_join.add_argument("--dpo-ref-cache", default=None)
     p_join.add_argument("--grpo-group-size", type=int, default=2)
@@ -4674,7 +4778,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--base-model", required=True, help="Base HF model directory")
     p_export.add_argument("--adapter-dir", required=True, help="Canonical PEFT adapter directory")
     p_export.add_argument("--output-dir", required=True, help="Output directory")
-    p_export.add_argument("--format", choices=("peft", "merged_bf16", "gguf", "ollama"), default="gguf")
+    p_export.add_argument("--format", choices=("peft", "gguf_lora", "merged_bf16", "gguf", "ollama"), default="gguf")
     p_export.add_argument("--quant", choices=("bf16", "f16", "q8_0"), default="bf16")
     p_export.add_argument("--ollama-tag", default=None)
     p_export.add_argument("--ollama-url", default="http://127.0.0.1:11434")

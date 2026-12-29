@@ -223,6 +223,20 @@ class SFTWorkloadConfig:
     chunk_size: int = 512
 
 
+def _clip_model_grads(model: nn.Module, max_grad_norm: float) -> float:
+    """Exact FP64 grad-norm & clipping spanning both GPU dense LoRA and CPU routed-expert LoRA."""
+    if hasattr(model, "global_grad_norm_sq_local") and callable(getattr(model, "global_grad_norm_sq_local")):
+        sq = float(model.global_grad_norm_sq_local())
+        gn = math.sqrt(max(0.0, sq)) if math.isfinite(sq) else sq
+        if max_grad_norm > 0.0 and math.isfinite(gn) and gn > max_grad_norm:
+            model.scale_all_grads(max_grad_norm / (gn + 1e-6))
+        return gn
+    trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+    return float(
+        torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm).item() if trainable else 0.0
+    )
+
+
 class SFTWorkload:
     """Supervised Fine-Tuning workload across Solo, 1F1B, and Weighted DiLoCo."""
 
@@ -263,12 +277,7 @@ class SFTWorkload:
             loss, valid_tokens = self.compute_loss(logits, labels)
         if valid_tokens > 0 and loss.requires_grad:
             loss.backward()
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm).item()
-            if trainable
-            else 0.0
-        )
+        grad_norm = _clip_model_grads(model, self.config.max_grad_norm)
         optimizer.step()
         return WorkloadStepResult(
             workload="sft",
@@ -709,12 +718,7 @@ class DPOWorkload:
             label_smoothing=self.config.label_smoothing,
         )
         loss.backward()
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm).item()
-            if trainable
-            else 0.0
-        )
+        grad_norm = _clip_model_grads(model, self.config.max_grad_norm)
         optimizer.step()
         metrics["ref_cache_hits"] = float(hits)
         metrics["ref_cache_misses"] = float(misses)
@@ -1348,12 +1352,7 @@ class GRPOWorkload:
             kl_beta=self.config.kl_beta,
         )
         loss.backward()
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm).item()
-            if trainable
-            else 0.0
-        )
+        grad_norm = _clip_model_grads(model, self.config.max_grad_norm)
         optimizer.step()
 
         valid_tokens = int(rollout.completion_mask.sum().item())

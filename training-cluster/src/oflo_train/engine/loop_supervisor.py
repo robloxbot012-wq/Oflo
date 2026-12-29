@@ -304,13 +304,13 @@ def _load_model_adapter_state(
 
 
 def _restore_optimizer_state(
-    optimizer: torch.optim.Optimizer,
+    optimizer: Any,
     opt_state: Mapping[str, Any],
 ) -> None:
     """Safely restore an optimizer state_dict preserving current parameter devices."""
     optimizer.load_state_dict(copy.deepcopy(dict(opt_state)))
-    # Ensure every tensor inside optimizer.state resides on its owning parameter's device
-    for param, pstate in optimizer.state.items():
+    dense_opt = getattr(optimizer, "dense_opt", optimizer)
+    for param, pstate in getattr(dense_opt, "state", {}).items():
         if not isinstance(param, torch.Tensor) or not isinstance(pstate, dict):
             continue
         target_dev = param.device
@@ -956,14 +956,18 @@ class NanGuard:
         self.consecutive_nonfinite = 0
         self.quarantined_steps: List[NanGuardEvent] = []
         self._pre_step_snapshot: Optional[Dict[str, torch.Tensor]] = None
+        self._pre_step_sparse_snapshot: Optional[Dict[str, Any]] = None
         self._best_snapshot: Optional[Dict[str, torch.Tensor]] = None
 
     def capture_pre_step_snapshot(self, model: nn.Module) -> Dict[str, torch.Tensor]:
-        """Snapshot finite trainable/adapter weights prior to a forward/backward step."""
+        """Snapshot finite trainable/adapter weights (GPU + CPU routed LoRA) prior to a step."""
         snap = _extract_model_adapter_state(model, canonical_peft_keys=False)
         ok_fin, _ = _all_tensors_finite(snap)
         if ok_fin and snap:
             self._pre_step_snapshot = snap
+        store = getattr(model, "strata_store", None)
+        if store is not None and getattr(store, "sparse_optimizer", None) is not None:
+            self._pre_step_sparse_snapshot = store.sparse_optimizer.snapshot_dirty()
         return snap
 
     def set_best_snapshot(self, state: Mapping[str, torch.Tensor]) -> None:
@@ -1006,6 +1010,20 @@ class NanGuard:
                     return True, f"non-finite gradient in '{name}'", loss_f, gn_f
             if param.is_floating_point() and not bool(torch.isfinite(param.data).all()):
                 return True, f"non-finite parameter weight in '{name}'", loss_f, gn_f
+
+        store = getattr(model, "strata_store", None)
+        bank = getattr(store, "lora_bank", None) if store is not None else None
+        if bank is not None:
+            for (l_idx, e_idx) in list(bank.dirty_step):
+                ent = bank.entries.get((l_idx, e_idx))
+                if ent is None:
+                    continue
+                for g in ent.all_grads():
+                    if g is not None and not bool(torch.isfinite(g).all()):
+                        return True, f"non-finite routed-LoRA grad at L{l_idx}.E{e_idx}", loss_f, gn_f
+                for w in ent.all_weights():
+                    if not bool(torch.isfinite(w).all()):
+                        return True, f"non-finite routed-LoRA weight at L{l_idx}.E{e_idx}", loss_f, gn_f
 
         return False, "ok", loss_f, gn_f
 
@@ -1053,10 +1071,19 @@ class NanGuard:
         for p in model.parameters():
             if p.requires_grad and p.grad is not None:
                 p.grad = None
+        store = getattr(model, "strata_store", None)
+        if store is not None and getattr(store, "lora_bank", None) is not None:
+            store.lora_bank.zero_grad()
 
         restored_from = "none"
         if self._pre_step_snapshot is not None:
             _load_model_adapter_state(model, self._pre_step_snapshot)
+            if (
+                self._pre_step_sparse_snapshot is not None
+                and store is not None
+                and getattr(store, "sparse_optimizer", None) is not None
+            ):
+                store.sparse_optimizer.restore_snapshot(self._pre_step_sparse_snapshot)
             restored_from = "pre_step"
         elif fallback_best_state:
             _load_model_adapter_state(model, fallback_best_state)
@@ -1737,6 +1764,11 @@ class ContinuousLoopSupervisor:
         return None
 
     def _empty_vram_cache(self) -> None:
+        if self.model is not None and hasattr(self.model, "release_strata_gpu"):
+            try:
+                self.model.release_strata_gpu()
+            except Exception:
+                pass
         if self.backend is not None:
             try:
                 self.backend.empty_cache(0)

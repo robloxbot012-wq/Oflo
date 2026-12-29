@@ -1732,6 +1732,8 @@ pub struct ContainerTrainLaunchConfig {
     pub schedule_start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_end: Option<String>,
+    #[serde(default, flatten)]
+    pub strata: crate::strata::StrataTrainingPolicy,
 }
 
 impl Default for ContainerTrainLaunchConfig {
@@ -1750,6 +1752,7 @@ impl Default for ContainerTrainLaunchConfig {
             stop_file: None,
             schedule_start: None,
             schedule_end: None,
+            strata: crate::strata::StrataTrainingPolicy::default(),
         }
     }
 }
@@ -2161,6 +2164,13 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
         args.push("HF_HOME=/cache/hf".to_string());
         args.push("-e".to_string());
         args.push("PYTHONUNBUFFERED=1".to_string());
+        args.push("-e".to_string());
+        args.push("GGML_CUDA_ENABLE_UNIFIED_MEMORY=0".to_string());
+        args.push("-e".to_string());
+        args.push(format!(
+            "PYTORCH_CUDA_ALLOC_CONF={}",
+            crate::strata::os_safe_pytorch_cuda_alloc_conf(true)
+        ));
 
         // Standard volume mounts
         args.push("-v".to_string());
@@ -2169,6 +2179,14 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
         args.push(format!("{}:/oflo/state", req.oflo_state_dir.to_string_lossy()));
         args.push("-v".to_string());
         args.push(format!("{}:/oflo/output", req.output_dir.to_string_lossy()));
+        let strata_nvme_host = req.loop_config.strata.strata_nvme_cache_dir.trim();
+        let container_strata_nvme = if !strata_nvme_host.is_empty() {
+            args.push("-v".to_string());
+            args.push(format!("{strata_nvme_host}:/cache/strata"));
+            Some("/cache/strata".to_string())
+        } else {
+            None
+        };
         let container_dataset = req.dataset_path.as_ref().map(|ds| {
             args.push("-v".to_string());
             args.push(format!("{}:/oflo/dataset:ro", ds.to_string_lossy()));
@@ -2219,6 +2237,7 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
             &container_resume,
             &container_pause,
             &container_stop,
+            container_strata_nvme.as_deref(),
         );
 
         ContainerLaunchSpec {
@@ -2246,6 +2265,11 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
                 }
             });
         env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
+        env.insert("GGML_CUDA_ENABLE_UNIFIED_MEMORY".to_string(), "0".to_string());
+        env.insert(
+            "PYTORCH_CUDA_ALLOC_CONF".to_string(),
+            crate::strata::os_safe_pytorch_cuda_alloc_conf(false).to_string(),
+        );
         env.insert(
             "HF_HOME".to_string(),
             req.hf_cache_dir.to_string_lossy().into_owned(),
@@ -2312,6 +2336,11 @@ pub fn build_container_launch_spec(req: &ContainerLaunchRequest) -> ContainerLau
             &native_resume,
             &native_pause,
             &native_stop,
+            if req.loop_config.strata.strata_nvme_cache_dir.trim().is_empty() {
+                None
+            } else {
+                Some(req.loop_config.strata.strata_nvme_cache_dir.trim())
+            },
         );
 
         let published_ports = match req.role {
@@ -2458,7 +2487,47 @@ fn append_oflo_train_cli_args(
     resume_path: &str,
     pause_file: &str,
     stop_file: &str,
+    strata_nvme_dir_arg: Option<&str>,
 ) {
+    let append_strata_args = |a: &mut Vec<String>, is_coord: bool| {
+        let st = &req.loop_config.strata;
+        let mode = if st.strata_offload.eq_ignore_ascii_case("off") {
+            "off"
+        } else {
+            "auto"
+        };
+        a.push("--strata-offload".to_string());
+        a.push(mode.to_string());
+        if st.strata_vram_cache_mb > 0 {
+            a.push("--strata-vram-cache-mb".to_string());
+            a.push(st.strata_vram_cache_mb.to_string());
+        }
+        if st.strata_ram_cache_mb > 0 {
+            a.push("--strata-ram-cache-mb".to_string());
+            a.push(st.strata_ram_cache_mb.to_string());
+        }
+        if let Some(dir) = strata_nvme_dir_arg {
+            if !dir.trim().is_empty() {
+                a.push("--strata-nvme-cache-dir".to_string());
+                a.push(dir.trim().to_string());
+            }
+        }
+        if st.strata_nvme_cache_cap_gb > 0 {
+            a.push("--strata-nvme-cache-cap-gb".to_string());
+            a.push(st.strata_nvme_cache_cap_gb.to_string());
+        }
+        if st.routed_expert_lora {
+            a.push("--routed-expert-lora".to_string());
+        }
+        if is_coord {
+            if !st.auto_export_gguf_lora {
+                a.push("--no-auto-export-gguf-lora".to_string());
+            }
+            if !st.hot_reload_strata_inference {
+                a.push("--no-hot-reload-strata-inference".to_string());
+            }
+        }
+    };
     match req.role {
         ContainerLaunchRole::Coordinator => {
             args.push("up".to_string());
@@ -2526,6 +2595,7 @@ fn append_oflo_train_cli_args(
                 pause_file,
                 stop_file,
             );
+            append_strata_args(args, true);
             if let Some(tf) = token_file_arg {
                 args.push("--token-file".to_string());
                 args.push(tf.to_string_lossy().into_owned());
@@ -2564,6 +2634,7 @@ fn append_oflo_train_cli_args(
                 pause_file,
                 stop_file,
             );
+            append_strata_args(args, false);
             if let Some(tf) = token_file_arg {
                 args.push("--token-file".to_string());
                 args.push(tf.to_string_lossy().into_owned());
@@ -3117,6 +3188,10 @@ pub struct ContainerTelemetrySnapshot {
     pub promoted_count: Option<u32>,
     #[serde(default)]
     pub restart_count: Option<u32>,
+    #[serde(default, alias = "strataTraining")]
+    pub strata_training: Option<crate::strata::StrataTrainingTelemetryDto>,
+    #[serde(default, alias = "exportedGgufLoraPath")]
+    pub exported_gguf_lora_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3360,6 +3435,15 @@ pub fn apply_telemetry_to_training_status(
     }
     if let Some(rc) = snap.restart_count {
         out.restart_count = rc;
+    }
+    if let Some(ref st) = snap.strata_training {
+        out.strata_training = Some(st.clone());
+    }
+    if let Some(ref lp) = snap.exported_gguf_lora_path {
+        let t = lp.trim();
+        if !t.is_empty() {
+            out.exported_gguf_lora_path = Some(t.to_string());
+        }
     }
 
     // Bubble loud clusterError + per-node unhealthy errors!
@@ -3727,6 +3811,10 @@ pub struct ContainerOrchestratorSnapshot {
     pub consecutive_rejections: u32,
     #[serde(default)]
     pub restart_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_training: Option<crate::strata::StrataTrainingTelemetryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_gguf_lora_path: Option<String>,
 }
 
 struct ActiveRunResources {
@@ -4059,6 +4147,15 @@ impl ContainerTrainOrchestrator {
                     meta.degraded_solo_reason = Some(deg.clone());
                 }
             }
+            if let Some(ref st) = telemetry.strata_training {
+                meta.strata_training = Some(st.clone());
+            }
+            if let Some(ref lp) = telemetry.exported_gguf_lora_path {
+                let t = lp.trim();
+                if !t.is_empty() {
+                    meta.exported_gguf_lora_path = Some(t.to_string());
+                }
+            }
             telemetry.consecutive_failures = meta.consecutive_failures;
             telemetry.restart_count = Some(meta.restart_count);
             if !meta.loop_health.is_empty() && telemetry.loop_health.trim().is_empty() {
@@ -4192,6 +4289,8 @@ impl ContainerTrainOrchestrator {
         snap.consecutive_failures = meta.consecutive_failures;
         snap.consecutive_rejections = meta.consecutive_rejections;
         snap.restart_count = Some(meta.restart_count);
+        snap.strata_training = meta.strata_training;
+        snap.exported_gguf_lora_path = meta.exported_gguf_lora_path;
         snap.cluster_error = cluster_error;
         snap
     }
@@ -4295,6 +4394,8 @@ impl ContainerTrainOrchestrator {
                 consecutive_failures: 0,
                 consecutive_rejections: 0,
                 restart_count: 0,
+                strata_training: None,
+                exported_gguf_lora_path: None,
             };
         }
         *self
@@ -6679,6 +6780,7 @@ LocalPort:                            29500,29510,29520
                 stop_file: None,
                 schedule_start: Some("22:00".into()),
                 schedule_end: Some("07:00".into()),
+                ..ContainerTrainLaunchConfig::default()
             },
         };
         let coord_spec = build_container_launch_spec(&coord_req);
@@ -6898,6 +7000,7 @@ LocalPort:                            29500,29510,29520
                 stop_file: None,
                 schedule_start: None,
                 schedule_end: None,
+                ..ContainerTrainLaunchConfig::default()
             },
         };
 
@@ -7063,6 +7166,7 @@ LocalPort:                            29500,29510,29520
                 stop_file: None,
                 schedule_start: None,
                 schedule_end: None,
+                ..ContainerTrainLaunchConfig::default()
             },
         };
 
@@ -7262,6 +7366,7 @@ LocalPort:                            29500,29510,29520
                 stop_file: None,
                 schedule_start: None,
                 schedule_end: None,
+                ..ContainerTrainLaunchConfig::default()
             },
         };
 

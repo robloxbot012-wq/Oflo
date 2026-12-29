@@ -21,7 +21,16 @@ from oflo_train.security import validate_private_lan_ip
 BackendType = Literal["cuda", "rocm", "xpu", "mps", "cpu"]
 OsFamily = Literal["linux", "windows11", "windows10", "macos"]
 RuntimeMode = Literal["docker_nat", "docker_host", "native"]
-LinkClass = Literal["direct_ethernet", "lan_ethernet", "wifi"]
+LinkClass = Literal["direct_ethernet", "lan_ethernet", "mixed_lan", "wifi"]
+StrataOffloadMode = Literal["auto", "off"]
+StrataFitTier = Literal[
+    "vram_only",
+    "vram_ram_hybrid",
+    "vram_ram_nvme_stream",
+    "cluster_pooled_vram",
+    "cluster_strata_1f1b",
+    "cluster_strata_diloco",
+]
 WorkloadType = Literal["sft", "dpo", "grpo"]
 ParallelismMode = Literal["solo", "pipeline_1f1b", "weighted_diloco"]
 ComputeDtype = Literal["bf16", "fp16", "fp32"]
@@ -181,6 +190,10 @@ class NodeCapability(BaseModel):
     allocator_features: dict[str, bool] = Field(default_factory=dict)
     control_port: int = Field(default=DEFAULT_CONTROL_PORT, ge=1024, le=65535)
     data_port: int = Field(default=DEFAULT_DATA_PORT, ge=1024, le=65535)
+    nvme_cache_dir: str | None = None
+    nvme_read_mbps: float = Field(default=0.0, ge=0.0)
+    nvme_free_gb: float = Field(default=0.0, ge=0.0)
+    is_server_pc: bool = False
 
     @model_validator(mode="after")
     def _validate_node_invariants(self) -> NodeCapability:
@@ -280,6 +293,10 @@ class NodeAssignment(BaseModel):
     shard_weight: float = Field(default=1.0, gt=0.0, le=1.0)
     vram_budget_mb: int = Field(gt=0)
     kv_cache_budget_mb: int = Field(default=0, ge=0)
+    strata_active: bool = False
+    strata_vram_cache_mb: int = Field(default=0, ge=0)
+    strata_ram_cache_mb: int = Field(default=0, ge=0)
+    strata_nvme_cache_dir: str = ""
 
     @model_validator(mode="after")
     def _validate_layers(self) -> NodeAssignment:
@@ -306,6 +323,10 @@ class TransportConfig(BaseModel):
     mode: TransportMode = "nat_tcp"
     control_port: int = Field(default=DEFAULT_CONTROL_PORT, ge=1024, le=65535)
     data_port: int = Field(default=DEFAULT_DATA_PORT, ge=1024, le=65535)
+    nvme_cache_dir: str | None = None
+    nvme_read_mbps: float = Field(default=0.0, ge=0.0)
+    nvme_free_gb: float = Field(default=0.0, ge=0.0)
+    is_server_pc: bool = False
     telemetry_port: int = Field(default=DEFAULT_TELEMETRY_PORT, ge=1024, le=65535)
     collective_port: int = Field(default=DEFAULT_COLLECTIVE_PORT, ge=1024, le=65535)
     fwd_codec: WireCodec = "bf16_raw"
@@ -339,6 +360,46 @@ class TransportConfig(BaseModel):
         return self
 
 
+class StrataOffloadConfig(BaseModel):
+    """Strata 3-tier (VRAM + Pinned RAM + Direct Async NVMe) expert-offload configuration."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: StrataOffloadMode = "auto"
+    active: bool = False
+    fit_tier: StrataFitTier = "vram_only"
+    vram_cache_mb: int = Field(default=0, ge=0)
+    ram_cache_mb: int = Field(default=0, ge=0)
+    nvme_cache_dir: str = ""
+    nvme_cache_cap_gb: int = Field(default=96, ge=1, le=4096)
+    routed_expert_lora: bool = False
+    offload_dense_ffn: bool = False
+    auto_export_gguf_lora: bool = True
+    hot_reload_strata_inference: bool = True
+
+
+class StrataNodeTelemetry(BaseModel):
+    """Real-time Strata 3-tier cache hit-rate, NVMe streaming, and GGUF LoRA export telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    active: bool = False
+    fit_tier: StrataFitTier = "vram_only"
+    vram_hit_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    ram_hit_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    nvme_hit_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    nvme_read_mbps: float = Field(default=0.0, ge=0.0)
+    h2d_overlap_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    vram_cache_used_mb: float = Field(default=0.0, ge=0.0)
+    vram_cache_budget_mb: float = Field(default=0.0, ge=0.0)
+    ram_cache_used_mb: float = Field(default=0.0, ge=0.0)
+    ram_cache_budget_mb: float = Field(default=0.0, ge=0.0)
+    nvme_cache_used_mb: float = Field(default=0.0, ge=0.0)
+    cache_oom_evictions: int = Field(default=0, ge=0)
+    routed_expert_lora: bool = False
+    exported_gguf_lora_path: str | None = None
+
+
 class ClusterPlan(BaseModel):
     """Frozen, validated execution plan shared identically by coordinator and workers."""
 
@@ -362,6 +423,7 @@ class ClusterPlan(BaseModel):
     max_seq_len: int = Field(ge=32)
     diloco_sync_steps: int = Field(default=20, ge=1)
     lora_config: LoraConfigSpec = Field(default_factory=LoraConfigSpec)
+    strata_offload: StrataOffloadConfig = Field(default_factory=StrataOffloadConfig)
     verified_preflight: bool = False
     created_utc: str = Field(default_factory=utc_now_iso)
 
@@ -405,6 +467,11 @@ class ClusterPlan(BaseModel):
                 raise ValueError("solo assignment must own both embedding and lm_head.")
 
         elif self.parallelism_mode == "pipeline_1f1b":
+            if self.strata_offload.active and self.transport.active_link_class in ("wifi", "mixed_lan"):
+                raise ValueError(
+                    f"pipeline_1f1b with Strata offload is forbidden on link_class={self.transport.active_link_class!r}; "
+                    "use weighted_diloco with local Strata replicas so zero expert or activation stalls cross Wi-Fi."
+                )
             if self.trainer_backend != "native":
                 raise ValueError(
                     f"pipeline_1f1b requires trainer_backend='native' (got {self.trainer_backend!r}); "
@@ -513,6 +580,7 @@ class NodeTelemetry(BaseModel):
     tokens_per_sec: float = Field(default=0.0, ge=0.0)
     oom_stepdowns: int = Field(default=0, ge=0)
     wire_resets_recovered: int = Field(default=0, ge=0)
+    strata_training: StrataNodeTelemetry | None = None
 
     @model_validator(mode="after")
     def _sync_primary_device_summary(self) -> NodeTelemetry:
@@ -564,6 +632,8 @@ class TelemetrySnapshot(BaseModel):
     consecutive_failures: int = Field(default=0, ge=0)
     consecutive_rejections: int = Field(default=0, ge=0)
     promoted_count: int = Field(default=0, ge=0)
+    strata_training: StrataNodeTelemetry | None = None
+    exported_gguf_lora_path: str | None = None
 
     @model_validator(mode="after")
     def _sync_error_summary(self) -> TelemetrySnapshot:
@@ -652,6 +722,8 @@ __all__ = [
     "OsFamily",
     "RuntimeMode",
     "LinkClass",
+    "StrataOffloadMode",
+    "StrataFitTier",
     "WorkloadType",
     "ParallelismMode",
     "ComputeDtype",
@@ -671,6 +743,8 @@ __all__ = [
     "LoraConfigSpec",
     "NodeAssignment",
     "TransportConfig",
+    "StrataOffloadConfig",
+    "StrataNodeTelemetry",
     "ClusterPlan",
     "DeviceTelemetry",
     "NodeTelemetry",

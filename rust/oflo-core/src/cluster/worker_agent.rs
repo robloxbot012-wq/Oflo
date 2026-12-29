@@ -3114,6 +3114,16 @@ impl WorkerAgent {
                 rollback_eval_tolerance,
                 restart_epoch,
             } => {
+                let mut strata_policy = crate::strata::StrataTrainingPolicy::default();
+                let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+                strata_policy.strata_nvme_cache_dir =
+                    crate::strata::resolve_fastest_strata_train_cache_dir(
+                        &drives,
+                        "",
+                        &self.workspace_root,
+                    )
+                    .to_string_lossy()
+                    .into_owned();
                 let loop_config = ContainerTrainLaunchConfig {
                     continuous: *continuous,
                     steps_per_round: (*steps_per_round).max(1),
@@ -3129,6 +3139,7 @@ impl WorkerAgent {
                     stop_file: None,
                     schedule_start: None,
                     schedule_end: None,
+                    strata: strata_policy,
                 };
                 self.start_container_worker_unit(
                     &cfg,

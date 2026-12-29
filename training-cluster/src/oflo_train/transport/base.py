@@ -6,7 +6,7 @@ import struct
 import threading
 import zlib
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -70,13 +70,14 @@ class EncodedTensor:
 
 
 class PinnedBufferPool:
-    """Thread-safe power-of-two pool of pinned (when CUDA available) byte buffers."""
+    """Thread-safe power-of-two pool of pinned byte buffers with CUDA event-gated recycling."""
 
     def __init__(self, max_bytes: int = 128 * 1024 * 1024, *, pin_memory: bool | None = None) -> None:
         self._max_bytes = max(1024 * 1024, int(max_bytes))
         self._pin_memory = torch.cuda.is_available() if pin_memory is None else bool(pin_memory)
         self._lock = threading.Lock()
         self._buckets: dict[int, list[torch.Tensor]] = defaultdict(list)
+        self._pending_releases: deque[tuple[torch.Tensor, Any]] = deque()
         self._pooled_bytes = 0
         self._allocations = 0
         self._reuses = 0
@@ -87,10 +88,30 @@ class PinnedBufferPool:
             return 4096
         return 1 << (nbytes - 1).bit_length()
 
+    def _reclaim_completed_locked(self) -> None:
+        if not self._pending_releases:
+            return
+        still_pending: deque[tuple[torch.Tensor, Any]] = deque()
+        while self._pending_releases:
+            buf, evt = self._pending_releases.popleft()
+            try:
+                done = bool(evt.query())
+            except Exception:
+                done = True
+            if done:
+                size = int(buf.numel())
+                if self._pooled_bytes + size <= self._max_bytes:
+                    self._buckets[size].append(buf)
+                    self._pooled_bytes += size
+            else:
+                still_pending.append((buf, evt))
+        self._pending_releases = still_pending
+
     def acquire(self, nbytes: int) -> torch.Tensor:
         """Acquire a contiguous uint8 host tensor of at least `nbytes`."""
         size = self._bucket_size(max(1, int(nbytes)))
         with self._lock:
+            self._reclaim_completed_locked()
             bucket = self._buckets[size]
             if bucket:
                 buf = bucket.pop()
@@ -116,28 +137,63 @@ class PinnedBufferPool:
                 self._buckets[size].append(buf)
                 self._pooled_bytes += size
 
+    def release_after_event(self, buf: torch.Tensor, event: Any) -> None:
+        """Defer recycling `buf` until CUDA `event.query()` confirms async DMA has completed."""
+        if buf.dtype != torch.uint8 or buf.device.type != "cpu" or buf.ndim != 1:
+            return
+        with self._lock:
+            self._pending_releases.append((buf, event))
+            if len(self._pending_releases) > 64:
+                self._reclaim_completed_locked()
+
     def clear(self) -> None:
         with self._lock:
+            for _, evt in self._pending_releases:
+                try:
+                    evt.synchronize()
+                except Exception:
+                    pass
+            self._pending_releases.clear()
             self._buckets.clear()
             self._pooled_bytes = 0
 
     @property
     def stats(self) -> dict[str, int | bool]:
         with self._lock:
+            self._reclaim_completed_locked()
             return {
                 "pooled_bytes": self._pooled_bytes,
                 "max_bytes": self._max_bytes,
                 "allocations": self._allocations,
                 "reuses": self._reuses,
+                "pending_event_releases": len(self._pending_releases),
                 "pin_memory": self._pin_memory,
             }
 
 
+_ZSTD_TLS = threading.local()
+
+
+def _get_thread_zstd_compressor() -> Any:
+    comp = getattr(_ZSTD_TLS, "compressor", None)
+    if comp is None and _zstd is not None:
+        comp = _zstd.ZstdCompressor(level=1)
+        _ZSTD_TLS.compressor = comp
+    return comp
+
+
+def _get_thread_zstd_decompressor() -> Any:
+    decomp = getattr(_ZSTD_TLS, "decompressor", None)
+    if decomp is None and _zstd is not None:
+        decomp = _zstd.ZstdDecompressor()
+        _ZSTD_TLS.decompressor = decomp
+    return decomp
+
+
 def _compress_bytes(raw: bytes) -> tuple[bytes, int]:
-    """Compress payload with zstd (flag=1) or zlib fallback (flag=2)."""
+    """Compress payload with thread-local reusable zstd (flag=1) or zlib fallback (flag=2)."""
     if _zstd is not None:
-        compressor = _zstd.ZstdCompressor(level=1)
-        return compressor.compress(raw), 1
+        return _get_thread_zstd_compressor().compress(raw), 1
     return zlib.compress(raw, level=1), 2
 
 
@@ -147,8 +203,7 @@ def _decompress_bytes(raw: bytes, comp_flag: int) -> bytes:
     if comp_flag == 1:
         if _zstd is None:
             raise RuntimeError("Received zstd-compressed payload but zstandard is not installed.")
-        decompressor = _zstd.ZstdDecompressor()
-        return decompressor.decompress(raw)
+        return _get_thread_zstd_decompressor().decompress(raw)
     if comp_flag == 2:
         return zlib.decompress(raw)
     raise ValueError(f"Unknown compression flag: {comp_flag}")
@@ -215,6 +270,28 @@ def _unpack_meta(meta: bytes) -> tuple[WireCodec, torch.dtype, tuple[int, ...], 
     )
 
 
+def _quantize_blockwise_tensors(
+    flat_tensor: torch.Tensor,
+    *,
+    block_size: int,
+    max_val: float,
+    target_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Blockwise quantize directly on tensor's resident device (GPU or CPU)."""
+    flat_f32 = flat_tensor.to(torch.float32)
+    numel = flat_f32.numel()
+    if numel == 0:
+        return torch.empty((0,), dtype=target_dtype, device=flat_tensor.device), torch.empty((0,), dtype=torch.float32, device=flat_tensor.device)
+    pad = (block_size - (numel % block_size)) % block_size
+    padded = torch.nn.functional.pad(flat_f32, (0, pad), value=0.0) if pad else flat_f32
+    blocks = padded.view(-1, block_size)
+    absmax = blocks.abs().amax(dim=1)
+    scales_f32 = torch.where(absmax > 0, absmax / max_val, torch.ones_like(absmax)).to(torch.float32)
+    normed = (blocks / scales_f32.unsqueeze(1)).clamp(-max_val, max_val)
+    quant = torch.round(normed).to(torch.int8) if target_dtype == torch.int8 else normed.to(target_dtype)
+    return quant.contiguous(), scales_f32.contiguous()
+
+
 def _quantize_blockwise(
     flat_f32: torch.Tensor,
     *,
@@ -222,25 +299,9 @@ def _quantize_blockwise(
     max_val: float,
     target_dtype: torch.dtype,
 ) -> tuple[bytes, bytes]:
-    numel = flat_f32.numel()
-    if numel == 0:
-        return b"", b""
-    pad = (block_size - (numel % block_size)) % block_size
-    if pad:
-        padded = torch.nn.functional.pad(flat_f32, (0, pad), value=0.0)
-    else:
-        padded = flat_f32
-    blocks = padded.view(-1, block_size)
-    absmax = blocks.abs().amax(dim=1)
-    scales = torch.where(absmax > 0, absmax / max_val, torch.ones_like(absmax))
-    # Store scales in fp32 if values exceed fp16 range; fp16 otherwise?
-    # Using float32 scales adds only 4 bytes per 128 elements (3.1% overhead) and prevents underflow!
-    scales_f32 = scales.to(torch.float32)
-    normed = (blocks / scales_f32.unsqueeze(1)).clamp(-max_val, max_val)
-    if target_dtype == torch.int8:
-        quant = torch.round(normed).to(torch.int8)
-    else:
-        quant = normed.to(target_dtype)
+    quant, scales_f32 = _quantize_blockwise_tensors(
+        flat_f32, block_size=block_size, max_val=max_val, target_dtype=target_dtype
+    )
     return _tensor_to_raw_bytes(quant), _tensor_to_raw_bytes(scales_f32)
 
 
@@ -251,13 +312,18 @@ def _dequantize_blockwise(
     numel: int,
     block_size: int,
     quant_dtype: torch.dtype,
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     if numel == 0:
-        return torch.empty((0,), dtype=torch.float32)
+        return torch.empty((0,), dtype=torch.float32, device=device)
     pad = (block_size - (numel % block_size)) % block_size
     padded_numel = numel + pad
+    dev = torch.device(device)
     quant = _raw_bytes_to_tensor(raw, quant_dtype, padded_numel).view(-1, block_size)
     scales = _raw_bytes_to_tensor(scales_bytes, torch.float32, quant.shape[0]).unsqueeze(1)
+    if dev.type == "cuda":
+        quant = quant.to(device=dev, non_blocking=True)
+        scales = scales.to(device=dev, non_blocking=True)
     deq = quant.to(torch.float32) * scales
     return deq.reshape(-1)[:numel]
 
@@ -269,14 +335,14 @@ def encode_tensor(
     block_size: int = DEFAULT_BLOCK_SIZE,
     force_no_fp8: bool = False,
 ) -> EncodedTensor:
-    """Encode a PyTorch tensor into compact wire bytes using the negotiated adaptive codec."""
+    """Encode a PyTorch tensor into compact wire bytes using GPU-side blockwise quant when on CUDA."""
     orig_dtype = tensor.dtype
     shape = tuple(int(s) for s in tensor.shape)
-    cpu_t = tensor.detach().contiguous().cpu()
+    src_t = tensor.detach().contiguous()
 
     # Non-floating tensors (e.g., token IDs / attention masks) always transmit losslessly via raw bytes.
-    if not cpu_t.is_floating_point():
-        raw = _tensor_to_raw_bytes(cpu_t)
+    if not src_t.is_floating_point():
+        raw = _tensor_to_raw_bytes(src_t)
         meta = _pack_meta("fp32_raw", orig_dtype, shape, block_size=block_size, comp_flag=0)
         return EncodedTensor(
             codec=codec,
@@ -296,42 +362,38 @@ def encode_tensor(
         effective = "int8_zstd"
 
     if effective == "bf16_raw":
-        payload = _tensor_to_raw_bytes(cpu_t.to(torch.bfloat16))
+        payload = _tensor_to_raw_bytes(src_t.to(torch.bfloat16))
         meta = _pack_meta(effective, orig_dtype, shape, block_size=block_size)
     elif effective == "fp16_raw":
-        payload = _tensor_to_raw_bytes(cpu_t.to(torch.float16))
+        payload = _tensor_to_raw_bytes(src_t.to(torch.float16))
         meta = _pack_meta(effective, orig_dtype, shape, block_size=block_size)
     elif effective == "fp32_raw":
-        payload = _tensor_to_raw_bytes(cpu_t.to(torch.float32))
+        payload = _tensor_to_raw_bytes(src_t.to(torch.float32))
         meta = _pack_meta(effective, orig_dtype, shape, block_size=block_size)
     elif effective == "fp8_e4m3_block":
-        flat_f32 = cpu_t.reshape(-1).to(torch.float32)
         payload, scales_bytes = _quantize_blockwise(
-            flat_f32, block_size=block_size, max_val=_FP8_E4M3_MAX, target_dtype=torch.float8_e4m3fn
+            src_t.reshape(-1), block_size=block_size, max_val=_FP8_E4M3_MAX, target_dtype=torch.float8_e4m3fn
         )
         meta = _pack_meta(
             effective, orig_dtype, shape, block_size=block_size, scales_bytes=scales_bytes
         )
     elif effective == "fp8_e5m2_block":
-        flat_f32 = cpu_t.reshape(-1).to(torch.float32)
         payload, scales_bytes = _quantize_blockwise(
-            flat_f32, block_size=block_size, max_val=_FP8_E5M2_MAX, target_dtype=torch.float8_e5m2
+            src_t.reshape(-1), block_size=block_size, max_val=_FP8_E5M2_MAX, target_dtype=torch.float8_e5m2
         )
         meta = _pack_meta(
             effective, orig_dtype, shape, block_size=block_size, scales_bytes=scales_bytes
         )
     elif effective == "int8_block":
-        flat_f32 = cpu_t.reshape(-1).to(torch.float32)
         payload, scales_bytes = _quantize_blockwise(
-            flat_f32, block_size=block_size, max_val=127.0, target_dtype=torch.int8
+            src_t.reshape(-1), block_size=block_size, max_val=127.0, target_dtype=torch.int8
         )
         meta = _pack_meta(
             effective, orig_dtype, shape, block_size=block_size, scales_bytes=scales_bytes
         )
     elif effective == "int8_zstd":
-        flat_f32 = cpu_t.reshape(-1).to(torch.float32)
         raw_q, scales_bytes = _quantize_blockwise(
-            flat_f32, block_size=block_size, max_val=127.0, target_dtype=torch.int8
+            src_t.reshape(-1), block_size=block_size, max_val=127.0, target_dtype=torch.int8
         )
         payload, comp_flag = _compress_bytes(raw_q)
         meta = _pack_meta(
@@ -343,9 +405,8 @@ def encode_tensor(
             scales_bytes=scales_bytes,
         )
     elif effective == "fp8_zstd":
-        flat_f32 = cpu_t.reshape(-1).to(torch.float32)
         raw_q, scales_bytes = _quantize_blockwise(
-            flat_f32, block_size=block_size, max_val=_FP8_E4M3_MAX, target_dtype=torch.float8_e4m3fn
+            src_t.reshape(-1), block_size=block_size, max_val=_FP8_E4M3_MAX, target_dtype=torch.float8_e4m3fn
         )
         payload, comp_flag = _compress_bytes(raw_q)
         meta = _pack_meta(
@@ -403,6 +464,7 @@ def decode_tensor(
             numel=numel,
             block_size=block_size,
             quant_dtype=torch.float8_e4m3fn,
+            device=device,
         )
     elif effective == "fp8_e5m2_block":
         if not _HAS_FP8_E5M2:
@@ -413,6 +475,7 @@ def decode_tensor(
             numel=numel,
             block_size=block_size,
             quant_dtype=torch.float8_e5m2,
+            device=device,
         )
     elif effective in ("int8_block", "int8_zstd"):
         t = _dequantize_blockwise(
@@ -421,6 +484,7 @@ def decode_tensor(
             numel=numel,
             block_size=block_size,
             quant_dtype=torch.int8,
+            device=device,
         )
     else:
         raise ValueError(f"Unsupported wire codec in header: {effective!r}")

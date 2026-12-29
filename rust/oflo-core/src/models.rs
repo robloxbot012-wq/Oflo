@@ -1726,6 +1726,10 @@ pub struct TrainingStatus {
     pub goodput_mbps: Option<f64>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub devices: Vec<crate::cluster::container_train::ContainerNodeTelemetryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_training: Option<crate::strata::StrataTrainingTelemetryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_gguf_lora_path: Option<String>,
 }
 
 fn default_idle() -> String {
@@ -1840,6 +1844,8 @@ impl Default for TrainingStatus {
             rtt_ms: None,
             goodput_mbps: None,
             devices: Vec::new(),
+            strata_training: None,
+            exported_gguf_lora_path: None,
         }
     }
 }

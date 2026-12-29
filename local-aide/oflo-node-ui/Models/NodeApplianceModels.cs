@@ -164,6 +164,54 @@ public sealed class NodeServerModeStatus
     public List<SweptProcessEntry> RecentSweptProcesses { get; set; } = new();
 }
 
+public sealed class NodeStrataTrainingTelemetry
+{
+    private bool _active;
+    private string _fitTier = "";
+    private double _vramHitRate;
+    private double _ramHitRate;
+    private double _nvmeHitRate;
+    private double _nvmeReadMbps;
+    private double _h2dOverlapPct;
+    private bool _routedExpertLora;
+    private string? _exportedGgufLoraPath;
+
+    public bool Active { get => _active; set => _active = value; }
+
+    public string FitTier { get => _fitTier; set => _fitTier = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("fit_tier"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FitTierSnake { get => null; set { if (value != null && string.IsNullOrEmpty(_fitTier)) _fitTier = value; } }
+
+    public double VramHitRate { get => _vramHitRate; set => _vramHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("vram_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? VramHitRateSnake { get => null; set { if (value.HasValue) _vramHitRate = value.Value; } }
+
+    public double RamHitRate { get => _ramHitRate; set => _ramHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("ram_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RamHitRateSnake { get => null; set { if (value.HasValue) _ramHitRate = value.Value; } }
+
+    public double NvmeHitRate { get => _nvmeHitRate; set => _nvmeHitRate = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nvme_hit_rate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? NvmeHitRateSnake { get => null; set { if (value.HasValue) _nvmeHitRate = value.Value; } }
+
+    public double NvmeReadMbps { get => _nvmeReadMbps; set => _nvmeReadMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nvme_read_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? NvmeReadMbpsSnake { get => null; set { if (value.HasValue) _nvmeReadMbps = value.Value; } }
+
+    public double H2dOverlapPct { get => _h2dOverlapPct; set => _h2dOverlapPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("h2d_overlap_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? H2dOverlapPctSnake { get => null; set { if (value.HasValue) _h2dOverlapPct = value.Value; } }
+
+    public bool RoutedExpertLora { get => _routedExpertLora; set => _routedExpertLora = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("routed_expert_lora"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? RoutedExpertLoraSnake { get => null; set { if (value.HasValue) _routedExpertLora = value.Value; } }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPath { get => _exportedGgufLoraPath; set => _exportedGgufLoraPath = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("exported_gguf_lora_path"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExportedGgufLoraPathSnake { get => null; set { if (value != null && _exportedGgufLoraPath == null) _exportedGgufLoraPath = value; } }
+}
+
 public sealed class NodeApplianceStatus
 {
     public int SchemaVersion { get; set; } = 1;
@@ -239,6 +287,12 @@ public sealed class NodeApplianceStatus
     public string? AutoReroutedReason { get => _autoReroutedReason; set => _autoReroutedReason = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? AutoReroutedReasonSnake { get => null; set { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    private NodeStrataTrainingTelemetry? _strataTraining;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeStrataTrainingTelemetry? StrataTraining { get => _strataTraining; set => _strataTraining = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("strata_training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeStrataTrainingTelemetry? StrataTrainingSnake { get => null; set { if (value != null && _strataTraining == null) _strataTraining = value; } }
 
     public string StatusMessage { get; set; } = "Cluster appliance standby";
     public string UpdatedUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
@@ -617,5 +671,27 @@ public static class NodeApplianceFormatting
             return $"BACKBONE · {model} · LAYERS {lease.LayerStart}..{lease.LayerEnd} · RPC :{lease.RpcPort} · EPOCH #{lease.ClusterEpoch}";
         }
         return $"ELASTIC HELPER · {model} · DRAFT :{lease.DraftPort} · EPOCH #{lease.ClusterEpoch}";
+    }
+
+    public static string FormatStrataBadge(NodeApplianceStatus? status)
+    {
+        if (status?.StrataTraining is { Active: true } st)
+        {
+            double vramPct = Math.Clamp(st.VramHitRate * 100.0, 0.0, 100.0);
+            double ramPct = Math.Clamp(st.RamHitRate * 100.0, 0.0, 100.0);
+            double nvmePct = Math.Clamp(st.NvmeHitRate * 100.0, 0.0, 100.0);
+            string tier = string.IsNullOrWhiteSpace(st.FitTier) ? "3-TIER" : st.FitTier.Trim().ToUpperInvariant();
+            string loraTag = !string.IsNullOrWhiteSpace(st.ExportedGgufLoraPath) ? " · GGUF LORA READY" : "";
+            return string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"STRATA TRAIN ({tier}): VRAM {vramPct:0.#}% · RAM {ramPct:0.#}% · NVMe {nvmePct:0.#}% · {st.NvmeReadMbps:0.#} MB/s{loraTag}");
+        }
+        if (status == null)
+            return "STRATA: SERVER-PC PRIMARY NVMe · STANDBY FOR WIRED RPC0";
+        return status.OperatingState == NodeOperatingState.ActiveBackbone
+            ? $"STRATA: CLUSTER RPC CONTRIBUTOR ({status.Network.LinkClass}) · SERVER-PC PRIMARY NVMe STREAM"
+            : (status.Coordinator.Paired
+                ? $"STRATA: PAIRED TO SERVER PC ({status.Coordinator.HostName}) · SERVER-PC PRIMARY NVMe"
+                : "STRATA: SERVER-PC PRIMARY NVMe · STANDBY FOR WIRED RPC0");
     }
 }

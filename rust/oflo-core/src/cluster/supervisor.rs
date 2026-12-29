@@ -1115,12 +1115,24 @@ impl ClusterSupervisorState {
         if enabled {
             let st_restore = Arc::clone(self);
             let on_restore: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                st_restore.notify_orchestrator_training_ended();
-                let push_st = Arc::clone(&st_restore);
+                let hot_st = Arc::clone(&st_restore);
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
-                        let _ = push_st.push_inference_pool_to_router().await;
+                        let maybe_lora = hot_st
+                            .container_orchestrator
+                            .snapshot()
+                            .exported_gguf_lora_path;
+                        if let Some(ref p) = maybe_lora {
+                            let lp = Path::new(p);
+                            if lp.is_file() {
+                                let _ = hot_st.apply_verified_lora_and_reload(lp).await;
+                            }
+                        }
+                        hot_st.notify_orchestrator_training_ended();
+                        let _ = hot_st.push_inference_pool_to_router().await;
                     });
+                } else {
+                    st_restore.notify_orchestrator_training_ended();
                 }
             });
             self.container_orchestrator
@@ -1834,6 +1846,16 @@ impl ClusterSupervisorState {
         } else {
             (None, None)
         };
+        let mut strata_policy = cfg.cluster.training.strata.clone();
+        if strata_policy.strata_nvme_cache_dir.trim().is_empty() {
+            let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+            let resolved_nvme = crate::strata::resolve_fastest_strata_train_cache_dir(
+                &drives,
+                &strata_policy.strata_nvme_cache_dir,
+                &state_dir,
+            );
+            strata_policy.strata_nvme_cache_dir = resolved_nvme.to_string_lossy().into_owned();
+        }
         let loop_config = ContainerTrainLaunchConfig {
             continuous: plan.continuous,
             steps_per_round: plan.steps_per_round,
@@ -1848,6 +1870,7 @@ impl ClusterSupervisorState {
             stop_file: Some(state_dir.join("stop-requested.flag")),
             schedule_start,
             schedule_end,
+            strata: strata_policy,
         };
         let launch_req = ContainerLaunchRequest {
             run_id: run_id.clone(),
@@ -3913,6 +3936,60 @@ impl ClusterSupervisorState {
         {
             h.notify_training_started();
         }
+    }
+
+    /// Validates a standalone GGUF LoRA file (`GGUF` magic) and hot-reloads Phase 1 Strata inference
+    /// via rollback-safe `switch_engine_atomic` before waking inference on `TrainingEnded`.
+    pub async fn apply_verified_lora_and_reload(&self, gguf_lora_path: &Path) -> Result<(), String> {
+        let meta = fs::metadata(gguf_lora_path)
+            .map_err(|e| format!("GGUF LoRA missing at '{}': {e}", gguf_lora_path.display()))?;
+        if meta.len() < 32 {
+            return Err(format!("GGUF LoRA '{}' is truncated ({} bytes)", gguf_lora_path.display(), meta.len()));
+        }
+        let mut magic = [0u8; 4];
+        {
+            use std::io::Read;
+            let mut fh = fs::File::open(gguf_lora_path)
+                .map_err(|e| format!("Failed reading GGUF LoRA '{}': {e}", gguf_lora_path.display()))?;
+            fh.read_exact(&mut magic)
+                .map_err(|e| format!("Failed reading GGUF magic: {e}"))?;
+        }
+        if &magic != b"GGUF" {
+            return Err(format!("File '{}' lacks valid GGUF header magic", gguf_lora_path.display()));
+        }
+
+        let cfg = self.config_store.load();
+        if !cfg.cluster.training.strata.hot_reload_strata_inference {
+            return Ok(());
+        }
+        let model_tag = cfg.active_model.tag.trim().to_string();
+        if model_tag.is_empty() {
+            return Ok(());
+        }
+
+        let engine_cfg_path = self.config_store.state_dir().join("engine-config.json");
+        if engine_cfg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&engine_cfg_path) {
+                if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(obj) = doc.as_object_mut() {
+                        obj.insert(
+                            "loraPath".to_string(),
+                            serde_json::Value::String(gguf_lora_path.to_string_lossy().into_owned()),
+                        );
+                        obj.insert("loraScale".to_string(), serde_json::json!(1.0));
+                        let _ = fs::write(
+                            &engine_cfg_path,
+                            serde_json::to_string_pretty(&doc).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let catalog = crate::ollama::OllamaCatalogService::new(Arc::clone(&self.config_store));
+        crate::engine::switch_engine_atomic(&self.config_store, &model_tag, None, &catalog, None)
+            .await
+            .map(|_| ())
     }
 
     pub fn notify_orchestrator_training_ended(&self) {

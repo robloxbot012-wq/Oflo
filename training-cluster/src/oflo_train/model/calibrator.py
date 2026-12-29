@@ -31,6 +31,9 @@ from oflo_train.schemas import (
     NodeCapability,
     ParallelismMode,
     QuantizationMode,
+    StrataFitTier,
+    StrataOffloadConfig,
+    StrataOffloadMode,
     TrainerBackendName,
     TransportConfig,
     WorkloadType,
@@ -49,6 +52,10 @@ class DeviceSlot:
     node_id: str
     role: Literal["coordinator", "worker"]
     descriptor: DeviceDescriptor
+    ram_free_mb: int = 8192
+    nvme_read_mbps: float = 3500.0
+    nvme_cache_dir: str = ""
+    is_server_pc: bool = False
 
     @property
     def slot_key(self) -> tuple[str, int]:
@@ -81,6 +88,13 @@ class DeviceProbeProfile:
     layer_ms_ckpt: float
     measured_tps: float
     empirical: bool = False
+    resident_layer_weight_mb: float = 0.0
+    routed_expert_layer_mb: float = 0.0
+    strata_tile_workspace_mb: float = 0.0
+    ram_free_mb: int = 8192
+    nvme_read_mbps: float = 3500.0
+    nvme_cache_dir: str = ""
+    is_server_pc: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +114,7 @@ class StageCalibrationDetail:
     usable_mem_mb: int
     kv_cache_budget_mb: int
     estimated_stage_ms: float
+    strata_vram_cache_mb: int = 0
 
 
 @dataclass
@@ -126,6 +141,7 @@ class OomRecoveryDecision:
     max_seq_len: int
     global_batch_size: int
     reason: str = ""
+    strata_cache_shrunk: bool = False
 
 
 class OomRecoveryController:
@@ -145,6 +161,8 @@ class OomRecoveryController:
         step_up_interval: int = 25,
         step_up_mem_threshold: float = 0.78,
         min_seq_len: int = 64,
+        strata_vram_cache_shrink_cb: Callable[[float], bool] | None = None,
+        max_strata_cache_shrinks: int = 3,
     ) -> None:
         self.global_batch_size = max(1, int(global_batch_size))
         self.target_micro_batch_size = max(1, int(micro_batch_size))
@@ -168,6 +186,9 @@ class OomRecoveryController:
         self.total_stepdowns = 0
         self.total_stepups = 0
         self._just_stepped_up = False
+        self.strata_vram_cache_shrink_cb = strata_vram_cache_shrink_cb
+        self.max_strata_cache_shrinks = max(0, int(max_strata_cache_shrinks))
+        self.strata_cache_shrinks = 0
 
     def _recompute_counts_preserving_global_batch(self, new_m: int) -> tuple[int, int]:
         """Keep `new_m * count == global_batch_size` (and `>= 4*P` in 1F1B)."""
@@ -189,6 +210,27 @@ class OomRecoveryController:
             # Anti-thrash backoff if OOM occurs right after stepping up
             self.step_up_interval = min(self.step_up_interval * 2, 200)
             self._just_stepped_up = False
+
+        if (
+            self.strata_vram_cache_shrink_cb is not None
+            and self.strata_cache_shrinks < self.max_strata_cache_shrinks
+        ):
+            if self.strata_vram_cache_shrink_cb(0.5):
+                self.strata_cache_shrinks += 1
+                return OomRecoveryDecision(
+                    action="step_down",
+                    grad_checkpointing=self.grad_checkpointing,
+                    micro_batch_size=self.micro_batch_size,
+                    num_microbatches=self.num_microbatches,
+                    grad_accum_steps=self.grad_accum_steps,
+                    max_seq_len=self.max_seq_len,
+                    global_batch_size=self.global_batch_size,
+                    reason=(
+                        f"step {step}: Level-1 Strata VRAM cache shrunk 50% "
+                        f"(#{self.strata_cache_shrinks}) preserving micro_batch_size={self.micro_batch_size}"
+                    ),
+                    strata_cache_shrunk=True,
+                )
 
         if not self.grad_checkpointing:
             self.grad_checkpointing = True
@@ -405,6 +447,29 @@ def estimate_probe_from_device_spec(
     lora_opt_bytes_per_layer = lora_params_per_layer * 16.0
 
     layer_weight_mb = (avg_layer_params * w_bytes + lora_opt_bytes_per_layer) / _MB
+
+    # Strata resident-only vs offloaded expert breakdown
+    if spec.moe_topologies:
+        offload_params_total = sum(spec.routed_expert_per_layer_param_counts)
+    elif spec.dense_ffn_topologies:
+        offload_params_total = sum(t.total_expert_params for t in spec.dense_ffn_topologies)
+    else:
+        offload_params_total = 0
+    avg_offload_params = offload_params_total / max(1, spec.num_layers)
+    avg_resident_params = max(0.0, avg_layer_params - avg_offload_params)
+    flat_nf4_b = 0.5625 if (quantization_mode == "nf4" and desc.supports_nf4) else elem_bytes
+    resident_layer_weight_mb = (avg_resident_params * w_bytes + lora_opt_bytes_per_layer) / _MB
+    routed_expert_layer_mb = (avg_offload_params * flat_nf4_b) / _MB
+
+    sample_topo = (spec.moe_topologies[0] if spec.moe_topologies else (spec.dense_ffn_topologies[0] if spec.dense_ffn_topologies else None))
+    if sample_topo is not None:
+        gu_out = (2 * sample_topo.intermediate_size) if sample_topo.has_gate else sample_topo.intermediate_size
+        per_exp_bf16_mb = ((gu_out * sample_topo.hidden_size + sample_topo.hidden_size * sample_topo.intermediate_size) * elem_bytes) / _MB
+        per_exp_slab_mb = (sample_topo.param_count_per_expert * flat_nf4_b) / _MB
+        b_tile = 4 if slot.usable_mem_mb < 16000 else 8
+        strata_tile_workspace_mb = min(180.0, max(4.0, (2 * b_tile * per_exp_slab_mb) + (b_tile * per_exp_bf16_mb)))
+    else:
+        strata_tile_workspace_mb = 0.0
     embed_mb = (spec.embed_param_count * elem_bytes) / _MB
     lm_head_mb = (spec.lm_head_param_count * elem_bytes + spec.norm_param_count * elem_bytes) / _MB
     # 512-token chunked FP32 cross-entropy workspace (~2 * chunk_size * vocab_size * 4 bytes)
@@ -453,6 +518,13 @@ def estimate_probe_from_device_spec(
         layer_ms_ckpt=layer_ms_ckpt,
         measured_tps=measured_tps,
         empirical=False,
+        resident_layer_weight_mb=resident_layer_weight_mb,
+        routed_expert_layer_mb=routed_expert_layer_mb,
+        strata_tile_workspace_mb=strata_tile_workspace_mb,
+        ram_free_mb=slot.ram_free_mb,
+        nvme_read_mbps=slot.nvme_read_mbps,
+        nvme_cache_dir=slot.nvme_cache_dir,
+        is_server_pc=slot.is_server_pc,
     )
 
 
@@ -486,6 +558,23 @@ def run_pass1_two_layer_probe(
             setattr(mini_cfg, attr, n_probe_layers)
     if hasattr(mini_cfg, "layer_types") and isinstance(mini_cfg.layer_types, (list, tuple)):
         mini_cfg.layer_types = list(mini_cfg.layer_types)[:n_probe_layers]
+
+    # Pass 1 OOM guard: clamp huge MoE expert banks when 2-layer un-offloaded probe > 45% usable VRAM
+    est_probe_w_mb = n_probe_layers * analytical.layer_weight_mb + analytical.embed_mb + analytical.lm_head_mb
+    if spec.is_moe and est_probe_w_mb > (0.45 * float(slot.usable_mem_mb)):
+        top_k = max(
+            1,
+            int(
+                getattr(mini_cfg, "num_experts_per_tok", None)
+                or getattr(mini_cfg, "top_k", None)
+                or getattr(mini_cfg, "num_selected_experts", None)
+                or 2
+            ),
+        )
+        for e_attr in ("num_local_experts", "num_experts", "n_routed_experts", "moe_num_experts"):
+            cur_e = getattr(mini_cfg, e_attr, None)
+            if isinstance(cur_e, int) and cur_e > max(top_k * 2, 4):
+                setattr(mini_cfg, e_attr, min(cur_e, max(top_k * 2, 4)))
 
     backend.empty_cache(device_index)
     backend.synchronize(device_index)
@@ -590,7 +679,48 @@ def run_pass1_two_layer_probe(
         layer_ms_ckpt=measured_layer_ms_ckpt,
         measured_tps=measured_tps,
         empirical=True,
+        resident_layer_weight_mb=analytical.resident_layer_weight_mb,
+        routed_expert_layer_mb=analytical.routed_expert_layer_mb,
+        strata_tile_workspace_mb=analytical.strata_tile_workspace_mb,
+        ram_free_mb=analytical.ram_free_mb,
+        nvme_read_mbps=analytical.nvme_read_mbps,
+        nvme_cache_dir=analytical.nvme_cache_dir,
+        is_server_pc=analytical.is_server_pc,
     )
+
+
+def _zipf_tier_miss_rates(
+    vram_cache_mb: float,
+    ram_cache_mb: float,
+    stage_expert_mb: float,
+    *,
+    num_experts_total: int,
+    zipf_s: float = 0.78,
+) -> tuple[float, float, float]:
+    """Closed-form Zipf CDF returning `(vram_hit_frac, ram_hit_frac, nvme_miss_frac)`."""
+    if stage_expert_mb <= 1e-6 or num_experts_total <= 0:
+        return (1.0, 0.0, 0.0)
+    k_vram = min(num_experts_total, int(math.floor(max(0.0, vram_cache_mb) / max(1e-6, stage_expert_mb) * num_experts_total)))
+    k_ram_end = min(
+        num_experts_total,
+        k_vram + int(math.floor(max(0.0, ram_cache_mb) / max(1e-6, stage_expert_mb) * num_experts_total)),
+    )
+    if k_vram >= num_experts_total:
+        return (1.0, 0.0, 0.0)
+    # Fast generalized harmonic approximation H(k, s)
+    def _harm(k: int) -> float:
+        if k <= 0:
+            return 0.0
+        if k <= 64:
+            return sum((i ** (-zipf_s)) for i in range(1, k + 1))
+        return ((k ** (1.0 - zipf_s)) - 1.0) / (1.0 - zipf_s) + 0.5 + 0.5 * (k ** (-zipf_s))
+
+    h_tot = max(1e-9, _harm(num_experts_total))
+    v_hit = min(1.0, _harm(k_vram) / h_tot)
+    vr_hit = min(1.0, _harm(k_ram_end) / h_tot)
+    r_hit = max(0.0, vr_hit - v_hit)
+    n_miss = max(0.0, 1.0 - vr_hit)
+    return (v_hit, r_hit, n_miss)
 
 
 def _stage_memory_and_time(
@@ -609,16 +739,22 @@ def _stage_memory_and_time(
     grpo_max_gen_tokens: int,
     goodput_mbps: float,
     rtt_ms: float,
+    strata_active: bool = False,
+    strata_ram_cache_mb_override: int = 0,
 ) -> tuple[float, float, int]:
     """Return `(estimated_mem_mb, estimated_stage_ms, kv_cache_budget_mb)` for a candidate stage slice."""
     is_first = stage_index == 0
     is_last = stage_index == num_stages - 1
 
+    eff_layer_w = profile.resident_layer_weight_mb if strata_active else profile.layer_weight_mb
+    strata_ws = profile.strata_tile_workspace_mb if strata_active else 0.0
+
     weights_mb = (
-        num_layers * profile.layer_weight_mb
+        num_layers * eff_layer_w
         + (profile.embed_mb if is_first else 0.0)
         + (profile.lm_head_mb + profile.chunked_ce_workspace_mb if is_last else 0.0)
         + profile.runtime_overhead_mb
+        + strata_ws
     )
     # 1F1B holds up to (P - s) forward microbatch activations concurrently on stage s
     in_flight = num_stages - stage_index
@@ -659,7 +795,34 @@ def _stage_memory_and_time(
         bytes_per_ms = max(1e-3, (goodput_mbps * 1e6 / 8.0) / 1000.0)
         comm_ms = (2.0 * boundary_bytes / bytes_per_ms) + rtt_ms
 
-    return total_mem_mb, compute_ms + comm_ms, kv_mb
+    strata_io_ms = 0.0
+    if strata_active and profile.routed_expert_layer_mb > 0.0:
+        vram_headroom_mb = max(0.0, float(profile.usable_mem_mb) - total_mem_mb)
+        ram_cap_mb = (
+            float(strata_ram_cache_mb_override)
+            if strata_ram_cache_mb_override > 0
+            else float(min(int(profile.ram_free_mb * 0.40), 12288))
+        )
+        stage_exp_mb = num_layers * profile.routed_expert_layer_mb
+        e_per_layer = spec.moe_topologies[0].num_experts if spec.moe_topologies else 1
+        top_k = spec.moe_topologies[0].top_k if spec.moe_topologies else 1
+        _, ram_hit, nvme_miss = _zipf_tier_miss_rates(
+            vram_headroom_mb,
+            ram_cap_mb,
+            stage_exp_mb,
+            num_experts_total=max(1, num_layers * e_per_layer),
+        )
+        # Expected unique experts touched per layer per fwd+bwd microbatch
+        active_frac = min(1.0, (micro_batch_size * max_seq_len * top_k) / max(1.0, float(e_per_layer * 4)))
+        touched_mb = stage_exp_mb * max(0.05, active_frac) * 1.5
+        nvme_bw = max(500.0, float(profile.nvme_read_mbps or 3500.0))
+        pcie_bw = 16000.0
+        # Non-linear Zipf NVMe + PCIe streaming cost (overlap factor 0.65 hides async H2D/NVMe behind GPU compute)
+        nvme_ms = (touched_mb * nvme_miss / nvme_bw) * 1000.0
+        h2d_ms = (touched_mb * (ram_hit + nvme_miss) / pcie_bw) * 1000.0
+        strata_io_ms = 0.65 * (nvme_ms + h2d_ms)
+
+    return total_mem_mb, compute_ms + comm_ms + strata_io_ms, kv_mb
 
 
 def solve_1f1b_partition_dp(
@@ -674,6 +837,8 @@ def solve_1f1b_partition_dp(
     grpo_max_gen_tokens: int = 256,
     goodput_mbps: float = 1000.0,
     rtt_ms: float = 1.0,
+    strata_active: bool = False,
+    strata_ram_cache_mb_override: int = 0,
 ) -> list[StageCalibrationDetail] | None:
     """Pass 2 exact O(P * L^2) 1D DP joint memory+compute partitioner with per-stage `grad_ckpt_s`."""
     P = len(profiles)
@@ -707,6 +872,8 @@ def solve_1f1b_partition_dp(
                 grpo_max_gen_tokens=grpo_max_gen_tokens,
                 goodput_mbps=goodput_mbps,
                 rtt_ms=rtt_ms,
+                strata_active=strata_active,
+                strata_ram_cache_mb_override=strata_ram_cache_mb_override,
             )
             if mem_mb <= float(profiles[s].usable_mem_mb):
                 return (ckpt, mem_mb, stage_ms, kv_mb)
@@ -772,6 +939,7 @@ def solve_1f1b_partition_dp(
                 usable_mem_mb=prof.usable_mem_mb,
                 kv_cache_budget_mb=kv_mb,
                 estimated_stage_ms=round(stage_ms, 3),
+                strata_vram_cache_mb=max(0, int(prof.usable_mem_mb - mem_mb)) if strata_active else 0,
             )
         )
         cursor = prev_k
@@ -789,6 +957,8 @@ def _full_model_fits_single_device(
     compute_dtype: ComputeDtype,
     grpo_decode_microbatch: int,
     grpo_max_gen_tokens: int,
+    strata_active: bool = False,
+    strata_ram_cache_mb_override: int = 0,
 ) -> tuple[bool, bool, float, float, int]:
     """Return `(fits, grad_ckpt, est_mem_mb, est_ms, kv_mb)` for a full-model replica on one device."""
     for ckpt in (False, True):
@@ -807,6 +977,8 @@ def _full_model_fits_single_device(
             grpo_max_gen_tokens=grpo_max_gen_tokens,
             goodput_mbps=10000.0,
             rtt_ms=0.0,
+            strata_active=strata_active,
+            strata_ram_cache_mb_override=strata_ram_cache_mb_override,
         )
         if mem_mb <= float(profile.usable_mem_mb):
             return (True, ckpt, mem_mb, stage_ms, kv_mb)
@@ -825,6 +997,7 @@ def run_pass3_verification_dry_run(
     workload: WorkloadType,
     num_stages: int,
     source_model: nn.Module | None = None,
+    strata_config: StrataOffloadConfig | None = None,
 ) -> tuple[bool, float, str]:
     """Pass 3: Full-stage 2-wave live forward+backward verification dry-run on real hardware."""
     device = backend.torch_device(assignment.device_index)
@@ -845,6 +1018,10 @@ def run_pass3_verification_dry_run(
         grad_checkpointing=assignment.grad_checkpointing,
         source_model=source_model,
         backend=backend,
+        strata_config=strata_config if assignment.strata_active else None,
+        strata_vram_cache_mb=assignment.strata_vram_cache_mb if assignment.strata_active else None,
+        strata_ram_cache_mb=assignment.strata_ram_cache_mb if assignment.strata_active else None,
+        strata_nvme_cache_dir=assignment.strata_nvme_cache_dir if assignment.strata_active else None,
     )
     stage.train()
     opt = torch.optim.AdamW(stage.trainable_parameters(), lr=1e-4)
@@ -916,20 +1093,34 @@ def run_pass3_verification_dry_run(
             return (False, float(assignment.vram_budget_mb) * 1.2, f"oom: {exc}")
         raise
     finally:
+        try:
+            stage.close_strata()
+        except Exception:
+            pass
         del opt, stage
         backend.empty_cache(assignment.device_index)
 
 
 def _flatten_device_slots(node_capabilities: Sequence[NodeCapability]) -> list[DeviceSlot]:
-    """Flatten `1..N` nodes x `1..G_i` devices with Coordinator devices placed first."""
+    """Flatten `1..N` nodes x `1..G_i` devices with Coordinator / Server PC devices placed first."""
     ordered_nodes = sorted(
         node_capabilities,
-        key=lambda n: (0 if n.role == "coordinator" else 1, n.node_id),
+        key=lambda n: (0 if n.role == "coordinator" else 1, 0 if n.is_server_pc else 1, n.node_id),
     )
     slots: list[DeviceSlot] = []
     for node in ordered_nodes:
         for dev in sorted(node.devices, key=lambda d: d.device_index):
-            slots.append(DeviceSlot(node_id=node.node_id, role=node.role, descriptor=dev))
+            slots.append(
+                DeviceSlot(
+                    node_id=node.node_id,
+                    role=node.role,
+                    descriptor=dev,
+                    ram_free_mb=node.ram_free_mb,
+                    nvme_read_mbps=node.nvme_read_mbps if node.nvme_read_mbps > 0 else 3500.0,
+                    nvme_cache_dir=node.nvme_cache_dir or "",
+                    is_server_pc=node.is_server_pc,
+                )
+            )
     return slots
 
 
@@ -943,6 +1134,10 @@ def _compute_diloco_assignments(
     compute_dtype: ComputeDtype,
     grpo_decode_microbatch: int,
     grpo_max_gen_tokens: int,
+    strata_active: bool = False,
+    strata_vram_cache_mb_override: int = 0,
+    strata_ram_cache_mb_override: int = 0,
+    strata_nvme_cache_dir_override: str = "",
 ) -> tuple[list[NodeAssignment], list[StageCalibrationDetail]] | None:
     """Plan Equal-H_sync Throughput-Weighted DiLoCo assignments across all devices."""
     n_dev = len(profiles)
@@ -961,6 +1156,8 @@ def _compute_diloco_assignments(
                 compute_dtype=compute_dtype,
                 grpo_decode_microbatch=grpo_decode_microbatch,
                 grpo_max_gen_tokens=grpo_max_gen_tokens,
+                strata_active=strata_active,
+                strata_ram_cache_mb_override=strata_ram_cache_mb_override,
             )
             if res[0]:
                 best_m = m
@@ -970,8 +1167,14 @@ def _compute_diloco_assignments(
             return None
         fits_info.append((prof, best_m, best_res))
 
-    # Throughput weights proportional to calibrated_tps, normalized cleanly to sum == 1.0
-    raw_tps = [max(1e-3, prof.measured_tps) for prof, _, _ in fits_info]
+    # Throughput weights proportional to effective calibrated_tps (incorporating Strata NVMe speed when active)
+    if strata_active:
+        raw_tps = [
+            max(1e-3, (float(max_seq_len * best_m) / max(1e-3, est_ms / 1000.0)))
+            for _, best_m, (_, _, _, est_ms, _) in fits_info
+        ]
+    else:
+        raw_tps = [max(1e-3, prof.measured_tps) for prof, _, _ in fits_info]
     total_tps = sum(raw_tps)
     weights = [t / total_tps for t in raw_tps]
     # Exact floating normalization so ClusterPlan's 1e-4 invariant always holds
@@ -987,8 +1190,6 @@ def _compute_diloco_assignments(
     ):
         target_b_i = max(1, int(round(min_global * w)))
         max_m = min(best_m, target_b_i)
-        # Pick largest m_i <= max_m minimizing batch overshoot (m_i * ga_i - target_b_i) so
-        # heterogeneous DiLoCo replicas stay throughput-balanced at every sync barrier.
         m_i = max_m
         ga_i = max(1, int(math.ceil(target_b_i / m_i)))
         best_score = (m_i * ga_i - target_b_i, -m_i)
@@ -999,6 +1200,25 @@ def _compute_diloco_assignments(
                 best_score = score
                 m_i = cand_m
                 ga_i = cand_ga
+        v_cache = (
+            (
+                min(strata_vram_cache_mb_override, max(0, int(prof.usable_mem_mb - est_mem_mb)))
+                if strata_vram_cache_mb_override > 0
+                else max(0, int(prof.usable_mem_mb - est_mem_mb))
+            )
+            if strata_active
+            else 0
+        )
+        r_cache = (
+            (
+                strata_ram_cache_mb_override
+                if strata_ram_cache_mb_override > 0
+                else min(int(prof.ram_free_mb * 0.40), 12288)
+            )
+            if strata_active
+            else 0
+        )
+        nvme_dir = (strata_nvme_cache_dir_override or prof.nvme_cache_dir) if strata_active else ""
         assignments.append(
             NodeAssignment(
                 node_id=prof.node_id,
@@ -1012,10 +1232,14 @@ def _compute_diloco_assignments(
                 grad_checkpointing=ckpt,
                 micro_batch_size=m_i,
                 grad_accum_steps=ga_i,
-                calibrated_tps=round(prof.measured_tps, 3),
+                calibrated_tps=round(raw_tps[idx], 3),
                 shard_weight=w,
                 vram_budget_mb=prof.usable_mem_mb,
                 kv_cache_budget_mb=kv_mb,
+                strata_active=strata_active,
+                strata_vram_cache_mb=v_cache,
+                strata_ram_cache_mb=r_cache,
+                strata_nvme_cache_dir=nvme_dir,
             )
         )
         details.append(
@@ -1033,6 +1257,7 @@ def _compute_diloco_assignments(
                 usable_mem_mb=prof.usable_mem_mb,
                 kv_cache_budget_mb=kv_mb,
                 estimated_stage_ms=round(est_ms * ga_i, 3),
+                strata_vram_cache_mb=v_cache,
             )
         )
     return assignments, details
@@ -1067,6 +1292,14 @@ def calibrate_cluster(
     run_live_pass3: bool = False,
     pass3_hook: Callable[[ClusterPlan], tuple[bool, str]] | None = None,
     source_model: nn.Module | None = None,
+    strata_mode: StrataOffloadMode = "auto",
+    strata_vram_cache_mb: int = 0,
+    strata_ram_cache_mb: int = 0,
+    strata_nvme_cache_dir: str = "",
+    strata_nvme_cache_cap_gb: int = 96,
+    routed_expert_lora: bool = False,
+    auto_export_gguf_lora: bool = True,
+    hot_reload_strata_inference: bool = True,
 ) -> CalibrationReport:
     """Execute full 3-pass hardware-agnostic calibration returning a frozen validated `ClusterPlan`."""
     if not node_capabilities:
@@ -1150,11 +1383,26 @@ def calibrate_cluster(
                 layer_ms_ckpt=p.layer_ms_ckpt,
                 measured_tps=p.measured_tps,
                 empirical=p.empirical,
+                resident_layer_weight_mb=p.resident_layer_weight_mb,
+                routed_expert_layer_mb=p.routed_expert_layer_mb,
+                strata_tile_workspace_mb=p.strata_tile_workspace_mb,
+                ram_free_mb=p.ram_free_mb,
+                nvme_read_mbps=p.nvme_read_mbps,
+                nvme_cache_dir=p.nvme_cache_dir,
+                is_server_pc=p.is_server_pc,
             )
             for p in profiles
         ]
 
-        # Decide mode
+        can_strata = (
+            strata_mode == "auto"
+            and (bool(spec.moe_topologies) or bool(spec.dense_ffn_topologies))
+            and trainer_backend == "native"
+        )
+        offload_dense_ffn = (not bool(spec.moe_topologies)) and bool(spec.dense_ffn_topologies)
+        is_wireless_or_slow = link_class in ("wifi", "mixed_lan") or rtt_ms > 5.0 or goodput_mbps < 200.0
+
+        # Decide mode (native VRAM tried first -> zero overhead when model fits!)
         diloco_candidate = (
             _compute_diloco_assignments(
                 spec,
@@ -1165,12 +1413,16 @@ def calibrate_cluster(
                 compute_dtype=precision.compute_dtype,
                 grpo_decode_microbatch=grpo_decode_microbatch,
                 grpo_max_gen_tokens=grpo_max_gen_tokens,
+                strata_active=False,
             )
             if num_devices >= 2
             else None
         )
 
         chosen_mode: ParallelismMode
+        strata_active = False
+        fit_tier: StrataFitTier = "vram_only"
+
         if num_devices == 1 or requested_parallelism == "solo":
             chosen_mode = "solo"
         elif trainer_backend != "native":
@@ -1180,8 +1432,9 @@ def calibrate_cluster(
         elif requested_parallelism == "weighted_diloco":
             chosen_mode = "weighted_diloco"
         else:
-            # Auto: if every device fits full model -> weighted_diloco; else -> pipeline_1f1b pooled VRAM!
             if diloco_candidate is not None:
+                chosen_mode = "weighted_diloco"
+            elif is_wireless_or_slow and can_strata:
                 chosen_mode = "weighted_diloco"
             else:
                 chosen_mode = "pipeline_1f1b"
@@ -1195,31 +1448,54 @@ def calibrate_cluster(
             prof = adj_profiles[0]
             max_m_cap = force_max_m if force_max_m is not None else 8
             chosen_solo = None
-            for m in (8, 4, 2, 1):
-                if m > max_m_cap:
-                    continue
-                res = _full_model_fits_single_device(
-                    spec,
-                    prof,
-                    micro_batch_size=m,
-                    max_seq_len=max_seq_len,
-                    workload=workload,
-                    compute_dtype=precision.compute_dtype,
-                    grpo_decode_microbatch=grpo_decode_microbatch,
-                    grpo_max_gen_tokens=grpo_max_gen_tokens,
-                )
-                if res[0]:
-                    chosen_solo = (m, res)
+            for try_strata in ((False, True) if can_strata else (False,)):
+                for m in (8, 4, 2, 1):
+                    if m > max_m_cap:
+                        continue
+                    res = _full_model_fits_single_device(
+                        spec,
+                        prof,
+                        micro_batch_size=m,
+                        max_seq_len=max_seq_len,
+                        workload=workload,
+                        compute_dtype=precision.compute_dtype,
+                        grpo_decode_microbatch=grpo_decode_microbatch,
+                        grpo_max_gen_tokens=grpo_max_gen_tokens,
+                        strata_active=try_strata,
+                        strata_ram_cache_mb_override=strata_ram_cache_mb,
+                    )
+                    if res[0]:
+                        chosen_solo = (m, res, try_strata)
+                        break
+                if chosen_solo is not None:
                     break
             if chosen_solo is None:
                 raise RuntimeError(
                     f"[CALIBRATION_OOM] Model ({spec.num_layers} layers) exceeds solo device memory "
                     f"({prof.usable_mem_mb} MB usable on {prof.node_id}:{prof.device_index})."
                 )
-            m_solo, (_, ckpt, est_mem_mb, est_ms, kv_mb) = chosen_solo
+            m_solo, (_, ckpt, est_mem_mb, est_ms, kv_mb), strata_active = chosen_solo
+            v_cache = (
+                (
+                    min(strata_vram_cache_mb, max(0, int(prof.usable_mem_mb - est_mem_mb)))
+                    if strata_vram_cache_mb > 0
+                    else max(0, int(prof.usable_mem_mb - est_mem_mb))
+                )
+                if strata_active
+                else 0
+            )
+            r_cache = (
+                (strata_ram_cache_mb if strata_ram_cache_mb > 0 else min(int(prof.ram_free_mb * 0.40), 12288))
+                if strata_active
+                else 0
+            )
+            if strata_active:
+                total_exp_mb = spec.num_layers * prof.routed_expert_layer_mb
+                fit_tier = "vram_ram_hybrid" if (v_cache + r_cache) >= total_exp_mb else "vram_ram_nvme_stream"
             ga_solo = max(1, int(math.ceil(global_batch_size / m_solo)))
             resolved_global_batch = m_solo * ga_solo
             num_microbatches = ga_solo
+            nvme_dir = (strata_nvme_cache_dir or prof.nvme_cache_dir) if strata_active else ""
             assignments = [
                 NodeAssignment(
                     node_id=prof.node_id,
@@ -1237,6 +1513,10 @@ def calibrate_cluster(
                     shard_weight=1.0,
                     vram_budget_mb=prof.usable_mem_mb,
                     kv_cache_budget_mb=kv_mb,
+                    strata_active=strata_active,
+                    strata_vram_cache_mb=v_cache,
+                    strata_ram_cache_mb=r_cache,
+                    strata_nvme_cache_dir=nvme_dir,
                 )
             ]
             stage_details = [
@@ -1254,18 +1534,36 @@ def calibrate_cluster(
                     usable_mem_mb=prof.usable_mem_mb,
                     kv_cache_budget_mb=kv_mb,
                     estimated_stage_ms=round(est_ms, 3),
+                    strata_vram_cache_mb=v_cache,
                 )
             ]
 
         elif chosen_mode == "weighted_diloco":
+            if diloco_candidate is None and can_strata:
+                diloco_candidate = _compute_diloco_assignments(
+                    spec,
+                    adj_profiles,
+                    global_batch_size=global_batch_size,
+                    max_seq_len=max_seq_len,
+                    workload=workload,
+                    compute_dtype=precision.compute_dtype,
+                    grpo_decode_microbatch=grpo_decode_microbatch,
+                    grpo_max_gen_tokens=grpo_max_gen_tokens,
+                    strata_active=True,
+                    strata_vram_cache_mb_override=strata_vram_cache_mb,
+                    strata_ram_cache_mb_override=strata_ram_cache_mb,
+                    strata_nvme_cache_dir_override=strata_nvme_cache_dir,
+                )
+                if diloco_candidate is not None:
+                    strata_active = True
+                    fit_tier = "cluster_strata_diloco"
             if diloco_candidate is None:
                 raise RuntimeError(
                     "[CALIBRATION_DILOCO_INFEASIBLE] Full model does not fit on every device for "
-                    "weighted_diloco; select parallelism='pipeline_1f1b' or enable QLoRA NF4."
+                    "weighted_diloco; select parallelism='pipeline_1f1b' or enable QLoRA NF4 / Strata offload."
                 )
             assignments, stage_details = diloco_candidate
             if force_max_m is not None:
-                # Apply step-down cap while preserving per-replica effective batch
                 updated_a: list[NodeAssignment] = []
                 for a in assignments:
                     eff_b = a.effective_local_batch
@@ -1285,28 +1583,65 @@ def calibrate_cluster(
             num_microbatches = max(a.grad_accum_steps for a in assignments)
 
         else:
-            # Asymmetric 1F1B Pipeline Parallelism (exact 1D DP)
+            # Asymmetric 1F1B Pipeline Parallelism (exact 1D DP, native pooled first -> Strata Zipf DP)
             max_m_cap = force_max_m if force_max_m is not None else 4
             solved: list[StageCalibrationDetail] | None = None
             chosen_m = 1
-            for m_try in (4, 2, 1):
-                if m_try > max_m_cap:
-                    continue
-                cand = solve_1f1b_partition_dp(
-                    spec,
-                    adj_profiles,
-                    micro_batch_size=m_try,
-                    max_seq_len=max_seq_len,
-                    workload=workload,
-                    compute_dtype=precision.compute_dtype,
-                    grpo_decode_microbatch=grpo_decode_microbatch,
-                    grpo_max_gen_tokens=grpo_max_gen_tokens,
-                    goodput_mbps=goodput_mbps,
-                    rtt_ms=rtt_ms,
-                )
-                if cand is not None:
-                    solved = cand
-                    chosen_m = m_try
+            for try_strata in ((False, True) if can_strata else (False,)):
+                if try_strata and link_class in ("wifi", "mixed_lan"):
+                    # Never run Strata 1F1B across Wi-Fi/MixedLAN; fall back to Strata DiLoCo if auto
+                    if requested_parallelism == "auto":
+                        diloco_fb = _compute_diloco_assignments(
+                            spec,
+                            adj_profiles,
+                            global_batch_size=global_batch_size,
+                            max_seq_len=max_seq_len,
+                            workload=workload,
+                            compute_dtype=precision.compute_dtype,
+                            grpo_decode_microbatch=grpo_decode_microbatch,
+                            grpo_max_gen_tokens=grpo_max_gen_tokens,
+                            strata_active=True,
+                            strata_vram_cache_mb_override=strata_vram_cache_mb,
+                            strata_ram_cache_mb_override=strata_ram_cache_mb,
+                            strata_nvme_cache_dir_override=strata_nvme_cache_dir,
+                        )
+                        if diloco_fb is not None:
+                            chosen_mode = "weighted_diloco"
+                            strata_active = True
+                            fit_tier = "cluster_strata_diloco"
+                            assignments, stage_details = diloco_fb
+                            resolved_global_batch = sum(a.effective_local_batch for a in assignments)
+                            num_microbatches = max(a.grad_accum_steps for a in assignments)
+                            solved = stage_details
+                            break
+                    raise ValueError(
+                        f"pipeline_1f1b with Strata offload is forbidden on link_class={link_class!r}; "
+                        "use weighted_diloco with local Strata replicas."
+                    )
+                for m_try in (4, 2, 1):
+                    if m_try > max_m_cap:
+                        continue
+                    cand = solve_1f1b_partition_dp(
+                        spec,
+                        adj_profiles,
+                        micro_batch_size=m_try,
+                        max_seq_len=max_seq_len,
+                        workload=workload,
+                        compute_dtype=precision.compute_dtype,
+                        grpo_decode_microbatch=grpo_decode_microbatch,
+                        grpo_max_gen_tokens=grpo_max_gen_tokens,
+                        goodput_mbps=goodput_mbps,
+                        rtt_ms=rtt_ms,
+                        strata_active=try_strata,
+                        strata_ram_cache_mb_override=strata_ram_cache_mb,
+                    )
+                    if cand is not None:
+                        solved = cand
+                        chosen_m = m_try
+                        strata_active = try_strata
+                        fit_tier = "cluster_strata_1f1b" if try_strata else "cluster_pooled_vram"
+                        break
+                if solved is not None:
                     break
 
             if solved is None:
@@ -1317,45 +1652,85 @@ def calibrate_cluster(
                     f"workload={workload}, max_seq_len={max_seq_len}, quant={precision.quantization_mode})."
                 )
 
-            P = len(solved)
-            min_M = 4 * P
-            num_microbatches = max(min_M, int(math.ceil(global_batch_size / chosen_m)))
-            resolved_global_batch = num_microbatches * chosen_m
-            stage_details = solved
-            assignments = [
-                NodeAssignment(
-                    node_id=d.node_id,
-                    device_index=d.device_index,
-                    backend=d.backend,
-                    stage_index=d.stage_index,
-                    layer_start=d.layer_start,
-                    layer_end=d.layer_end,
-                    has_embedding=(d.stage_index == 0),
-                    has_lm_head=(d.stage_index == P - 1),
-                    grad_checkpointing=d.grad_checkpointing,
-                    micro_batch_size=chosen_m,
-                    grad_accum_steps=1,
-                    calibrated_tps=round(adj_profiles[d.stage_index].measured_tps, 3),
-                    shard_weight=1.0 / P,
-                    vram_budget_mb=d.usable_mem_mb,
-                    kv_cache_budget_mb=d.kv_cache_budget_mb,
-                )
-                for d in solved
-            ]
+            if chosen_mode == "pipeline_1f1b":
+                P = len(solved)
+                min_M = 4 * P
+                num_microbatches = max(min_M, int(math.ceil(global_batch_size / chosen_m)))
+                resolved_global_batch = num_microbatches * chosen_m
+                stage_details = solved
+                assignments = [
+                    NodeAssignment(
+                        node_id=d.node_id,
+                        device_index=d.device_index,
+                        backend=d.backend,
+                        stage_index=d.stage_index,
+                        layer_start=d.layer_start,
+                        layer_end=d.layer_end,
+                        has_embedding=(d.stage_index == 0),
+                        has_lm_head=(d.stage_index == P - 1),
+                        grad_checkpointing=d.grad_checkpointing,
+                        micro_batch_size=chosen_m,
+                        grad_accum_steps=1,
+                        calibrated_tps=round(adj_profiles[d.stage_index].measured_tps, 3),
+                        shard_weight=1.0 / P,
+                        vram_budget_mb=d.usable_mem_mb,
+                        kv_cache_budget_mb=d.kv_cache_budget_mb,
+                        strata_active=strata_active,
+                        strata_vram_cache_mb=(
+                            min(strata_vram_cache_mb, d.strata_vram_cache_mb)
+                            if (strata_active and strata_vram_cache_mb > 0)
+                            else d.strata_vram_cache_mb
+                        ),
+                        strata_ram_cache_mb=(
+                            (
+                                strata_ram_cache_mb
+                                if strata_ram_cache_mb > 0
+                                else min(int(adj_profiles[d.stage_index].ram_free_mb * 0.40), 12288)
+                            )
+                            if strata_active
+                            else 0
+                        ),
+                        strata_nvme_cache_dir=(
+                            (strata_nvme_cache_dir or adj_profiles[d.stage_index].nvme_cache_dir)
+                            if strata_active
+                            else ""
+                        ),
+                    )
+                    for d in solved
+                ]
 
         P_plan = len(assignments)
         worker_outbound_only = (chosen_mode != "pipeline_1f1b") or (len(unique_node_ids) <= 2)
+        chunk_bytes = (
+            4 * 1024 * 1024
+            if link_class == "direct_ethernet"
+            else (2 * 1024 * 1024 if link_class == "lan_ethernet" else 512 * 1024)
+        )
         transport_cfg = TransportConfig(
             mode="nat_tcp",
             fwd_codec=precision.fwd_codec,
             bwd_codec=precision.bwd_codec,
             coll_codec=precision.coll_codec,
+            chunk_size_bytes=chunk_bytes,
             replay_ring_min_frames=max(4, 2 * P_plan),
             worker_outbound_only=worker_outbound_only,
             active_link_class=link_class,
             measured_rtt_ms=rtt_ms,
             measured_goodput_mbps=goodput_mbps,
             collective_backend="none",
+        )
+        strata_cfg = StrataOffloadConfig(
+            mode=strata_mode,
+            active=strata_active,
+            fit_tier=fit_tier,
+            vram_cache_mb=strata_vram_cache_mb,
+            ram_cache_mb=strata_ram_cache_mb,
+            nvme_cache_dir=strata_nvme_cache_dir,
+            nvme_cache_cap_gb=strata_nvme_cache_cap_gb,
+            routed_expert_lora=routed_expert_lora,
+            offload_dense_ffn=offload_dense_ffn if strata_active else False,
+            auto_export_gguf_lora=auto_export_gguf_lora,
+            hot_reload_strata_inference=hot_reload_strata_inference,
         )
 
         plan = ClusterPlan(
@@ -1377,6 +1752,7 @@ def calibrate_cluster(
             max_seq_len=max_seq_len,
             diloco_sync_steps=diloco_sync_steps,
             lora_config=resolved_lora,
+            strata_offload=strata_cfg,
             verified_preflight=verified_preflight,
         )
         return plan, stage_details
@@ -1406,6 +1782,7 @@ def calibrate_cluster(
                     workload=plan.workload,
                     num_stages=len(plan.device_assignments) if plan.parallelism_mode == "pipeline_1f1b" else 1,
                     source_model=source_model,
+                    strata_config=plan.strata_offload if plan.strata_offload.active else None,
                 )
                 notes.append(f"Pass 3 dry-run attempt {attempt + 1}: peak={peak_mb:.1f} MB ({msg})")
 

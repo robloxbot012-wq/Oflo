@@ -203,6 +203,8 @@ public sealed class TrainingStatus
     [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? GoodputMbps { get; set; }
     [JsonPropertyName("telemetryUrl"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TelemetryUrl { get; set; }
     [JsonPropertyName("devices")] public List<ClusterTrainingDeviceTelemetryDto> Devices { get; set; } = new();
+    [JsonPropertyName("strataTraining"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public StrataTrainingTelemetryDto? StrataTraining { get; set; }
+    [JsonPropertyName("exportedGgufLoraPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ExportedGgufLoraPath { get; set; }
 }
 
 public sealed class AaProbeDeltaModel

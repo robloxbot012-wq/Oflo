@@ -27,6 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
@@ -44,6 +45,7 @@ class ExportResult:
     gguf_path: Optional[Path] = None
     ollama_tag: Optional[str] = None
     lora_pairs_merged: int = 0
+    skipped_routed_pairs: int = 0
     verified_reload: bool = False
 
 
@@ -502,6 +504,320 @@ def register_ollama_model(
     return mf_path
 
 
+# ---------------------------------------------------------------------------
+# Native Standalone GGUF LoRA Adapter Export (Phase 1 Strata llama-server Ready)
+# ---------------------------------------------------------------------------
+
+_INTERLEAVED_ROPE_ARCH_NAMES = frozenset({"LLAMA", "LLAMA4", "DEEPSEEK2"})
+
+_DENSE_MLP_RE = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.(?:mlp|feed_forward)\.(gate_proj|up_proj|down_proj|w1|w2|w3)$"
+)
+_SHARED_EXP_RE = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.(?:mlp|feed_forward)\.shared_experts?\.(gate_proj|up_proj|down_proj|w1|w2|w3)$"
+)
+_ROUTED_EXP_RE = re.compile(r"\.experts(?:\.|$)")
+
+
+def _effective_text_cfg_dict(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
+    tc = cfg.get("text_config")
+    return tc if isinstance(tc, Mapping) else cfg
+
+
+def _resolve_gguf_arch(cfg: Mapping[str, Any]) -> Any:
+    import gguf
+
+    tcfg = _effective_text_cfg_dict(cfg)
+    model_type = str(tcfg.get("model_type") or cfg.get("model_type") or "llama").lower().strip()
+    alias_map = {
+        "mixtral": "LLAMA",
+        "mistral": "LLAMA",
+        "llama": "LLAMA",
+        "llama4": "LLAMA4",
+        "llama4_text": "LLAMA4",
+        "deepseek_v2": "DEEPSEEK2",
+        "deepseek_v3": "DEEPSEEK2",
+        "deepseek_v4": "DEEPSEEK2",
+        "qwen2": "QWEN2",
+        "qwen2_moe": "QWEN2MOE",
+        "qwen3": "QWEN3",
+        "qwen3_moe": "QWEN3MOE",
+        "glm4": "GLM4",
+        "glm4_moe": "GLM4_MOE",
+        "gpt_oss": "GPT_OSS",
+        "olmoe": "OLMOE",
+    }
+    enum_name = alias_map.get(model_type)
+    if enum_name and hasattr(gguf.MODEL_ARCH, enum_name):
+        return getattr(gguf.MODEL_ARCH, enum_name)
+    norm_type = model_type.replace("-", "_")
+    for arch_enum, arch_str in gguf.MODEL_ARCH_NAMES.items():
+        if str(arch_str).lower().replace("-", "_") == norm_type:
+            return arch_enum
+    return gguf.MODEL_ARCH.LLAMA
+
+
+def _map_hf_base_key_to_gguf(base_key: str, tmap: Any) -> Optional[str]:
+    candidates = [base_key]
+    if base_key.startswith("model."):
+        candidates.append(base_key[len("model.") :])
+    else:
+        candidates.append(f"model.{base_key}")
+    for cand in candidates:
+        mapped = tmap.get_name(cand)
+        if mapped:
+            return str(mapped)
+
+    # Structural regex fallback for Qwen3MoE / DeepSeek dense prefix & shared_expert(s)
+    m_sh = _SHARED_EXP_RE.match(base_key)
+    if m_sh:
+        l_idx, proj = m_sh.group(1), m_sh.group(2)
+        kind = {"gate_proj": "gate", "w1": "gate", "up_proj": "up", "w3": "up", "down_proj": "down", "w2": "down"}[proj]
+        return f"blk.{l_idx}.ffn_{kind}_shexp"
+    m_dn = _DENSE_MLP_RE.match(base_key)
+    if m_dn:
+        l_idx, proj = m_dn.group(1), m_dn.group(2)
+        kind = {"gate_proj": "gate", "w1": "gate", "up_proj": "up", "w3": "up", "down_proj": "down", "w2": "down"}[proj]
+        return f"blk.{l_idx}.ffn_{kind}"
+    return None
+
+
+def _permute_rope_lora_b(
+    w_b: torch.Tensor,
+    *,
+    gguf_base: str,
+    arch_name: str,
+    tcfg: Mapping[str, Any],
+) -> torch.Tensor:
+    """Apply HF -> GGML interleaved RoPE head-row permutation on `attn_q`/`attn_k` `lora_B`."""
+    if arch_name not in _INTERLEAVED_ROPE_ARCH_NAMES:
+        return w_b
+    out_dim, r = int(w_b.shape[0]), int(w_b.shape[1])
+    n_heads = int(tcfg.get("num_attention_heads") or 0)
+    n_kv = int(tcfg.get("num_key_value_heads") or n_heads)
+
+    # DeepSeek-V2/V3/V4 MLA: permute ONLY trailing qk_rope_head_dim slice!
+    if arch_name == "DEEPSEEK2":
+        rope_dim = int(tcfg.get("qk_rope_head_dim") or 0)
+        nope_dim = int(tcfg.get("qk_nope_head_dim") or 0)
+        kv_rank = int(tcfg.get("kv_lora_rank") or 0)
+        if rope_dim > 0 and (rope_dim % 2 == 0):
+            if gguf_base.endswith(".attn_q_b") and n_heads > 0 and out_dim == n_heads * (nope_dim + rope_dim):
+                view = w_b.clone().view(n_heads, nope_dim + rope_dim, r)
+                rope_sl = view[:, nope_dim:, :]
+                view[:, nope_dim:, :] = (
+                    rope_sl.view(n_heads, 2, rope_dim // 2, r).transpose(1, 2).reshape(n_heads, rope_dim, r)
+                )
+                return view.reshape(out_dim, r)
+            if gguf_base.endswith(".attn_kv_a_mqa") and out_dim == kv_rank + rope_dim:
+                out = w_b.clone()
+                rope_sl = out[kv_rank:, :]
+                out[kv_rank:, :] = (
+                    rope_sl.view(2, rope_dim // 2, r).transpose(0, 1).reshape(rope_dim, r)
+                )
+                return out
+        return w_b
+
+    # Standard Llama / Mixtral / Llama4 interleaved RoPE on attn_q / attn_k
+    if gguf_base.endswith(".attn_q") and n_heads > 0 and out_dim % (2 * n_heads) == 0:
+        head_dim = out_dim // n_heads
+        return w_b.view(n_heads, 2, head_dim // 2, r).transpose(1, 2).contiguous().reshape(out_dim, r)
+    if gguf_base.endswith(".attn_k") and n_kv > 0 and out_dim % (2 * n_kv) == 0:
+        head_dim = out_dim // n_kv
+        return w_b.view(n_kv, 2, head_dim // 2, r).transpose(1, 2).contiguous().reshape(out_dim, r)
+    return w_b
+
+
+def verify_gguf_lora_adapter(gguf_path: Path | str) -> Dict[str, Any]:
+    """Validate GGUF LoRA metadata, paired F16 tensors, and finite stats (Windows-safe mmap close)."""
+    import gguf
+
+    path = Path(gguf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"GGUF LoRA file not found: {path}")
+
+    reader: Any = None
+    try:
+        reader = gguf.GGUFReader(str(path))
+        kv_map: Dict[str, Any] = {}
+        for k, field in reader.fields.items():
+            try:
+                if field.types and field.types[0] == gguf.GGUFValueType.STRING:
+                    kv_map[k] = bytes(field.parts[field.data[0]]).decode("utf-8", errors="replace")
+                elif field.data:
+                    kv_map[k] = field.parts[field.data[0]][0].item()
+            except Exception:
+                pass
+
+        if kv_map.get("general.type") != "adapter":
+            raise ValueError(f"Expected general.type='adapter', got {kv_map.get('general.type')!r}")
+        if kv_map.get(gguf.Keys.Adapter.TYPE) != "lora":
+            raise ValueError(f"Expected adapter.type='lora', got {kv_map.get(gguf.Keys.Adapter.TYPE)!r}")
+        alpha_val = float(kv_map.get(gguf.Keys.Adapter.LORA_ALPHA, float("nan")))
+        if not math.isfinite(alpha_val) or alpha_val <= 0.0:
+            raise ValueError(f"Invalid adapter.lora.alpha={alpha_val}")
+
+        lora_a_bases: set[str] = set()
+        lora_b_bases: set[str] = set()
+        tensor_count = 0
+        for t in reader.tensors:
+            tensor_count += 1
+            tname = str(t.name)
+            if tname.endswith(".lora_a"):
+                lora_a_bases.add(tname[: -len(".lora_a")])
+            elif tname.endswith(".lora_b"):
+                lora_b_bases.add(tname[: -len(".lora_b")])
+            else:
+                raise ValueError(f"Unexpected tensor name in GGUF LoRA: {tname!r}")
+            if t.tensor_type != gguf.GGMLQuantizationType.F16:
+                raise ValueError(f"Expected F16 tensor type for {tname}, got {t.tensor_type}")
+            arr = np.asarray(t.data, dtype=np.float16)
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Non-finite values in GGUF LoRA tensor {tname}")
+
+        if not lora_a_bases or lora_a_bases != lora_b_bases:
+            raise ValueError(
+                f"Unpaired or empty GGUF LoRA tensors: a={len(lora_a_bases)}, b={len(lora_b_bases)}"
+            )
+
+        return {
+            "ok": True,
+            "path": str(path),
+            "architecture": kv_map.get("general.architecture", "unknown"),
+            "alpha": alpha_val,
+            "pair_count": len(lora_a_bases),
+            "tensor_count": tensor_count,
+        }
+    finally:
+        # Critical on Windows: release numpy.memmap handle BEFORE os.replace() to prevent [WinError 32]!
+        if reader is not None:
+            try:
+                data_arr = getattr(reader, "data", None)
+                mm = getattr(data_arr, "_mmap", None)
+                if mm is not None:
+                    mm.close()
+            except Exception:
+                pass
+            del reader
+
+
+def export_peft_to_gguf_lora(
+    *,
+    base_model_dir: Path | str | None,
+    adapter_dir: Path | str,
+    out_gguf: Path | str,
+    base_config: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Path, int, int]:
+    """Export canonical PEFT adapter directly to standalone verified F16 GGUF LoRA for llama-server."""
+    import gguf
+
+    ad_dir = Path(adapter_dir)
+    ad_weights_path = ad_dir / "adapter_model.safetensors"
+    ad_cfg_path = ad_dir / "adapter_config.json"
+    if not ad_weights_path.is_file() or not ad_cfg_path.is_file():
+        raise FileNotFoundError(
+            f"Adapter directory {ad_dir} missing adapter_model.safetensors or adapter_config.json"
+        )
+
+    ad_cfg = json.loads(ad_cfg_path.read_text(encoding="utf-8"))
+    lora_r = max(1, int(ad_cfg.get("r", 16)))
+    lora_alpha = float(ad_cfg.get("lora_alpha", 32.0))
+    use_rslora = bool(ad_cfg.get("use_rslora", False))
+    # llama.cpp multiplies by (adapter.lora.alpha / r), so rsLoRA needs alpha * sqrt(r) -> (alpha*sqrt(r))/r = alpha/sqrt(r)
+    effective_alpha = lora_alpha * math.sqrt(lora_r) if use_rslora else lora_alpha
+
+    cfg_dict: Mapping[str, Any]
+    if base_config is not None:
+        cfg_dict = base_config
+    elif base_model_dir is not None and (Path(base_model_dir) / "config.json").is_file():
+        cfg_dict = json.loads((Path(base_model_dir) / "config.json").read_text(encoding="utf-8"))
+    else:
+        cfg_dict = {"model_type": "llama", "num_hidden_layers": 128}
+
+    tcfg = _effective_text_cfg_dict(cfg_dict)
+    arch_enum = _resolve_gguf_arch(cfg_dict)
+    arch_name = arch_enum.name
+    arch_str = str(gguf.MODEL_ARCH_NAMES[arch_enum])
+    num_layers = int(tcfg.get("num_hidden_layers") or tcfg.get("n_layer") or 128)
+    tmap = gguf.get_tensor_name_map(arch_enum, num_layers)
+
+    raw_sd = load_file(str(ad_weights_path), device="cpu")
+    pairs: Dict[str, Dict[str, torch.Tensor]] = {}
+    for k, v in raw_sd.items():
+        ck = canonicalize_peft_key(k) or k
+        clean = ck
+        if clean.startswith("base_model.model."):
+            clean = clean[len("base_model.model.") :]
+        if clean.endswith(".lora_A.weight"):
+            base = clean[: -len(".lora_A.weight")]
+            pairs.setdefault(base, {})["A"] = v.detach().to(device="cpu", dtype=torch.float32)
+        elif clean.endswith(".lora_B.weight"):
+            base = clean[: -len(".lora_B.weight")]
+            pairs.setdefault(base, {})["B"] = v.detach().to(device="cpu", dtype=torch.float32)
+
+    out_path = Path(out_gguf)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".gguf.tmp")
+
+    writer = gguf.GGUFWriter(str(tmp_path), arch=arch_str)
+    writer.add_type("adapter")
+    writer.add_string(gguf.Keys.Adapter.TYPE, "lora")
+    writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, float(effective_alpha))
+    writer.add_string("general.name", str(ad_cfg.get("base_model_name_or_path") or "oflo-strata-lora"))
+
+    exported_pairs = 0
+    skipped_routed = 0
+    for base_key in sorted(pairs.keys()):
+        pair = pairs[base_key]
+        if "A" not in pair or "B" not in pair:
+            continue
+        if _ROUTED_EXP_RE.search(base_key):
+            # llama-server 2D LoRA loader cannot bind 3D ffn_*_exps.weight directly; kept in safetensors
+            skipped_routed += 1
+            continue
+
+        gguf_base = _map_hf_base_key_to_gguf(base_key, tmap)
+        if gguf_base is None:
+            continue
+
+        w_a = pair["A"]
+        w_b = _permute_rope_lora_b(
+            pair["B"],
+            gguf_base=gguf_base,
+            arch_name=arch_name,
+            tcfg=tcfg,
+        )
+        # Explicit float16 cast + raw_dtype=None (GGUFWriter raw_dtype=F16 does NOT cast float32!)
+        arr_a = np.ascontiguousarray(w_a.numpy().astype(np.float16))
+        arr_b = np.ascontiguousarray(w_b.numpy().astype(np.float16))
+        writer.add_tensor(f"{gguf_base}.weight.lora_a", arr_a, raw_dtype=None)
+        writer.add_tensor(f"{gguf_base}.weight.lora_b", arr_b, raw_dtype=None)
+        exported_pairs += 1
+
+    if exported_pairs == 0:
+        writer.close()
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"No 2D LoRA pairs matched GGUF architecture '{arch_str}' in {ad_dir} "
+            f"(skipped_routed={skipped_routed})."
+        )
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    with tmp_path.open("r+b") as fh:
+        os.fsync(fh.fileno())
+
+    verify_gguf_lora_adapter(tmp_path)
+    os.replace(str(tmp_path), str(out_path))
+    return out_path, exported_pairs, skipped_routed
+
+
 def export_pipeline(
     *,
     base_model_dir: Path | str,
@@ -514,9 +830,9 @@ def export_pipeline(
     convert_script: Optional[Path | str] = None,
     ollama_parameters: Optional[Mapping[str, Any]] = None,
 ) -> ExportResult:
-    """End-to-end export: canonical PEFT -> streaming BF16 merge -> GGUF -> Ollama."""
+    """End-to-end export: canonical PEFT -> standalone gguf_lora OR streaming BF16 merge -> GGUF -> Ollama."""
     fmt_l = fmt.strip().lower()
-    if fmt_l not in ("peft", "merged_bf16", "gguf", "ollama"):
+    if fmt_l not in ("peft", "gguf_lora", "merged_bf16", "gguf", "ollama"):
         raise ValueError(f"Unsupported export format {fmt!r}")
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -524,6 +840,21 @@ def export_pipeline(
 
     if fmt_l == "peft":
         return ExportResult(format="peft", peft_dir=ad_dir)
+
+    if fmt_l == "gguf_lora":
+        gguf_lora_path, pairs_exported, skipped_routed = export_peft_to_gguf_lora(
+            base_model_dir=base_model_dir,
+            adapter_dir=ad_dir,
+            out_gguf=out_root / "adapter-lora-f16.gguf",
+        )
+        return ExportResult(
+            format="gguf_lora",
+            peft_dir=ad_dir,
+            gguf_path=gguf_lora_path,
+            lora_pairs_merged=pairs_exported,
+            skipped_routed_pairs=skipped_routed,
+            verified_reload=True,
+        )
 
     merged_dir, merged_count = streaming_merge_bf16(
         base_model_dir=base_model_dir,

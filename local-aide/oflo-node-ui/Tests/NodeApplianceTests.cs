@@ -532,4 +532,39 @@ public sealed class NodeApplianceTests
         Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now));
         Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now.AddMinutes(35)));
     }
+
+    [Fact]
+    public void NodeApplianceStatus_DeserializesStrataTrainingAndFormatsLiveBadge()
+    {
+        const string json = @"{
+          ""machineName"": ""SERVER-PC"",
+          ""operatingState"": ""ActiveBackbone"",
+          ""strata_training"": {
+            ""active"": true,
+            ""fit_tier"": ""cluster_strata_1f1b"",
+            ""vram_hit_rate"": 0.61,
+            ""ram_hit_rate"": 0.24,
+            ""nvme_hit_rate"": 0.15,
+            ""nvme_read_mbps"": 6200.0,
+            ""h2d_overlap_pct"": 91.5,
+            ""routed_expert_lora"": true,
+            ""exported_gguf_lora_path"": ""E:\\Oflo\\adapter-lora-f16.gguf""
+          }
+        }";
+        var parsed = JsonSerializer.Deserialize<NodeApplianceStatus>(json, NodeJson.Options);
+        Assert.NotNull(parsed);
+        Assert.NotNull(parsed!.StrataTraining);
+        Assert.True(parsed.StrataTraining!.Active);
+        Assert.Equal("cluster_strata_1f1b", parsed.StrataTraining.FitTier);
+        string badge = NodeApplianceFormatting.FormatStrataBadge(parsed);
+        Assert.Contains("STRATA TRAIN (CLUSTER_STRATA_1F1B)", badge);
+        Assert.Contains("VRAM 61%", badge);
+        Assert.Contains("6200 MB/s", badge);
+        Assert.Contains("GGUF LORA READY", badge);
+
+        // Falls back cleanly to inference badge when Strata training is inactive
+        parsed.StrataTraining.Active = false;
+        string fallback = NodeApplianceFormatting.FormatStrataBadge(parsed);
+        Assert.Contains("STRATA: CLUSTER RPC CONTRIBUTOR", fallback);
+    }
 }

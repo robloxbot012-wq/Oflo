@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from oflo_train.backends.base import DeviceBackend
 from oflo_train.model.calibrator import OomRecoveryController
 from oflo_train.model.stage_loader import PipelineStageModule, StageForwardOutput
+from oflo_train.model.strata_experts import build_stage_optimizer
 from oflo_train.schemas import WireCodec
 from oflo_train.transport.base import TensorTransport
 from oflo_train.transport.nat_tcp import StepAbortedError
@@ -222,8 +223,9 @@ class Asymmetric1F1BEngine:
         if optimizer is not None:
             self.optimizer = optimizer
         else:
-            params = self.stage.trainable_parameters()
-            self.optimizer = torch.optim.AdamW(params, lr=float(lr), weight_decay=float(weight_decay))
+            self.optimizer = build_stage_optimizer(
+                self.stage, lr=float(lr), weight_decay=float(weight_decay)
+            )
         self.scheduler = scheduler
 
         # Strictly monotonic wire step counter (prevents collisions with NatTcpTransport._aborted_steps)
@@ -279,12 +281,8 @@ class Asymmetric1F1BEngine:
         wire_step: int,
         max_grad_norm: float,
     ) -> float:
-        """Exact IEEE-754 FP64 cross-stage global grad-norm computation and clipping."""
-        trainable = self.stage.trainable_parameters()
-        local_sq_sum = 0.0
-        for p in trainable:
-            if p.grad is not None:
-                local_sq_sum += float(p.grad.detach().float().pow(2).sum().item())
+        """Exact IEEE-754 FP64 cross-stage global grad-norm computation and clipping (GPU + CPU routed LoRA)."""
+        local_sq_sum = self.stage.global_grad_norm_sq_local()
 
         global_sq_sum = self.transport.allreduce_scalar_f64(
             local_sq_sum,
@@ -300,9 +298,7 @@ class Asymmetric1F1BEngine:
 
         if max_grad_norm > 0.0 and global_norm > max_grad_norm:
             clip_coef = max_grad_norm / (global_norm + 1e-6)
-            for p in trainable:
-                if p.grad is not None:
-                    p.grad.mul_(clip_coef)
+            self.stage.scale_all_grads(clip_coef)
 
         return global_norm
 
@@ -388,9 +384,24 @@ class Asymmetric1F1BEngine:
                     )
                     h_in.requires_grad_(True)
 
-                input_ids = mb.get("input_ids") if self.stage.is_first_stage else None
-                if isinstance(input_ids, torch.Tensor):
-                    input_ids = input_ids.to(device=self.device, non_blocking=(self.device.type == "cuda"))
+                need_hash_ids = bool(
+                    self.stage.spec.has_hash_moe or self.stage.spec.layer_call_spec.accepts_input_ids
+                )
+                input_ids: torch.Tensor | None = None
+                if self.stage.is_first_stage:
+                    raw_ids = mb.get("input_ids")
+                    if isinstance(raw_ids, torch.Tensor):
+                        input_ids = raw_ids.to(device=self.device, non_blocking=(self.device.type == "cuda"))
+                elif need_hash_ids:
+                    raw_ids = self.transport.recv_tensor(
+                        s - 1,
+                        tag="hash_ids",
+                        step_id=wire_step,
+                        microbatch_id=mb_idx,
+                        channel="FWD",
+                        device=self.device,
+                    )
+                    input_ids = raw_ids.to(device=self.device, dtype=torch.long)
 
                 attn_mask = mb.get("attention_mask")
                 pos_ids = mb.get("position_ids")
@@ -422,6 +433,16 @@ class Asymmetric1F1BEngine:
                         channel="FWD",
                         codec=self.fwd_codec,
                     )
+                    if need_hash_ids and input_ids is not None:
+                        self.transport.send_tensor(
+                            s + 1,
+                            input_ids.detach().to(torch.int32),
+                            tag="hash_ids",
+                            step_id=wire_step,
+                            microbatch_id=mb_idx,
+                            channel="FWD",
+                            codec="fp32_raw",
+                        )
 
                 in_flight.append((mb_idx, h_in, out))
 
@@ -530,7 +551,12 @@ class Asymmetric1F1BEngine:
                         local_oom_err = str(exc)
                         local_target_m = 1
                 else:
-                    if not self.stage.gradient_checkpointing:
+                    if (
+                        self.stage.strata_store is not None
+                        and self.stage.strata_store.shrink_vram_cache(0.5)
+                    ):
+                        pass
+                    elif not self.stage.gradient_checkpointing:
                         self.stage.set_gradient_checkpointing(True)
                     elif cur_m > 1:
                         local_target_m = max(1, cur_m // 2)

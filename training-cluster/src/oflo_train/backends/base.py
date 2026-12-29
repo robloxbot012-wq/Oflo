@@ -195,7 +195,7 @@ def negotiate_pair_codecs(
     if goodput_mbps >= 1800.0 and link_class == "direct_ethernet":
         return (raw_codec, raw_codec, "fp8_zstd" if both_fp8 else "int8_zstd")
 
-    if link_class == "wifi" or goodput_mbps < 500.0:
+    if link_class in ("wifi", "mixed_lan") or goodput_mbps < 500.0:
         if both_fp8:
             return ("fp8_zstd", "fp8_e5m2_block", "fp8_zstd")
         return ("int8_zstd", "int8_zstd", "int8_zstd")
@@ -260,7 +260,7 @@ def negotiate_cluster_precision(
         fwd_codec: WireCodec = raw_codec
         bwd_codec: WireCodec = raw_codec
         coll_codec: WireCodec = "fp8_zstd" if all_fp8 else "int8_zstd"
-    elif link_class == "wifi" or goodput_mbps < 500.0:
+    elif link_class in ("wifi", "mixed_lan") or goodput_mbps < 500.0:
         if all_fp8:
             fwd_codec = "fp8_zstd"
             bwd_codec = "fp8_e5m2_block"

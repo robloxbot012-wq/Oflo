@@ -1966,6 +1966,16 @@ public sealed class LanStatsServer : IDisposable
             if (clusterTelemetry.ParticipatingNodes.Count == 0 && s.ParticipatingNodes.Count > 0)
                 clusterTelemetry = clusterTelemetry with { ParticipatingNodes = new List<string>(s.ParticipatingNodes) };
             ClusterTrainingTelemetryStore.Attach(s, clusterTelemetry);
+            if (clusterTelemetry.StrataTraining != null)
+                s.StrataTraining = clusterTelemetry.StrataTraining;
+            if (!string.IsNullOrWhiteSpace(clusterTelemetry.ExportedGgufLoraPath))
+                s.ExportedGgufLoraPath = clusterTelemetry.ExportedGgufLoraPath;
+        }
+        if (string.IsNullOrWhiteSpace(s.ExportedGgufLoraPath))
+        {
+            var exported = GetStr("exportedGgufLoraPath");
+            if (string.IsNullOrEmpty(exported)) exported = GetStr("exported_gguf_lora_path");
+            if (!string.IsNullOrWhiteSpace(exported)) s.ExportedGgufLoraPath = exported;
         }
 
         ReconcileTrainingEvalAndVersionFields(s);

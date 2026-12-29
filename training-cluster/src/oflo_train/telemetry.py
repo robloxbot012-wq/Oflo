@@ -262,6 +262,10 @@ class TelemetryHub:
                 wm = dict(self._status.get("workload_metrics") or {})
                 wm.update(incoming["workload_metrics"])
                 merged["workload_metrics"] = wm
+            if "strata_training" in incoming and isinstance(incoming["strata_training"], Mapping):
+                st = dict(self._status.get("strata_training") or {})
+                st.update(incoming["strata_training"])
+                merged["strata_training"] = st
             self._status = merged
             self._seq += 1
             frame = format_sse_event("status", self._status, self._seq)

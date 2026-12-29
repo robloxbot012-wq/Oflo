@@ -336,3 +336,242 @@ impl StrataTopologyPlan {
         }
     }
 }
+
+fn default_strata_train_offload_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_strata_nvme_cap_gb() -> u32 {
+    96
+}
+
+fn default_true_strata() -> bool {
+    true
+}
+
+/// Phase 2 Strata 3-tier MoE/FFN training offload policy mirrored 1-to-1 across Rust, Python, and WPF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataTrainingPolicy {
+    #[serde(default = "default_strata_train_offload_mode")]
+    pub strata_offload: String,
+    #[serde(default)]
+    pub strata_vram_cache_mb: u32,
+    #[serde(default)]
+    pub strata_ram_cache_mb: u32,
+    #[serde(default)]
+    pub strata_nvme_cache_dir: String,
+    #[serde(default = "default_strata_nvme_cap_gb")]
+    pub strata_nvme_cache_cap_gb: u32,
+    #[serde(default)]
+    pub routed_expert_lora: bool,
+    #[serde(default = "default_true_strata")]
+    pub auto_export_gguf_lora: bool,
+    #[serde(default = "default_true_strata")]
+    pub hot_reload_strata_inference: bool,
+}
+
+impl Default for StrataTrainingPolicy {
+    fn default() -> Self {
+        Self {
+            strata_offload: default_strata_train_offload_mode(),
+            strata_vram_cache_mb: 0,
+            strata_ram_cache_mb: 0,
+            strata_nvme_cache_dir: String::new(),
+            strata_nvme_cache_cap_gb: default_strata_nvme_cap_gb(),
+            routed_expert_lora: false,
+            auto_export_gguf_lora: true,
+            hot_reload_strata_inference: true,
+        }
+    }
+}
+
+/// Live 3-tier Strata training cache hit-rate & NVMe streaming telemetry DTO (accepts snake_case & camelCase).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataTrainingTelemetryDto {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, alias = "fit_tier")]
+    pub fit_tier: String,
+    #[serde(default, alias = "vram_hit_rate")]
+    pub vram_hit_rate: f64,
+    #[serde(default, alias = "ram_hit_rate")]
+    pub ram_hit_rate: f64,
+    #[serde(default, alias = "nvme_hit_rate")]
+    pub nvme_hit_rate: f64,
+    #[serde(default, alias = "nvme_read_mbps")]
+    pub nvme_read_mbps: f64,
+    #[serde(default, alias = "h2d_overlap_pct")]
+    pub h2d_overlap_pct: f64,
+    #[serde(default, alias = "vram_cache_used_mb")]
+    pub vram_cache_used_mb: f64,
+    #[serde(default, alias = "vram_cache_budget_mb")]
+    pub vram_cache_budget_mb: f64,
+    #[serde(default, alias = "ram_cache_used_mb")]
+    pub ram_cache_used_mb: f64,
+    #[serde(default, alias = "ram_cache_budget_mb")]
+    pub ram_cache_budget_mb: f64,
+    #[serde(default, alias = "nvme_cache_used_mb")]
+    pub nvme_cache_used_mb: f64,
+    #[serde(default, alias = "cache_oom_evictions")]
+    pub cache_oom_evictions: u32,
+    #[serde(default, alias = "routed_expert_lora")]
+    pub routed_expert_lora: bool,
+    #[serde(
+        default,
+        alias = "exported_gguf_lora_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exported_gguf_lora_path: Option<String>,
+}
+
+/// Resolves the fastest local NVMe Strata training cache directory using `envelope::select_coordinator_drive`.
+pub fn resolve_fastest_strata_train_cache_dir(
+    drives: &[crate::cluster::models::StorageDriveProfile],
+    explicit_dir: &str,
+    fallback_state_dir: &std::path::Path,
+) -> PathBuf {
+    let trimmed = explicit_dir.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    const MIN_STRATA_CACHE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    let sel = select_coordinator_drive(
+        drives,
+        MIN_STRATA_CACHE_BYTES,
+        &crate::cluster::models::FastestDrivePolicy::Auto,
+    );
+    if let Some(root) = sel.selected_drive_root {
+        let p = PathBuf::from(root);
+        return p.join("Oflo").join("strata-train-cache");
+    }
+    fallback_state_dir.join("strata-train-cache")
+}
+
+/// Returns the OS-safe `PYTORCH_CUDA_ALLOC_CONF` string (`expandable_segments:True` is rejected on Windows).
+pub fn os_safe_pytorch_cuda_alloc_conf(is_docker_linux: bool) -> &'static str {
+    if is_docker_linux || !cfg!(windows) {
+        "expandable_segments:True,max_split_size_mb:128"
+    } else {
+        "max_split_size_mb:128,garbage_collection_threshold:0.8"
+    }
+}
+
+#[cfg(test)]
+mod phase2_strata_training_tests {
+    use super::*;
+    use crate::cluster::compute_planner::{
+        classify_node_training_fit, compute_max_safe_lora_r, ModelArchitectureSpec,
+    };
+    use crate::cluster::models::{
+        ClusterNodeCapability, StorageBusType, StorageDriveProfile, TrainingTier,
+    };
+
+    #[test]
+    fn strata_training_telemetry_dto_accepts_both_snake_and_camel_case() {
+        let snake_json = r#"{
+            "active": true,
+            "fit_tier": "cluster_strata_1f1b",
+            "vram_hit_rate": 0.62,
+            "ram_hit_rate": 0.21,
+            "nvme_hit_rate": 0.17,
+            "nvme_read_mbps": 6120.5,
+            "h2d_overlap_pct": 88.4,
+            "vram_cache_used_mb": 14200.0,
+            "vram_cache_budget_mb": 15000.0,
+            "ram_cache_used_mb": 10000.0,
+            "ram_cache_budget_mb": 12288.0,
+            "nvme_cache_used_mb": 48000.0,
+            "cache_oom_evictions": 1,
+            "routed_expert_lora": true,
+            "exported_gguf_lora_path": "C:\\Oflo\\adapter-lora-f16.gguf"
+        }"#;
+        let dto: StrataTrainingTelemetryDto = serde_json::from_str(snake_json).unwrap();
+        assert!(dto.active);
+        assert_eq!(dto.fit_tier, "cluster_strata_1f1b");
+        assert!((dto.nvme_read_mbps - 6120.5).abs() < 1e-6);
+        assert!(dto.routed_expert_lora);
+
+        let camel_roundtrip = serde_json::to_string(&dto).unwrap();
+        assert!(camel_roundtrip.contains("\"vramHitRate\""));
+        assert!(camel_roundtrip.contains("\"exportedGgufLoraPath\""));
+        let dto2: StrataTrainingTelemetryDto = serde_json::from_str(&camel_roundtrip).unwrap();
+        assert_eq!(dto, dto2);
+    }
+
+    #[test]
+    fn os_safe_allocator_conf_gates_expandable_segments_by_platform() {
+        assert!(os_safe_pytorch_cuda_alloc_conf(true).contains("expandable_segments:True"));
+        #[cfg(windows)]
+        assert!(!os_safe_pytorch_cuda_alloc_conf(false).contains("expandable_segments"));
+    }
+
+    #[test]
+    fn resolve_fastest_strata_train_cache_dir_picks_gen5_nvme() {
+        let drives = vec![
+            StorageDriveProfile {
+                drive_root: "D:\\".to_string(),
+                volume_label: "SATA".to_string(),
+                bus_type: StorageBusType::SataSsd,
+                seq_read_mbps: 520.0,
+                rand4k_iops: 60_000.0,
+                total_bytes: 2_000_000_000_000,
+                free_bytes: 1_000_000_000_000,
+                is_selected_fastest: false,
+                provenance: "measured".to_string(),
+            },
+            StorageDriveProfile {
+                drive_root: "E:\\".to_string(),
+                volume_label: "Samsung 9100 Pro".to_string(),
+                bus_type: StorageBusType::Nvme,
+                seq_read_mbps: 13_500.0,
+                rand4k_iops: 1_500_000.0,
+                total_bytes: 4_000_000_000_000,
+                free_bytes: 2_000_000_000_000,
+                is_selected_fastest: true,
+                provenance: "measured".to_string(),
+            },
+        ];
+        let dir = resolve_fastest_strata_train_cache_dir(&drives, "", std::path::Path::new("C:\\fallback"));
+        assert!(dir.to_string_lossy().starts_with("E:\\"));
+        assert!(dir.to_string_lossy().contains("strata-train-cache"));
+    }
+
+    #[test]
+    fn compute_planner_admits_frontier_moe_via_strata_resident_fit() {
+        let moe = ModelArchitectureSpec {
+            model_tag: "deepseek-v4.1-flash-1214".to_string(),
+            model_digest: "sha256:test".to_string(),
+            param_count_b: 400.0,
+            active_param_count_b: 14.0,
+            num_layers: 40,
+            hidden_size: 4096,
+            intermediate_size: 2048,
+            num_experts: 384,
+            active_experts: 6,
+            vocab_size: 129_280,
+            quant_bits: 4.5,
+            gguf_size_mb: 230_000,
+        };
+        let node = ClusterNodeCapability {
+            node_id: "server-blackwell".to_string(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_000,
+            ram_total_mb: 32_768,
+            ram_free_mb: 24_000,
+            free_disk_gb: 800.0,
+            disk_offload_allowed: true,
+            ..Default::default()
+        };
+
+        let safe_r = compute_max_safe_lora_r(&node, &moe, 32, 2048);
+        assert!(safe_r >= 16, "Frontier MoE should not be crushed to r=4 under Strata, got {safe_r}");
+        let fit = classify_node_training_fit(&node, &moe, safe_r, 2048, 8);
+        assert_eq!(fit.tier, TrainingTier::CpuOffload);
+        assert!(fit.reason.contains("tier2_strata_3tier_moe_offload"), "unexpected reason: {}", fit.reason);
+    }
+}

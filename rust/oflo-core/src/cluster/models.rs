@@ -356,6 +356,8 @@ pub struct ClusterTrainingConfig {
     pub restart_backoff_max_ms: u64,
     #[serde(default = "default_rollback_eval_tolerance")]
     pub rollback_eval_tolerance: f64,
+    #[serde(default, flatten)]
+    pub strata: crate::strata::StrataTrainingPolicy,
 }
 
 impl Default for ClusterTrainingConfig {
@@ -380,6 +382,7 @@ impl Default for ClusterTrainingConfig {
             restart_backoff_base_ms: default_restart_backoff_base_ms(),
             restart_backoff_max_ms: default_restart_backoff_max_ms(),
             rollback_eval_tolerance: default_rollback_eval_tolerance(),
+            strata: crate::strata::StrataTrainingPolicy::default(),
         }
     }
 }
@@ -556,6 +559,10 @@ pub struct ClusterTrainingStatusSnapshot {
     pub consecutive_rejections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_training: Option<crate::strata::StrataTrainingTelemetryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_gguf_lora_path: Option<String>,
 }
 
 impl Default for ClusterTrainingStatusSnapshot {
@@ -614,6 +621,8 @@ impl Default for ClusterTrainingStatusSnapshot {
             consecutive_failures: None,
             consecutive_rejections: None,
             restart_count: None,
+            strata_training: None,
+            exported_gguf_lora_path: None,
         }
     }
 }

@@ -1007,7 +1007,40 @@ class OfloStatusBridge:
                     "goodputMbps": goodput_mbps,
                     "devices": camel_devices,
                     "nodes": nodes,
+                    "strataTraining": _format_strata_telemetry_camel(
+                        snap.get("strata_training") or snap.get("strataTraining")
+                    ),
+                    "exportedGgufLoraPath": (
+                        snap.get("exported_gguf_lora_path")
+                        or snap.get("exportedGgufLoraPath")
+                        or current.get("exportedGgufLoraPath")
+                    ),
                 }
             )
             atomic_write_json(self.status_path, current)
             return current
+
+
+def _format_strata_telemetry_camel(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    d = _to_plain_dict(raw)
+    if not d:
+        return None
+    return {
+        "active": bool(d.get("active", False)),
+        "fitTier": str(d.get("fit_tier") or d.get("fitTier") or "vram_only"),
+        "vramHitRate": float(d.get("vram_hit_rate", d.get("vramHitRate", 0.0)) or 0.0),
+        "ramHitRate": float(d.get("ram_hit_rate", d.get("ramHitRate", 0.0)) or 0.0),
+        "nvmeHitRate": float(d.get("nvme_hit_rate", d.get("nvmeHitRate", 0.0)) or 0.0),
+        "nvmeReadMbps": float(d.get("nvme_read_mbps", d.get("nvmeReadMbps", 0.0)) or 0.0),
+        "h2dOverlapPct": float(d.get("h2d_overlap_pct", d.get("h2dOverlapPct", 0.0)) or 0.0),
+        "vramCacheUsedMb": float(d.get("vram_cache_used_mb", d.get("vramCacheUsedMb", 0.0)) or 0.0),
+        "vramCacheBudgetMb": float(d.get("vram_cache_budget_mb", d.get("vramCacheBudgetMb", 0.0)) or 0.0),
+        "ramCacheUsedMb": float(d.get("ram_cache_used_mb", d.get("ramCacheUsedMb", 0.0)) or 0.0),
+        "ramCacheBudgetMb": float(d.get("ram_cache_budget_mb", d.get("ramCacheBudgetMb", 0.0)) or 0.0),
+        "nvmeCacheUsedMb": float(d.get("nvme_cache_used_mb", d.get("nvmeCacheUsedMb", 0.0)) or 0.0),
+        "cacheOomEvictions": int(d.get("cache_oom_evictions", d.get("cacheOomEvictions", 0)) or 0),
+        "routedExpertLora": bool(d.get("routed_expert_lora", d.get("routedExpertLora", False))),
+        "exportedGgufLoraPath": d.get("exported_gguf_lora_path") or d.get("exportedGgufLoraPath"),
+    }

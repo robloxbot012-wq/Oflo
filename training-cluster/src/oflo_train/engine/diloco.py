@@ -14,6 +14,7 @@ import torch.nn as nn
 from oflo_train.backends.base import DeviceBackend
 from oflo_train.model.calibrator import OomRecoveryController
 from oflo_train.model.stage_loader import PipelineStageModule, chunked_causal_lm_loss
+from oflo_train.model.strata_experts import build_stage_optimizer
 from oflo_train.schemas import WireCodec
 from oflo_train.transport.base import TensorTransport, decode_tensor, encode_tensor
 
@@ -147,16 +148,21 @@ class WeightedDiLoCoEngine:
         else:
             self.device = torch.device("cpu")
 
-        # Persistent inner AdamW optimizer across sync rounds
+        # Persistent inner AdamW (or CompositeStrataOptimizer) across sync rounds
         if optimizer is not None:
-            self.optimizer: torch.optim.Optimizer | None = optimizer
+            self.optimizer: Any = optimizer
         elif model is not None:
-            trainable = [p for p in model.parameters() if p.requires_grad]
-            self.optimizer = (
-                torch.optim.AdamW(trainable, lr=float(inner_lr), weight_decay=float(inner_weight_decay))
-                if trainable
-                else None
-            )
+            if isinstance(model, PipelineStageModule):
+                self.optimizer = build_stage_optimizer(
+                    model, lr=float(inner_lr), weight_decay=float(inner_weight_decay)
+                )
+            else:
+                trainable = [p for p in model.parameters() if p.requires_grad]
+                self.optimizer = (
+                    torch.optim.AdamW(trainable, lr=float(inner_lr), weight_decay=float(inner_weight_decay))
+                    if trainable
+                    else None
+                )
         else:
             self.optimizer = None
         self.scheduler = scheduler
@@ -253,13 +259,31 @@ class WeightedDiLoCoEngine:
         wire_step = self._next_wire_step()
 
         # Pseudo-gradient Delta_i = theta_anchor - theta_local (downhill direction like grad)
+        sparse_routed_keys: set[str] | None = None
+        if isinstance(self.model, PipelineStageModule):
+            st_store = getattr(self.model, "strata_store", None)
+            if st_store is not None and st_store.lora_bank is not None:
+                if st_store.sparse_optimizer is not None:
+                    st_store.sparse_optimizer.flush_lazy_weight_decay()
+                    dirty_sd = st_store.sparse_optimizer.dirty_adapter_state_dict_f32(
+                        canonical_peft_keys=True
+                    )
+                    sparse_routed_keys = set(dirty_sd.keys())
+
         raw_deltas: dict[str, torch.Tensor] = {}
-        for key in sorted(anchor_state.keys()):
-            if key not in updated_state:
+        all_local_keys = sorted(set(anchor_state.keys()) | set(updated_state.keys()))
+        for key in all_local_keys:
+            u_t = updated_state.get(key)
+            if u_t is None:
                 continue
-            a_f32 = anchor_state[key].detach().to(device="cpu", dtype=torch.float32)
-            u_f32 = updated_state[key].detach().to(device="cpu", dtype=torch.float32)
-            raw_deltas[key] = a_f32 - u_f32
+            a_t = anchor_state.get(key)
+            u_f32 = u_t.detach().to(device="cpu", dtype=torch.float32)
+            a_f32 = a_t.detach().to(device="cpu", dtype=torch.float32) if a_t is not None else torch.zeros_like(u_f32)
+            delta = a_f32 - u_f32
+            if sparse_routed_keys is not None and ".experts." in key:
+                if key not in sparse_routed_keys and float(delta.abs().max().item()) == 0.0:
+                    continue
+            raw_deltas[key] = delta
 
         # Local error-feedback residual e_i
         corrected_deltas, residual_norm = self._apply_codec_with_error_feedback(
@@ -297,9 +321,21 @@ class WeightedDiLoCoEngine:
             #   theta_{r+1} = theta_r - outer_lr * (mu * v_{r+1} + g_outer)
             new_global: dict[str, torch.Tensor] = {}
             delta_sq_sum = 0.0
-            for key in sorted(raw_deltas.keys()):
-                g_outer = torch.zeros_like(raw_deltas[key], dtype=torch.float32)
+            union_keys = sorted(
+                set(raw_deltas.keys()).union(*(set(r_sd.keys()) for r_sd in gathered.values()))
+            )
+            for key in union_keys:
+                sample_t = raw_deltas.get(key)
+                if sample_t is None:
+                    for r_sd in gathered.values():
+                        if key in r_sd:
+                            sample_t = r_sd[key]
+                            break
+                assert sample_t is not None
+                g_outer = torch.zeros_like(sample_t, dtype=torch.float32)
                 for r_id, r_sd in gathered.items():
+                    if key not in r_sd:
+                        continue
                     w_i = rank_tokens[r_id] / total_tok_f
                     g_outer.add_(r_sd[key].to(torch.float32), alpha=w_i)
 
@@ -312,12 +348,22 @@ class WeightedDiLoCoEngine:
 
                 nesterov_step = self.outer_lr * (self.outer_momentum * v_new + g_outer)
                 delta_sq_sum += float(nesterov_step.pow(2).sum().item())
-                base_a = anchor_state[key].detach().to(device="cpu", dtype=torch.float32)
+                anchor_t = anchor_state.get(key)
+                base_a = (
+                    anchor_t.detach().to(device="cpu", dtype=torch.float32)
+                    if anchor_t is not None
+                    else torch.zeros_like(nesterov_step)
+                )
                 new_global[key] = base_a - nesterov_step
 
             outer_delta_norm = math.sqrt(max(0.0, delta_sq_sum))
         else:
             new_global = None  # type: ignore[assignment]
+
+        if isinstance(self.model, PipelineStageModule):
+            st_store = getattr(self.model, "strata_store", None)
+            if st_store is not None and st_store.sparse_optimizer is not None:
+                st_store.sparse_optimizer.reset_diloco_dirty()
 
         # Broadcast synced theta^(r+1) back to all ranks losslessly in FP32
         bcast_wire = self._next_wire_step()
@@ -415,6 +461,7 @@ class WeightedDiLoCoEngine:
                         position_ids=pos_ids,
                         labels=labels,
                         chunk_size=self.chunk_size,
+                        return_logits=False,
                         loss_reduction="sum",
                     )
                     assert out.loss is not None
@@ -473,12 +520,18 @@ class WeightedDiLoCoEngine:
                         toks_acc += mb_toks
                         (mb_loss_sum / float(denom)).backward()
 
-        trainable = [p for p in self.model.parameters() if p.requires_grad and p.grad is not None]
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(trainable, self.max_grad_norm).item()
-            if trainable
-            else 0.0
-        )
+        if isinstance(self.model, PipelineStageModule):
+            sq_sum = self.model.global_grad_norm_sq_local()
+            grad_norm = math.sqrt(max(0.0, sq_sum)) if math.isfinite(sq_sum) else sq_sum
+            if self.max_grad_norm > 0.0 and math.isfinite(grad_norm) and grad_norm > self.max_grad_norm:
+                self.model.scale_all_grads(self.max_grad_norm / (grad_norm + 1e-6))
+        else:
+            trainable = [p for p in self.model.parameters() if p.requires_grad and p.grad is not None]
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(trainable, self.max_grad_norm).item()
+                if trainable
+                else 0.0
+            )
         mean_loss = loss_acc / float(max(1, toks_acc))
         if self.nan_guard is not None:
             ng_res = self.nan_guard.inspect_before_step(

@@ -786,8 +786,13 @@ pub fn build_llama_server_args(
         .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
     {
         let scale = cfg.get("loraScale").and_then(Value::as_f64).unwrap_or(1.0);
-        a.push("--lora-scaled".into());
-        a.push(format!("{lora}:{scale}"));
+        if (scale - 1.0).abs() < 1e-6 {
+            a.push("--lora".into());
+            a.push(lora.to_string());
+        } else {
+            a.push("--lora-scaled".into());
+            a.push(format!("{lora}:{scale}"));
+        }
     }
 
     // LAN Cluster pooling & speculative draft extensions (--rpc MUST precede --device so

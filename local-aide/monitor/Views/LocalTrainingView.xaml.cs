@@ -754,9 +754,46 @@ public partial class LocalTrainingView : UserControl
         }
     }
 
+    private void UpdateStrataTrainingTelemetryPill(TrainingStatus? ts)
+    {
+        if (!IsInitialized || StrataTrainingTelemetryPill == null || StrataTelemetrySummaryText == null)
+            return;
+
+        var clusterTelemetry = ClusterTrainingTelemetryStore.Get(ts);
+        var st = ts?.StrataTraining ?? clusterTelemetry?.StrataTraining;
+        if (st == null || !st.Active)
+        {
+            StrataTrainingTelemetryPill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        StrataTrainingTelemetryPill.Visibility = Visibility.Visible;
+        StrataTelemetrySummaryText.Text = st.FormatSummaryLine();
+        StrataTrainingTelemetryPill.ToolTip = string.Create(
+            CultureInfo.InvariantCulture,
+            $"VRAM pool {st.VramCacheUsedMb:0.#}/{st.VramCacheBudgetMb:0.#} MiB · RAM pool {st.RamCacheUsedMb:0.#}/{st.RamCacheBudgetMb:0.#} MiB · NVMe cache {st.NvmeCacheUsedMb:0.#} MiB · OOM evictions: {st.CacheOomEvictions}");
+
+        string? loraPath = !string.IsNullOrWhiteSpace(ts?.ExportedGgufLoraPath)
+            ? ts!.ExportedGgufLoraPath
+            : (!string.IsNullOrWhiteSpace(st.ExportedGgufLoraPath)
+                ? st.ExportedGgufLoraPath
+                : clusterTelemetry?.ExportedGgufLoraPath);
+        if (StrataGgufLoraBadge != null && StrataGgufLoraBadgeText != null)
+        {
+            bool hasLora = !string.IsNullOrWhiteSpace(loraPath);
+            StrataGgufLoraBadge.Visibility = hasLora ? Visibility.Visible : Visibility.Collapsed;
+            if (hasLora)
+            {
+                StrataGgufLoraBadgeText.Text = "GGUF LoRA READY";
+                StrataGgufLoraBadge.ToolTip = loraPath;
+            }
+        }
+    }
+
     private void UpdateClusterTrainingPoolPill(OfloConfig? cfg, TrainingStatus? ts)
     {
         RenderClusterTrainingWorkerCards(_lastSnap.ContributingNodes, _lastSnap.ConfiguredPendingNodes, ts);
+        UpdateStrataTrainingTelemetryPill(ts);
         if (!IsInitialized || ClusterTrainingPoolPill == null || ClusterPoolSummaryText == null || ClusterPoolStrategyText == null)
             return;
 

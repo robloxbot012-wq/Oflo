@@ -439,6 +439,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 stop_file: continuous.then(|| state_dir.join("stop-requested.flag")),
                 schedule_start: None,
                 schedule_end: None,
+                strata: cfg.cluster.training.strata.clone(),
             };
 
             let launch_req = ContainerLaunchRequest {
@@ -640,6 +641,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 stop_file: continuous.then(|| state_dir.join("stop-requested.flag")),
                 schedule_start: None,
                 schedule_end: None,
+                strata: cfg.cluster.training.strata.clone(),
             };
 
             let req = ContainerLaunchRequest {

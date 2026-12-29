@@ -494,6 +494,92 @@
                     </StackPanel>
                 </Grid>
 
+                <!-- Strata 3-Tier Training Offload (Auto / Off) + Collapsed Advanced Controls -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.25*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="1.4*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Strata 3-Tier Offload" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="0,0,0,5"/>
+                        <ComboBox x:Name="StrataOffloadCombo"
+                                  Style="{StaticResource TerminalComboBoxStyle}"
+                                  SelectionChanged="StrataOffloadCombo_SelectionChanged"
+                                  ToolTip="Automatically tiers large MoE/FFN experts across VRAM, pinned RAM, and fastest Direct Async NVMe">
+                            <ComboBoxItem Tag="auto" Content="Auto (VRAM + RAM + NVMe)"/>
+                            <ComboBoxItem Tag="off" Content="Off (Standard VRAM Only)"/>
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
+                        <TextBlock x:Name="StrataOffloadHintText"
+                                   Text="Zero-allowlist 3-tier MoE offload with automatic GGUF LoRA hot-reload."
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,4"/>
+                    </StackPanel>
+                </Grid>
+
+                <Expander x:Name="StrataAdvancedExpander"
+                          Header="Advanced Strata Training"
+                          IsExpanded="False"
+                          Foreground="{DynamicResource TextSecondary}"
+                          FontFamily="{StaticResource UiFontFamily}"
+                          FontSize="11.5"
+                          Margin="0,0,0,12">
+                    <Border Background="{DynamicResource SurfaceWindow}"
+                            CornerRadius="10"
+                            Padding="12,10"
+                            Margin="0,6,0,0">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="VRAM Cache MB (0 = Auto)" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="0,0,0,4"/>
+                                    <TextBox x:Name="StrataVramCacheMbBox"
+                                             Style="{StaticResource TerminalInputStyle}"
+                                             Text="0"
+                                             Padding="8,5"
+                                             FontSize="12"
+                                             LostFocus="StrataAdvancedField_LostFocus"
+                                             ToolTip="Manual VRAM expert pool budget in MiB (0 lets Strata auto-size per GPU)"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="Pinned RAM Cap MB (0 = Auto)" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="0,0,0,4"/>
+                                    <TextBox x:Name="StrataRamCacheMbBox"
+                                             Style="{StaticResource TerminalInputStyle}"
+                                             Text="0"
+                                             Padding="8,5"
+                                             FontSize="12"
+                                             LostFocus="StrataAdvancedField_LostFocus"
+                                             ToolTip="Manual pinned host RAM tier cap in MiB (0 auto-caps to 40% free RAM / 12 GiB)"/>
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel Margin="0,0,0,8">
+                                <TextBlock Text="NVMe Cache Dir (blank = Fastest NVMe)" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="StrataNvmeCacheDirBox"
+                                         Style="{StaticResource TerminalInputStyle}"
+                                         Text=""
+                                         Padding="8,5"
+                                         FontSize="12"
+                                         LostFocus="StrataAdvancedField_LostFocus"
+                                         ToolTip="Optional local NVMe path for 4K-aligned Direct Async expert arena cache"/>
+                            </StackPanel>
+                            <CheckBox x:Name="StrataRoutedLoraToggle"
+                                      Content="Train Routed Expert LoRA (CPU-Paged Sparse AdamW)"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      FontSize="11.5"
+                                      Click="StrataRoutedLoraToggle_Click"
+                                      ToolTip="Opt-in LoRA adapters on routed MoE experts (default OFF adapts attention, shared experts, and dense layers)"/>
+                        </StackPanel>
+                    </Border>
+                </Expander>
+
                 <!-- Live Multi-GPU Participant Summary -->
                 <Border x:Name="ClusterTrainSummaryBox"
                         Background="{DynamicResource SurfaceWindow}"

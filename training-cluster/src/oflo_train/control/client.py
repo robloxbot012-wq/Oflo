@@ -31,8 +31,9 @@ from oflo_train.security import (
 )
 
 _LINK_PRIORITY: dict[LinkClass, int] = {
-    "direct_ethernet": 3,
-    "lan_ethernet": 2,
+    "direct_ethernet": 4,
+    "lan_ethernet": 3,
+    "mixed_lan": 2,
     "wifi": 1,
 }
 

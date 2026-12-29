@@ -466,9 +466,15 @@ def _send_frame_parts(
     hdr: bytes,
     payload: bytes | bytearray | memoryview,
 ) -> None:
+    plen = len(payload)
+    if plen == 0:
+        sock.sendall(hdr)
+        return
+    if plen <= 65536:
+        sock.sendall(hdr + bytes(payload))
+        return
     sock.sendall(hdr)
-    if len(payload) > 0:
-        sock.sendall(payload)
+    sock.sendall(payload)
 
 
 def _configure_tcp_socket(sock: socket.socket, *, timeout: float | None = 30.0) -> None:
@@ -1163,14 +1169,24 @@ class NatTcpTransport(TensorTransport):
 
     def _copy_to_device_async(self, tensor_cpu: torch.Tensor, target_device: torch.device) -> torch.Tensor:
         if target_device.type == "cuda" and torch.cuda.is_available():
+            if tensor_cpu.device.type == "cuda":
+                return tensor_cpu.to(device=target_device)
+            contig = tensor_cpu.detach().contiguous()
+            nbytes = contig.numel() * contig.element_size()
+            if nbytes == 0:
+                return torch.empty(contig.shape, dtype=contig.dtype, device=target_device)
             dev_idx = target_device.index or 0
             comm_stream = self._get_comm_stream(dev_idx)
             assert comm_stream is not None
-            pinned = tensor_cpu.pin_memory() if not tensor_cpu.is_pinned() else tensor_cpu
+            pool_buf = self._buffer_pool.acquire(nbytes)
+            pinned_view = pool_buf[:nbytes].view(contig.dtype).view(contig.shape)
+            pinned_view.copy_(contig)
             with torch.cuda.stream(comm_stream):
-                gpu_t = pinned.to(target_device, non_blocking=True)
+                gpu_t = torch.empty(contig.shape, dtype=contig.dtype, device=target_device)
+                gpu_t.copy_(pinned_view, non_blocking=True)
                 h2d_evt = torch.cuda.Event()
                 h2d_evt.record(comm_stream)
+            self._buffer_pool.release_after_event(pool_buf, h2d_evt)
             compute_stream = torch.cuda.current_stream(target_device)
             compute_stream.wait_event(h2d_evt)
             gpu_t.record_stream(compute_stream)
@@ -1201,8 +1217,15 @@ class NatTcpTransport(TensorTransport):
             raise ValueError(f"Unknown dst_rank={dst_rank} (self rank={self._rank}).")
         peer = self._peers[dst_rank]
         chosen_codec = codec or self._default_codec_for_channel(channel)
-        with self._copy_to_host_async(tensor) as host_t:
-            encoded = encode_tensor(host_t, chosen_codec)
+        if (
+            tensor.device.type == "cuda"
+            and chosen_codec in ("fp8_e4m3_block", "fp8_e5m2_block", "int8_block", "int8_zstd", "fp8_zstd")
+        ):
+            # Quantize directly on CUDA BEFORE D2H transfer (halves PCIe bytes & avoids CPU FP8 bottleneck!)
+            encoded = encode_tensor(tensor, chosen_codec)
+        else:
+            with self._copy_to_host_async(tensor) as host_t:
+                encoded = encode_tensor(host_t, chosen_codec)
         envelope = _pack_tensor_envelope(tag, encoded.meta, encoded.payload)
         envelope_mv = memoryview(envelope)
 
@@ -1274,10 +1297,15 @@ class NatTcpTransport(TensorTransport):
                     )
                 self._recv_cond.wait(timeout=min(0.25, remaining))
 
-        cpu_t = decode_tensor(meta, payload, device="cpu", target_dtype=dtype)
         if device is None:
-            return cpu_t
+            return decode_tensor(meta, payload, device="cpu", target_dtype=dtype)
         target_dev = torch.device(device)
+        if target_dev.type == "cuda" and torch.cuda.is_available():
+            # Decode compressed/quantized codecs directly on GPU (halving PCIe H2D traffic!)
+            eff_codec_id = int(meta[0]) if len(meta) >= 1 else 0
+            if eff_codec_id >= 3:
+                return decode_tensor(meta, payload, device=target_dev, target_dtype=dtype)
+        cpu_t = decode_tensor(meta, payload, device="cpu", target_dtype=dtype)
         return self._copy_to_device_async(cpu_t, target_dev)
 
     def advance_step(self, step_id: int) -> None:
