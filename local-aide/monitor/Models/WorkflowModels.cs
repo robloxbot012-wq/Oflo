@@ -368,10 +368,16 @@ public sealed record WorkflowClusterGpuCard(
         GpuInfo? localFallbackGpu = null,
         string? localMachineName = null,
         int activeSlots = 0,
-        int totalSlots = 0)
+        int totalSlots = 0,
+        IReadOnlyList<ContributingGpuNodeDto>? fallbackContributingNodes = null)
     {
         var cards = new List<WorkflowClusterGpuCard>();
-        if (status != null && status.NodeActivities is { Count: > 0 })
+        var dedupFallback = fallbackContributingNodes is { Count: > 0 }
+            ? ClusterTelemetryFormatter.DeduplicateContributingNodes(fallbackContributingNodes)
+            : new List<ContributingGpuNodeDto>();
+
+        if (status != null && status.NodeActivities is { Count: > 0 }
+            && status.NodeActivities.Count >= dedupFallback.Count)
         {
             var liveUtilByNode = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             if (status.ContributingNodes != null)
@@ -402,10 +408,15 @@ public sealed record WorkflowClusterGpuCard(
             return cards;
         }
 
-        if (status != null && status.ContributingNodes is { Count: > 0 })
+        var effectiveContrib = (status?.ContributingNodes is { Count: > 0 } sc && sc.Count >= dedupFallback.Count)
+            ? ClusterTelemetryFormatter.DeduplicateContributingNodes(sc)
+            : dedupFallback;
+        if (effectiveContrib.Count > 0)
         {
-            string modeLabel = ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode);
-            foreach (var n in status.ContributingNodes)
+            string modeLabel = status != null
+                ? ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode)
+                : (effectiveContrib.Count > 1 ? "CLUSTER POOL" : "SOLO");
+            foreach (var n in effectiveContrib)
             {
                 string comp = string.IsNullOrWhiteSpace(n.MachineName) ? n.NodeId : n.MachineName;
                 string gpu = string.IsNullOrWhiteSpace(n.GpuName) ? "GPU" : n.GpuName;

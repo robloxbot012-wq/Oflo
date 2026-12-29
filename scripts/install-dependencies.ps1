@@ -367,7 +367,16 @@ if (-not $venvReady -and (-not $CheckOnly) -and (-not $SkipTrainingVenv)) {
         Write-WarnMsg "Cannot bootstrap training venv (Python=$pyExe, setup-venv=$setupVenvScript)"
     }
 }
-Add-DepResult "training_venv" "CUDA/CPU LoRA Training & Graphify Venv" $(if ($venvReady) { "installed" } else { "missing" }) $(if ($venvReady) { $venvPy } else { $venvTarget }) "PyTorch + transformers + peft + trl + bitsandbytes + datasets + safetensors"
+if ($venvReady -and (-not $CheckOnly) -and (-not $SkipTrainingVenv) -and (Test-Path -LiteralPath $venvPy)) {
+    try {
+        & $venvPy -c "import huggingface_hub, gguf" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Info "Ensuring huggingface_hub and gguf inside training venv..."
+            & $venvPy -m pip install --quiet --upgrade huggingface_hub gguf 2>$null
+        }
+    } catch {}
+}
+Add-DepResult "training_venv" "CUDA/CPU LoRA Training & Graphify Venv" $(if ($venvReady) { "installed" } else { "missing" }) $(if ($venvReady) { $venvPy } else { $venvTarget }) "PyTorch + transformers + peft + trl + bitsandbytes + datasets + safetensors + huggingface_hub + gguf"
 
 # 7. Optional Windows Firewall rules + Startup Registration (only when not -CheckOnly)
 if (-not $CheckOnly) {

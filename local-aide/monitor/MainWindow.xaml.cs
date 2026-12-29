@@ -707,7 +707,8 @@ public partial class MainWindow : Window
             s.Gpu,
             _ofloConfigStore?.Load().MachineName,
             s.ActiveSlots,
-            s.MaxSlots);
+            s.MaxSlots,
+            contributingNodes: s.ContributingNodes);
 
         if (s.ActiveSlots > 0)
         {
@@ -743,6 +744,11 @@ public partial class MainWindow : Window
         {
             SideDot.SetResourceReference(Shape.FillProperty, "SignalWarning");
             SideServerText.Text = "Engine Paused";
+        }
+        else if (s.Gpu.Available && (s.Source ?? "").StartsWith("cluster-server-offline", StringComparison.OrdinalIgnoreCase))
+        {
+            SideDot.SetResourceReference(Shape.FillProperty, "SignalWarning");
+            SideServerText.Text = "Cluster Reconnecting";
         }
         else
         {

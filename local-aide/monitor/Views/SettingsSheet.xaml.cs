@@ -157,6 +157,7 @@ public partial class SettingsSheet : UserControl
             EngineTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
             ServerTabPanel.RefreshView();
+            UpdateConditionalServerTabVisibility(cfg);
             RefreshAutoUpdateStatus();
             TriggerImmediatePollerRefresh(cfg);
             OfloConfigChanged?.Invoke(cfg);
@@ -181,9 +182,9 @@ public partial class SettingsSheet : UserControl
 
     public static bool ShouldShowServerTab(OfloConfig cfg)
     {
-        return cfg.Role == OfloRole.Standalone
-            || cfg.Role == OfloRole.Host
-            || cfg.Role == OfloRole.Cluster;
+        if (cfg == null) return false;
+        return cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster ?? ClusterConfigDto.Default).EffectiveIsServer());
     }
 
     public static bool ShouldShowClusterTab(OfloConfig cfg)
@@ -328,6 +329,7 @@ public partial class SettingsSheet : UserControl
             engineOrchestrator: _engineOrchestrator);
         NetworkClusterTabPanel.SetAdvancedMode(_isAdvancedMode);
         _ofloPanelsWired = true;
+        UpdateConditionalServerTabVisibility(_ofloConfigStore.Load());
     }
 
     public void SetCaptureDiscoveryOverride(Func<AppSettings?, EnvironmentDiscoveryReport>? discoveryOverride)
@@ -418,6 +420,7 @@ public partial class SettingsSheet : UserControl
         TrainingTabPanel.RefreshFromConfig();
         ServerTabPanel.RefreshView();
         NetworkClusterTabPanel.RefreshView();
+        UpdateConditionalServerTabVisibility(_ofloConfigStore?.Load());
 
         Visibility = Visibility.Visible;
         SheetScrollViewer.ScrollToHome();
@@ -434,11 +437,37 @@ public partial class SettingsSheet : UserControl
         Closed?.Invoke();
     }
 
+    private int GetVisibleSectionIndex(string key)
+    {
+        bool showServer = NavServerBtn == null || NavServerBtn.Visibility == Visibility.Visible;
+        int idx = 0;
+        foreach (var s in Sections)
+        {
+            if (s.Key == "server" && !showServer) continue;
+            if (string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase))
+                return idx;
+            idx++;
+        }
+        return 0;
+    }
+
+    internal void UpdateConditionalServerTabVisibility(OfloConfig? cfg = null)
+    {
+        if (NavServerBtn == null) return;
+        bool showServer = cfg != null ? ShouldShowServerTab(cfg) : (_ofloConfigStore != null && ShouldShowServerTab(_ofloConfigStore.Load()));
+        NavServerBtn.Visibility = showServer ? Visibility.Visible : Visibility.Collapsed;
+        if (!showServer && string.Equals(_activeTabKey, "server", StringComparison.OrdinalIgnoreCase))
+        {
+            ApplyTabKey("network", immediate: true);
+            return;
+        }
+        AnimateSectionPill(GetVisibleSectionIndex(_activeTabKey) * SidebarRowPitch, immediate: true);
+    }
+
     public void SnapAnimationsImmediate()
     {
         _slideY.SetImmediate(0.0);
-        var spec = Sections.FirstOrDefault(s => string.Equals(s.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase)) ?? Sections[0];
-        AnimateSectionPill(spec.Index * SidebarRowPitch, immediate: true);
+        AnimateSectionPill(GetVisibleSectionIndex(_activeTabKey) * SidebarRowPitch, immediate: true);
     }
 
     private void AnimateSectionPill(double targetY, bool immediate)
@@ -451,11 +480,14 @@ public partial class SettingsSheet : UserControl
 
     private void ApplyTabKey(string key, bool immediate = false)
     {
+        bool showServer = NavServerBtn == null || NavServerBtn.Visibility == Visibility.Visible;
+        if (!showServer && string.Equals(key, "server", StringComparison.OrdinalIgnoreCase))
+            key = "network";
         var spec = Sections.FirstOrDefault(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase)) ?? Sections[0];
         _activeTabKey = spec.Key;
 
         // Fire pill motion FIRST before toggling heavy tab trees so transitions feel immediate and connected
-        double targetY = spec.Index * SidebarRowPitch;
+        double targetY = GetVisibleSectionIndex(spec.Key) * SidebarRowPitch;
         AnimateSectionPill(targetY, immediate);
         UpdateSectionButtonStyles();
 
@@ -758,6 +790,13 @@ public partial class SettingsSheet : UserControl
                 ServerUpdateSyncStatusText.Visibility = Visibility.Collapsed;
             }
         }
+    }
+
+    private void RunInstallWizard_Click(object sender, RoutedEventArgs e)
+    {
+        var (started, msg) = DependencySetupService.LaunchInstallWizard();
+        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, started ? "SignalLocal" : "SignalWarning");
+        FeedbackText.Text = msg;
     }
 
     private async void CheckUpdateNow_Click(object sender, RoutedEventArgs e)

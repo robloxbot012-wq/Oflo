@@ -32,14 +32,16 @@ public partial class WorkflowView : UserControl
         GpuInfo? localFallbackGpu = null,
         string? localMachineName = null,
         int activeSlots = 0,
-        int totalSlots = 0)
+        int totalSlots = 0,
+        System.Collections.Generic.IReadOnlyList<ContributingGpuNodeDto>? contributingNodes = null)
     {
         var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(
             status,
             localFallbackGpu,
             localMachineName,
             activeSlots,
-            totalSlots);
+            totalSlots,
+            fallbackContributingNodes: contributingNodes);
         string modeBadge = status != null
             ? ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode)
             : "SOLO";

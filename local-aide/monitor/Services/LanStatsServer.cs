@@ -84,6 +84,10 @@ public sealed class LanStatsServer : IDisposable
     private int _clusterPeersMissStreak;
     private int _inferenceOnlineMissStreak;
     private volatile bool _llamaLoading;
+    private double _prevLlamaPredTokens = -1;
+    private double _prevLlamaPredSec = -1;
+    private DateTimeOffset _prevLlamaMetricsUtc = DateTimeOffset.MinValue;
+    private static readonly HttpClient LlamaMetricsHttp = new() { Timeout = TimeSpan.FromMilliseconds(600) };
 
     public OfloConfigStore? OfloConfigStore { get; set; }
     public LanPairingManager? PairingManager { get; set; }
@@ -5336,6 +5340,71 @@ public sealed class LanStatsServer : IDisposable
         }
     }
 
+    private async Task ProbeLlamaMetricsTpsAsync(CancellationToken ct)
+    {
+        try
+        {
+            string? body = null;
+            foreach (var url in new[] { "http://127.0.0.1:11436/metrics", "http://127.0.0.1:11434/metrics" })
+            {
+                try
+                {
+                    using var resp = await LlamaMetricsHttp.GetAsync(url, ct).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                        if (text.Contains("llamacpp:tokens_predicted_total", StringComparison.Ordinal))
+                        {
+                            body = text;
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (string.IsNullOrEmpty(body)) return;
+
+            double predTokens = -1;
+            double predSec = -1;
+            int activeReqs = 0;
+            foreach (var rawLine in body.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line[0] == '#') continue;
+                int sp = line.LastIndexOf(' ');
+                if (sp <= 0) continue;
+                string numStr = line[(sp + 1)..].Trim();
+                if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double val))
+                    continue;
+                if (line.StartsWith("llamacpp:tokens_predicted_total", StringComparison.Ordinal))
+                    predTokens = val;
+                else if (line.StartsWith("llamacpp:tokens_predicted_seconds_total", StringComparison.Ordinal))
+                    predSec = val;
+                else if (line.StartsWith("llamacpp:requests_processing", StringComparison.Ordinal))
+                    activeReqs = (int)Math.Max(0, Math.Round(val));
+            }
+            if (predTokens < 0) return;
+
+            var now = DateTimeOffset.UtcNow;
+            double liveTps = 0;
+            if (_prevLlamaPredTokens >= 0 && predTokens > _prevLlamaPredTokens)
+            {
+                double dt = predTokens - _prevLlamaPredTokens;
+                double dSec = (_prevLlamaPredSec >= 0 && predSec > _prevLlamaPredSec + 0.01)
+                    ? (predSec - _prevLlamaPredSec)
+                    : Math.Max(0.1, (now - _prevLlamaMetricsUtc).TotalSeconds);
+                if (dSec > 0.01)
+                    liveTps = Math.Clamp(dt / dSec, 0.0, 5000.0);
+            }
+            _prevLlamaPredTokens = predTokens;
+            _prevLlamaPredSec = predSec;
+            _prevLlamaMetricsUtc = now;
+
+            _store.RecordExternalLiveTps(liveTps, activeReqs);
+        }
+        catch { }
+    }
+
     private async Task HardwarePollLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -5354,6 +5423,7 @@ public sealed class LanStatsServer : IDisposable
                 }
 
                 await RefreshHardwareOnceAsync(ct);
+                await ProbeLlamaMetricsTpsAsync(ct);
 
                 if (OfloConfigStore.IsClusterServer(cfgNow))
                 {

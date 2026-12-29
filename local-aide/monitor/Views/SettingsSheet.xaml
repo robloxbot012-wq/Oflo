@@ -242,7 +242,7 @@
                                             <DockPanel Margin="0,0,0,10">
                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionBadgeText"
-                                                               Text="v5.1.0-test.3"
+                                                               Text="v5.1.0-test.6"
                                                                Style="{DynamicResource TypeMonoCaption}"
                                                                Foreground="{DynamicResource TextSecondary}"
                                                                VerticalAlignment="Center"
@@ -260,6 +260,13 @@
                                                             Style="{DynamicResource ApplePrimaryButton}"
                                                             motion:FluidBehaviors.PressScaleEnabled="True"
                                                             Click="CheckUpdateNow_Click"/>
+                                                    <Button x:Name="RunInstallWizardBtn"
+                                                            Content="Install Wizard"
+                                                            Style="{DynamicResource AppleSecondaryButton}"
+                                                            Margin="8,0,0,0"
+                                                            ToolTip="Run the bundled Oflo Dependency Install Wizard (llama.cpp, CUDA/Python training venv, huggingface_hub, gguf, firewall rules)"
+                                                            motion:FluidBehaviors.PressScaleEnabled="True"
+                                                            Click="RunInstallWizard_Click"/>
                                                 </StackPanel>
                                                 <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
                                                     <TextBlock Text="Updates" Style="{DynamicResource TypeHeadline}"/>

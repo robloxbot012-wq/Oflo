@@ -2317,7 +2317,78 @@ public partial class NetworkClusterSettingsPanel : UserControl
         }
         ConfigUpdated?.Invoke(saved);
         SetFeedback(feedbackMessage, isError: false);
+        if (ApplyNetworkStatusText != null)
+            ApplyNetworkStatusText.Text = feedbackMessage;
         _ = EnsureActiveAndPollStatusAsync();
+    }
+
+    private async void ApplyNetworkCluster_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null || ApplyNetworkClusterBtn == null) return;
+        ApplyNetworkClusterBtn.IsEnabled = false;
+        if (ApplyNetworkStatusText != null)
+            ApplyNetworkStatusText.Text = "Applying Network & Cluster settings and syncing GPU pool...";
+        try
+        {
+            var saved = PersistCurrentClusterInputs() ?? _configStore.Load();
+            _hasPendingLocalEdits = false;
+            _nodeMode = saved.Cluster.NodeMode;
+            _contributeHostHardware = saved.Cluster.ContributeHostHardware;
+            _suppressUiEvents = true;
+            try
+            {
+                UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
+                UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+                ApplyViewState(saved);
+                UpdateTradeoffBanners(saved);
+            }
+            finally { _suppressUiEvents = false; }
+            RefreshClusterPairCard(saved, saved.Cluster);
+
+            if (_daemonService != null)
+            {
+                if (saved.Role == OfloRole.Cluster && saved.Cluster.Enabled)
+                    await _daemonService.EnsureClusterActiveAsync(saved);
+                else
+                    await _daemonService.PushLocalConfigAsync(saved);
+            }
+
+            if (App.Instance?.StatsPoller != null)
+            {
+                await App.Instance.StatsPoller.PushLocalClusterConfigAsync(saved);
+                if (OfloConfigStore.IsClusterConsumerHost(saved))
+                    await App.Instance.StatsPoller.NotifyHostContributionChangedAsync(saved);
+                App.Instance.StatsPoller.RequestSync(forceRefresh: true);
+            }
+
+            ConfigUpdated?.Invoke(saved);
+            string okMsg = saved.Role == OfloRole.Cluster
+                ? (saved.Cluster.EffectiveIsServer()
+                    ? "Applied: Main Server + Multi-Node Cluster Pool active."
+                    : (saved.Cluster.ContributeHostHardware
+                        ? "Applied: Cluster Host contributing GPU & RAM to Main Server."
+                        : "Applied: Client mode (zero local GPU load)."))
+                : (saved.Role == OfloRole.Host
+                    ? "Applied: Main Server mode active."
+                    : (saved.Role == OfloRole.Client
+                        ? "Applied: Client mode active."
+                        : "Applied: Standalone (This PC Only)."));
+            if (ApplyNetworkStatusText != null)
+                ApplyNetworkStatusText.Text = okMsg;
+            SetFeedback(okMsg, isError: false);
+            await EnsureActiveAndPollStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            string errMsg = $"Apply failed: {ex.Message}";
+            if (ApplyNetworkStatusText != null)
+                ApplyNetworkStatusText.Text = errMsg;
+            SetFeedback(errMsg, isError: true);
+        }
+        finally
+        {
+            ApplyNetworkClusterBtn.IsEnabled = true;
+        }
     }
 
     private void ClusterNetworkLinkBtn_Click(object sender, RoutedEventArgs e)

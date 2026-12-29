@@ -333,6 +333,7 @@ public partial class App : System.Windows.Application
             activeServerIpProvider: () => _poller?.ActiveServerHost);
         _poller.ConfigureHostServices(autoUpdateService: _autoUpdateService);
         _autoUpdateService.StartBackgroundLoop();
+        DependencySetupService.TryAutoLaunchOnceOnFirstRun(stateDir, isHeadlessOrTest: _isHeadlessMode);
 
         if (!startMinimized)
         {

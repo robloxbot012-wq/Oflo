@@ -76,7 +76,7 @@
                     <StackPanel x:Name="BrandTitleGroup" Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="Oflo" Style="{DynamicResource TypeTitle2}" FontWeight="SemiBold"/>
                         <TextBlock x:Name="BrandVersionText"
-                                   Text="v5.1.0-test.5"
+                                   Text="v5.1.0-test.6"
                                    Style="{DynamicResource TypeMonoCaption}"
                                    Foreground="{DynamicResource TextTertiary}"
                                    VerticalAlignment="Center"

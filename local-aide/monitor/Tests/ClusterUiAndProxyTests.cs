@@ -648,13 +648,54 @@ public sealed class ClusterUiAndProxyTests
             LanHost = new LanHostBinding("192.168.1.50", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow)
         };
 
-        Assert.True(SettingsSheet.ShouldShowServerTab(standalone));
+        Assert.False(SettingsSheet.ShouldShowServerTab(standalone));
         Assert.True(SettingsSheet.ShouldShowServerTab(gpuServer));
         Assert.True(SettingsSheet.ShouldShowServerTab(clusterServer));
-        Assert.True(SettingsSheet.ShouldShowServerTab(clusterHostContribOn));
-        Assert.True(SettingsSheet.ShouldShowServerTab(clusterHostContribOff));
+        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOn));
+        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOff));
         Assert.False(SettingsSheet.ShouldShowServerTab(clientUnpaired));
         Assert.False(SettingsSheet.ShouldShowServerTab(clientPaired));
+    }
+
+    [Fact]
+    public void WorkflowClusterGpuCards_FallbackToContributingNodes_AndLiveLlamaTpsTracksMetrics()
+    {
+        var fallbackNodes = new List<ContributingGpuNodeDto>
+        {
+            new() { NodeId = "srv", MachineName = "SERVERPC", Role = "server", GpuName = "RTX PRO 4000 Blackwell", VramTotalMb = 24576, VramUsedMb = 18000, UtilPct = 70, Online = true },
+            new() { NodeId = "host", MachineName = "DESKTOP-HOST", Role = "host", GpuName = "RTX 5080", VramTotalMb = 16384, VramUsedMb = 10000, UtilPct = 55, Online = true }
+        };
+        var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(
+            status: null,
+            fallbackContributingNodes: fallbackNodes);
+        Assert.Equal(2, cards.Count);
+        Assert.Contains(cards, c => c.ComputerName == "SERVERPC");
+        Assert.Contains(cards, c => c.ComputerName == "DESKTOP-HOST");
+
+        // Quick Test transcript uses high-contrast white background with dark text
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        string qtXaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "Settings", "QuickTestSettingsPanel.xaml"));
+        Assert.Contains("Background=\"#FFFFFF\"", qtXaml, StringComparison.Ordinal);
+        Assert.Contains("Foreground=\"#111827\"", qtXaml, StringComparison.Ordinal);
+
+        // Live llama-server /metrics tok/s populates CurrentTps, PeakTps, TpsHistory, and ActiveSlots
+        string tmp = CreateTempDir("live-tps");
+        try
+        {
+            var store = new TelemetryStore(tmp, new ModelPricingService(tmp));
+            store.RecordExternalLiveTps(24.6, activeRequests: 1);
+            var gpu = new GpuInfo { Available = true, Name = "RTX 5080", VramTotalMb = 16384, VramUsedMb = 8192, UtilizationPct = 80 };
+            store.SampleTick(gpu);
+            var snap = store.BuildSnapshot("local", "HOST", true, gpu, new List<OllamaModelInfo>());
+            Assert.Equal(24.6, snap.CurrentTps);
+            Assert.Equal(24.6, snap.PeakTps);
+            Assert.Equal(1, snap.ActiveSlots);
+            Assert.Contains(24.6, snap.TpsHistory);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true); } catch { }
+        }
     }
 
     [Fact]

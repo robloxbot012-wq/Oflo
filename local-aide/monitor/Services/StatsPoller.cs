@@ -77,6 +77,8 @@ public sealed class StatsPoller : IDisposable
     private bool? _lastReportedContributeState;
     private int _hostContributionInFlight = 0;
     private DateTime _lastRemotePairStatusCheckUtc = DateTime.MinValue;
+    private int _consecutivePairing401Count = 0;
+    private DateTime _firstPairing401Utc = DateTime.MinValue;
     private GpuInfo? _cachedLocalContribGpu;
     private DateTime _cachedLocalContribGpuUtc = DateTime.MinValue;
     private readonly object _discoveredServerIpsLock = new();
@@ -1568,11 +1570,32 @@ public sealed class StatsPoller : IDisposable
                 int code = (int)resp.StatusCode;
                 if (code == 401)
                 {
-                    HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
-                    return false;
+                    string errBody = "";
+                    try { errBody = await resp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false); } catch { }
+                    bool explicitRevoke = errBody.Contains("client_unpaired", StringComparison.OrdinalIgnoreCase)
+                        || errBody.Contains("token_revoked", StringComparison.OrdinalIgnoreCase);
+                    if (explicitRevoke)
+                    {
+                        HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
+                        return false;
+                    }
+
+                    if (_consecutivePairing401Count == 0)
+                        _firstPairing401Utc = DateTime.UtcNow;
+                    _consecutivePairing401Count++;
+                    if (_consecutivePairing401Count >= 3 && (DateTime.UtcNow - _firstPairing401Utc).TotalSeconds >= 6.0)
+                    {
+                        HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
+                        return false;
+                    }
+                    _lastAuthRejected = true;
+                    _lastRemoteError = "Reconnecting to Server PC (auth retry)...";
+                    return true;
                 }
                 if (resp.IsSuccessStatusCode)
                 {
+                    _consecutivePairing401Count = 0;
+                    _firstPairing401Utc = DateTime.MinValue;
                     try
                     {
                         string raw = await resp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false);
@@ -1591,11 +1614,28 @@ public sealed class StatsPoller : IDisposable
                     using var cfgResp = await _http.SendAsync(cfgReq, reqCts.Token).ConfigureAwait(false);
                     if ((int)cfgResp.StatusCode == 401)
                     {
-                        HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.", activeToken);
-                        return false;
+                        string cfgErrBody = "";
+                        try { cfgErrBody = await cfgResp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false); } catch { }
+                        bool explicitRevoke = cfgErrBody.Contains("client_unpaired", StringComparison.OrdinalIgnoreCase)
+                            || cfgErrBody.Contains("token_revoked", StringComparison.OrdinalIgnoreCase);
+                        if (explicitRevoke || (_consecutivePairing401Count >= 2 && (DateTime.UtcNow - _firstPairing401Utc).TotalSeconds >= 6.0))
+                        {
+                            HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.", activeToken);
+                            return false;
+                        }
+                        if (_consecutivePairing401Count == 0)
+                            _firstPairing401Utc = DateTime.UtcNow;
+                        _consecutivePairing401Count++;
+                        _lastAuthRejected = true;
+                        _lastRemoteError = "Reconnecting to Server PC (auth retry)...";
+                        return true;
                     }
                     if (cfgResp.IsSuccessStatusCode)
+                    {
+                        _consecutivePairing401Count = 0;
+                        _firstPairing401Utc = DateTime.MinValue;
                         return true;
+                    }
                 }
             }
             catch { }
@@ -2332,7 +2372,7 @@ public sealed class StatsPoller : IDisposable
         }
         else if (_consecutiveRemoteFailures > 0 && _consecutiveRemoteFailures < 3
                  && _lastRemoteSnapUtc != DateTime.MinValue
-                 && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 12.0)
+                 && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 35.0)
         {
             state = ClusterConnectionState.Reconnecting;
         }
@@ -2729,7 +2769,8 @@ public sealed class StatsPoller : IDisposable
         var localGpu = freshLocalGpu;
         if (localGpu.Available && localGpu.VramTotalMb > 0)
         {
-            if (normalized.Count == 0 && remote.Gpu != null && remote.Gpu.Available && remote.Gpu.VramTotalMb > 0)
+            bool hasServerNode = normalized.Any(n => string.Equals(n.Role, "server", StringComparison.OrdinalIgnoreCase));
+            if (!hasServerNode && remote.Gpu != null && remote.Gpu.Available && remote.Gpu.VramTotalMb > 0)
             {
                 string srvName = !string.IsNullOrWhiteSpace(remote.ServerHost)
                     ? remote.ServerHost.Trim()
@@ -2776,11 +2817,43 @@ public sealed class StatsPoller : IDisposable
         return remote;
     }
 
-    private static StatsSnapshot BuildDisconnectedClusterHostSnapshot(OfloConfig cfg, string reason)
+    private StatsSnapshot BuildDisconnectedClusterHostSnapshot(OfloConfig cfg, string reason)
     {
         string targetHost = cfg.LanHost != null
             ? (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName : cfg.LanHost.Ip)
             : "";
+        bool showLocalContrib = cfg.LanHost != null
+            && OfloConfigStore.IsClusterConsumerHost(cfg)
+            && (cfg.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware;
+        GpuInfo gpu = new()
+        {
+            Available = false,
+            Name = reason
+        };
+        var nodes = new List<ContributingGpuNodeDto>();
+        if (showLocalContrib)
+        {
+            var localGpu = ProbeLocalGpuForContribution();
+            if (localGpu.Available && localGpu.VramTotalMb > 0)
+            {
+                gpu = localGpu;
+                string localMachine = !string.IsNullOrWhiteSpace(cfg.MachineName) ? cfg.MachineName.Trim() : Environment.MachineName;
+                nodes.Add(new ContributingGpuNodeDto
+                {
+                    NodeId = BuildLocalHostNodeId(cfg),
+                    MachineName = localMachine,
+                    Role = "host",
+                    GpuName = localGpu.Name,
+                    VramTotalMb = Math.Max(0L, localGpu.VramTotalMb),
+                    VramUsedMb = Math.Clamp(localGpu.VramUsedMb, 0, Math.Max(0, localGpu.VramTotalMb)),
+                    RamTotalMb = ProbeLocalRamMb(),
+                    UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = true,
+                    PreferredIp = ResolveBestLocalClusterIp(cfg)
+                });
+            }
+        }
         return new StatsSnapshot
         {
             GeneratedUtc = DateTime.UtcNow,
@@ -2789,13 +2862,9 @@ public sealed class StatsPoller : IDisposable
             ServerOnline = false,
             ServerHost = targetHost,
             MaxSlots = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8),
-            Gpu = new GpuInfo
-            {
-                Available = false,
-                Name = reason
-            },
+            Gpu = gpu,
             LoadedModels = new List<OllamaModelInfo>(),
-            ContributingNodes = new List<ContributingGpuNodeDto>()
+            ContributingNodes = nodes
         };
     }
 

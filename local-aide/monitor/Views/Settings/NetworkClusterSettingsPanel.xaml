@@ -313,6 +313,25 @@
                         Visibility="Collapsed">
                     <TextBlock x:Name="ClusterRoleSummaryText" Text=""/>
                 </Border>
+
+                <!-- Explicit Apply Action Bar for Network & Cluster -->
+                <DockPanel Margin="0,8,0,0">
+                    <Button x:Name="ApplyNetworkClusterBtn"
+                            DockPanel.Dock="Right"
+                            Content="Apply Network &amp; Cluster"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            Padding="14,6"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ApplyNetworkCluster_Click"
+                            ToolTip="Commit machine role, GPU contribution, and network link settings and sync immediately with your cluster"/>
+                    <TextBlock x:Name="ApplyNetworkStatusText"
+                               Text="Changes apply cleanly across this PC and your paired Server PC."
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource TextSecondary}"
+                               VerticalAlignment="Center"
+                               TextWrapping="Wrap"
+                               Margin="0,0,12,0"/>
+                </DockPanel>
             </StackPanel>
         </Border>
 

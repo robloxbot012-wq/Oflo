@@ -33,6 +33,9 @@ public sealed class TelemetryStore
     private DateTime? _lastNonZeroTpsUtc;
     private TelemetryEvent? _lastRealNonZeroTpsEvent;
     private DateTime? _lastRealNonZeroTpsUtc;
+    private double _externalLiveTps;
+    private DateTime _externalLiveTpsUtc = DateTime.MinValue;
+    private int _externalActiveSlots;
     private int _realEventCount;
     private int _realTpsCount;
     private double _realTpsSum;
@@ -181,6 +184,24 @@ public sealed class TelemetryStore
         RecordTick(new TelemetryEvent { JobId = jobId, TokensPerSec = liveTps, Summary = summary ?? "" });
     }
 
+    public void RecordExternalLiveTps(double liveTps, int activeRequests)
+    {
+        lock (_lock)
+        {
+            var now = DateTime.UtcNow;
+            double clamped = double.IsFinite(liveTps) && liveTps > 0 ? Math.Round(liveTps, 1) : 0;
+            _externalLiveTps = clamped;
+            _externalLiveTpsUtc = now;
+            _externalActiveSlots = Math.Max(0, activeRequests);
+            if (clamped > 0.1)
+            {
+                _realTpsPeak = Math.Max(_realTpsPeak, clamped);
+                _realTpsSum += clamped;
+                _realTpsCount++;
+            }
+        }
+    }
+
     public void SampleTick(GpuInfo gpu)
     {
         lock (_lock)
@@ -190,6 +211,10 @@ public sealed class TelemetryStore
             foreach (var job in _activeJobs.Values)
             {
                 liveTps += job.LiveTps;
+            }
+            if ((now - _externalLiveTpsUtc).TotalSeconds <= 4.0 && _externalLiveTps > liveTps)
+            {
+                liveTps = _externalLiveTps;
             }
             if (liveTps <= 0.05 && _lastNonZeroTpsEvent != null && _lastNonZeroTpsUtc.HasValue)
             {
@@ -472,8 +497,11 @@ public sealed class TelemetryStore
             var tpsHistory = _tpsSeries.ToList();
             var gpuHistory = _gpuSeries.ToList();
             var vramHistory = _vramSeries.ToList();
-            int effectiveActive = Math.Max(activeList.Count, lockCount);
+            int extActive = (now - _externalLiveTpsUtc).TotalSeconds <= 4.0 ? _externalActiveSlots : 0;
+            int effectiveActive = Math.Max(Math.Max(activeList.Count, lockCount), extActive);
             double streamingTps = activeList.Sum(j => j.LiveTps);
+            if ((now - _externalLiveTpsUtc).TotalSeconds <= 4.0 && _externalLiveTps > streamingTps)
+                streamingTps = _externalLiveTps;
             double lastTps = _lastRealNonZeroTpsEvent != null ? Math.Round(_lastRealNonZeroTpsEvent.TokensPerSec, 1) : 0;
             bool recentlyActive = _lastRealNonZeroTpsEvent != null
                 && _lastRealNonZeroTpsUtc.HasValue
