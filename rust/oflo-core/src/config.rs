@@ -174,6 +174,15 @@ impl OfloConfigStore {
     }
 
     fn load_unlocked(&self) -> Option<OfloConfig> {
+        if self.config_path.is_file() {
+            if let Ok(raw_bytes) = fs::read(&self.config_path) {
+                if let Some(parsed) = parse_oflo_config_tolerant(&raw_bytes) {
+                    let sanitized = Self::sanitize(parsed, None);
+                    self.config_cache.store_cached(sanitized.clone());
+                    return Some(sanitized);
+                }
+            }
+        }
         self.config_cache
             .load_or_restore_with(|loaded| Self::sanitize(loaded, None))
     }
@@ -277,17 +286,31 @@ impl OfloConfigStore {
             }
             return Ok(sec.host_auth_token.trim().to_string());
         }
+        let secrets_non_empty = fs::metadata(&self.secrets_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let secrets_transient_unreadable = secrets_non_empty
+            && sec.host_auth_token.trim().is_empty()
+            && sec.paired_host_token.trim().is_empty();
         let gw_path = self.state_dir.join("gateway-token.txt");
         if let Ok(raw) = fs::read_to_string(&gw_path) {
             let existing = raw.trim();
             if existing.len() >= 32 {
-                sec.host_auth_token = existing.to_string();
-                dpapi::save_secrets_file(&self.secrets_path, &sec)?;
-                if let Ok(mut cache) = self.secrets_cache.lock() {
-                    *cache = Some((self.secrets_file_sig(), sec));
+                if !secrets_transient_unreadable {
+                    sec.host_auth_token = existing.to_string();
+                    dpapi::save_secrets_file(&self.secrets_path, &sec)?;
+                    if let Ok(mut cache) = self.secrets_cache.lock() {
+                        *cache = Some((self.secrets_file_sig(), sec));
+                    }
                 }
                 return Ok(existing.to_string());
             }
+        }
+        if secrets_transient_unreadable {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oflo-secrets.bin exists but could not be decrypted; refusing to overwrite paired secrets",
+            ));
         }
         self.rotate_host_auth_token_unlocked()
     }
@@ -1220,6 +1243,89 @@ fn write_json_atomic(path: &Path, val: &Value) -> io::Result<()> {
     write_atomic(path, &(s + "\n"))
 }
 
+/// Parses `oflo-config.json` bytes with UTF-8 BOM stripping.
+/// Falls back to field-by-field recovery when the root JSON is a valid object so a single
+/// incompatible or malformed optional sub-field never quarantines the file or resets `role`/`lanHost`.
+pub fn parse_oflo_config_tolerant(raw_bytes: &[u8]) -> Option<OfloConfig> {
+    let text = std::str::from_utf8(raw_bytes).ok()?;
+    let clean = resilience::strip_utf8_bom(text);
+    if clean.trim().is_empty() {
+        return None;
+    }
+    if let Ok(strict) = serde_json::from_str::<OfloConfig>(clean) {
+        return Some(strict);
+    }
+
+    let Value::Object(map) = serde_json::from_str::<Value>(clean).ok()? else {
+        return None;
+    };
+
+    let mut cfg = OfloConfig::default();
+    if let Some(v) = map.get("schemaVersion").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.schema_version = v;
+    }
+    if let Some(v) = map.get("configVersion").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.config_version = v;
+    }
+    if let Some(v) = map.get("role").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.role = v;
+    }
+    if let Some(v) = map.get("networkLinkMode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.network_link_mode = v;
+    }
+    if let Some(v) = map.get("machineName").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.machine_name = v;
+    }
+    if let Some(v) = map.get("lanHost") {
+        if let Ok(parsed) = serde_json::from_value(v.clone()) {
+            cfg.lan_host = parsed;
+        }
+    }
+    if let Some(v) = map.get("lastKnownLanHost") {
+        if let Ok(parsed) = serde_json::from_value(v.clone()) {
+            cfg.last_known_lan_host = parsed;
+        }
+    }
+    if let Some(v) = map.get("connectedHarnesses").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.connected_harnesses = v;
+    }
+    if let Some(v) = map.get("optedOutHarnesses").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.opted_out_harnesses = v;
+    }
+    if let Some(v) = map.get("serverMode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.server_mode = v;
+    }
+    if let Some(v) = map.get("activeModel").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.active_model = v;
+    }
+    if let Some(v) = map.get("slots").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.slots = v;
+    }
+    if let Some(v) = map.get("training").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.training = v;
+    }
+    if let Some(v) = map.get("routing").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.routing = v;
+    }
+    if let Some(v) = map.get("strataMode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.strata_mode = v;
+    }
+    if let Some(v) = map.get("cluster").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.cluster = v;
+    }
+    if let Some(v) = map.get("ollamaModelsDir").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.ollama_models_dir = v;
+    }
+    if let Some(v) = map.get("trainingDir").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.training_dir = v;
+    }
+    if let Some(v) = map.get("updatedUtc").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        cfg.updated_utc = v;
+    }
+
+    Some(cfg)
+}
+
 pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     resilience::write_atomic_str_safe(path, content)
 }
@@ -1806,5 +1912,153 @@ mod cluster_config_tests {
             projected["clusterTraining"]["customLegacyKey"],
             Value::String("preserved".into())
         );
+    }
+
+    #[test]
+    fn csharp_strata_summary_config_deserializes_without_quarantine_or_role_reset() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = state_dir.join("oflo-config.json");
+        let csharp_json = r#"{
+          "schemaVersion": 2,
+          "configVersion": 16,
+          "role": "Cluster",
+          "networkLinkMode": "ethernet",
+          "machineName": "DESKTOP-UG77E1I",
+          "lanHost": {
+            "ip": "192.168.0.101",
+            "hostName": "SERVERPC",
+            "routerPort": 11434,
+            "monitorPort": 11435,
+            "pairedAtUtc": "2026-12-29T14:56:50.0608534+00:00"
+          },
+          "lastKnownLanHost": {
+            "ip": "192.168.0.101",
+            "hostName": "SERVERPC",
+            "routerPort": 11434,
+            "monitorPort": 11435,
+            "pairedAtUtc": "2026-12-29T14:56:50.0608534+00:00"
+          },
+          "slots": {
+            "mode": "Auto",
+            "manualCount": 4,
+            "resolvedCount": 1,
+            "kvPerSlotTokens": 32768,
+            "ctxTotalTokens": 32768,
+            "kvCacheType": "auto",
+            "fitStatus": "StrataTiered",
+            "rationale": "Strata NVMe",
+            "resolvedKvCacheType": "q8_0",
+            "contextMode": "auto",
+            "manualContextTokens": null,
+            "strataSummary": {
+              "fitTier": "vramRamNvmeStream",
+              "badgeLabel": "VRAM",
+              "primaryHostName": "SERVERPC",
+              "isServerPrimary": true,
+              "predictedDecodeTps": 8.78,
+              "predictedMtpTps": 8.78,
+              "predictedFloorTps": 4.2,
+              "predictedPrefill2kTps": 180.0,
+              "predictedTtft2kMs": 12648.2,
+              "vramHitRate": 0.65,
+              "ramHitRate": 0.2,
+              "nvmeMissRate": 0.15,
+              "moeCacheMib": 18580,
+              "remoteLayers": 4,
+              "bottleneckTier": "nvme-dio",
+              "provenance": "modeled"
+            }
+          },
+          "cluster": {
+            "enabled": true,
+            "isCoordinator": false,
+            "nodeMode": "host",
+            "contributeHostHardware": true,
+            "networkLinkMode": "ethernet",
+            "transportMode": "ethernetDirect",
+            "modelCacheCapGb": 100.0,
+            "training": {
+              "maxRounds": null
+            },
+            "peerOverrides": null,
+            "manualPeerIps": ["192.168.0.101"]
+          }
+        }"#;
+        fs::write(&cfg_path, csharp_json).unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, None);
+        let loaded = store.load();
+        assert_eq!(loaded.role, OfloRole::Cluster);
+        assert_eq!(loaded.config_version, 16);
+        assert_eq!(loaded.lan_host.as_ref().map(|h| h.ip.as_str()), Some("192.168.0.101"));
+        assert_eq!(loaded.cluster.model_cache_cap_gb, 100);
+        assert_eq!(loaded.cluster.training.max_rounds, 0);
+        let sum = loaded.slots.strata_summary.as_ref().expect("strataSummary should parse");
+        assert_eq!(sum.badge, "VRAM");
+        assert_eq!(sum.streaming_host, "SERVERPC");
+        assert_eq!(sum.coord_moe_cache_mib, 18580);
+        assert_eq!(sum.remote_gpu_layers, 4);
+
+        let corrupt_files: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(corrupt_files.is_empty(), "must never quarantine valid C# config: {corrupt_files:?}");
+
+        let saved = store.save(loaded, false).unwrap();
+        assert_eq!(saved.config.role, OfloRole::Cluster);
+        assert_eq!(saved.config.lan_host.as_ref().map(|h| h.ip.as_str()), Some("192.168.0.101"));
+    }
+
+    #[test]
+    fn tolerant_load_recovers_role_and_pairing_when_optional_subobject_is_malformed() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = state_dir.join("oflo-config.json");
+        let malformed_sub = r#"{
+          "schemaVersion": 2,
+          "configVersion": 12,
+          "role": "Cluster",
+          "lanHost": { "ip": "192.168.0.101", "hostName": "SERVERPC", "routerPort": 11434, "monitorPort": 11435 },
+          "activeModel": { "tag": "gguf/test-model", "gguf": { "ggufVersion": "not-a-number" } },
+          "slots": { "mode": "Auto", "strataSummary": { "unexpected": "shape", "remoteLayers": "bad" } },
+          "training": { "lastAdvisorSnapshot": { "confidence": "invalid" } },
+          "cluster": { "enabled": true, "nodeMode": "host", "isCoordinator": false },
+          "futureUnknownField": { "nested": [1, 2, 3] }
+        }"#;
+        fs::write(&cfg_path, malformed_sub).unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, None);
+        let loaded = store.load();
+        assert_eq!(loaded.role, OfloRole::Cluster);
+        assert_eq!(loaded.config_version, 12);
+        assert_eq!(loaded.lan_host.as_ref().map(|h| h.ip.as_str()), Some("192.168.0.101"));
+        assert!(loaded.cluster.enabled);
+        let corrupt_files: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(corrupt_files.is_empty());
+    }
+
+    #[test]
+    fn ensure_host_auth_token_never_wipes_paired_token_on_corrupt_primary() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        let gw_tok = "c".repeat(64);
+        fs::write(state_dir.join("gateway-token.txt"), &gw_tok).unwrap();
+        let corrupt_bytes = b"not-valid-dpapi-ciphertext";
+        fs::write(store.secrets_path(), corrupt_bytes).unwrap();
+
+        let got = store.ensure_host_auth_token().expect("should fall back to gateway-token.txt in memory");
+        assert_eq!(got, gw_tok);
+        assert_eq!(fs::read(store.secrets_path()).unwrap(), corrupt_bytes);
     }
 }

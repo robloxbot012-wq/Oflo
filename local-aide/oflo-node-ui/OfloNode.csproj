@@ -8,10 +8,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>OfloNode</AssemblyName>
     <RootNamespace>OfloNode</RootNamespace>
-    <Version>5.1.0-test.7</Version>
+    <Version>5.1.0-test.8</Version>
     <AssemblyVersion>5.1.0.0</AssemblyVersion>
     <FileVersion>5.1.0.0</FileVersion>
-    <InformationalVersion>5.1.0-test.7</InformationalVersion>
+    <InformationalVersion>5.1.0-test.8</InformationalVersion>
     <TieredPGO>true</TieredPGO>
     <TieredCompilation>true</TieredCompilation>
     <ServerGarbageCollection>true</ServerGarbageCollection>

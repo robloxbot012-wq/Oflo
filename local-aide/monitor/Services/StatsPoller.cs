@@ -1375,11 +1375,13 @@ public sealed class StatsPoller : IDisposable
                 {
                     _peerBreaker.RecordFailure(targetIp, targetPort, 401);
                     outcomeRecorded = true;
-                    HandleRemoteUnpairedByServer(targetIp, res.Error, freshToken);
+                    HandleRemoteAuth401(targetIp, res.Error, freshToken);
                     return false;
                 }
                 if (res.Ok)
                 {
+                    _consecutivePairing401Count = 0;
+                    _firstPairing401Utc = DateTime.MinValue;
                     _peerBreaker.RecordSuccess(targetIp, targetPort);
                     outcomeRecorded = true;
                     return true;
@@ -1458,11 +1460,13 @@ public sealed class StatsPoller : IDisposable
                         {
                             _peerBreaker.RecordFailure(targetIp, targetPort, 401);
                             outcomeRecorded = true;
-                            HandleRemoteUnpairedByServer(targetIp, res.Error, token);
+                            HandleRemoteAuth401(targetIp, res.Error, token);
                             break;
                         }
                         if (res.Ok)
                         {
+                            _consecutivePairing401Count = 0;
+                            _firstPairing401Utc = DateTime.MinValue;
                             _peerBreaker.RecordSuccess(targetIp, targetPort);
                             outcomeRecorded = true;
                             break;
@@ -1488,6 +1492,44 @@ public sealed class StatsPoller : IDisposable
                 Interlocked.Exchange(ref _hostContributionInFlight, 0);
             }
         });
+    }
+
+    private bool HandleRemoteAuth401(
+        string serverIp,
+        string? errorBody,
+        string? rejectedToken = null,
+        bool allowImmediateUnpairOverride = false)
+    {
+        if (!string.IsNullOrWhiteSpace(errorBody)
+            && errorBody.Contains("host_token_not_configured", StringComparison.OrdinalIgnoreCase))
+        {
+            _lastAuthRejected = true;
+            _lastRemoteError = "Reconnecting to Server PC (initializing)...";
+            return false;
+        }
+
+        bool explicitRevoke = allowImmediateUnpairOverride
+            || (!string.IsNullOrWhiteSpace(errorBody)
+                && (errorBody.Contains("client_unpaired", StringComparison.OrdinalIgnoreCase)
+                    || errorBody.Contains("token_revoked", StringComparison.OrdinalIgnoreCase)));
+        if (explicitRevoke)
+        {
+            HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", rejectedToken);
+            return true;
+        }
+
+        if (_consecutivePairing401Count == 0)
+            _firstPairing401Utc = DateTime.UtcNow;
+        _consecutivePairing401Count++;
+        if (_consecutivePairing401Count >= 5 && (DateTime.UtcNow - _firstPairing401Utc).TotalSeconds >= 15.0)
+        {
+            HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", rejectedToken);
+            return true;
+        }
+
+        _lastAuthRejected = true;
+        _lastRemoteError = "Reconnecting to Server PC (auth retry)...";
+        return false;
     }
 
     private void HandleRemoteUnpairedByServer(string serverIp, string? reason, string? rejectedToken = null)
@@ -1544,7 +1586,7 @@ public sealed class StatsPoller : IDisposable
                 int? overrideStatus = await RemotePairStatusCheckerOverride(ip, port, activeToken, _cts.Token);
                 if (overrideStatus == 401)
                 {
-                    HandleRemoteUnpairedByServer(ip, "client_unpaired", activeToken);
+                    HandleRemoteAuth401(ip, "client_unpaired", activeToken, allowImmediateUnpairOverride: true);
                     return false;
                 }
                 if (overrideStatus is >= 200 and < 300)
@@ -1572,24 +1614,8 @@ public sealed class StatsPoller : IDisposable
                 {
                     string errBody = "";
                     try { errBody = await resp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false); } catch { }
-                    bool explicitRevoke = errBody.Contains("client_unpaired", StringComparison.OrdinalIgnoreCase)
-                        || errBody.Contains("token_revoked", StringComparison.OrdinalIgnoreCase);
-                    if (explicitRevoke)
-                    {
-                        HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
+                    if (HandleRemoteAuth401(serverIp, errBody, activeToken))
                         return false;
-                    }
-
-                    if (_consecutivePairing401Count == 0)
-                        _firstPairing401Utc = DateTime.UtcNow;
-                    _consecutivePairing401Count++;
-                    if (_consecutivePairing401Count >= 3 && (DateTime.UtcNow - _firstPairing401Utc).TotalSeconds >= 6.0)
-                    {
-                        HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
-                        return false;
-                    }
-                    _lastAuthRejected = true;
-                    _lastRemoteError = "Reconnecting to Server PC (auth retry)...";
                     return true;
                 }
                 if (resp.IsSuccessStatusCode)
@@ -1616,18 +1642,8 @@ public sealed class StatsPoller : IDisposable
                     {
                         string cfgErrBody = "";
                         try { cfgErrBody = await cfgResp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false); } catch { }
-                        bool explicitRevoke = cfgErrBody.Contains("client_unpaired", StringComparison.OrdinalIgnoreCase)
-                            || cfgErrBody.Contains("token_revoked", StringComparison.OrdinalIgnoreCase);
-                        if (explicitRevoke || (_consecutivePairing401Count >= 2 && (DateTime.UtcNow - _firstPairing401Utc).TotalSeconds >= 6.0))
-                        {
-                            HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.", activeToken);
+                        if (HandleRemoteAuth401(serverIp, cfgErrBody, activeToken))
                             return false;
-                        }
-                        if (_consecutivePairing401Count == 0)
-                            _firstPairing401Utc = DateTime.UtcNow;
-                        _consecutivePairing401Count++;
-                        _lastAuthRejected = true;
-                        _lastRemoteError = "Reconnecting to Server PC (auth retry)...";
                         return true;
                     }
                     if (cfgResp.IsSuccessStatusCode)

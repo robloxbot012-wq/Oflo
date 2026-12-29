@@ -238,14 +238,18 @@ pub struct StrataForecast {
 
 /// Compact UI/status summary persisted into `engine-config.json` and `/api/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct StrataPlanSummary {
     pub mode: StrataMode,
     pub fit_tier: StrataFitTier,
+    #[serde(alias = "badgeLabel")]
     pub badge: String,
+    #[serde(alias = "primaryHostName")]
     pub streaming_host: String,
     pub is_server_primary: bool,
+    #[serde(alias = "remoteLayers")]
     pub remote_gpu_layers: u32,
+    #[serde(alias = "moeCacheMib")]
     pub coord_moe_cache_mib: u64,
     pub moe_cache_cpu_share: f32,
     pub load_mode: StrataLoadMode,
@@ -253,8 +257,13 @@ pub struct StrataPlanSummary {
     pub is_strata_accelerated_binary: bool,
     pub predicted_decode_tps: f64,
     pub predicted_mtp_tps: f64,
+    pub predicted_floor_tps: f64,
+    pub predicted_prefill_2k_tps: f64,
     pub predicted_ttft_2k_ms: f64,
+    #[serde(alias = "vramHitRate")]
     pub expected_vram_hit_rate: f64,
+    pub ram_hit_rate: f64,
+    pub nvme_miss_rate: f64,
     pub bottleneck_tier: String,
     pub selected_drive_root: Option<String>,
     pub provenance: String,
@@ -328,8 +337,12 @@ impl StrataTopologyPlan {
             is_strata_accelerated_binary: self.is_strata_accelerated_binary,
             predicted_decode_tps: self.forecast.decode_tok_per_sec,
             predicted_mtp_tps: self.forecast.decode_tok_per_sec_mtp,
+            predicted_floor_tps: self.forecast.decode_tok_per_sec_uniform_floor,
+            predicted_prefill_2k_tps: self.forecast.prefill_tok_per_sec_2k,
             predicted_ttft_2k_ms: self.forecast.ttft_2k_ms,
             expected_vram_hit_rate: self.forecast.expected_vram_hit_rate,
+            ram_hit_rate: self.forecast.expected_ram_hit_rate,
+            nvme_miss_rate: self.forecast.expected_nvme_miss_rate,
             bottleneck_tier: self.forecast.bottleneck_tier.clone(),
             selected_drive_root: self.selected_drive.selected_drive_root.clone(),
             provenance: self.forecast.provenance.clone(),

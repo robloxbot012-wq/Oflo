@@ -454,4 +454,57 @@ public sealed class AutoUpdateOverhaulTests
         Assert.DoesNotContain("192.168.1.99", ips);
         Assert.DoesNotContain("127.0.0.1", ips);
     }
+
+    [Fact]
+    public void BuildApplyUpdatePowerShellScript_SnapshotsAndRestoresProtectedStateFiles()
+    {
+        string ps = AutoUpdateService.BuildApplyUpdatePowerShellScript(
+            parentPid: 1234,
+            extractDir: @"C:\temp\extract",
+            primaryExe: @"C:\Oflo\dist\Oflo.exe",
+            primaryRoot: @"C:\Oflo",
+            localAideBinDir: @"C:\Users\test\local-aide\bin",
+            targetsJson: @"[""C:\\Oflo\\dist\\Oflo.exe""]",
+            newVersion: "5.1.0-test.8",
+            relaunchMinimized: false,
+            cleanupDir: @"C:\temp\cleanup");
+
+        Assert.Contains("pre-update-backup", ps);
+        Assert.Contains("oflo-config.json", ps);
+        Assert.Contains("oflo-secrets.bin", ps);
+        Assert.Contains("paired-clients.json", ps);
+        Assert.Contains("reverted to Standalone", ps);
+        Assert.Contains("Restored $sfName from pre-update-backup", ps);
+    }
+
+    [Fact]
+    public void OfloConfigStore_Load_PartiallyRecoversRoleAndLanHost_WhenOptionalSubObjectIsMalformed()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"oflo-partial-recover-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string cfgPath = Path.Combine(dir, "oflo-config.json");
+            File.WriteAllText(cfgPath, @"{
+              ""schemaVersion"": 2,
+              ""configVersion"": 19,
+              ""role"": ""Cluster"",
+              ""lanHost"": { ""ip"": ""192.168.0.101"", ""hostName"": ""SERVERPC"", ""routerPort"": 11434, ""monitorPort"": 11435 },
+              ""slots"": { ""mode"": ""Auto"", ""strataSummary"": ""unexpected-string"" },
+              ""cluster"": { ""enabled"": true, ""nodeMode"": ""host"", ""isCoordinator"": false }
+            }");
+
+            var store = new OfloConfigStore(dir);
+            var loaded = store.Load();
+            Assert.Equal(OfloRole.Cluster, loaded.Role);
+            Assert.Equal(19, loaded.ConfigVersion);
+            Assert.NotNull(loaded.LanHost);
+            Assert.Equal("192.168.0.101", loaded.LanHost!.Ip);
+            Assert.Empty(Directory.GetFiles(dir, "oflo-config.json.corrupt.*"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

@@ -262,4 +262,76 @@ public sealed class ConnectionResilienceOverhaulTests
             try { Directory.Delete(tmp, true); } catch { }
         }
     }
+
+    private sealed class FixedStatusHttpHandler : System.Net.Http.HttpMessageHandler
+    {
+        public HttpStatusCode StatusCode { get; set; } = HttpStatusCode.Unauthorized;
+        public string ResponseBody { get; set; } = "{\"ok\":false,\"error\":\"invalid_bearer_token\"}";
+
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var resp = new System.Net.Http.HttpResponseMessage(StatusCode)
+            {
+                Content = new System.Net.Http.StringContent(ResponseBody, System.Text.Encoding.UTF8, "application/json")
+            };
+            return Task.FromResult(resp);
+        }
+    }
+
+    [Fact]
+    public async Task StatsPoller_NotifyHostContribution_Transient401DoesNotUnpair_ExplicitRevokeUnpairsImmediately()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"oflo-401-grace-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var store = new OfloConfigStore(tmp);
+            var cfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "HOST-WORKSTATION",
+                LanHost = new LanHostBinding("192.168.0.101", "SERVERPC", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    ContributeHostHardware = true,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                    ManualPeerIps = new List<string> { "192.168.0.101" }
+                }
+            };
+            store.Save(cfg, projectCompatFiles: false);
+            var sec = store.LoadSecrets();
+            sec.PairedHostToken = new string('a', 64);
+            store.SaveSecrets(sec);
+
+            var handler = new FixedStatusHttpHandler();
+            using var http = new System.Net.Http.HttpClient(handler);
+            using var ctrl = new OfloControlClient(store, http);
+            using var poller = new StatsPoller(new TelemetryStore(tmp), store, ctrl);
+
+            // 1. Server PC initializing (host_token_not_configured) -> MUST stay paired!
+            handler.ResponseBody = "{\"ok\":false,\"error\":\"host_token_not_configured\"}";
+            await poller.NotifyHostContributionChangedAsync(cfg, CancellationToken.None);
+            Assert.NotNull(store.Load().LanHost);
+
+            // 2. Single transient invalid_bearer_token during update restart -> MUST stay paired!
+            handler.ResponseBody = "{\"ok\":false,\"error\":\"invalid_bearer_token\"}";
+            await poller.NotifyHostContributionChangedAsync(cfg, CancellationToken.None);
+            Assert.NotNull(store.Load().LanHost);
+            Assert.False(string.IsNullOrEmpty(store.LoadSecrets().PairedHostToken));
+
+            // 3. Explicit revocation (client_unpaired) -> MUST unpair immediately!
+            handler.ResponseBody = "{\"ok\":false,\"error\":\"client_unpaired\"}";
+            await poller.NotifyHostContributionChangedAsync(cfg, CancellationToken.None);
+            Assert.Null(store.Load().LanHost);
+            Assert.Equal("", store.LoadSecrets().PairedHostToken);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
 }

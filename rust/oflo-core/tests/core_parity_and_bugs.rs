@@ -766,6 +766,7 @@ fn dpapi_round_trip_encrypts_all_secrets() {
         github_access_token: "gho_test_token_xyz".into(),
         github_auth_mode: "device_flow".into(),
         github_login: "octocat".into(),
+        ..Default::default()
     };
 
     dpapi::save_secrets_file(&sec_path, &secrets).expect("DPAPI save");

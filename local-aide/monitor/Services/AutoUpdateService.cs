@@ -257,7 +257,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "5.1.0-test.7";
+        return "5.1.0-test.8";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -2159,6 +2159,37 @@ function Write-ApplyLog([string]$msg) {{
 
 Write-ApplyLog ""Starting apply to v$newVersion (parentPid=$parentPid, primaryExe=$primaryExe, targets=$($targets.Count))""
 
+# 0. Snapshot critical pairing/config state files before stopping processes or updating binaries.
+$preUpdateBackupDir = Join-Path $stateDir 'pre-update-backup'
+$protectedStateFiles = @(
+    'oflo-config.json',
+    'oflo-config.json.bak',
+    'oflo-secrets.bin',
+    'oflo-secrets.bin.bak',
+    'paired-clients.json',
+    'paired-clients.json.bak'
+)
+$preCfgRole = ''
+$preCfgHasLanHost = $false
+try {{
+    New-Item -ItemType Directory -Path $preUpdateBackupDir -Force | Out-Null
+    foreach ($sfName in $protectedStateFiles) {{
+        $sfSrc = Join-Path $stateDir $sfName
+        if ((Test-Path -LiteralPath $sfSrc) -and ((Get-Item -LiteralPath $sfSrc -ErrorAction SilentlyContinue).Length -gt 0)) {{
+            Copy-Item -LiteralPath $sfSrc -Destination (Join-Path $preUpdateBackupDir $sfName) -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    $preCfgPath = Join-Path $stateDir 'oflo-config.json'
+    if (Test-Path -LiteralPath $preCfgPath) {{
+        $preCfgObj = Get-Content -LiteralPath $preCfgPath -Raw | ConvertFrom-Json
+        $preCfgRole = [string]$preCfgObj.role
+        $preCfgHasLanHost = ($null -ne $preCfgObj.lanHost -and -not [string]::IsNullOrWhiteSpace([string]$preCfgObj.lanHost.ip))
+        Write-ApplyLog ""Pre-update state snapshot: role=$preCfgRole, configVersion=$($preCfgObj.configVersion), lanHost=$([string]$preCfgObj.lanHost.ip)""
+    }}
+}} catch {{
+    Write-ApplyLog ""WARNING: Pre-update state snapshot failed: $($_.Exception.Message)""
+}}
+
 # 1. Wait cleanly for the running Oflo.exe process to exit, then force-stop lingering UI processes.
 # Preserve jstack-router / llama-server across C#-only UI updates when staged jstack-router.exe hash matches!
 $stagedRouterExe = Get-ChildItem -LiteralPath $extractDir -Filter 'jstack-router.exe' -Recurse -File | Select-Object -First 1
@@ -2447,6 +2478,51 @@ try {{
         Set-ItemProperty -Path $uk -Name 'InstallLocation' -Value $primaryDir -ErrorAction SilentlyContinue
     }}
 }} catch {{ }}
+
+# 5.5 Verify protected state files survived update; restore from pre-update-backup if missing, empty, or unexpectedly reverted.
+try {{
+    foreach ($sfName in @('oflo-config.json', 'oflo-secrets.bin', 'paired-clients.json')) {{
+        $sfDst = Join-Path $stateDir $sfName
+        $sfBak = Join-Path $preUpdateBackupDir $sfName
+        if (-not (Test-Path -LiteralPath $sfBak)) {{ continue }}
+        $bakLen = (Get-Item -LiteralPath $sfBak -ErrorAction SilentlyContinue).Length
+        if ($bakLen -le 0) {{ continue }}
+
+        $needsRestore = $false
+        $dstExists = Test-Path -LiteralPath $sfDst
+        $dstLen = if ($dstExists) {{ (Get-Item -LiteralPath $sfDst -ErrorAction SilentlyContinue).Length }} else {{ 0 }}
+        if (-not $dstExists -or $dstLen -le 0) {{
+            $needsRestore = $true
+            Write-ApplyLog ""WARNING: $sfName missing/empty after update; restoring from pre-update-backup""
+        }} elseif ($sfName -eq 'oflo-config.json' -and (($preCfgRole -and $preCfgRole -ne 'Standalone') -or $preCfgHasLanHost)) {{
+            try {{
+                $postCfgObj = Get-Content -LiteralPath $sfDst -Raw | ConvertFrom-Json
+                $postRole = [string]$postCfgObj.role
+                $postHasLanHost = ($null -ne $postCfgObj.lanHost -and -not [string]::IsNullOrWhiteSpace([string]$postCfgObj.lanHost.ip))
+                if ($postRole -eq 'Standalone' -and -not $postHasLanHost) {{
+                    $needsRestore = $true
+                    Write-ApplyLog ""WARNING: oflo-config.json reverted to Standalone (was role=$preCfgRole, hasLanHost=$preCfgHasLanHost); restoring from pre-update-backup""
+                }}
+            }} catch {{
+                $needsRestore = $true
+                Write-ApplyLog ""WARNING: oflo-config.json unreadable after update; restoring from pre-update-backup""
+            }}
+        }}
+
+        if ($needsRestore) {{
+            $tmpRestore = ""$sfDst.restore.$([Guid]::NewGuid().ToString('N').Substring(0,8))""
+            Copy-Item -LiteralPath $sfBak -Destination $tmpRestore -Force
+            Move-Item -LiteralPath $tmpRestore -Destination $sfDst -Force
+            $sfBakCompanion = ""$sfBak.bak""
+            if (Test-Path -LiteralPath $sfBakCompanion) {{
+                Copy-Item -LiteralPath $sfBakCompanion -Destination ""$sfDst.bak"" -Force -ErrorAction SilentlyContinue
+            }}
+            Write-ApplyLog ""Restored $sfName from pre-update-backup""
+        }}
+    }}
+}} catch {{
+    Write-ApplyLog ""WARNING: State verification/restore failed: $($_.Exception.Message)""
+}}
 
 # 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached + post-launch rollback guard
 function Launch-OfloExe([string]$exePath, [string]$workDir, [string]$argText) {{

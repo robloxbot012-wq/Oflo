@@ -218,7 +218,7 @@ public sealed class NodeApplianceStatus
     public string NodeId { get; set; } = string.Empty;
     public string MachineName { get; set; } = Environment.MachineName;
     public bool DaemonOnline { get; set; }
-    public string DaemonVersion { get; set; } = "5.1.0-test.7";
+    public string DaemonVersion { get; set; } = "5.1.0-test.8";
     public string DaemonUrl { get; set; } = "http://127.0.0.1:11438";
     public NodeOperatingState OperatingState { get; set; } = NodeOperatingState.Standby;
     public double RamTotalMb { get; set; }
@@ -321,7 +321,7 @@ public sealed class NodeApplianceStatus
             SchemaVersion = 1,
             MachineName = Environment.MachineName,
             DaemonOnline = false,
-            DaemonVersion = "5.1.0-test.7",
+            DaemonVersion = "5.1.0-test.8",
             DaemonUrl = string.IsNullOrWhiteSpace(daemonUrl) ? "http://127.0.0.1:11438" : daemonUrl,
             OperatingState = NodeOperatingState.Standby,
             Network = detectedNetwork ?? new NodeNetworkInfo { TransportMode = ClusterTransportMode.Auto },
@@ -379,7 +379,7 @@ public sealed class NodeSelfTestReport
 {
     public bool Ok { get; set; }
     public string App { get; set; } = "OfloNode";
-    public string Version { get; set; } = "5.1.0-test.7";
+    public string Version { get; set; } = "5.1.0-test.8";
     public string ServerModeDefault { get; set; } = "Aggressive";
     public bool ClusterApplianceDefault { get; set; } = true;
     public string TransportDefault { get; set; } = "Auto";

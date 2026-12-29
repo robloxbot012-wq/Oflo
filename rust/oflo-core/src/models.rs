@@ -10,6 +10,18 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+pub(crate) fn de_opt_lossy<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: for<'a> Deserialize<'a>,
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value::<T>(val).ok())
+}
+
 // ============================================================================
 // Core Role, Engine Target, Slots, Training & Config Models
 // ============================================================================
@@ -251,7 +263,7 @@ pub struct ActiveModelSelection {
     pub capabilities: ModelCapabilityFlags,
     #[serde(default = "default_engine_mode")]
     pub engine_mode: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy")]
     pub gguf: Option<GgufHeaderInfo>,
 }
 
@@ -310,7 +322,7 @@ pub struct SlotConfig {
     pub fit_status: VramFitStatus,
     #[serde(default)]
     pub rationale: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "de_opt_lossy", skip_serializing_if = "Option::is_none")]
     pub strata_summary: Option<crate::strata::StrataPlanSummary>,
 }
 
@@ -543,7 +555,7 @@ pub struct TrainingSelectionConfig {
     pub base_model_tag: String,
     #[serde(default)]
     pub base_model_digest: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy")]
     pub last_advisor_snapshot: Option<TrainingAdvisorRecommendation>,
 }
 
@@ -837,6 +849,8 @@ pub struct OfloSecrets {
     pub github_auth_mode: String,
     #[serde(default, alias = "GithubLogin")]
     pub github_login: String,
+    #[serde(default, flatten)]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 // ============================================================================

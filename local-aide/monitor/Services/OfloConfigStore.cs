@@ -348,6 +348,110 @@ public sealed class OfloConfigStore
         catch { }
     }
 
+    private bool TryRecoverPartialConfigFromPrimaryLocked(string reason, out OfloConfig recoveredConfig)
+    {
+        recoveredConfig = OfloConfig.Default;
+        try
+        {
+            if (!File.Exists(_configPath)) return false;
+            string raw = ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF');
+            if (!TryParsePartialConfigObject(raw, out var partial)) return false;
+
+            var sanitized = Sanitize(partial);
+            try
+            {
+                var fi = new FileInfo(_configPath);
+                _cachedConfig = sanitized;
+                _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
+                _cachedConfigLength = fi.Length;
+            }
+            catch
+            {
+                _cachedConfig = sanitized;
+                _cachedConfigMtimeUtc = DateTime.MinValue;
+                _cachedConfigLength = -1;
+            }
+            Trace.WriteLine($"[OfloConfigStore] Partially recovered config fields without quarantine ({reason}).");
+            recoveredConfig = sanitized;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryParsePartialConfigObject(string raw, out OfloConfig recovered)
+    {
+        recovered = OfloConfig.Default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        JsonNode? parsedNode;
+        try
+        {
+            parsedNode = JsonNode.Parse(raw);
+        }
+        catch
+        {
+            return false;
+        }
+        if (parsedNode is not JsonObject obj) return false;
+
+        static T ReadField<T>(JsonObject src, string name, T fallback)
+        {
+            try
+            {
+                if (!src.TryGetPropertyValue(name, out var node) || node == null)
+                    return fallback;
+                var val = node.Deserialize<T>(JsonOpts);
+                return val is null ? fallback : val;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        static T? ReadNullableField<T>(JsonObject src, string name, T? fallback) where T : class
+        {
+            try
+            {
+                if (!src.TryGetPropertyValue(name, out var node))
+                    return fallback;
+                if (node == null) return null;
+                return node.Deserialize<T>(JsonOpts);
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        var d = OfloConfig.Default;
+        recovered = d with
+        {
+            SchemaVersion = ReadField(obj, "schemaVersion", d.SchemaVersion),
+            ConfigVersion = ReadField(obj, "configVersion", d.ConfigVersion),
+            Role = ReadField(obj, "role", d.Role),
+            NetworkLinkMode = ReadField(obj, "networkLinkMode", d.NetworkLinkMode),
+            MachineName = ReadField(obj, "machineName", d.MachineName),
+            LanHost = ReadNullableField<LanHostBinding>(obj, "lanHost", d.LanHost),
+            LastKnownLanHost = ReadNullableField<LanHostBinding>(obj, "lastKnownLanHost", d.LastKnownLanHost),
+            ActiveModel = ReadField(obj, "activeModel", d.ActiveModel),
+            Slots = ReadField(obj, "slots", d.Slots),
+            StrataMode = ReadField(obj, "strataMode", d.StrataMode),
+            Training = ReadField(obj, "training", d.Training),
+            Routing = ReadField(obj, "routing", d.Routing),
+            OllamaModelsDir = ReadField(obj, "ollamaModelsDir", d.OllamaModelsDir),
+            TrainingDir = ReadField(obj, "trainingDir", d.TrainingDir),
+            ConnectedHarnesses = ReadField(obj, "connectedHarnesses", d.ConnectedHarnesses),
+            OptedOutHarnesses = ReadField(obj, "optedOutHarnesses", d.OptedOutHarnesses),
+            ServerMode = ReadField(obj, "serverMode", d.ServerMode),
+            Cluster = ReadField(obj, "cluster", d.Cluster),
+            UpdatedUtc = ReadField(obj, "updatedUtc", d.UpdatedUtc)
+        };
+        return true;
+    }
+
     private bool TryRecoverConfigFromBackupLocked(string reason, bool quarantinePrimary, bool restorePrimary, out OfloConfig recoveredConfig)
     {
         recoveredConfig = OfloConfig.Default;
@@ -465,12 +569,16 @@ public sealed class OfloConfigStore
             }
             catch (JsonException ex)
             {
+                if (TryRecoverPartialConfigFromPrimaryLocked(ex.Message, out var partial))
+                    return partial;
                 if (TryRecoverConfigFromBackupLocked($"JsonException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
                     return recovered;
                 return _cachedConfig ?? BootstrapDefaultConfig();
             }
             catch (NotSupportedException ex)
             {
+                if (TryRecoverPartialConfigFromPrimaryLocked(ex.Message, out var partial))
+                    return partial;
                 if (TryRecoverConfigFromBackupLocked($"NotSupportedException: {ex.Message}", quarantinePrimary: true, restorePrimary: true, out var recovered))
                     return recovered;
                 return _cachedConfig ?? BootstrapDefaultConfig();

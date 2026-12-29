@@ -1,4 +1,5 @@
 use crate::models::OfloSecrets;
+use crate::resilience::{backup_path_for, strip_utf8_bom};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -121,22 +122,38 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
     Ok(ciphertext.to_vec())
 }
 
+fn parse_secrets_bytes(encrypted: &[u8]) -> Option<OfloSecrets> {
+    if encrypted.is_empty() {
+        return None;
+    }
+    let plain = unprotect_bytes(encrypted).ok()?;
+    let text = std::str::from_utf8(&plain).ok()?;
+    serde_json::from_str::<OfloSecrets>(strip_utf8_bom(text)).ok()
+}
+
 pub fn load_secrets_file(path: &Path) -> OfloSecrets {
     for attempt in 0..4 {
         match fs::read(path) {
             Ok(encrypted) => {
-                if let Ok(plain) = unprotect_bytes(&encrypted) {
-                    if let Ok(parsed) = serde_json::from_slice::<OfloSecrets>(&plain) {
-                        return parsed;
-                    }
+                if let Some(parsed) = parse_secrets_bytes(&encrypted) {
+                    return parsed;
                 }
-                return OfloSecrets::default();
+                break;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return OfloSecrets::default(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
             Err(_) if attempt < 3 => {
                 std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1) as u64));
             }
-            Err(_) => return OfloSecrets::default(),
+            Err(_) => break,
+        }
+    }
+
+    let backup = backup_path_for(path);
+    if backup.is_file() {
+        if let Ok(bak_encrypted) = fs::read(&backup) {
+            if let Some(parsed) = parse_secrets_bytes(&bak_encrypted) {
+                return parsed;
+            }
         }
     }
     OfloSecrets::default()
@@ -202,6 +219,26 @@ pub fn save_secrets_file(path: &Path, secrets: &OfloSecrets) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+
+    let backup = backup_path_for(path);
+    let bak_tmp_name = format!(
+        "{}.{}.{}.tmp",
+        backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("oflo-secrets.bin.bak"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let bak_tmp = backup
+        .parent()
+        .map(|p| p.join(&bak_tmp_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&bak_tmp_name));
+    if fs::write(&bak_tmp, &encrypted).is_ok() {
+        if atomic_replace_file(&bak_tmp, &backup).is_err() {
+            let _ = fs::remove_file(&bak_tmp);
+        }
+    }
     Ok(())
 }
 
@@ -231,5 +268,37 @@ mod tests {
         save_secrets_file(&path, &loaded).unwrap();
         let reloaded = load_secrets_file(&path);
         assert_eq!(reloaded, loaded);
+    }
+
+    #[test]
+    fn dpapi_load_recovers_from_bak_and_preserves_extra_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oflo-secrets.bin");
+        let raw_with_extra = br#"\xEF\xBB\xBF{"hostAuthToken":"host_tok_1234567890abcdef1234567890abcdef","pairedHostToken":"pair_tok_fedcba0987654321fedcba0987654321","futureSecret":"keep-me"}"#;
+        let bom_json = &raw_with_extra[..];
+        // Strip literal escape sequence above: construct real UTF-8 BOM + JSON bytes.
+        let mut real_bom = vec![0xEF, 0xBB, 0xBF];
+        real_bom.extend_from_slice(&bom_json[12..]);
+        let enc = protect_bytes(&real_bom).unwrap();
+        fs::write(&path, &enc).unwrap();
+
+        let loaded = load_secrets_file(&path);
+        assert_eq!(loaded.paired_host_token, "pair_tok_fedcba0987654321fedcba0987654321");
+        assert_eq!(
+            loaded.extra_fields.get("futureSecret").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+
+        save_secrets_file(&path, &loaded).unwrap();
+        assert!(backup_path_for(&path).is_file());
+
+        // Corrupt primary; must recover cleanly from .bak with paired_host_token & extra field intact.
+        fs::write(&path, b"corrupt-bytes").unwrap();
+        let recovered = load_secrets_file(&path);
+        assert_eq!(recovered.paired_host_token, "pair_tok_fedcba0987654321fedcba0987654321");
+        assert_eq!(
+            recovered.extra_fields.get("futureSecret").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
     }
 }

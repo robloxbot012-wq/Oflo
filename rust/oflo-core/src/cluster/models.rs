@@ -1,5 +1,37 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_u64_from_num_or_null_default_100<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(DEFAULT_MODEL_CACHE_CAP_GB),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(u)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    Ok(f.round() as u64)
+                } else {
+                    Ok(DEFAULT_MODEL_CACHE_CAP_GB)
+                }
+            } else {
+                Ok(DEFAULT_MODEL_CACHE_CAP_GB)
+            }
+        }
+        _ => Ok(DEFAULT_MODEL_CACHE_CAP_GB),
+    }
+}
 
 // ============================================================================
 // Storage & Fastest-Drive Routing Models
@@ -346,7 +378,7 @@ pub struct ClusterTrainingConfig {
     pub continuous: bool,
     #[serde(default = "default_steps_per_round")]
     pub steps_per_round: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub max_rounds: u32,
     #[serde(default = "default_max_consecutive_restarts")]
     pub max_consecutive_restarts: u32,
@@ -733,7 +765,7 @@ pub struct ClusterTrainingPlan {
     pub continuous: bool,
     #[serde(default = "default_steps_per_round")]
     pub steps_per_round: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub max_rounds: u32,
     #[serde(default = "default_max_consecutive_restarts")]
     pub max_consecutive_restarts: u32,
@@ -1475,13 +1507,16 @@ pub struct ClusterConfig {
     pub verifyd_port: u16,
     #[serde(default = "default_lease_ttl_ms")]
     pub lease_ttl_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub peer_overrides: Vec<ClusterPeerOverride>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub manual_peer_ips: Vec<String>,
     #[serde(default = "default_lease_ttl_sec")]
     pub lease_ttl_sec: u64,
-    #[serde(default = "default_model_cache_cap_gb")]
+    #[serde(
+        default = "default_model_cache_cap_gb",
+        deserialize_with = "de_u64_from_num_or_null_default_100"
+    )]
     pub model_cache_cap_gb: u64,
     #[serde(default)]
     pub force_pipeline_pool: bool,
