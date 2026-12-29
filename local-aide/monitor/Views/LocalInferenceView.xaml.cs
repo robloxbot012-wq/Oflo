@@ -478,7 +478,8 @@ public partial class LocalInferenceView : UserControl
         {
             string errBanner = ClusterTelemetryFormatter.FormatWorkerErrorBanner(
                 contribNodes,
-                !string.IsNullOrWhiteSpace(cluster?.DegradedReason) ? new[] { cluster!.DegradedReason! } : null);
+                !string.IsNullOrWhiteSpace(cluster?.DegradedReason) ? new[] { cluster!.DegradedReason! } : null,
+                excludeDomain: "training");
             if (!string.IsNullOrEmpty(errBanner))
             {
                 SetText(ClusterInferenceErrorText, $"Cluster Worker Error: {errBanner}");
@@ -499,7 +500,8 @@ public partial class LocalInferenceView : UserControl
         var contribNodes = s.ContributingNodes ?? new List<ContributingGpuNodeDto>();
         bool meshActive = cluster != null && cluster.Active;
         bool hasContrib = contribNodes.Count > 0;
-        bool hasNodeErrors = !string.IsNullOrEmpty(ClusterTelemetryFormatter.FormatWorkerErrorBanner(contribNodes));
+        bool hasNodeErrors = !string.IsNullOrEmpty(
+            ClusterTelemetryFormatter.FormatWorkerErrorBanner(contribNodes, excludeDomain: "training"));
         bool isClusterWaiting = !s.Gpu.Available
             && (s.Source ?? "").StartsWith("cluster-", StringComparison.OrdinalIgnoreCase);
 

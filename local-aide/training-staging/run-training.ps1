@@ -28,28 +28,18 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Resolve-SafeTrainingPath {
-    param(
-        [string]$CandidatePath,
-        [string]$FallbackPath
-    )
-    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $FallbackPath }
-    $trimmed = $CandidatePath.Trim()
-    try {
-        $root = [System.IO.Path]::GetPathRoot($trimmed)
-        if (-not [string]::IsNullOrWhiteSpace($root) -and -not [System.IO.Directory]::Exists($root)) {
-            return $FallbackPath
-        }
-        return $trimmed
-    } catch {
-        return $FallbackPath
-    }
+$_trainingEnvHelper = Join-Path $PSScriptRoot "TrainingEnv.ps1"
+if (Test-Path -LiteralPath $_trainingEnvHelper -PathType Leaf) {
+    . $_trainingEnvHelper
+} else {
+    throw "Missing TrainingEnv.ps1 next to run-training.ps1 ($PSScriptRoot)"
 }
 
 # Top-level crash trap: guarantees ANY fatal startup error is written to training-status.json instead of silent dead-PID exit
 trap {
     $errMsg = $_.Exception.Message
     $errLine = if ($_.InvocationInfo) { "line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "startup" }
+    Disable-PersistedContinuousOnFailure -Reason "startup_error"
     try {
         $stTarget = if ($StatusPath) { $StatusPath } elseif ($StateDir) { Join-Path $StateDir "training-status.json" } else { "" }
         if ($stTarget) {
@@ -151,7 +141,7 @@ $EffectiveClusterNodes   = ""
 if (Test-Path $ConfigPath) {
     try {
         $cfg = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($cfg.python_exe)           { $PythonExe     = Resolve-SafeTrainingPath ([string]$cfg.python_exe) $PythonExe }
+        if ($cfg.python_exe)           { $PythonExe     = Resolve-SafeTrainingPath ([string]$cfg.python_exe) $PythonExe -RequireFile }
         if ($cfg.hf_home)              { $HfHome        = Resolve-SafeTrainingPath ([string]$cfg.hf_home) (Join-Path $BaseDir "hf-cache") }
         if ($cfg.status_file)          { $StatusPath    = Resolve-SafeTrainingPath ([string]$cfg.status_file) (Join-Path $StateDir "training-status.json") }
         if ($cfg.dataset_train_path)   { $TrainJsonl    = Resolve-SafeTrainingPath ([string]$cfg.dataset_train_path) (Join-Path $BaseDir "datasets\train.jsonl") }
@@ -315,20 +305,7 @@ if (-not [string]::IsNullOrWhiteSpace($WindowStart)) { $WindowStartLocal = $Wind
 if (-not [string]::IsNullOrWhiteSpace($WindowEnd))   { $WindowEndLocal   = $WindowEnd.Trim();   $ScheduleEnabled = $true }
 
 # Auto-discover local CUDA training venv when configured python_exe does not exist on this PC
-if ([string]::IsNullOrWhiteSpace($PythonExe) -or -not (Test-Path -LiteralPath $PythonExe)) {
-    $pyCandidates = @(
-        (Join-Path $BaseDir ".venv\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "oflo\training\.venv\Scripts\python.exe"),
-        "C:\qwen4-lora\.venv\Scripts\python.exe",
-        "D:\qwen4-lora\.venv\Scripts\python.exe"
-    )
-    foreach ($pyc in $pyCandidates) {
-        if (Test-Path -LiteralPath $pyc) {
-            $PythonExe = $pyc
-            break
-        }
-    }
-}
+$PythonExe = Resolve-TrainingPythonExe -ConfiguredPath $PythonExe -BaseTrainingDir $BaseDir
 
 $IsClusterTraining = [bool]($ClusterMode -or $ClusterTrainingEnabled)
 if (-not [string]::IsNullOrWhiteSpace($ClusterRole))        { $EffectiveClusterRole = $ClusterRole.Trim() }
@@ -1446,23 +1423,57 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 0
-    } elseif (-not (Test-Path $PythonExe)) {
-        $setupScript = Join-Path $BaseDir "setup-venv.ps1"
-        $errMsg = "Python venv not found at $PythonExe (run $setupScript first)"
-        Write-Log "ERROR: $errMsg"
-        Update-TrainingStatus -Fields @{
-            state         = "failed"
-            stage         = "init"
-            stageDetail   = $errMsg
-            startedUtc    = $StartedUtc
-            lastResult    = $errMsg
-            lastScore     = $lastScore
-            activeVersion = $activeVersion
-            pid           = 0
-            childPid      = 0
-        } -IncludeLogTail
-        $finalWritten = $true
+    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+        $setupScript = Find-SetupVenvScript -BaseTrainingDir $BaseDir
+        $bootstrapped = $false
+        if ($setupScript -and -not $DryRun) {
+            Write-Log "Training Python venv missing at $PythonExe; auto-provisioning via $setupScript ..."
+            Update-TrainingStatus -Fields @{
+                state         = "running"
+                stage         = "provisioning_venv"
+                stageDetail   = "Provisioning Python CUDA training .venv (one-time setup)..."
+                startedUtc    = $StartedUtc
+                activeVersion = $activeVersion
+                pid           = $PID
+                childPid      = 0
+            } -IncludeLogTail
+            try {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript -VenvDir (Join-Path $BaseDir ".venv") 2>&1 | ForEach-Object { Write-Log "[setup-venv] $_" }
+                if ($LASTEXITCODE -eq 0) {
+                    $PythonExe = Resolve-TrainingPythonExe -ConfiguredPath (Join-Path $BaseDir ".venv\Scripts\python.exe") -BaseTrainingDir $BaseDir
+                    if (Test-Path -LiteralPath $PythonExe -PathType Leaf) {
+                        $bootstrapped = $true
+                        Write-Log "Auto-provisioned training Python venv successfully at $PythonExe"
+                    }
+                }
+            } catch {
+                Write-Log "WARNING: Auto-provision via setup-venv.ps1 failed: $($_.Exception.Message)"
+            }
+        }
+        if (-not $bootstrapped) {
+            $hintScript = if ($setupScript) { $setupScript } else { Join-Path $BaseDir "setup-venv.ps1" }
+            $errMsg = "Python venv not found at $PythonExe (run $hintScript first)"
+            Write-Log "ERROR: $errMsg"
+            Disable-PersistedContinuousOnFailure -Reason "python_venv_not_found"
+            Update-TrainingStatus -Fields @{
+                state         = "failed"
+                stage         = "init"
+                stageDetail   = $errMsg
+                startedUtc    = $StartedUtc
+                lastResult    = $errMsg
+                lastScore     = $lastScore
+                activeVersion = $activeVersion
+                pid           = 0
+                childPid      = 0
+            } -IncludeLogTail
+            $finalWritten = $true
+            $exitCode = 1
+        }
+    }
+    if (-not $finalWritten -and -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
         $exitCode = 1
+    } elseif ($finalWritten) {
+        # Handled above (outside schedule window or missing Python venv)
     } elseif ($IsClusterTraining -and -not ($IsContinuousMode -and -not $DryRun -and ([string]::IsNullOrWhiteSpace($EffectiveClusterRole) -or $EffectiveClusterRole -ieq "server"))) {
         $tmpNodesFile = ""
         try {

@@ -76,16 +76,10 @@ public sealed class LanDiscoveryService : IDisposable
     public LanDiscoveryService(int port = DiscoveryPort)
     {
         _port = port > 0 ? port : DiscoveryPort;
-        var handler = new SocketsHttpHandler
-        {
-            ConnectTimeout = TimeSpan.FromMilliseconds(750),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
-        };
-        _probeHttp = new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromMilliseconds(1200)
-        };
+        _probeHttp = OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromMilliseconds(1200),
+            connectTimeout: TimeSpan.FromMilliseconds(750),
+            pooledIdleTimeout: TimeSpan.FromSeconds(30));
     }
 
     /// <summary>
@@ -344,7 +338,8 @@ public sealed class LanDiscoveryService : IDisposable
         CancellationToken ct = default,
         bool allowWiredLinkLocal = false,
         bool ethernetOnly = false,
-        IEnumerable<string>? hintIps = null)
+        IEnumerable<string>? hintIps = null,
+        bool wifiOnly = false)
     {
         var window = timeout ?? TimeSpan.FromMilliseconds(2200);
         if (window < TimeSpan.FromMilliseconds(250)) window = TimeSpan.FromMilliseconds(250);
@@ -356,14 +351,16 @@ public sealed class LanDiscoveryService : IDisposable
         var probeSockets = new List<UdpClient>();
         UdpClient? passiveListener = null;
 
-        bool includeLl = allowWiredLinkLocal || ethernetOnly;
-        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly, includeLl);
+        bool includeLl = !wifiOnly && (allowWiredLinkLocal || ethernetOnly);
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly && !wifiOnly, includeLl, wifiOnly);
         var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
         int earlyFinishScheduled = 0;
 
         void RecordHost(DiscoveredLanHost host)
         {
-            if (ethernetOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+            if (ethernetOnly && !wifiOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                return;
+            if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
                 return;
             _discovered[host.LanIp] = host;
             scanFound[host.LanIp] = host;
@@ -472,10 +469,18 @@ public sealed class LanDiscoveryService : IDisposable
         }
 
         var snapshot = GetDiscoveredHosts();
-        if (ethernetOnly)
+        if (ethernetOnly && !wifiOnly)
         {
             var filtered = snapshot
                 .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                .ToList();
+            HostsChanged?.Invoke(filtered);
+            return filtered;
+        }
+        if (wifiOnly)
+        {
+            var filtered = snapshot
+                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWifiInterfaces(ip, ifaces))
                 .ToList();
             HostsChanged?.Invoke(filtered);
             return filtered;
@@ -503,6 +508,12 @@ public sealed class LanDiscoveryService : IDisposable
                 if (info == null || !string.Equals(info.App, "Oflo", StringComparison.OrdinalIgnoreCase))
                     return;
                 if (info.Role != OfloRole.Host && info.Role != OfloRole.Cluster)
+                    return;
+                // Never treat a Cluster Worker/Consumer Host as a discoverable Main Server PC.
+                if (info.Role == OfloRole.Cluster
+                    && (info.IsCoordinator == false
+                        || string.Equals(info.NodeMode, "host", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(info.NodeMode, "worker", StringComparison.OrdinalIgnoreCase)))
                     return;
 
                 var discovered = new DiscoveredLanHost(

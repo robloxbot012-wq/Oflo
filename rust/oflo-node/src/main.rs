@@ -137,16 +137,12 @@ pub struct NodeDryRunReport {
 }
 
 pub fn parse_transport_mode(raw: &str) -> Result<ClusterTransportMode, String> {
-    match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
-        "auto" => Ok(ClusterTransportMode::Auto),
-        "ethernetdirect" | "direct" => Ok(ClusterTransportMode::EthernetDirect),
-        "ethernetswitch" | "switch" => Ok(ClusterTransportMode::EthernetSwitch),
-        "mixedlan" | "mixed" => Ok(ClusterTransportMode::MixedLan),
-        "wifilan" | "wifi" => Ok(ClusterTransportMode::WifiLan),
-        other => Err(format!(
-            "Invalid --transport '{other}'. Expected one of: auto, ethernet-direct, ethernet-switch, mixed-lan, wifi-lan."
-        )),
-    }
+    ClusterTransportMode::parse_loose(raw).ok_or_else(|| {
+        format!(
+            "Invalid --transport '{}'. Expected one of: auto, ethernet-direct, ethernet-switch, mixed-lan, wifi-lan.",
+            raw.trim()
+        )
+    })
 }
 
 /// Validates an explicit `--bind <ip>` against `oflo_core::lan_policy`.

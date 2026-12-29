@@ -797,7 +797,7 @@ pub fn run_syntax_check(path: &Path) -> (bool, String) {
             Err(_) => (true, String::new()),
         }
     } else if ext == "py" {
-        for py in ["python", "python3"] {
+        if let Some(py) = oflo_core::python_env::resolve_any_real_python() {
             let mut cmd = Command::new(py);
             cmd.args(["-m", "py_compile"]).arg(path);
             hide_window(&mut cmd);

@@ -1117,35 +1117,40 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let cfg_now = store.load();
-        let beacon_host_name = cfg_now.machine_name.clone();
         let beacon_gpu_name = beacon_profile
             .gpus
             .first()
             .map(|g| g.name.clone())
             .unwrap_or_default();
         let beacon_vram_mb = beacon_profile.total_vram_mb().min(i32::MAX as u64) as i32;
-        let beacon_model = if !cfg_now.active_model.tag.trim().is_empty() {
-            cfg_now.active_model.tag.clone()
-        } else {
-            "oflo-coordinator".to_string()
-        };
-        let beacon_slots = cfg_now.slots.resolved_count.clamp(1, 8);
-        discovery.start_cluster_beacon(
-            cfg_now.cluster.transport_mode,
-            cfg_now.cluster.preferred_nic_name.clone(),
+        let store_for_mode = Arc::clone(&store);
+        let store_for_pkt = Arc::clone(&store);
+        discovery.start_cluster_beacon_with_mode_provider(
+            move || {
+                let c = store_for_mode.load();
+                (c.cluster.transport_mode, c.cluster.preferred_nic_name.clone())
+            },
             port,
-            move |ip_str| LanBeaconPacket {
-                proto: BEACON_PROTOCOL.to_string(),
-                host_name: beacon_host_name.clone(),
-                lan_ip: ip_str.to_string(),
-                router_port: 11434,
-                monitor_port: 11435,
-                gpu_name: beacon_gpu_name.clone(),
-                vram_total_mb: beacon_vram_mb,
-                active_model: beacon_model.clone(),
-                slots: beacon_slots,
-                pairing_open: false,
+            move |ip_str| {
+                let c = store_for_pkt.load();
+                let model = if !c.active_model.tag.trim().is_empty() {
+                    c.active_model.tag.clone()
+                } else {
+                    "oflo-coordinator".to_string()
+                };
+                let slots = c.slots.resolved_count.clamp(1, 8);
+                LanBeaconPacket {
+                    proto: BEACON_PROTOCOL.to_string(),
+                    host_name: c.machine_name.clone(),
+                    lan_ip: ip_str.to_string(),
+                    router_port: 11434,
+                    monitor_port: 11435,
+                    gpu_name: beacon_gpu_name.clone(),
+                    vram_total_mb: beacon_vram_mb,
+                    active_model: model,
+                    slots,
+                    pairing_open: false,
+                }
             },
         );
         Some(discovery)

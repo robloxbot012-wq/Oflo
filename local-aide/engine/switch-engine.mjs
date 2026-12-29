@@ -600,15 +600,17 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     return out;
   }
   const logVerbosity = Number.isFinite(Number(cfg.logVerbosity)) ? Number(cfg.logVerbosity) : 1;
+  const nGpuLayers = Number.isFinite(Number(cfg.nGpuLayers ?? cfg.gpuLayers)) ? Number(cfg.nGpuLayers ?? cfg.gpuLayers) : 999;
+  const loadMode = cfg.loadMode || cfg.strataLoadMode || "none";
   const a = [
     "--host", host,
     "--port", String(port),
     "--model", modelPath,
     "--no-webui",
     "--offline",
-    "--load-mode", cfg.strataLoadMode || cfg.loadMode || "none",
+    "--load-mode", loadMode,
     "--log-verbosity", String(logVerbosity),
-    "-ngl", "999",
+    "-ngl", String(nGpuLayers),
     "-np", String(cfg.nParallel || 5),
     "-c", String(cfg.ctxTotal || 163840),
     "-b", String(cfg.batchSize || 2048),
@@ -617,30 +619,55 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     "--cache-type-k", cfg.kvType || "q8_0",
     "--cache-type-v", cfg.kvType || "q8_0",
     "--context-shift",
-    "--keep", "4",
+    "--keep", "-1",
     "--slot-prompt-similarity", String(cfg.slotPromptSimilarity ?? 0.5),
     "--slots",
     "--metrics",
   ];
-  if (cfg.strataAllCpuMoe) {
+  const allCpuMoe = Boolean(cfg.allCpuMoe ?? cfg.strataAllCpuMoe);
+  const nCpuMoe = Number(cfg.nCpuMoe ?? cfg.strataNCpuMoe ?? 0);
+  const nCpuFfn = Number(cfg.nCpuFfn ?? cfg.strataNCpuFfn ?? 0);
+  let strataOffloadActive = false;
+  if (allCpuMoe) {
     a.push("-cmoe");
-  } else if (Number(cfg.strataNCpuMoe || 0) > 0) {
-    a.push("-ncmoe", String(Number(cfg.strataNCpuMoe)));
-  } else if (Number(cfg.strataNCpuFfn || 0) > 0) {
-    a.push("-ncffn", String(Number(cfg.strataNCpuFfn)));
+    strataOffloadActive = true;
+  } else if (nCpuMoe > 0) {
+    a.push("-ncmoe", String(nCpuMoe));
+    strataOffloadActive = true;
+  } else if (nCpuFfn > 0) {
+    a.push("-ncffn", String(nCpuFfn));
+    strataOffloadActive = true;
   }
-  if (Number(cfg.strataMoeCacheMib || 0) > 0) {
-    a.push("--moe-cache-mib", String(Number(cfg.strataMoeCacheMib)));
-    if (Number.isFinite(Number(cfg.strataMoeCacheCpuShare))) {
-      a.push("--moe-cache-cpu-share", String(Number(cfg.strataMoeCacheCpuShare)));
-    }
+  const perDevCache = Array.isArray(cfg.perDeviceMoeCacheMiB)
+    ? cfg.perDeviceMoeCacheMiB
+    : (Array.isArray(cfg.moeCachePerDeviceMiB) ? cfg.moeCachePerDeviceMiB : null);
+  const moeCacheMib = Number(cfg.moeCacheMiB ?? cfg.strataMoeCacheMib ?? 0);
+  if (perDevCache && perDevCache.length > 0) {
+    a.push("--moe-cache-mib", perDevCache.map(v => String(Number(v))).join(","));
+    strataOffloadActive = true;
+  } else if (moeCacheMib > 0) {
+    a.push("--moe-cache-mib", String(moeCacheMib));
+    strataOffloadActive = true;
+  }
+  const moeShare = cfg.moeCacheCpuShare ?? cfg.strataMoeCacheCpuShare;
+  if (Number.isFinite(Number(moeShare)) && Number(moeShare) > 0) {
+    a.push("--moe-cache-cpu-share", String(Number(moeShare)));
+  }
+  if (cfg.useCudaMailbox === true || cfg.strataMailbox === true) {
+    a.push("--strata-mailbox");
+  }
+  if (cfg.fitEnabled === false || (cfg.fitEnabled === undefined && strataOffloadActive)) {
     a.push("--fit", "off");
   }
-  if (cfg.strataLazyMode && String(cfg.strataLazyMode) !== "auto") {
-    a.push("--lazy-mode", String(cfg.strataLazyMode));
+  const lazyMode = cfg.lazyMode || cfg.strataLazyMode;
+  if (lazyMode && String(lazyMode) !== "auto" && !(String(lazyMode) === "on" && loadMode === "dio")) {
+    a.push("--lazy-mode", String(lazyMode));
   }
-  if (Array.isArray(cfg.strataTensorOverrides)) {
-    for (const rule of cfg.strataTensorOverrides) {
+  const tensorOverrides = Array.isArray(cfg.tensorOverrides)
+    ? cfg.tensorOverrides
+    : (Array.isArray(cfg.strataTensorOverrides) ? cfg.strataTensorOverrides : null);
+  if (tensorOverrides) {
+    for (const rule of tensorOverrides) {
       if (rule && String(rule).trim()) a.push("-ot", String(rule).trim());
     }
   }

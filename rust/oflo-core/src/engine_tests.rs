@@ -1,0 +1,183 @@
+use super::*;
+use tempfile::TempDir;
+
+#[test]
+fn llama_server_args_emit_cluster_rpc_split_tensor_override_and_draft_flags() {
+    let cfg = json!({
+        "rpcEndpoints": ["192.168.1.20:50052", "192.168.1.21:50052"],
+        "splitMode": "layer",
+        "tensorSplit": [0.30, 0.35, 0.35],
+        "tensorOverrides": [
+            ".*engram.*=CPU",
+            { "pattern": "blk\\.(20|21)\\.ffn_.*_exps\\.weight", "device": "CPU" }
+        ],
+        "modelDraft": "C:\\models\\draft.gguf",
+        "apiKey": "ephemeral-secret"
+    });
+    let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\main.gguf");
+    assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052,192.168.1.21:50052"));
+    assert!(args.windows(2).any(|w| w[0] == "--split-mode" && w[1] == "layer"));
+    assert!(args.windows(2).any(|w| w[0] == "--tensor-split" && w[1] == "0.30,0.35,0.35"));
+    assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == ".*engram.*=CPU"));
+    assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == "blk\\.(20|21)\\.ffn_.*_exps\\.weight=CPU"));
+    assert!(args.windows(2).any(|w| w[0] == "--model-draft" && w[1] == "C:\\models\\draft.gguf"));
+    assert!(args.windows(2).any(|w| w[0] == "--api-key" && w[1] == "ephemeral-secret"));
+}
+
+#[test]
+fn resolve_rpc_server_exe_finds_both_ggml_rpc_server_and_legacy_rpc_server() {
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let legacy_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+    let modern_name = if cfg!(windows) { "ggml-rpc-server.exe" } else { "ggml-rpc-server" };
+
+    let legacy = bin_dir.join(legacy_name);
+    fs::write(&legacy, b"stub").unwrap();
+    assert_eq!(resolve_rpc_server_exe(tmp.path()), legacy);
+
+    let modern = bin_dir.join(modern_name);
+    fs::write(&modern, b"stub").unwrap();
+    assert_eq!(resolve_rpc_server_exe(tmp.path()), modern);
+}
+
+#[tokio::test]
+async fn reconfigure_rpc_pool_atomic_toggles_hold_queue_and_rolls_back_on_error() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("engine-config.json");
+    fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\test.gguf","nParallel":4}"#).unwrap();
+
+    let hold_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let he1 = std::sync::Arc::clone(&hold_events);
+    let ok_res = reconfigure_rpc_pool_atomic_with_hooks(
+        &cfg_path,
+        &["192.168.137.2:50052".to_string()],
+        Some(&[0.6, 0.4]),
+        move |flag| {
+            let h = std::sync::Arc::clone(&he1);
+            async move { h.lock().unwrap().push(flag); }
+        },
+        |val| async move {
+            assert_eq!(val["rpcEndpoints"][0], "192.168.137.2:50052");
+            assert_eq!(val["splitMode"], "layer");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_res.ok && !ok_res.rolled_back);
+    assert_eq!(*hold_events.lock().unwrap(), vec![true, false]);
+
+    let he2 = std::sync::Arc::clone(&hold_events);
+    let fail_res = reconfigure_rpc_pool_atomic_with_hooks(
+        &cfg_path,
+        &[],
+        None,
+        move |flag| {
+            let h = std::sync::Arc::clone(&he2);
+            async move { h.lock().unwrap().push(flag); }
+        },
+        |_val| async move { Err("simulated restart error".to_string()) },
+    )
+    .await
+    .unwrap();
+    assert!(!fail_res.ok && fail_res.rolled_back);
+    let restored: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(restored["rpcEndpoints"][0], "192.168.137.2:50052");
+    assert_eq!(*hold_events.lock().unwrap(), vec![true, false, true, false]);
+}
+
+#[tokio::test]
+async fn engine_device_order_timeout_scaling_and_bak_rollback_restart() {
+    let cfg = json!({
+        "deviceOrder": ["CUDA0", "RPC0"],
+        "rpcEndpoints": ["192.168.1.20:50052"],
+        "splitMode": "layer",
+        "tensorSplit": [0.62, 0.38]
+    });
+    let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\test.gguf");
+    assert!(args.windows(2).any(|w| w[0] == "--device" && w[1] == "CUDA0,RPC0"));
+    assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052"));
+    let rpc_idx = args.iter().position(|a| a == "--rpc").unwrap();
+    let dev_idx = args.iter().position(|a| a == "--device").unwrap();
+    assert!(
+        rpc_idx < dev_idx,
+        "--rpc MUST precede --device so llama.cpp registers RPC0 before validating --device"
+    );
+
+    let eth_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 250 * 1024 * 1024);
+    let wifi_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 35 * 1024 * 1024);
+    assert!(eth_timeout >= Duration::from_secs(60));
+    assert!(wifi_timeout >= eth_timeout && wifi_timeout <= Duration::from_secs(240));
+
+    // Verify rollback restores .bak AND invokes restart_engine a 2nd time on the restored config!
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("engine-config.json");
+    fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\solo.gguf","nParallel":4}"#).unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_c = std::sync::Arc::clone(&calls);
+    let outcome = reconfigure_rpc_pool_atomic_with_hooks_v2(
+        &cfg_path,
+        &["CUDA0".into(), "RPC0".into()],
+        &["192.168.1.20:50052".into()],
+        Some(&[0.62, 0.38]),
+        |_| async {},
+        move |val| {
+            let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    assert_eq!(val["deviceOrder"][0], "CUDA0");
+                    Err("rpc connect refused".to_string())
+                } else {
+                    assert!(val.get("rpcEndpoints").is_none(), "rollback restart must use restored solo config");
+                    Ok(())
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.ok && outcome.rolled_back);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn stage_shards_dir_atomic_preserves_existing_dir_on_missing_shard_error() {
+    let tmp = TempDir::new().unwrap();
+    let engine_dir = tmp.path().join("engine");
+    let blobs = tmp.path().join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+
+    let s1 = blobs.join("s1.gguf");
+    let s2 = blobs.join("s2.gguf");
+    fs::write(&s1, b"shard-one-data").unwrap();
+    fs::write(&s2, b"shard-two-data").unwrap();
+
+    let (first, total, staged) = stage_shards_dir_atomic(
+        &engine_dir,
+        &[
+            s1.to_string_lossy().into_owned(),
+            s2.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(Path::new(&first).is_file());
+    assert_eq!(total, (b"shard-one-data".len() + b"shard-two-data".len()) as u64);
+    assert_eq!(staged.len(), 2);
+
+    // Failing staging with a missing shard MUST NOT destroy the existing active-shards dir!
+    let missing = blobs.join("does-not-exist.gguf");
+    let err = stage_shards_dir_atomic(
+        &engine_dir,
+        &[
+            s1.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ],
+    );
+    assert!(err.is_err());
+    assert!(
+        Path::new(&first).is_file(),
+        "existing staged shards must remain intact when new staging fails"
+    );
+}

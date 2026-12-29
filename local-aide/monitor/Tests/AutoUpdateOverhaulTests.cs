@@ -473,8 +473,89 @@ public sealed class AutoUpdateOverhaulTests
         Assert.Contains("oflo-config.json", ps);
         Assert.Contains("oflo-secrets.bin", ps);
         Assert.Contains("paired-clients.json", ps);
+        Assert.Contains("monitor-settings.json", ps);
+        Assert.Contains("monitor-prefs.json", ps);
+        Assert.Contains("monitor-secrets.bin", ps);
         Assert.Contains("reverted to Standalone", ps);
         Assert.Contains("Restored $sfName from pre-update-backup", ps);
+    }
+
+    [Fact]
+    public async Task LanPushUpdate_DoesNotPingPongWithGitHubSameVersionHotfix()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"oflo-upd-nopong-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string fakeExe = Path.Combine(tempDir, "dist", "Oflo.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(fakeExe)!);
+        await File.WriteAllBytesAsync(fakeExe, Encoding.UTF8.GetBytes("SERVER-OLD-EXE"));
+
+        try
+        {
+            var (lanZipBytes, _) = BuildFakeOfloZip("HOST-PUSHED-EXE");
+            string lanZipPath = Path.Combine(tempDir, "staged-lan.zip");
+            await File.WriteAllBytesAsync(lanZipPath, lanZipBytes);
+
+            int applierCount = 0;
+            using var lanSvc = new AutoUpdateService(
+                stateDir: tempDir,
+                currentVersionOverride: "5.1.0-test.8",
+                selfTestRunnerOverride: (_, _) => Task.FromResult(true),
+                applierLauncherOverride: (_, _) => applierCount++,
+                runningExePathOverride: fakeExe);
+
+            var lanRes = await lanSvc.ApplyLocalArchiveAsync(
+                zipPath: lanZipPath,
+                targetVersion: "5.1.0-test.8",
+                forceManual: false,
+                sourceLabel: "paired Host PC",
+                remoteExeSha256: new string('a', 64));
+            Assert.True(lanRes.Ok, lanRes.Message);
+            Assert.True(lanRes.RestartInitiated);
+            Assert.Equal(1, applierCount);
+
+            // Now simulate GitHub Releases polling 8s later with a DIFFERENT SHA256SUMS.txt hash for v5.1.0-test.8
+            var (ghZipBytes, ghSha) = BuildFakeOfloZip("GITHUB-RELEASE-EXE");
+            var handler = new RoutingHttpHandler(req =>
+            {
+                string url = req.RequestUri?.ToString() ?? "";
+                if (url.Contains("/releases", StringComparison.OrdinalIgnoreCase))
+                {
+                    string json = $@"[{{
+                        ""tag_name"": ""v5.1.0-test.8"",
+                        ""draft"": false,
+                        ""prerelease"": true,
+                        ""html_url"": ""https://example.invalid/rel"",
+                        ""assets"": [
+                            {{ ""name"": ""offload-win-x64.zip"", ""size"": {ghZipBytes.Length}, ""browser_download_url"": ""https://example.invalid/download/offload-win-x64.zip"" }},
+                            {{ ""name"": ""SHA256SUMS.txt"", ""size"": 128, ""browser_download_url"": ""https://example.invalid/download/SHA256SUMS.txt"" }}
+                        ]
+                    }}]";
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+                }
+                if (url.EndsWith("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"{ghSha}  offload-win-x64.zip\n", Encoding.UTF8, "text/plain") };
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var http = new HttpClient(handler);
+            using var ghSvc = new AutoUpdateService(
+                stateDir: tempDir,
+                httpClient: http,
+                releaseApiUrl: "https://example.invalid/releases/latest",
+                currentVersionOverride: "5.1.0-test.8",
+                selfTestRunnerOverride: (_, _) => Task.FromResult(true),
+                applierLauncherOverride: (_, _) => applierCount++,
+                runningExePathOverride: fakeExe);
+
+            var ghRes = await ghSvc.CheckAndApplyUpdateAsync(forceManual: false);
+            Assert.True(ghRes.Ok, ghRes.Message);
+            Assert.False(ghRes.RestartInitiated);
+            Assert.Equal(1, applierCount);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
     }
 
     [Fact]

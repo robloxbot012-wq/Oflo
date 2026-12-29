@@ -851,7 +851,194 @@ pub fn probe_live_gpus_telemetry() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String
     result
 }
 
+/// Zero-subprocess Windows WDDM PDH GPU Engine utilization sampler matching Windows Task Manager
+/// and C# `WindowsGpuEngineMonitor.cs`. Essential on Windows WDDM Blackwell/RTX GPUs where
+/// `nvidia-smi --query-gpu=utilization.gpu` stalls on the 3D ring (0-6%) while Compute/CUDA runs at 99%.
+#[cfg(windows)]
+pub fn sample_windows_pdh_gpu_engine_util_pct() -> Option<f64> {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+    const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct PdhFmtCounterValue {
+        c_status: u32,
+        _pad: u32,
+        double_value: f64,
+    }
+
+    #[repr(C)]
+    struct PdhFmtCounterValueItemW {
+        sz_name: *const u16,
+        fmt_value: PdhFmtCounterValue,
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: *mut c_void,
+            full_counter_path: *const u16,
+            user_data: usize,
+            counter: *mut *mut c_void,
+        ) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            counter: *mut c_void,
+            format: u32,
+            buffer_size: *mut u32,
+            item_count: *mut u32,
+            item_buffer: *mut PdhFmtCounterValueItemW,
+        ) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+    }
+
+    struct PdhState {
+        query: usize,
+        counter: usize,
+        primed: bool,
+        failed: bool,
+        last_sample: Option<Instant>,
+        last_pct: Option<f64>,
+    }
+
+    static PDH_STATE: OnceLock<Mutex<PdhState>> = OnceLock::new();
+    let lock = PDH_STATE.get_or_init(|| {
+        Mutex::new(PdhState {
+            query: 0,
+            counter: 0,
+            primed: false,
+            failed: false,
+            last_sample: None,
+            last_pct: None,
+        })
+    });
+
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if st.failed {
+        return None;
+    }
+    if st.primed {
+        if let (Some(ts), Some(pct)) = (st.last_sample, st.last_pct) {
+            if ts.elapsed() < Duration::from_millis(450) {
+                return Some(pct);
+            }
+        }
+    }
+
+    unsafe {
+        if st.query == 0 {
+            let mut q: *mut c_void = std::ptr::null_mut();
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 || q.is_null() {
+                st.failed = true;
+                return None;
+            }
+            let counter_path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
+                .encode_utf16()
+                .collect();
+            let mut c: *mut c_void = std::ptr::null_mut();
+            if PdhAddEnglishCounterW(q, counter_path.as_ptr(), 0, &mut c) != 0 || c.is_null() {
+                PdhCloseQuery(q);
+                st.failed = true;
+                return None;
+            }
+            let _ = PdhCollectQueryData(q);
+            st.query = q as usize;
+            st.counter = c as usize;
+            st.primed = false;
+            st.last_sample = Some(Instant::now());
+            return None;
+        }
+
+        let q = st.query as *mut c_void;
+        let c = st.counter as *mut c_void;
+        if PdhCollectQueryData(q) != 0 {
+            return st.last_pct;
+        }
+        st.primed = true;
+        st.last_sample = Some(Instant::now());
+
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let rc = PdhGetFormattedCounterArrayW(
+            c,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            std::ptr::null_mut(),
+        );
+        if rc != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+            return st.last_pct;
+        }
+
+        let mut raw_buf = vec![0u8; buf_size as usize];
+        let items_ptr = raw_buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW;
+        let rc2 = PdhGetFormattedCounterArrayW(
+            c,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            items_ptr,
+        );
+        if rc2 != 0 {
+            return st.last_pct;
+        }
+
+        let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
+        let mut per_engine: HashMap<String, f64> = HashMap::new();
+        for item in items {
+            if item.fmt_value.c_status != PDH_CSTATUS_VALID_DATA
+                && item.fmt_value.c_status != PDH_CSTATUS_NEW_DATA
+            {
+                continue;
+            }
+            let val = item.fmt_value.double_value;
+            if !val.is_finite() || val <= 0.0 || item.sz_name.is_null() {
+                continue;
+            }
+            let mut len = 0usize;
+            while len < 512 && *item.sz_name.add(len) != 0 {
+                len += 1;
+            }
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.sz_name, len))
+                .to_ascii_lowercase();
+            let relevant = name.contains("engtype_3d")
+                || name.contains("engtype_compute")
+                || name.contains("engtype_cuda")
+                || name.contains("engtype_copy");
+            if !relevant {
+                continue;
+            }
+            let key = name
+                .find("luid_")
+                .map(|i| name[i..].to_string())
+                .unwrap_or(name);
+            *per_engine.entry(key).or_insert(0.0) += val;
+        }
+
+        let max_pct = per_engine
+            .values()
+            .copied()
+            .fold(0.0f64, f64::max)
+            .clamp(0.0, 100.0);
+        let rounded = (max_pct * 10.0).round() / 10.0;
+        st.last_pct = Some(rounded);
+        Some(rounded)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sample_windows_pdh_gpu_engine_util_pct() -> Option<f64> {
+    None
+}
+
 fn probe_live_gpus_telemetry_uncached() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String) {
+    let pdh_util = sample_windows_pdh_gpu_engine_util_pct();
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=index,name,utilization.gpu,memory.total,memory.free,clocks.max.memory",
@@ -904,8 +1091,11 @@ fn probe_live_gpus_telemetry_uncached() -> (Vec<GpuDeviceSpec>, u64, u64, f64, S
             }
             if !gpus.is_empty() {
                 let primary_name = gpus.first().map(|g| g.name.clone()).unwrap_or_default();
-                let avg_util = (util_sum / gpus.len() as f64 * 10.0).round() / 10.0;
-                return (gpus, smi_total, smi_free, avg_util, primary_name);
+                let smi_avg_util = (util_sum / gpus.len() as f64 * 10.0).round() / 10.0;
+                let effective_util = pdh_util
+                    .map(|p| smi_avg_util.max(p))
+                    .unwrap_or(smi_avg_util);
+                return (gpus, smi_total, smi_free, effective_util, primary_name);
             }
         }
     }
@@ -913,7 +1103,7 @@ fn probe_live_gpus_telemetry_uncached() -> (Vec<GpuDeviceSpec>, u64, u64, f64, S
     let total_mb: u64 = fallback_gpus.iter().map(|g| g.vram_total_mb).sum();
     let free_mb: u64 = fallback_gpus.iter().map(|g| g.vram_free_mb).sum();
     let name = fallback_gpus.first().map(|g| g.name.clone()).unwrap_or_default();
-    (fallback_gpus, total_mb, free_mb, 0.0, name)
+    (fallback_gpus, total_mb, free_mb, pdh_util.unwrap_or(0.0), name)
 }
 
 /// Probes live GPU `(vram_total_mb, vram_free_mb, gpu_util_pct, gpu_name)` via a single `nvidia-smi` call.
@@ -1055,16 +1245,11 @@ pub fn build_local_node_capability(
     let nvme_gen = fastest_drive.map(|d| crate::strata::NvmeGen::from_drive(d).as_str().to_string());
 
     let mode_ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic_name);
-    let all_ifaces = if transport_mode == ClusterTransportMode::Auto {
-        mode_ifaces.clone()
-    } else {
-        lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name)
-    };
-    let all_cluster_ips: Vec<String> = all_ifaces
+    let all_cluster_ips: Vec<String> = mode_ifaces
         .iter()
         .map(|c| c.iface.address.to_string())
         .collect();
-    let best_opt = mode_ifaces.first().or_else(|| all_ifaces.first());
+    let best_opt = mode_ifaces.first();
     let (link_class, preferred_ip, est_bw_mbps) = if let Some(best) = best_opt {
         let ip = IpAddr::V4(best.iface.address);
         let wlc = lan_policy::classify_wire_link_class(ip, best.iface.link_class);
@@ -1112,6 +1297,7 @@ pub fn build_local_node_capability(
         local_inference_port: slot_guard_port,
         worker_phase: WorkerPhase::Idle,
         worker_error: None,
+        worker_error_domain: None,
         sync_progress_pct: None,
         observed_steps_per_sec: None,
         gpu_bw_gbps: {

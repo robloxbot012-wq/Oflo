@@ -62,8 +62,8 @@ pub use crate::strata::{
 };
 pub use lease::{
     clamp_lease_ttl_sec, grace_reconnect_window_for_link, resolve_lease_ttl_for_link,
-    send_worker_wake, spawn_lease_reaper, ClusterLeaseRegistry, LeaseFenceError,
-    TopologyChangedEvent, GRACE_RECONNECT_WINDOW_SEC, REAPER_INTERVAL_MS,
+    send_worker_wake, ClusterLeaseRegistry, LeaseFenceError, TopologyChangedEvent,
+    GRACE_RECONNECT_WINDOW_SEC, REAPER_INTERVAL_MS,
 };
 pub use model_relay::{
     download_file_resumable, extract_ustar_archive, parse_http_range, stream_file_response,
@@ -85,7 +85,8 @@ pub use models::{
     NetcodeTelemetry, NodeActivitySummary, NodeHardwareProfile, NodePlacementAssignment,
     PeerLinkMetrics, PipelineInferenceStage, PlacementPlan, RooflineEstimate, RouterBackendEntry, RouterBackendsPushPayload, SessionPhase, StorageBusType,
     StorageDriveProfile, SyncCoupling, TensorOverrideRule, TrainingTier, WireLinkClass,
-    WorkUnitSpec, WorkerLease, WorkerPhase, WorkerPhaseUpdateRequest, WorkerWakeRequest,
+    WorkUnitSpec, WorkerErrorDomain, WorkerLease, WorkerPhase, WorkerPhaseUpdateRequest,
+    WorkerWakeRequest,
     DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_HELPER_DRAFT_PORT, DEFAULT_LEASE_TTL_SEC, DEFAULT_MAX_ASYNC_STALENESS,
     DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,

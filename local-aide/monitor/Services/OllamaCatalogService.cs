@@ -1584,31 +1584,6 @@ public sealed class OllamaCatalogService
             }
         }
         catch { }
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "nvidia-smi",
-                Arguments = "--query-gpu=memory.total --format=csv,noheader,nounits",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var p = Process.Start(psi);
-            if (p == null) return 0;
-            string outStr = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(2000);
-            string first = outStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
-            if (double.TryParse(first, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out double mb) && mb > 0)
-            {
-                long rounded = (long)Math.Round(mb);
-                Volatile.Write(ref _cachedLocalGpuTotalVramMb, rounded);
-                return rounded;
-            }
-        }
-        catch { }
         return 0;
     }
 }

@@ -64,7 +64,7 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterAllPorts = @(11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052)
+    $clusterAllPorts = @(11434, 11435, 11437, 11438, 11440, 11441, 11442, 50052)
     $effectivePorts = New-Object System.Collections.ArrayList
     foreach ($p in $Ports) { if ($effectivePorts -notcontains [int]$p) { [void]$effectivePorts.Add([int]$p) } }
     foreach ($cp in $clusterAllPorts) { if ($effectivePorts -notcontains $cp) { [void]$effectivePorts.Add($cp) } }
@@ -101,13 +101,48 @@ if ($Remove) {
         }
     }
 
+    # Distributed training range TCP 29500-29520 (PyTorch DDP / Gloo / NCCL / control & tensor ports)
+    $trainRangeRule = "$RulePrefix-29500-29520"
+    $existingTrainRange = Get-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue
+    if ($simOnly) {
+        Write-Host "[DryRun] Would ensure subnet-scoped TCP firewall rule $trainRangeRule (ports 29500-29520, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+        $changes++
+    } else {
+        try {
+            if (-not $existingTrainRange) {
+                New-NetFirewallRule `
+                    -DisplayName $trainRangeRule `
+                    -Direction Inbound `
+                    -Protocol TCP `
+                    -LocalPort '29500-29520' `
+                    -RemoteAddress $clusterPrivateSubnets `
+                    -Action Allow `
+                    -Profile Any `
+                    -Description "Offload Cluster distributed training TCP ports 29500-29520" `
+                    -ErrorAction Stop | Out-Null
+                if ($addedList -notcontains $trainRangeRule) { [void]$addedList.Add($trainRangeRule); $baselineDirty = $true }
+                $changes++
+            } else {
+                Set-NetFirewallRule -DisplayName $trainRangeRule -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                $existingTrainRange | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+            }
+        } catch {
+            $errors += "Could not configure rule ${trainRangeRule}: $_"
+        }
+    }
+
     $repoRoot = Split-Path -Parent $scriptRoot
+    $userLocalAide = Join-Path $env:USERPROFILE 'local-aide'
     $programRuleSpecs = @(
-        @{ Name = "$RulePrefix-Prog-oflo-mcp"; Paths = @((Join-Path $repoRoot 'rust\bin\oflo-mcp.exe'), (Join-Path $repoRoot 'oflo-mcp.exe')) },
-        @{ Name = "$RulePrefix-Prog-oflo-node"; Paths = @((Join-Path $repoRoot 'rust\bin\oflo-node.exe'), (Join-Path $repoRoot 'oflo-node.exe'), (Join-Path $repoRoot 'dist-node\oflo-node.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-mcp"; Paths = @((Join-Path $userLocalAide 'bin\oflo-mcp.exe'), (Join-Path $repoRoot 'rust\bin\oflo-mcp.exe'), (Join-Path $repoRoot 'oflo-mcp.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-node"; Paths = @((Join-Path $userLocalAide 'bin\oflo-node.exe'), (Join-Path $repoRoot 'rust\bin\oflo-node.exe'), (Join-Path $repoRoot 'oflo-node.exe'), (Join-Path $repoRoot 'dist-node\oflo-node.exe')) },
+        @{ Name = "$RulePrefix-Prog-jstack-router"; Paths = @((Join-Path $userLocalAide 'bin\jstack-router.exe'), (Join-Path $repoRoot 'rust\bin\jstack-router.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-verifyd"; Paths = @((Join-Path $userLocalAide 'bin\oflo-verifyd.exe'), (Join-Path $repoRoot 'rust\bin\oflo-verifyd.exe')) },
+        @{ Name = "$RulePrefix-Prog-llama-server"; Paths = @((Join-Path $userLocalAide 'engine\llama-server.exe'), (Join-Path $userLocalAide 'llama-cpp\llama-server.exe'), (Join-Path $userLocalAide 'bin\llama-server.exe')) },
+        @{ Name = "$RulePrefix-Prog-rpc-server"; Paths = @((Join-Path $userLocalAide 'engine\rpc-server.exe'), (Join-Path $userLocalAide 'engine\ggml-rpc-server.exe'), (Join-Path $userLocalAide 'llama-cpp\rpc-server.exe'), 'C:\OfloClusterWorker\engine\rpc-server.exe') },
         @{ Name = "$RulePrefix-Prog-Oflo"; Paths = @((Join-Path $repoRoot 'Oflo.exe'), (Join-Path $repoRoot 'dist\Oflo.exe')) },
         @{ Name = "$RulePrefix-Prog-OfloNode"; Paths = @((Join-Path $repoRoot 'OfloNode.exe'), (Join-Path $repoRoot 'dist-node\OfloNode.exe')) },
-        @{ Name = "$RulePrefix-Prog-PythonVenv"; Paths = @((Join-Path $repoRoot 'local-aide\training-staging\.venv\Scripts\python.exe')) }
+        @{ Name = "$RulePrefix-Prog-PythonVenv"; Paths = @((Join-Path $repoRoot 'local-aide\training-staging\.venv\Scripts\python.exe'), (Join-Path $userLocalAide 'training-staging\.venv\Scripts\python.exe'), (Join-Path $env:USERPROFILE 'oflo\training\.venv\Scripts\python.exe')) }
     )
     foreach ($pr in $programRuleSpecs) {
         $progPath = $pr.Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1

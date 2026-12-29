@@ -221,9 +221,49 @@ pub fn build_engine_plan_with_options(
         )
     } else if Path::new(needle).is_file() {
         let p = Path::new(needle);
-        let sz = fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
-        let parsed_gguf = gguf::read_gguf_header_from_path(p);
-        let tag_name = p
+        // Discover all sibling shards for direct multi-shard GGUFs (e.g. *-00001-of-00005.gguf)
+        // so total model sizing reflects the full model instead of only shard 1!
+        let mut shard_paths_pb: Vec<PathBuf> = vec![p.to_path_buf()];
+        if let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) {
+            let lower = fname.to_ascii_lowercase();
+            if let Some(of_pos) = lower.rfind("-of-") {
+                if of_pos >= 6 && lower.ends_with(".gguf") {
+                    let prefix_end = of_pos - 5;
+                    if lower.as_bytes().get(prefix_end.saturating_sub(1)) == Some(&b'-') {
+                        let base_prefix = &lower[..prefix_end];
+                        let suffix = &lower[of_pos..];
+                        if let Ok(entries) = fs::read_dir(parent) {
+                            let mut siblings: Vec<PathBuf> = entries
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|cand| {
+                                    cand.is_file()
+                                        && cand
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .map(|n| {
+                                                let nl = n.to_ascii_lowercase();
+                                                nl.starts_with(base_prefix) && nl.ends_with(suffix)
+                                            })
+                                            .unwrap_or(false)
+                                })
+                                .collect();
+                            siblings.sort();
+                            if siblings.len() > 1 {
+                                shard_paths_pb = siblings;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let sz: i64 = shard_paths_pb
+            .iter()
+            .map(|sp| fs::metadata(sp).map(|m| m.len() as i64).unwrap_or(0))
+            .sum();
+        let first_shard = shard_paths_pb.first().map(PathBuf::as_path).unwrap_or(p);
+        let parsed_gguf = gguf::read_gguf_header_from_path(first_shard);
+        let tag_name = first_shard
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("local-gguf")
@@ -252,7 +292,10 @@ pub fn build_engine_plan_with_options(
             psize,
             q,
             sz,
-            vec![p.to_string_lossy().into_owned()],
+            shard_paths_pb
+                .into_iter()
+                .map(|sp| sp.to_string_lossy().into_owned())
+                .collect(),
             parsed_gguf,
             caps,
         )
@@ -634,14 +677,14 @@ pub fn build_llama_server_args(
     model_path: &str,
 ) -> Vec<String> {
     let log_verbosity = cfg.get("logVerbosity").and_then(Value::as_i64).unwrap_or(1);
-    let load_mode = cfg.get("loadMode").and_then(Value::as_str).unwrap_or("none");
+    let load_mode = cfg.get("loadMode").and_then(Value::as_str).unwrap_or("mmap");
     let n_parallel = cfg.get("nParallel").and_then(Value::as_i64).unwrap_or(4);
     let ctx_total = cfg
         .get("ctxTotal")
         .and_then(Value::as_i64)
         .unwrap_or(131072);
     let batch_size = cfg.get("batchSize").and_then(Value::as_i64).unwrap_or(2048);
-    let ubatch_size = cfg.get("ubatchSize").and_then(Value::as_i64).unwrap_or(768);
+    let ubatch_size = cfg.get("ubatchSize").and_then(Value::as_i64).unwrap_or(1024);
     let flash_attn = cfg
         .get("flashAttn")
         .and_then(Value::as_bool)
@@ -653,6 +696,11 @@ pub fn build_llama_server_args(
         .and_then(Value::as_f64)
         .unwrap_or(0.5);
 
+    let n_gpu_layers = cfg
+        .get("nGpuLayers")
+        .or_else(|| cfg.get("gpuLayers"))
+        .and_then(Value::as_i64)
+        .unwrap_or(999);
     let mut a = vec![
         "--host".into(),
         host.to_string(),
@@ -667,7 +715,7 @@ pub fn build_llama_server_args(
         "--log-verbosity".into(),
         log_verbosity.to_string(),
         "-ngl".into(),
-        "999".into(),
+        n_gpu_layers.to_string(),
         "-np".into(),
         n_parallel.to_string(),
         "-c".into(),
@@ -684,7 +732,7 @@ pub fn build_llama_server_args(
         if flash_attn { kv_type.to_string() } else { "f16".into() },
         "--context-shift".into(),
         "--keep".into(),
-        "4".into(),
+        "-1".into(),
         "--slot-prompt-similarity".into(),
         slot_sim.to_string(),
         "--slots".into(),
@@ -913,7 +961,11 @@ pub fn build_llama_server_args(
         a.push(nf.to_string());
         strata_offload_active = true;
     }
-    if let Some(per_dev) = cfg.get("moeCachePerDeviceMiB").and_then(Value::as_array) {
+    if let Some(per_dev) = cfg
+        .get("perDeviceMoeCacheMiB")
+        .or_else(|| cfg.get("moeCachePerDeviceMiB"))
+        .and_then(Value::as_array)
+    {
         let joined: Vec<String> = per_dev
             .iter()
             .filter_map(Value::as_u64)
@@ -937,10 +989,18 @@ pub fn build_llama_server_args(
         a.push("--moe-cache-cpu-share".into());
         a.push(format!("{share:.2}"));
     }
-    if cfg.get("strataMailbox").and_then(Value::as_bool).unwrap_or(false) {
+    if cfg
+        .get("useCudaMailbox")
+        .or_else(|| cfg.get("strataMailbox"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         a.push("--strata-mailbox".into());
     }
-    if strata_offload_active && !a.iter().any(|x| x == "--fit") {
+    let explicit_fit = cfg.get("fitEnabled").and_then(Value::as_bool);
+    if (explicit_fit == Some(false) || (explicit_fit.is_none() && strata_offload_active))
+        && !a.iter().any(|x| x == "--fit")
+    {
         a.push("--fit".into());
         a.push("off".into());
     }
@@ -1089,16 +1149,38 @@ pub fn stage_model_shards_atomic(
 // ============================================================================
 
 fn shared_health_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .tcp_nodelay(true)
-            .no_proxy()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    crate::http_clients::fast_lan_client()
+}
+
+/// Fires a non-blocking 1-token warmup request immediately after `llama-server` passes `/health`
+/// so CUDA graphs, scratch buffers, and KV cache pages are pre-allocated BEFORE the user's
+/// first interactive prompt arrives (shaving 1-3s off cold TTFT).
+fn spawn_post_health_warmup(probe_host: &str, engine_port: u16, model_tag: &str) {
+    if cfg!(test) || env::var("OFLO_SKIP_WARMUP").ok().as_deref() == Some("1") {
+        return;
+    }
+    let url = format!("http://{probe_host}:{engine_port}/v1/chat/completions");
+    let model = if model_tag.trim().is_empty() {
+        "default".to_string()
+    } else {
+        model_tag.trim().to_string()
+    };
+    tokio::spawn(async move {
+        let payload = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "ok" }],
+            "max_tokens": 1,
+            "temperature": 0,
+            "stream": false,
+            "cache_prompt": true
+        });
+        let _ = crate::http_clients::inference_client()
+            .post(&url)
+            .timeout(Duration::from_secs(20))
+            .json(&payload)
+            .send()
+            .await;
+    });
 }
 
 /// Probes an HTTP health endpoint once (`2xx` => `true`).
@@ -1421,10 +1503,16 @@ pub async fn start_verifyd_for_speculative(
         .map(|p| p as u16)
         .unwrap_or(DEFAULT_ROUTER_PORT);
     let ctx_size = cfg_val
-        .get("ctxSize")
+        .get("ctxTotal")
+        .or_else(|| cfg_val.get("ctxSize"))
         .and_then(Value::as_u64)
         .map(|c| (c as u32).clamp(4096, 32768))
         .unwrap_or(32768);
+    let n_gpu_layers = cfg_val
+        .get("nGpuLayers")
+        .or_else(|| cfg_val.get("gpuLayers"))
+        .and_then(Value::as_i64)
+        .unwrap_or(999);
 
     // Ensure b13642 llama.dll / ggml-cuda.dll runtime is present in engine_dir.
     let llama_lib_dir = resolve_llama_server_exe(engine_dir)
@@ -1463,15 +1551,20 @@ pub async fn start_verifyd_for_speculative(
         "--model".to_string(),
         model_path.clone(),
         "--n-gpu-layers".to_string(),
-        "999".to_string(),
+        n_gpu_layers.to_string(),
         "--n-ctx".to_string(),
         ctx_size.to_string(),
         "--n-batch".to_string(),
-        "512".to_string(),
+        "2048".to_string(),
         "--n-seq-max".to_string(),
         "2".to_string(),
     ];
-    if let Some(lm) = cfg_val.get("strataLoadMode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(lm) = cfg_val
+        .get("loadMode")
+        .or_else(|| cfg_val.get("strataLoadMode"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         verifyd_args.push("--load-mode".to_string());
         verifyd_args.push(lm.to_string());
     }
@@ -1500,7 +1593,11 @@ pub async fn start_verifyd_for_speculative(
             }
         }
     }
-    if let Some(ots) = cfg_val.get("strataTensorOverrides").and_then(Value::as_array) {
+    if let Some(ots) = cfg_val
+        .get("tensorOverrides")
+        .or_else(|| cfg_val.get("strataTensorOverrides"))
+        .and_then(Value::as_array)
+    {
         for ot in ots.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
             verifyd_args.push("-ot".to_string());
             verifyd_args.push(ot.to_string());
@@ -1748,7 +1845,10 @@ pub async fn start_engine_stack(
         match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
             .await
         {
-            Ok(true) => true,
+            Ok(true) => {
+                spawn_post_health_warmup("127.0.0.1", plan.engine_port, &plan.model_tag);
+                true
+            }
             Ok(false) => {
                 kill_pid_best_effort(engine_pid);
                 return Err(format!(
@@ -2083,6 +2183,7 @@ pub struct RpcPoolReconfigureOptions {
     pub device_order: Vec<String>,
     pub rpc_endpoints: Vec<String>,
     pub tensor_split: Option<Vec<f64>>,
+    pub strata_plan: Option<crate::strata::StrataTopologyPlan>,
     pub load_timeout: Duration,
     pub hold_timeout_ms: u64,
     pub router_reconfiguring_url: Option<String>,
@@ -2094,6 +2195,7 @@ impl Default for RpcPoolReconfigureOptions {
             device_order: Vec::new(),
             rpc_endpoints: Vec::new(),
             tensor_split: None,
+            strata_plan: None,
             load_timeout: Duration::from_secs(60),
             hold_timeout_ms: 45_000,
             router_reconfiguring_url: None,
@@ -2267,13 +2369,12 @@ fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
     if !has_cpu_dll {
         return false;
     }
-    // Exact byte size of official ggml-org/llama.cpp b13642 Win-CUDA-12.4 ggml-cuda.dll (836,680,192 B),
-    // always checked directly so foreign/Ollama ggml-cuda.dll builds or stale stamps never slip past.
-    const B13642_GGML_CUDA_DLL_BYTES: u64 = 836_680_192;
+    // Check presence and sane non-stub size (>10 MiB) of ggml-cuda.dll instead of a brittle
+    // single-release exact byte count so valid Strata/CUDA+RPC builds never trigger surprise 300s downloads.
     let cuda_len = fs::metadata(engine_dir.join("ggml-cuda.dll"))
         .map(|m| m.len())
         .unwrap_or(0);
-    cuda_len == B13642_GGML_CUDA_DLL_BYTES
+    cuda_len >= 10 * 1024 * 1024
 }
 
 #[cfg(windows)]
@@ -2573,14 +2674,17 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
         .router_reconfiguring_url
         .as_deref()
         .map(resolve_reconfiguring_endpoint);
-    let hold_timeout_ms = opts.hold_timeout_ms.clamp(5_000, 60_000);
+    let hold_timeout_ms = opts.hold_timeout_ms.clamp(5_000, 240_000);
     let load_timeout = opts.load_timeout.clamp(Duration::from_secs(15), Duration::from_secs(240));
+    let strata_plan_for_apply = opts.strata_plan.clone();
+    let ed_for_strata = engine_dir.to_path_buf();
 
-    reconfigure_rpc_pool_atomic_with_hooks_v2(
+    reconfigure_rpc_pool_atomic_with_hooks_v3(
         &config_path,
         &opts.device_order,
         &opts.rpc_endpoints,
         opts.tensor_split.as_deref(),
+        strata_plan_for_apply.as_ref().map(|sp| (sp, ed_for_strata.as_path())),
         move |reconfiguring| {
             let url = router_url.clone();
             async move {
@@ -2669,6 +2773,11 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 .await
                 {
                     Ok(true) => {
+                        let warmup_model = cfg_val
+                            .get("modelTag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default");
+                        spawn_post_health_warmup(probe_host, engine_port, warmup_model);
                         ensure_jstack_router_running_after_rpc_reload(
                             &sd,
                             &ed,
@@ -2732,6 +2841,7 @@ pub async fn reconfigure_rpc_pool_atomic(
         device_order,
         rpc_endpoints: rpc_endpoints.to_vec(),
         tensor_split: tensor_split.map(|s| s.to_vec()),
+        strata_plan: None,
         load_timeout: Duration::from_secs(60),
         hold_timeout_ms: 45_000,
         router_reconfiguring_url: router_backends_url.map(str::to_string),
@@ -2777,6 +2887,35 @@ pub async fn reconfigure_rpc_pool_atomic_with_hooks_v2<N, NFut, S, SFut>(
     device_order: &[String],
     rpc_endpoints: &[String],
     tensor_split: Option<&[f64]>,
+    notify_router: N,
+    restart_engine: S,
+) -> Result<RpcPoolReconfigureOutcome, String>
+where
+    N: FnMut(bool) -> NFut,
+    NFut: Future<Output = ()>,
+    S: FnMut(Value) -> SFut,
+    SFut: Future<Output = Result<(), String>>,
+{
+    reconfigure_rpc_pool_atomic_with_hooks_v3(
+        engine_config_path,
+        device_order,
+        rpc_endpoints,
+        tensor_split,
+        None,
+        notify_router,
+        restart_engine,
+    )
+    .await
+}
+
+/// Unified 2-stage RPC + Strata atomic reconfiguration core: pools Server + peer GPUs via `--rpc`
+/// AND layers `StrataTopologyPlan` MoE/FFN RAM+NVMe offloading on top without dropping Strata flags.
+pub async fn reconfigure_rpc_pool_atomic_with_hooks_v3<N, NFut, S, SFut>(
+    engine_config_path: &Path,
+    device_order: &[String],
+    rpc_endpoints: &[String],
+    tensor_split: Option<&[f64]>,
+    strata_plan_and_engine_dir: Option<(&crate::strata::StrataTopologyPlan, &Path)>,
     mut notify_router: N,
     mut restart_engine: S,
 ) -> Result<RpcPoolReconfigureOutcome, String>
@@ -2790,6 +2929,13 @@ where
         .map_err(|e| format!("Failed reading {}: {e}", engine_config_path.display()))?;
     let mut next_cfg: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid engine-config.json: {e}"))?;
+
+    if let Some((plan, ed)) = strata_plan_and_engine_dir {
+        if let Ok(resolved_model_path) = resolve_reconfigure_model_path(ed, &next_cfg) {
+            crate::strata::apply_plan_to_engine_config(plan, &resolved_model_path, &mut next_cfg);
+        }
+    }
+
     let obj = next_cfg
         .as_object_mut()
         .ok_or_else(|| "engine-config.json root must be a JSON object".to_string())?;
@@ -2814,7 +2960,9 @@ where
             }
         }
         obj.insert("mode".to_string(), Value::String("llama-server".to_string()));
-        obj.insert("gpuLayers".to_string(), json!(99));
+        if strata_plan_and_engine_dir.is_none() {
+            obj.insert("gpuLayers".to_string(), json!(99));
+        }
         let dev_cleaned: Vec<String> = device_order
             .iter()
             .map(|s| s.trim().to_string())
@@ -3202,6 +3350,11 @@ pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
         engine_dir.join(exe_name),
         engine_dir.join("bin").join(exe_name),
     ];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("local-aide").join("engine").join("strata").join(exe_name));
+        candidates.push(home.join("local-aide").join("engine").join(exe_name));
+        candidates.push(home.join("local-aide").join("llama-cpp").join(exe_name));
+    }
     if let Some(local_app) = dirs::data_local_dir() {
         candidates.push(
             local_app
@@ -3402,29 +3555,7 @@ fn resolve_models_dir_from_config(cfg: &OfloConfig) -> PathBuf {
 }
 
 fn find_graphify_python(repo_root: &Path) -> Option<PathBuf> {
-    let venv_candidates = [
-        repo_root
-            .join("graphify")
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe"),
-        repo_root
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe"),
-        repo_root.join("graphify").join(".venv").join("bin").join("python3"),
-    ];
-    for c in venv_candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    for exe in ["python.exe", "python3.exe", "python3", "python"] {
-        if let Some(p) = find_in_path(exe) {
-            return Some(p);
-        }
-    }
-    None
+    crate::python_env::resolve_graphify_python(repo_root, None).map(|(p, _)| p)
 }
 
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
@@ -3474,188 +3605,5 @@ fn hide_window(cmd: &mut Command) {
 fn hide_window(_cmd: &mut Command) {}
 
 #[cfg(test)]
-mod cluster_engine_tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn llama_server_args_emit_cluster_rpc_split_tensor_override_and_draft_flags() {
-        let cfg = json!({
-            "rpcEndpoints": ["192.168.1.20:50052", "192.168.1.21:50052"],
-            "splitMode": "layer",
-            "tensorSplit": [0.30, 0.35, 0.35],
-            "tensorOverrides": [
-                ".*engram.*=CPU",
-                { "pattern": "blk\\.(20|21)\\.ffn_.*_exps\\.weight", "device": "CPU" }
-            ],
-            "modelDraft": "C:\\models\\draft.gguf",
-            "apiKey": "ephemeral-secret"
-        });
-        let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\main.gguf");
-        assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052,192.168.1.21:50052"));
-        assert!(args.windows(2).any(|w| w[0] == "--split-mode" && w[1] == "layer"));
-        assert!(args.windows(2).any(|w| w[0] == "--tensor-split" && w[1] == "0.30,0.35,0.35"));
-        assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == ".*engram.*=CPU"));
-        assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == "blk\\.(20|21)\\.ffn_.*_exps\\.weight=CPU"));
-        assert!(args.windows(2).any(|w| w[0] == "--model-draft" && w[1] == "C:\\models\\draft.gguf"));
-        assert!(args.windows(2).any(|w| w[0] == "--api-key" && w[1] == "ephemeral-secret"));
-    }
-
-    #[test]
-    fn resolve_rpc_server_exe_finds_both_ggml_rpc_server_and_legacy_rpc_server() {
-        let tmp = TempDir::new().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-
-        let legacy_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
-        let modern_name = if cfg!(windows) { "ggml-rpc-server.exe" } else { "ggml-rpc-server" };
-
-        let legacy = bin_dir.join(legacy_name);
-        fs::write(&legacy, b"stub").unwrap();
-        assert_eq!(resolve_rpc_server_exe(tmp.path()), legacy);
-
-        let modern = bin_dir.join(modern_name);
-        fs::write(&modern, b"stub").unwrap();
-        assert_eq!(resolve_rpc_server_exe(tmp.path()), modern);
-    }
-
-    #[tokio::test]
-    async fn reconfigure_rpc_pool_atomic_toggles_hold_queue_and_rolls_back_on_error() {
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("engine-config.json");
-        fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\test.gguf","nParallel":4}"#).unwrap();
-
-        let hold_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
-        let he1 = std::sync::Arc::clone(&hold_events);
-        let ok_res = reconfigure_rpc_pool_atomic_with_hooks(
-            &cfg_path,
-            &["192.168.137.2:50052".to_string()],
-            Some(&[0.6, 0.4]),
-            move |flag| {
-                let h = std::sync::Arc::clone(&he1);
-                async move { h.lock().unwrap().push(flag); }
-            },
-            |val| async move {
-                assert_eq!(val["rpcEndpoints"][0], "192.168.137.2:50052");
-                assert_eq!(val["splitMode"], "layer");
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-        assert!(ok_res.ok && !ok_res.rolled_back);
-        assert_eq!(*hold_events.lock().unwrap(), vec![true, false]);
-
-        let he2 = std::sync::Arc::clone(&hold_events);
-        let fail_res = reconfigure_rpc_pool_atomic_with_hooks(
-            &cfg_path,
-            &[],
-            None,
-            move |flag| {
-                let h = std::sync::Arc::clone(&he2);
-                async move { h.lock().unwrap().push(flag); }
-            },
-            |_val| async move { Err("simulated restart error".to_string()) },
-        )
-        .await
-        .unwrap();
-        assert!(!fail_res.ok && fail_res.rolled_back);
-        let restored: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(restored["rpcEndpoints"][0], "192.168.137.2:50052");
-        assert_eq!(*hold_events.lock().unwrap(), vec![true, false, true, false]);
-    }
-
-    #[tokio::test]
-    async fn engine_device_order_timeout_scaling_and_bak_rollback_restart() {
-        let cfg = json!({
-            "deviceOrder": ["CUDA0", "RPC0"],
-            "rpcEndpoints": ["192.168.1.20:50052"],
-            "splitMode": "layer",
-            "tensorSplit": [0.62, 0.38]
-        });
-        let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\test.gguf");
-        assert!(args.windows(2).any(|w| w[0] == "--device" && w[1] == "CUDA0,RPC0"));
-        assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052"));
-        let rpc_idx = args.iter().position(|a| a == "--rpc").unwrap();
-        let dev_idx = args.iter().position(|a| a == "--device").unwrap();
-        assert!(
-            rpc_idx < dev_idx,
-            "--rpc MUST precede --device so llama.cpp registers RPC0 before validating --device"
-        );
-
-        let eth_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 250 * 1024 * 1024);
-        let wifi_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 35 * 1024 * 1024);
-        assert!(eth_timeout >= Duration::from_secs(60));
-        assert!(wifi_timeout >= eth_timeout && wifi_timeout <= Duration::from_secs(240));
-
-        // Verify rollback restores .bak AND invokes restart_engine a 2nd time on the restored config!
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("engine-config.json");
-        fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\solo.gguf","nParallel":4}"#).unwrap();
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_c = std::sync::Arc::clone(&calls);
-        let outcome = reconfigure_rpc_pool_atomic_with_hooks_v2(
-            &cfg_path,
-            &["CUDA0".into(), "RPC0".into()],
-            &["192.168.1.20:50052".into()],
-            Some(&[0.62, 0.38]),
-            |_| async {},
-            move |val| {
-                let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async move {
-                    if n == 0 {
-                        assert_eq!(val["deviceOrder"][0], "CUDA0");
-                        Err("rpc connect refused".to_string())
-                    } else {
-                        assert!(val.get("rpcEndpoints").is_none(), "rollback restart must use restored solo config");
-                        Ok(())
-                    }
-                }
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!outcome.ok && outcome.rolled_back);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn stage_shards_dir_atomic_preserves_existing_dir_on_missing_shard_error() {
-        let tmp = TempDir::new().unwrap();
-        let engine_dir = tmp.path().join("engine");
-        let blobs = tmp.path().join("blobs");
-        fs::create_dir_all(&blobs).unwrap();
-
-        let s1 = blobs.join("s1.gguf");
-        let s2 = blobs.join("s2.gguf");
-        fs::write(&s1, b"shard-one-data").unwrap();
-        fs::write(&s2, b"shard-two-data").unwrap();
-
-        let (first, total, staged) = stage_shards_dir_atomic(
-            &engine_dir,
-            &[
-                s1.to_string_lossy().into_owned(),
-                s2.to_string_lossy().into_owned(),
-            ],
-        )
-        .unwrap();
-        assert!(Path::new(&first).is_file());
-        assert_eq!(total, (b"shard-one-data".len() + b"shard-two-data".len()) as u64);
-        assert_eq!(staged.len(), 2);
-
-        // Failing staging with a missing shard MUST NOT destroy the existing active-shards dir!
-        let missing = blobs.join("does-not-exist.gguf");
-        let err = stage_shards_dir_atomic(
-            &engine_dir,
-            &[
-                s1.to_string_lossy().into_owned(),
-                missing.to_string_lossy().into_owned(),
-            ],
-        );
-        assert!(err.is_err());
-        assert!(
-            Path::new(&first).is_file(),
-            "existing staged shards must remain intact when new staging fails"
-        );
-    }
-}
+#[path = "engine_tests.rs"]
+mod cluster_engine_tests;

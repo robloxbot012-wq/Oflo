@@ -186,18 +186,14 @@ fn classify_dir_item(
 }
 
 fn find_graphify_python(env_paths: &EnvPathOverrides, repo_root: &Path) -> Option<(PathBuf, bool)> {
-    let venv_candidates = [
-        repo_root.join("graphify").join(".venv").join("Scripts").join("python.exe"),
-        repo_root.join(".venv").join("Scripts").join("python.exe"),
-    ];
-    for c in venv_candidates {
-        if c.is_file() {
-            return Some((c, true));
-        }
+    if let Some((path, is_venv)) = crate::python_env::resolve_graphify_python(repo_root, None) {
+        return Some((path, is_venv));
     }
     for exe in ["python.exe", "python3.exe", "py.exe"] {
         if let Some(found) = env_paths.find_executable(exe) {
-            return Some((found, false));
+            if !crate::python_env::is_windows_store_python_stub(&found) {
+                return Some((found, false));
+            }
         }
     }
     None

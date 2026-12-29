@@ -62,7 +62,7 @@ impl Default for CliArgs {
             model_path: None,
             n_gpu_layers: -1,
             n_ctx: 4096,
-            n_batch: 512,
+            n_batch: 2048,
             n_seq_max: 4,
             rpc_endpoints: Vec::new(),
             device_order: Vec::new(),

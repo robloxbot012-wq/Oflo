@@ -106,43 +106,136 @@ pub fn classify_wire_link_class(ip: IpAddr, adapter_link_class: LinkClass) -> Wi
     }
 }
 
-/// Resolves the set of private bind IPs for `:11438` when binding LAN + loopback:
-/// returns ALL trusted wired Ethernet + Wi-Fi LAN IPv4 addresses (strictly excluding Tailscale
-/// `100.64.0.0/10`, CGNAT, and public IPs) plus `127.0.0.1`.
+/// Unified strict per-mode transport policy shared across NIC binding, discovery, pairing,
+/// routing, and Strata RPC peer selection.
+///
+/// - `EthernetDirect` / `EthernetSwitch`: strictly physical wired Ethernet ONLY (accepts BOTH
+///   direct-cable `169.254/16` + `192.168.137/24` AND router/switch RFC1918 wired; blocks Wi-Fi).
+/// - `WifiLan`: strictly Wi-Fi ONLY (blocks wired Ethernet and wired link-local).
+/// - `MixedLan` / `Auto`: BOTH physical wired Ethernet (incl. `169.254/16`) AND Wi-Fi simultaneously
+///   (wired ranked first, Wi-Fi failover).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportFilter {
+    pub mode: ClusterTransportMode,
+}
+
+impl TransportFilter {
+    pub const fn new(mode: ClusterTransportMode) -> Self {
+        Self { mode }
+    }
+
+    pub const fn allows_wired_ethernet(self) -> bool {
+        !matches!(self.mode, ClusterTransportMode::WifiLan)
+    }
+
+    pub const fn allows_wifi(self) -> bool {
+        matches!(
+            self.mode,
+            ClusterTransportMode::Auto
+                | ClusterTransportMode::MixedLan
+                | ClusterTransportMode::WifiLan
+        )
+    }
+
+    pub fn allows_wired_link_local(self) -> bool {
+        self.mode.allows_wired_link_local()
+    }
+
+    pub fn accepts_interface(self, link_class: LinkClass, is_link_local: bool) -> bool {
+        match link_class {
+            LinkClass::WiredEthernet => {
+                self.allows_wired_ethernet()
+                    && (!is_link_local || self.allows_wired_link_local())
+            }
+            LinkClass::Wifi => self.allows_wifi() && !is_link_local,
+            LinkClass::Loopback | LinkClass::Unknown => false,
+        }
+    }
+
+    pub fn accepts_wire_link_class(self, wlc: WireLinkClass) -> bool {
+        match wlc {
+            WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch => {
+                self.allows_wired_ethernet()
+            }
+            WireLinkClass::LanWifi => self.allows_wifi(),
+        }
+    }
+}
+
+/// Returns true when an adapter/IP belongs to a virtual bridge (Hyper-V/WSL/Docker/VMware/VirtualBox),
+/// Bluetooth PAN, VPN/Tailscale tunnel, loopback, multicast, or non-private IP range.
+pub fn is_virtual_or_vpn_adapter(adapter_name: &str, description: &str, ip: IpAddr) -> bool {
+    let norm_ip = normalize_ip(ip);
+    if is_loopback(norm_ip) || is_tailscale_cgnat(norm_ip) {
+        return true;
+    }
+    if let IpAddr::V4(v4) = norm_ip {
+        let b = v4.octets();
+        if (b[0] == 172 && b[1] == 17) || v4.is_multicast() || v4.is_unspecified() || v4.is_broadcast() {
+            return true;
+        }
+    }
+    if !is_rfc1918_lan(norm_ip) && !is_rfc3927_link_local(norm_ip) {
+        return true;
+    }
+
+    let combined = format!("{adapter_name} {description}").to_ascii_lowercase();
+    for needle in [
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "docker",
+        "virtualbox",
+        "vmware",
+        "tailscale",
+        "wireguard",
+        "zerotier",
+        "openvpn",
+        "wintun",
+        "nordlynx",
+        "tap-windows",
+        "cloudflare warp",
+        "mullvad",
+        "anyconnect",
+        "vpn",
+        "hamachi",
+        "radmin",
+        "bluetooth",
+        "npcap",
+        "loopback",
+    ] {
+        if combined.contains(needle) {
+            return true;
+        }
+    }
+    let name_lower = adapter_name.trim().to_ascii_lowercase();
+    for prefix in [
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "tailscale",
+        "wg",
+        "zt",
+        "tun",
+        "tap",
+        "utun",
+    ] {
+        if name_lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the set of private bind IPs for `:11438` strictly respecting `ClusterTransportMode`
+/// (excluding Tailscale `100.64.0.0/10`, CGNAT, virtual adapters, and public IPs) plus `127.0.0.1`.
 pub fn resolve_cluster_bind_ips(
     mode: ClusterTransportMode,
     preferred_nic_name: Option<&str>,
 ) -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    // Always enumerate with Auto so dual-homed PCs bind BOTH wired Ethernet (incl. 169.254/16)
-    // and Router/Wi-Fi LAN NICs; ordering still honors `mode` & `preferred_nic_name`.
-    let ifaces = get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name);
-    let mut ordered = ifaces;
-    if mode == ClusterTransportMode::WifiLan {
-        ordered.sort_by(|a, b| {
-            let a_wifi = a.iface.link_class == LinkClass::Wifi && !a.is_link_local;
-            let b_wifi = b.iface.link_class == LinkClass::Wifi && !b.is_link_local;
-            b_wifi
-                .cmp(&a_wifi)
-                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
-                .then_with(|| a.iface.address.cmp(&b.iface.address))
-        });
-    } else {
-        // Always prioritize fastest wired Ethernet (Direct Ethernet > Switch Ethernet > Wi-Fi)
-        // in Auto, EthernetDirect, EthernetSwitch, and MixedLan modes.
-        ordered.sort_by(|a, b| {
-            let a_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(a.iface.address), a.iface.link_class);
-            let b_direct = is_physical_wired_direct_ethernet_ip(IpAddr::V4(b.iface.address), b.iface.link_class);
-            b.iface
-                .link_class
-                .priority_rank()
-                .cmp(&a.iface.link_class.priority_rank())
-                .then_with(|| b_direct.cmp(&a_direct))
-                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
-                .then_with(|| a.is_link_local.cmp(&b.is_link_local))
-                .then_with(|| a.iface.address.cmp(&b.iface.address))
-        });
-    }
+    let ordered = get_local_cluster_interfaces(mode, preferred_nic_name);
     for cand in ordered {
         let ip = IpAddr::V4(cand.iface.address);
         if is_trusted_cluster_lan_ip(ip, cand.iface.link_class)
@@ -430,13 +523,23 @@ pub fn classify_adapter_link_class(
         || combined.contains("hyper-v")
         || combined.contains("vethernet")
         || combined.contains("wsl")
+        || combined.contains("docker")
+        || combined.contains("npcap")
         || combined.contains("virtualbox")
         || combined.contains("vmware");
     if is_virtual_non_physical {
-        return (LinkClass::Unknown, false);
+        return (LinkClass::Unknown, true);
     }
 
-    if if_type == IANA_ETHERNET_CSMACD {
+    if if_type == IANA_ETHERNET_CSMACD
+        || combined.contains("ethernet")
+        || combined.contains("gbe")
+        || combined.contains("thunderbolt")
+        || combined.contains("usb gigabit")
+        || combined.contains("usb 2.5g")
+        || combined.contains("rtl815")
+        || combined.contains("ax88179")
+    {
         return (LinkClass::WiredEthernet, false);
     }
 
@@ -505,6 +608,7 @@ pub fn select_ethernet_first_interface(
     mode: ClusterTransportMode,
     remote_ip: Option<IpAddr>,
 ) -> Option<LocalLanInterface> {
+    let filter = TransportFilter::new(mode);
     let mut candidates: Vec<LocalLanInterface> = ifaces
         .iter()
         .copied()
@@ -514,17 +618,7 @@ pub fn select_ethernet_first_interface(
                 return false;
             }
             let is_ll = is_rfc3927_link_local(ip);
-            match mode {
-                ClusterTransportMode::EthernetDirect => i.link_class == LinkClass::WiredEthernet,
-                ClusterTransportMode::EthernetSwitch => {
-                    i.link_class == LinkClass::WiredEthernet && !is_ll
-                }
-                ClusterTransportMode::WifiLan => i.link_class == LinkClass::Wifi && !is_ll,
-                ClusterTransportMode::MixedLan => !is_ll,
-                ClusterTransportMode::Auto => {
-                    !is_ll || i.link_class == LinkClass::WiredEthernet
-                }
-            }
+            filter.accepts_interface(i.link_class, is_ll)
         })
         .collect();
 
@@ -802,56 +896,69 @@ fn enumerate_linux_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanI
     results
 }
 
+static NIC_SNAPSHOT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<ClusterLanInterface>)>>,
+> = std::sync::OnceLock::new();
+
+const NIC_SNAPSHOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Invalidates the shared 3-second OS NIC snapshot cache (invoked on hot-plug or network refresh).
+pub fn invalidate_interface_cache() {
+    if let Some(lock) = NIC_SNAPSHOT_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn enumerate_all_physical_cluster_interfaces_cached() -> Vec<ClusterLanInterface> {
+    let lock = NIC_SNAPSHOT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < NIC_SNAPSHOT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let raw = enumerate_windows_interfaces(true);
+    #[cfg(target_os = "linux")]
+    let raw = enumerate_linux_interfaces(true);
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    let raw: Vec<ClusterLanInterface> = Vec::new();
+
+    let filtered: Vec<ClusterLanInterface> = raw
+        .into_iter()
+        .filter(|c| !is_virtual_or_vpn_adapter(&c.adapter_name, &c.description, IpAddr::V4(c.iface.address)))
+        .collect();
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), filtered.clone()));
+    }
+    filtered
+}
+
 /// Enumerates active local RFC1918 IPv4 network interfaces (skipping Loopback, Tunnel, Tailscale,
 /// WireGuard, and ZeroTier adapters) sorted Ethernet-first, together with `link_class` and
 /// `link_speed_mbps`.
 pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
-    #[cfg(windows)]
-    {
-        enumerate_windows_interfaces(false)
-            .into_iter()
-            .map(|c| c.iface)
-            .collect()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        enumerate_linux_interfaces(false)
-            .into_iter()
-            .map(|c| c.iface)
-            .collect()
-    }
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    {
-        Vec::new()
-    }
+    enumerate_all_physical_cluster_interfaces_cached()
+        .into_iter()
+        .filter(|c| !c.is_link_local)
+        .map(|c| c.iface)
+        .collect()
 }
 
-/// Enumerates cluster-eligible local interfaces respecting `ClusterTransportMode` (including
-/// physical wired-NIC RFC 3927 `169.254.0.0/16` in `Auto` and `EthernetDirect` modes) and
+/// Enumerates cluster-eligible local interfaces strictly respecting `TransportFilter(mode)` and
 /// optional preferred NIC name pinning.
 pub fn get_local_cluster_interfaces(
     mode: ClusterTransportMode,
     preferred_nic: Option<&str>,
 ) -> Vec<ClusterLanInterface> {
-    let include_ll = mode.allows_wired_link_local();
-    #[cfg(windows)]
-    let mut list = enumerate_windows_interfaces(include_ll);
-    #[cfg(target_os = "linux")]
-    let mut list = enumerate_linux_interfaces(include_ll);
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    let mut list: Vec<ClusterLanInterface> = Vec::new();
-
-    list.retain(|c| match mode {
-        ClusterTransportMode::EthernetDirect => c.iface.link_class == LinkClass::WiredEthernet,
-        ClusterTransportMode::EthernetSwitch => {
-            c.iface.link_class == LinkClass::WiredEthernet && !c.is_link_local
-        }
-        ClusterTransportMode::WifiLan => c.iface.link_class == LinkClass::Wifi && !c.is_link_local,
-        ClusterTransportMode::MixedLan => !c.is_link_local,
-        ClusterTransportMode::Auto => {
-            !c.is_link_local || c.iface.link_class == LinkClass::WiredEthernet
-        }
-    });
+    let filter = TransportFilter::new(mode);
+    let mut list = enumerate_all_physical_cluster_interfaces_cached();
+    list.retain(|c| filter.accepts_interface(c.iface.link_class, c.is_link_local));
 
     // Always sort interfaces fastest-wired-first (`DirectEthernet > WiredEthernet > Wifi`,
     // highest link speed first) in Auto, MixedLan, EthernetDirect, and EthernetSwitch modes.
@@ -1047,14 +1154,39 @@ mod tests {
                 .expect("direct pick");
         assert_eq!(direct_pick.address, Ipv4Addr::new(169, 254, 42, 2));
 
-        // EthernetSwitch rejects link-local and Wi-Fi
+        // EthernetSwitch allows physical wired (both switch RFC1918 and direct-cable 169.254/16) and rejects Wi-Fi
         let switch_only = [wifi, direct_ll];
-        assert!(select_ethernet_first_interface(
+        let switch_pick = select_ethernet_first_interface(
             &switch_only,
             ClusterTransportMode::EthernetSwitch,
+            None,
+        )
+        .expect("switch mode accepts wired link-local");
+        assert_eq!(switch_pick.address, Ipv4Addr::new(169, 254, 42, 2));
+
+        // WifiLan strictly selects Wi-Fi and rejects wired Ethernet and 169.254/16
+        let wifi_pick = select_ethernet_first_interface(
+            &all,
+            ClusterTransportMode::WifiLan,
+            None,
+        )
+        .expect("wifi pick");
+        assert_eq!(wifi_pick.address, Ipv4Addr::new(192, 168, 1, 50));
+        assert!(select_ethernet_first_interface(
+            &[wired_1g, direct_ll],
+            ClusterTransportMode::WifiLan,
             None
         )
         .is_none());
+
+        // MixedLan accepts BOTH wired (incl. 169.254/16) and Wi-Fi, prioritizing wired
+        let mixed_pick = select_ethernet_first_interface(
+            &switch_only,
+            ClusterTransportMode::MixedLan,
+            None,
+        )
+        .expect("mixed pick");
+        assert_eq!(mixed_pick.address, Ipv4Addr::new(169, 254, 42, 2));
 
         // Remote subnet affinity still chooses wired over Wi-Fi on 192.168.1.x
         let peer_pick = select_ethernet_first_interface(

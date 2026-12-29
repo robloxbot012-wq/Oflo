@@ -13,11 +13,11 @@ use chrono::Utc;
 use rand::RngCore;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Single authoritative configuration store for Oflo (`oflo-config.json` + DPAPI `oflo-secrets.bin`).
 ///
@@ -30,14 +30,68 @@ use std::sync::Mutex;
 /// - **Bug 2 fix (`resolve_engine_target_mode`):** Explicitly returns `EngineTargetMode::ClientUnpaired`
 ///   when `role == Client && lan_host.is_none()`.
 /// - Client-safe remote merge (`merge_remote_host_config`) preserving Client-local settings.
-type SecretsCacheEntry = (Option<(std::time::SystemTime, u64)>, OfloSecrets);
+type SecretsCacheEntry = (Option<(SystemTime, u64)>, OfloSecrets);
+type ConfigMemCacheEntry = (Option<(SystemTime, u64)>, Arc<OfloConfig>);
+
+struct CrossProcessLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for CrossProcessLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = write!(f, "{}", std::process::id());
+                return Some(CrossProcessLockGuard {
+                    lock_path: lock_path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if SystemTime::now()
+                            .duration_since(modified)
+                            .unwrap_or_default()
+                            > Duration::from_secs(10)
+                        {
+                            let _ = fs::remove_file(lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
 
 pub struct OfloConfigStore {
     gate: Mutex<()>,
     config_cache: CachedJsonFile<OfloConfig>,
+    config_mem_cache: Mutex<Option<ConfigMemCacheEntry>>,
     secrets_cache: Mutex<Option<SecretsCacheEntry>>,
     state_dir: PathBuf,
     config_path: PathBuf,
+    config_lock_path: PathBuf,
     secrets_path: PathBuf,
     repo_root_override: Option<PathBuf>,
 }
@@ -46,13 +100,16 @@ impl OfloConfigStore {
     pub fn new(state_dir: impl Into<PathBuf>, repo_root_override: Option<PathBuf>) -> Self {
         let state_dir = state_dir.into();
         let config_path = state_dir.join("oflo-config.json");
+        let config_lock_path = state_dir.join("oflo-config.json.lock");
         let secrets_path = state_dir.join("oflo-secrets.bin");
         Self {
             gate: Mutex::new(()),
             config_cache: CachedJsonFile::new(&config_path),
+            config_mem_cache: Mutex::new(None),
             secrets_cache: Mutex::new(None),
             state_dir,
             config_path,
+            config_lock_path,
             secrets_path,
             repo_root_override,
         }
@@ -168,9 +225,45 @@ impl OfloConfigStore {
         self.resolve_repo_root().join("local-aide").join("engine")
     }
 
-    pub fn load(&self) -> OfloConfig {
+    fn config_file_sig(&self) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(&self.config_path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    pub fn load_arc(&self) -> Arc<OfloConfig> {
+        let sig = self.config_file_sig();
+        if sig.is_some() {
+            if let Ok(cache) = self.config_mem_cache.lock() {
+                if let Some((ref cached_sig, ref cached_cfg)) = *cache {
+                    if *cached_sig == sig {
+                        return Arc::clone(cached_cfg);
+                    }
+                }
+            }
+        }
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        self.load_unlocked().unwrap_or_else(|| self.bootstrap_default_config())
+        let sig_locked = self.config_file_sig();
+        if sig_locked.is_some() {
+            if let Ok(cache) = self.config_mem_cache.lock() {
+                if let Some((ref cached_sig, ref cached_cfg)) = *cache {
+                    if *cached_sig == sig_locked {
+                        return Arc::clone(cached_cfg);
+                    }
+                }
+            }
+        }
+        let loaded = self
+            .load_unlocked()
+            .unwrap_or_else(|| self.bootstrap_default_config());
+        let arc = Arc::new(loaded);
+        if let Ok(mut cache) = self.config_mem_cache.lock() {
+            *cache = Some((self.config_file_sig(), Arc::clone(&arc)));
+        }
+        arc
+    }
+
+    pub fn load(&self) -> OfloConfig {
+        (*self.load_arc()).clone()
     }
 
     fn load_unlocked(&self) -> Option<OfloConfig> {
@@ -201,7 +294,8 @@ impl OfloConfigStore {
         }
     }
 
-    /// Saves `config` atomically, bumping `config_version` ONLY if canonical semantic content changed
+    /// Saves `config` atomically under both an in-process mutex and a cross-process lockfile
+    /// (`oflo-config.json.lock`), bumping `config_version` ONLY if canonical semantic content changed
     /// (excluding `configVersion`, `updatedUtc`, and `evaluatedUtc`).
     pub fn save(
         &self,
@@ -209,6 +303,7 @@ impl OfloConfigStore {
         project_compat_files: bool,
     ) -> io::Result<ConfigSaveResult> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _xproc = acquire_cross_process_lock(&self.config_lock_path);
         let prev = self.load_unlocked();
         let mut candidate = Self::sanitize(config, prev.as_ref());
         candidate.schema_version = 2;
@@ -217,6 +312,9 @@ impl OfloConfigStore {
             let prev_hash = compute_semantic_hash(prev_cfg);
             let next_hash = compute_semantic_hash(&candidate);
             if prev_hash == next_hash {
+                if let Ok(mut cache) = self.config_mem_cache.lock() {
+                    *cache = Some((self.config_file_sig(), Arc::new(prev_cfg.clone())));
+                }
                 return Ok(ConfigSaveResult {
                     config: prev_cfg.clone(),
                     changed: false,
@@ -231,6 +329,9 @@ impl OfloConfigStore {
 
         fs::create_dir_all(&self.state_dir)?;
         self.config_cache.save_with_backup(&candidate)?;
+        if let Ok(mut cache) = self.config_mem_cache.lock() {
+            *cache = Some((self.config_file_sig(), Arc::new(candidate.clone())));
+        }
 
         if project_compat_files {
             self.project_compatibility_files_unlocked(&candidate);
@@ -448,21 +549,57 @@ impl OfloConfigStore {
         }
 
         // 5. Project engine-config.json on Standalone, Host, or Cluster Server only (never Client or Cluster Host)
+        let repo_is_git = repo_root.join(".git").exists();
         if !uses_remote_engine {
             let models_dir = self.resolve_default_ollama_models_dir(Some(cfg));
             let blobs_dir = models_dir.join("blobs");
-            for eng_path in dedup_paths([
-                self.resolve_engine_dir().join("engine-config.json"),
-                repo_root
-                    .join("local-aide")
-                    .join("engine")
-                    .join("engine-config.json"),
-            ]) {
+            let live_eng_path = self.resolve_engine_dir().join("engine-config.json");
+            let repo_eng_path = repo_root
+                .join("local-aide")
+                .join("engine")
+                .join("engine-config.json");
+            let mut eng_candidates = vec![live_eng_path.clone()];
+            if !repo_is_git || !live_eng_path.is_file() {
+                eng_candidates.push(repo_eng_path);
+            }
+            for eng_path in dedup_paths(eng_candidates) {
                 if !eng_path.is_file() {
                     continue;
                 }
                 let mut obj = read_json_object_or_new(&eng_path);
                 if !cfg.active_model.tag.trim().is_empty() {
+                    let prev_tag = obj
+                        .get("modelTag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let prev_digest = obj
+                        .get("modelDigest")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let model_changed = (!prev_tag.is_empty()
+                        && !prev_tag.eq_ignore_ascii_case(cfg.active_model.tag.trim()))
+                        || (!prev_digest.is_empty()
+                            && !cfg.active_model.digest.trim().is_empty()
+                            && !prev_digest.eq_ignore_ascii_case(cfg.active_model.digest.trim()));
+                    if model_changed {
+                        for stale_key in [
+                            "loraPath",
+                            "tensorOverrides",
+                            "strataTensorOverrides",
+                            "allCpuMoe",
+                            "nCpuMoe",
+                            "nCpuFfn",
+                            "moeCacheMiB",
+                            "perDeviceMoeCacheMiB",
+                            "moeCachePerDeviceMiB",
+                        ] {
+                            obj.remove(stale_key);
+                        }
+                    }
                     obj.insert(
                         "modelTag".to_string(),
                         Value::String(cfg.active_model.tag.clone()),
@@ -506,14 +643,23 @@ impl OfloConfigStore {
                             Value::from(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX),
                         );
                     }
-                    if !cfg.active_model.gguf_paths.is_empty() {
+                    let existing_local_shards: Vec<String> = cfg
+                        .active_model
+                        .gguf_paths
+                        .iter()
+                        .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
+                        .cloned()
+                        .collect();
+                    if !existing_local_shards.is_empty() {
+                        obj.insert(
+                            "modelPath".to_string(),
+                            Value::String(existing_local_shards[0].clone()),
+                        );
                         obj.insert(
                             "modelShardPaths".to_string(),
                             Value::Array(
-                                cfg.active_model
-                                    .gguf_paths
-                                    .iter()
-                                    .cloned()
+                                existing_local_shards
+                                    .into_iter()
                                     .map(Value::String)
                                     .collect(),
                             ),
@@ -546,15 +692,18 @@ impl OfloConfigStore {
             }
         }
 
-        // 6. Project training config.json (including Training Schedule Window + auto_dataset_packs + clusterTraining)
+        // 6. Project training config.json (never dirtying a Git-tracked training-staging template when a live dir exists)
         if cfg.role != OfloRole::Client {
-            let training_cfg_paths = dedup_paths([
-                self.resolve_training_dir(Some(cfg)).join("config.json"),
-                repo_root
-                    .join("local-aide")
-                    .join("training-staging")
-                    .join("config.json"),
-            ]);
+            let live_tr_path = self.resolve_training_dir(Some(cfg)).join("config.json");
+            let repo_tr_path = repo_root
+                .join("local-aide")
+                .join("training-staging")
+                .join("config.json");
+            let mut tr_candidates = vec![live_tr_path.clone()];
+            if !repo_is_git || !live_tr_path.parent().is_some_and(|p| p.is_dir()) {
+                tr_candidates.push(repo_tr_path);
+            }
+            let training_cfg_paths = dedup_paths(tr_candidates);
             for tr_path in training_cfg_paths {
                 if !tr_path.is_file() {
                     continue;
@@ -829,44 +978,45 @@ impl OfloConfigStore {
             cfg.cluster.node_mode = ClusterMachineRole::Host;
         }
 
-        // Keep ClusterConfig.network_link_mode (LAN vs Ethernet) <-> transport_mode synced
-        if let Some(p) = prev {
-            let link_changed = cfg.cluster.network_link_mode != p.cluster.network_link_mode;
-            let transport_changed = cfg.cluster.transport_mode != p.cluster.transport_mode;
-            if link_changed && !transport_changed {
+        // Keep top-level network_link_mode <-> cluster.network_link_mode <-> cluster.transport_mode
+        // strictly synchronized using `prev` change detection so Host, Client, and Cluster roles
+        // never split-brain or overwrite an intentional mode switch.
+        let top_link_changed = prev
+            .map(|p| cfg.network_link_mode != p.network_link_mode)
+            .unwrap_or(cfg.network_link_mode != ClusterNetworkLinkMode::Lan);
+        let cluster_link_changed = prev
+            .map(|p| cfg.cluster.network_link_mode != p.cluster.network_link_mode)
+            .unwrap_or(cfg.cluster.network_link_mode != ClusterNetworkLinkMode::Lan);
+        let transport_changed = prev
+            .map(|p| cfg.cluster.transport_mode != p.cluster.transport_mode)
+            .unwrap_or(cfg.cluster.transport_mode != ClusterTransportMode::Auto);
+
+        if cfg.role != OfloRole::Cluster
+            && (top_link_changed || cfg.cluster.transport_mode == ClusterTransportMode::Auto)
+        {
+            cfg.cluster.set_network_link_mode(cfg.network_link_mode);
+        } else if transport_changed {
+            let link = ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
+            cfg.cluster.network_link_mode = link;
+            cfg.network_link_mode = link;
+        } else if cluster_link_changed {
+            cfg.cluster.transport_mode = cfg
+                .cluster
+                .network_link_mode
+                .to_transport_mode(cfg.cluster.transport_mode);
+            cfg.network_link_mode = cfg.cluster.network_link_mode;
+        } else if top_link_changed {
+            cfg.cluster.set_network_link_mode(cfg.network_link_mode);
+        } else {
+            let expected_link =
+                ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
+            if cfg.cluster.network_link_mode != expected_link {
                 cfg.cluster.transport_mode = cfg
                     .cluster
                     .network_link_mode
                     .to_transport_mode(cfg.cluster.transport_mode);
-            } else if transport_changed {
-                cfg.cluster.network_link_mode =
-                    ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
-            } else {
-                let expected_link =
-                    ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
-                if cfg.cluster.network_link_mode != expected_link {
-                    cfg.cluster.transport_mode = cfg
-                        .cluster
-                        .network_link_mode
-                        .to_transport_mode(cfg.cluster.transport_mode);
-                }
             }
-        } else {
-            match (cfg.cluster.network_link_mode, cfg.cluster.transport_mode) {
-                (
-                    ClusterNetworkLinkMode::Ethernet,
-                    ClusterTransportMode::Auto | ClusterTransportMode::MixedLan,
-                ) => {
-                    cfg.cluster.transport_mode = ClusterTransportMode::EthernetDirect;
-                }
-                (
-                    ClusterNetworkLinkMode::Lan,
-                    ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch,
-                ) => {
-                    cfg.cluster.network_link_mode = ClusterNetworkLinkMode::Ethernet;
-                }
-                _ => {}
-            }
+            cfg.network_link_mode = cfg.cluster.network_link_mode;
         }
 
         // Sanitize ClusterTrainingConfig numeric bounds & trainer_backend
@@ -1080,9 +1230,9 @@ pub fn uses_remote_server_engine(cfg: &OfloConfig) -> bool {
 /// Ethernet-to-Ethernet RFC 3927 link-local (`169.254.0.0/16`) peer addresses.
 pub fn allows_wired_link_local(cfg: &OfloConfig) -> bool {
     match cfg.role {
-        OfloRole::Cluster => cfg.cluster.transport_mode.allows_wired_link_local(),
-        OfloRole::Host | OfloRole::Client => {
-            cfg.network_link_mode == ClusterNetworkLinkMode::Ethernet
+        OfloRole::Cluster | OfloRole::Host | OfloRole::Client => {
+            cfg.cluster.transport_mode.allows_wired_link_local()
+                || cfg.network_link_mode == ClusterNetworkLinkMode::Ethernet
         }
         OfloRole::Standalone => false,
     }
@@ -1141,15 +1291,18 @@ pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> Oflo
     merged.config_version = local.config_version.max(remote.config_version);
     merged.connected_harnesses = local.connected_harnesses.clone();
     merged.opted_out_harnesses = local.opted_out_harnesses.clone();
-    if is_cluster_consumer_host(local) {
+    if is_cluster_consumer_host(local) || local.role == OfloRole::Client {
         merged.role = local.role;
         merged.lan_host = local.lan_host.clone();
         merged.last_known_lan_host = local.last_known_lan_host.clone();
+        merged.network_link_mode = local.network_link_mode;
         merged.cluster.node_mode = local.cluster.node_mode;
         merged.cluster.is_coordinator = local.cluster.is_coordinator;
         merged.cluster.contribute_host_hardware = local.cluster.contribute_host_hardware;
         merged.cluster.network_link_mode = local.cluster.network_link_mode;
         merged.cluster.transport_mode = local.cluster.transport_mode;
+        merged.cluster.manual_peer_ips = local.cluster.manual_peer_ips.clone();
+        merged.cluster.peer_overrides = local.cluster.peer_overrides.clone();
     }
     merged
 }
@@ -1160,8 +1313,8 @@ pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> Oflo
 pub fn compute_semantic_hash(cfg: &OfloConfig) -> String {
     let mut val = serde_json::to_value(cfg).unwrap_or(Value::Null);
     strip_volatile_fields(&mut val);
-    let canonical = canonicalize_json(&val);
-    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    canonicalize_json_in_place(&mut val);
+    let bytes = serde_json::to_vec(&val).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     hex::encode(digest)
 }
@@ -1197,21 +1350,22 @@ fn strip_volatile_fields(v: &mut Value) {
     }
 }
 
-fn canonicalize_json(v: &Value) -> Value {
+fn canonicalize_json_in_place(v: &mut Value) {
     match v {
         Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> = map
-                .iter()
-                .map(|(k, val)| (k, canonicalize_json(val)))
-                .collect();
-            let mut out = Map::new();
-            for (k, val) in sorted {
-                out.insert(k.clone(), val);
+            let mut entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (k, mut val) in entries {
+                canonicalize_json_in_place(&mut val);
+                map.insert(k, val);
             }
-            Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                canonicalize_json_in_place(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1342,8 +1496,8 @@ pub fn with_file_lock<T>(lock_path: &Path, f: impl FnOnce() -> T) -> T {
     resilience::with_file_lock(lock_path, f)
 }
 
-fn dedup_paths<const N: usize>(paths: [PathBuf; N]) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(N);
+fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
     for p in paths {
         let lower = p.to_string_lossy().to_ascii_lowercase();
         if !out
@@ -1448,10 +1602,19 @@ mod cluster_config_tests {
             EngineTargetMode::Local
         );
 
-        // Switching to EthernetSwitch strips 169.254.x.x link-local peer IPs
+        // Switching to EthernetSwitch preserves wired 169.254.x.x alongside RFC1918;
+        // switching to WifiLan strictly strips 169.254.x.x wired link-local peer IPs.
         let mut sw = saved.config.clone();
         sw.cluster.transport_mode = ClusterTransportMode::EthernetSwitch;
-        let saved2 = store.save(sw, false).unwrap();
+        let saved_sw = store.save(sw, false).unwrap();
+        assert_eq!(
+            saved_sw.config.cluster.manual_peer_ips,
+            vec!["192.168.1.20".to_string(), "169.254.10.2".to_string()]
+        );
+
+        let mut wifi = saved_sw.config.clone();
+        wifi.cluster.transport_mode = ClusterTransportMode::WifiLan;
+        let saved2 = store.save(wifi, false).unwrap();
         assert_eq!(
             saved2.config.cluster.manual_peer_ips,
             vec!["192.168.1.20".to_string()]
@@ -1505,9 +1668,10 @@ mod cluster_config_tests {
         let saved_bad = store.save(bad_ts, false).unwrap();
         assert!(saved_bad.config.lan_host.is_none());
 
-        // Non-cluster Client role still rejects 169.254.x.x strictly
+        // Wi-Fi-only Client role strictly rejects wired 169.254.x.x link-local
         let mut client_ll = OfloConfig::default();
         client_ll.role = OfloRole::Client;
+        client_ll.network_link_mode = ClusterNetworkLinkMode::Wifi;
         client_ll.lan_host = Some(LanHostBinding {
             ip: "169.254.42.10".into(),
             host_name: "LL".into(),
@@ -1679,11 +1843,17 @@ mod cluster_config_tests {
             EngineTargetMode::RemotePaired
         );
 
-        // 169.254.x.x rejected when transport mode is EthernetSwitch -> ClientUnpaired
+        // 169.254.x.x permitted in EthernetSwitch / MixedLan, strictly rejected in WifiLan -> ClientUnpaired
         let mut host_switch = host_direct.clone();
         host_switch.cluster.set_transport_mode(ClusterTransportMode::EthernetSwitch);
         assert_eq!(
             resolve_engine_target_mode(&host_switch),
+            EngineTargetMode::RemotePaired
+        );
+        let mut host_wifi = host_direct.clone();
+        host_wifi.cluster.set_transport_mode(ClusterTransportMode::WifiLan);
+        assert_eq!(
+            resolve_engine_target_mode(&host_wifi),
             EngineTargetMode::ClientUnpaired
         );
 
@@ -1812,12 +1982,23 @@ mod cluster_config_tests {
         let mut client_lan = OfloConfig::default();
         client_lan.role = OfloRole::Client;
         client_lan.network_link_mode = ClusterNetworkLinkMode::Lan;
-        client_lan.lan_host = Some(eth_binding);
+        client_lan.lan_host = Some(eth_binding.clone());
         let saved_lan = store.save(client_lan, false).unwrap();
-        assert!(!allows_wired_link_local(&saved_lan.config));
-        assert!(saved_lan.config.lan_host.is_none());
+        assert!(allows_wired_link_local(&saved_lan.config));
         assert_eq!(
-            resolve_engine_target_mode(&saved_lan.config),
+            saved_lan.config.lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.22.10")
+        );
+
+        let mut client_wifi = OfloConfig::default();
+        client_wifi.role = OfloRole::Client;
+        client_wifi.network_link_mode = ClusterNetworkLinkMode::Wifi;
+        client_wifi.lan_host = Some(eth_binding);
+        let saved_wifi = store.save(client_wifi, false).unwrap();
+        assert!(!allows_wired_link_local(&saved_wifi.config));
+        assert!(saved_wifi.config.lan_host.is_none());
+        assert_eq!(
+            resolve_engine_target_mode(&saved_wifi.config),
             EngineTargetMode::ClientUnpaired
         );
     }

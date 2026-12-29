@@ -36,18 +36,29 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
 
         if (helperInstalled)
         {
-            var taskRun = await RunProcessAsync("schtasks.exe", $"/Run /TN \"\\LocalAideServerMode\\{taskName}\"", useShellExecute: false, verb: null, TimeSpan.FromSeconds(30), ct);
-            if (taskRun.ExitCode == 0)
+            var candidateTasks = new List<string> { taskName };
+            string? legacyTask = ServerModeController.ResolveLegacyFallbackTaskName(action);
+            if (!string.IsNullOrWhiteSpace(legacyTask)
+                && !string.Equals(legacyTask, taskName, StringComparison.OrdinalIgnoreCase))
             {
-                var waited = await WaitForOperationResultAsync(lastOpPath, beforeWriteUtc, TimeSpan.FromSeconds(90), ct);
-                if (waited != null) return waited;
-                return new ServerModeOperationResult
+                candidateTasks.Add(legacyTask);
+            }
+
+            foreach (string candidateTask in candidateTasks)
+            {
+                var taskRun = await RunProcessAsync("schtasks.exe", $"/Run /TN \"\\LocalAideServerMode\\{candidateTask}\"", useShellExecute: false, verb: null, TimeSpan.FromSeconds(30), ct);
+                if (taskRun.ExitCode == 0)
                 {
-                    Ok = false,
-                    Action = action.ToString(),
-                    ExitCode = -1,
-                    Summary = $"Timed out waiting for scheduled task \\LocalAideServerMode\\{taskName} to finish."
-                };
+                    var waited = await WaitForOperationResultAsync(lastOpPath, beforeWriteUtc, TimeSpan.FromSeconds(90), ct);
+                    if (waited != null) return waited;
+                    return new ServerModeOperationResult
+                    {
+                        Ok = false,
+                        Action = action.ToString(),
+                        ExitCode = -1,
+                        Summary = $"Timed out waiting for scheduled task \\LocalAideServerMode\\{candidateTask} to finish."
+                    };
+                }
             }
         }
 
@@ -267,6 +278,14 @@ public sealed class ServerModeController
         ServerModeActionKind.ApplyLow => ServerModeLevel.Low,
         ServerModeActionKind.ApplyMedium or ServerModeActionKind.ApplySafe => ServerModeLevel.Medium,
         ServerModeActionKind.ApplyAggressive or ServerModeActionKind.ApplyDedicatedAI => ServerModeLevel.Aggressive,
+        _ => null
+    };
+
+    public static string? ResolveLegacyFallbackTaskName(ServerModeActionKind action) => action switch
+    {
+        ServerModeActionKind.ApplyLow        => "Apply-Safe",
+        ServerModeActionKind.ApplyMedium     => "Apply-Safe",
+        ServerModeActionKind.ApplyAggressive => "Apply-DedicatedAI",
         _ => null
     };
 

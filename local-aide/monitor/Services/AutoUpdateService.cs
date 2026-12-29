@@ -121,7 +121,9 @@ public sealed record AutoUpdatePersistedState(
     [property: JsonPropertyName("lastFailedUtc")] DateTimeOffset? LastFailedUtc = null,
     [property: JsonPropertyName("lastStatus")] string LastStatus = "",
     [property: JsonPropertyName("installedAssetSha256")] string InstalledAssetSha256 = "",
-    [property: JsonPropertyName("lastFailedSha256")] string LastFailedSha256 = "");
+    [property: JsonPropertyName("lastFailedSha256")] string LastFailedSha256 = "",
+    [property: JsonPropertyName("lastSource")] string LastSource = "",
+    [property: JsonPropertyName("installedExeSha256")] string InstalledExeSha256 = "");
 
 /// <summary>
 /// Built-in automatic self-updater for Oflo.
@@ -155,6 +157,8 @@ public sealed class AutoUpdateService : IDisposable
     private readonly bool _ownsHttp;
     private readonly SemaphoreSlim _runGate = new(1, 1);
     private readonly SemaphoreSlim _peerSyncGate = new(1, 1);
+    private readonly object _peerSyncDebounceLock = new();
+    private CancellationTokenSource? _peerSyncDebounceCts;
     private readonly Func<bool> _isAutoUpdateEnabled;
     private readonly Func<bool?>? _isPrereleaseEnabled;
     private readonly Func<bool> _isBusyDeferring;
@@ -556,17 +560,28 @@ public sealed class AutoUpdateService : IDisposable
     public void TriggerPeerSyncSoon(int delayMs = 2500)
     {
         if (_disposed || _configStore == null || _controlClient == null) return;
+        CancellationTokenSource cts;
+        lock (_peerSyncDebounceLock)
+        {
+            if (_disposed) return;
+            try { _peerSyncDebounceCts?.Cancel(); } catch { }
+            try { _peerSyncDebounceCts?.Dispose(); } catch { }
+            _peerSyncDebounceCts = new CancellationTokenSource();
+            cts = _peerSyncDebounceCts;
+        }
+        var ct = cts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                if (delayMs > 0) await Task.Delay(delayMs).ConfigureAwait(false);
-                if (!_disposed && _isAutoUpdateEnabled())
+                if (delayMs > 0) await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                if (!ct.IsCancellationRequested && !_disposed && _isAutoUpdateEnabled())
                 {
-                    await SyncPairedServerUpdateAsync(forcePush: false).ConfigureAwait(false);
-                    await SyncPairedClusterNodesUpdateAsync(forcePush: false).ConfigureAwait(false);
+                    await SyncPairedServerUpdateAsync(forcePush: false, ct).ConfigureAwait(false);
+                    await SyncPairedClusterNodesUpdateAsync(forcePush: false, ct).ConfigureAwait(false);
                 }
             }
+            catch (OperationCanceledException) { }
             catch { }
         });
     }
@@ -578,6 +593,12 @@ public sealed class AutoUpdateService : IDisposable
             try { _loopCts.Cancel(); } catch { }
             try { _loopCts.Dispose(); } catch { }
             _loopCts = null;
+        }
+        lock (_peerSyncDebounceLock)
+        {
+            try { _peerSyncDebounceCts?.Cancel(); } catch { }
+            try { _peerSyncDebounceCts?.Dispose(); } catch { }
+            _peerSyncDebounceCts = null;
         }
     }
 
@@ -945,7 +966,11 @@ public sealed class AutoUpdateService : IDisposable
             }
 
             string expectedSha = await FetchExpectedAssetSha256Async(check.Asset, ct).ConfigureAwait(false);
+            // Strictly restrict same-version hotfix refresh to GitHub Releases so a LAN-pushed
+            // build (whose dynamic zip hash never equals GitHub SHA256SUMS.txt) never ping-pongs.
+            bool fromLanPush = string.Equals(prev.LastSource, "lan-push", StringComparison.OrdinalIgnoreCase);
             bool sameVersionHotfix = !check.UpdateAvailable
+                && !fromLanPush
                 && CompareSemVer(check.LatestVersion, _currentVersion) == 0
                 && !string.IsNullOrWhiteSpace(expectedSha)
                 && !string.IsNullOrWhiteSpace(prev.InstalledAssetSha256)
@@ -1066,7 +1091,13 @@ public sealed class AutoUpdateService : IDisposable
         {
             var prev = LoadState();
 
-            bool samePrereleaseRebuild = IsPrereleaseVersion(normVer)
+            bool alreadyAppliedSameExe = CompareSemVer(normVer, _currentVersion) == 0
+                && !string.IsNullOrWhiteSpace(remoteExeSha256)
+                && !string.IsNullOrWhiteSpace(prev.InstalledExeSha256)
+                && remoteExeSha256.Equals(prev.InstalledExeSha256, StringComparison.OrdinalIgnoreCase);
+
+            bool samePrereleaseRebuild = !alreadyAppliedSameExe
+                && IsPrereleaseVersion(normVer)
                 && CompareSemVer(normVer, _currentVersion) == 0
                 && !string.IsNullOrWhiteSpace(remoteExeSha256)
                 && !string.IsNullOrWhiteSpace(RunningExeSha256)
@@ -1102,7 +1133,8 @@ public sealed class AutoUpdateService : IDisposable
                 prev: prev,
                 sourceLabel: sourceLabel,
                 delayShutdownForHttpReply: delayShutdownForHttpReply,
-                ct: ct).ConfigureAwait(false);
+                ct: ct,
+                updateSource: "lan-push").ConfigureAwait(false);
         }
         finally
         {
@@ -1907,7 +1939,8 @@ public sealed class AutoUpdateService : IDisposable
                 sourceLabel: "GitHub Releases",
                 delayShutdownForHttpReply: delayShutdownForHttpReply,
                 ct: ct,
-                assetSha256: actualZipSha).ConfigureAwait(false);
+                assetSha256: actualZipSha,
+                updateSource: "github").ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1936,7 +1969,8 @@ public sealed class AutoUpdateService : IDisposable
         string sourceLabel,
         bool delayShutdownForHttpReply,
         CancellationToken ct,
-        string assetSha256 = "")
+        string assetSha256 = "",
+        string updateSource = "github")
     {
         try
         {
@@ -2011,6 +2045,7 @@ public sealed class AutoUpdateService : IDisposable
                 workDir);
             File.WriteAllText(scriptPath, scriptText, new UTF8Encoding(false));
 
+            string stagedExeSha = ComputeFileSha256Safe(stagedExe);
             SaveState(new AutoUpdatePersistedState(
                 LastCheckedUtc: DateTimeOffset.UtcNow,
                 LastAppliedTag: tagName,
@@ -2018,7 +2053,9 @@ public sealed class AutoUpdateService : IDisposable
                 LastFailedUtc: null,
                 LastStatus: $"Auto-updated taskbar app to v{targetVersion} ({sourceLabel})",
                 InstalledAssetSha256: assetSha256,
-                LastFailedSha256: ""));
+                LastFailedSha256: "",
+                LastSource: updateSource,
+                InstalledExeSha256: stagedExeSha));
             UpdateStatus($"Applying Oflo v{targetVersion} to {targets.Count} pinned target(s) and restarting...");
 
             if (_applierLauncherOverride != null)
@@ -2167,7 +2204,13 @@ $protectedStateFiles = @(
     'oflo-secrets.bin',
     'oflo-secrets.bin.bak',
     'paired-clients.json',
-    'paired-clients.json.bak'
+    'paired-clients.json.bak',
+    'monitor-settings.json',
+    'monitor-settings.json.bak',
+    'monitor-prefs.json',
+    'monitor-prefs.json.bak',
+    'monitor-secrets.bin',
+    'monitor-secrets.bin.bak'
 )
 $preCfgRole = ''
 $preCfgHasLanHost = $false
@@ -2481,7 +2524,7 @@ try {{
 
 # 5.5 Verify protected state files survived update; restore from pre-update-backup if missing, empty, or unexpectedly reverted.
 try {{
-    foreach ($sfName in @('oflo-config.json', 'oflo-secrets.bin', 'paired-clients.json')) {{
+    foreach ($sfName in @('oflo-config.json', 'oflo-secrets.bin', 'paired-clients.json', 'monitor-settings.json', 'monitor-prefs.json', 'monitor-secrets.bin')) {{
         $sfDst = Join-Path $stateDir $sfName
         $sfBak = Join-Path $preUpdateBackupDir $sfName
         if (-not (Test-Path -LiteralPath $sfBak)) {{ continue }}

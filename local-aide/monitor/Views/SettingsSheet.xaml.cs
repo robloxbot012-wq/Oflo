@@ -159,7 +159,6 @@ public partial class SettingsSheet : UserControl
             ServerTabPanel.RefreshView();
             UpdateConditionalServerTabVisibility(cfg);
             RefreshAutoUpdateStatus();
-            TriggerImmediatePollerRefresh(cfg);
             OfloConfigChanged?.Invoke(cfg);
         };
 
@@ -190,27 +189,6 @@ public partial class SettingsSheet : UserControl
     public static bool ShouldShowClusterTab(OfloConfig cfg)
     {
         return cfg.Role == OfloRole.Cluster;
-    }
-
-    private static void TriggerImmediatePollerRefresh(OfloConfig cfg)
-    {
-        var poller = App.Instance?.StatsPoller;
-        if (poller == null) return;
-        poller.ReloadOfloConfig();
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (OfloConfigStore.IsClusterConsumerHost(cfg))
-                    await poller.NotifyHostContributionChangedAsync(cfg).ConfigureAwait(false);
-            }
-            catch { }
-            try
-            {
-                poller.RequestSync(forceRefresh: true);
-            }
-            catch { }
-        });
     }
 
     public void SetAdvancedMode(bool isAdvanced, bool persist = false)

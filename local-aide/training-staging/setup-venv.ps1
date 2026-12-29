@@ -26,25 +26,37 @@ function Resolve-BasePython {
     param([string]$Requested)
     if (-not [string]::IsNullOrWhiteSpace($Requested)) {
         $expanded = [Environment]::ExpandEnvironmentVariables($Requested)
-        if (Test-Path -LiteralPath $expanded) { return $expanded }
+        if ((Test-Path -LiteralPath $expanded) -and ($expanded -notmatch 'WindowsApps')) { return $expanded }
     }
-    $candidates = @(
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($c in @(
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
         (Join-Path $env:USERPROFILE "AppData\Local\Programs\Python\Python312\python.exe"),
         "C:\Python312\python.exe",
         "C:\Program Files\Python312\python.exe",
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"),
-        "C:\Python311\python.exe"
-    )
+        "C:\Python311\python.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python310\python.exe"),
+        "C:\Python310\python.exe"
+    )) {
+        if ($c) { [void]$candidates.Add($c) }
+    }
+    $pyMgrDir = Join-Path $env:LOCALAPPDATA "Python"
+    if (Test-Path -LiteralPath $pyMgrDir) {
+        foreach ($core in (Get-ChildItem -LiteralPath $pyMgrDir -Directory -Filter 'pythoncore-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+            [void]$candidates.Add((Join-Path $core.FullName "python.exe"))
+        }
+        [void]$candidates.Add((Join-Path $pyMgrDir "bin\python.exe"))
+    }
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+        if ($c -and ($c -notmatch 'WindowsApps') -and (Test-Path -LiteralPath $c)) { return $c }
     }
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
-    if ($pyLauncher) {
+    if ($pyLauncher -and ($pyLauncher.Source -notmatch 'WindowsApps')) {
         foreach ($ver in @("-3.12", "-3.11", "-3.10")) {
             try {
                 $found = (& $pyLauncher.Source $ver -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-                if ($found -and (Test-Path -LiteralPath $found.Trim())) { return $found.Trim() }
+                if ($found -and ($found.Trim() -notmatch 'WindowsApps') -and (Test-Path -LiteralPath $found.Trim())) { return $found.Trim() }
             } catch {}
         }
     }
@@ -56,6 +68,18 @@ function Resolve-BasePython {
 }
 
 $ResolvedPython = Resolve-BasePython -Requested $BasePython
+if (-not $ResolvedPython) {
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Output "[setup-venv] No local Python found; installing Python 3.12 in user scope (no UAC)..."
+        try {
+            & $winget.Source install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            $ResolvedPython = Resolve-BasePython -Requested ""
+        } catch {
+            Write-Warning "[setup-venv] User-scope Python 3.12 auto-install failed: $($_.Exception.Message)"
+        }
+    }
+}
 if (-not $ResolvedPython) {
     throw "Python 3.12 interpreter not found. Install it via: winget install -e --id Python.Python.3.12 --scope user"
 }

@@ -32,6 +32,13 @@ public sealed class OfloSecrets
 /// swarm-config.json, jstack.local.json, and training config.json so existing Node/Rust/Python
 /// executors stay 100% consistent with zero manual JSON editing.
 /// </summary>
+public enum ConfigSaveOrigin
+{
+    LocalUser,
+    RemoteSync,
+    SelfHeal
+}
+
 public sealed class OfloConfigStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -49,17 +56,82 @@ public sealed class OfloConfigStore
     private readonly object _gate = new();
     private readonly string _stateDir;
     private readonly string _configPath;
+    private readonly string _configLockPath;
     private readonly string _secretsPath;
     private readonly string? _repoRootOverride;
 
     public event Action<OfloConfig>? ConfigChanged;
+    public event Action<OfloConfig, ConfigSaveOrigin>? ConfigChangedWithOrigin;
 
     public OfloConfigStore(string stateDir, string? repoRootOverride = null)
     {
         _stateDir = stateDir;
         _configPath = Path.Combine(stateDir, "oflo-config.json");
+        _configLockPath = Path.Combine(stateDir, "oflo-config.json.lock");
         _secretsPath = Path.Combine(stateDir, "oflo-secrets.bin");
         _repoRootOverride = repoRootOverride;
+    }
+
+    private sealed class CrossProcessFileLock : IDisposable
+    {
+        private readonly string _lockPath;
+        private FileStream? _stream;
+
+        private CrossProcessFileLock(string lockPath, FileStream stream)
+        {
+            _lockPath = lockPath;
+            _stream = stream;
+        }
+
+        public static CrossProcessFileLock? TryAcquire(string lockPath, int timeoutMs = 600)
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(lockPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            }
+            catch { }
+
+            var deadline = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    var fs = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    byte[] pidBytes = Encoding.ASCII.GetBytes(Environment.ProcessId.ToString());
+                    fs.Write(pidBytes, 0, pidBytes.Length);
+                    fs.Flush();
+                    return new CrossProcessFileLock(lockPath, fs);
+                }
+                catch (IOException)
+                {
+                    try
+                    {
+                        if (File.Exists(lockPath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath)) > TimeSpan.FromSeconds(10))
+                        {
+                            File.Delete(lockPath);
+                            continue;
+                        }
+                    }
+                    catch { }
+
+                    if (deadline.ElapsedMilliseconds >= timeoutMs)
+                        return null;
+                    Thread.Sleep(15);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            try { _stream?.Dispose(); } catch { }
+            _stream = null;
+            try { if (File.Exists(_lockPath)) File.Delete(_lockPath); } catch { }
+        }
     }
 
     public string StateDir => _stateDir;
@@ -605,15 +677,19 @@ public sealed class OfloConfigStore
         }
     }
 
-    public OfloConfig Save(OfloConfig config, bool projectCompatFiles = true)
-        => SaveConfig(config, projectCompatFiles).Config;
+    public OfloConfig Save(OfloConfig config, bool projectCompatFiles = true, ConfigSaveOrigin origin = ConfigSaveOrigin.LocalUser)
+        => SaveConfig(config, projectCompatFiles, origin).Config;
 
-    public (OfloConfig Config, bool Changed) SaveConfig(OfloConfig config, bool projectCompatFiles = true)
+    public (OfloConfig Config, bool Changed) SaveConfig(
+        OfloConfig config,
+        bool projectCompatFiles = true,
+        ConfigSaveOrigin origin = ConfigSaveOrigin.LocalUser)
     {
         OfloConfig saved;
         bool changed;
         lock (_gate)
         {
+            using var _xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
             var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
             var prev = prevRaw != null ? Sanitize(prevRaw) : null;
 
@@ -668,6 +744,7 @@ public sealed class OfloConfigStore
                 ProjectCompatibilityFiles(saved);
             }
         }
+        ConfigChangedWithOrigin?.Invoke(saved, origin);
         ConfigChanged?.Invoke(saved);
         return (saved, changed);
     }
@@ -684,14 +761,11 @@ public sealed class OfloConfigStore
     public static bool AllowsWiredLinkLocal(OfloConfig? cfg)
     {
         if (cfg == null) return false;
-        if (cfg.Role == OfloRole.Cluster)
+        if (cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client)
         {
             var c = cfg.Cluster ?? ClusterConfigDto.Default;
-            return c.TransportMode.AllowsWiredLinkLocal();
-        }
-        if (cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client)
-        {
-            return cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+            return c.TransportMode.AllowsWiredLinkLocal()
+                || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         }
         return false;
     }
@@ -699,10 +773,12 @@ public sealed class OfloConfigStore
     public static bool IsEthernetOnlyMode(OfloConfig? cfg)
     {
         if (cfg == null) return false;
-        if (cfg.Role == OfloRole.Cluster)
-            return (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        if (cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client)
-            return cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        if (cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client)
+        {
+            var c = cfg.Cluster ?? ClusterConfigDto.Default;
+            return c.TransportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
+                || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        }
         return false;
     }
 
@@ -772,7 +848,8 @@ public sealed class OfloConfigStore
         var baseCluster = remoteIsNewer
             ? (remote.Cluster ?? localCluster)
             : localCluster;
-        var mergedCluster = isClusterHost
+        bool preserveLocalNetIdentity = isClusterHost || local.Role == OfloRole.Client;
+        var mergedCluster = preserveLocalNetIdentity
             ? baseCluster with
             {
                 Enabled = localCluster.Enabled,
@@ -1169,9 +1246,15 @@ public sealed class OfloConfigStore
         int clampedManual = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
         int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
         var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
+        ClusterTransportMode effectiveTransportMode = rawClusterEarly.TransportMode;
+        if (effectiveTransportMode == ClusterTransportMode.Auto && cfg.NetworkLinkMode != ClusterNetworkLinkMode.Lan)
+        {
+            effectiveTransportMode = cfg.NetworkLinkMode.ToTransportMode(ClusterTransportMode.Auto);
+        }
+        ClusterNetworkLinkMode canonicalTopLinkMode = effectiveTransportMode.ToNetworkLinkMode();
         bool allowDirectLinkLocalForLanHost =
-            (cfg.Role == OfloRole.Cluster && rawClusterEarly.TransportMode.AllowsWiredLinkLocal())
-            || ((cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client) && cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet);
+            cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client
+            && (effectiveTransportMode.AllowsWiredLinkLocal() || canonicalTopLinkMode == ClusterNetworkLinkMode.Ethernet);
         var cleanHost = cfg.LanHost;
         if (cleanHost != null)
         {
@@ -1232,7 +1315,7 @@ public sealed class OfloConfigStore
             LambdaOverrideBps = rawRouting.LambdaOverrideBps
         };
         var rawCluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool allowDirectLinkLocal = rawCluster.TransportMode.AllowsWiredLinkLocal();
+        bool allowDirectLinkLocal = effectiveTransportMode.AllowsWiredLinkLocal();
         var cleanManualPeers = (rawCluster.ManualPeerIps ?? new List<string>())
             .Where(ip => !string.IsNullOrWhiteSpace(ip))
             .Select(ip => LanAddressPolicy.TryValidateClusterLanIp(ip, allowDirectLinkLocal, out var norm, out _) ? norm : "")
@@ -1261,8 +1344,8 @@ public sealed class OfloConfigStore
         {
             Enabled = cfg.Role == OfloRole.Cluster && rawCluster.Enabled,
             NodeMode = rawCluster.NodeMode,
-            NetworkLinkMode = rawCluster.TransportMode.ToNetworkLinkMode(),
-            TransportMode = rawCluster.TransportMode,
+            NetworkLinkMode = canonicalTopLinkMode,
+            TransportMode = effectiveTransportMode,
             Training = cleanClusterTrain,
             FastestDrivePolicy = cleanDrivePolicy,
             CoordinatorPort = rawCluster.CoordinatorPort is >= 1024 and <= 65535 ? rawCluster.CoordinatorPort : ClusterConfigDto.DefaultCoordinatorPort,
@@ -1280,6 +1363,7 @@ public sealed class OfloConfigStore
         return cfg with
         {
             SchemaVersion = Math.Max(2, cfg.SchemaVersion),
+            NetworkLinkMode = canonicalTopLinkMode,
             LanHost = cleanHost,
             LastKnownLanHost = cleanLastKnown,
             ConnectedHarnesses = cleanHarnesses,
@@ -1443,13 +1527,16 @@ public sealed class OfloConfigStore
         catch { }
 
         // 5. Project engine-config.json only when running a local engine (never on Client or Cluster Host)
+        bool repoIsGit = !string.IsNullOrWhiteSpace(repoRoot) && Directory.Exists(Path.Combine(repoRoot, ".git"));
         if (!UsesRemoteServerEngine(cfg))
         {
-            foreach (var engPath in new[]
-            {
-                Path.Combine(ResolveEngineDir(), "engine-config.json"),
-                Path.Combine(repoRoot, "local-aide", "engine", "engine-config.json")
-            }.Distinct(StringComparer.OrdinalIgnoreCase))
+            string liveEngPath = Path.Combine(ResolveEngineDir(), "engine-config.json");
+            string repoEngPath = Path.Combine(repoRoot, "local-aide", "engine", "engine-config.json");
+            var engTargets = new List<string> { liveEngPath };
+            if (!repoIsGit || !File.Exists(liveEngPath))
+                engTargets.Add(repoEngPath);
+
+            foreach (var engPath in engTargets.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 try
                 {
@@ -1457,6 +1544,24 @@ public sealed class OfloConfigStore
                     var obj = ReadJsonObjectOrNew(engPath);
                     if (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag))
                     {
+                        string prevTag = obj["modelTag"]?.GetValue<string>()?.Trim() ?? "";
+                        string prevDigest = obj["modelDigest"]?.GetValue<string>()?.Trim() ?? "";
+                        bool modelChanged =
+                            (!string.IsNullOrEmpty(prevTag) && !string.Equals(prevTag, cfg.ActiveModel.Tag.Trim(), StringComparison.OrdinalIgnoreCase))
+                            || (!string.IsNullOrEmpty(prevDigest) && !string.IsNullOrWhiteSpace(cfg.ActiveModel.Digest)
+                                && !string.Equals(prevDigest, cfg.ActiveModel.Digest.Trim(), StringComparison.OrdinalIgnoreCase));
+                        if (modelChanged)
+                        {
+                            foreach (string staleKey in new[]
+                            {
+                                "loraPath", "tensorOverrides", "strataTensorOverrides",
+                                "allCpuMoe", "nCpuMoe", "nCpuFfn",
+                                "moeCacheMiB", "perDeviceMoeCacheMiB", "moeCachePerDeviceMiB"
+                            })
+                            {
+                                obj.Remove(staleKey);
+                            }
+                        }
                         obj["modelTag"] = cfg.ActiveModel.Tag;
                         obj["modelFamily"] = cfg.ActiveModel.Family;
                         obj["modelParamSize"] = cfg.ActiveModel.ParamSize;
@@ -1466,12 +1571,15 @@ public sealed class OfloConfigStore
                         obj["specType"] = cfg.ActiveModel.Capabilities.SupportsDraftMtp ? "draft-mtp" : "ngram-simple";
                         if (cfg.ActiveModel.Capabilities.SupportsDraftMtp && obj["specDraftNMax"] == null)
                             obj["specDraftNMax"] = 3;
-                        if (cfg.ActiveModel.GgufPaths.Length > 0)
+                        var existingLocalShards = cfg.ActiveModel.GgufPaths
+                            .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
+                            .ToList();
+                        if (existingLocalShards.Count > 0)
                         {
                             var arr = new JsonArray();
-                            foreach (var p in cfg.ActiveModel.GgufPaths) arr.Add(p);
+                            foreach (var p in existingLocalShards) arr.Add(p);
                             obj["modelShardPaths"] = arr;
-                            obj["modelPath"] = cfg.ActiveModel.GgufPaths[0];
+                            obj["modelPath"] = existingLocalShards[0];
                         }
                     }
                     obj["nParallel"] = cfg.Slots.ResolvedCount;
@@ -1486,7 +1594,7 @@ public sealed class OfloConfigStore
             }
         }
 
-        // 6. Project training config.json (both live trainingDir and staging if present)
+        // 6. Project training config.json (never dirtying a Git-tracked training-staging template when a live dir exists)
         if (cfg.Role != OfloRole.Client)
         {
             string liveTrainingDir = ResolveTrainingDir(cfg);
@@ -1503,11 +1611,13 @@ public sealed class OfloConfigStore
                 && (string.IsNullOrWhiteSpace(effectiveBaseTag)
                     || string.Equals(effectiveBaseTag, cfg.ActiveModel.Tag?.Trim(), StringComparison.OrdinalIgnoreCase));
 
-            foreach (var trPath in new[]
-            {
-                Path.Combine(liveTrainingDir, "config.json"),
-                Path.Combine(repoRoot, "local-aide", "training-staging", "config.json")
-            }.Distinct(StringComparer.OrdinalIgnoreCase))
+            string liveTrPath = Path.Combine(liveTrainingDir, "config.json");
+            string repoTrPath = Path.Combine(repoRoot, "local-aide", "training-staging", "config.json");
+            var trTargets = new List<string> { liveTrPath };
+            if (!repoIsGit || !Directory.Exists(liveTrainingDir))
+                trTargets.Add(repoTrPath);
+
+            foreach (var trPath in trTargets.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 try
                 {

@@ -3,7 +3,9 @@ use crate::lan_policy;
 use crate::models::{DiscoveredLanHost, LanBeaconPacket};
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
+use serde::Deserialize;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
@@ -200,6 +202,17 @@ pub fn encode_cluster_beacon_datagram(
     serde_json::to_vec(&val).ok()
 }
 
+#[derive(Deserialize)]
+struct ProbeMsg<'a> {
+    proto: &'a str,
+}
+
+fn has_probe_protocol(datagram: &[u8]) -> bool {
+    serde_json::from_slice::<ProbeMsg<'_>>(datagram)
+        .map(|msg| msg.proto == PROBE_PROTOCOL)
+        .unwrap_or(false)
+}
+
 pub fn is_valid_probe_datagram(
     datagram: &[u8],
     sender_ip: IpAddr,
@@ -217,19 +230,13 @@ pub fn is_valid_probe_datagram(
     if !allowed {
         return false;
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(datagram) else {
-        return false;
-    };
-    v.get("proto")
-        .and_then(|p| p.as_str())
-        .is_some_and(|p| p == PROBE_PROTOCOL)
+    has_probe_protocol(datagram)
 }
 
 pub struct LanDiscoveryService {
     port: u16,
     discovered: Arc<Mutex<FxHashMap<String, DiscoveredLanHost>>>,
     host_stop: Mutex<Option<watch::Sender<bool>>>,
-    client_stop: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl LanDiscoveryService {
@@ -238,7 +245,6 @@ impl LanDiscoveryService {
             port: if port > 0 { port } else { DISCOVERY_PORT },
             discovered: Arc::new(Mutex::new(FxHashMap::default())),
             host_stop: Mutex::new(None),
-            client_stop: Mutex::new(None),
         }
     }
 
@@ -261,122 +267,8 @@ impl LanDiscoveryService {
         list
     }
 
-    pub fn start_host_beacon<F>(&self, packet_factory: F)
-    where
-        F: Fn(&str) -> LanBeaconPacket + Send + Sync + 'static,
-    {
-        self.stop_host_beacon();
-        let (tx, mut rx) = watch::channel(false);
-        *self.host_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-
-        let factory = Arc::new(packet_factory);
-        let port = self.port;
-        let factory_bcast = Arc::clone(&factory);
-        let mut rx_bcast = rx.clone();
-
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(BEACON_INTERVAL_SECS));
-            loop {
-                tokio::select! {
-                    _ = rx_bcast.changed() => {
-                        if *rx_bcast.borrow() { break; }
-                    }
-                    _ = interval.tick() => {
-                        let ifaces = lan_policy::get_local_rfc1918_interfaces();
-                        for iface in ifaces {
-                            let ip_str = iface.address.to_string();
-                            let mut pkt = factory_bcast(&ip_str);
-                            pkt.proto = BEACON_PROTOCOL.to_string();
-                            pkt.lan_ip = ip_str;
-                            if let Ok(payload) = serde_json::to_vec(&pkt) {
-                                if payload.len() <= MAX_DATAGRAM_BYTES {
-                                    if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
-                                        let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
-                                        let _ = sock.send_to(&payload, target).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        // Self-healing shared probe responder (retries bind & socket errors with bounded backoff)
-        tokio::spawn(async move {
-            let mut backoff_ms: u64 = 250;
-            loop {
-                if *rx.borrow() {
-                    break;
-                }
-                let sock = match bind_shared_udp_listener(port) {
-                    Ok(s) => {
-                        backoff_ms = 250;
-                        s
-                    }
-                    Err(_) => {
-                        tokio::select! {
-                            _ = rx.changed() => {
-                                if *rx.borrow() { break; }
-                            }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
-                        }
-                        backoff_ms = (backoff_ms * 2).min(2000);
-                        continue;
-                    }
-                };
-                let mut buf = [0u8; MAX_DATAGRAM_BYTES];
-                let mut consecutive_err: u32 = 0;
-                loop {
-                    tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() { return; }
-                        }
-                        recv = sock.recv_from(&mut buf) => {
-                            match recv {
-                                Ok((len, peer)) => {
-                                    consecutive_err = 0;
-                                    if is_valid_probe_datagram(&buf[..len], peer.ip(), false) {
-                                        let reply_ip = lan_policy::select_matching_local_lan_ip(Some(peer.ip()));
-                                        if !reply_ip.is_empty() {
-                                            let mut pkt = factory(&reply_ip);
-                                            pkt.proto = BEACON_PROTOCOL.to_string();
-                                            pkt.lan_ip = reply_ip;
-                                            if let Ok(payload) = serde_json::to_vec(&pkt) {
-                                                let _ = sock.send_to(&payload, peer).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    consecutive_err = consecutive_err.saturating_add(1);
-                                    if consecutive_err >= 5 {
-                                        break; // Rebind socket cleanly
-                                    }
-                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     pub fn stop_host_beacon(&self) {
         if let Some(tx) = self.host_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(true);
-        }
-    }
-
-    pub fn stop_client_listener(&self) {
-        if let Some(tx) = self
-            .client_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
             let _ = tx.send(true);
         }
     }
@@ -489,26 +381,50 @@ impl LanDiscoveryService {
     ) where
         F: Fn(&str) -> LanBeaconPacket + Send + Sync + 'static,
     {
+        self.start_cluster_beacon_with_mode_provider(
+            move || (mode, preferred_nic.clone()),
+            cluster_port,
+            packet_factory,
+        );
+    }
+
+    /// Starts multi-NIC cluster-aware UDP `:11437` host beacon reading the active
+    /// `(ClusterTransportMode, preferred_nic)` dynamically on each tick and probe so live
+    /// transport switches take effect immediately without restarting the daemon.
+    pub fn start_cluster_beacon_with_mode_provider<M, F>(
+        &self,
+        mode_provider: M,
+        cluster_port: u16,
+        packet_factory: F,
+    ) where
+        M: Fn() -> (ClusterTransportMode, Option<String>) + Send + Sync + 'static,
+        F: Fn(&str) -> LanBeaconPacket + Send + Sync + 'static,
+    {
         self.stop_host_beacon();
         let (tx, mut rx) = watch::channel(false);
         *self.host_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
         let factory = Arc::new(packet_factory);
+        let provider = Arc::new(mode_provider);
         let port = self.port;
         let factory_bcast = Arc::clone(&factory);
+        let provider_bcast = Arc::clone(&provider);
         let mut rx_bcast = rx.clone();
-        let pref_bcast = preferred_nic.clone();
 
         tokio::spawn(async move {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(BEACON_INTERVAL_SECS));
+            let mut socket_cache: HashMap<Ipv4Addr, UdpSocket> = HashMap::new();
             loop {
                 tokio::select! {
                     _ = rx_bcast.changed() => {
                         if *rx_bcast.borrow() { break; }
                     }
                     _ = interval.tick() => {
-                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_bcast.as_deref());
+                        let (mode, pref_nic) = provider_bcast();
+                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_nic.as_deref());
+                        let active_ips: Vec<Ipv4Addr> = ifaces.iter().map(|c| c.iface.address).collect();
+                        socket_cache.retain(|ip, _| active_ips.contains(ip));
                         for cif in ifaces {
                             let iface = cif.iface;
                             let ip_str = iface.address.to_string();
@@ -522,18 +438,30 @@ impl LanDiscoveryService {
                                 iface.link_class,
                             ) {
                                 if payload.len() <= MAX_DATAGRAM_BYTES {
-                                    if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
+                                    if !socket_cache.contains_key(&iface.address) {
+                                        if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
+                                            socket_cache.insert(iface.address, sock);
+                                        }
+                                    }
+                                    if let Some(sock) = socket_cache.get(&iface.address) {
                                         let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
-                                        let _ = sock.send_to(&payload, target).await;
+                                        let mut send_err = sock.send_to(&payload, target).await.is_err();
                                         if iface.link_class == LinkClass::WiredEthernet
                                             && iface.broadcast != Ipv4Addr::BROADCAST
                                         {
-                                            let _ = sock
+                                            if sock
                                                 .send_to(
                                                     &payload,
                                                     SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
                                                 )
-                                                .await;
+                                                .await
+                                                .is_err()
+                                            {
+                                                send_err = true;
+                                            }
+                                        }
+                                        if send_err {
+                                            socket_cache.remove(&iface.address);
                                         }
                                     }
                                 }
@@ -544,8 +472,7 @@ impl LanDiscoveryService {
             }
         });
 
-        // Self-healing shared probe responder supporting wired link-local peers when mode allows it
-        let allow_ll = mode.allows_wired_link_local();
+        // Self-healing shared probe responder supporting wired link-local peers when active mode allows it
         tokio::spawn(async move {
             let mut backoff_ms: u64 = 250;
             loop {
@@ -579,16 +506,15 @@ impl LanDiscoveryService {
                             match recv {
                                 Ok((len, peer)) => {
                                     consecutive_err = 0;
+                                    let (mode, pref_nic) = provider();
+                                    let allow_ll = mode.allows_wired_link_local();
                                     let peer_ip = lan_policy::normalize_ip(peer.ip());
                                     let probe_ok = is_valid_probe_datagram(&buf[..len], peer_ip, false)
                                         || (allow_ll
                                             && lan_policy::is_rfc3927_link_local(peer_ip)
-                                            && serde_json::from_slice::<serde_json::Value>(&buf[..len])
-                                                .ok()
-                                                .and_then(|v| v.get("proto").and_then(|p| p.as_str()).map(|p| p == PROBE_PROTOCOL))
-                                                .unwrap_or(false));
+                                            && has_probe_protocol(&buf[..len]));
                                     if probe_ok {
-                                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic.as_deref());
+                                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_nic.as_deref());
                                         if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
                                             &ifaces,
                                             Some(peer_ip),
@@ -628,7 +554,6 @@ impl LanDiscoveryService {
 impl Drop for LanDiscoveryService {
     fn drop(&mut self) {
         self.stop_host_beacon();
-        self.stop_client_listener();
     }
 }
 

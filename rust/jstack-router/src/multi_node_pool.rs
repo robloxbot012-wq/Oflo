@@ -753,7 +753,7 @@ struct PoolInner {
 
 #[derive(Debug, Clone)]
 pub enum PoolDispatchError {
-    ReconfigHoldTimeout,
+    ReconfigHoldTimeout(u64),
     ReconfigHoldQueueFull,
     PrimaryUnavailable(String),
 }
@@ -761,8 +761,8 @@ pub enum PoolDispatchError {
 impl PoolDispatchError {
     pub fn detail(&self) -> String {
         match self {
-            Self::ReconfigHoldTimeout => {
-                "cluster RPC reconfiguration did not complete within 15000ms".to_string()
+            Self::ReconfigHoldTimeout(timeout_ms) => {
+                format!("cluster RPC reconfiguration did not complete within {timeout_ms}ms")
             }
             Self::ReconfigHoldQueueFull => {
                 "cluster RPC reconfiguration hold queue is full".to_string()
@@ -773,7 +773,7 @@ impl PoolDispatchError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::ReconfigHoldTimeout => "rpc_reconfiguring_timeout",
+            Self::ReconfigHoldTimeout(_) => "rpc_reconfiguring_timeout",
             Self::ReconfigHoldQueueFull => "rpc_reconfiguring_queue_full",
             Self::PrimaryUnavailable(_) => "engine_restarting",
         }
@@ -944,7 +944,7 @@ impl MultiNodeSlotPool {
 
         if let Some(ms) = update.rpc_reconfig_hold_timeout_ms {
             self.reconfig_hold_timeout_ms
-                .store(ms.clamp(1_000, 60_000), Ordering::Release);
+                .store(ms.clamp(1_000, 240_000), Ordering::Release);
         }
 
         // Atomically publish new rpc_reconfiguring state; true -> false wakes all held requests immediately.
@@ -957,7 +957,7 @@ impl MultiNodeSlotPool {
     pub fn set_reconfiguring(&self, reconfiguring: bool, hold_timeout_ms: Option<u64>) -> PoolStatsDto {
         if let Some(ms) = hold_timeout_ms {
             self.reconfig_hold_timeout_ms
-                .store(ms.clamp(1_000, 60_000), Ordering::Release);
+                .store(ms.clamp(1_000, 240_000), Ordering::Release);
         }
         let stats = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1049,11 +1049,11 @@ impl MultiNodeSlotPool {
             return Ok(());
         }
         let _hold_guard = self.try_enter_hold_queue()?;
-        let hold_timeout = Duration::from_millis(
-            self.reconfig_hold_timeout_ms
-                .load(Ordering::Acquire)
-                .clamp(1_000, 60_000),
-        );
+        let hold_timeout_ms = self
+            .reconfig_hold_timeout_ms
+            .load(Ordering::Acquire)
+            .clamp(1_000, 240_000);
+        let hold_timeout = Duration::from_millis(hold_timeout_ms);
         let res = tokio::time::timeout(hold_timeout, async {
             rx.wait_for(|reconfiguring| !*reconfiguring)
                 .await
@@ -1062,7 +1062,7 @@ impl MultiNodeSlotPool {
         .await;
         match res {
             Ok(Ok(())) | Ok(Err(_)) => Ok(()),
-            Err(_) => Err(PoolDispatchError::ReconfigHoldTimeout),
+            Err(_) => Err(PoolDispatchError::ReconfigHoldTimeout(hold_timeout_ms)),
         }
     }
 

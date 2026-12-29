@@ -34,7 +34,14 @@ public sealed class NodeSupervisorClient : IDisposable
         }
         else
         {
-            _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            var defaultHandler = new SocketsHttpHandler
+            {
+                UseProxy = false,
+                ConnectTimeout = TimeSpan.FromSeconds(2),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                PooledConnectionIdleTimeout = TimeSpan.FromSeconds(90)
+            };
+            _http = new HttpClient(defaultHandler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
             _ownsHttp = true;
         }
     }
@@ -160,7 +167,10 @@ public sealed class NodeSupervisorClient : IDisposable
                 }
                 string desc = (nic.Description + " " + nic.Name).ToLowerInvariant();
                 if (desc.Contains("vpn") || desc.Contains("wireguard") || desc.Contains("virtual") ||
-                    desc.Contains("hyper-v") || desc.Contains("vethernet") || desc.Contains("bluetooth"))
+                    desc.Contains("hyper-v") || desc.Contains("vethernet") || desc.Contains("bluetooth") ||
+                    desc.Contains("docker") || desc.Contains("wsl") || desc.Contains("vmware") ||
+                    desc.Contains("virtualbox") || desc.Contains("tailscale") || desc.Contains("zerotier") ||
+                    desc.Contains("wintun") || desc.Contains("openvpn") || desc.Contains("npcap"))
                 {
                     continue;
                 }
@@ -172,9 +182,14 @@ public sealed class NodeSupervisorClient : IDisposable
                     NetworkInterfaceType.FastEthernetT or
                     NetworkInterfaceType.FastEthernetFx => NodeLinkClass.WiredEthernet,
                     NetworkInterfaceType.Wireless80211 => NodeLinkClass.Wifi,
-                    _ => NodeLinkClass.Unknown
+                    _ => (desc.Contains("ethernet") || desc.Contains("gbe") || desc.Contains("thunderbolt") || desc.Contains("rtl815") || desc.Contains("ax88179"))
+                        ? NodeLinkClass.WiredEthernet
+                        : NodeLinkClass.Unknown
                 };
                 if (linkClass == NodeLinkClass.Unknown) continue;
+                if (preferredMode == ClusterTransportMode.WifiLan && linkClass != NodeLinkClass.Wifi) continue;
+                if (preferredMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
+                    && linkClass != NodeLinkClass.WiredEthernet) continue;
 
                 double speedMbps = nic.Speed > 0 ? Math.Round(nic.Speed / 1_000_000.0, 1) : 0;
                 foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
@@ -182,10 +197,14 @@ public sealed class NodeSupervisorClient : IDisposable
                     if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
                     string ip = ua.Address.ToString();
                     if (!NodeApplianceFormatting.IsTrustedClusterLanIp(ip, linkClass)) continue;
+                    if (preferredMode == ClusterTransportMode.WifiLan && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip)) continue;
 
-                    int score = linkClass == NodeLinkClass.WiredEthernet ? 1000 : 100;
-                    if (preferredMode == ClusterTransportMode.EthernetDirect &&
-                        NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip))
+                    int score = preferredMode == ClusterTransportMode.WifiLan
+                        ? 1000
+                        : (linkClass == NodeLinkClass.WiredEthernet ? 1000 : 100);
+                    if (preferredMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch or ClusterTransportMode.Auto or ClusterTransportMode.MixedLan
+                        && linkClass == NodeLinkClass.WiredEthernet
+                        && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip))
                     {
                         score += 500;
                     }

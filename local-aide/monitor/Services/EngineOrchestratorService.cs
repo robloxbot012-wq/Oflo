@@ -31,13 +31,9 @@ public sealed class EngineOrchestratorService : IDisposable
     private readonly OfloConfigStore _configStore;
     private readonly OllamaCatalogService _catalog;
     private readonly SemaphoreSlim _applyGate = new(1, 1);
-    private readonly HttpClient _http = new(new SocketsHttpHandler
-    {
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
-    })
-    {
-        Timeout = Timeout.InfiniteTimeSpan
-    };
+    private readonly HttpClient _http = OfloHttpClients.CreateLanClient(
+        timeout: Timeout.InfiniteTimeSpan,
+        connectTimeout: TimeSpan.FromSeconds(3));
     private int _disposed;
 
     // Injectable delegates for deterministic rollback & Rust resolver unit tests
@@ -333,10 +329,11 @@ public sealed class EngineOrchestratorService : IDisposable
                     ? "ollama"
                     : "llama-server";
 
-                // In Cluster Server mode, when a model exceeds ServerPC's solo GPU VRAM (>85% of solo VRAM),
-                // let the local cluster orchestrator (:11438) launch llama-server in cross-PC PipelineSplit
-                // (--rpc --split-mode layer --tensor-split ...) instead of failing a solo switch-engine load.
-                bool isClusterServer = saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved);
+                // In Cluster Server or Host mode, when a model exceeds local solo GPU VRAM (>85% of solo VRAM),
+                // let the local cluster orchestrator (:11438) launch llama-server in cross-PC PipelineSplit/Hybrid
+                // (--rpc --split-mode layer --tensor-split + Strata offload) instead of failing a solo load.
+                bool isClusterServer = (saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved))
+                    || saved.Role == OfloRole.Host;
                 bool needsClusterPipeline = false;
                 if (isClusterServer && engineTarget == "llama-server")
                 {
@@ -669,9 +666,9 @@ public sealed class EngineOrchestratorService : IDisposable
                 if (!rbResp.IsSuccessStatusCode) return false;
             }
 
-            // Wait up to 90s for PipelineSplit llama-server + jstack-router to become healthy with the new model
+            // Wait up to 240s for PipelineSplit/Hybrid llama-server + jstack-router to become healthy with the new model
             string wantTag = (targetConfig.ActiveModel.Tag ?? "").Trim();
-            for (int i = 0; i < 90; i++)
+            for (int i = 0; i < 240; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 await Task.Delay(1000, ct);
@@ -688,7 +685,8 @@ public sealed class EngineOrchestratorService : IDisposable
                     string poolMode = cDoc.RootElement.TryGetProperty("inferencePoolMode", out var pm) ? (pm.GetString() ?? "") : "";
                     bool isPipelineMode = poolMode.Equals("pipeline_split", StringComparison.OrdinalIgnoreCase)
                         || poolMode.Equals("wired_rpc", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("wifi_rpc", StringComparison.OrdinalIgnoreCase);
+                        || poolMode.Equals("wifi_rpc", StringComparison.OrdinalIgnoreCase)
+                        || poolMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase);
                     if (!isPipelineMode) continue;
 
                     using var rResp = await _http.GetAsync("http://127.0.0.1:11434/router/status", pollCts.Token);

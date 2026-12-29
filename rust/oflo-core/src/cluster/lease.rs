@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -86,7 +86,7 @@ fn normalize_machine_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-fn canonical_machine_slug(node_id: &str, host_name: &str) -> String {
+pub(crate) fn canonical_machine_slug(node_id: &str, host_name: &str) -> String {
     let raw = if !host_name.trim().is_empty() {
         host_name.trim().to_ascii_lowercase()
     } else {
@@ -614,6 +614,16 @@ impl ClusterLeaseRegistry {
         Some(rec.clone())
     }
 
+    /// Returns the earliest `expires_utc` among all `Active` or `Draining` leases so the
+    /// coordinator reaper can sleep precisely until the next deadline instead of polling at 4 Hz.
+    pub fn next_expiry_utc(&self) -> Option<DateTime<Utc>> {
+        let map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|rec| matches!(rec.lease_state, LeaseState::Active | LeaseState::Draining))
+            .map(|rec| rec.expires_utc)
+            .min()
+    }
+
     /// Scans all leases and expires any `Active` or `Draining` lease with `expires_utc <= now`.
     /// Returns the list of newly expired `node_id`s and broadcasts `TopologyChangedEvent::NodeExpired`.
     pub fn reap_expired(&self, now: DateTime<Utc>) -> Vec<String> {
@@ -839,8 +849,10 @@ impl ClusterLeaseRegistry {
     }
 }
 
-/// Spawns the `250ms` Tokio reaper task for `ClusterLeaseRegistry`.
-pub fn spawn_lease_reaper(registry: Arc<ClusterLeaseRegistry>) -> tokio::task::JoinHandle<()> {
+/// Spawns the `250ms` Tokio reaper task for `ClusterLeaseRegistry` (test helper only;
+/// production cluster daemon runs a single deadline-driven reaper in `supervisor`).
+#[cfg(test)]
+pub fn spawn_lease_reaper(registry: std::sync::Arc<ClusterLeaseRegistry>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(REAPER_INTERVAL_MS));
         loop {
@@ -890,6 +902,7 @@ pub async fn send_worker_wake(
 mod tests {
     use super::*;
     use crate::cluster::models::{WireLinkClass, WorkerPhase};
+    use std::sync::Arc;
 
     fn make_cap(node_id: &str, contribute: bool) -> ClusterNodeCapability {
         ClusterNodeCapability {

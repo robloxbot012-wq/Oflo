@@ -23,6 +23,18 @@ public partial class WorkflowTreeControl : UserControl
     private string _liveClusterSummary = "";
     private int? _selectedSlotNumber;
     private bool _expandIdleSlots;
+    private bool _connectorRedrawQueued;
+
+    private void QueueRedrawConnectors()
+    {
+        if (_connectorRedrawQueued) return;
+        _connectorRedrawQueued = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _connectorRedrawQueued = false;
+            RedrawConnectors();
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
 
     public event Action<string, int>? StopSlotRequested;
     public event Action? StopAllSlotsRequested;
@@ -74,7 +86,7 @@ public partial class WorkflowTreeControl : UserControl
             _liveClusterModeBadge = modeBadge;
         _liveClusterSummary = summaryText ?? "";
         RenderClusterGpuFleetStrip(_liveClusterGpus);
-        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+        QueueRedrawConnectors();
     }
 
     public void Render(WorkflowChatSnapshot snap)
@@ -159,7 +171,7 @@ public partial class WorkflowTreeControl : UserControl
             : char.ToUpperInvariant(vf.StatusText[0]) + vf.StatusText[1..];
         VerifyFooterText.Text = $"{vfStatus} · {vf.FilesTouchedCount} Files Touched · {Formatters.FormatCount(vf.LocalTokensSaved)} Tokens Saved Locally";
 
-        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+        QueueRedrawConnectors();
     }
 
     private void RenderClusterGpuFleetStrip(IReadOnlyList<WorkflowClusterGpuCard> nodes)
@@ -593,13 +605,13 @@ public partial class WorkflowTreeControl : UserControl
         {
             _selectedSlotNumber = null;
             SlotDetailDrawer.Visibility = Visibility.Collapsed;
-            Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+            QueueRedrawConnectors();
             return;
         }
         _selectedSlotNumber = slotNum;
         if (_lastSnap != null)
             UpdateSlotDetailDrawer(slotNum, _lastSnap.LocalSlots);
-        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+        QueueRedrawConnectors();
     }
 
     private void UpdateSlotDetailDrawer(int slotNum, IReadOnlyList<LocalSlotCardState> slots)
@@ -933,21 +945,21 @@ public partial class WorkflowTreeControl : UserControl
         ConnectorCanvas.Children.Add(poly);
     }
 
-    private void OnTreeLayoutChanged(object sender, SizeChangedEventArgs e) => RedrawConnectors();
+    private void OnTreeLayoutChanged(object sender, SizeChangedEventArgs e) => QueueRedrawConnectors();
 
     private void SubagentsToggle_Click(object sender, RoutedEventArgs e)
     {
         SubagentsDrawer.Visibility = SubagentsDrawer.Visibility == Visibility.Visible
             ? Visibility.Collapsed
             : Visibility.Visible;
-        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+        QueueRedrawConnectors();
     }
 
     private void CloseSlotDetail_Click(object sender, RoutedEventArgs e)
     {
         _selectedSlotNumber = null;
         SlotDetailDrawer.Visibility = Visibility.Collapsed;
-        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+        QueueRedrawConnectors();
     }
 
     private void StopSelectedSlot_Click(object sender, RoutedEventArgs e)

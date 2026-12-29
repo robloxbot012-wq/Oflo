@@ -1154,17 +1154,22 @@ async fn handle_oflo_apply_model(
     next.slots = computed_slots;
 
     match st.config_store.save(next, true) {
-        Ok(saved) => Json(EngineApplyResult {
-            ok: true,
-            message: format!(
-                "Applied {} ({} slots).",
-                saved.config.active_model.tag, saved.config.slots.resolved_count
-            ),
-            config: saved.config,
-            rolled_back: false,
-            error_detail: None,
-        })
-        .into_response(),
+        Ok(saved) => {
+            st.cluster_supervisor.notify_inference_reconcile(
+                crate::cluster::inference_orchestrator::TransitionReason::ModelChanged,
+            );
+            Json(EngineApplyResult {
+                ok: true,
+                message: format!(
+                    "Applied {} ({} slots).",
+                    saved.config.active_model.tag, saved.config.slots.resolved_count
+                ),
+                config: saved.config,
+                rolled_back: false,
+                error_detail: None,
+            })
+            .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),

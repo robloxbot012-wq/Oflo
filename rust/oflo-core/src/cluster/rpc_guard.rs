@@ -9,10 +9,10 @@ use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::watch;
 
-/// 512 KiB bidirectional copy buffers minimize syscall overhead on 2.5 Gbps Ethernet
-/// tensor streaming while still flushing every small RPC frame immediately.
-const RPC_COPY_BUF_BYTES: usize = 512 * 1024;
-const RPC_SOCKET_BUF_BYTES: u32 = 512 * 1024;
+/// 1 MiB bidirectional copy & socket buffers minimize syscall overhead on 2.5 Gbps Ethernet
+/// tensor streaming while still flushing every small RPC frame immediately via TCP_NODELAY.
+const RPC_COPY_BUF_BYTES: usize = 1024 * 1024;
+const RPC_SOCKET_BUF_BYTES: u32 = 1024 * 1024;
 
 async fn connect_rpc_backend(addr: SocketAddr) -> io::Result<TcpStream> {
     let sock = if addr.is_ipv4() {
@@ -23,13 +23,21 @@ async fn connect_rpc_backend(addr: SocketAddr) -> io::Result<TcpStream> {
     let _ = sock.set_nodelay(true);
     let _ = sock.set_recv_buffer_size(RPC_SOCKET_BUF_BYTES);
     let _ = sock.set_send_buffer_size(RPC_SOCKET_BUF_BYTES);
-    sock.connect(addr).await
+    let stream = sock.connect(addr).await?;
+    let _ = configure_rpc_tcp_nodelay(&stream);
+    Ok(stream)
 }
 
-/// Enables `TCP_NODELAY` on an RPC socket so small ggml-rpc control/tensor frames
-/// are transmitted immediately without Nagle + delayed-ACK stalls.
+/// Enables `TCP_NODELAY` and 30s TCP keepalive on an RPC socket so small ggml-rpc frames
+/// are flushed immediately and dead LAN peers are detected promptly.
 pub(crate) fn configure_rpc_tcp_nodelay(stream: &TcpStream) -> io::Result<()> {
-    stream.set_nodelay(true)
+    stream.set_nodelay(true)?;
+    let sock_ref = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock_ref.set_tcp_keepalive(&ka);
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

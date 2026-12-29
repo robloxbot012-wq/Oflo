@@ -27,7 +27,9 @@ public sealed record OfloHostInfo(
     [property: JsonPropertyName("slots")] int Slots,
     [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
     [property: JsonPropertyName("configVersion")] long ConfigVersion,
-    [property: JsonPropertyName("appVersion")] string AppVersion = ""
+    [property: JsonPropertyName("appVersion")] string AppVersion = "",
+    [property: JsonPropertyName("isCoordinator")] bool? IsCoordinator = null,
+    [property: JsonPropertyName("nodeMode")] string NodeMode = ""
 );
 
 public sealed record OfloUpdateStatusResponse(
@@ -185,19 +187,10 @@ public sealed class OfloControlClient : IDisposable
         }
     }
 
-    private static HttpClient CreateDefaultHttpClient()
-    {
-        var handler = new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromSeconds(30),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        };
-        return new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromSeconds(240)
-        };
-    }
+    private static HttpClient CreateDefaultHttpClient() =>
+        OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromSeconds(240),
+            connectTimeout: TimeSpan.FromSeconds(3));
 
     public static bool TryBuildValidatedBaseUri(string? hostIp, int monitorPort, out Uri? baseUri, out string error)
     {

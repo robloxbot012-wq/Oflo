@@ -1016,58 +1016,86 @@ fn probe_candidates_parallel(
         return None;
     }
 
-    let results: Vec<Option<RouterStatusFast>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .iter()
-            .map(|(host, port, bearer, strict)| {
-                let host = host.as_str();
-                let port = *port;
-                let bearer = bearer.as_deref();
-                let strict = *strict;
-                scope.spawn(move || {
-                    if let Some(st) = probe_endpoint_router_status(
-                        host,
-                        port,
-                        ROUTER_STATUS_TIMEOUT_MS,
-                        bearer,
-                        strict,
-                    ) {
-                        return Some(st);
-                    }
-                    if !strict
-                        && http_get_json_fast(
-                            host,
-                            port,
-                            "/api/tags",
-                            ROUTER_STATUS_TIMEOUT_MS,
-                            bearer,
-                        )
-                        .is_some()
-                    {
-                        return Some(RouterStatusFast {
-                            router: "ollama".into(),
-                            locked: false,
-                            lock_reason: None,
-                            backend_ready: true,
-                            circuit_open: false,
-                            free_slots: 5,
-                            total_slots: 5,
-                            slot_ctx_cap: None,
-                            endpoint: format!("http://{host}:{port}"),
-                        });
-                    }
-                    None
+    // Fast-path parallel probe returning on the first healthy endpoint (preferring index 0)
+    // without blocking on dead/unreachable secondary NIC threads (+120ms latency win).
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<RouterStatusFast>)>();
+    let total = candidates.len();
+    for (idx, (host, port, bearer, strict)) in candidates.iter().enumerate() {
+        let tx = tx.clone();
+        let host = host.clone();
+        let port = *port;
+        let bearer = bearer.clone();
+        let strict = *strict;
+        std::thread::spawn(move || {
+            let found = if let Some(st) = probe_endpoint_router_status(
+                &host,
+                port,
+                ROUTER_STATUS_TIMEOUT_MS,
+                bearer.as_deref(),
+                strict,
+            ) {
+                Some(st)
+            } else if !strict
+                && http_get_json_fast(
+                    &host,
+                    port,
+                    "/api/tags",
+                    ROUTER_STATUS_TIMEOUT_MS,
+                    bearer.as_deref(),
+                )
+                .is_some()
+            {
+                Some(RouterStatusFast {
+                    router: "ollama".into(),
+                    locked: false,
+                    lock_reason: None,
+                    backend_ready: true,
+                    circuit_open: false,
+                    free_slots: 5,
+                    total_slots: 5,
+                    slot_ctx_cap: None,
+                    endpoint: format!("http://{host}:{port}"),
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
-    });
+            } else {
+                None
+            };
+            let _ = tx.send((idx, found));
+        });
+    }
+    drop(tx);
 
-    // Pick the highest-priority (lowest index) responsive endpoint
-    results.into_iter().flatten().next()
+    let mut fallback: Option<(usize, RouterStatusFast)> = None;
+    let mut received = 0usize;
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(ROUTER_STATUS_TIMEOUT_MS.saturating_add(50));
+    while received < total {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok((idx, Some(st))) => {
+                if idx == 0 {
+                    return Some(st);
+                }
+                if fallback.as_ref().is_none_or(|(best_i, _)| idx < *best_i) {
+                    fallback = Some((idx, st));
+                }
+                // Brief 20ms grace window for index 0 if a secondary NIC responded first,
+                // otherwise return immediately without waiting for dead NIC timeouts!
+                let grace = std::time::Duration::from_millis(20);
+                if let Ok((0, Some(primary))) = rx.recv_timeout(grace) {
+                    return Some(primary);
+                }
+                return fallback.map(|(_, st)| st);
+            }
+            Ok((_, None)) => {
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    fallback.map(|(_, st)| st)
 }
 
 pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast> {

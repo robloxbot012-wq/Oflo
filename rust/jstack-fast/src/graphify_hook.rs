@@ -218,33 +218,11 @@ pub fn save_session_cursor_in(auto_home: &Path, cursor: &SessionCursor) {
 }
 
 fn resolve_python() -> String {
-    if let Ok(p) = env::var("JSTACK_PYTHON_EXE") {
-        if !p.trim().is_empty() {
-            return p;
-        }
-    }
     let repo = find_jstack_root();
-    if let Ok(raw) = std::fs::read_to_string(repo.join("jstack.local.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-            if let Some(p) = v.get("python").and_then(Value::as_str) {
-                if std::path::Path::new(p).is_file() {
-                    return p.to_string();
-                }
-            }
-        }
+    if let Some((path, _)) = oflo_core::python_env::resolve_graphify_python(&repo, None) {
+        return path.to_string_lossy().into_owned();
     }
-    if let Ok(home) = env::var("USERPROFILE") {
-        let py314 = PathBuf::from(home)
-            .join("AppData")
-            .join("Local")
-            .join("Python")
-            .join("pythoncore-3.14-64")
-            .join("python.exe");
-        if py314.is_file() {
-            return py314.to_string_lossy().into_owned();
-        }
-    }
-    "python".into()
+    String::new()
 }
 
 /// Synced 1:1 with all 105 CODE_EXTENSIONS in graphify/graphify/auto/guardrails.py.

@@ -18,7 +18,13 @@ namespace LocalAideMonitor.Views.Settings;
 
 public partial class QuickTestSettingsPanel : UserControl
 {
-    private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(90),
+        MaxConnectionsPerServer = 8
+    }) { Timeout = Timeout.InfiniteTimeSpan };
     private OfloConfigStore? _configStore;
     private CancellationTokenSource? _activeCts;
     private readonly List<Dictionary<string, string>> _history = new();
@@ -71,38 +77,47 @@ public partial class QuickTestSettingsPanel : UserControl
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
         string activeTag = "";
         string modelFound = "";
-        try
+        var infoTask = Task.Run(async () =>
         {
-            using var infoResp = await SharedHttp.GetAsync($"http://{_monitorHost}:{_monitorPort}/oflo/info", cts.Token);
-            if (infoResp.IsSuccessStatusCode)
+            try
             {
-                using var doc = JsonDocument.Parse(await infoResp.Content.ReadAsStringAsync(cts.Token));
-                if (doc.RootElement.TryGetProperty("activeModel", out var am))
-                    activeTag = am.GetString() ?? "";
-            }
-        }
-        catch { }
-
-        try
-        {
-            using var mResp = await SharedHttp.GetAsync($"{_routerBaseUrl}/v1/models", cts.Token);
-            if (mResp.IsSuccessStatusCode)
-            {
-                using var doc = JsonDocument.Parse(await mResp.Content.ReadAsStringAsync(cts.Token));
-                if (doc.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                using var infoResp = await SharedHttp.GetAsync($"http://{_monitorHost}:{_monitorPort}/oflo/info", cts.Token).ConfigureAwait(false);
+                if (infoResp.IsSuccessStatusCode)
                 {
-                    foreach (var item in arr.EnumerateArray())
+                    using var doc = JsonDocument.Parse(await infoResp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+                    if (doc.RootElement.TryGetProperty("activeModel", out var am))
+                        return am.GetString() ?? "";
+                }
+            }
+            catch { }
+            return "";
+        }, cts.Token);
+
+        var modelsTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var mResp = await SharedHttp.GetAsync($"{_routerBaseUrl}/v1/models", cts.Token).ConfigureAwait(false);
+                if (mResp.IsSuccessStatusCode)
+                {
+                    using var doc = JsonDocument.Parse(await mResp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+                    if (doc.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
                     {
-                        if (item.TryGetProperty("id", out var idEl) && !string.IsNullOrWhiteSpace(idEl.GetString()))
+                        foreach (var item in arr.EnumerateArray())
                         {
-                            modelFound = idEl.GetString()!;
-                            break;
+                            if (item.TryGetProperty("id", out var idEl) && !string.IsNullOrWhiteSpace(idEl.GetString()))
+                                return idEl.GetString()!;
                         }
                     }
                 }
             }
-        }
-        catch { }
+            catch { }
+            return "";
+        }, cts.Token);
+
+        await Task.WhenAll(infoTask, modelsTask);
+        activeTag = infoTask.Result;
+        modelFound = modelsTask.Result;
 
         string bestModel = !string.IsNullOrWhiteSpace(modelFound) ? modelFound : activeTag;
         await Dispatcher.InvokeAsync(() =>
@@ -175,6 +190,7 @@ public partial class QuickTestSettingsPanel : UserControl
                 model,
                 messages = _history,
                 stream = true,
+                cache_prompt = true,
                 temperature = 0.6,
                 max_tokens = maxTokens
             });
@@ -182,6 +198,7 @@ public partial class QuickTestSettingsPanel : UserControl
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
+            req.Headers.TryAddWithoutValidation("X-Aide-Priority", "interactive");
             using var resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, _activeCts.Token);
             if (!resp.IsSuccessStatusCode)
             {
@@ -221,14 +238,17 @@ public partial class QuickTestSettingsPanel : UserControl
                             replyBuf.Append(piece);
                             double genSec = Math.Max(0.001, sw.Elapsed.TotalSeconds - ttftSec.Value);
                             double tps = chunks / genSec;
-                            await Dispatcher.InvokeAsync(() =>
+                            string pieceCopy = piece;
+                            double ttftCopy = ttftSec.Value;
+                            int chunksCopy = chunks;
+                            _ = Dispatcher.BeginInvoke(new Action(() =>
                             {
-                                TranscriptBox.Text = sb.ToString() + replyBuf.ToString();
+                                TranscriptBox.AppendText(pieceCopy);
                                 TranscriptScroll.ScrollToEnd();
                                 MetricsBadgeText.Text = string.Create(
                                     CultureInfo.InvariantCulture,
-                                    $"TTFT {ttftSec.Value:0.2}s · {tps:0.1} tok/s · {chunks} tok");
-                            });
+                                    $"TTFT {ttftCopy:0.2}s · {tps:0.1} tok/s · {chunksCopy} tok");
+                            }), System.Windows.Threading.DispatcherPriority.Background);
                         }
                     }
                 }

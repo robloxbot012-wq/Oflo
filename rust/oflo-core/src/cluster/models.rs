@@ -123,13 +123,44 @@ impl ClusterTransportMode {
     pub fn allows_wired_link_local(self) -> bool {
         matches!(
             self,
-            ClusterTransportMode::Auto | ClusterTransportMode::EthernetDirect
+            ClusterTransportMode::Auto
+                | ClusterTransportMode::EthernetDirect
+                | ClusterTransportMode::EthernetSwitch
+                | ClusterTransportMode::MixedLan
         )
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_', ' '], "")
+            .as_str()
+        {
+            "auto" | "lan" => Some(ClusterTransportMode::Auto),
+            "ethernetdirect" | "direct" | "ethernet" => Some(ClusterTransportMode::EthernetDirect),
+            "ethernetswitch" | "switch" => Some(ClusterTransportMode::EthernetSwitch),
+            "wifilan" | "wifi" | "wireless" => Some(ClusterTransportMode::WifiLan),
+            "mixedlan" | "mixed" => Some(ClusterTransportMode::MixedLan),
+            _ => None,
+        }
     }
 
     pub fn network_link_mode(self) -> ClusterNetworkLinkMode {
         ClusterNetworkLinkMode::from_transport_mode(self)
     }
+}
+
+/// Fault domain attached to `ClusterNodeCapability::worker_error` so inference banners
+/// never display unrelated training or Python venv failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkerErrorDomain {
+    #[default]
+    Inference,
+    Training,
+    Network,
+    System,
 }
 
 /// High-level Cluster Machine Role toggleable in Connect & Server Settings:
@@ -2884,6 +2915,8 @@ pub struct ClusterNodeCapability {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_error_domain: Option<WorkerErrorDomain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_progress_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_steps_per_sec: Option<f64>,
@@ -2944,6 +2977,7 @@ impl Default for ClusterNodeCapability {
             local_inference_port: DEFAULT_SLOT_GUARD_PORT,
             worker_phase: WorkerPhase::Idle,
             worker_error: None,
+            worker_error_domain: None,
             sync_progress_pct: None,
             observed_steps_per_sec: None,
             gpu_bw_gbps: None,

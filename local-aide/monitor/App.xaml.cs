@@ -253,13 +253,17 @@ public partial class App : System.Windows.Application
             trainingAdvisorOverride: _trainingOrchestrator.ComputeRecommendationForConfig,
             trainingApplyOverride: _trainingOrchestrator.ApplySelectionLocal);
 
-        _ofloStore.ConfigChanged += cfg =>
+        _ofloStore.ConfigChangedWithOrigin += (cfg, origin) =>
         {
             _poller?.ReloadOfloConfig();
             SyncLanDiscoveryForRole(cfg);
             SyncClusterDaemonForRole(cfg);
-            if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            if (origin == ConfigSaveOrigin.LocalUser
+                && cfg.LanHost != null
+                && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            {
                 _autoUpdateService?.TriggerPeerSyncSoon(2500);
+            }
         };
         _pairingManager.PairingStateChanged += () =>
         {
@@ -285,7 +289,6 @@ public partial class App : System.Windows.Application
         {
             if (_cloudCoord != null)
             {
-                _cloudCoord.ClearCache();
                 _ = _cloudCoord.RefreshAsync();
             }
         };

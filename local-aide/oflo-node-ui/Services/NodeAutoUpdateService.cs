@@ -428,8 +428,12 @@ public sealed class NodeAutoUpdateService : IDisposable
         if (IsNewerVersion(remoteTag, currentVersion))
             return true;
 
-        // Same-version hotfix refresh detection (e.g. v5.0.0 asset updated with newer SHA-256)
-        if (!string.IsNullOrWhiteSpace(cleanSha)
+        // Same-version hotfix refresh detection (strictly restricted to GitHub Releases; never
+        // overwrite a LAN/coordinator-pushed build whose dynamic zip hash differs from SHA256SUMS.txt).
+        bool fromLanPush = state.LastSource.Equals("lan-push", StringComparison.OrdinalIgnoreCase)
+            || state.LastSource.Equals("coordinator-push", StringComparison.OrdinalIgnoreCase);
+        if (!fromLanPush
+            && !string.IsNullOrWhiteSpace(cleanSha)
             && !string.IsNullOrWhiteSpace(state.InstalledSha256)
             && !cleanSha.Equals(state.InstalledSha256, StringComparison.OrdinalIgnoreCase))
         {

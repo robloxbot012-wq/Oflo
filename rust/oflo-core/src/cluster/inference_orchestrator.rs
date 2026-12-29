@@ -1140,6 +1140,7 @@ impl InferenceOrchestratorActor {
                                 } else {
                                     Some(fallback_plan.tensor_split.clone())
                                 },
+                                strata_plan: fallback_plan.strata_plan.clone(),
                                 load_timeout: Duration::from_secs(60),
                                 hold_timeout_ms,
                                 router_reconfiguring_url: Some(input.router_base_url.clone()),
@@ -1240,6 +1241,7 @@ impl InferenceOrchestratorActor {
                                     device_order: plan.device_order.clone(),
                                     rpc_endpoints: plan.rpc_endpoints.clone(),
                                     tensor_split: None,
+                                    strata_plan: plan.strata_plan.clone(),
                                     load_timeout: Duration::from_secs(60),
                                     hold_timeout_ms,
                                     router_reconfiguring_url: Some(input.router_base_url.clone()),
@@ -1339,7 +1341,7 @@ impl InferenceOrchestratorActor {
             plan.remote_rpc_bytes_estimate,
             estimate_link_bytes_per_sec(plan.slowest_rpc_link_class),
         );
-        let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 60_000);
+        let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 240_000);
         let _ = self
             .hooks
             .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
@@ -1403,6 +1405,7 @@ impl InferenceOrchestratorActor {
             .collect();
         if !rpc_node_ids.is_empty() {
             let ready_deadline = Instant::now() + self.worker_ready_timeout;
+            let mut all_rpc_ready = false;
             while Instant::now() < ready_deadline {
                 if self.hooks.is_training_active() {
                     let _ = self
@@ -1417,9 +1420,26 @@ impl InferenceOrchestratorActor {
                     return;
                 }
                 if self.hooks.workers_rpc_ready(&rpc_node_ids) {
+                    all_rpc_ready = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if !all_rpc_ready {
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.last_error = Some(format!(
+                    "RPC worker(s) [{}] did not reach RpcServing within {}s; preserving current topology.",
+                    rpc_node_ids.join(", "),
+                    self.worker_ready_timeout.as_secs()
+                ));
+                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
+                self.last_failed_at = Some(Instant::now());
+                self.state = OrchestratorState::from_active(previous);
+                self.publish_snapshot();
+                return;
             }
         }
 
@@ -1465,6 +1485,7 @@ impl InferenceOrchestratorActor {
             } else {
                 Some(plan.tensor_split.clone())
             },
+            strata_plan: plan.strata_plan.clone(),
             load_timeout,
             hold_timeout_ms,
             router_reconfiguring_url: Some(input.router_base_url.clone()),

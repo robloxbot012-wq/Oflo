@@ -16,6 +16,7 @@ public partial class NodeMainWindow : Window
     private NodeApplianceStatus _latestStatus;
     private bool _allowRealClose;
     private bool _busy;
+    private int _refreshInFlight;
 
     public event Action? MinimizeToTrayRequested;
     public event Action<NodeApplianceStatus>? StatusRefreshed;
@@ -33,8 +34,23 @@ public partial class NodeMainWindow : Window
             _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             _pollTimer.Tick += async (_, _) => await RefreshStatusAsync();
             _pollTimer.Start();
-            Loaded += async (_, _) => await RefreshStatusAsync();
+            StateChanged += (_, _) => UpdatePollCadence();
+            IsVisibleChanged += (_, _) => UpdatePollCadence();
+            Loaded += async (_, _) =>
+            {
+                UpdatePollCadence();
+                await RefreshStatusAsync();
+            };
         }
+    }
+
+    private void UpdatePollCadence()
+    {
+        if (_pollTimer == null) return;
+        bool minimizedOrHidden = WindowState == WindowState.Minimized || !IsVisible;
+        var desired = minimizedOrHidden ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(3);
+        if (_pollTimer.Interval != desired)
+            _pollTimer.Interval = desired;
     }
 
     internal void AllowRealClose() => _allowRealClose = true;
@@ -60,9 +76,18 @@ public partial class NodeMainWindow : Window
 
     public async Task RefreshStatusAsync()
     {
-        var snap = await _client.GetStatusAsync();
-        ApplyStatusSnapshot(snap);
-        StatusRefreshed?.Invoke(snap);
+        if (Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) != 0)
+            return;
+        try
+        {
+            var snap = await _client.GetStatusAsync();
+            ApplyStatusSnapshot(snap);
+            StatusRefreshed?.Invoke(snap);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _refreshInFlight, 0);
+        }
     }
 
     public void ApplyStatusSnapshot(NodeApplianceStatus status)

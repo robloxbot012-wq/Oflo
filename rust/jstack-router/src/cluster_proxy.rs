@@ -17,7 +17,6 @@ use axum::{
 };
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::StreamExt;
 use oflo_core::cluster::models::{LinkClass, NetcodeTelemetry, SessionPhase};
 use oflo_core::cluster::netcode::{
     engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher},
@@ -31,6 +30,7 @@ use oflo_core::cluster::netcode::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -211,6 +211,7 @@ struct ActiveClusterRuntime {
     detokenize_base_url: Option<String>,
     coordinator_cfg: NetcodeCoordinatorConfig,
     active_backbone_nodes: usize,
+    stop_token_cache: Mutex<HashMap<String, Vec<u32>>>,
 }
 
 /// Live in-process cluster routing bridge attached to `jstack-router`'s `AppState`.
@@ -285,6 +286,7 @@ impl ClusterRouterBridge {
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: active_backbone_nodes.max(1),
+            stop_token_cache: Mutex::new(HashMap::new()),
         });
 
         Arc::new(Self {
@@ -410,6 +412,7 @@ impl ClusterRouterBridge {
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: backbone_nodes,
+            stop_token_cache: Mutex::new(HashMap::new()),
         });
 
         *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt);
@@ -631,9 +634,33 @@ impl ClusterRouterBridge {
         }
         let prompt_token_count = prompt_tokens.len() as u64;
 
-        // Resolve OpenAI `stop` and Ollama `options.stop` strings into exact token stop sequences.
+        // Resolve OpenAI `stop` and Ollama `options.stop` strings into exact token stop sequences,
+        // using the per-runtime stop-token cache to eliminate repeat HTTP `/tokenize` RTTs.
         for stop_str in extract_stop_strings(body) {
-            if let Ok(stop_toks) = rt.verify_backend.tokenize(&stop_str).await {
+            let cached = rt
+                .stop_token_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&stop_str)
+                .cloned();
+            let resolved = match cached {
+                Some(toks) => Some(toks),
+                None => match rt.verify_backend.tokenize(&stop_str).await {
+                    Ok(toks) if !toks.is_empty() => {
+                        let mut map = rt
+                            .stop_token_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map.len() >= 128 {
+                            map.clear();
+                        }
+                        map.insert(stop_str, toks.clone());
+                        Some(toks)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(stop_toks) = resolved {
                 if !stop_toks.is_empty() && !sampler_cfg.stop_sequences.contains(&stop_toks) {
                     sampler_cfg.stop_sequences.push(stop_toks);
                 }
@@ -971,18 +998,8 @@ impl ClusterRouterBridge {
             return backbone_degraded_response(kind, reason);
         };
 
-        // Check fallback upstream health quickly so we fail fast if fallback is also down.
-        let health_ok = http_client
-            .get(format!("{base_url}/health"))
-            .timeout(Duration::from_millis(800))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        if !health_ok {
-            return backbone_degraded_response(kind, reason);
-        }
-
+        // Forward directly to the fallback upstream without a redundant pre-flight `/health` RTT;
+        // any connect failure or non-2xx status below degrades cleanly to `backbone_degraded_response`.
         let t0 = Instant::now();
         let target_url = format!("{base_url}{}", kind.upstream_path());
         let mut req_builder = http_client.post(&target_url);
@@ -1175,89 +1192,21 @@ impl ClusterRouterBridge {
                 .unwrap();
         }
 
-        // Streaming OpenAI SSE -> Ollama NDJSON translation for fail-open fallback
+        // Streaming OpenAI SSE -> Ollama NDJSON translation via shared translator
+        let is_generate = matches!(kind, ClusterEndpointKind::OllamaGenerate);
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
             let _guard = slot_guard;
-            let mut byte_stream = up_res.bytes_stream();
-            let mut buf = String::new();
-            let mut finish_reason = "stop".to_string();
-            let mut prompt_tokens: u64 = 0;
-            let mut completion_tokens: u64 = 0;
-
-            while let Some(chunk_res) = byte_stream.next().await {
-                let chunk = match chunk_res {
-                    Ok(c) => c,
-                    Err(_) => break,
-                };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                let mut consumed = 0usize;
-                while let Some(rel_nl) = buf[consumed..].find('\n') {
-                    let raw_line = buf[consumed..consumed + rel_nl].trim();
-                    consumed += rel_nl + 1;
-                    let Some(data) = raw_line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-                    let Ok(evt) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-                    if let Some(u) = evt.get("usage") {
-                        if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                            prompt_tokens = p;
-                        }
-                        if let Some(c) = u.get("completion_tokens").and_then(Value::as_u64) {
-                            completion_tokens = c;
-                        }
-                    }
-                    let Some(ch) = evt.get("choices").and_then(|c| c.get(0)) else {
-                        continue;
-                    };
-                    if let Some(fr) = ch.get("finish_reason").and_then(Value::as_str) {
-                        if !fr.is_empty() {
-                            finish_reason = fr.to_string();
-                        }
-                    }
-                    let piece = ch
-                        .get("delta")
-                        .and_then(|d| d.get("content"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !piece.is_empty() {
-                        completion_tokens = completion_tokens.saturating_add(1);
-                        let line = format_stream_chunk(
-                            kind,
-                            "ollama-fallback",
-                            0,
-                            &model_owned,
-                            piece,
-                            false,
-                        );
-                        if tx.send(Ok(Bytes::from(line))).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                if consumed > 0 {
-                    buf.drain(..consumed);
-                }
-            }
-
-            let total_ns = t0.elapsed().as_nanos() as u64;
-            let done_line = format_stream_done(
-                kind,
-                "ollama-fallback",
-                0,
+            let _ = crate::ollama_compat::translate_openai_sse_to_ollama_ndjson(
+                up_res.bytes_stream(),
+                None,
                 &model_owned,
-                &finish_reason,
-                prompt_tokens,
-                completion_tokens,
-                total_ns,
-            );
-            let _ = tx.send(Ok(Bytes::from(done_line))).await;
+                is_generate,
+                t0,
+                None,
+                &tx,
+            )
+            .await;
         });
 
         let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));

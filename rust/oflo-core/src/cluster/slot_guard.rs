@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 #[derive(Debug, Clone)]
 pub struct SlotGuardConfig {
@@ -76,6 +76,7 @@ struct SlotGuardState {
     auth_token: String,
     client: reqwest::Client,
     deadline: Mutex<Instant>,
+    deadline_tx: watch::Sender<Instant>,
     deadman_triggered: AtomicBool,
     deadman_notify: Arc<Notify>,
     child_guard: Mutex<Option<ZeroZombieChildGuard>>,
@@ -103,8 +104,10 @@ impl SlotGuardHandle {
             return false;
         }
         let clamped = ttl.min(Duration::from_millis(DEFAULT_CLUSTER_LEASE_TTL_MS));
+        let next_deadline = Instant::now() + clamped;
         let mut dl = self.state.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        *dl = Instant::now() + clamped;
+        *dl = next_deadline;
+        let _ = self.state.deadline_tx.send(next_deadline);
         true
     }
 
@@ -244,16 +247,12 @@ pub fn bind_tuned_tcp_listener(
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
-    #[cfg(unix)]
     let _ = sock.set_reuseaddr(true);
     let _ = sock.set_nodelay(true);
-    #[cfg(not(windows))]
     if let Some(buf) = socket_buf_bytes {
         let _ = sock.set_recv_buffer_size(buf);
         let _ = sock.set_send_buffer_size(buf);
     }
-    #[cfg(windows)]
-    let _ = socket_buf_bytes;
     sock.bind(addr)?;
     sock.listen(1024)
 }
@@ -318,25 +317,28 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
             ));
         }
     }
-    let listener = bind_tuned_tcp_listener(cfg.bind_addr, Some(256 * 1024))?;
+    let listener = bind_tuned_tcp_listener(cfg.bind_addr, Some(1024 * 1024))?;
     let local_addr = listener.local_addr()?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .no_proxy()
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(16)
         .build()
         .map_err(|e| io::Error::other(e.to_string()))?;
     let ttl = cfg.lease_ttl.min(Duration::from_millis(DEFAULT_CLUSTER_LEASE_TTL_MS));
+    let initial_deadline = Instant::now() + ttl;
+    let (deadline_tx, mut deadline_rx) = watch::channel(initial_deadline);
     let state = Arc::new(SlotGuardState {
         backend_base_url: format!("http://{}", cfg.backend_addr),
         coordinator_ips,
         coordinator_link_class: cfg.coordinator_link_class,
         auth_token: cfg.auth_token,
         client,
-        deadline: Mutex::new(Instant::now() + ttl),
+        deadline: Mutex::new(initial_deadline),
+        deadline_tx,
         deadman_triggered: AtomicBool::new(false),
         deadman_notify: Arc::new(Notify::new()),
         child_guard: Mutex::new(None),
@@ -351,15 +353,11 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
 
     let wd_state = Arc::clone(&state);
     let watchdog_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut stop_tx = Some(deadman_shutdown_tx);
         loop {
-            tick.tick().await;
-            let expired = {
-                let dl = wd_state.deadline.lock().unwrap_or_else(|e| e.into_inner());
-                Instant::now() >= *dl
-            };
-            if expired {
+            let target = *deadline_rx.borrow_and_update();
+            let now = Instant::now();
+            if now >= target {
                 wd_state.deadman_triggered.store(true, Ordering::SeqCst);
                 if let Some(mut child) = wd_state
                     .child_guard
@@ -374,6 +372,14 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
                     let _ = tx.send(());
                 }
                 break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(target)) => {}
+                changed = deadline_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });

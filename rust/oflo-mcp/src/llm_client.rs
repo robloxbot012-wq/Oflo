@@ -677,6 +677,7 @@ pub struct LocalLlmClient {
     store: Arc<OfloConfigStore>,
     telemetry: Arc<TelemetryEmitter>,
     http: OnceLock<reqwest::Client>,
+    last_healthy_base_url: std::sync::Mutex<Option<String>>,
 }
 
 impl LocalLlmClient {
@@ -685,13 +686,14 @@ impl LocalLlmClient {
             store,
             telemetry,
             http: OnceLock::new(),
+            last_healthy_base_url: std::sync::Mutex::new(None),
         }
     }
 
     fn client(&self) -> &reqwest::Client {
         self.http.get_or_init(|| {
             reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(4))
+                .connect_timeout(Duration::from_millis(500))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(8)
                 .tcp_keepalive(Duration::from_secs(30))
@@ -1015,7 +1017,20 @@ impl LocalLlmClient {
         let started = Instant::now();
         let total_timeout = Duration::from_millis(req.timeout_ms.clamp(3000, 95_000));
         let deadline = started + total_timeout;
-        let candidates: Vec<&ResolvedEndpoint> = endpoints.iter().take(3).collect();
+        let last_healthy = self
+            .last_healthy_base_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let mut candidates: Vec<&ResolvedEndpoint> = endpoints.iter().take(3).collect();
+        if let Some(ref healthy_url) = last_healthy {
+            if let Some(pos) = candidates.iter().position(|e| e.ollama_base_url == *healthy_url) {
+                if pos > 0 {
+                    let ep = candidates.remove(pos);
+                    candidates.insert(0, ep);
+                }
+            }
+        }
         let mut last_err = String::from("no reachable endpoint");
         let mut chosen_ep = primary_ep.clone();
         let mut hit_client_error = false;
@@ -1047,6 +1062,9 @@ impl LocalLlmClient {
                 .await
             {
                 Ok(stream_res) => {
+                    if let Ok(mut guard) = self.last_healthy_base_url.lock() {
+                        *guard = Some(ep.ollama_base_url.clone());
+                    }
                     record_circuit_success(self.store.state_dir());
                     let dur_ms = started.elapsed().as_millis().max(1) as i64;
                     let p_tok = if stream_res.prompt_tokens > 0 {

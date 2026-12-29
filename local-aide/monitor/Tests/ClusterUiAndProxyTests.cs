@@ -1565,15 +1565,24 @@ public sealed class ClusterUiAndProxyTests
             var (epIp, _, _) = HarnessRegistryService.ResolveHostEndpoint(clientEth);
             Assert.Equal("169.254.44.10", epIp);
 
-            // 2. Client PC in standard LAN mode rejects 169.254.x.x link-local (strict RFC1918)
+            // 2. Client PC in LAN (Auto/Mixed) allows wired link-local; Wi-Fi mode strictly rejects 169.254.x.x
             var clientLan = store.Save(OfloConfig.Default with
             {
                 Role = OfloRole.Client,
                 NetworkLinkMode = ClusterNetworkLinkMode.Lan,
                 LanHost = ethBinding
             }, projectCompatFiles: false);
-            Assert.False(OfloConfigStore.AllowsWiredLinkLocal(clientLan));
-            Assert.Null(clientLan.LanHost);
+            Assert.True(OfloConfigStore.AllowsWiredLinkLocal(clientLan));
+            Assert.NotNull(clientLan.LanHost);
+
+            var clientWifi = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                NetworkLinkMode = ClusterNetworkLinkMode.Wifi,
+                LanHost = ethBinding
+            }, projectCompatFiles: false);
+            Assert.False(OfloConfigStore.AllowsWiredLinkLocal(clientWifi));
+            Assert.Null(clientWifi.LanHost);
 
             // 3. GPU Server in Ethernet mode permits wired link-local
             var hostEth = store.Save(OfloConfig.Default with

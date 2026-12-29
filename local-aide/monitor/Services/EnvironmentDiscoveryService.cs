@@ -243,48 +243,7 @@ public sealed class EnvironmentDiscoveryService
     }
 
     private (string? Path, bool Verified) FindGraphifyPython(AppSettings? settings, string home, string repoRoot)
-    {
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(settings?.GraphifyPythonPath))
-            candidates.Add(settings!.GraphifyPythonPath.Trim());
-
-        string localAppData = GetEnv("LOCALAPPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        candidates.Add(Path.Combine(localAppData, "Python", "pythoncore-3.14-64", "python.exe"));
-        candidates.Add(Path.Combine(repoRoot, ".venv", "Scripts", "python.exe"));
-
-        try
-        {
-            string pyRoot = Path.Combine(localAppData, "Programs", "Python");
-            if (Directory.Exists(pyRoot))
-            {
-                foreach (string d in Directory.EnumerateDirectories(pyRoot, "Python3*").OrderByDescending(x => x, StringComparer.OrdinalIgnoreCase))
-                    candidates.Add(Path.Combine(d, "python.exe"));
-            }
-        }
-        catch { }
-
-        string? pathEnv = GetEnv("PATH");
-        if (!string.IsNullOrWhiteSpace(pathEnv))
-        {
-            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                try { candidates.Add(Path.Combine(dir.Trim().Trim('"'), "python.exe")); } catch { }
-            }
-        }
-
-        bool vendoredGraphify = !string.IsNullOrWhiteSpace(repoRoot)
-            && File.Exists(Path.Combine(repoRoot, "graphify", "graphify", "__init__.py"));
-
-        string? firstExisting = null;
-        foreach (string c in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            if (!File.Exists(c)) continue;
-            firstExisting ??= c;
-            if (JStackWorkflowCoordinator.HasGraphifyPackage(c) || vendoredGraphify)
-                return (c, true);
-        }
-        return firstExisting != null ? (firstExisting, false) : (null, false);
-    }
+        => PythonLocator.ResolveGraphifyPython(settings?.GraphifyPythonPath, repoRoot, GetEnv);
 
     private string? GetEnv(string name)
         => EnvVarOverride != null ? EnvVarOverride(name) : Environment.GetEnvironmentVariable(name);

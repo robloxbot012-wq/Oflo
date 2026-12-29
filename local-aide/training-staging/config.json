@@ -3,9 +3,9 @@
   "aa_eval_timeout_sec": 120,
   "aa_keep_alive": "5m",
   "aa_official_baseline": 25.0,
-  "aa_probes_path": "A:\\qwen4-lora\\benchmarks\\aa_intelligence_probes.jsonl",
-  "active_model_file": "A:\\qwen4-lora\\state\\active-model.json",
-  "adapters_dir": "A:\\qwen4-lora\\adapters",
+  "aa_probes_path": "",
+  "active_model_file": "",
+  "adapters_dir": "",
   "audit_test_size": 128,
   "auto_dataset_packs": false,
   "auto_pack_rationale": "",
@@ -14,11 +14,15 @@
     "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
   ],
   "base_model": "unsloth/Qwen4-35B-A3B-GGUF",
-  "base_model_digest": "d7d5e4c0ca0ca05b43aef05882c38dae712cedc29c5160f968a4408e7278da76",
+  "base_model_digest": "sha256:4306f8a696ccb3dfb54e827dbcc67300e14829f9b3dc66c6a1936ab451edbca6",
   "base_model_gguf_paths": [
-    "C:\\Users\\Jaydon\\.ollama\\models\\blobs\\sha256-3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
+    "C:\\models\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S\\UD-IQ1_S\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+    "C:\\models\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S\\UD-IQ1_S\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+    "C:\\models\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S\\UD-IQ1_S\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+    "C:\\models\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S\\UD-IQ1_S\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+    "C:\\models\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S\\UD-IQ1_S\\DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf"
   ],
-  "base_model_tag": "hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+  "base_model_tag": "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
   "batch_size": 2,
   "c_drive_warn_free_gb": 40.0,
   "clean_hf_cache_on_exit": true,
@@ -27,7 +31,7 @@
   "clusterTraining": {
     "enabled": false,
     "contributeHostHardware": true,
-    "networkLinkMode": "ethernet",
+    "networkLinkMode": "lan",
     "syncStrategy": "diLoCo",
     "parallelismMode": "auto",
     "requireCluster": false,
@@ -43,13 +47,14 @@
     "maxConsecutiveRestarts": 5,
     "restartBackoffBaseMs": 3000,
     "restartBackoffMaxMs": 60000,
-    "rollbackEvalTolerance": 0.02
+    "rollbackEvalTolerance": 0.02,
+    "allowDegradedSolo": false
   },
-  "continuous_metrics_file": "A:\\qwen4-lora\\state\\continuous-metrics.json",
-  "continuous_state_file": "A:\\qwen4-lora\\state\\continuous-mode.json",
+  "continuous_metrics_file": "",
+  "continuous_state_file": "",
   "contributeHostHardware": true,
-  "dataset_audit_test_path": "A:\\qwen4-lora\\datasets\\audit_test.jsonl",
-  "dataset_holdout_path": "A:\\qwen4-lora\\datasets\\holdout.jsonl",
+  "dataset_audit_test_path": "",
+  "dataset_holdout_path": "",
   "dataset_packs": [
     {
       "packId": "coding",
@@ -60,8 +65,8 @@
       "weight": 0.4
     }
   ],
-  "dataset_test_path": "A:\\qwen4-lora\\datasets\\test_v2.jsonl",
-  "dataset_train_path": "A:\\qwen4-lora\\datasets\\train.jsonl",
+  "dataset_test_path": "",
+  "dataset_train_path": "",
   "delete_base_ollama_tag": true,
   "engine_config_path": "%USERPROFILE%\\local-aide\\engine\\engine-config.json",
   "eval_batch_size": 1,
@@ -206,7 +211,7 @@
   "offload_layers": 0,
   "ollama_base_tag": "qwen4-35b-a3b:iq4xs-base",
   "ollama_candidate_tag": "qwen4-35b-a3b:iq4xs-candidate",
-  "ollama_live_tag": "hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+  "ollama_live_tag": "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
   "ollama_parameters": {
     "num_ctx": 262144,
     "num_gpu": 99,
@@ -214,14 +219,14 @@
   },
   "packing": true,
   "pause_on_active_query": true,
-  "pending_promotion_file": "A:\\qwen4-lora\\state\\pending-promotion.json",
+  "pending_promotion_file": "",
   "prefetch_next_round": true,
   "promotion_max_improved_rounds": 5,
   "promotion_testing_loss_delta": 0.06,
-  "python_exe": "A:\\qwen4-lora\\.venv\\Scripts\\python.exe",
+  "python_exe": "",
   "round_examples": 240,
   "round_steps": 20,
-  "round_tmp_dir": "A:\\qwen4-lora\\state\\round_tmp",
+  "round_tmp_dir": "",
   "schedule": {
     "enabled": false,
     "startTimeLocal": "08:00",
@@ -238,9 +243,9 @@
     "pauseOnActiveQuery": true
   },
   "schedule_enabled": false,
-  "status_file": "A:\\qwen4-lora\\state\\training-status.json",
-  "stop_flag_file": "A:\\qwen4-lora\\state\\stop-requested.flag",
-  "stream_cursor_file": "A:\\qwen4-lora\\state\\stream-cursor.json",
+  "status_file": "",
+  "stop_flag_file": "",
+  "stream_cursor_file": "",
   "streaming_sources": [
     {
       "category": "coding",
@@ -302,7 +307,7 @@
     "up_proj",
     "down_proj"
   ],
-  "test_hashes_path": "A:\\qwen4-lora\\datasets\\test_hashes.json",
+  "test_hashes_path": "",
   "test_size": 64,
   "training_method": "sft",
   "unsloth_tiled_mlp": true,

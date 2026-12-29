@@ -136,11 +136,15 @@ $cfgArg = if (Test-Path -LiteralPath $destConfig) { " -ConfigPath `"$destConfig`
 $baseArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$pinnedCtl`" -StateDir `"$stateDir`" -TargetUserSid `"$TargetUserSid`"$cfgArg"
 
 $taskSpecs = @(
-    @{ Name = 'Apply-Safe';        Args = "$baseArgs -Action Apply -Profile Safe";        Logon = $false },
-    @{ Name = 'Apply-DedicatedAI'; Args = "$baseArgs -Action Apply -Profile DedicatedAI"; Logon = $false },
-    @{ Name = 'Restore-Live';      Args = "$baseArgs -Action Restore -Scope All";         Logon = $false },
-    @{ Name = 'Restore-Full';      Args = "$baseArgs -Action Restore -Scope All -RevertBootTier"; Logon = $false },
-    @{ Name = 'Reconcile';         Args = "$baseArgs -Action Reconcile";                  Logon = $true  }
+    @{ Name = 'Apply-Low';              Args = "$baseArgs -Action Apply -Level Low";        Logon = $false },
+    @{ Name = 'Apply-Medium';           Args = "$baseArgs -Action Apply -Level Medium";     Logon = $false },
+    @{ Name = 'Apply-Aggressive';       Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
+    @{ Name = 'Apply-ClusterAppliance'; Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
+    @{ Name = 'Apply-Safe';             Args = "$baseArgs -Action Apply -Level Medium";     Logon = $false },
+    @{ Name = 'Apply-DedicatedAI';      Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
+    @{ Name = 'Restore-Live';           Args = "$baseArgs -Action Restore -Scope All";      Logon = $false },
+    @{ Name = 'Restore-Full';           Args = "$baseArgs -Action Restore -Scope All -RevertBootTier"; Logon = $false },
+    @{ Name = 'Reconcile';              Args = "$baseArgs -Action Reconcile";               Logon = $true  }
 )
 
 $principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Highest
@@ -175,6 +179,6 @@ foreach ($spec in $taskSpecs) {
 
 return [ordered]@{
     status  = 'Applied'
-    summary = "Installed Admin-ACL tray helper at $InstallRoot and registered 5 pinned tasks under $taskFolder for $TargetUser ($TargetUserSid)."
+    summary = "Installed Admin-ACL tray helper at $InstallRoot and registered $($taskSpecs.Count) pinned tasks under $taskFolder for $TargetUser ($TargetUserSid)."
     errors  = @()
 }

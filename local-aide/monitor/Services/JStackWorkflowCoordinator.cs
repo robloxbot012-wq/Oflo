@@ -416,45 +416,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     {
         var settings = _settingsStore.LoadSettings();
         string repoRoot = _ofloConfigStore.ResolveRepoRoot();
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidates = new List<string>();
-
-        if (!string.IsNullOrWhiteSpace(settings.GraphifyPythonPath))
-            candidates.Add(settings.GraphifyPythonPath.Trim());
-
-        candidates.Add(Path.Combine(localAppData, "Python", "pythoncore-3.14-64", "python.exe"));
-        candidates.Add(Path.Combine(repoRoot, ".venv", "Scripts", "python.exe"));
-
-        try
-        {
-            string pyPrograms = Path.Combine(localAppData, "Programs", "Python");
-            if (Directory.Exists(pyPrograms))
-            {
-                foreach (string d in Directory.EnumerateDirectories(pyPrograms, "Python3*").OrderByDescending(x => x, StringComparer.OrdinalIgnoreCase))
-                    candidates.Add(Path.Combine(d, "python.exe"));
-            }
-        }
-        catch { }
-
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrWhiteSpace(pathEnv))
-        {
-            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                try { candidates.Add(Path.Combine(dir.Trim().Trim('"'), "python.exe")); } catch { }
-            }
-        }
-
-        bool vendoredGraphify = !string.IsNullOrWhiteSpace(repoRoot)
-            && File.Exists(Path.Combine(repoRoot, "graphify", "graphify", "__init__.py"));
-
-        foreach (string c in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            if (!File.Exists(c)) continue;
-            if (HasGraphifyPackage(c) || vendoredGraphify)
-                return c;
-        }
-        return null;
+        var (path, verified) = PythonLocator.ResolveGraphifyPython(settings.GraphifyPythonPath, repoRoot);
+        return verified ? path : null;
     }
 
     public async Task<GraphProjectionDto> ProjectGraphAsync(

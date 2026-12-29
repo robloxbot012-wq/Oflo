@@ -248,8 +248,47 @@ public static class LanAddressPolicy
         return (ClusterLinkClass.Unknown, false);
     }
 
+    private static readonly object NicCacheLock = new();
+    private static DateTime _nicCacheUtc = DateTime.MinValue;
+    private static IReadOnlyList<LocalClusterInterfaceInfo>? _nicCache;
+    private static readonly TimeSpan NicCacheTtl = TimeSpan.FromSeconds(3);
+
+    public static void InvalidateInterfaceCache()
+    {
+        lock (NicCacheLock)
+        {
+            _nicCache = null;
+            _nicCacheUtc = DateTime.MinValue;
+        }
+    }
+
+    public static bool IsLocalSelfIp(string? rawIp)
+    {
+        if (string.IsNullOrWhiteSpace(rawIp)) return false;
+        string trimmed = rawIp.Trim();
+        if (string.Equals(trimmed, "127.0.0.1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "::1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!IPAddress.TryParse(trimmed, out var ip)) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip)) return true;
+        foreach (var local in GetLocalClusterInterfaces())
+        {
+            if (local.Address.Equals(ip))
+                return true;
+        }
+        return false;
+    }
+
     public static IReadOnlyList<LocalClusterInterfaceInfo> GetLocalClusterInterfaces()
     {
+        lock (NicCacheLock)
+        {
+            if (_nicCache != null && (DateTime.UtcNow - _nicCacheUtc) < NicCacheTtl)
+                return _nicCache;
+        }
+
         var results = new List<LocalClusterInterfaceInfo>();
         try
         {
@@ -304,7 +343,13 @@ public static class LanAddressPolicy
             if (cmp != 0) return cmp;
             return b.SpeedMbps.CompareTo(a.SpeedMbps);
         });
-        return results;
+        var snapshot = (IReadOnlyList<LocalClusterInterfaceInfo>)results;
+        lock (NicCacheLock)
+        {
+            _nicCache = snapshot;
+            _nicCacheUtc = DateTime.UtcNow;
+        }
+        return snapshot;
     }
 
     public static bool IsIcsDirectEthernet(IPAddress address)
@@ -352,6 +397,44 @@ public static class LanAddressPolicy
             filtered.Add(info);
         }
         return filtered;
+    }
+
+    public static IReadOnlyList<LocalClusterInterfaceInfo> GetDiscoveryInterfacesForMode(
+        Models.ClusterTransportMode mode) => mode switch
+    {
+        Models.ClusterTransportMode.EthernetDirect or Models.ClusterTransportMode.EthernetSwitch =>
+            GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true, wifiOnly: false),
+        Models.ClusterTransportMode.WifiLan =>
+            GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: false, wifiOnly: true),
+        _ =>
+            GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: true, wifiOnly: false)
+    };
+
+    public static bool IsPeerOnWifiInterfaces(
+        IPAddress peerIp,
+        IReadOnlyList<LocalClusterInterfaceInfo> interfaces)
+    {
+        if (peerIp.IsIPv4MappedToIPv6) peerIp = peerIp.MapToIPv4();
+        if (peerIp.AddressFamily != AddressFamily.InterNetwork || IsApipaLinkLocal(peerIp))
+            return false;
+        byte[] peerBytes = peerIp.GetAddressBytes();
+        foreach (var iface in interfaces)
+        {
+            if (iface.LinkClass != ClusterLinkClass.Wifi) continue;
+            byte[] ifaceBytes = iface.Address.GetAddressBytes();
+            byte[] maskBytes = ResolveSubnetMaskBytes(iface);
+            bool sameSubnet = true;
+            for (int i = 0; i < 4; i++)
+            {
+                if ((peerBytes[i] & maskBytes[i]) != (ifaceBytes[i] & maskBytes[i]))
+                {
+                    sameSubnet = false;
+                    break;
+                }
+            }
+            if (sameSubnet) return true;
+        }
+        return false;
     }
 
     private static byte[] ResolveSubnetMaskBytes(LocalClusterInterfaceInfo iface)

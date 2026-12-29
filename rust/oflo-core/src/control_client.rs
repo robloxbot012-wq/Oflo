@@ -762,8 +762,7 @@ impl OfloControlClient {
 
         if let Some(ref store) = self.config_store {
             let cfg = store.load();
-            cfg_allow_ll =
-                cfg.role == OfloRole::Cluster && cfg.cluster.transport_mode.allows_wired_link_local();
+            cfg_allow_ll = allows_wired_link_local(&cfg);
             if resolved_ip.is_empty() {
                 if let Some(ref lh) = cfg.lan_host {
                     resolved_ip = lh.ip.clone();
@@ -1069,16 +1068,24 @@ mod tests {
         assert!(client.resolve_target(Some("100.64.0.1"), None, None).is_err());
         assert!(client.resolve_target(Some("8.8.8.8"), None, None).is_err());
 
-        // 2. Switching Cluster Host to EthernetSwitch rejects 169.254.x.x
+        // 2. Switching Cluster Host to EthernetSwitch still permits wired Ethernet + 169.254/16;
+        //    switching to WifiLan strictly rejects wired 169.254.x.x link-local.
         let mut sw = store.load();
         sw.cluster.set_transport_mode(ClusterTransportMode::EthernetSwitch);
         store.save(sw, false).unwrap();
+        assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_ok());
+        assert!(client.resolve_target(Some("192.168.1.10"), None, None).is_ok());
+
+        let mut wifi = store.load();
+        wifi.cluster.set_transport_mode(ClusterTransportMode::WifiLan);
+        store.save(wifi, false).unwrap();
         assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
         assert!(client.resolve_target(Some("192.168.1.10"), None, None).is_ok());
 
-        // 3. Regular Client role strictly rejects 169.254.x.x
+        // 3. Regular Client role in Wifi mode strictly rejects 169.254.x.x
         let mut cl = OfloConfig::default();
         cl.role = OfloRole::Client;
+        cl.network_link_mode = crate::cluster::models::ClusterNetworkLinkMode::Wifi;
         store.save(cl, false).unwrap();
         assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
     }

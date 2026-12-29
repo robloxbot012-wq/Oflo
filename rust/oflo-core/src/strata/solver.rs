@@ -3,7 +3,7 @@
 //! cluster placement, dense `-ncffn` fallback, and peer-drop rebalancing.
 
 use crate::cluster::models::{
-    ClusterConfig, ClusterMachineRole, ClusterNodeRole, ClusterTransportMode, GpuDeviceSpec,
+    ClusterConfig, ClusterMachineRole, ClusterNodeRole, GpuDeviceSpec,
     InferencePoolMode, LinkClass, MoEModelProfile, NodeActivitySummary, NodeHardwareProfile,
     NodePlacementAssignment, PipelineInferenceStage, PlacementPlan, RooflineEstimate,
     RouterBackendEntry, RouterBackendsPushPayload, TensorOverrideRule, WireLinkClass,
@@ -60,12 +60,12 @@ fn resolve_threads(primary: &TopologyNode) -> (u32, u32) {
 fn filter_rpc_peers<'a>(
     topology: &'a ClusterTopology,
     primary_idx: usize,
-    policy: &StrataSolvePolicy,
+    _policy: &StrataSolvePolicy,
     advisories: &mut Vec<String>,
 ) -> Vec<&'a TopologyNode> {
+    let filter = crate::lan_policy::TransportFilter::new(topology.transport_mode);
     let mut eligible = Vec::new();
-    let mut skipped_wifi = 0usize;
-    let mut skipped_non_direct = 0usize;
+    let mut skipped_mode = 0usize;
 
     for (idx, node) in topology.nodes.iter().enumerate() {
         if idx == primary_idx {
@@ -77,91 +77,23 @@ fn filter_rpc_peers<'a>(
         {
             continue;
         }
-        let allowed = match topology.transport_mode {
-            ClusterTransportMode::Auto => {
-                if node.link_class.is_wired() {
-                    true
-                } else if policy.allow_wifi_backbone_override {
-                    advisories.push(format!(
-                        "Wi-Fi RPC Backbone override active for peer '{}' ({}); expect higher tail latency.",
-                        node.host_name, node.lan_ip
-                    ));
-                    true
-                } else {
-                    skipped_wifi += 1;
-                    false
-                }
+        if filter.accepts_wire_link_class(node.link_class) {
+            if node.link_class == WireLinkClass::LanWifi {
+                advisories.push(format!(
+                    "Wi-Fi RPC peer '{}' ({}) included under {:?}; wired Ethernet is preferred for lowest tail latency.",
+                    node.host_name, node.lan_ip, topology.transport_mode
+                ));
             }
-            ClusterTransportMode::EthernetDirect => {
-                if node.link_class == WireLinkClass::EthernetDirect {
-                    true
-                } else {
-                    skipped_non_direct += 1;
-                    false
-                }
-            }
-            ClusterTransportMode::EthernetSwitch => {
-                if node.link_class.is_wired() {
-                    true
-                } else if policy.allow_wifi_backbone_override {
-                    advisories.push(format!(
-                        "Wi-Fi RPC Backbone override active under EthernetSwitch for peer '{}'.",
-                        node.host_name
-                    ));
-                    true
-                } else {
-                    skipped_wifi += 1;
-                    false
-                }
-            }
-            ClusterTransportMode::MixedLan => {
-                if node.link_class.is_wired() {
-                    true
-                } else if policy.allow_wifi_backbone_override {
-                    advisories.push(format!(
-                        "Wi-Fi RPC Backbone override active under MixedLan for peer '{}'.",
-                        node.host_name
-                    ));
-                    true
-                } else {
-                    skipped_wifi += 1;
-                    false
-                }
-            }
-            ClusterTransportMode::WifiLan => {
-                if policy.allow_wifi_backbone_override {
-                    advisories.push(format!(
-                        "Manual Wi-Fi RPC Backbone override enabled for peer '{}' ({}); Wi-Fi jitter may stall synchronous RPC steps.",
-                        node.host_name, node.lan_ip
-                    ));
-                    true
-                } else {
-                    skipped_wifi += 1;
-                    false
-                }
-            }
-        };
-        if allowed {
             eligible.push(node);
+        } else {
+            skipped_mode += 1;
         }
     }
 
-    if skipped_wifi > 0 {
-        match topology.transport_mode {
-            ClusterTransportMode::WifiLan => advisories.push(format!(
-                "Wi-Fi RPC Backbone guard blocked {skipped_wifi} Wi-Fi peer(s) by default; Coordinator runs solo Strata (enable allowWifiBackboneOverride to force)."
-            )),
-            ClusterTransportMode::MixedLan => advisories.push(format!(
-                "MixedLan excluded {skipped_wifi} Wi-Fi peer(s) from synchronous RPC Backbone (reserved for elastic helper / parallel slot roles)."
-            )),
-            _ => advisories.push(format!(
-                "Excluded {skipped_wifi} Wi-Fi peer(s) from synchronous RPC Backbone (wired Ethernet required by default)."
-            )),
-        }
-    }
-    if skipped_non_direct > 0 {
+    if skipped_mode > 0 {
         advisories.push(format!(
-            "EthernetDirect transport skipped {skipped_non_direct} non-direct peer(s)."
+            "Transport mode {:?} filtered {skipped_mode} peer(s) outside active link policy.",
+            topology.transport_mode
         ));
     }
 
@@ -1858,6 +1790,7 @@ pub fn rebalance_after_node_drop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::models::ClusterTransportMode;
     use crate::cluster::models::{ClusterMachineRole, GpuDeviceSpec};
     use crate::strata::args::{
         apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env,
@@ -2033,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_transport_modes_enforce_wifi_rpc_backbone_guard() {
+    fn all_five_transport_modes_enforce_strict_per_mode_connectivity() {
         let geom = preset_by_name("deepseek-v4.1-flash-1214:ud-iq1_s").unwrap();
         let base_cluster = hardware_preset_cluster_server24_host16();
 
@@ -2043,24 +1976,28 @@ mod tests {
         let p_auto = solve_topology_plan(&geom, &t_auto, &win_policy(), &stock_caps(), None);
         assert_eq!(p_auto.rpc_endpoints.len(), 1);
 
-        // 2. EthernetDirect with switched peer -> excluded; with direct peer -> included
+        // 2. EthernetDirect allows BOTH direct-cable and switched physical wired Ethernet, blocks Wi-Fi
         let mut t_direct = base_cluster.clone();
         t_direct.transport_mode = ClusterTransportMode::EthernetDirect;
         let p_direct_ok = solve_topology_plan(&geom, &t_direct, &win_policy(), &stock_caps(), None);
         assert_eq!(p_direct_ok.rpc_endpoints.len(), 1);
         t_direct.nodes[1].link_class = WireLinkClass::EthernetSwitch;
-        let p_direct_skip =
+        let p_direct_switch =
             solve_topology_plan(&geom, &t_direct, &win_policy(), &stock_caps(), None);
-        assert!(p_direct_skip.rpc_endpoints.is_empty());
+        assert_eq!(p_direct_switch.rpc_endpoints.len(), 1);
+        t_direct.nodes[1].link_class = WireLinkClass::LanWifi;
+        let p_direct_wifi_blocked =
+            solve_topology_plan(&geom, &t_direct, &win_policy(), &stock_caps(), None);
+        assert!(p_direct_wifi_blocked.rpc_endpoints.is_empty());
 
-        // 3. EthernetSwitch allows switched peer, blocks Wi-Fi
+        // 3. EthernetSwitch allows wired peers (direct + switch), blocks Wi-Fi
         let mut t_sw = base_cluster.clone();
         t_sw.transport_mode = ClusterTransportMode::EthernetSwitch;
         t_sw.nodes[1].link_class = WireLinkClass::EthernetSwitch;
         let p_sw = solve_topology_plan(&geom, &t_sw, &win_policy(), &stock_caps(), None);
         assert_eq!(p_sw.rpc_endpoints.len(), 1);
 
-        // 4. MixedLan includes wired peer and blocks Wi-Fi peer by default
+        // 4. MixedLan includes BOTH wired (ranked first) and Wi-Fi peers simultaneously
         let mut t_mixed = base_cluster.clone();
         t_mixed.transport_mode = ClusterTransportMode::MixedLan;
         let mut wifi_node = hardware_preset_host_5080_solo().nodes.pop().unwrap();
@@ -2070,28 +2007,25 @@ mod tests {
         wifi_node.rtt_ms = 4.5;
         t_mixed.nodes.push(wifi_node);
         let p_mixed = solve_topology_plan(&geom, &t_mixed, &win_policy(), &stock_caps(), None);
-        assert_eq!(p_mixed.rpc_endpoints.len(), 1);
+        assert_eq!(p_mixed.rpc_endpoints.len(), 2);
         assert!(p_mixed.advisories.iter().any(|a| a.contains("Wi-Fi")));
 
-        // 5. WifiLan hard guard: NEVER enters RPC Backbone unless explicitly overridden
-        let mut t_wifi = base_cluster;
+        // 5. WifiLan strictly allows Wi-Fi RPC peers and blocks wired Ethernet peers
+        let mut t_wifi = base_cluster.clone();
         t_wifi.transport_mode = ClusterTransportMode::WifiLan;
+        let p_wifi_blocks_wired =
+            solve_topology_plan(&geom, &t_wifi, &win_policy(), &stock_caps(), None);
+        assert!(p_wifi_blocks_wired.rpc_endpoints.is_empty());
+
         t_wifi.nodes[1].link_class = WireLinkClass::LanWifi;
         t_wifi.nodes[1].rtt_ms = 2.0;
-        let p_wifi_guarded =
+        let p_wifi_allows_wifi =
             solve_topology_plan(&geom, &t_wifi, &win_policy(), &stock_caps(), None);
-        assert!(p_wifi_guarded.rpc_endpoints.is_empty());
-        assert_eq!(p_wifi_guarded.fit_tier, StrataFitTier::VramRamNvmeStream);
-
-        let mut override_policy = win_policy();
-        override_policy.allow_wifi_backbone_override = true;
-        let p_wifi_forced =
-            solve_topology_plan(&geom, &t_wifi, &override_policy, &stock_caps(), None);
-        assert_eq!(p_wifi_forced.rpc_endpoints.len(), 1);
-        assert!(p_wifi_forced
+        assert_eq!(p_wifi_allows_wifi.rpc_endpoints.len(), 1);
+        assert!(p_wifi_allows_wifi
             .advisories
             .iter()
-            .any(|a| a.to_ascii_lowercase().contains("override")));
+            .any(|a| a.contains("Wi-Fi")));
     }
 
     #[test]

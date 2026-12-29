@@ -109,7 +109,7 @@ pub fn emit_llama_server_args(
         },
         "--context-shift".to_string(),
         "--keep".to_string(),
-        "4".to_string(),
+        "-1".to_string(),
         "--slot-prompt-similarity".to_string(),
         slot_sim.to_string(),
         "--slots".to_string(),
@@ -416,6 +416,11 @@ pub fn apply_plan_to_engine_config(
         "lazyMode".to_string(),
         json!(plan.lazy_mode.as_cli_value()),
     );
+    obj.insert("nGpuLayers".to_string(), json!(plan.n_gpu_layers));
+    obj.insert(
+        "fitEnabled".to_string(),
+        json!(matches!(plan.offload, StrataOffloadDirective::FullGpu) && plan.rpc_endpoints.is_empty()),
+    );
     obj.insert("moeCacheMiB".to_string(), json!(moe_cache_mib));
     if let Some(per_dev) = per_device_cache {
         obj.insert("perDeviceMoeCacheMiB".to_string(), json!(per_dev));
@@ -470,7 +475,6 @@ pub fn apply_plan_to_engine_config(
             obj.remove("specDraftNMax");
         }
     }
-    obj.insert("nGpuLayers".to_string(), json!(plan.n_gpu_layers));
     obj.insert(
         "topologyFingerprint".to_string(),
         json!(plan.topology_fingerprint),

@@ -45,13 +45,15 @@ public static class DependencySetupService
 
         string llamaExe = Path.Combine(home, "local-aide", "engine", "llama-server.exe");
         string strataLlamaExe = Path.Combine(home, "local-aide", "engine", "strata", "llama-server.exe");
-        bool hasLlama = File.Exists(llamaExe) || File.Exists(strataLlamaExe);
+        string llamaCppExe = Path.Combine(home, "local-aide", "llama-cpp", "llama-server.exe");
+        string binLlamaExe = Path.Combine(home, "local-aide", "bin", "llama-server.exe");
+        bool hasLlama = File.Exists(llamaExe)
+            || File.Exists(strataLlamaExe)
+            || File.Exists(llamaCppExe)
+            || File.Exists(binLlamaExe);
 
         string exeDir = AppContext.BaseDirectory;
-        bool hasVenv =
-            File.Exists(Path.Combine(exeDir, "local-aide", "training-staging", ".venv", "Scripts", "python.exe"))
-            || File.Exists(Path.Combine(exeDir, "..", "local-aide", "training-staging", ".venv", "Scripts", "python.exe"))
-            || File.Exists(Path.Combine(home, "local-aide", "training-staging", ".venv", "Scripts", "python.exe"));
+        bool hasVenv = PythonLocator.HasAnyTrainingVenv(home, exeDir);
 
         return hasLlama && hasVenv;
     }
@@ -84,20 +86,18 @@ public static class DependencySetupService
         }
     }
 
+    /// <summary>
+    /// True when the startup read-only check detected missing core runtimes (llama-server or training .venv).
+    /// Startup never auto-launches winget/UAC; users can explicitly launch the wizard from Settings -> General.
+    /// </summary>
+    public static bool MissingCoreRuntimesDetected { get; private set; }
+
     public static void TryAutoLaunchOnceOnFirstRun(string stateDir, bool isHeadlessOrTest)
     {
         if (isHeadlessOrTest || string.IsNullOrWhiteSpace(stateDir)) return;
         try
         {
-            string flagPath = Path.Combine(stateDir, "auto-setup-prompted.flag");
-            if (File.Exists(flagPath)) return;
-            if (AreCoreRuntimesPresent()) return;
-            string? script = FindInstallerScript();
-            if (string.IsNullOrWhiteSpace(script)) return;
-
-            Directory.CreateDirectory(stateDir);
-            File.WriteAllText(flagPath, DateTimeOffset.UtcNow.ToString("o"));
-            _ = Task.Run(() => LaunchInstallWizard(script));
+            MissingCoreRuntimesDetected = !AreCoreRuntimesPresent();
         }
         catch { }
     }
