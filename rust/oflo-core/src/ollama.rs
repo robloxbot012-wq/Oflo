@@ -211,9 +211,13 @@ impl OllamaCatalogService {
             }
         }
 
-        // Union with persistent cache when not running an isolated models_dir_override test
+        // Union with standalone GGUF directories and persistent cache when not running an isolated test
         let allow_cache = models_dir_override.is_none() || self.cache_path_override.is_some();
         if allow_cache {
+            for standalone in scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), effective_vram) {
+                let key = standalone.tag.to_ascii_lowercase();
+                by_tag.entry(key).or_insert(standalone);
+            }
             for cached in self.load_catalog_cache() {
                 if is_invalid_model_tag(&cached.tag) {
                     continue;
@@ -278,6 +282,11 @@ impl OllamaCatalogService {
             || self.cache_path_override.is_some();
 
         if allow_external {
+            for standalone in scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), effective_vram) {
+                let key = standalone.tag.to_ascii_lowercase();
+                by_tag.entry(key).or_insert(standalone);
+            }
+
             let base_url = self
                 .tags_api_base_url_override
                 .as_deref()
@@ -1287,5 +1296,260 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if p.is_file() {
             out.push(p);
         }
+    }
+}
+
+fn is_skipped_gguf_scan_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git"
+            | ".cache"
+            | ".huggingface"
+            | "blobs"
+            | "manifests"
+            | "manifests-v2"
+            | "tmp"
+            | ".tmp"
+            | "__pycache__"
+            | "node_modules"
+    )
+}
+
+fn strip_gguf_shard_suffix(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    if bytes.len() > 15 {
+        let tail = &stem[stem.len() - 15..];
+        let tb = tail.as_bytes();
+        if tb[0] == b'-'
+            && tb[1..6].iter().all(|b| b.is_ascii_digit())
+            && tb[6..10].eq_ignore_ascii_case(b"-of-")
+            && tb[10..15].iter().all(|b| b.is_ascii_digit())
+        {
+            return &stem[..stem.len() - 15];
+        }
+    }
+    stem
+}
+
+fn collect_gguf_files_bounded(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                out.push(p);
+            }
+        } else if p.is_dir() && depth < 3 {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if !is_skipped_gguf_scan_dir(name) {
+                    collect_gguf_files_bounded(&p, depth + 1, out);
+                }
+            }
+        }
+    }
+}
+
+pub fn default_standalone_gguf_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                roots.push(p);
+            }
+        }
+    };
+
+    if let Ok(env_dirs) = std::env::var("OFLO_MODELS_DIR") {
+        for part in std::env::split_paths(&env_dirs) {
+            push_unique(part);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for drive in b'C'..=b'Z' {
+            let candidate = PathBuf::from(format!("{}:\\models", drive as char));
+            push_unique(candidate);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        push_unique(PathBuf::from("/models"));
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        push_unique(home.join("models"));
+        push_unique(home.join("qwen4-fit"));
+    }
+
+    roots
+}
+
+pub fn scan_standalone_gguf_dirs(
+    roots: &[PathBuf],
+    gpu_total_vram_mb: i64,
+) -> Vec<OllamaModelDescriptor> {
+    use sha2::{Digest, Sha256};
+
+    let mut all_files = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            collect_gguf_files_bounded(root, 0, &mut all_files);
+        }
+    }
+    if all_files.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    for path in all_files {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if lower.contains("mmproj")
+            || lower.contains("lora-f16")
+            || lower.contains("adapter-lora")
+            || lower.starts_with("lora-")
+        {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let base_stem = strip_gguf_shard_suffix(stem);
+        if base_stem.is_empty() {
+            continue;
+        }
+        let dir_str = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let key = format!("{dir_str}|{}", base_stem.to_ascii_lowercase());
+        groups.entry(key).or_default().push(path);
+    }
+
+    let mut results = Vec::new();
+    for (_key, mut shards) in groups {
+        shards.sort_by(|a, b| {
+            a.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&b.to_string_lossy().to_ascii_lowercase())
+        });
+        let Some(first) = shards.first() else {
+            continue;
+        };
+        let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let base_stem = strip_gguf_shard_suffix(stem);
+        let tag = format!("gguf/{}", base_stem.replace('\\', "/").trim_matches('/'));
+        if is_invalid_model_tag(&tag) {
+            continue;
+        }
+
+        let mut total_bytes: i64 = 0;
+        let mut hasher = Sha256::new();
+        let mut shard_paths = Vec::with_capacity(shards.len());
+        for s in &shards {
+            let len = fs::metadata(s).map(|m| m.len() as i64).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(len);
+            let s_str = s.to_string_lossy().into_owned();
+            hasher.update(s_str.to_ascii_lowercase().as_bytes());
+            hasher.update(b":");
+            hasher.update(len.to_string().as_bytes());
+            hasher.update(b";");
+            shard_paths.push(s_str);
+        }
+        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+
+        let gguf_info = gguf::read_gguf_header_from_path(first);
+        let caps = gguf::classify_model(&tag, gguf_info.as_ref(), true);
+        let family = gguf_info
+            .as_ref()
+            .map(|g| g.architecture.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("gguf")
+            .to_string();
+        let quant = gguf_info
+            .as_ref()
+            .map(|g| g.quantization.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("GGUF")
+            .to_string();
+        let param_b = gguf::parse_param_billions_from_tag(&tag, total_bytes, &quant);
+        let param_size = if param_b > 0.0 {
+            format!("{param_b:.1}B").replace(".0B", "B")
+        } else {
+            "unknown".to_string()
+        };
+        let native_ctx = gguf_info.as_ref().map(|g| g.context_length).unwrap_or(32768);
+        let auto_slot = strata::calculate_slots(
+            total_bytes,
+            gguf_info.as_ref(),
+            gpu_total_vram_mb,
+            0,
+            0,
+            SlotAllocationMode::Auto,
+            4,
+            "q8_0",
+        );
+
+        results.push(OllamaModelDescriptor {
+            tag,
+            digest: digest.clone(),
+            family,
+            param_size,
+            quant,
+            size_bytes: total_bytes,
+            native_context_length: native_ctx,
+            shard_paths,
+            shard_digests: vec![digest],
+            capabilities: caps,
+            gguf: gguf_info,
+            auto_slot_preview: auto_slot,
+        });
+    }
+
+    results
+}
+
+#[cfg(test)]
+mod standalone_gguf_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn groups_multishard_gguf_and_ignores_mmproj_and_lora() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_dir = tmp.path().join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S");
+        fs::create_dir_all(&model_dir).unwrap();
+        let s2 = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00002.gguf");
+        let s1 = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00002.gguf");
+        let mmproj = model_dir.join("mmproj-BF16.gguf");
+        let lora = model_dir.join("adapter-lora-f16.gguf");
+        fs::write(&s2, vec![1u8; 64]).unwrap();
+        fs::write(&s1, vec![2u8; 128]).unwrap();
+        fs::write(&mmproj, vec![3u8; 32]).unwrap();
+        fs::write(&lora, vec![4u8; 32]).unwrap();
+
+        let found = scan_standalone_gguf_dirs(&[tmp.path().to_path_buf()], 24576);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tag, "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S");
+        assert_eq!(found[0].shard_paths.len(), 2);
+        assert!(found[0].shard_paths[0].ends_with("00001-of-00002.gguf"));
+        assert_eq!(found[0].size_bytes, 192);
     }
 }

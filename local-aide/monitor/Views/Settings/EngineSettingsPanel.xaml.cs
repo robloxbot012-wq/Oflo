@@ -545,6 +545,7 @@ public partial class EngineSettingsPanel : UserControl
         {
             IReadOnlyList<OllamaModelDescriptor> models;
 
+            string? remoteFetchError = null;
             if (targetMode == EngineTargetMode.ClientPaired)
             {
                 bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
@@ -560,8 +561,9 @@ public partial class EngineSettingsPanel : UserControl
                 }
                 else
                 {
-                    var (remoteModels, remoteVramMb) = await DefaultRemoteFetchModelsAsync(cfg, forceRefresh, CancellationToken.None);
+                    var (remoteModels, remoteVramMb, fetchErr) = await DefaultRemoteFetchModelsAsync(cfg, forceRefresh, CancellationToken.None);
                     models = remoteModels;
+                    remoteFetchError = fetchErr;
                     if (remoteVramMb <= 0 && App.Instance?.StatsPoller?.Latest?.Gpu is { Available: true, VramTotalMb: > 0 } lg)
                         remoteVramMb = lg.VramTotalMb;
                     if (remoteVramMb > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
@@ -604,7 +606,11 @@ public partial class EngineSettingsPanel : UserControl
 
             string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB VRAM" : "VRAM probe unavailable";
             string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
-            if (OfloConfigStore.IsClusterConsumerHost(cfg))
+            if (!string.IsNullOrWhiteSpace(remoteFetchError) && models.Count == 0)
+            {
+                GpuVramHeaderText.Text = $"Could not fetch models from {hostName}: {remoteFetchError}";
+            }
+            else if (OfloConfigStore.IsClusterConsumerHost(cfg))
             {
                 GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")} · {vramLabel}";
             }
@@ -1143,12 +1149,12 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
-    private async Task<(IReadOnlyList<OllamaModelDescriptor> Models, long GpuVramMb)> DefaultRemoteFetchModelsAsync(
+    private async Task<(IReadOnlyList<OllamaModelDescriptor> Models, long GpuVramMb, string? Error)> DefaultRemoteFetchModelsAsync(
         OfloConfig cfg,
         bool forceRefresh,
         CancellationToken ct)
     {
-        if (_configStore == null) return (Array.Empty<OllamaModelDescriptor>(), 0);
+        if (_configStore == null) return (Array.Empty<OllamaModelDescriptor>(), 0, "Config store unavailable");
 
         if (forceRefresh && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
         {
@@ -1173,7 +1179,7 @@ public partial class EngineSettingsPanel : UserControl
                             json,
                             new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                         if (parsed != null)
-                            return (parsed.Models ?? new List<OllamaModelDescriptor>(), parsed.GpuVramTotalMb);
+                            return (parsed.Models ?? new List<OllamaModelDescriptor>(), parsed.GpuVramTotalMb, null);
                     }
                 }
                 catch { }
@@ -1187,9 +1193,12 @@ public partial class EngineSettingsPanel : UserControl
             var res = await client.GetModelsAsync(ct: ct);
             if (res.Ok && res.Data != null)
             {
-                return (res.Data.Models ?? new List<OllamaModelDescriptor>(), res.Data.GpuVramTotalMb);
+                return (res.Data.Models ?? new List<OllamaModelDescriptor>(), res.Data.GpuVramTotalMb, null);
             }
-            return (Array.Empty<OllamaModelDescriptor>(), 0);
+            string err = res.StatusCode == 401
+                ? "HTTP 401 Unauthorized (re-pair Server PC in Network & Cluster)"
+                : (!string.IsNullOrWhiteSpace(res.Error) ? res.Error : $"HTTP {res.StatusCode}");
+            return (Array.Empty<OllamaModelDescriptor>(), 0, err);
         }
         finally
         {

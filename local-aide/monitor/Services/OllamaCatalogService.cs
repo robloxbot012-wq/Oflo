@@ -75,6 +75,11 @@ public sealed class OllamaCatalogService
     /// </summary>
     internal Func<long>? GpuTotalVramMbProbeOverride { get; set; }
 
+    /// <summary>
+    /// Optional override for standalone GGUF model directory roots in tests.
+    /// </summary>
+    internal string[]? StandaloneGgufRootsOverride { get; set; }
+
     public string CatalogCachePath => !string.IsNullOrWhiteSpace(CatalogCachePathOverride)
         ? CatalogCachePathOverride!
         : Path.Combine(_configStore.StateDir, "ollama-catalog-cache.json");
@@ -152,6 +157,18 @@ public sealed class OllamaCatalogService
             || !string.IsNullOrWhiteSpace(TagsApiBaseUrlOverride)
             || !string.IsNullOrWhiteSpace(CatalogCachePathOverride)
             || OllamaListRunnerOverride != null;
+
+        if (allowExternalSources || StandaloneGgufRootsOverride != null)
+        {
+            foreach (var standalone in ScanStandaloneGgufDirectories(gpuTotalVramMb))
+            {
+                if (!string.IsNullOrWhiteSpace(standalone.Tag) && !byTag.ContainsKey(standalone.Tag))
+                {
+                    byTag[standalone.Tag] = standalone;
+                    diskFoundAny = true;
+                }
+            }
+        }
 
         bool liveApiSucceeded = false;
         if (allowExternalSources)
@@ -862,6 +879,186 @@ public sealed class OllamaCatalogService
         if (t.Length >= 2 && char.IsLetter(t[0]) && t[1] == ':') return true;
         if (t.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) return true;
         return false;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ShardSuffixRegex =
+        new(@"-\d{5}-of-\d{5}$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly HashSet<string> SkipGgufScanDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".cache", ".huggingface", "blobs", "manifests", "manifests-v2", "tmp", ".tmp", "__pycache__", "node_modules"
+    };
+
+    private IEnumerable<string> ResolveStandaloneGgufRoots()
+    {
+        if (StandaloneGgufRootsOverride != null)
+            return StandaloneGgufRootsOverride.Where(p => !string.IsNullOrWhiteSpace(p) && Directory.Exists(p));
+
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                string full = Path.GetFullPath(path.Trim());
+                if (Directory.Exists(full) && seen.Add(full))
+                    roots.Add(full);
+            }
+            catch { }
+        }
+
+        string envDirs = Environment.GetEnvironmentVariable("OFLO_MODELS_DIR") ?? "";
+        foreach (string part in envDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            TryAdd(part);
+
+        try
+        {
+            foreach (var drv in DriveInfo.GetDrives())
+            {
+                if (drv.DriveType == DriveType.Fixed && drv.IsReady)
+                    TryAdd(Path.Combine(drv.RootDirectory.FullName, "models"));
+            }
+        }
+        catch { }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            TryAdd(Path.Combine(home, "models"));
+            TryAdd(Path.Combine(home, "qwen4-fit"));
+        }
+
+        return roots;
+    }
+
+    private static void CollectGgufFilesBounded(string dir, int depth, List<string> acc)
+    {
+        if (depth > 3) return;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir, "*.gguf", SearchOption.TopDirectoryOnly))
+                acc.Add(file);
+            if (depth == 3) return;
+            foreach (string sub in Directory.EnumerateDirectories(dir))
+            {
+                string name = Path.GetFileName(sub);
+                if (string.IsNullOrWhiteSpace(name) || SkipGgufScanDirs.Contains(name))
+                    continue;
+                CollectGgufFilesBounded(sub, depth + 1, acc);
+            }
+        }
+        catch { }
+    }
+
+    internal IReadOnlyList<OllamaModelDescriptor> ScanStandaloneGgufDirectories(long gpuTotalVramMb)
+    {
+        var results = new List<OllamaModelDescriptor>();
+        var allFiles = new List<string>();
+        foreach (string root in ResolveStandaloneGgufRoots())
+            CollectGgufFilesBounded(root, 0, allFiles);
+
+        if (allFiles.Count == 0) return results;
+
+        // Group multi-shard GGUF files by (directory, stem without -00001-of-0000N suffix)
+        var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in allFiles)
+        {
+            try
+            {
+                var fi = new FileInfo(file);
+                if (!fi.Exists || fi.Length <= 0) continue;
+                string nameLower = fi.Name.ToLowerInvariant();
+                if (nameLower.Contains("mmproj") || nameLower.Contains("lora-f16") || nameLower.Contains("adapter-lora") || nameLower.StartsWith("lora-"))
+                    continue;
+                string dir = fi.DirectoryName ?? "";
+                string stem = Path.GetFileNameWithoutExtension(fi.Name);
+                string baseStem = ShardSuffixRegex.Replace(stem, "");
+                if (string.IsNullOrWhiteSpace(baseStem)) baseStem = stem;
+                string key = dir + "|" + baseStem;
+                if (!groups.TryGetValue(key, out var list))
+                {
+                    list = new List<string>();
+                    groups[key] = list;
+                }
+                list.Add(fi.FullName);
+            }
+            catch { }
+        }
+
+        foreach (var kv in groups)
+        {
+            var shards = kv.Value.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            if (shards.Count == 0) continue;
+
+            string first = shards[0];
+            string stem = Path.GetFileNameWithoutExtension(first);
+            string baseStem = ShardSuffixRegex.Replace(stem, "");
+            if (string.IsNullOrWhiteSpace(baseStem)) baseStem = stem;
+            string tag = "gguf/" + baseStem.Replace('\\', '/').Trim('/');
+            if (IsInvalidModelTag(tag)) continue;
+
+            long totalBytes = 0;
+            var digestSeed = new System.Text.StringBuilder();
+            foreach (string s in shards)
+            {
+                long len = 0;
+                try { len = new FileInfo(s).Length; } catch { }
+                totalBytes += len;
+                digestSeed.Append(s.ToLowerInvariant()).Append(':').Append(len).Append(';');
+            }
+
+            string digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(digestSeed.ToString()));
+                digest = "sha256:" + Convert.ToHexString(hash).ToLowerInvariant();
+            }
+
+            GgufHeaderInfo? gguf = null;
+            string? ggufError = null;
+            try
+            {
+                gguf = OllamaModelClassifier.ReadGgufHeader(first);
+            }
+            catch (Exception ex)
+            {
+                ggufError = $"GGUF parse error: {ex.Message}";
+            }
+
+            var caps = OllamaModelClassifier.ClassifyModel(tag, gguf, true);
+            if (ggufError != null)
+                caps = caps with { FallbackReason = ggufError };
+
+            string family = !string.IsNullOrWhiteSpace(gguf?.Architecture) ? gguf!.Architecture : "gguf";
+            string quant = !string.IsNullOrWhiteSpace(gguf?.Quantization) ? gguf!.Quantization : "GGUF";
+            double paramB = OllamaModelClassifier.ParseParamBillionsFromTag(tag, totalBytes, quant);
+            string paramSize = paramB > 0 ? $"{paramB:0.#}B" : "unknown";
+            int nativeCtx = gguf?.ContextLength ?? 32768;
+
+            var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
+                totalBytes, gguf, gpuTotalVramMb,
+                mode: SlotAllocationMode.Auto,
+                manualCount: 4,
+                kvCacheType: "auto");
+
+            results.Add(new OllamaModelDescriptor(
+                Tag: tag,
+                Digest: digest,
+                Family: family,
+                ParamSize: paramSize,
+                Quant: quant,
+                SizeBytes: totalBytes,
+                NativeContextLength: nativeCtx,
+                ShardPaths: shards.ToArray(),
+                ShardDigests: new[] { digest },
+                Capabilities: caps,
+                Gguf: gguf,
+                AutoSlotPreview: autoSlot));
+        }
+
+        return results;
     }
 
     public static string NormalizeTagFromRelativeManifestPath(string relPath)

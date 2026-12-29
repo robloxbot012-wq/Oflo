@@ -185,6 +185,36 @@ public sealed class OfloV21CoreTests : IDisposable
         Assert.Equal("", LanStatsServer.ResolvePrewarmModelName(missingCfg));
     }
 
+    [Fact]
+    public void OllamaCatalogService_DiscoversMultishardStandaloneGgufDirectories_AndExcludesLoraAndMmproj()
+    {
+        var (store, _, _, _) = CreateIsolatedEnv();
+        string ggufRoot = Path.Combine(_root, "standalone-models");
+        string dsDir = Path.Combine(ggufRoot, "DeepSeek-V4.1-Flash-1214-UD-IQ1_S");
+        Directory.CreateDirectory(dsDir);
+        string s2 = Path.Combine(dsDir, "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00002.gguf");
+        string s1 = Path.Combine(dsDir, "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00002.gguf");
+        File.WriteAllBytes(s2, new byte[64]);
+        File.WriteAllBytes(s1, new byte[128]);
+        File.WriteAllBytes(Path.Combine(dsDir, "mmproj-BF16.gguf"), new byte[32]);
+        File.WriteAllBytes(Path.Combine(dsDir, "adapter-lora-f16.gguf"), new byte[32]);
+
+        var catalog = new OllamaCatalogService(store)
+        {
+            StandaloneGgufRootsOverride = new[] { ggufRoot },
+            GpuTotalVramMbProbeOverride = () => 24576
+        };
+        var emptyOllama = Path.Combine(_root, "empty-ollama");
+        Directory.CreateDirectory(emptyOllama);
+
+        var models = catalog.ScanInstalledModels(24576, modelsDirOverride: emptyOllama);
+        Assert.Single(models);
+        Assert.Equal("gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S", models[0].Tag);
+        Assert.Equal(2, models[0].ShardPaths.Length);
+        Assert.EndsWith("00001-of-00002.gguf", models[0].ShardPaths[0]);
+        Assert.Equal(192, models[0].SizeBytes);
+    }
+
     // =========================================================================
     // 2. Harness Opt-Out Persistence
     // =========================================================================
