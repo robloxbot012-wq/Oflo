@@ -489,10 +489,10 @@ public sealed class NodeApplianceTests
         Assert.DoesNotContain("zstd", wiredLine);
         Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
 
-        // Version 5.0.0 metadata check
+        // Version 5.1.0-test.3 metadata check
         var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
-        Assert.Equal("5.0.0", report.Version);
-        Assert.Equal("5.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
+        Assert.Equal("5.1.0-test.3", report.Version);
+        Assert.Equal("5.1.0-test.3", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 
     [Fact]
@@ -531,6 +531,23 @@ public sealed class NodeApplianceTests
         };
         Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now));
         Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now.AddMinutes(35)));
+
+        // Full SemVer 2.0 prerelease ordering & Atom feed fallback
+        Assert.True(NodeAutoUpdateService.IsNewerVersion("v5.1.0-test.2", "5.1.0-test.1"));
+        Assert.True(NodeAutoUpdateService.IsNewerVersion("v5.1.0-test.10", "5.1.0-test.2"));
+        Assert.True(NodeAutoUpdateService.IsNewerVersion("v5.1.0", "5.1.0-test.10"));
+        Assert.False(NodeAutoUpdateService.IsNewerVersion("v5.1.0-test.1", "5.1.0-test.2"));
+        Assert.False(NodeAutoUpdateService.IsNewerVersion("v5.1.0-test.3", "5.1.0"));
+        Assert.Equal("5.1.0-test.3", NodeAutoUpdateService.NormalizeSemVer("v5.1.0-test.3+deadbeef"));
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.1.0-test.3", "5.1.0-test.2", "3333333333333333333333333333333333333333333333333333333333333333", baseState, now));
+
+        const string atomXml = "<feed><entry><link href=\"https://github.com/robloxbot012-wq/Oflo/releases/tag/v5.0.0\"/></entry><entry><link href=\"https://github.com/robloxbot012-wq/Oflo/releases/tag/v5.1.0-test.4\"/></entry></feed>";
+        var atomPre = NodeAutoUpdateService.ParseReleaseFromAtomFeed(atomXml, "https://github.com/robloxbot012-wq/Oflo", includePrereleases: true);
+        Assert.NotNull(atomPre);
+        Assert.Equal("5.1.0-test.4", atomPre!.NormalizedVersion);
+        var atomStable = NodeAutoUpdateService.ParseReleaseFromAtomFeed(atomXml, "https://github.com/robloxbot012-wq/Oflo", includePrereleases: false);
+        Assert.NotNull(atomStable);
+        Assert.Equal("5.0.0", atomStable!.NormalizedVersion);
     }
 
     [Fact]

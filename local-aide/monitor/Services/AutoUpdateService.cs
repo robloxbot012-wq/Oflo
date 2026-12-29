@@ -13,6 +13,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
@@ -23,7 +24,63 @@ public sealed record ReleaseAssetInfo(
     string AssetName,
     string DownloadUrl,
     long SizeBytes,
-    string HtmlUrl);
+    string HtmlUrl,
+    string ChecksumsUrl = "",
+    bool IsPrerelease = false);
+
+public readonly record struct SemVerVersion(int Major, int Minor, int Patch, string Prerelease = "")
+    : IComparable<SemVerVersion>
+{
+    public bool IsPrerelease => !string.IsNullOrEmpty(Prerelease);
+
+    public string ToNormalizedString()
+        => string.IsNullOrEmpty(Prerelease) ? $"{Major}.{Minor}.{Patch}" : $"{Major}.{Minor}.{Patch}-{Prerelease}";
+
+    public int CompareTo(SemVerVersion other)
+    {
+        int c = Major.CompareTo(other.Major);
+        if (c != 0) return c;
+        c = Minor.CompareTo(other.Minor);
+        if (c != 0) return c;
+        c = Patch.CompareTo(other.Patch);
+        if (c != 0) return c;
+
+        bool leftPre = !string.IsNullOrEmpty(Prerelease);
+        bool rightPre = !string.IsNullOrEmpty(other.Prerelease);
+        if (!leftPre && !rightPre) return 0;
+        if (!leftPre) return 1;  // Stable release > prerelease of same Major.Minor.Patch (SemVer 2.0 §11.3)
+        if (!rightPre) return -1;
+
+        var leftIds = Prerelease.Split('.');
+        var rightIds = other.Prerelease.Split('.');
+        int count = Math.Min(leftIds.Length, rightIds.Length);
+        for (int i = 0; i < count; i++)
+        {
+            string l = leftIds[i];
+            string r = rightIds[i];
+            if (string.Equals(l, r, StringComparison.Ordinal)) continue;
+
+            bool lNum = long.TryParse(l, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long lv);
+            bool rNum = long.TryParse(r, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long rv);
+            if (lNum && rNum)
+            {
+                int nc = lv.CompareTo(rv);
+                if (nc != 0) return nc;
+            }
+            else if (lNum != rNum)
+            {
+                // Numeric identifiers always have lower precedence than non-numeric identifiers (SemVer 2.0 §11.4.3)
+                return lNum ? -1 : 1;
+            }
+            else
+            {
+                int sc = string.CompareOrdinal(l, r);
+                if (sc != 0) return sc;
+            }
+        }
+        return leftIds.Length.CompareTo(rightIds.Length);
+    }
+}
 
 public sealed record AutoUpdateCheckResult(
     bool Ok,
@@ -62,23 +119,30 @@ public sealed record AutoUpdatePersistedState(
     [property: JsonPropertyName("lastAppliedTag")] string LastAppliedTag = "",
     [property: JsonPropertyName("lastFailedTag")] string LastFailedTag = "",
     [property: JsonPropertyName("lastFailedUtc")] DateTimeOffset? LastFailedUtc = null,
-    [property: JsonPropertyName("lastStatus")] string LastStatus = "");
+    [property: JsonPropertyName("lastStatus")] string LastStatus = "",
+    [property: JsonPropertyName("installedAssetSha256")] string InstalledAssetSha256 = "",
+    [property: JsonPropertyName("lastFailedSha256")] string LastFailedSha256 = "");
 
 /// <summary>
 /// Built-in automatic self-updater for Oflo.
-/// Polls GitHub Releases on startup and in the background, verifies downloaded candidates with an
-/// isolated <c>Oflo.exe --self-test</c>, then atomically overwrites the running binary and EVERY
-/// Windows Taskbar / Start Menu pinned <c>Oflo.exe</c> copy in place before relaunching.
+/// Polls GitHub Releases (stable and, when opted-in or running a test build, pre-releases) on startup
+/// and in the background, verifies SHA-256 digests and runs an isolated <c>Oflo.exe --verify-update</c>,
+/// then atomically overwrites the running binary and EVERY Windows Taskbar / Start Menu pinned
+/// <c>Oflo.exe</c> copy in place with rollback protection before relaunching.
 /// </summary>
 public sealed class AutoUpdateService : IDisposable
 {
     public const string DefaultReleaseApiUrl = "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
     public const string DefaultAssetName = "offload-win-x64.zip";
+    public const string DefaultNodeAssetName = "oflo-node-win-x64.zip";
+    public const string DefaultChecksumsAssetName = "SHA256SUMS.txt";
     public static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(8);
     public static readonly TimeSpan PollInterval = TimeSpan.FromMinutes(15);
     public static readonly TimeSpan FailedTagCooldown = TimeSpan.FromHours(2);
 
-    private static readonly Regex SemVerRegex = new(@"(\d+)\.(\d+)\.(\d+)", RegexOptions.Compiled);
+    private static readonly Regex SemVerRegex = new(
+        @"(?:^|[^0-9A-Za-z])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?",
+        RegexOptions.Compiled);
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -92,6 +156,7 @@ public sealed class AutoUpdateService : IDisposable
     private readonly SemaphoreSlim _runGate = new(1, 1);
     private readonly SemaphoreSlim _peerSyncGate = new(1, 1);
     private readonly Func<bool> _isAutoUpdateEnabled;
+    private readonly Func<bool?>? _isPrereleaseEnabled;
     private readonly Func<bool> _isBusyDeferring;
     private readonly Action _requestAppShutdown;
     private readonly string _releaseApiUrl;
@@ -101,6 +166,7 @@ public sealed class AutoUpdateService : IDisposable
     private readonly Func<string, CancellationToken, Task<bool>>? _selfTestRunnerOverride;
     private readonly Action<string, string>? _applierLauncherOverride;
     private readonly string? _runningExePathOverride;
+    private readonly Func<string?>? _activeServerIpProvider;
     private readonly Lazy<string> _runningExeSha256;
 
     private string _lastFailedPeerKey = "";
@@ -115,6 +181,7 @@ public sealed class AutoUpdateService : IDisposable
     public string LastSyncedPeerVersion { get; private set; } = "";
     public bool IsUpdating => _runGate.CurrentCount == 0;
     public bool IsAutoUpdateEnabled => _isAutoUpdateEnabled();
+    public bool IncludePrereleases => ResolveIncludePrereleases(overrideValue: null);
     public bool IsBusyDeferring => _isBusyDeferring();
     public string RunningExeSha256 => _runningExeSha256.Value;
     public DateTimeOffset? LastCheckedUtc { get; private set; }
@@ -133,11 +200,14 @@ public sealed class AutoUpdateService : IDisposable
         OfloControlClient? controlClient = null,
         Func<string, CancellationToken, Task<bool>>? selfTestRunnerOverride = null,
         Action<string, string>? applierLauncherOverride = null,
-        string? runningExePathOverride = null)
+        string? runningExePathOverride = null,
+        Func<bool?>? isPrereleaseEnabled = null,
+        Func<string?>? activeServerIpProvider = null)
     {
         _stateDir = stateDir ?? throw new ArgumentNullException(nameof(stateDir));
         _statePath = Path.Combine(_stateDir, "autoupdate-state.json");
         _isAutoUpdateEnabled = isAutoUpdateEnabled ?? (() => true);
+        _isPrereleaseEnabled = isPrereleaseEnabled;
         _isBusyDeferring = isBusyDeferring ?? (() => false);
         _requestAppShutdown = requestAppShutdown ?? (() => { });
         _configStore = configStore;
@@ -145,6 +215,7 @@ public sealed class AutoUpdateService : IDisposable
         _selfTestRunnerOverride = selfTestRunnerOverride;
         _applierLauncherOverride = applierLauncherOverride;
         _runningExePathOverride = runningExePathOverride;
+        _activeServerIpProvider = activeServerIpProvider;
         _runningExeSha256 = new Lazy<string>(() => ComputeFileSha256Safe(_runningExePathOverride ?? Environment.ProcessPath));
         _releaseApiUrl = !string.IsNullOrWhiteSpace(releaseApiUrl)
             ? releaseApiUrl.Trim()
@@ -179,14 +250,14 @@ public sealed class AutoUpdateService : IDisposable
         {
             var asm = typeof(AutoUpdateService).Assembly;
             var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-            if (TryParseSemVer(info, out var vInfo))
-                return $"{vInfo.Major}.{vInfo.Minor}.{vInfo.Build}";
+            if (TryParseSemVerFull(info, out _, out string normalized))
+                return normalized;
             var ver = asm.GetName().Version;
             if (ver != null && (ver.Major > 0 || ver.Minor > 0 || ver.Build > 0))
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "5.0.0";
+        return "5.1.0-test.3";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -201,28 +272,108 @@ public sealed class AutoUpdateService : IDisposable
         catch { return ""; }
     }
 
-    public static bool TryParseSemVer(string? raw, out Version parsed)
+    public static bool TryParseSemVerFull(string? raw, out SemVerVersion parsed, out string normalized)
     {
-        parsed = new Version(0, 0, 0);
+        parsed = default;
+        normalized = "0.0.0";
         if (string.IsNullOrWhiteSpace(raw)) return false;
         var m = SemVerRegex.Match(raw.Trim());
         if (!m.Success) return false;
-        if (!int.TryParse(m.Groups[1].Value, out int maj)
-            || !int.TryParse(m.Groups[2].Value, out int min)
-            || !int.TryParse(m.Groups[3].Value, out int pat))
+        if (!int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int maj)
+            || !int.TryParse(m.Groups[2].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int min)
+            || !int.TryParse(m.Groups[3].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int pat))
             return false;
-        parsed = new Version(maj, min, pat);
+        string pre = m.Groups[4].Success ? m.Groups[4].Value.Trim() : "";
+        parsed = new SemVerVersion(maj, min, pat, pre);
+        normalized = parsed.ToNormalizedString();
+        return true;
+    }
+
+    public static bool TryParseSemVer(string? raw, out Version parsed)
+    {
+        parsed = new Version(0, 0, 0);
+        if (!TryParseSemVerFull(raw, out var full, out _)) return false;
+        parsed = new Version(full.Major, full.Minor, full.Patch);
         return true;
     }
 
     public static string NormalizeSemVer(string? raw)
-        => TryParseSemVer(raw, out var v) ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.0.0";
+        => TryParseSemVerFull(raw, out _, out string norm) ? norm : "0.0.0";
+
+    public static bool IsPrereleaseVersion(string? raw)
+        => TryParseSemVerFull(raw, out var full, out _) && full.IsPrerelease;
+
+    public static int CompareSemVer(string? left, string? right)
+    {
+        bool okL = TryParseSemVerFull(left, out var l, out _);
+        bool okR = TryParseSemVerFull(right, out var r, out _);
+        if (!okL && !okR) return 0;
+        if (!okL) return -1;
+        if (!okR) return 1;
+        return l.CompareTo(r);
+    }
 
     public static bool IsNewerVersion(string? remoteVersion, string? currentVersion)
     {
-        if (!TryParseSemVer(remoteVersion, out var remote)) return false;
-        if (!TryParseSemVer(currentVersion, out var current)) return false;
-        return remote > current;
+        if (!TryParseSemVerFull(remoteVersion, out var remote, out _)) return false;
+        if (!TryParseSemVerFull(currentVersion, out var current, out _)) return false;
+        return remote.CompareTo(current) > 0;
+    }
+
+    public static bool IsSameOrNewerVersion(string? remoteVersion, string? currentVersion)
+    {
+        if (!TryParseSemVerFull(remoteVersion, out var remote, out _)) return false;
+        if (!TryParseSemVerFull(currentVersion, out var current, out _)) return false;
+        return remote.CompareTo(current) >= 0;
+    }
+
+    public static string ParseSha256ForAsset(string? sumsText, string assetName)
+    {
+        if (string.IsNullOrWhiteSpace(sumsText) || string.IsNullOrWhiteSpace(assetName))
+            return "";
+        foreach (string rawLine in sumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            if (line.Length < 65) continue;
+            var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            string hash = parts[0].Trim().ToLowerInvariant();
+            string name = parts[^1].Trim().TrimStart('*');
+            if (hash.Length == 64 && Regex.IsMatch(hash, "^[0-9a-f]{64}$")
+                && name.Equals(assetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return hash;
+            }
+        }
+        return "";
+    }
+
+    internal bool ResolveIncludePrereleases(bool? overrideValue = null)
+    {
+        if (overrideValue.HasValue)
+            return overrideValue.Value;
+
+        string? envChannel = Environment.GetEnvironmentVariable("OFLO_UPDATE_CHANNEL")?.Trim();
+        if (!string.IsNullOrWhiteSpace(envChannel))
+        {
+            if (envChannel.Equals("stable", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("0", StringComparison.Ordinal)
+                || envChannel.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (envChannel.Equals("prerelease", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("test", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("beta", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("all", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("1", StringComparison.Ordinal)
+                || envChannel.Equals("true", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        bool? configured = _isPrereleaseEnabled?.Invoke();
+        if (configured.HasValue)
+            return configured.Value;
+
+        return IsPrereleaseVersion(_currentVersion);
     }
 
     /// <summary>
@@ -422,17 +573,167 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
-    internal static string? TryDeriveGitHubWebLatestUrl(string? apiUrl)
+    internal static string? TryDeriveGitHubRepoSlug(string? apiUrl)
     {
         if (string.IsNullOrWhiteSpace(apiUrl)) return null;
         var m = Regex.Match(
             apiUrl.Trim(),
-            @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases/latest/?$",
+            @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases(?:/latest|\?.*)?/?$",
             RegexOptions.IgnoreCase);
-        return m.Success ? $"https://github.com/{m.Groups[1].Value}/releases/latest" : null;
+        return m.Success ? m.Groups[1].Value : null;
     }
 
-    internal async Task<ReleaseAssetInfo?> TryResolveReleaseViaWebRedirectAsync(CancellationToken ct)
+    internal static string ResolveEffectiveReleaseApiUrl(string apiUrl, bool includePrereleases)
+    {
+        string trimmed = (apiUrl ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) return DefaultReleaseApiUrl;
+        if (!includePrereleases) return trimmed;
+        if (Regex.IsMatch(trimmed, @"/releases/latest/?$", RegexOptions.IgnoreCase))
+            return Regex.Replace(trimmed, @"/releases/latest/?$", "/releases?per_page=15", RegexOptions.IgnoreCase);
+        return trimmed;
+    }
+
+    internal static string? TryDeriveGitHubWebLatestUrl(string? apiUrl)
+    {
+        string? slug = TryDeriveGitHubRepoSlug(apiUrl);
+        return !string.IsNullOrWhiteSpace(slug) ? $"https://github.com/{slug}/releases/latest" : null;
+    }
+
+    internal static string? TryDeriveGitHubReleasesAtomUrl(string? apiUrl)
+    {
+        string? slug = TryDeriveGitHubRepoSlug(apiUrl);
+        return !string.IsNullOrWhiteSpace(slug) ? $"https://github.com/{slug}/releases.atom" : null;
+    }
+
+    internal static ReleaseAssetInfo? ParseReleaseAssetFromJson(
+        string jsonBody,
+        string assetName,
+        bool includePrereleases,
+        out string? fallbackTagWhenAssetMissing)
+    {
+        fallbackTagWhenAssetMissing = null;
+        if (string.IsNullOrWhiteSpace(jsonBody)) return null;
+        using var doc = JsonDocument.Parse(jsonBody);
+        var root = doc.RootElement;
+
+        static ReleaseAssetInfo? ExtractFromReleaseObject(
+            JsonElement relObj,
+            string targetAssetName,
+            bool allowPrerelease,
+            ref string? seenTag)
+        {
+            if (relObj.ValueKind != JsonValueKind.Object) return null;
+            if (relObj.TryGetProperty("draft", out var draftEl) && draftEl.ValueKind == JsonValueKind.True)
+                return null;
+            bool isPre = relObj.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True;
+            string tag = relObj.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "") : "";
+            string latestNorm = NormalizeSemVer(tag);
+            bool tagLooksPre = IsPrereleaseVersion(tag);
+            if (!allowPrerelease && (isPre || tagLooksPre))
+                return null;
+            if (latestNorm == "0.0.0")
+                return null;
+
+            seenTag ??= tag;
+            string htmlUrl = relObj.TryGetProperty("html_url", out var htmlEl) ? (htmlEl.GetString() ?? "") : "";
+            string dlUrl = "";
+            string checksumsUrl = "";
+            long size = 0;
+
+            if (relObj.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var a in assetsEl.EnumerateArray())
+                {
+                    string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                    string u = a.TryGetProperty("browser_download_url", out var uEl) ? (uEl.GetString() ?? "") : "";
+                    if (string.IsNullOrWhiteSpace(u)) continue;
+                    if (name.Equals(targetAssetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        dlUrl = u;
+                        size = a.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sz) ? sz : 0;
+                    }
+                    else if (name.Equals(DefaultChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        checksumsUrl = u;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(dlUrl)) return null;
+            return new ReleaseAssetInfo(tag, latestNorm, targetAssetName, dlUrl, size, htmlUrl, checksumsUrl, isPre || tagLooksPre);
+        }
+
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            string? tag = null;
+            var res = ExtractFromReleaseObject(root, assetName, allowPrerelease: true, ref tag);
+            fallbackTagWhenAssetMissing = tag;
+            return res;
+        }
+
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            ReleaseAssetInfo? best = null;
+            string? highestTag = null;
+            foreach (var item in root.EnumerateArray())
+            {
+                string? itemTag = null;
+                var cand = ExtractFromReleaseObject(item, assetName, includePrereleases, ref itemTag);
+                if (!string.IsNullOrWhiteSpace(itemTag)
+                    && (highestTag == null || CompareSemVer(itemTag, highestTag) > 0))
+                {
+                    highestTag = itemTag;
+                }
+                if (cand != null && (best == null || CompareSemVer(cand.NormalizedVersion, best.NormalizedVersion) > 0))
+                {
+                    best = cand;
+                }
+            }
+            fallbackTagWhenAssetMissing = highestTag;
+            return best;
+        }
+
+        return null;
+    }
+
+    internal static ReleaseAssetInfo? ParseReleaseAssetFromAtomFeed(
+        string atomXml,
+        string repoBaseUrl,
+        string assetName,
+        bool includePrereleases)
+    {
+        if (string.IsNullOrWhiteSpace(atomXml) || string.IsNullOrWhiteSpace(repoBaseUrl)) return null;
+        string cleanBase = repoBaseUrl.TrimEnd('/');
+        ReleaseAssetInfo? best = null;
+        var matches = Regex.Matches(atomXml, @"/releases/tag/([^""'\s<>?#]+)", RegexOptions.IgnoreCase);
+        foreach (Match m in matches)
+        {
+            string tag = Uri.UnescapeDataString(m.Groups[1].Value).Trim();
+            string norm = NormalizeSemVer(tag);
+            if (norm == "0.0.0") continue;
+            bool isPre = IsPrereleaseVersion(tag);
+            if (!includePrereleases && isPre) continue;
+
+            if (best == null || CompareSemVer(norm, best.NormalizedVersion) > 0)
+            {
+                string esc = Uri.EscapeDataString(tag);
+                best = new ReleaseAssetInfo(
+                    TagName: tag,
+                    NormalizedVersion: norm,
+                    AssetName: assetName,
+                    DownloadUrl: $"{cleanBase}/releases/download/{esc}/{assetName}",
+                    SizeBytes: 0,
+                    HtmlUrl: $"{cleanBase}/releases/tag/{esc}",
+                    ChecksumsUrl: $"{cleanBase}/releases/download/{esc}/{DefaultChecksumsAssetName}",
+                    IsPrerelease: isPre);
+            }
+        }
+        return best;
+    }
+
+    internal async Task<ReleaseAssetInfo?> TryResolveReleaseViaWebRedirectAsync(
+        CancellationToken ct,
+        string assetName = DefaultAssetName)
     {
         string? webLatestUrl = TryDeriveGitHubWebLatestUrl(_releaseApiUrl);
         if (string.IsNullOrWhiteSpace(webLatestUrl)) return null;
@@ -451,8 +752,10 @@ public sealed class AutoUpdateService : IDisposable
             if (latestNorm == "0.0.0") return null;
 
             string repoBase = webLatestUrl[..webLatestUrl.IndexOf("/releases/latest", StringComparison.OrdinalIgnoreCase)];
-            string dlUrl = $"{repoBase}/releases/download/{Uri.EscapeDataString(tag)}/{DefaultAssetName}";
-            return new ReleaseAssetInfo(tag, latestNorm, DefaultAssetName, dlUrl, 0, finalUrl);
+            string escTag = Uri.EscapeDataString(tag);
+            string dlUrl = $"{repoBase}/releases/download/{escTag}/{assetName}";
+            string sumsUrl = $"{repoBase}/releases/download/{escTag}/{DefaultChecksumsAssetName}";
+            return new ReleaseAssetInfo(tag, latestNorm, assetName, dlUrl, 0, finalUrl, sumsUrl, IsPrereleaseVersion(tag));
         }
         catch
         {
@@ -460,19 +763,84 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
-    public async Task<AutoUpdateCheckResult> CheckLatestReleaseAsync(CancellationToken ct = default)
+    internal async Task<ReleaseAssetInfo?> TryResolveReleaseViaAtomFeedAsync(
+        string assetName,
+        bool includePrereleases,
+        CancellationToken ct)
     {
+        string? atomUrl = TryDeriveGitHubReleasesAtomUrl(_releaseApiUrl);
+        if (string.IsNullOrWhiteSpace(atomUrl)) return null;
+
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, _releaseApiUrl);
+            using var req = new HttpRequestMessage(HttpMethod.Get, atomUrl);
+            req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            string xml = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string repoBase = atomUrl[..atomUrl.IndexOf("/releases.atom", StringComparison.OrdinalIgnoreCase)];
+            return ParseReleaseAssetFromAtomFeed(xml, repoBase, assetName, includePrereleases);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal async Task<ReleaseAssetInfo?> TryResolveReleaseViaWebFallbackAsync(
+        string assetName,
+        bool includePrereleases,
+        CancellationToken ct)
+    {
+        if (includePrereleases)
+        {
+            var atomAsset = await TryResolveReleaseViaAtomFeedAsync(assetName, includePrereleases: true, ct).ConfigureAwait(false);
+            if (atomAsset != null) return atomAsset;
+            return await TryResolveReleaseViaWebRedirectAsync(ct, assetName).ConfigureAwait(false);
+        }
+
+        var redirectAsset = await TryResolveReleaseViaWebRedirectAsync(ct, assetName).ConfigureAwait(false);
+        if (redirectAsset != null) return redirectAsset;
+        return await TryResolveReleaseViaAtomFeedAsync(assetName, includePrereleases: false, ct).ConfigureAwait(false);
+    }
+
+    private async Task<string> FetchExpectedAssetSha256Async(ReleaseAssetInfo asset, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(asset.ChecksumsUrl)) return "";
+        try
+        {
+            using var shaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            shaCts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var req = new HttpRequestMessage(HttpMethod.Get, asset.ChecksumsUrl);
+            req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            using var resp = await _http.SendAsync(req, shaCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return "";
+            string body = await resp.Content.ReadAsStringAsync(shaCts.Token).ConfigureAwait(false);
+            return ParseSha256ForAsset(body, asset.AssetName);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    public async Task<AutoUpdateCheckResult> CheckLatestReleaseAsync(
+        CancellationToken ct = default,
+        bool? includePrereleasesOverride = null)
+    {
+        bool includePrereleases = ResolveIncludePrereleases(includePrereleasesOverride);
+        string requestUrl = ResolveEffectiveReleaseApiUrl(_releaseApiUrl, includePrereleases);
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, requestUrl);
             req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
 
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                // Fallback to rate-limit-free github.com/releases/latest redirect (handles HTTP 403/429 API limits)
-                var fallbackAsset = await TryResolveReleaseViaWebRedirectAsync(ct).ConfigureAwait(false);
+                // Fallback to rate-limit-free GitHub web redirect / releases.atom feed (handles HTTP 403/429 API limits)
+                var fallbackAsset = await TryResolveReleaseViaWebFallbackAsync(DefaultAssetName, includePrereleases, ct).ConfigureAwait(false);
                 if (fallbackAsset != null)
                 {
                     LastCheckedUtc = DateTimeOffset.UtcNow;
@@ -492,50 +860,40 @@ public sealed class AutoUpdateService : IDisposable
             }
 
             string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            string tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "") : "";
-            string htmlUrl = root.TryGetProperty("html_url", out var htmlEl) ? (htmlEl.GetString() ?? "") : "";
-            string latestNorm = NormalizeSemVer(tag);
-
-            ReleaseAssetInfo? matched = null;
-            if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var a in assetsEl.EnumerateArray())
-                {
-                    string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
-                    if (!name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase)) continue;
-                    string dl = a.TryGetProperty("browser_download_url", out var uEl) ? (uEl.GetString() ?? "") : "";
-                    long size = a.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sz) ? sz : 0;
-                    if (!string.IsNullOrWhiteSpace(dl))
-                    {
-                        matched = new ReleaseAssetInfo(tag, latestNorm, name, dl, size, htmlUrl);
-                        break;
-                    }
-                }
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            LastCheckedUtc = now;
+            var matched = ParseReleaseAssetFromJson(body, DefaultAssetName, includePrereleases, out string? fallbackTag);
+            LastCheckedUtc = DateTimeOffset.UtcNow;
 
             if (matched == null)
             {
+                string tagDisplay = string.IsNullOrWhiteSpace(fallbackTag) ? "latest" : fallbackTag;
+                string latestNorm = !string.IsNullOrWhiteSpace(fallbackTag) ? NormalizeSemVer(fallbackTag) : _currentVersion;
                 return new AutoUpdateCheckResult(
                     true,
                     false,
                     _currentVersion,
-                    latestNorm,
-                    $"Latest release ({tag}) does not include {DefaultAssetName}.");
+                    latestNorm == "0.0.0" ? _currentVersion : latestNorm,
+                    $"Latest release ({tagDisplay}) does not include {DefaultAssetName}.");
             }
 
-            bool newer = IsNewerVersion(latestNorm, _currentVersion);
+            bool newer = IsNewerVersion(matched.NormalizedVersion, _currentVersion);
             string msg = newer
-                ? $"Update available: v{latestNorm} (running v{_currentVersion})."
+                ? $"Update available: v{matched.NormalizedVersion} (running v{_currentVersion})."
                 : $"Up to date (v{_currentVersion}).";
-            return new AutoUpdateCheckResult(true, newer, _currentVersion, latestNorm, msg, matched);
+            return new AutoUpdateCheckResult(true, newer, _currentVersion, matched.NormalizedVersion, msg, matched);
         }
         catch (Exception ex)
         {
+            var fallbackAsset = await TryResolveReleaseViaWebFallbackAsync(DefaultAssetName, includePrereleases, ct).ConfigureAwait(false);
+            if (fallbackAsset != null)
+            {
+                LastCheckedUtc = DateTimeOffset.UtcNow;
+                bool fallbackNewer = IsNewerVersion(fallbackAsset.NormalizedVersion, _currentVersion);
+                string fallbackMsg = fallbackNewer
+                    ? $"Update available: v{fallbackAsset.NormalizedVersion} (running v{_currentVersion})."
+                    : $"Up to date (v{_currentVersion}).";
+                return new AutoUpdateCheckResult(true, fallbackNewer, _currentVersion, fallbackAsset.NormalizedVersion, fallbackMsg, fallbackAsset);
+            }
+
             return new AutoUpdateCheckResult(
                 false,
                 false,
@@ -548,7 +906,8 @@ public sealed class AutoUpdateService : IDisposable
     public async Task<AutoUpdateApplyResult> CheckAndApplyUpdateAsync(
         bool forceManual,
         CancellationToken ct = default,
-        bool delayShutdownForHttpReply = false)
+        bool delayShutdownForHttpReply = false,
+        bool? includePrereleasesOverride = null)
     {
         if (_disposed) return new AutoUpdateApplyResult(false, false, "Updater disposed.");
         if (!await _runGate.WaitAsync(0, ct).ConfigureAwait(false))
@@ -556,8 +915,10 @@ public sealed class AutoUpdateService : IDisposable
 
         try
         {
-            UpdateStatus($"Checking GitHub Releases for updates (running v{_currentVersion})...");
-            var check = await CheckLatestReleaseAsync(ct).ConfigureAwait(false);
+            bool includePre = ResolveIncludePrereleases(includePrereleasesOverride);
+            string channelLabel = includePre ? "GitHub Releases (incl. test builds)" : "GitHub Releases";
+            UpdateStatus($"Checking {channelLabel} for updates (running v{_currentVersion})...");
+            var check = await CheckLatestReleaseAsync(ct, includePrereleasesOverride).ConfigureAwait(false);
             var prev = LoadState();
 
             if (!check.Ok)
@@ -567,7 +928,7 @@ public sealed class AutoUpdateService : IDisposable
                 return new AutoUpdateApplyResult(false, false, check.Message);
             }
 
-            if (!check.UpdateAvailable || check.Asset == null)
+            if (check.Asset == null)
             {
                 string upToDate = $"Up to date (v{_currentVersion}) · Taskbar app synced";
                 SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = upToDate });
@@ -575,12 +936,43 @@ public sealed class AutoUpdateService : IDisposable
                 return new AutoUpdateApplyResult(true, false, upToDate, _currentVersion);
             }
 
+            string expectedSha = await FetchExpectedAssetSha256Async(check.Asset, ct).ConfigureAwait(false);
+            bool sameVersionHotfix = !check.UpdateAvailable
+                && CompareSemVer(check.LatestVersion, _currentVersion) == 0
+                && !string.IsNullOrWhiteSpace(expectedSha)
+                && !string.IsNullOrWhiteSpace(prev.InstalledAssetSha256)
+                && !expectedSha.Equals(prev.InstalledAssetSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!check.UpdateAvailable && !sameVersionHotfix)
+            {
+                string upToDate = $"Up to date (v{_currentVersion}) · Taskbar app synced";
+                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = upToDate });
+                UpdateStatus(upToDate);
+                return new AutoUpdateApplyResult(true, false, upToDate, _currentVersion);
+            }
+
+            // Defense-in-depth against infinite re-apply loops if a release binary forgot to bump its embedded version
             if (!forceManual
-                && string.Equals(prev.LastFailedTag, check.Asset.TagName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(prev.LastAppliedTag, check.Asset.TagName, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(expectedSha)
+                && string.Equals(prev.InstalledAssetSha256, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                string alreadyApplied = $"Up to date ({check.Asset.TagName} already applied) · Taskbar app synced";
+                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = alreadyApplied });
+                UpdateStatus(alreadyApplied);
+                return new AutoUpdateApplyResult(true, false, alreadyApplied, check.LatestVersion);
+            }
+
+            bool sameFailedBuild = !string.IsNullOrWhiteSpace(expectedSha) && !string.IsNullOrWhiteSpace(prev.LastFailedSha256)
+                ? string.Equals(prev.LastFailedSha256, expectedSha, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(prev.LastFailedTag, check.Asset.TagName, StringComparison.OrdinalIgnoreCase);
+
+            if (!forceManual
+                && sameFailedBuild
                 && prev.LastFailedUtc.HasValue
                 && DateTimeOffset.UtcNow - prev.LastFailedUtc.Value < FailedTagCooldown)
             {
-                string cooled = $"v{check.LatestVersion} previously failed verification; retrying later or click [ CHECK & UPDATE NOW ].";
+                string cooled = $"v{check.LatestVersion} previously failed verification; retrying later or click [ Check Now ].";
                 UpdateStatus(cooled);
                 return new AutoUpdateApplyResult(false, false, cooled, check.LatestVersion);
             }
@@ -593,7 +985,12 @@ public sealed class AutoUpdateService : IDisposable
                 return new AutoUpdateApplyResult(true, false, deferred, check.LatestVersion, Deferred: true);
             }
 
-            return await DownloadVerifyAndLaunchApplierAsync(check.Asset, prev, delayShutdownForHttpReply, ct).ConfigureAwait(false);
+            return await DownloadVerifyAndLaunchApplierAsync(
+                check.Asset,
+                prev,
+                delayShutdownForHttpReply,
+                expectedSha,
+                ct).ConfigureAwait(false);
         }
         finally
         {
@@ -643,15 +1040,15 @@ public sealed class AutoUpdateService : IDisposable
         bool forceManual,
         string sourceLabel = "paired Host PC",
         bool delayShutdownForHttpReply = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string remoteExeSha256 = "")
     {
         if (_disposed) return new AutoUpdateApplyResult(false, false, "Updater disposed.");
         if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
             return new AutoUpdateApplyResult(false, false, "Staged update archive not found.");
 
-        string normVer = TryParseSemVer(targetVersion, out var parsed)
-            ? $"{parsed.Major}.{parsed.Minor}.{parsed.Build}"
-            : _currentVersion;
+        string normVer = NormalizeSemVer(targetVersion);
+        if (normVer == "0.0.0") normVer = _currentVersion;
         string tagName = $"v{normVer}";
 
         if (!await _runGate.WaitAsync(0, ct).ConfigureAwait(false))
@@ -661,7 +1058,13 @@ public sealed class AutoUpdateService : IDisposable
         {
             var prev = LoadState();
 
-            if (!forceManual && !IsNewerVersion(normVer, _currentVersion))
+            bool samePrereleaseRebuild = IsPrereleaseVersion(normVer)
+                && CompareSemVer(normVer, _currentVersion) == 0
+                && !string.IsNullOrWhiteSpace(remoteExeSha256)
+                && !string.IsNullOrWhiteSpace(RunningExeSha256)
+                && !remoteExeSha256.Equals(RunningExeSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!forceManual && !IsNewerVersion(normVer, _currentVersion) && !samePrereleaseRebuild)
             {
                 string upToDate = $"Server PC is already up to date (v{_currentVersion}).";
                 TryDeleteArchiveWorkDir(zipPath);
@@ -919,9 +1322,37 @@ public sealed class AutoUpdateService : IDisposable
         }, ct).ConfigureAwait(false);
     }
 
+    internal static List<string> BuildOrderedServerCandidateIps(OfloConfig cfg, string? activeIp = null)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            LanAddressPolicy.ExtractIpAndOptionalPort(raw.Trim(), out string ip, out _);
+            if (string.IsNullOrWhiteSpace(ip)
+                || ip.Equals("127.0.0.1", StringComparison.Ordinal)
+                || ip.Equals("::1", StringComparison.Ordinal)
+                || ip.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                return;
+            if (seen.Add(ip))
+                result.Add(ip);
+        }
+
+        TryAdd(activeIp);
+        TryAdd(cfg.LanHost?.Ip);
+        if (cfg.Cluster?.ManualPeerIps != null)
+        {
+            foreach (var peer in cfg.Cluster.ManualPeerIps)
+                TryAdd(peer);
+        }
+        return result;
+    }
+
     /// <summary>
-    /// Checks the paired Server PC over LAN/Ethernet and automatically pushes this Host PC's newer Oflo build
-    /// directly to it (zero internet required on Server PC).
+    /// Checks the paired Server PC over LAN/Ethernet (with multi-NIC failover across active/Ethernet/Wi-Fi IPs)
+    /// and automatically pushes this Host PC's newer Oflo build directly to it (zero internet required on Server PC).
     /// </summary>
     public async Task<PeerUpdateSyncResult> SyncPairedServerUpdateAsync(bool forcePush = false, CancellationToken ct = default)
     {
@@ -934,17 +1365,18 @@ public sealed class AutoUpdateService : IDisposable
         var cfg = _configStore.Load();
         bool isRemoteRole = cfg.Role == OfloRole.Client
             || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg));
-        if (!isRemoteRole || cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        var candidateIps = BuildOrderedServerCandidateIps(cfg, _activeServerIpProvider?.Invoke());
+        if (!isRemoteRole || cfg.LanHost == null || candidateIps.Count == 0)
         {
             UpdatePeerSyncStatus("");
             return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", "", "No paired Server PC configured.");
         }
 
-        string hostIp = cfg.LanHost.Ip.Trim();
         int monitorPort = cfg.LanHost.MonitorPort > 0 ? cfg.LanHost.MonitorPort : LanStatsServer.DefaultPort;
+        string primaryHostIp = candidateIps[0];
         string serverLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
-            ? hostIp
-            : $"{cfg.LanHost.HostName} ({hostIp})";
+            ? primaryHostIp
+            : $"{cfg.LanHost.HostName} ({primaryHostIp})";
 
         var secrets = _configStore.LoadSecrets();
         if (string.IsNullOrWhiteSpace(secrets.PairedHostToken))
@@ -962,26 +1394,59 @@ public sealed class AutoUpdateService : IDisposable
         string? tempBundleDir = null;
         try
         {
-            var statusRes = await _controlClient.GetServerUpdateStatusAsync(
-                hostIpOverride: hostIp,
-                monitorPortOverride: monitorPort,
-                ct: ct).ConfigureAwait(false);
+            string hostIp = primaryHostIp;
+            OfloApiResult<OfloUpdateStatusResponse>? statusRes = null;
+            string? legacyOldVer = null;
 
-            if (!statusRes.Ok || statusRes.Data == null)
+            foreach (string candIp in candidateIps)
             {
-                if (statusRes.StatusCode == 404)
+                var attempt = await _controlClient.GetServerUpdateStatusAsync(
+                    hostIpOverride: candIp,
+                    monitorPortOverride: monitorPort,
+                    ct: ct).ConfigureAwait(false);
+
+                if (attempt.Ok && attempt.Data != null)
                 {
-                    // Server PC is running a pre-v2.4.0 build without /oflo/update/push yet.
-                    var infoRes = await _controlClient.GetInfoAsync(hostIp, monitorPort, ct).ConfigureAwait(false);
-                    string oldVer = !string.IsNullOrWhiteSpace(infoRes.Data?.AppVersion)
+                    hostIp = candIp;
+                    statusRes = attempt;
+                    break;
+                }
+
+                if (attempt.StatusCode == 404)
+                {
+                    hostIp = candIp;
+                    statusRes = attempt;
+                    var infoRes = await _controlClient.GetInfoAsync(candIp, monitorPort, ct).ConfigureAwait(false);
+                    legacyOldVer = !string.IsNullOrWhiteSpace(infoRes.Data?.AppVersion)
                         ? infoRes.Data.AppVersion
                         : "pre-2.4.0";
+                    break;
+                }
+
+                statusRes ??= attempt;
+                if (attempt.StatusCode is 401 or 403)
+                {
+                    hostIp = candIp;
+                    statusRes = attempt;
+                    break;
+                }
+            }
+
+            serverLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+                ? hostIp
+                : $"{cfg.LanHost.HostName} ({hostIp})";
+
+            if (statusRes == null || !statusRes.Ok || statusRes.Data == null)
+            {
+                if (statusRes?.StatusCode == 404)
+                {
+                    string oldVer = legacyOldVer ?? "pre-2.4.0";
                     string legacyMsg = $"{serverLabel} is on {oldVer} (no LAN push endpoint yet) — update Server PC once via GitHub Releases to enable instant Host->Server auto-updates.";
                     UpdatePeerSyncStatus(legacyMsg);
                     return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, oldVer, serverLabel, legacyMsg);
                 }
 
-                string offlineMsg = $"{serverLabel} unreachable for update sync ({statusRes.Error}).";
+                string offlineMsg = $"{serverLabel} unreachable for update sync ({statusRes?.Error ?? "no response"}).";
                 UpdatePeerSyncStatus(offlineMsg);
                 return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, "", serverLabel, offlineMsg);
             }
@@ -999,7 +1464,13 @@ public sealed class AutoUpdateService : IDisposable
             }
 
             bool hostIsNewer = IsNewerVersion(_currentVersion, remoteVer);
-            if (!forcePush && !hostIsNewer)
+            bool samePrereleaseRebuild = IsPrereleaseVersion(_currentVersion)
+                && CompareSemVer(_currentVersion, remoteVer) == 0
+                && !string.IsNullOrWhiteSpace(remote.ExeSha256)
+                && !string.IsNullOrWhiteSpace(RunningExeSha256)
+                && !remote.ExeSha256.Equals(RunningExeSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!forcePush && !hostIsNewer && !samePrereleaseRebuild)
             {
                 LastSyncedPeerHost = serverLabel;
                 LastSyncedPeerVersion = remoteVer;
@@ -1008,13 +1479,13 @@ public sealed class AutoUpdateService : IDisposable
                 return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, remoteVer, serverLabel, syncedMsg);
             }
 
-            string failKey = $"{hostIp}|{_currentVersion}";
+            string failKey = $"{hostIp}|{_currentVersion}|{RunningExeSha256}";
             if (!forcePush
                 && string.Equals(_lastFailedPeerKey, failKey, StringComparison.OrdinalIgnoreCase)
                 && _lastFailedPeerUtc.HasValue
                 && DateTimeOffset.UtcNow - _lastFailedPeerUtc.Value < FailedTagCooldown)
             {
-                string cooledMsg = $"{serverLabel} push of v{_currentVersion} paused after earlier failure — click [ SYNC SERVER PC ] to retry.";
+                string cooledMsg = $"{serverLabel} push of v{_currentVersion} paused after earlier failure — click [ Sync Server ] to retry.";
                 UpdatePeerSyncStatus(cooledMsg);
                 return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, remoteVer, serverLabel, cooledMsg);
             }
@@ -1024,23 +1495,50 @@ public sealed class AutoUpdateService : IDisposable
             string zipPath = Path.Combine(tempBundleDir, DefaultAssetName);
             var bundle = await BuildLocalUpdateBundleZipAsync(zipPath, ct: ct).ConfigureAwait(false);
 
-            UpdatePeerSyncStatus($"Pushing Oflo v{_currentVersion} ({bundle.SizeBytes / (1024.0 * 1024.0):0.0} MB) to {serverLabel} over LAN...");
-            var pushRes = await _controlClient.PushUpdateArchiveAsync(
-                zipPath: bundle.ZipPath,
-                targetVersion: _currentVersion,
-                sha256Hex: bundle.Sha256Hex,
-                force: forcePush,
-                hostIpOverride: hostIp,
-                monitorPortOverride: monitorPort,
-                ct: ct).ConfigureAwait(false);
+            // Try the reachable IP first, then fail over across any alternate LAN/Wi-Fi candidate IPs on transport failure
+            var pushIps = new List<string> { hostIp };
+            foreach (string altIp in candidateIps)
+            {
+                if (!altIp.Equals(hostIp, StringComparison.OrdinalIgnoreCase))
+                    pushIps.Add(altIp);
+            }
 
-            if (!pushRes.Ok || pushRes.Data == null || !pushRes.Data.Ok)
+            OfloApiResult<OfloUpdateApplyResponse>? pushRes = null;
+            foreach (string pushIp in pushIps)
+            {
+                string tryLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+                    ? pushIp
+                    : $"{cfg.LanHost.HostName} ({pushIp})";
+                UpdatePeerSyncStatus($"Pushing Oflo v{_currentVersion} ({bundle.SizeBytes / (1024.0 * 1024.0):0.0} MB) to {tryLabel} over LAN...");
+                pushRes = await _controlClient.PushUpdateArchiveAsync(
+                    zipPath: bundle.ZipPath,
+                    targetVersion: _currentVersion,
+                    sha256Hex: bundle.Sha256Hex,
+                    force: forcePush,
+                    hostIpOverride: pushIp,
+                    monitorPortOverride: monitorPort,
+                    exeSha256Hex: RunningExeSha256,
+                    ct: ct).ConfigureAwait(false);
+
+                if (pushRes.Ok && pushRes.Data != null && pushRes.Data.Ok)
+                {
+                    hostIp = pushIp;
+                    serverLabel = tryLabel;
+                    break;
+                }
+
+                // Only fail over on transport/timeout errors; HTTP 4xx/5xx from the peer is authoritative
+                if (pushRes.StatusCode != 0 && pushRes.StatusCode != 408)
+                    break;
+            }
+
+            if (pushRes == null || !pushRes.Ok || pushRes.Data == null || !pushRes.Data.Ok)
             {
                 _lastFailedPeerKey = failKey;
                 _lastFailedPeerUtc = DateTimeOffset.UtcNow;
-                string err = !string.IsNullOrWhiteSpace(pushRes.Data?.Message)
-                    ? pushRes.Data.Message
-                    : (!string.IsNullOrWhiteSpace(pushRes.Error) ? pushRes.Error : $"HTTP {pushRes.StatusCode}");
+                string err = !string.IsNullOrWhiteSpace(pushRes?.Data?.Message)
+                    ? pushRes!.Data!.Message
+                    : (!string.IsNullOrWhiteSpace(pushRes?.Error) ? pushRes!.Error : $"HTTP {pushRes?.StatusCode ?? 0}");
                 string failMsg = $"Server PC update push failed ({serverLabel}): {err}";
                 UpdatePeerSyncStatus(failMsg);
                 return new PeerUpdateSyncResult(false, true, false, false, _currentVersion, remoteVer, serverLabel, failMsg);
@@ -1104,11 +1602,18 @@ public sealed class AutoUpdateService : IDisposable
             if (string.IsNullOrWhiteSpace(token))
                 return 0;
 
-            string coordIp = isServer ? "127.0.0.1" : (cfg.LanHost?.Ip ?? "").Trim();
-            if (string.IsNullOrWhiteSpace(coordIp))
+            var coordIps = isServer
+                ? new List<string> { "127.0.0.1" }
+                : BuildOrderedServerCandidateIps(cfg, _activeServerIpProvider?.Invoke());
+            if (coordIps.Count == 0)
                 return 0;
 
-            var peerIps = await DiscoverPairedClusterNodeIpsAsync(coordIp, 11438, token, ct).ConfigureAwait(false);
+            var peerIps = new List<string>();
+            foreach (string coordIp in coordIps)
+            {
+                peerIps = await DiscoverPairedClusterNodeIpsAsync(coordIp, 11438, token, ct).ConfigureAwait(false);
+                if (peerIps.Count > 0) break;
+            }
             if (peerIps.Count == 0)
                 return 0;
 
@@ -1158,34 +1663,27 @@ public sealed class AutoUpdateService : IDisposable
         return pushedCount;
     }
 
-    private async Task<List<string>> DiscoverPairedClusterNodeIpsAsync(
-        string coordIp,
-        int clusterPort,
-        string bearerToken,
-        CancellationToken ct)
+    internal static List<string> ParseClusterNodeIpsFromStatusJson(string json)
     {
         var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(json)) return new List<string>();
+
+        void TryAddIp(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            LanAddressPolicy.ExtractIpAndOptionalPort(raw.Trim(), out string ip, out _);
+            if (string.IsNullOrWhiteSpace(ip)
+                || ip.Equals("127.0.0.1", StringComparison.Ordinal)
+                || ip.Equals("::1", StringComparison.Ordinal)
+                || ip.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                return;
+            ips.Add(ip);
+        }
+
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{coordIp}:{clusterPort}/oflo/cluster/status");
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {bearerToken}");
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(3));
-            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return new List<string>();
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+            using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-
-            void TryAddIp(string? raw)
-            {
-                string ip = (raw ?? "").Trim();
-                if (string.IsNullOrWhiteSpace(ip)
-                    || ip.Equals("127.0.0.1", StringComparison.Ordinal)
-                    || ip.Equals("::1", StringComparison.Ordinal)
-                    || ip.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-                    return;
-                ips.Add(ip);
-            }
 
             if (root.TryGetProperty("peers", out var peersEl) && peersEl.ValueKind == JsonValueKind.Array)
             {
@@ -1194,15 +1692,30 @@ public sealed class AutoUpdateService : IDisposable
                     if (p.TryGetProperty("online", out var onEl) && onEl.ValueKind == JsonValueKind.False)
                         continue;
                     if (p.TryGetProperty("preferredIp", out var pip)) TryAddIp(pip.GetString());
-                    else if (p.TryGetProperty("ip", out var ipEl)) TryAddIp(ipEl.GetString());
+                    if (p.TryGetProperty("lanIp", out var lip)) TryAddIp(lip.GetString());
+                    if (p.TryGetProperty("observedPeerIp", out var oip)) TryAddIp(oip.GetString());
+                    if (p.TryGetProperty("endpointIp", out var ep)) TryAddIp(ep.GetString());
+                    if (p.TryGetProperty("ip", out var ipEl)) TryAddIp(ipEl.GetString());
                 }
             }
             if (root.TryGetProperty("leases", out var leasesEl) && leasesEl.ValueKind == JsonValueKind.Array)
             {
                 foreach (var l in leasesEl.EnumerateArray())
                 {
+                    if (l.TryGetProperty("observedPeerIp", out var oip)) TryAddIp(oip.GetString());
                     if (l.TryGetProperty("endpointIp", out var ep)) TryAddIp(ep.GetString());
-                    else if (l.TryGetProperty("preferredIp", out var pip)) TryAddIp(pip.GetString());
+                    if (l.TryGetProperty("preferredIp", out var pip)) TryAddIp(pip.GetString());
+                    if (l.TryGetProperty("lanIp", out var lip)) TryAddIp(lip.GetString());
+                    if (l.TryGetProperty("capability", out var cap) && cap.ValueKind == JsonValueKind.Object)
+                    {
+                        if (cap.TryGetProperty("preferredIp", out var cpip)) TryAddIp(cpip.GetString());
+                        if (cap.TryGetProperty("lanIp", out var clip)) TryAddIp(clip.GetString());
+                        if (cap.TryGetProperty("candidateIps", out var cands) && cands.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var cand in cands.EnumerateArray())
+                                TryAddIp(cand.GetString());
+                        }
+                    }
                 }
             }
         }
@@ -1210,71 +1723,83 @@ public sealed class AutoUpdateService : IDisposable
         return ips.ToList();
     }
 
+    private async Task<List<string>> DiscoverPairedClusterNodeIpsAsync(
+        string coordIp,
+        int clusterPort,
+        string bearerToken,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{coordIp}:{clusterPort}/oflo/cluster/status");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {bearerToken}");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(3));
+            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return new List<string>();
+            string json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            return ParseClusterNodeIpsFromStatusJson(json);
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
     private async Task<(string ZipPath, string Version, string Sha256)> ResolveOrCacheNodeUpdateZipAsync(CancellationToken ct)
     {
         // 1. Prefer fresh local release-dist archive from this build/checkout if available
-        string? installRoot = DeriveInstallRootFromExe(Environment.ProcessPath);
+        string? installRoot = DeriveInstallRootFromExe(_runningExePathOverride ?? Environment.ProcessPath);
         if (!string.IsNullOrWhiteSpace(installRoot))
         {
-            string localReleaseZip = Path.Combine(installRoot, "release-dist", $"v{_currentVersion}", "oflo-node-win-x64.zip");
+            string localReleaseZip = Path.Combine(installRoot, "release-dist", $"v{_currentVersion}", DefaultNodeAssetName);
             if (File.Exists(localReleaseZip) && new FileInfo(localReleaseZip).Length > 1024 * 1024)
             {
                 return (localReleaseZip, _currentVersion, ComputeFileSha256Safe(localReleaseZip));
             }
         }
 
-        // 2. Fall back to cached/downloaded official GitHub Release oflo-node-win-x64.zip
+        // 2. Fall back to cached/downloaded official GitHub Release oflo-node-win-x64.zip (respecting prerelease channel)
         try
         {
             string cacheDir = Path.Combine(_stateDir, "node-update-cache");
             Directory.CreateDirectory(cacheDir);
 
-            string? webLatestUrl = TryDeriveGitHubWebLatestUrl(_releaseApiUrl);
-            string tag = $"v{_currentVersion}";
-            string dlUrl = $"https://github.com/robloxbot012-wq/Oflo/releases/download/{tag}/oflo-node-win-x64.zip";
-            string sumsUrl = $"https://github.com/robloxbot012-wq/Oflo/releases/download/{tag}/SHA256SUMS.txt";
-
-            if (!string.IsNullOrWhiteSpace(webLatestUrl))
-            {
-                string repoBase = webLatestUrl[..webLatestUrl.IndexOf("/releases/latest", StringComparison.OrdinalIgnoreCase)];
-                using var req = new HttpRequestMessage(HttpMethod.Get, webLatestUrl);
-                req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? "";
-                var m = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
-                if (m.Success)
-                {
-                    tag = Uri.UnescapeDataString(m.Groups[1].Value).Trim();
-                    string esc = Uri.EscapeDataString(tag);
-                    dlUrl = $"{repoBase}/releases/download/{esc}/oflo-node-win-x64.zip";
-                    sumsUrl = $"{repoBase}/releases/download/{esc}/SHA256SUMS.txt";
-                }
-            }
-
-            string targetVer = NormalizeSemVer(tag);
-            if (targetVer == "0.0.0") targetVer = _currentVersion;
-
-            string expectedSha = "";
+            bool includePre = ResolveIncludePrereleases(overrideValue: null);
+            ReleaseAssetInfo? asset = null;
+            string apiUrl = ResolveEffectiveReleaseApiUrl(_releaseApiUrl, includePre);
             try
             {
-                using var sr = new HttpRequestMessage(HttpMethod.Get, sumsUrl);
-                sr.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
-                using var sresp = await _http.SendAsync(sr, ct).ConfigureAwait(false);
-                if (sresp.IsSuccessStatusCode)
+                using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+                req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+                req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
                 {
-                    string body = await sresp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                    foreach (string line in body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length >= 2 && parts[^1].TrimStart('*').Equals("oflo-node-win-x64.zip", StringComparison.OrdinalIgnoreCase))
-                        {
-                            expectedSha = parts[0].Trim().ToLowerInvariant();
-                            break;
-                        }
-                    }
+                    string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    asset = ParseReleaseAssetFromJson(body, DefaultNodeAssetName, includePre, out _);
                 }
             }
             catch { }
+
+            asset ??= await TryResolveReleaseViaWebFallbackAsync(DefaultNodeAssetName, includePre, ct).ConfigureAwait(false);
+            if (asset == null)
+            {
+                string fallbackTag = $"v{_currentVersion}";
+                string esc = Uri.EscapeDataString(fallbackTag);
+                asset = new ReleaseAssetInfo(
+                    fallbackTag,
+                    _currentVersion,
+                    DefaultNodeAssetName,
+                    $"https://github.com/robloxbot012-wq/Oflo/releases/download/{esc}/{DefaultNodeAssetName}",
+                    0,
+                    "",
+                    $"https://github.com/robloxbot012-wq/Oflo/releases/download/{esc}/{DefaultChecksumsAssetName}",
+                    IsPrereleaseVersion(_currentVersion));
+            }
+
+            string targetVer = asset.NormalizedVersion == "0.0.0" ? _currentVersion : asset.NormalizedVersion;
+            string expectedSha = await FetchExpectedAssetSha256Async(asset, ct).ConfigureAwait(false);
 
             string cachedZip = Path.Combine(cacheDir, $"oflo-node-win-x64-{targetVer}.zip");
             if (File.Exists(cachedZip) && new FileInfo(cachedZip).Length > 1024 * 1024)
@@ -1285,7 +1810,7 @@ public sealed class AutoUpdateService : IDisposable
             }
 
             string tmpZip = cachedZip + $".{Guid.NewGuid():N}.tmp";
-            using (var dlReq = new HttpRequestMessage(HttpMethod.Get, dlUrl))
+            using (var dlReq = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl))
             {
                 dlReq.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
                 using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -1293,6 +1818,7 @@ public sealed class AutoUpdateService : IDisposable
                 await using var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 await using var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
                 await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
             }
 
             string actualSha = ComputeFileSha256Safe(tmpZip);
@@ -1314,6 +1840,7 @@ public sealed class AutoUpdateService : IDisposable
         ReleaseAssetInfo asset,
         AutoUpdatePersistedState prev,
         bool delayShutdownForHttpReply,
+        string expectedSha256,
         CancellationToken ct)
     {
         string workDir = Path.Combine(Path.GetTempPath(), $"oflo-autoupdate-{asset.NormalizedVersion}-{Guid.NewGuid():N}");
@@ -1355,6 +1882,13 @@ public sealed class AutoUpdateService : IDisposable
             if (lastDownloadErr != null)
                 throw lastDownloadErr;
 
+            string actualZipSha = ComputeFileSha256Safe(zipPath);
+            if (!string.IsNullOrWhiteSpace(expectedSha256)
+                && !actualZipSha.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Downloaded archive SHA-256 mismatch (expected {expectedSha256[..Math.Min(12, expectedSha256.Length)]}…, got {actualZipSha[..Math.Min(12, actualZipSha.Length)]}…).");
+            }
+
             return await VerifyExtractAndLaunchApplierAsync(
                 workDir: workDir,
                 zipPath: zipPath,
@@ -1364,7 +1898,8 @@ public sealed class AutoUpdateService : IDisposable
                 prev: prev,
                 sourceLabel: "GitHub Releases",
                 delayShutdownForHttpReply: delayShutdownForHttpReply,
-                ct: ct).ConfigureAwait(false);
+                ct: ct,
+                assetSha256: actualZipSha).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1373,6 +1908,7 @@ public sealed class AutoUpdateService : IDisposable
             {
                 LastCheckedUtc = DateTimeOffset.UtcNow,
                 LastFailedTag = asset.TagName,
+                LastFailedSha256 = expectedSha256,
                 LastFailedUtc = DateTimeOffset.UtcNow,
                 LastStatus = err
             });
@@ -1391,10 +1927,13 @@ public sealed class AutoUpdateService : IDisposable
         AutoUpdatePersistedState prev,
         string sourceLabel,
         bool delayShutdownForHttpReply,
-        CancellationToken ct)
+        CancellationToken ct,
+        string assetSha256 = "")
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(assetSha256))
+                assetSha256 = ComputeFileSha256Safe(zipPath);
             UpdateStatus($"Verifying Oflo v{targetVersion} from {sourceLabel}...");
             ExtractZipSafely(zipPath, extractDir);
 
@@ -1469,7 +2008,9 @@ public sealed class AutoUpdateService : IDisposable
                 LastAppliedTag: tagName,
                 LastFailedTag: "",
                 LastFailedUtc: null,
-                LastStatus: $"Auto-updated taskbar app to v{targetVersion} ({sourceLabel})"));
+                LastStatus: $"Auto-updated taskbar app to v{targetVersion} ({sourceLabel})",
+                InstalledAssetSha256: assetSha256,
+                LastFailedSha256: ""));
             UpdateStatus($"Applying Oflo v{targetVersion} to {targets.Count} pinned target(s) and restarting...");
 
             if (_applierLauncherOverride != null)
@@ -1520,6 +2061,7 @@ public sealed class AutoUpdateService : IDisposable
             {
                 LastCheckedUtc = DateTimeOffset.UtcNow,
                 LastFailedTag = tagName,
+                LastFailedSha256 = assetSha256,
                 LastFailedUtc = DateTimeOffset.UtcNow,
                 LastStatus = err
             });
@@ -1661,11 +2203,19 @@ function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
 $stagedExe = Get-ChildItem -LiteralPath $extractDir -Filter 'Oflo.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 
+# Save rollback backup of primary Oflo.exe before replacing
+$primaryRollbackBak = ""$primaryExe.rollback.bak""
+if (Test-Path -LiteralPath $primaryExe) {{
+    try {{ Copy-Item -LiteralPath $primaryExe -Destination $primaryRollbackBak -Force -ErrorAction SilentlyContinue }} catch {{ }}
+}}
+
 # 2. Atomically overwrite EVERY pinned/installed Oflo.exe target and sibling app.ico
+$primaryReplaced = $false
 if ($stagedExe) {{
     foreach ($t in $targets) {{
         if ([string]::IsNullOrWhiteSpace($t)) {{ continue }}
         $ok = Copy-WithRetry $stagedExe.FullName $t -KillOfloOnLock
+        if ($t -ieq $primaryExe -and $ok) {{ $primaryReplaced = $true }}
         Write-ApplyLog ""Replaced Oflo.exe target $t : ok=$ok""
         if ($stagedIcon) {{
             [void](Copy-WithRetry $stagedIcon.FullName (Join-Path (Split-Path -Parent $t) 'app.ico'))
@@ -1890,22 +2440,68 @@ try {{
     }}
 }} catch {{ }}
 
-# 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached
-$relaunchArgs = {relaunchArgs}
-if (Test-Path -LiteralPath $primaryExe) {{
-    $cmdLine = if ($relaunchArgs) {{ '""' + $primaryExe + '"" ' + $relaunchArgs }} else {{ '""' + $primaryExe + '""' }}
+# 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached + post-launch rollback guard
+function Launch-OfloExe([string]$exePath, [string]$workDir, [string]$argText) {{
+    $cmdLine = if ($argText) {{ '""' + $exePath + '"" ' + $argText }} else {{ '""' + $exePath + '""' }}
     try {{
-        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $primaryDir }}
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $workDir }}
         if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
         Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
+        return $true
     }} catch {{
-        if ($relaunchArgs) {{
-            Start-Process -FilePath $primaryExe -ArgumentList $relaunchArgs -WorkingDirectory $primaryDir
-        }} else {{
-            Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir
+        try {{
+            if ($argText) {{
+                Start-Process -FilePath $exePath -ArgumentList $argText -WorkingDirectory $workDir
+            }} else {{
+                Start-Process -FilePath $exePath -WorkingDirectory $workDir
+            }}
+            Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
+            return $true
+        }} catch {{
+            Write-ApplyLog ""ERROR: Relaunch failed for $exePath : $($_.Exception.Message)""
+            return $false
         }}
-        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
     }}
+}}
+
+$relaunchArgs = {relaunchArgs}
+$launched = $false
+if (Test-Path -LiteralPath $primaryExe) {{
+    $launched = Launch-OfloExe $primaryExe $primaryDir $relaunchArgs
+}}
+
+$startupHealthy = $false
+if ($launched -and $primaryReplaced) {{
+    Start-Sleep -Seconds 3
+    if (Get-Process -Name 'Oflo' -ErrorAction SilentlyContinue) {{
+        $startupHealthy = $true
+    }}
+}}
+
+if ($startupHealthy) {{
+    if (Test-Path -LiteralPath $primaryRollbackBak) {{
+        Remove-Item -LiteralPath $primaryRollbackBak -Force -ErrorAction SilentlyContinue
+    }}
+    Write-ApplyLog ""Verified healthy relaunch for v$newVersion""
+}} elseif (Test-Path -LiteralPath $primaryRollbackBak) {{
+    Write-ApplyLog ""WARNING: New Oflo v$newVersion failed startup liveness check (primaryReplaced=$primaryReplaced, launched=$launched); restoring rollback backup!""
+    Get-Process -Name 'Oflo' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    [void](Copy-WithRetry $primaryRollbackBak $primaryExe -KillOfloOnLock)
+    Remove-Item -LiteralPath $primaryRollbackBak -Force -ErrorAction SilentlyContinue
+    [void](Launch-OfloExe $primaryExe $primaryDir $relaunchArgs)
+    try {{
+        $stateJsonPath = Join-Path $stateDir 'autoupdate-state.json'
+        $failState = @{{
+            lastCheckedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+            lastAppliedTag = ''
+            lastFailedTag = ""v$newVersion""
+            lastFailedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+            lastStatus = ""Rolled back failed update v$newVersion""
+            installedAssetSha256 = ''
+        }}
+        ($failState | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $stateJsonPath -Encoding UTF8
+    }} catch {{ }}
 }}
 
 # 7. Clean up temp staging folder

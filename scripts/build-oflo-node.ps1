@@ -46,8 +46,8 @@ $DotnetConfig          = if ($DebugBuild) { 'Debug' } else { 'Release' }
 $AppUserModelId        = 'Oflo.Node'
 $PkgJsonPath           = Join-Path $RepoRoot 'package.json'
 $DisplayVersion        = if (Test-Path -LiteralPath $PkgJsonPath) {
-    try { [string](Get-Content -LiteralPath $PkgJsonPath -Raw | ConvertFrom-Json).version } catch { '5.0.0' }
-} else { '5.0.0' }
+    try { [string](Get-Content -LiteralPath $PkgJsonPath -Raw | ConvertFrom-Json).version } catch { '5.1.0-test.3' }
+} else { '5.1.0-test.3' }
 
 function Copy-BinarySafe {
     param(

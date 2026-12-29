@@ -7754,6 +7754,7 @@ public sealed class LanStatsServer : IDisposable
 
         string targetVersion = headerRead.Headers.TryGetValue("X-Oflo-Update-Version", out var verRaw) ? verRaw.Trim() : "";
         string expectedSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Sha256", out var shaRaw) ? shaRaw.Trim().ToLowerInvariant() : "";
+        string remoteExeSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Exe-Sha256", out var exeShaRaw) ? exeShaRaw.Trim().ToLowerInvariant() : "";
 
         string workDir = Path.Combine(Path.GetTempPath(), $"oflo-lan-push-{Guid.NewGuid():N}");
         string zipPath = Path.Combine(workDir, AutoUpdateService.DefaultAssetName);
@@ -7817,7 +7818,8 @@ public sealed class LanStatsServer : IDisposable
                 forceManual: force,
                 sourceLabel: sourceLabel,
                 delayShutdownForHttpReply: true,
-                ct: _cts.Token);
+                ct: _cts.Token,
+                remoteExeSha256: remoteExeSha256);
 
             var dto = new OfloUpdateApplyResponse(
                 Ok: applyRes.Ok,

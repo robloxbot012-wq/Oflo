@@ -328,7 +328,9 @@ public partial class App : System.Windows.Application
             },
             requestAppShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApp)),
             configStore: _ofloStore,
-            controlClient: _controlClient);
+            controlClient: _controlClient,
+            isPrereleaseEnabled: () => _settingsStore?.LoadSettings().IncludePrereleaseUpdates,
+            activeServerIpProvider: () => _poller?.ActiveServerHost);
         _poller.ConfigureHostServices(autoUpdateService: _autoUpdateService);
         _autoUpdateService.StartBackgroundLoop();
 
@@ -347,10 +349,12 @@ public partial class App : System.Windows.Application
             Directory.CreateDirectory(stateDir);
             var cfgStore = new OfloConfigStore(stateDir);
             using var ctrlClient = new OfloControlClient(cfgStore);
+            var settingsStore = new SettingsStore(stateDir);
             using var updater = new AutoUpdateService(
                 stateDir: stateDir,
                 configStore: cfgStore,
-                controlClient: ctrlClient);
+                controlClient: ctrlClient,
+                isPrereleaseEnabled: () => settingsStore.LoadSettings().IncludePrereleaseUpdates);
 
             var res = await updater.SyncPairedServerUpdateAsync(forcePush: forcePush).ConfigureAwait(false);
             int nodesPushed = await updater.SyncPairedClusterNodesUpdateAsync(forcePush: forcePush).ConfigureAwait(false);

@@ -32,12 +32,74 @@ public sealed record NodeAutoUpdateState(
 /// - Atomic replacement across all installed/pinned paths + <c>.rollback.bak</c> 12s post-launch health guard
 ///   that automatically restores the previous known-good build if the new build fails to boot.
 /// </summary>
+public readonly record struct NodeSemVer(int Major, int Minor, int Patch, string Prerelease = "")
+    : IComparable<NodeSemVer>
+{
+    public bool IsPrerelease => !string.IsNullOrEmpty(Prerelease);
+
+    public string ToNormalizedString()
+        => string.IsNullOrEmpty(Prerelease) ? $"{Major}.{Minor}.{Patch}" : $"{Major}.{Minor}.{Patch}-{Prerelease}";
+
+    public int CompareTo(NodeSemVer other)
+    {
+        int c = Major.CompareTo(other.Major);
+        if (c != 0) return c;
+        c = Minor.CompareTo(other.Minor);
+        if (c != 0) return c;
+        c = Patch.CompareTo(other.Patch);
+        if (c != 0) return c;
+
+        bool leftPre = !string.IsNullOrEmpty(Prerelease);
+        bool rightPre = !string.IsNullOrEmpty(other.Prerelease);
+        if (!leftPre && !rightPre) return 0;
+        if (!leftPre) return 1;
+        if (!rightPre) return -1;
+
+        var leftIds = Prerelease.Split('.');
+        var rightIds = other.Prerelease.Split('.');
+        int count = Math.Min(leftIds.Length, rightIds.Length);
+        for (int i = 0; i < count; i++)
+        {
+            string l = leftIds[i];
+            string r = rightIds[i];
+            if (string.Equals(l, r, StringComparison.Ordinal)) continue;
+
+            bool lNum = long.TryParse(l, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long lv);
+            bool rNum = long.TryParse(r, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long rv);
+            if (lNum && rNum)
+            {
+                int nc = lv.CompareTo(rv);
+                if (nc != 0) return nc;
+            }
+            else if (lNum != rNum)
+            {
+                return lNum ? -1 : 1;
+            }
+            else
+            {
+                int sc = string.CompareOrdinal(l, r);
+                if (sc != 0) return sc;
+            }
+        }
+        return leftIds.Length.CompareTo(rightIds.Length);
+    }
+}
+
+public sealed record NodeReleaseCandidate(
+    string TagName,
+    string NormalizedVersion,
+    string DownloadUrl,
+    string ChecksumsUrl,
+    bool IsPrerelease);
+
 public sealed class NodeAutoUpdateService : IDisposable
 {
     public const string DefaultReleaseApiUrl = "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
     public const string DefaultAssetName = "oflo-node-win-x64.zip";
     public const string DefaultChecksumsAssetName = "SHA256SUMS.txt";
-    private static readonly Regex SemVerRegex = new(@"(\d+)\.(\d+)\.(\d+)", RegexOptions.Compiled);
+    private static readonly Regex SemVerRegex = new(
+        @"(?:^|[^0-9A-Za-z])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?",
+        RegexOptions.Compiled);
     private static readonly TimeSpan FailedCooldown = TimeSpan.FromMinutes(30);
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -46,10 +108,13 @@ public sealed class NodeAutoUpdateService : IDisposable
     };
 
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly Action _requestShutdown;
     private readonly string _currentVersion;
     private readonly string _stateDir;
     private readonly string _statePath;
+    private readonly string? _releaseApiUrlOverride;
+    private readonly bool? _includePrereleasesOverride;
     private CancellationTokenSource? _cts;
     private bool _disposed;
 
@@ -59,17 +124,31 @@ public sealed class NodeAutoUpdateService : IDisposable
     public NodeAutoUpdateService(
         Action? requestShutdown = null,
         string? currentVersionOverride = null,
-        string? stateDirOverride = null)
+        string? stateDirOverride = null,
+        HttpClient? httpClient = null,
+        string? releaseApiUrlOverride = null,
+        bool? includePrereleasesOverride = null)
     {
         _requestShutdown = requestShutdown ?? (() => { });
         _currentVersion = !string.IsNullOrWhiteSpace(currentVersionOverride)
-            ? currentVersionOverride.Trim()
+            ? NormalizeSemVer(currentVersionOverride)
             : ResolveCurrentVersion();
         _stateDir = !string.IsNullOrWhiteSpace(stateDirOverride)
             ? stateDirOverride
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state");
         _statePath = Path.Combine(_stateDir, "autoupdate-node-state.json");
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+        _releaseApiUrlOverride = releaseApiUrlOverride;
+        _includePrereleasesOverride = includePrereleasesOverride;
+        if (httpClient != null)
+        {
+            _http = httpClient;
+            _ownsHttp = false;
+        }
+        else
+        {
+            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+            _ownsHttp = true;
+        }
     }
 
     public static string ResolveCurrentVersion()
@@ -78,35 +157,199 @@ public sealed class NodeAutoUpdateService : IDisposable
         {
             var info = typeof(NodeAutoUpdateService).Assembly
                 .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-            if (TryParseSemVer(info, out var v))
-                return $"{v.Major}.{v.Minor}.{v.Build}";
+            if (TryParseSemVerFull(info, out _, out string normalized))
+                return normalized;
             var av = typeof(NodeAutoUpdateService).Assembly.GetName().Version;
             if (av != null && (av.Major > 0 || av.Minor > 0 || av.Build > 0))
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "5.0.0";
+        return "5.1.0-test.3";
+    }
+
+    public static bool TryParseSemVerFull(string? raw, out NodeSemVer parsed, out string normalized)
+    {
+        parsed = default;
+        normalized = "0.0.0";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var m = SemVerRegex.Match(raw.Trim());
+        if (!m.Success) return false;
+        if (!int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int maj)
+            || !int.TryParse(m.Groups[2].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int min)
+            || !int.TryParse(m.Groups[3].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int pat))
+            return false;
+        string pre = m.Groups[4].Success ? m.Groups[4].Value.Trim() : "";
+        parsed = new NodeSemVer(maj, min, pat, pre);
+        normalized = parsed.ToNormalizedString();
+        return true;
     }
 
     public static bool TryParseSemVer(string? raw, out Version parsed)
     {
         parsed = new Version(0, 0, 0);
-        if (string.IsNullOrWhiteSpace(raw)) return false;
-        var m = SemVerRegex.Match(raw.Trim());
-        if (!m.Success) return false;
-        if (!int.TryParse(m.Groups[1].Value, out int maj)
-            || !int.TryParse(m.Groups[2].Value, out int min)
-            || !int.TryParse(m.Groups[3].Value, out int pat))
-            return false;
-        parsed = new Version(maj, min, pat);
+        if (!TryParseSemVerFull(raw, out var full, out _)) return false;
+        parsed = new Version(full.Major, full.Minor, full.Patch);
         return true;
     }
 
+    public static string NormalizeSemVer(string? raw)
+        => TryParseSemVerFull(raw, out _, out string norm) ? norm : "0.0.0";
+
+    public static bool IsPrereleaseVersion(string? raw)
+        => TryParseSemVerFull(raw, out var full, out _) && full.IsPrerelease;
+
+    public static int CompareSemVer(string? left, string? right)
+    {
+        bool okL = TryParseSemVerFull(left, out var l, out _);
+        bool okR = TryParseSemVerFull(right, out var r, out _);
+        if (!okL && !okR) return 0;
+        if (!okL) return -1;
+        if (!okR) return 1;
+        return l.CompareTo(r);
+    }
+
     public static bool IsNewerVersion(string? remote, string? current)
-        => TryParseSemVer(remote, out var r) && TryParseSemVer(current, out var c) && r > c;
+        => TryParseSemVerFull(remote, out var r, out _) && TryParseSemVerFull(current, out var c, out _) && r.CompareTo(c) > 0;
 
     public static bool IsSameOrNewerVersion(string? remote, string? current)
-        => TryParseSemVer(remote, out var r) && TryParseSemVer(current, out var c) && r >= c;
+        => TryParseSemVerFull(remote, out var r, out _) && TryParseSemVerFull(current, out var c, out _) && r.CompareTo(c) >= 0;
+
+    internal bool ResolveIncludePrereleases()
+    {
+        if (_includePrereleasesOverride.HasValue) return _includePrereleasesOverride.Value;
+        string? envChannel = Environment.GetEnvironmentVariable("OFLO_UPDATE_CHANNEL")?.Trim();
+        if (!string.IsNullOrWhiteSpace(envChannel))
+        {
+            if (envChannel.Equals("stable", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("0", StringComparison.Ordinal)
+                || envChannel.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (envChannel.Equals("prerelease", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("test", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("beta", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("all", StringComparison.OrdinalIgnoreCase)
+                || envChannel.Equals("1", StringComparison.Ordinal)
+                || envChannel.Equals("true", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return IsPrereleaseVersion(_currentVersion);
+    }
+
+    internal static string ResolveEffectiveReleaseApiUrl(string apiUrl, bool includePrereleases)
+    {
+        string trimmed = (apiUrl ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) return DefaultReleaseApiUrl;
+        if (!includePrereleases) return trimmed;
+        if (Regex.IsMatch(trimmed, @"/releases/latest/?$", RegexOptions.IgnoreCase))
+            return Regex.Replace(trimmed, @"/releases/latest/?$", "/releases?per_page=15", RegexOptions.IgnoreCase);
+        return trimmed;
+    }
+
+    internal static NodeReleaseCandidate? ParseReleaseFromJson(string jsonBody, bool includePrereleases)
+    {
+        if (string.IsNullOrWhiteSpace(jsonBody)) return null;
+        using var doc = JsonDocument.Parse(jsonBody);
+        var root = doc.RootElement;
+
+        static NodeReleaseCandidate? ExtractOne(JsonElement obj, bool allowPre)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) return null;
+            if (obj.TryGetProperty("draft", out var dEl) && dEl.ValueKind == JsonValueKind.True) return null;
+            bool isPre = obj.TryGetProperty("prerelease", out var pEl) && pEl.ValueKind == JsonValueKind.True;
+            string tag = obj.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? "") : "";
+            string norm = NormalizeSemVer(tag);
+            bool tagPre = IsPrereleaseVersion(tag);
+            if (!allowPre && (isPre || tagPre)) return null;
+            if (norm == "0.0.0") return null;
+
+            string dlUrl = "";
+            string sumsUrl = "";
+            if (obj.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var a in assets.EnumerateArray())
+                {
+                    string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                    string u = a.TryGetProperty("browser_download_url", out var uEl) ? (uEl.GetString() ?? "") : "";
+                    if (string.IsNullOrWhiteSpace(u)) continue;
+                    if (name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase))
+                        dlUrl = u;
+                    else if (name.Equals(DefaultChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                        sumsUrl = u;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(dlUrl)) return null;
+            return new NodeReleaseCandidate(tag, norm, dlUrl, sumsUrl, isPre || tagPre);
+        }
+
+        if (root.ValueKind == JsonValueKind.Object)
+            return ExtractOne(root, allowPre: true);
+
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            NodeReleaseCandidate? best = null;
+            foreach (var item in root.EnumerateArray())
+            {
+                var cand = ExtractOne(item, includePrereleases);
+                if (cand != null && (best == null || CompareSemVer(cand.NormalizedVersion, best.NormalizedVersion) > 0))
+                    best = cand;
+            }
+            return best;
+        }
+        return null;
+    }
+
+    internal static NodeReleaseCandidate? ParseReleaseFromAtomFeed(string atomXml, string repoBaseUrl, bool includePrereleases)
+    {
+        if (string.IsNullOrWhiteSpace(atomXml) || string.IsNullOrWhiteSpace(repoBaseUrl)) return null;
+        string cleanBase = repoBaseUrl.TrimEnd('/');
+        NodeReleaseCandidate? best = null;
+        foreach (Match m in Regex.Matches(atomXml, @"/releases/tag/([^""'\s<>?#]+)", RegexOptions.IgnoreCase))
+        {
+            string tag = Uri.UnescapeDataString(m.Groups[1].Value).Trim();
+            string norm = NormalizeSemVer(tag);
+            if (norm == "0.0.0") continue;
+            bool isPre = IsPrereleaseVersion(tag);
+            if (!includePrereleases && isPre) continue;
+            if (best == null || CompareSemVer(norm, best.NormalizedVersion) > 0)
+            {
+                string esc = Uri.EscapeDataString(tag);
+                best = new NodeReleaseCandidate(
+                    tag,
+                    norm,
+                    $"{cleanBase}/releases/download/{esc}/{DefaultAssetName}",
+                    $"{cleanBase}/releases/download/{esc}/{DefaultChecksumsAssetName}",
+                    isPre);
+            }
+        }
+        return best;
+    }
+
+    public static void ExtractZipSafely(string zipPath, string extractDir)
+    {
+        Directory.CreateDirectory(extractDir);
+        string fullRoot = Path.GetFullPath(extractDir);
+        if (!fullRoot.EndsWith(Path.DirectorySeparatorChar))
+            fullRoot += Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+            if (string.IsNullOrWhiteSpace(rel)) continue;
+            string destPath = Path.GetFullPath(Path.Combine(fullRoot, rel));
+            if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Unsafe archive entry path rejected: {entry.FullName}");
+            if (entry.FullName.EndsWith("/", StringComparison.Ordinal) || entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+            {
+                Directory.CreateDirectory(destPath);
+                continue;
+            }
+            string? destDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrWhiteSpace(destDir))
+                Directory.CreateDirectory(destDir);
+            entry.ExtractToFile(destPath, overwrite: true);
+        }
+    }
 
     public static string ParseSha256ForAsset(string? sumsText, string assetName)
     {
@@ -249,66 +492,97 @@ public sealed class NodeAutoUpdateService : IDisposable
         return false;
     }
 
-    public async Task<bool> CheckAndApplyAsync(CancellationToken ct = default)
+    internal async Task<NodeReleaseCandidate?> ResolveLatestReleaseCandidateAsync(CancellationToken ct = default)
     {
-        string apiUrl = Environment.GetEnvironmentVariable("OFLO_RELEASE_API_URL")?.Trim() is { Length: > 0 } envUrl
-            ? envUrl
-            : DefaultReleaseApiUrl;
+        string baseApiUrl = !string.IsNullOrWhiteSpace(_releaseApiUrlOverride)
+            ? _releaseApiUrlOverride.Trim()
+            : (Environment.GetEnvironmentVariable("OFLO_RELEASE_API_URL")?.Trim() is { Length: > 0 } envUrl
+                ? envUrl
+                : DefaultReleaseApiUrl);
 
-        string tag = "";
-        string? downloadUrl = null;
-        string? checksumsUrl = null;
+        bool includePrereleases = ResolveIncludePrereleases();
+        string effectiveApiUrl = ResolveEffectiveReleaseApiUrl(baseApiUrl, includePrereleases);
+
+        NodeReleaseCandidate? cand = null;
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            using var req = new HttpRequestMessage(HttpMethod.Get, effectiveApiUrl);
             req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             req.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
 
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                var root = doc.RootElement;
-                tag = root.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? "") : "";
-                if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var a in assets.EnumerateArray())
-                    {
-                        string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
-                        string? url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                        if (name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase))
-                            downloadUrl = url;
-                        else if (name.Equals(DefaultChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
-                            checksumsUrl = url;
-                    }
-                }
+                string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                cand = ParseReleaseFromJson(body, includePrereleases);
             }
         }
         catch { }
 
-        if (string.IsNullOrWhiteSpace(downloadUrl))
+        if (cand == null)
         {
-            var repoMatch = Regex.Match(apiUrl, @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases/latest/?$", RegexOptions.IgnoreCase);
+            var repoMatch = Regex.Match(baseApiUrl, @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases(?:/latest|\?.*)?/?$", RegexOptions.IgnoreCase);
             if (repoMatch.Success)
             {
                 string slug = repoMatch.Groups[1].Value;
-                using var webReq = new HttpRequestMessage(HttpMethod.Get, $"https://github.com/{slug}/releases/latest");
-                webReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
-                using var webResp = await _http.SendAsync(webReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                string finalUrl = webResp.RequestMessage?.RequestUri?.ToString() ?? "";
-                var tagMatch = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
-                if (tagMatch.Success)
+                string repoBase = $"https://github.com/{slug}";
+                if (includePrereleases)
                 {
-                    tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value).Trim();
-                    string escTag = Uri.EscapeDataString(tag);
-                    downloadUrl = $"https://github.com/{slug}/releases/download/{escTag}/{DefaultAssetName}";
-                    checksumsUrl ??= $"https://github.com/{slug}/releases/download/{escTag}/{DefaultChecksumsAssetName}";
+                    try
+                    {
+                        using var atomReq = new HttpRequestMessage(HttpMethod.Get, $"{repoBase}/releases.atom");
+                        atomReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+                        using var atomResp = await _http.SendAsync(atomReq, ct).ConfigureAwait(false);
+                        if (atomResp.IsSuccessStatusCode)
+                        {
+                            string xml = await atomResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                            cand = ParseReleaseFromAtomFeed(xml, repoBase, includePrereleases: true);
+                        }
+                    }
+                    catch { }
+                }
+                if (cand == null)
+                {
+                    try
+                    {
+                        using var webReq = new HttpRequestMessage(HttpMethod.Get, $"{repoBase}/releases/latest");
+                        webReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+                        using var webResp = await _http.SendAsync(webReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                        string finalUrl = webResp.RequestMessage?.RequestUri?.ToString() ?? "";
+                        var tagMatch = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+                        if (tagMatch.Success)
+                        {
+                            string tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value).Trim();
+                            string norm = NormalizeSemVer(tag);
+                            if (norm != "0.0.0")
+                            {
+                                string escTag = Uri.EscapeDataString(tag);
+                                cand = new NodeReleaseCandidate(
+                                    tag,
+                                    norm,
+                                    $"{repoBase}/releases/download/{escTag}/{DefaultAssetName}",
+                                    $"{repoBase}/releases/download/{escTag}/{DefaultChecksumsAssetName}",
+                                    IsPrereleaseVersion(tag));
+                            }
+                        }
+                    }
+                    catch { }
                 }
             }
         }
 
-        if (string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(downloadUrl))
+        return cand;
+    }
+
+    public async Task<bool> CheckAndApplyAsync(CancellationToken ct = default)
+    {
+        var cand = await ResolveLatestReleaseCandidateAsync(ct).ConfigureAwait(false);
+        if (cand == null || string.IsNullOrWhiteSpace(cand.TagName) || string.IsNullOrWhiteSpace(cand.DownloadUrl))
             return false;
+
+        string tag = cand.TagName;
+        string downloadUrl = cand.DownloadUrl;
+        string checksumsUrl = cand.ChecksumsUrl;
 
         string expectedSha = "";
         if (!string.IsNullOrWhiteSpace(checksumsUrl))
@@ -335,7 +609,8 @@ public sealed class NodeAutoUpdateService : IDisposable
         if (await IsLocalNodeTrainingActiveAsync(ct).ConfigureAwait(false))
             return false;
 
-        string latestVer = TryParseSemVer(tag, out var parsed) ? $"{parsed.Major}.{parsed.Minor}.{parsed.Build}" : tag.TrimStart('v');
+        string latestVer = NormalizeSemVer(tag);
+        if (latestVer == "0.0.0") latestVer = tag.TrimStart('v');
         string workDir = Path.Combine(Path.GetTempPath(), $"oflonode-autoupdate-{latestVer}-{Guid.NewGuid():N}");
         string zipPath = Path.Combine(workDir, DefaultAssetName);
         string extractDir = Path.Combine(workDir, "extracted");
@@ -380,7 +655,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return false;
             }
 
-            ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            ExtractZipSafely(zipPath, extractDir);
             string? stagedExe = Directory.EnumerateFiles(extractDir, "OfloNode.exe", SearchOption.AllDirectories).FirstOrDefault();
             string? stagedDaemon = Directory.EnumerateFiles(extractDir, "oflo-node.exe", SearchOption.AllDirectories).FirstOrDefault();
             if (string.IsNullOrWhiteSpace(stagedExe) || new FileInfo(stagedExe).Length < 512 * 1024)
@@ -658,6 +933,6 @@ Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContin
             try { _cts.Dispose(); } catch { }
             _cts = null;
         }
-        _http.Dispose();
+        if (_ownsHttp) _http.Dispose();
     }
 }

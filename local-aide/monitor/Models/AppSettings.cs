@@ -15,6 +15,7 @@ public sealed record AppSettings
     public bool SettingsAdvancedMode { get; init; }
     public bool ExpandIdleSlots { get; init; }
     public bool AutoUpdateEnabled { get; init; } = true;
+    public bool? IncludePrereleaseUpdates { get; init; }
     public string GraphifyPythonPath { get; init; } = "";
     public bool GraphifyAutoIndexByDefault { get; set; } = true;
     public List<string> PinnedChatIds { get; init; } = new();

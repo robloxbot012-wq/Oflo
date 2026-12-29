@@ -380,6 +380,11 @@ public partial class SettingsSheet : UserControl
             ReduceTransparencyBox.IsChecked = _working.ReduceTransparency;
             ExpandIdleSlotsBox.IsChecked = _working.ExpandIdleSlots;
             AutoUpdateEnabledBox.IsChecked = _working.AutoUpdateEnabled;
+            if (IncludePrereleaseUpdatesBox != null)
+            {
+                string curVer = App.Instance?.AutoUpdateService?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion();
+                IncludePrereleaseUpdatesBox.IsChecked = _working.IncludePrereleaseUpdates ?? AutoUpdateService.IsPrereleaseVersion(curVer);
+            }
             GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
         }
         finally { _suppressUiEvents = false; }
@@ -764,7 +769,11 @@ public partial class SettingsSheet : UserControl
         FeedbackText.Text = "Checking for latest Oflo release...";
         try
         {
-            var res = await updater.CheckAndApplyUpdateAsync(forceManual: true, CancellationToken.None);
+            bool? includePreOverride = IncludePrereleaseUpdatesBox?.IsChecked;
+            var res = await updater.CheckAndApplyUpdateAsync(
+                forceManual: true,
+                ct: CancellationToken.None,
+                includePrereleasesOverride: includePreOverride);
             string feedback = res.Message;
             bool ok = res.Ok;
             if (!res.RestartInitiated && HasPairedServer())
@@ -850,6 +859,7 @@ public partial class SettingsSheet : UserControl
             SettingsAdvancedMode = _isAdvancedMode,
             ExpandIdleSlots = ExpandIdleSlotsBox.IsChecked == true,
             AutoUpdateEnabled = AutoUpdateEnabledBox.IsChecked != false,
+            IncludePrereleaseUpdates = IncludePrereleaseUpdatesBox?.IsChecked,
             GraphifyAutoIndexByDefault = GraphifyAutoIndexBox.IsChecked == true,
             GraphifyPythonPath = (GraphifyPythonBox.Text ?? "").Trim(),
             AntigravityBrainPath = (AntigravityBrainPathBox.Text ?? "").Trim(),

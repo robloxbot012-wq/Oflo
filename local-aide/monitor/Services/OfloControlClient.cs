@@ -1403,6 +1403,7 @@ public sealed class OfloControlClient : IDisposable
         int? monitorPortOverride = null,
         string? bearerTokenOverride = null,
         bool? allowEthernetDirectLinkLocal = null,
+        string? exeSha256Hex = null,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
@@ -1442,6 +1443,8 @@ public sealed class OfloControlClient : IDisposable
         req.Headers.TryAddWithoutValidation("X-Oflo-Update-Version", targetVersion ?? "");
         if (!string.IsNullOrWhiteSpace(sha256Hex))
             req.Headers.TryAddWithoutValidation("X-Oflo-Update-Sha256", sha256Hex.Trim());
+        if (!string.IsNullOrWhiteSpace(exeSha256Hex))
+            req.Headers.TryAddWithoutValidation("X-Oflo-Update-Exe-Sha256", exeSha256Hex.Trim());
         req.Headers.TryAddWithoutValidation("X-Oflo-Update-Force", force ? "1" : "0");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

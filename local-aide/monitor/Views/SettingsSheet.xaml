@@ -233,7 +233,7 @@
                                             <DockPanel Margin="0,0,0,10">
                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionBadgeText"
-                                                               Text="v5.0.0"
+                                                               Text="v5.1.0-test.3"
                                                                Style="{DynamicResource TypeMonoCaption}"
                                                                Foreground="{DynamicResource TextSecondary}"
                                                                VerticalAlignment="Center"
@@ -268,6 +268,11 @@
                                                       Content="Auto-update app and paired Server PC"
                                                       IsChecked="True"
                                                       ToolTip="Checks GitHub Releases on launch and every 15 minutes, deferring during active training"/>
+                                            <CheckBox x:Name="IncludePrereleaseUpdatesBox"
+                                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                                      Content="Include test / pre-release updates"
+                                                      Margin="0,8,0,0"
+                                                      ToolTip="Track GitHub pre-release test builds (e.g. v5.1.0-test.x). Active automatically while running a test build."/>
                                             <TextBlock x:Name="ServerUpdateSyncStatusText"
                                                        Text=""
                                                        Style="{DynamicResource TypeCaption}"
