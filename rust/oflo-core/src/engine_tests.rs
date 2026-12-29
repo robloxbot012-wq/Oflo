@@ -181,3 +181,46 @@ fn stage_shards_dir_atomic_preserves_existing_dir_on_missing_shard_error() {
         "existing staged shards must remain intact when new staging fails"
     );
 }
+
+#[test]
+fn llama_server_args_normalizes_bare_rpc_tensor_override_and_drops_in_solo() {
+    // 1. With RPC active, bare `=RPC0` MUST be rewritten to `=RPC0[<endpoint>]` for llama.cpp b13642+.
+    let rpc_cfg = json!({
+        "rpcEndpoints": ["192.168.0.49:50052"],
+        "deviceOrder": ["CUDA0", "RPC0"],
+        "splitMode": "layer",
+        "tensorSplit": [0.90, 0.10],
+        "tensorOverrides": [
+            ".*engram.*=CPU",
+            "token_embd\\.weight=RPC0"
+        ]
+    });
+    let rpc_args = build_llama_server_args(&rpc_cfg, "127.0.0.1", 11436, "C:\\models\\main.gguf");
+    assert!(
+        rpc_args
+            .windows(2)
+            .any(|w| w[0] == "-ot" && w[1] == "token_embd\\.weight=RPC0[192.168.0.49:50052]"),
+        "expected normalized RPC0[endpoint] buffer type in args: {rpc_args:?}"
+    );
+    assert!(
+        !rpc_args
+            .windows(2)
+            .any(|w| w[0] == "-ot" && w[1] == "token_embd\\.weight=RPC0"),
+        "bare =RPC0 must never reach llama-server: {rpc_args:?}"
+    );
+
+    // 2. In Solo mode (no rpcEndpoints), stale `=RPC0` / `=RPC0[...]` overrides MUST be dropped.
+    let solo_cfg = json!({
+        "tensorOverrides": [
+            ".*engram.*=CPU",
+            "token_embd\\.weight=RPC0",
+            "token_embd\\.weight=RPC0[192.168.0.49:50052]"
+        ]
+    });
+    let solo_args = build_llama_server_args(&solo_cfg, "127.0.0.1", 11436, "C:\\models\\main.gguf");
+    assert!(solo_args.windows(2).any(|w| w[0] == "-ot" && w[1] == ".*engram.*=CPU"));
+    assert!(
+        !solo_args.iter().any(|a| a.contains("RPC0")),
+        "Solo mode must drop stale RPC0 overrides: {solo_args:?}"
+    );
+}

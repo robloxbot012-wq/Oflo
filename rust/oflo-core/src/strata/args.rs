@@ -1,10 +1,58 @@
 //! Canonical `llama-server` and `oflo-verifyd` CLI argument, environment, and `engine-config.json`
 //! emitters driven strictly from [`StrataTopologyPlan`].
 
-use crate::cluster::models::TensorOverrideRule;
 use crate::strata::{StrataLazyMode, StrataMode, StrataOffloadDirective, StrataTopologyPlan};
 use serde_json::{json, Map, Value};
 use std::path::Path;
+
+/// Normalizes a `-ot` / `--override-tensor` rule for `llama.cpp` b13642+.
+///
+/// In `ggml-rpc`, `--device` accepts `RPC0`, but `-ot` resolves **buffer type** names which
+/// include the bracketed endpoint: `RPC0[192.168.0.49:50052]`. Bare `=RPC0` fails CLI parsing
+/// with `error while handling argument "-ot": unknown buffer type`.
+///
+/// - Rewrites bare `pattern=RPC<idx>` to `pattern=RPC<idx>[<rpc_endpoints[idx]>]`.
+/// - Drops `RPC<idx>` rules when no matching RPC endpoint is active (e.g. Solo fallback).
+pub fn normalize_tensor_override_for_rpc(
+    raw_rule: &str,
+    rpc_endpoints: &[String],
+) -> Option<String> {
+    let trimmed = raw_rule.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((pattern, raw_dev)) = trimmed.rsplit_once('=') else {
+        return Some(trimmed.to_string());
+    };
+    let pat = pattern.trim();
+    let dev = raw_dev.trim();
+    if pat.is_empty() || dev.is_empty() {
+        return None;
+    }
+    if let Some(rest) = dev.strip_prefix("RPC") {
+        if let Some((idx_str, bracket_rest)) = rest.split_once('[') {
+            if !idx_str.is_empty() && idx_str.chars().all(|c| c.is_ascii_digit()) {
+                let idx: usize = idx_str.parse().ok()?;
+                if idx >= rpc_endpoints.len() {
+                    return None;
+                }
+                let ep = bracket_rest.trim_end_matches(']').trim();
+                if ep.is_empty() {
+                    return Some(format!("{pat}=RPC{idx}[{}]", rpc_endpoints[idx].trim()));
+                }
+                return Some(format!("{pat}=RPC{idx}[{ep}]"));
+            }
+        } else if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            let idx: usize = rest.parse().ok()?;
+            let ep = rpc_endpoints.get(idx)?.trim();
+            if ep.is_empty() {
+                return None;
+            }
+            return Some(format!("{pat}=RPC{idx}[{ep}]"));
+        }
+    }
+    Some(format!("{pat}={dev}"))
+}
 
 /// Emits canonical `llama-server` command-line arguments from a solved [`StrataTopologyPlan`].
 ///
@@ -248,8 +296,8 @@ pub fn emit_llama_server_args(
     }
 
     for rule in &plan.tensor_overrides {
-        let cli = rule.to_cli_value();
-        if !cli.is_empty() {
+        let raw_cli = rule.to_cli_value();
+        if let Some(cli) = normalize_tensor_override_for_rpc(&raw_cli, &plan.rpc_endpoints) {
             args.push("-ot".to_string());
             args.push(cli);
         }
@@ -343,8 +391,8 @@ pub fn emit_verifyd_args(
         args.push(joined);
     }
     for rule in &plan.tensor_overrides {
-        let cli = rule.to_cli_value();
-        if !cli.is_empty() {
+        let raw_cli = rule.to_cli_value();
+        if let Some(cli) = normalize_tensor_override_for_rpc(&raw_cli, &plan.rpc_endpoints) {
             args.push("-ot".to_string());
             args.push(cli);
         }
@@ -446,7 +494,7 @@ pub fn apply_plan_to_engine_config(
     let overrides: Vec<String> = plan
         .tensor_overrides
         .iter()
-        .map(TensorOverrideRule::to_cli_value)
+        .filter_map(|r| normalize_tensor_override_for_rpc(&r.to_cli_value(), &plan.rpc_endpoints))
         .collect();
     obj.insert("tensorOverrides".to_string(), json!(overrides));
     obj.insert("nParallel".to_string(), json!(plan.slot_plan.resolved_count));

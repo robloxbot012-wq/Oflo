@@ -845,21 +845,27 @@ pub fn build_llama_server_args(
 
     // LAN Cluster pooling & speculative draft extensions (--rpc MUST precede --device so
     // llama.cpp registers RPC0..RPCn backends before validating --device names!)
+    let mut active_rpc_endpoints: Vec<String> = Vec::new();
     if let Some(rpc_val) = cfg.get("rpcEndpoints") {
-        let joined = match rpc_val {
-            Value::String(s) => s.trim().to_string(),
+        active_rpc_endpoints = match rpc_val {
+            Value::String(s) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
             Value::Array(arr) => arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => String::new(),
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
         };
-        if !joined.is_empty() {
+        if !active_rpc_endpoints.is_empty() {
             a.push("--rpc".into());
-            a.push(joined);
+            a.push(active_rpc_endpoints.join(","));
             // Disable llama.cpp's multi-pass --fit dry-run loop when Oflo supplies an explicit
             // physics-calculated --device / --tensor-split topology (avoids 160s repeated RPC retries).
             a.push("--fit".into());
@@ -913,16 +919,26 @@ pub fn build_llama_server_args(
     }
     if let Some(overrides) = cfg.get("tensorOverrides").and_then(Value::as_array) {
         for item in overrides {
-            if let Some(rule) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                a.push("-ot".into());
-                a.push(rule.to_string());
+            let raw_rule = if let Some(rule) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(rule.to_string())
             } else if let (Some(pat), Some(dev)) = (
                 item.get("pattern").and_then(Value::as_str),
                 item.get("device").and_then(Value::as_str),
             ) {
                 if !pat.trim().is_empty() && !dev.trim().is_empty() {
+                    Some(format!("{}={}", pat.trim(), dev.trim()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(raw) = raw_rule {
+                if let Some(norm) =
+                    crate::strata::args::normalize_tensor_override_for_rpc(&raw, &active_rpc_endpoints)
+                {
                     a.push("-ot".into());
-                    a.push(format!("{}={}", pat.trim(), dev.trim()));
+                    a.push(norm);
                 }
             }
         }
@@ -1568,11 +1584,18 @@ pub async fn start_verifyd_for_speculative(
         verifyd_args.push("--load-mode".to_string());
         verifyd_args.push(lm.to_string());
     }
+    let mut verifyd_rpc_eps: Vec<String> = Vec::new();
     if let Some(arr) = cfg_val.get("rpcEndpoints").and_then(Value::as_array) {
-        let eps: Vec<&str> = arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
-        if !eps.is_empty() {
+        verifyd_rpc_eps = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !verifyd_rpc_eps.is_empty() {
             verifyd_args.push("--rpc".to_string());
-            verifyd_args.push(eps.join(","));
+            verifyd_args.push(verifyd_rpc_eps.join(","));
             if let Some(devs) = cfg_val.get("deviceOrder").and_then(Value::as_array) {
                 let ds: Vec<&str> = devs.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
                 if !ds.is_empty() {
@@ -1599,8 +1622,12 @@ pub async fn start_verifyd_for_speculative(
         .and_then(Value::as_array)
     {
         for ot in ots.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
-            verifyd_args.push("-ot".to_string());
-            verifyd_args.push(ot.to_string());
+            if let Some(norm) =
+                crate::strata::args::normalize_tensor_override_for_rpc(ot, &verifyd_rpc_eps)
+            {
+                verifyd_args.push("-ot".to_string());
+                verifyd_args.push(norm);
+            }
         }
     }
 
@@ -2981,7 +3008,23 @@ where
             Value::Array(cleaned.iter().cloned().map(Value::String).collect()),
         );
         obj.insert("splitMode".to_string(), Value::String("layer".to_string()));
-        if let Some(ts) = tensor_split.filter(|s| !s.is_empty()) {
+        // Preserve Strata's physics-solved MoE/FFN tensorSplit (e.g. [0.90, 0.10] matching -ncmoe)
+        // instead of clobbering it with naive proportional VRAM weights that would OOM the RPC worker.
+        let keep_strata_split = strata_plan_and_engine_dir
+            .map(|(sp, _)| {
+                !sp.tensor_split.is_empty()
+                    && sp.tensor_split.len() == 1 + cleaned.len()
+                    && !matches!(sp.offload, crate::strata::StrataOffloadDirective::FullGpu)
+            })
+            .unwrap_or(false);
+        if keep_strata_split {
+            if let Some((sp, _)) = strata_plan_and_engine_dir {
+                obj.insert(
+                    "tensorSplit".to_string(),
+                    Value::Array(sp.tensor_split.iter().copied().map(|v| json!(v)).collect()),
+                );
+            }
+        } else if let Some(ts) = tensor_split.filter(|s| !s.is_empty()) {
             obj.insert(
                 "tensorSplit".to_string(),
                 Value::Array(ts.iter().copied().map(|v| json!(v)).collect()),

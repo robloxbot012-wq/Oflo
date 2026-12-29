@@ -663,12 +663,34 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
   if (lazyMode && String(lazyMode) !== "auto" && !(String(lazyMode) === "on" && loadMode === "dio")) {
     a.push("--lazy-mode", String(lazyMode));
   }
+  const rpcEndpointsList = Array.isArray(cfg.rpcEndpoints)
+    ? cfg.rpcEndpoints.map((s) => String(s || "").trim()).filter(Boolean)
+    : (typeof cfg.rpcEndpoints === "string"
+        ? cfg.rpcEndpoints.split(",").map((s) => s.trim()).filter(Boolean)
+        : []);
   const tensorOverrides = Array.isArray(cfg.tensorOverrides)
     ? cfg.tensorOverrides
     : (Array.isArray(cfg.strataTensorOverrides) ? cfg.strataTensorOverrides : null);
   if (tensorOverrides) {
     for (const rule of tensorOverrides) {
-      if (rule && String(rule).trim()) a.push("-ot", String(rule).trim());
+      const raw = rule ? String(rule).trim() : "";
+      if (!raw) continue;
+      const eqIdx = raw.lastIndexOf("=");
+      if (eqIdx > 0) {
+        const pat = raw.slice(0, eqIdx).trim();
+        const dev = raw.slice(eqIdx + 1).trim();
+        const bareRpc = /^RPC(\d+)$/.exec(dev);
+        const bracketRpc = /^RPC(\d+)\[(.*)\]$/.exec(dev);
+        if (bareRpc) {
+          const ep = rpcEndpointsList[Number(bareRpc[1])];
+          if (ep) a.push("-ot", `${pat}=RPC${bareRpc[1]}[${ep}]`);
+          continue;
+        }
+        if (bracketRpc) {
+          if (Number(bracketRpc[1]) >= rpcEndpointsList.length) continue;
+        }
+      }
+      a.push("-ot", raw);
     }
   }
   if (cfg.contBatching !== false) a.push("-cb");

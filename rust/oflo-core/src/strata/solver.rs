@@ -1174,7 +1174,7 @@ pub fn solve_topology_plan(
     if embd_offloaded_to_rpc0 && !rpc_endpoints.is_empty() {
         tensor_overrides.push(TensorOverrideRule {
             pattern: "token_embd\\.weight".to_string(),
-            device: "RPC0".to_string(),
+            device: format!("RPC0[{}]", rpc_endpoints[0]),
             reason: "Offload heavy token embedding table to RPC0 to expand Coordinator MoE cache"
                 .to_string(),
         });
@@ -1912,11 +1912,13 @@ mod tests {
             if preset.ends_with("q4_k_xl") {
                 assert!(
                     cluster_stock.embd_offloaded_to_rpc0,
-                    "Q4_K_XL must trigger heavy-head token_embd.weight=RPC0 relief"
+                    "Q4_K_XL must trigger heavy-head token_embd.weight=RPC0[<ep>] relief"
                 );
-                assert!(stock_args
-                    .windows(2)
-                    .any(|w| w == ["-ot", "token_embd\\.weight=RPC0"]));
+                assert!(stock_args.windows(2).any(|w| {
+                    w[0] == "-ot"
+                        && w[1].starts_with("token_embd\\.weight=RPC0[")
+                        && w[1].ends_with(']')
+                }));
             }
         }
 

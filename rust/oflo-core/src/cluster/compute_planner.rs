@@ -3695,18 +3695,37 @@ pub fn plan_inference_pool_with_options(
                 slowest_rpc_link_class = w.link_class;
             }
         }
-        let total_usable: f64 = usable_list.iter().sum::<u64>().max(1) as f64;
-        for &u in &usable_list {
-            let frac = ((u as f64 / total_usable) * 100.0).round() / 100.0;
-            tensor_split.push(frac.max(0.05));
+        let strata_split_override: Option<&[f64]> = strata_plan.as_ref().and_then(|sp| {
+            if !sp.tensor_split.is_empty()
+                && sp.tensor_split.len() == 1 + rpc_workers.len()
+                && !matches!(sp.offload, crate::strata::StrataOffloadDirective::FullGpu)
+            {
+                Some(sp.tensor_split.as_slice())
+            } else {
+                None
+            }
+        });
+        if let Some(sp_ts) = strata_split_override {
+            for &frac in sp_ts {
+                tensor_split.push(((frac * 100.0).round() / 100.0).max(0.05));
+            }
+        } else {
+            let total_usable: f64 = usable_list.iter().sum::<u64>().max(1) as f64;
+            for &u in &usable_list {
+                let frac = ((u as f64 / total_usable) * 100.0).round() / 100.0;
+                tensor_split.push(frac.max(0.05));
+            }
         }
 
         // Map contiguous layer ranges [layer_start..layer_end) across primary + RPC stages
+        let total_usable: f64 = usable_list.iter().sum::<u64>().max(1) as f64;
         let total_stages = (1 + rpc_workers.len()) as u32;
         let mut cursor = 0u32;
         for stage_idx in 0..total_stages {
             let is_rpc = stage_idx > 0;
-            let frac = usable_list[stage_idx as usize] as f64 / total_usable;
+            let frac = strata_split_override
+                .and_then(|ts| ts.get(stage_idx as usize).copied())
+                .unwrap_or_else(|| usable_list[stage_idx as usize] as f64 / total_usable);
             let layer_count = if stage_idx + 1 == total_stages {
                 total_layers.saturating_sub(cursor)
             } else {
