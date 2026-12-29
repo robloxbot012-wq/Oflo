@@ -336,9 +336,11 @@ pub fn from_gguf_header_and_bytes(
             let e_b = (hdr.engram_bytes as f64 * scale).round() as u64;
             let p_b = (hdr.ple_bytes as f64 * scale).round() as u64;
             let r_b = (hdr.routed_expert_bytes as f64 * scale).round() as u64;
-            let n_b = (hdr.non_expert_bytes as f64 * scale).round() as u64;
+            // token_embd.weight and output.weight appear once across all shards, never once per shard.
+            let eo = hdr.embd_and_output_bytes;
+            let non_exp_without_eo = hdr.non_expert_bytes.saturating_sub(eo);
+            let n_b = ((non_exp_without_eo as f64 * scale).round() as u64).saturating_add(eo);
             let d_ffn = (hdr.dense_ffn_bytes as f64 * scale).round() as u64;
-            let eo = (hdr.embd_and_output_bytes as f64 * scale).round() as u64;
             (e_b, p_b, r_b, n_b, d_ffn, eo)
         } else {
             let total = total_file_bytes.unwrap_or(0);
@@ -401,7 +403,13 @@ pub fn from_gguf_header_and_bytes(
         .iter()
         .filter(|l| l.dense_ffn_bytes > 0 && l.routed_expert_bytes == 0)
         .count() as u32;
-    let has_engram = hdr.has_engram_tensors || engram_bytes > 0;
+    let arch_low = hdr.architecture.to_ascii_lowercase();
+    let id_low = model_id.to_ascii_lowercase();
+    let has_engram = hdr.has_engram_tensors
+        || engram_bytes > 0
+        || arch_low.contains("deepseek4")
+        || id_low.contains("deepseek-v4")
+        || id_low.contains("deepseek_v4");
     let has_ple = hdr.has_ple_tensors || ple_bytes > 0;
 
     StrataModelGeometry {

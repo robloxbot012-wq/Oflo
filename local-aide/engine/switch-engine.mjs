@@ -617,10 +617,10 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     "-ub", String(cfg.ubatchSize || 768),
     "--flash-attn", cfg.flashAttn !== false ? "on" : "off",
     "--cache-type-k", cfg.kvType || "q8_0",
-    "--cache-type-v", cfg.kvType || "q8_0",
+    "--cache-type-v", cfg.flashAttn !== false ? (cfg.kvType || "q8_0") : "f16",
     "--context-shift",
-    "--keep", "-1",
-    "--slot-prompt-similarity", String(cfg.slotPromptSimilarity ?? 0.5),
+    "--keep", String(cfg.keepTokens ?? 512),
+    "--slot-prompt-similarity", String(cfg.slotPromptSimilarity ?? 0.10),
     "--slots",
     "--metrics",
   ];
@@ -660,7 +660,11 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     a.push("--fit", "off");
   }
   const lazyMode = cfg.lazyMode || cfg.strataLazyMode;
-  if (lazyMode && String(lazyMode) !== "auto" && !(String(lazyMode) === "on" && loadMode === "dio")) {
+  if (
+    lazyMode &&
+    String(lazyMode) !== "auto" &&
+    !(String(lazyMode) === "on" && !["mmap", "mmap+mlock", "auto"].includes(String(loadMode)))
+  ) {
     a.push("--lazy-mode", String(lazyMode));
   }
   const rpcEndpointsList = Array.isArray(cfg.rpcEndpoints)

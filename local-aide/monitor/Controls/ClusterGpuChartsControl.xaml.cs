@@ -30,6 +30,7 @@ public sealed class NodeGpuChartCardState
     public bool IsLocalMachine { get; set; }
     public string WorkerPhase { get; set; } = "";
     public string? WorkerError { get; set; }
+    public string? WorkerErrorDomain { get; set; }
     public string AssignedTrainingTier { get; set; } = "";
     public string AssignedInferenceRole { get; set; } = "";
     public string LinkClass { get; set; } = "";
@@ -79,10 +80,20 @@ public partial class ClusterGpuChartsControl : UserControl
     public int ActiveNodeCount => _orderedKeys.Count > 0 ? _orderedKeys.Count : 1;
     public IReadOnlyList<string> OrderedNodeKeys => _orderedKeys;
     public int CardVisualCount => _cardVisuals.Count;
+    public string? ExcludeErrorDomain { get; set; }
 
     public ClusterGpuChartsControl()
     {
         InitializeComponent();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                Dispatcher.BeginInvoke(
+                    System.Windows.Threading.DispatcherPriority.Loaded,
+                    new Action(RedrawCharts));
+            }
+        };
     }
 
     public static ClusterGpuLayoutMode ComputeLayoutMode(int nodeCount)
@@ -192,6 +203,7 @@ public partial class ClusterGpuChartsControl : UserControl
             series.IsLocalMachine = n.IsLocalMachine;
             series.WorkerPhase = n.WorkerPhase ?? "";
             series.WorkerError = string.IsNullOrWhiteSpace(n.WorkerError) ? null : n.WorkerError.Trim();
+            series.WorkerErrorDomain = string.IsNullOrWhiteSpace(n.WorkerErrorDomain) ? null : n.WorkerErrorDomain.Trim();
             series.AssignedTrainingTier = n.AssignedTrainingTier ?? "";
             series.AssignedInferenceRole = n.AssignedInferenceRole ?? "";
             series.LinkClass = n.LinkClass ?? "";
@@ -342,7 +354,7 @@ public partial class ClusterGpuChartsControl : UserControl
         MultiNodeGrid.Columns = 2;
 
         bool isCompactScroll = _layoutMode == ClusterGpuLayoutMode.ExpandedSideScroll;
-        MultiNodeScroller.VerticalScrollBarVisibility = isCompactScroll ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+        MultiNodeScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
 
         var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? FontFamily;
         foreach (string key in _orderedKeys)
@@ -355,8 +367,8 @@ public partial class ClusterGpuChartsControl : UserControl
                 CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(12, 10, 12, 10),
                 Margin = new Thickness(4),
-                MinHeight = isCompactScroll ? 108 : 92,
-                Height = isCompactScroll ? 112 : double.NaN,
+                MinHeight = isCompactScroll ? 124 : 132,
+                Height = double.NaN,
                 SnapsToDevicePixels = true
             };
             card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
@@ -425,7 +437,7 @@ public partial class ClusterGpuChartsControl : UserControl
             var canvas = new Canvas
             {
                 ClipToBounds = true,
-                MinHeight = isCompactScroll ? 54 : 44
+                MinHeight = 68
             };
             canvas.SizeChanged += Charts_SizeChanged;
             Grid.SetRow(canvas, 3);
@@ -435,7 +447,8 @@ public partial class ClusterGpuChartsControl : UserControl
             {
                 FontFamily = uiFont,
                 FontSize = 10.5,
-                TextWrapping = TextWrapping.Wrap
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             errText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
             var errBanner = new Border
@@ -455,6 +468,11 @@ public partial class ClusterGpuChartsControl : UserControl
             MultiNodeGrid.Children.Add(card);
             _cardVisuals.Add((key, card, canvas, titleText, statText, metaText, vramBar, errBanner, errText));
         }
+
+        // Trigger a post-layout redraw so newly created canvases with ActualWidth == 0 paint on first frame.
+        Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.Loaded,
+            new Action(RedrawCharts));
     }
 
     public static string FormatNodeTelemetryMetaLine(NodeGpuChartCardState st)
@@ -507,8 +525,11 @@ public partial class ClusterGpuChartsControl : UserControl
                 metaText.Visibility = Visibility.Collapsed;
             }
 
-            bool hasErr = !string.IsNullOrWhiteSpace(st.WorkerError)
+            bool excludeTrainingErr = string.Equals(ExcludeErrorDomain?.Trim(), "training", StringComparison.OrdinalIgnoreCase);
+            bool rawHasErr = !string.IsNullOrWhiteSpace(st.WorkerError)
                 || string.Equals(st.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+            bool hasErr = rawHasErr
+                && !(excludeTrainingErr && ClusterTelemetryFormatter.IsTrainingDomainError(st.WorkerErrorDomain, st.WorkerError));
             card.SetResourceReference(Border.BackgroundProperty, hasErr ? "TintDangerBg" : "SurfaceWindow");
             card.SetResourceReference(Border.BorderBrushProperty, hasErr ? "SignalDanger" : "GlassCardBorder");
             if (hasErr)
@@ -535,7 +556,7 @@ public partial class ClusterGpuChartsControl : UserControl
 
     public void RedrawCharts()
     {
-        if (Visibility != Visibility.Visible || _isRedrawingCharts) return;
+        if (Visibility != Visibility.Visible || !IsVisible || _isRedrawingCharts) return;
         _isRedrawingCharts = true;
         try
         {
@@ -544,7 +565,15 @@ public partial class ClusterGpuChartsControl : UserControl
 
             if (_layoutMode == ClusterGpuLayoutMode.Single)
             {
-                LocalChartRenderer.DrawHighFidelityChart(this, SingleGpuCanvas, _lastSnap.GpuHistory, _lastSnap.VramHistory, 100.0, blue, purple, "%");
+                List<double> gpuHist = _lastSnap.GpuHistory;
+                List<double> vramHist = _lastSnap.VramHistory;
+                if ((gpuHist == null || gpuHist.Count == 0) && _seriesByNode.Count == 1)
+                {
+                    var only = _seriesByNode.Values.First();
+                    gpuHist = only.GpuHistory;
+                    vramHist = only.VramHistory;
+                }
+                LocalChartRenderer.DrawHighFidelityChart(this, SingleGpuCanvas, gpuHist ?? new List<double>(), vramHist, 100.0, blue, purple, "%");
                 return;
             }
 
@@ -564,7 +593,7 @@ public partial class ClusterGpuChartsControl : UserControl
 
     private void RedrawSingleCardCanvas(Canvas targetCanvas)
     {
-        if (Visibility != Visibility.Visible || _isRedrawingCharts || _layoutMode == ClusterGpuLayoutMode.Single)
+        if (Visibility != Visibility.Visible || !IsVisible || _isRedrawingCharts || _layoutMode == ClusterGpuLayoutMode.Single)
             return;
 
         _isRedrawingCharts = true;

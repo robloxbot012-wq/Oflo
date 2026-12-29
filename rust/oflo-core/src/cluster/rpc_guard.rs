@@ -5,14 +5,39 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::copy_bidirectional_with_sizes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::watch;
 
-/// 1 MiB bidirectional copy & socket buffers minimize syscall overhead on 2.5 Gbps Ethernet
-/// tensor streaming while still flushing every small RPC frame immediately via TCP_NODELAY.
-const RPC_COPY_BUF_BYTES: usize = 1024 * 1024;
-const RPC_SOCKET_BUF_BYTES: u32 = 1024 * 1024;
+/// 256 KiB L2-hot userspace relay buffers + 4 MiB kernel TCP windows eliminate connect-time
+/// page-fault overhead while saturating 2.5GbE/10GbE tensor bursts without TCP window stalls.
+const RPC_COPY_BUF_BYTES: usize = 256 * 1024;
+const RPC_SOCKET_BUF_BYTES: u32 = 4 * 1024 * 1024;
+
+#[cfg(windows)]
+pub(crate) fn disable_windows_delayed_ack(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SOCKET};
+    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+    let freq: i32 = 1;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            stream.as_raw_socket() as SOCKET,
+            SIO_TCP_SET_ACK_FREQUENCY,
+            &freq as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn disable_windows_delayed_ack(_stream: &TcpStream) {}
 
 async fn connect_rpc_backend(addr: SocketAddr) -> io::Result<TcpStream> {
     let sock = if addr.is_ipv4() {
@@ -32,6 +57,7 @@ async fn connect_rpc_backend(addr: SocketAddr) -> io::Result<TcpStream> {
 /// are flushed immediately and dead LAN peers are detected promptly.
 pub(crate) fn configure_rpc_tcp_nodelay(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    disable_windows_delayed_ack(stream);
     let sock_ref = socket2::SockRef::from(stream);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
@@ -328,7 +354,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                     }
                 }
                 accepted = listener.accept() => {
-                    let (mut inbound, peer) = match accepted {
+                    let (inbound, peer) = match accepted {
                         Ok(pair) => pair,
                         Err(e) => {
                             if matches!(
@@ -344,6 +370,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                             continue;
                         }
                     };
+                    let norm_peer_ip = lan_policy::normalize_ip(peer.ip());
                     let cur = policy_rx.borrow().clone();
                     match is_peer_allowed_any(peer.ip(), &cur.coordinator_ips, cur.bind_link_class, cur.lease_expires_at, Instant::now()) {
                         Ok(()) => {
@@ -355,22 +382,58 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                             tokio::spawn(async move {
                                 m.active_streams.fetch_add(1, Ordering::Relaxed);
                                 let outbound_res = tokio::select! {
+                                    biased;
                                     res = connect_rpc_backend(backend_addr) => Some(res),
                                     _ = cancel_deadman.wait_for(|&dead| dead) => None,
-                                    _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips || p.cluster_epoch != cur.cluster_epoch) => None,
+                                    _ = cancel_policy.wait_for(|p| p.shutdown || !p.coordinator_ips.contains(&norm_peer_ip) || p.cluster_epoch != cur.cluster_epoch) => None,
                                 };
-                                if let Some(Ok(mut outbound)) = outbound_res {
-                                    let _ = configure_rpc_tcp_nodelay(&inbound);
-                                    let _ = configure_rpc_tcp_nodelay(&outbound);
+                                if let Some(Ok(outbound)) = outbound_res {
+                                    let (mut in_r, mut in_w) = inbound.into_split();
+                                    let (mut out_r, mut out_w) = outbound.into_split();
+                                    let mut t_fwd = tokio::spawn(async move {
+                                        let mut buf = vec![0u8; RPC_COPY_BUF_BYTES].into_boxed_slice();
+                                        loop {
+                                            match in_r.read(&mut buf).await {
+                                                Ok(0) | Err(_) => {
+                                                    let _ = out_w.shutdown().await;
+                                                    break;
+                                                }
+                                                Ok(n) => {
+                                                    if out_w.write_all(&buf[..n]).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let mut t_rev = tokio::spawn(async move {
+                                        let mut buf = vec![0u8; RPC_COPY_BUF_BYTES].into_boxed_slice();
+                                        loop {
+                                            match out_r.read(&mut buf).await {
+                                                Ok(0) | Err(_) => {
+                                                    let _ = in_w.shutdown().await;
+                                                    break;
+                                                }
+                                                Ok(n) => {
+                                                    if in_w.write_all(&buf[..n]).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let fwd_abort = t_fwd.abort_handle();
+                                    let rev_abort = t_rev.abort_handle();
                                     tokio::select! {
-                                        _ = copy_bidirectional_with_sizes(
-                                            &mut inbound,
-                                            &mut outbound,
-                                            RPC_COPY_BUF_BYTES,
-                                            RPC_COPY_BUF_BYTES,
-                                        ) => {}
-                                        _ = cancel_deadman.wait_for(|&dead| dead) => {}
-                                        _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips || p.cluster_epoch != cur.cluster_epoch) => {}
+                                        _ = async { let _ = tokio::join!(&mut t_fwd, &mut t_rev); } => {}
+                                        _ = cancel_deadman.wait_for(|&dead| dead) => {
+                                            fwd_abort.abort();
+                                            rev_abort.abort();
+                                        }
+                                        _ = cancel_policy.wait_for(|p| p.shutdown || !p.coordinator_ips.contains(&norm_peer_ip) || p.cluster_epoch != cur.cluster_epoch) => {
+                                            fwd_abort.abort();
+                                            rev_abort.abort();
+                                        }
                                     }
                                 }
                                 m.active_streams.fetch_sub(1, Ordering::Relaxed);

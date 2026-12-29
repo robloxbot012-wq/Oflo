@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 static FAST_LAN_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOOPBACK_HEALTH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static INFERENCE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// Fast LAN/loopback client with 500ms connect timeout for health probes, RPC control,
@@ -19,6 +20,25 @@ pub fn fast_lan_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(16)
+            .http1_only()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Ultra-fast loopback health probe client (100ms connect timeout) avoiding Windows
+/// 500ms-2000ms SYN retry stalls when polling booting local servers.
+pub fn loopback_health_client() -> &'static reqwest::Client {
+    LOOPBACK_HEALTH_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(120))
+            .timeout(Duration::from_millis(900))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(6)
+            .http1_only()
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .no_proxy()

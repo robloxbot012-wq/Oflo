@@ -345,9 +345,11 @@ public sealed class ClusterDaemonService : IDisposable
 
                 try
                 {
-                    for (int i = 0; i < 45 && !effectiveCt.IsCancellationRequested; i++)
+                    var deadlineUtc = DateTime.UtcNow.AddSeconds(15);
+                    int pollDelayMs = 35;
+                    while (DateTime.UtcNow < deadlineUtc && !effectiveCt.IsCancellationRequested)
                     {
-                        await Task.Delay(40, effectiveCt);
+                        await Task.Delay(pollDelayMs, effectiveCt);
                         if (await ProbeHealthAsync(effectiveCt))
                         {
                             _daemonReady = true;
@@ -357,6 +359,7 @@ public sealed class ClusterDaemonService : IDisposable
                         }
                         if (!IsProcessAlive)
                             break;
+                        pollDelayMs = Math.Min(120, pollDelayMs + 15);
                     }
                 }
                 catch (OperationCanceledException)
@@ -831,7 +834,10 @@ public sealed class ClusterDaemonService : IDisposable
                         continue;
                     }
                     if (!proc.HasExited)
+                    {
                         proc.Kill(entireProcessTree: true);
+                        try { proc.WaitForExit(3000); } catch { }
+                    }
                 }
                 catch { }
             }

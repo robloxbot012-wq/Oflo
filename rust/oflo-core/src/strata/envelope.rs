@@ -255,6 +255,19 @@ pub fn lookup_gpu_bandwidth_gbps(gpu_name: &str) -> f64 {
     }
 }
 
+/// Estimates effective PCIe H2D transfer bandwidth (GB/s) from link generation and lane width.
+pub fn estimate_pcie_eff_gbps(pcie_gen: u8, pcie_lanes: u8) -> f64 {
+    let lanes = (pcie_lanes.max(1) as f64 / 16.0).clamp(0.0625, 1.0);
+    let x16_gbps = match pcie_gen {
+        5.. => 46.0,
+        4 => 24.0,
+        3 => 12.0,
+        2 => 6.0,
+        _ => 24.0,
+    };
+    (x16_gbps * lanes).clamp(4.0, 46.0)
+}
+
 /// Unified hardware + network capability descriptor for a single machine in an `N >= 1` topology.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -467,6 +480,16 @@ impl TopologyNode {
                     940.0
                 }
             });
+        let pcie_eff_gbps = p
+            .gpus
+            .first()
+            .map(|g| estimate_pcie_eff_gbps(g.pcie_gen, g.pcie_lanes))
+            .unwrap_or(24.0);
+        let (phys_cores, log_cores) = if is_local {
+            crate::cluster::profiler::probe_local_cpu_core_counts()
+        } else {
+            (8, 16)
+        };
         Self {
             node_id: p.node_id.clone(),
             host_name: p.host_name.clone(),
@@ -484,9 +507,9 @@ impl TopologyNode {
             free_ram_mb: p.ram_free_mb.max(4096),
             ram_peak_gbps: ram_peak,
             ram_gemv_gbps: (ram_peak * 0.65).max(20.0),
-            pcie_eff_gbps: 46.0,
-            physical_cores: 8,
-            logical_cores: 16,
+            pcie_eff_gbps,
+            physical_cores: phys_cores,
+            logical_cores: log_cores,
             drives: p.storage_drives.clone(),
             rpc_port: 50052,
             engine_port: 11436,
@@ -572,6 +595,15 @@ impl TopologyNode {
             drive_prof.seq_read_mbps = mbps;
             drive_prof.provenance = "measured".to_string();
         }
+        let pcie_eff_gbps = gpus
+            .first()
+            .map(|g| estimate_pcie_eff_gbps(g.pcie_gen, g.pcie_lanes))
+            .unwrap_or(24.0);
+        let (phys_cores, log_cores) = if is_local {
+            crate::cluster::profiler::probe_local_cpu_core_counts()
+        } else {
+            (8, 16)
+        };
         Self {
             node_id: c.node_id.clone(),
             host_name: if c.host_name.is_empty() {
@@ -593,9 +625,9 @@ impl TopologyNode {
             free_ram_mb: c.ram_free_mb.max(4096),
             ram_peak_gbps: 76.0,
             ram_gemv_gbps: 50.0,
-            pcie_eff_gbps: 46.0,
-            physical_cores: 8,
-            logical_cores: 16,
+            pcie_eff_gbps,
+            physical_cores: phys_cores,
+            logical_cores: log_cores,
             drives: vec![drive_prof],
             rpc_port: c.rpc_server_port,
             engine_port: c.local_inference_port,

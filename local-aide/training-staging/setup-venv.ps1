@@ -43,8 +43,16 @@ function Resolve-BasePython {
     }
     $pyMgrDir = Join-Path $env:LOCALAPPDATA "Python"
     if (Test-Path -LiteralPath $pyMgrDir) {
-        foreach ($core in (Get-ChildItem -LiteralPath $pyMgrDir -Directory -Filter 'pythoncore-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
-            [void]$candidates.Add((Join-Path $core.FullName "python.exe"))
+        $cores = @(Get-ChildItem -LiteralPath $pyMgrDir -Directory -Filter 'pythoncore-*' -ErrorAction SilentlyContinue)
+        # Prefer Python 3.12 > 3.11 > 3.10 for cp312 PyTorch/CUDA/Unsloth wheel compatibility (avoid 3.14).
+        foreach ($pref in @('pythoncore-3.12*', 'pythoncore-3.11*', 'pythoncore-3.10*')) {
+            foreach ($core in ($cores | Where-Object { $_.Name -like $pref } | Sort-Object Name -Descending)) {
+                [void]$candidates.Add((Join-Path $core.FullName "python.exe"))
+            }
+        }
+        foreach ($core in ($cores | Sort-Object Name -Descending)) {
+            $p = Join-Path $core.FullName "python.exe"
+            if (-not $candidates.Contains($p)) { [void]$candidates.Add($p) }
         }
         [void]$candidates.Add((Join-Path $pyMgrDir "bin\python.exe"))
     }

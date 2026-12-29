@@ -1040,6 +1040,7 @@ impl ClusterRouterBridge {
             };
             m.insert("messages".to_string(), msgs);
             m.insert("stream".to_string(), json!(want_stream));
+            m.insert("cache_prompt".to_string(), json!(true));
             m.insert("id_slot".to_string(), json!(slot_id));
             if let Some(opts) = body.get("options").and_then(Value::as_object) {
                 if let Some(v) = opts.get("temperature").and_then(Value::as_f64) {

@@ -132,6 +132,14 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ApplyViewState(cfg);
             UpdateTradeoffBanners(cfg);
         }
+        else if (!isAdvanced)
+        {
+            if (AdvancedTransportSection != null) AdvancedTransportSection.Visibility = Visibility.Collapsed;
+            if (AdvancedHardwareCard != null) AdvancedHardwareCard.Visibility = Visibility.Collapsed;
+            if (AdvancedAutoEngineSection != null) AdvancedAutoEngineSection.Visibility = Visibility.Collapsed;
+            if (AdvancedStorageLeaseSection != null) AdvancedStorageLeaseSection.Visibility = Visibility.Collapsed;
+            if (AdvancedRooflineCard != null) AdvancedRooflineCard.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void SubscribeLiveEvents()
@@ -603,7 +611,6 @@ public partial class NetworkClusterSettingsPanel : UserControl
     public void StopTimers()
     {
         _pinTimer.Stop();
-        UnsubscribeLiveEvents();
     }
 
     public void TriggerReconnectLastHost()
@@ -701,7 +708,9 @@ public partial class NetworkClusterSettingsPanel : UserControl
             }
         };
 
-        var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: true);
+        var (saved, changed) = _configStore.SaveConfig(
+            cur with { NetworkLinkMode = mode.ToNetworkLinkMode(), Cluster = nextCluster },
+            projectCompatFiles: true);
         if (_daemonService != null)
         {
             var cfgToPush = changed ? saved : cur;

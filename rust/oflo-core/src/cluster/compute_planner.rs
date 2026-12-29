@@ -278,13 +278,19 @@ impl ModelArchitectureSpec {
                 || low.contains("mixtral")
                 || low.contains("deepseek-v2")
                 || low.contains("deepseek-v3")
+                || low.contains("deepseek-v4")
                 || low.contains("deepseek-r1")
                 || low.contains("gpt-oss")
                 || low.contains("llama4")
                 || low.contains("llama-4"))
         {
-            num_experts = 64;
-            active_experts = 8;
+            if low.contains("deepseek-v4") {
+                num_experts = 384;
+                active_experts = 6;
+            } else {
+                num_experts = 64;
+                active_experts = 8;
+            }
         }
 
         let (quant_bits, quant_explicit): (f64, bool) = if low.contains("iq4_xs") || low.contains("iq4xs") {
@@ -305,6 +311,10 @@ impl ModelArchitectureSpec {
             (2.1, true)
         } else if low.contains("q2_k") || low.contains("iq2") {
             (2.6, true)
+        } else if low.contains("iq1_s") || low.contains("iq1s") {
+            (1.56, true)
+        } else if low.contains("iq1_m") || low.contains("iq1m") || low.contains("iq1") {
+            (1.75, true)
         } else if low.contains("q5_k") || low.contains("q5km") || low.contains("q5_0") {
             (5.5, true)
         } else if low.contains("q6_k") || low.contains("q6k") {
@@ -322,15 +332,21 @@ impl ModelArchitectureSpec {
         let parsed_params_from_tag = param_count_b > 0.0;
         if !parsed_params_from_tag {
             if size_bytes > 0 {
-                let bytes_per_param = ((quant_bits / 8.0) * 1.08).max(0.35);
+                let bytes_per_param = ((quant_bits / 8.0) * 1.08).max(0.20);
                 param_count_b = ((size_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / bytes_per_param)
-                    .clamp(0.5, 400.0);
+                    .clamp(0.5, 800.0);
             } else {
                 param_count_b = 7.0;
             }
         }
         if active_param_count_b <= 0.0 {
-            active_param_count_b = param_count_b;
+            if num_experts > 1 {
+                let active_frac = ((active_experts.max(1) as f64 / num_experts.max(2) as f64) + 0.04)
+                    .clamp(0.03, 0.35);
+                active_param_count_b = (param_count_b * active_frac).clamp(1.0, param_count_b);
+            } else {
+                active_param_count_b = param_count_b;
+            }
         }
         if num_experts > 1 && param_count_b < 20.0 {
             num_experts = 64;
@@ -2821,6 +2837,21 @@ pub struct InferencePoolOptions {
     pub kv_cache_type: Option<String>,
     /// Optional parsed GGUF header driving zero-allowlist Strata placement and recurrent-SSM guards.
     pub gguf_header: Option<crate::models::GgufHeaderInfo>,
+    /// Optional local GGUF shard paths so `plan_inference_pool_with_options` can read exact cached
+    /// multi-shard tensor byte geometry (Engram/PLE/MoE/non-expert breakdown) instead of a minimal header.
+    pub model_gguf_paths: Vec<String>,
+    /// User slot allocation mode (Auto vs Manual) propagated to `StrataSolvePolicy`.
+    pub slot_mode: crate::models::SlotAllocationMode,
+    /// User context window mode (Auto vs Manual) propagated to `StrataSolvePolicy`.
+    pub context_mode: crate::models::ContextWindowMode,
+    /// Explicit manual context tokens when `context_mode == Manual`.
+    pub manual_context_tokens: Option<i32>,
+    /// Strata 3-tier execution policy (`Auto` vs `Off`).
+    pub strata_mode: crate::strata::StrataMode,
+    /// Active cluster transport mode governing peer filtering in `solve_topology_plan`.
+    pub transport_mode: crate::cluster::models::ClusterTransportMode,
+    /// Optional local engine directory so `solve_topology_plan` probes the actual staged `llama-server.exe`.
+    pub engine_dir: Option<std::path::PathBuf>,
 }
 
 /// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
@@ -3082,35 +3113,52 @@ pub fn plan_inference_pool_with_options(
 
     let strata_plan = {
         let bytes_u64 = model_gguf_mb.saturating_mul(1024 * 1024);
-        let geom = if let Some(ref hdr) = opts.gguf_header {
-            crate::strata::from_gguf_header_and_bytes(model_tag, model_digest, hdr, Some(bytes_u64))
+        let geom = if !opts.model_gguf_paths.is_empty() {
+            crate::strata::from_gguf_paths(model_tag, model_digest, &opts.model_gguf_paths)
         } else {
-            let total_bytes = bytes_u64.max(1024 * 1024 * 1024);
-            let (moe_layers, exp_cnt, exp_used, routed_b, dense_layers, dense_ffn_b, attn_b) =
-                if opts.is_moe {
-                    let r = (total_bytes * 85) / 100;
-                    (total_layers, 128, 8, r, 0, 0, total_bytes.saturating_sub(r))
-                } else {
-                    let f = (total_bytes * 66) / 100;
-                    (0, 0, 0, 0, total_layers, f, total_bytes.saturating_sub(f))
-                };
-            crate::strata::StrataModelGeometry {
-                model_id: model_tag.to_string(),
-                model_digest: model_digest.to_string(),
-                total_layers,
-                kv_layer_count: total_layers,
-                native_context_length: ctx_size.max(4096),
-                total_model_bytes: total_bytes,
-                moe_layer_count: moe_layers,
-                dense_ffn_layer_count: dense_layers,
-                expert_count: exp_cnt,
-                expert_used_count: exp_used,
-                routed_expert_bytes: routed_b,
-                dense_ffn_bytes: dense_ffn_b,
-                dense_attn_shared_bytes: attn_b,
-                ..Default::default()
+            None
+        }
+        .unwrap_or_else(|| {
+            if let Some(ref hdr) = opts.gguf_header {
+                crate::strata::from_gguf_header_and_bytes(
+                    model_tag,
+                    model_digest,
+                    hdr,
+                    Some(bytes_u64),
+                )
+            } else {
+                let total_bytes = bytes_u64.max(1024 * 1024 * 1024);
+                let (moe_layers, exp_cnt, exp_used, routed_b, dense_layers, dense_ffn_b, attn_b) =
+                    if opts.is_moe {
+                        let r = (total_bytes * 85) / 100;
+                        (total_layers, 128, 8, r, 0, 0, total_bytes.saturating_sub(r))
+                    } else {
+                        let f = (total_bytes * 66) / 100;
+                        (0, 0, 0, 0, total_layers, f, total_bytes.saturating_sub(f))
+                    };
+                crate::strata::StrataModelGeometry {
+                    model_id: model_tag.to_string(),
+                    model_digest: model_digest.to_string(),
+                    total_layers,
+                    kv_layer_count: total_layers,
+                    native_context_length: ctx_size.max(4096),
+                    total_model_bytes: total_bytes,
+                    moe_layer_count: moe_layers,
+                    dense_ffn_layer_count: dense_layers,
+                    expert_count: exp_cnt,
+                    expert_used_count: exp_used,
+                    routed_expert_bytes: routed_b,
+                    dense_ffn_bytes: dense_ffn_b,
+                    dense_attn_shared_bytes: attn_b,
+                    head_count: 32,
+                    head_count_kv: 8,
+                    head_dim_k: 128,
+                    head_dim_v: 128,
+                    embedding_length: 4096,
+                    ..Default::default()
+                }
             }
-        };
+        });
         let mut tnodes = Vec::with_capacity(1 + remote_workers.len());
         tnodes.push(crate::strata::TopologyNode::from_capability(
             primary_node,
@@ -3126,23 +3174,41 @@ pub fn plan_inference_pool_with_options(
         }
         let topo = crate::strata::ClusterTopology {
             cluster_epoch,
+            transport_mode: opts.transport_mode,
             nodes: tnodes,
             ..Default::default()
         };
         let sp = crate::strata::StrataSolvePolicy {
-            kv_cache_type: effective_kv.to_string(),
+            strata_mode: opts.strata_mode,
+            slot_mode: opts.slot_mode,
             manual_slots: primary_max_slots.clamp(1, 8) as i32,
+            kv_cache_type: effective_kv.to_string(),
+            context_mode: opts.context_mode,
+            manual_context_tokens: opts.manual_context_tokens,
             os_is_windows: cfg!(windows),
             ..Default::default()
         };
+        let caps = opts
+            .engine_dir
+            .as_deref()
+            .map(|ed| {
+                let exe = crate::strata::resolve_strata_or_standard_exe(ed);
+                crate::strata::probe_binary_caps(&exe)
+            })
+            .unwrap_or_default();
         Some(crate::strata::solve_topology_plan(
             &geom,
             &topo,
             &sp,
-            &crate::strata::StrataBinaryCaps::default(),
+            &caps,
             None,
         ))
     };
+
+    let effective_primary_slots = strata_plan
+        .as_ref()
+        .map(|sp| sp.slot_plan.resolved_count.max(1) as u32)
+        .unwrap_or_else(|| primary_max_slots.max(1));
 
     let eligible_workers: Vec<&ClusterNodeCapability> = remote_workers
         .iter()
@@ -3154,7 +3220,7 @@ pub fn plan_inference_pool_with_options(
     let primary_entry = RouterBackendEntry {
         node_id: primary_node.node_id.clone(),
         base_url: "http://127.0.0.1:11436".to_string(),
-        max_slots: primary_max_slots.max(1),
+        max_slots: effective_primary_slots,
         weight: primary_weight,
         auth_token: String::new(),
         link_class: primary_node.link_class,
@@ -3246,7 +3312,7 @@ pub fn plan_inference_pool_with_options(
             assignments: vec![PlannedInferenceNode {
                 node_id: primary_node.node_id.clone(),
                 role: InferenceRole::Primary,
-                max_slots: primary_max_slots.max(1),
+                max_slots: effective_primary_slots,
                 weight: primary_weight,
                 gpu_layers: 99,
                 work_unit: WorkUnitSpec::Standby,
@@ -3266,7 +3332,7 @@ pub fn plan_inference_pool_with_options(
     let mut assignments = vec![PlannedInferenceNode {
         node_id: primary_node.node_id.clone(),
         role: InferenceRole::Primary,
-        max_slots: primary_max_slots.max(1),
+        max_slots: effective_primary_slots,
         weight: primary_weight,
         gpu_layers: 99,
         work_unit: WorkUnitSpec::Standby,
@@ -3277,7 +3343,13 @@ pub fn plan_inference_pool_with_options(
     let mut draft_assignment: Option<DraftHelperAssignment> = None;
     let mut worker_activities: BTreeMap<String, NodeActivitySummary> = BTreeMap::new();
 
-    let want_pipeline_rpc = !fits_primary_solo || opts.force_pipeline_pool;
+    let strata_chose_solo_offload = strata_plan.as_ref().is_some_and(|sp| {
+        !matches!(sp.offload, crate::strata::StrataOffloadDirective::FullGpu)
+            && sp.rpc_endpoints.is_empty()
+            && sp.remote_layers == 0
+    });
+    let want_pipeline_rpc =
+        opts.force_pipeline_pool || (!fits_primary_solo && !strata_chose_solo_offload);
 
     if want_pipeline_rpc {
         // Pool ALL contributing RPC-ready workers (Ethernet, Wi-Fi, or any mix; wired prioritized first).
@@ -3707,7 +3779,7 @@ pub fn plan_inference_pool_with_options(
         });
         if let Some(sp_ts) = strata_split_override {
             for &frac in sp_ts {
-                tensor_split.push(((frac * 100.0).round() / 100.0).max(0.05));
+                tensor_split.push(((frac * 10_000.0).round() / 10_000.0).max(0.01));
             }
         } else {
             let total_usable: f64 = usable_list.iter().sum::<u64>().max(1) as f64;

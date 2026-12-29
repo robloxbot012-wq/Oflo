@@ -1003,8 +1003,8 @@ fn auto_kv_cache_and_manual_context_window_parity_and_never_emit_auto() {
         contribute_hardware: true,
         ..Default::default()
     };
-    let kv_mb = estimate_worker_kv_cache_mb(Some(&gguf_128k), "q8_0", 32_768, 2);
-    assert!(kv_mb > 2048);
+    let kv_mb = estimate_worker_kv_cache_mb(Some(&gguf_128k), "q8_0", 2, 32_768);
+    assert!(kv_mb > 2048 && kv_mb < 16_384, "unexpected kv_mb={kv_mb}");
     let fp_q8 = plan_inference_pool_with_options(
         1, "192.168.1.10", "tok", &primary, &[], "m:q4", "sha", 8000, kv_mb, 2, 32_768,
         &InferencePoolOptions { kv_cache_type: Some("q8_0".into()), ..Default::default() },

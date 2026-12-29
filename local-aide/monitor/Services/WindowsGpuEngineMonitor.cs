@@ -110,38 +110,45 @@ public static class WindowsGpuEngineMonitor
                     return _lastUtilPct;
                 }
 
-                IntPtr buffer = Marshal.AllocHGlobal((int)bufferSize);
-                try
+                // Retry once if new GPU engine instances spawn between size probe and read (PDH_MORE_DATA).
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, buffer);
-                    if (status != 0)
-                        return _lastUtilPct;
-
-                    int itemSize = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                    var samples = new List<(string InstanceName, double Value)>((int)itemCount);
-                    for (int i = 0; i < itemCount; i++)
+                    IntPtr buffer = Marshal.AllocHGlobal((int)bufferSize);
+                    try
                     {
-                        IntPtr ptr = IntPtr.Add(buffer, i * itemSize);
-                        var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM_W>(ptr);
-                        if (item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && item.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA)
+                        status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, buffer);
+                        if (status == PDH_MORE_DATA && attempt == 0 && bufferSize > 0)
                             continue;
-                        double val = item.FmtValue.DoubleValue;
-                        if (double.IsNaN(val) || double.IsInfinity(val) || val <= 0.01)
-                            continue;
-                        string name = item.SzName != IntPtr.Zero ? (Marshal.PtrToStringUni(item.SzName) ?? "") : "";
-                        if (!string.IsNullOrEmpty(name))
-                            samples.Add((name, val));
-                    }
+                        if (status != 0)
+                            return _lastUtilPct;
 
-                    int pct = AggregateEngineUtilizationPct(samples);
-                    _lastUtilPct = pct;
-                    _lastSampleUtc = now;
-                    return pct;
+                        int itemSize = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM_W>();
+                        var samples = new List<(string InstanceName, double Value)>((int)itemCount);
+                        for (int i = 0; i < itemCount; i++)
+                        {
+                            IntPtr ptr = IntPtr.Add(buffer, i * itemSize);
+                            var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM_W>(ptr);
+                            if (item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && item.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA)
+                                continue;
+                            double val = item.FmtValue.DoubleValue;
+                            if (double.IsNaN(val) || double.IsInfinity(val) || val <= 0.01)
+                                continue;
+                            string name = item.SzName != IntPtr.Zero ? (Marshal.PtrToStringUni(item.SzName) ?? "") : "";
+                            if (!string.IsNullOrEmpty(name))
+                                samples.Add((name, val));
+                        }
+
+                        int pct = AggregateEngineUtilizationPct(samples);
+                        _lastUtilPct = pct;
+                        _lastSampleUtc = now;
+                        return pct;
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                    }
                 }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
+                return _lastUtilPct;
             }
             catch
             {

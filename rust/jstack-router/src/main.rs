@@ -366,15 +366,32 @@ impl SlotScheduler {
             }
         }
         if lane == "interactive" {
-            if let Some(s0) = slots.iter().find(|s| !s.busy && s.id == 0) {
-                return Some(s0.id);
+            if let Some(cold0) = slots
+                .iter()
+                .find(|s| !s.busy && s.id == 0 && s.last_prefix_hash.is_none())
+            {
+                return Some(cold0.id);
             }
-        } else if let Some(best_nz) = slots
-            .iter()
-            .filter(|s| !s.busy && s.id != 0)
-            .min_by_key(|s| s.last_used_ms)
-        {
-            return Some(best_nz.id);
+            if let Some(cold_any) = slots
+                .iter()
+                .find(|s| !s.busy && s.last_prefix_hash.is_none())
+            {
+                return Some(cold_any.id);
+            }
+        } else {
+            if let Some(cold_nz) = slots
+                .iter()
+                .find(|s| !s.busy && s.id != 0 && s.last_prefix_hash.is_none())
+            {
+                return Some(cold_nz.id);
+            }
+            if let Some(best_nz) = slots
+                .iter()
+                .filter(|s| !s.busy && s.id != 0)
+                .min_by_key(|s| s.last_used_ms)
+            {
+                return Some(best_nz.id);
+            }
         }
         slots
             .iter()
@@ -998,6 +1015,38 @@ fn sample_vram_bytes(state: &AppState) -> u64 {
     bytes
 }
 
+fn extract_message_text_into(msg: &Value, dst: &mut String, max_chars: usize, current_chars: &mut usize) {
+    if *current_chars >= max_chars {
+        return;
+    }
+    if let Some(c) = msg.get("content").and_then(|c| c.as_str()) {
+        if !dst.is_empty() && !c.is_empty() {
+            dst.push('\n');
+        }
+        let rem = max_chars.saturating_sub(*current_chars);
+        for ch in c.chars().take(rem) {
+            dst.push(ch);
+            *current_chars += 1;
+        }
+    } else if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+        for part in arr {
+            if *current_chars >= max_chars {
+                break;
+            }
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                if !dst.is_empty() && !t.is_empty() {
+                    dst.push('\n');
+                }
+                let rem = max_chars.saturating_sub(*current_chars);
+                for ch in t.chars().take(rem) {
+                    dst.push(ch);
+                    *current_chars += 1;
+                }
+            }
+        }
+    }
+}
+
 fn compute_prefix_hash(headers: &HeaderMap, messages: Option<&[Value]>) -> Option<String> {
     if let Some(v) = headers.get("x-aide-prefix-hash").and_then(|h| h.to_str().ok()) {
         let trimmed = v.trim();
@@ -1009,27 +1058,23 @@ fn compute_prefix_hash(headers: &HeaderMap, messages: Option<&[Value]>) -> Optio
     if msgs.is_empty() {
         return None;
     }
-    // Hash ONLY stable system-prompt content (never dynamic user turns) so multi-turn chats
-    // with the same system prompt stick to the same warm KV slot, while ad-hoc prompts with
-    // no system message omit `id_slot` so llama-server's LCP similarity matcher picks the best slot.
-    let mut sys_combined = String::new();
+    // Hash stable system/developer prompt content (string or array parts) so multi-turn chats
+    // stick to their warm KV slot. For system-less chats (e.g. Quick Test / CLI), hash the
+    // invariant first message (`messages[0]`) so Turn 2+ reuses Turn 1's slot & KV cache.
+    let mut anchor = String::new();
+    let mut char_count = 0usize;
     for m in msgs {
-        if m.get("role").and_then(|r| r.as_str()) == Some("system") {
-            if let Some(c) = m.get("content").and_then(|c| c.as_str()) {
-                if !sys_combined.is_empty() {
-                    sys_combined.push('\n');
-                }
-                let rem = 8192usize.saturating_sub(sys_combined.len());
-                if rem == 0 {
-                    break;
-                }
-                sys_combined.extend(c.chars().take(rem));
-            }
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role == "system" || role == "developer" {
+            extract_message_text_into(m, &mut anchor, 8192, &mut char_count);
         }
     }
-    if sys_combined.len() >= 32 {
+    if anchor.trim().is_empty() && msgs.len() >= 2 {
+        extract_message_text_into(&msgs[0], &mut anchor, 2048, &mut char_count);
+    }
+    if !anchor.trim().is_empty() {
         let mut h = Sha256::new();
-        h.update(sys_combined.as_bytes());
+        h.update(anchor.as_bytes());
         let hex: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
         return Some(hex);
     }
@@ -1170,7 +1215,7 @@ fn build_llama_payload_from_ollama_opt(
     Value::Object(payload)
 }
 
-const UPSTREAM_RETRY_DELAYS_MS: [u64; 2] = [25, 150];
+const UPSTREAM_RETRY_DELAYS_MS: [u64; 3] = [0, 25, 150];
 
 fn build_upstream_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -1178,6 +1223,7 @@ fn build_upstream_client() -> reqwest::Client {
         .read_timeout(Duration::from_secs(90))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(32)
+        .http1_only()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .no_proxy()
@@ -1918,12 +1964,15 @@ async fn handle_internal_cluster_reconfiguring(
     let stats = state
         .multi_node_pool
         .set_reconfiguring(reconfiguring, hold_timeout_ms);
+    let (_, _, sched_slots) = state.scheduler.snapshot();
+    let bridge_active = sched_slots.iter().filter(|s| s.busy).count();
     json_response(
         StatusCode::OK,
         json!({
             "ok": true,
             "rpcReconfiguring": stats.rpc_reconfiguring,
-            "totalActiveSlots": stats.total_active_slots,
+            "totalActiveSlots": stats.total_active_slots.saturating_add(bridge_active),
+            "bridgeActiveSlots": bridge_active,
             "poolMode": stats.pool_mode
         }),
     )
@@ -2361,12 +2410,14 @@ fn forward_openai_pool_response(
                 }
             }
             let node_id = guard.node_id().to_string();
+            let slot_id_hdr = guard.slot_id().to_string();
             drop(guard);
 
             let mut builder = Response::builder()
                 .status(status_code)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header("X-Aide-Cache", "MISS");
+                .header("X-Aide-Cache", "MISS")
+                .header("X-Aide-Slot", slot_id_hdr);
             if let Ok(hv) = HeaderValue::from_str(&node_id) {
                 builder = builder.header("X-Oflo-Backend-Node", hv);
             }
@@ -2398,10 +2449,13 @@ fn forward_openai_pool_response(
                 .unwrap_or("text/event-stream; charset=utf-8")
                 .to_string();
             let node_id = guard.node_id().to_string();
+            let slot_id_hdr = guard.slot_id().to_string();
             let mut builder = Response::builder()
                 .status(status_code)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header("X-Aide-Cache", "MISS");
+                .header("X-Aide-Cache", "MISS")
+                .header("X-Aide-Slot", slot_id_hdr)
+                .header("X-Accel-Buffering", "no");
             if let Ok(hv) = HeaderValue::from_str(&node_id) {
                 builder = builder.header("X-Oflo-Backend-Node", hv);
             }

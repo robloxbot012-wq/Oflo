@@ -3001,9 +3001,9 @@ impl WorkerAgent {
                 return false;
             }
         };
+        sg.attach_child(child);
         {
             let mut h = self.handles.lock().await;
-            h.rpc_child = Some(child);
             h.slot_guard = Some(sg);
             h.draft_retry.reset();
         }
@@ -3328,7 +3328,26 @@ impl WorkerAgent {
             }
         }
 
-        if current == directive.work_unit {
+        let same_rpc_endpoint = matches!(
+            (&current, &directive.work_unit),
+            (
+                WorkUnitSpec::RpcBackbone {
+                    rpc_guard_port: gp1,
+                    rpc_backend_port: bp1,
+                    ..
+                },
+                WorkUnitSpec::RpcBackbone {
+                    rpc_guard_port: gp2,
+                    rpc_backend_port: bp2,
+                    ..
+                }
+            ) if gp1 == gp2 && bp1 == bp2
+        );
+        if current == directive.work_unit || same_rpc_endpoint {
+            if same_rpc_endpoint && current != directive.work_unit {
+                *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) =
+                    directive.work_unit.clone();
+            }
             let guards_healthy = self.renew_active_guards(ttl).await;
             let needs_guard_restart = !guards_healthy
                 && matches!(
@@ -3338,14 +3357,18 @@ impl WorkerAgent {
                         | WorkUnitSpec::DraftHelper { .. }
                 );
             if !needs_guard_restart {
-                self.clear_transient_reconnect_error(&current);
-                if matches!(current, WorkUnitSpec::Standby) {
+                self.clear_transient_reconnect_error(&directive.work_unit);
+                if matches!(directive.work_unit, WorkUnitSpec::Standby) {
                     let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
                     let cur_err = self
                         .worker_error
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
+                    let cur_domain = *self
+                        .worker_error_domain
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let has_bundle = self
                         .synced_bundle_version
                         .lock()
@@ -3366,6 +3389,8 @@ impl WorkerAgent {
                     ) || (cur_phase == WorkerPhase::SyncingScripts
                         && (has_bundle || has_engine_bundle))
                         || (cur_phase == WorkerPhase::Ready && is_calm_wait_msg)
+                        || (cur_phase == WorkerPhase::Error
+                            && cur_domain == Some(WorkerErrorDomain::Training))
                     {
                         self.set_phase(WorkerPhase::Ready, None);
                     }
@@ -3586,12 +3611,15 @@ impl WorkerAgent {
         };
         let rpc_cache_dir = self.workspace_root.join("rpc-cache");
         let _ = fs::create_dir_all(&rpc_cache_dir);
+        let (phys_cores, _) = crate::cluster::profiler::probe_local_cpu_core_counts();
         let mut rpc_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
             rpc_backend_port.to_string(),
             "--cache".to_string(),
+            "-t".to_string(),
+            phys_cores.clamp(4, 16).to_string(),
         ];
         // Explicitly bind CUDA0 (or configured GPU index) when a local CUDA GPU is present so
         // rpc-server.exe never silently falls back to CPU execution.
@@ -3657,7 +3685,7 @@ impl WorkerAgent {
                 return false;
             }
             if tokio::time::timeout(
-                Duration::from_millis(200),
+                Duration::from_millis(80),
                 tokio::net::TcpStream::connect(backend_addr),
             )
             .await
@@ -3666,7 +3694,7 @@ impl WorkerAgent {
                 tcp_ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         if !tcp_ready {
             child.terminate_now();
@@ -3681,23 +3709,34 @@ impl WorkerAgent {
             return false;
         }
 
-        // Allow ALL known multi-NIC coordinator IPs (Ethernet + Wi-Fi) so dual-homed RPC traffic succeeds.
-        let mut allowed_coord_ips = vec![lan_policy::normalize_ip(coord_ip)];
+        // Allow ALL compatible multi-NIC coordinator IPs (filtered against bind_link_class so
+        // dual-homed 169.254/16 + Wi-Fi never triggers PermissionDenied crash-relaunch churn).
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rpc_guard_port);
+        let active_ep = self.endpoint_pool.current();
+        let bind_link_class = Self::resolve_active_link_class_for_endpoint(cfg, &active_ep);
+        let mut allowed_coord_ips: Vec<IpAddr> = Vec::new();
+        let norm_primary = lan_policy::normalize_ip(coord_ip);
+        if lan_policy::is_trusted_cluster_lan_ip(norm_primary, bind_link_class) {
+            allowed_coord_ips.push(norm_primary);
+        }
         for ep in self.endpoint_pool.all_endpoints() {
             if let Some(ip) = parse_endpoint_ip(&ep) {
                 let norm = lan_policy::normalize_ip(ip);
-                if !allowed_coord_ips.contains(&norm) {
+                if lan_policy::is_trusted_cluster_lan_ip(norm, bind_link_class)
+                    && !allowed_coord_ips.contains(&norm)
+                {
                     allowed_coord_ips.push(norm);
                 }
             }
         }
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rpc_guard_port);
-        let active_ep = self.endpoint_pool.current();
-        let bind_link_class = Self::resolve_active_link_class_for_endpoint(cfg, &active_ep);
+        if allowed_coord_ips.is_empty() {
+            allowed_coord_ips.push(norm_primary);
+        }
+        let effective_primary_coord = allowed_coord_ips[0];
         let rg = match start_rpc_guard(RpcGuardConfig {
             listen_addr: bind_addr,
             backend_addr,
-            coordinator_ip: coord_ip,
+            coordinator_ip: effective_primary_coord,
             coordinator_ips: allowed_coord_ips,
             bind_link_class,
             lease_ttl: ttl,
@@ -3972,10 +4011,14 @@ impl WorkerAgent {
             .and_then(|p| p.parent());
         let resolved_native_py = resolve_native_python_exe(inferred_repo_root);
         if runtime_mode == ContainerRuntimeMode::Native && resolved_native_py.is_none() {
-            self.handles.lock().await.container_retry.record_failure(Instant::now());
+            let scripts_dir = cfg
+                .bundle_source_dir
+                .clone()
+                .unwrap_or_else(|| self.workspace_root.join("training-scripts"));
+            self.maybe_spawn_venv_bootstrap(&scripts_dir).await;
             self.set_phase_with_domain(
-                WorkerPhase::Error,
-                Some("Python training environment not found (run setup-venv.ps1 to install CUDA .venv)".to_string()),
+                WorkerPhase::ProvisioningVenv,
+                Some("Auto-provisioning Python CUDA .venv (setup-venv.ps1)...".to_string()),
                 Some(WorkerErrorDomain::Training),
             );
             return false;
@@ -4348,6 +4391,7 @@ impl WorkerAgent {
         }
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
             let hp = PathBuf::from(home);
+            setup_candidates.push(hp.join("oflo").join("training").join("setup-venv.ps1"));
             setup_candidates.push(hp.join("local-aide").join("training-staging").join("setup-venv.ps1"));
             setup_candidates.push(hp.join("Offload").join("local-aide").join("training-staging").join("setup-venv.ps1"));
         }
@@ -5225,20 +5269,17 @@ impl WorkerAgent {
                                     }
                                 }
                             }
-                            let is_training_wu = matches!(
+                            let has_active_wu = !matches!(
                                 &*self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
-                                WorkUnitSpec::ContainerTrainWorker { .. }
-                                    | WorkUnitSpec::TrainShard { .. }
-                                    | WorkUnitSpec::TrainPipelineStage { .. }
-                                    | WorkUnitSpec::TrainEvalOffload { .. }
+                                WorkUnitSpec::Standby
                             );
                             let lease_ttl_sec = self
                                 .config
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .lease_ttl_sec
-                                .max(5);
-                            if is_training_wu
+                                .max(12);
+                            if has_active_wu
                                 && last_ok_heartbeat.elapsed() >= Duration::from_secs(lease_ttl_sec)
                             {
                                 self.stop_active_workload().await;
@@ -5251,6 +5292,7 @@ impl WorkerAgent {
                     match self.send_heartbeat_once().await {
                         Ok(_) => {
                             last_ok_heartbeat = Instant::now();
+                            ticker.reset();
                         }
                         Err(e) => {
                             if e != "contribute_hardware_disabled" {
@@ -5269,7 +5311,6 @@ impl WorkerAgent {
                             }
                         }
                     }
-                    ticker.reset();
                 }
             }
         }

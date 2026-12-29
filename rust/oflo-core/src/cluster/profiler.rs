@@ -40,20 +40,44 @@ pub fn query_nvidia_smi() -> GpuInfo {
         return GpuInfo::default();
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = text.lines().find(|l| !l.trim().is_empty()) else {
-        return GpuInfo::default();
-    };
-    let parts: Vec<&str> = line.split(',').collect();
-    if parts.len() < 5 {
+    let mut name = String::new();
+    let mut total_mb = 0i32;
+    let mut used_mb = 0i32;
+    let mut max_util = 0i32;
+    let mut max_temp = 0.0f64;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        if name.is_empty() {
+            name = parts[0].trim().to_string();
+        }
+        let u = parts[1].trim().parse::<f64>().unwrap_or(0.0).round() as i32;
+        let used = parts[2].trim().parse::<f64>().unwrap_or(0.0).round() as i32;
+        let tot = parts[3].trim().parse::<f64>().unwrap_or(0.0).round() as i32;
+        let temp = (parts[4].trim().parse::<f64>().unwrap_or(0.0) * 10.0).round() / 10.0;
+        total_mb = total_mb.saturating_add(tot);
+        used_mb = used_mb.saturating_add(used);
+        max_util = max_util.max(u);
+        max_temp = max_temp.max(temp);
+        count += 1;
+    }
+    if count == 0 {
         return GpuInfo::default();
     }
     GpuInfo {
         available: true,
-        name: parts[0].trim().to_string(),
-        utilization_pct: parts[1].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
-        vram_used_mb: parts[2].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
-        vram_total_mb: parts[3].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
-        temp_c: (parts[4].trim().parse::<f64>().unwrap_or(0.0) * 10.0).round() / 10.0,
+        name,
+        utilization_pct: max_util,
+        vram_used_mb: used_mb,
+        vram_total_mb: total_mb,
+        temp_c: max_temp,
     }
 }
 
@@ -61,7 +85,7 @@ pub fn query_nvidia_smi() -> GpuInfo {
 pub fn query_all_nvidia_gpus() -> Vec<GpuDeviceSpec> {
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=index,name,memory.total,memory.free,pcie.link.gen.current,pcie.link.width.current",
+        "--query-gpu=index,name,memory.total,memory.free,pcie.link.gen.max,pcie.link.width.max",
         "--format=csv,noheader,nounits",
     ]);
     #[cfg(windows)]
@@ -133,6 +157,80 @@ pub fn probe_local_gpu_total_vram_mb() -> i64 {
     } else {
         0
     }
+}
+
+/// Probes real `(physical_cores, logical_cores)` on the local host (cached once per process).
+/// Fixes SMT-OFF CPUs (e.g. 9800X3D 8C/8T) where `logical_cores / 2` erroneously halved core count.
+pub fn probe_local_cpu_core_counts() -> (u32, u32) {
+    static CORES: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(8)
+            .max(1);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{
+                GetLogicalProcessorInformationEx, RelationProcessorCore,
+                SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+            };
+            let mut len: u32 = 0;
+            unsafe {
+                let _ = GetLogicalProcessorInformationEx(
+                    RelationProcessorCore,
+                    std::ptr::null_mut(),
+                    &mut len,
+                );
+            }
+            if len > 0 {
+                let mut buf = vec![0u8; len as usize];
+                let ok = unsafe {
+                    GetLogicalProcessorInformationEx(
+                        RelationProcessorCore,
+                        buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                        &mut len,
+                    )
+                };
+                if ok != 0 {
+                    let mut offset = 0usize;
+                    let mut physical = 0u32;
+                    let mut max_eff = 0u8;
+                    let mut eff_counts: std::collections::BTreeMap<u8, u32> =
+                        std::collections::BTreeMap::new();
+                    while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+                        <= len as usize
+                    {
+                        let info = unsafe {
+                            &*(buf.as_ptr().add(offset)
+                                as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+                        };
+                        if info.Size == 0 {
+                            break;
+                        }
+                        if info.Relationship == RelationProcessorCore {
+                            physical = physical.saturating_add(1);
+                            let eff = unsafe { info.Anonymous.Processor.EfficiencyClass };
+                            max_eff = max_eff.max(eff);
+                            *eff_counts.entry(eff).or_insert(0) += 1;
+                        }
+                        offset = offset.saturating_add(info.Size as usize);
+                    }
+                    if physical > 0 {
+                        // On hybrid Intel CPUs (multiple EfficiencyClass levels), prefer P-cores
+                        // when >=4 P-cores exist so CPU MoE decode avoids E-core stragglers.
+                        let p_cores = if eff_counts.len() > 1 {
+                            eff_counts.get(&max_eff).copied().unwrap_or(physical)
+                        } else {
+                            physical
+                        };
+                        let chosen = if p_cores >= 4 { p_cores } else { physical };
+                        return (chosen.min(logical), logical);
+                    }
+                }
+            }
+        }
+        ((logical / 2).max(4).min(logical), logical)
+    })
 }
 
 /// Probes `(total_ram_mb, free_ram_mb)` from OS memory counters.
@@ -1010,7 +1108,9 @@ pub fn sample_windows_pdh_gpu_engine_util_pct() -> Option<f64> {
             let relevant = name.contains("engtype_3d")
                 || name.contains("engtype_compute")
                 || name.contains("engtype_cuda")
-                || name.contains("engtype_copy");
+                || name.contains("engtype_copy")
+                || name.contains("engtype_highpriority")
+                || name.contains("engtype_graphics");
             if !relevant {
                 continue;
             }
@@ -1061,11 +1161,9 @@ fn probe_live_gpus_telemetry_uncached() -> (Vec<GpuDeviceSpec>, u64, u64, f64, S
                 if cols.len() >= 5 {
                     let idx = cols[0].parse::<u32>().unwrap_or(fallback_idx as u32);
                     let gname = cols[1].to_string();
-                    if let (Ok(u), Ok(t), Ok(f)) = (
-                        cols[2].parse::<f64>(),
-                        cols[3].parse::<u64>(),
-                        cols[4].parse::<u64>(),
-                    ) {
+                    // Tolerate `[N/A]` or `[Not Supported]` utilization.gpu without dropping the GPU row.
+                    if let (Ok(t), Ok(f)) = (cols[3].parse::<u64>(), cols[4].parse::<u64>()) {
+                        let u = cols[2].parse::<f64>().unwrap_or(0.0);
                         let max_mem_clock_mhz = cols
                             .get(5)
                             .and_then(|s| s.parse::<f64>().ok())

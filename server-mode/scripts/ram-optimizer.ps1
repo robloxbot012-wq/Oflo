@@ -574,12 +574,17 @@ if ($CloseRunningBloat) {
         }
     }
     if ([bool]$plan['standbyPurge']) {
-        $standbyPurged = Invoke-StandbyListPurge -DryRunMode:$simOnly
-        if ($standbyPurged) {
-            Write-RamLog 'Purged standby memory list (Aggressive mode).'
-            $changes++
-        } elseif ($simOnly) {
-            Write-RamLog '[DryRun] Would attempt best-effort standby memory list reclaim (Aggressive mode).'
+        $activeInference = @(Get-Process -Name 'llama-server', 'oflo-verifyd' -ErrorAction SilentlyContinue)
+        if ($activeInference.Count -gt 0) {
+            Write-RamLog 'Skipping standby list purge while llama-server/oflo-verifyd is active to protect warmed mmap GGUF pages.'
+        } else {
+            $standbyPurged = Invoke-StandbyListPurge -DryRunMode:$simOnly
+            if ($standbyPurged) {
+                Write-RamLog 'Purged standby memory list (Aggressive mode).'
+                $changes++
+            } elseif ($simOnly) {
+                Write-RamLog '[DryRun] Would attempt best-effort standby memory list reclaim (Aggressive mode).'
+            }
         }
     }
 

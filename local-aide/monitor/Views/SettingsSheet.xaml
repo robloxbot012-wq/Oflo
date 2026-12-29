@@ -85,8 +85,7 @@
                                       Margin="0,0,16,0"
                                       VerticalAlignment="Center"
                                       ToolTip="Reveal technical overrides for KV cache, slot allocation, transport policy, storage leases, and environment paths"
-                                      Checked="AdvancedModeToggle_Changed"
-                                      Unchecked="AdvancedModeToggle_Changed"/>
+                                      Click="AdvancedModeToggle_Click"/>
                             <Button Content="Cancel"
                                     Style="{DynamicResource AppleSecondaryButton}"
                                     Margin="0,0,8,0"
@@ -242,7 +241,7 @@
                                             <DockPanel Margin="0,0,0,10">
                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionBadgeText"
-                                                               Text="v6.0.0-test.2"
+                                                               Text="v6.0.0-test.3"
                                                                Style="{DynamicResource TypeMonoCaption}"
                                                                Foreground="{DynamicResource TextSecondary}"
                                                                VerticalAlignment="Center"

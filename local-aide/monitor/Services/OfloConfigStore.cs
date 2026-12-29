@@ -691,9 +691,9 @@ public sealed class OfloConfigStore
         {
             using var _xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
             var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
-            var prev = prevRaw != null ? Sanitize(prevRaw) : null;
+            var prev = prevRaw != null ? Sanitize(prevRaw, null) : null;
 
-            var candidate = Sanitize(PreserveLastKnownLanHost(config, prev));
+            var candidate = Sanitize(PreserveLastKnownLanHost(config, prev), prev);
             changed = prev == null || OfloConfigCanonicalizer.HasSemanticChanges(prev, candidate);
 
             if (!changed && prev != null)
@@ -857,6 +857,8 @@ public sealed class OfloConfigStore
                 ContributeHostHardware = localCluster.ContributeHostHardware,
                 TransportMode = localCluster.TransportMode,
                 NetworkLinkMode = localCluster.NetworkLinkMode,
+                PreferredNicName = localCluster.PreferredNicName,
+                FastestDrivePolicy = localCluster.FastestDrivePolicy,
                 ModelCacheCapGb = localCluster.ModelCacheCapGb,
                 ManualPeerIps = localCluster.ManualPeerIps,
                 PeerOverrides = localCluster.PeerOverrides,
@@ -1241,13 +1243,18 @@ public sealed class OfloConfigStore
         return next with { LastKnownLanHost = lastKnown };
     }
 
-    private static OfloConfig Sanitize(OfloConfig cfg)
+    private static OfloConfig Sanitize(OfloConfig cfg, OfloConfig? prev = null)
     {
         int clampedManual = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
         int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
         var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
         ClusterTransportMode effectiveTransportMode = rawClusterEarly.TransportMode;
-        if (effectiveTransportMode == ClusterTransportMode.Auto && cfg.NetworkLinkMode != ClusterNetworkLinkMode.Lan)
+        bool explicitTransportChanged = prev?.Cluster != null
+            && prev.Cluster.TransportMode != rawClusterEarly.TransportMode
+            && cfg.NetworkLinkMode == prev.NetworkLinkMode;
+        if (!explicitTransportChanged
+            && effectiveTransportMode == ClusterTransportMode.Auto
+            && cfg.NetworkLinkMode != ClusterNetworkLinkMode.Lan)
         {
             effectiveTransportMode = cfg.NetworkLinkMode.ToTransportMode(ClusterTransportMode.Auto);
         }
@@ -1266,9 +1273,11 @@ public sealed class OfloConfigStore
         var cleanLastKnown = cfg.LastKnownLanHost ?? cleanHost;
         if (cleanLastKnown != null)
         {
-            bool validLast = allowDirectLinkLocalForLanHost
-                ? LanAddressPolicy.TryValidateClusterLanIp(cleanLastKnown.Ip, allowEthernetDirectLinkLocal: true, out _, out _)
-                : LanAddressPolicy.TryValidateManualLanIp(cleanLastKnown.Ip, out _, out _);
+            bool validLast = LanAddressPolicy.TryValidateClusterLanIp(
+                cleanLastKnown.Ip,
+                allowEthernetDirectLinkLocal: true,
+                out _,
+                out _);
             if (!validLast) cleanLastKnown = null;
         }
         var training = cfg.Training ?? TrainingSelectionConfig.Default;
@@ -1556,7 +1565,11 @@ public sealed class OfloConfigStore
                             {
                                 "loraPath", "tensorOverrides", "strataTensorOverrides",
                                 "allCpuMoe", "nCpuMoe", "nCpuFfn",
-                                "moeCacheMiB", "perDeviceMoeCacheMiB", "moeCachePerDeviceMiB"
+                                "moeCacheMiB", "perDeviceMoeCacheMiB", "moeCachePerDeviceMiB",
+                                "moeCacheCpuShare", "moeCacheDirectIo",
+                                "strataMode", "strataTier", "strataOffloadMode",
+                                "loadMode", "lazyMode", "rpcEndpoints", "tensorSplit",
+                                "mainGpu", "nGpuLayers", "ctxSize", "kvUnified", "cacheRamMiB"
                             })
                             {
                                 obj.Remove(staleKey);

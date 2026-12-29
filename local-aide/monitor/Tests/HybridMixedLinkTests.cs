@@ -640,28 +640,28 @@ public sealed class HybridMixedLinkTests
         string repoRoot = FindRepoRoot();
 
         string pkgJson = File.ReadAllText(IOPath.Combine(repoRoot, "package.json"));
-        Assert.Contains("\"version\": \"6.0.0-test.2\"", pkgJson);
+        Assert.Contains("\"version\": \"6.0.0-test.3\"", pkgJson);
 
         string ofloCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Oflo.csproj"));
-        Assert.Contains("<Version>6.0.0-test.2</Version>", ofloCsproj);
-        Assert.Contains("<InformationalVersion>6.0.0-test.2</InformationalVersion>", ofloCsproj);
+        Assert.Contains("<Version>6.0.0-test.3</Version>", ofloCsproj);
+        Assert.Contains("<InformationalVersion>6.0.0-test.3</InformationalVersion>", ofloCsproj);
 
         string mainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml"));
-        Assert.Contains("v6.0.0-test.2", mainXaml);
+        Assert.Contains("v6.0.0-test.3", mainXaml);
 
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
-        Assert.Contains("v6.0.0-test.2", settingsXaml);
+        Assert.Contains("v6.0.0-test.3", settingsXaml);
 
         string nodeCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "OfloNode.csproj"));
-        Assert.Contains("<Version>6.0.0-test.2</Version>", nodeCsproj);
-        Assert.Contains("<InformationalVersion>6.0.0-test.2</InformationalVersion>", nodeCsproj);
+        Assert.Contains("<Version>6.0.0-test.3</Version>", nodeCsproj);
+        Assert.Contains("<InformationalVersion>6.0.0-test.3</InformationalVersion>", nodeCsproj);
 
         string nodeAppCs = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "App.xaml.cs"));
-        Assert.Contains("\"6.0.0-test.2\"", nodeAppCs);
+        Assert.Contains("\"6.0.0-test.3\"", nodeAppCs);
 
         string nodeMainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "NodeMainWindow.xaml"));
-        Assert.Contains("[v6.0.0-test.2]", nodeMainXaml);
-        Assert.Contains("OfloNode v6.0.0-test.2", nodeMainXaml);
+        Assert.Contains("[v6.0.0-test.3]", nodeMainXaml);
+        Assert.Contains("OfloNode v6.0.0-test.3", nodeMainXaml);
 
         // Rust lease.rs parity: legacy <= 12s Wi-Fi TTL requests auto-upgrade to 25s
         Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));

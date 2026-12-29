@@ -172,6 +172,10 @@ if ($Apply) {
             @{ Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; Set = '48e6b7a6-50f5-4782-a5d4-53f8827e2261'; Val = '0'; Label = 'USB Selective Suspend' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMINCORES';    Val = '100';                              Label = 'CPU Core Parking Min Cores' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMAXCORES';    Val = '100';                              Label = 'CPU Core Parking Max Cores' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = '0cc5b647-c1df-4637-891a-dec35c318584'; Val = '100';       Label = 'CPU P-Core Parking Min Cores' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'ea062031-0e34-4ff1-9b6d-eb1059334028'; Val = '100';       Label = 'CPU P-Core Parking Max Cores' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = '36687f9e-e3a5-4dbf-b1dc-15eb381c50ef'; Val = '0';         Label = 'CPU Energy Performance Preference (0=Max Perf)' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = '93b8b6dc-0698-4d1c-9ee4-0644e900c85d'; Val = '2';         Label = 'Heterogeneous Scheduling Policy (Prefer P-Cores)' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PERFBOOSTMODE'; Val = '2';                                Label = 'CPU Perf Boost Mode' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMIN'; Val = [string]$cfg['cpuMinStateAcPct']; Label = 'CPU Min Processor State' },
             @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMAX'; Val = '100';                            Label = 'CPU Max Processor State' }

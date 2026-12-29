@@ -310,6 +310,12 @@ public partial class HarnessesSettingsPanel : UserControl
         ConnectAllBtn.IsEnabled = !busy;
     }
 
+    public void SetAdvancedMode(bool isAdvanced)
+    {
+        if (!isAdvanced && TestEndpointResultText != null)
+            TestEndpointResultText.Visibility = Visibility.Collapsed;
+    }
+
     private void SetStatus(string text, bool isError)
     {
         StatusText.Text = text;

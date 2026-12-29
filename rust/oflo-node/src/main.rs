@@ -1033,6 +1033,8 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                                 consecutive_restarts = 0;
                             }
                             consecutive_restarts = consecutive_restarts.saturating_add(1);
+                            sup_loop.clear_worker_control();
+                            current_agent.stop_active_workload().await;
                             sup_loop.set_local_worker_snapshot(
                                 WorkerPhase::Error,
                                 Some(reason.clone()),
@@ -1126,13 +1128,17 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                     .filter(|s| !s.is_empty())
             });
         if let Some(ip) = coord_ip {
-            // Read paired_host_token (never clobbering local host_auth_token!).
+            // Read paired_host_token (never send this node's own local host_auth_token!).
             let token = pairing
                 .get_paired_host_token()
-                .or_else(|| pairing.get_expected_host_token())
+                .filter(|t| !t.trim().is_empty())
                 .unwrap_or_default();
-            if let Some(wc) = spawn_arc(format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"), token) {
-                sup.attach_worker_control(wc);
+            if !token.is_empty() {
+                if let Some(wc) =
+                    spawn_arc(format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"), token)
+                {
+                    sup.attach_worker_control(wc);
+                }
             }
         }
     }

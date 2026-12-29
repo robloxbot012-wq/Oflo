@@ -647,6 +647,10 @@ impl ClusterLeaseRegistry {
                         WorkUnitSpec::TrainShard { .. }
                             | WorkUnitSpec::TrainPipelineStage { .. }
                             | WorkUnitSpec::TrainEvalOffload { .. }
+                            | WorkUnitSpec::ContainerTrainWorker { .. }
+                            | WorkUnitSpec::RpcBackbone { .. }
+                            | WorkUnitSpec::SlotWorker { .. }
+                            | WorkUnitSpec::DraftHelper { .. }
                     ) {
                         grace.insert(
                             node_id.clone(),

@@ -358,7 +358,10 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
                         });
                     e.is_linear_or_ssm = true;
                 }
-            } else if name_lower.contains("attn_k") || name_lower.contains("self_attn.k_proj") {
+            } else if name_lower.contains("attn_k")
+                || name_lower.contains("attn_qkv")
+                || name_lower.contains("self_attn.k_proj")
+            {
                 attn_layers.insert(layer_idx);
             }
         }
@@ -472,19 +475,31 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
         &[&format!("{prefix}.leading_dense_block_count")],
         0,
     ) as i32;
-    let kv_lora_rank = get_first_int_kv(
-        &int_kvs,
-        &[
-            &format!("{prefix}.attention.kv_lora_rank"),
-            &format!("{prefix}.attention.key_length_mla"),
-        ],
-        0,
-    ) as i32;
     let rope_dim = get_first_int_kv(
         &int_kvs,
         &[&format!("{prefix}.rope.dimension_count")],
         0,
     ) as i32;
+    let raw_kv_lora = get_first_int_kv(
+        &int_kvs,
+        &[&format!("{prefix}.attention.kv_lora_rank")],
+        0,
+    ) as i32;
+    let kv_lora_rank = if raw_kv_lora > 0 {
+        raw_kv_lora
+    } else {
+        // key_length_mla already includes rope_dim; subtract rope_dim so kv_bytes_per_token doesn't double-count.
+        let key_len_mla = get_first_int_kv(
+            &int_kvs,
+            &[&format!("{prefix}.attention.key_length_mla")],
+            0,
+        ) as i32;
+        if key_len_mla > 0 {
+            key_len_mla.saturating_sub(rope_dim.max(64)).max(64)
+        } else {
+            0
+        }
+    };
     let has_sparse_attn = get_first_int_kv(
         &int_kvs,
         &[&format!("{prefix}.attention.sliding_window")],

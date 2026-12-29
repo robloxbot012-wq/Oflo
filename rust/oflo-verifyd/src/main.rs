@@ -150,6 +150,24 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --n-batch '{raw}': {e}"))?;
             }
+            "--n-ubatch" | "-ub" => {
+                let raw = it.next().ok_or("--n-ubatch requires an integer")?;
+                let _ = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --n-ubatch '{raw}': {e}"))?;
+            }
+            "--threads" | "-t" => {
+                let raw = it.next().ok_or("--threads requires an integer")?;
+                let _ = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --threads '{raw}': {e}"))?;
+            }
+            "--threads-batch" | "-tb" => {
+                let raw = it.next().ok_or("--threads-batch requires an integer")?;
+                let _ = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --threads-batch '{raw}': {e}"))?;
+            }
             "--n-seq-max" => {
                 let raw = it.next().ok_or("--n-seq-max requires an integer")?;
                 cfg.n_seq_max = raw

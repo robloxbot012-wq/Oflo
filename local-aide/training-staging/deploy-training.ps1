@@ -27,7 +27,7 @@ $scriptFiles = @(
     "pipeline_parallel_runner.py",
     "grpo_rewards.py", "method_runners.py"
 )
-$rootFiles = @("config.json", "run-training.ps1", "cleanup-storage.ps1", "requirements-training.txt", "setup-venv.ps1")
+$rootFiles = @("config.json", "TrainingEnv.ps1", "run-training.ps1", "cleanup-storage.ps1", "requirements-training.txt", "setup-venv.ps1")
 $benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl", "local_aide_probes.jsonl")
 $engineFiles = @("switch-engine.mjs", "llama-router.mjs") # Explicitly excludes engine-config.json!
 

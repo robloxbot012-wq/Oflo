@@ -683,11 +683,12 @@ public sealed class EngineOrchestratorService : IDisposable
                     if (!cResp.IsSuccessStatusCode) continue;
                     using var cDoc = System.Text.Json.JsonDocument.Parse(await cResp.Content.ReadAsStringAsync(pollCts.Token));
                     string poolMode = cDoc.RootElement.TryGetProperty("inferencePoolMode", out var pm) ? (pm.GetString() ?? "") : "";
-                    bool isPipelineMode = poolMode.Equals("pipeline_split", StringComparison.OrdinalIgnoreCase)
+                    bool isReadyPoolMode = poolMode.Equals("pipeline_split", StringComparison.OrdinalIgnoreCase)
                         || poolMode.Equals("wired_rpc", StringComparison.OrdinalIgnoreCase)
                         || poolMode.Equals("wifi_rpc", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase);
-                    if (!isPipelineMode) continue;
+                        || poolMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase)
+                        || poolMode.Equals("solo", StringComparison.OrdinalIgnoreCase);
+                    if (!isReadyPoolMode) continue;
 
                     using var rResp = await _http.GetAsync("http://127.0.0.1:11434/router/status", pollCts.Token);
                     if (!rResp.IsSuccessStatusCode) continue;

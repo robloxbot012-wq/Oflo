@@ -208,7 +208,17 @@ public partial class TrainingSettingsPanel : UserControl
         var candidate = BuildCandidateConfig(currentCfg, finalSelection);
         if (OfloConfigCanonicalizer.HasSemanticChanges(currentCfg, candidate))
         {
-            var (savedCfg, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
+            OfloConfig savedCfg;
+            bool changed;
+            _suppressConfigEcho = true;
+            try
+            {
+                (savedCfg, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
+            }
+            finally
+            {
+                _suppressConfigEcho = false;
+            }
             _hasUnsavedEdits = false;
             if (changed)
                 ConfigUpdated?.Invoke(savedCfg);
@@ -248,11 +258,17 @@ public partial class TrainingSettingsPanel : UserControl
         RefreshAdvisorSummary();
     }
 
+    private bool _suppressConfigEcho;
+
     private void OnOfloConfigChanged(OfloConfig updated)
     {
+        if (_suppressConfigEcho) return;
         if (!Dispatcher.CheckAccess())
         {
-            Dispatcher.BeginInvoke(new Action(() => ApplyConfigToControls(updated, clearFeedback: false)));
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_suppressConfigEcho) ApplyConfigToControls(updated, clearFeedback: false);
+            }));
             return;
         }
         ApplyConfigToControls(updated, clearFeedback: false);

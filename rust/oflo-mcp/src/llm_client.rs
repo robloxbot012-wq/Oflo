@@ -855,7 +855,9 @@ impl LocalLlmClient {
                 if prompt.trim().is_empty() {
                     prompt = joined;
                 } else {
-                    prompt = format!("{prompt}\n\n{joined}");
+                    // Place static file contents BEFORE dynamic query so repeated queries on the
+                    // same files reuse 100% of the static file KV prefix in llama-server.
+                    prompt = format!("{joined}\n\n{prompt}");
                 }
             }
         }
@@ -1235,12 +1237,16 @@ impl LocalLlmClient {
             "swarm" | "test-fix" => "complex",
             _ => "routine",
         };
+        let priority = match req.mode.trim().to_ascii_lowercase().as_str() {
+            "swarm" | "local-agent" | "test-fix" => "swarm",
+            _ => "interactive",
+        };
         let mut rb = self
             .client()
             .post(&url)
             .timeout(timeout)
             .header("Accept", "application/x-ndjson")
-            .header("X-Aide-Priority", "interactive")
+            .header("X-Aide-Priority", priority)
             .header("X-Aide-Prefix-Hash", prefix_hash)
             .header("X-Aide-Cache-Key", cache_key)
             .header("X-Oflo-Task-Tier", task_tier)

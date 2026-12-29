@@ -431,7 +431,7 @@ public sealed record WorkflowClusterGpuCard(
                 double vramPct = n.VramTotalMb > 0
                     ? Math.Clamp((n.VramUsedMb * 100.0) / n.VramTotalMb, 0.0, 100.0)
                     : 0.0;
-                double expCompute = !isContrib ? 0.0 : (n.UtilPct > 1 ? n.UtilPct : 75.0);
+                double expCompute = !isContrib ? 0.0 : n.UtilPct;
                 cards.Add(new WorkflowClusterGpuCard(
                     NodeId: n.NodeId,
                     ComputerName: comp,
@@ -441,7 +441,7 @@ public sealed record WorkflowClusterGpuCard(
                     PreciseActivity: precise,
                     ExpectedVramLoadPct: Math.Round(vramPct, 1),
                     ExpectedComputeLoadPct: Math.Round(Math.Clamp(expCompute, 0.0, 100.0), 1),
-                    LiveGpuUtilPct: n.UtilPct > 0 ? n.UtilPct : null,
+                    LiveGpuUtilPct: n.Online ? n.UtilPct : null,
                     IsContributing: isContrib));
             }
             return cards;
@@ -498,7 +498,7 @@ public sealed record WorkflowClusterGpuCard(
                 LinkBadge: "LOCAL",
                 PreciseActivity: slotDesc,
                 ExpectedVramLoadPct: Math.Round(vramPct, 1),
-                ExpectedComputeLoadPct: activeSlots > 0 ? 85.0 : 5.0,
+                ExpectedComputeLoadPct: Math.Clamp(localFallbackGpu.UtilizationPct, 0.0, 100.0),
                 LiveGpuUtilPct: localFallbackGpu.UtilizationPct,
                 IsContributing: true));
         }

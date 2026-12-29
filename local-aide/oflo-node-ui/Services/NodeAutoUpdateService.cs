@@ -164,7 +164,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "6.0.0-test.2";
+        return "6.0.0-test.3";
     }
 
     public static bool TryParseSemVerFull(string? raw, out NodeSemVer parsed, out string normalized)
@@ -486,7 +486,11 @@ public sealed class NodeAutoUpdateService : IDisposable
                     || phase.Equals("evaloffload", StringComparison.OrdinalIgnoreCase)
                     || phase.Equals("syncingscripts", StringComparison.OrdinalIgnoreCase)
                     || phase.Equals("provisioningvenv", StringComparison.OrdinalIgnoreCase)
-                    || phase.Equals("syncingmodel", StringComparison.OrdinalIgnoreCase))
+                    || phase.Equals("syncingmodel", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("rpcserving", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("slotserving", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("draftserving", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("draining", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

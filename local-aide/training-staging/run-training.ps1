@@ -1423,11 +1423,11 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 0
-    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf) -or -not (Test-PythonHasTorch $PythonExe)) {
         $setupScript = Find-SetupVenvScript -BaseTrainingDir $BaseDir
         $bootstrapped = $false
         if ($setupScript -and -not $DryRun) {
-            Write-Log "Training Python venv missing at $PythonExe; auto-provisioning via $setupScript ..."
+            Write-Log "Training Python venv missing or incomplete at $PythonExe; auto-provisioning via $setupScript ..."
             Update-TrainingStatus -Fields @{
                 state         = "running"
                 stage         = "provisioning_venv"
@@ -1438,13 +1438,51 @@ try {
                 childPid      = 0
             } -IncludeLogTail
             try {
-                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript -VenvDir (Join-Path $BaseDir ".venv") 2>&1 | ForEach-Object { Write-Log "[setup-venv] $_" }
-                if ($LASTEXITCODE -eq 0) {
+                # Use System.Diagnostics.Process (not PowerShell 5.1 2>&1 under ErrorActionPreference=Stop)
+                # so pip warnings, CLIXML progress, or Write-Warning on stderr never abort setup-venv.ps1!
+                $venvTarget = Join-Path $BaseDir ".venv"
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = "powershell.exe"
+                $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$setupScript`" -VenvDir `"$venvTarget`""
+                $psi.WorkingDirectory = $BaseDir
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $proc = New-Object System.Diagnostics.Process
+                $proc.StartInfo = $psi
+                $outSb = New-Object System.Text.StringBuilder
+                $errSb = New-Object System.Text.StringBuilder
+                $outHandler = [System.Diagnostics.DataReceivedEventHandler]{ param($s, $e) if ($e.Data) { [void]$outSb.AppendLine($e.Data) } }
+                $errHandler = [System.Diagnostics.DataReceivedEventHandler]{ param($s, $e) if ($e.Data) { [void]$errSb.AppendLine($e.Data) } }
+                $proc.add_OutputDataReceived($outHandler)
+                $proc.add_ErrorDataReceived($errHandler)
+                [void]$proc.Start()
+                $proc.BeginOutputReadLine()
+                $proc.BeginErrorReadLine()
+                # Wait up to 25 minutes for one-time CUDA PyTorch download + wheel install.
+                $finished = $proc.WaitForExit(1500000)
+                if (-not $finished) {
+                    try { $proc.Kill() } catch {}
+                    throw "setup-venv.ps1 timed out after 25 minutes"
+                }
+                $proc.WaitForExit()
+                foreach ($line in ($outSb.ToString() -split "`r?`n")) {
+                    if ($line.Trim()) { Write-Log "[setup-venv] $line" }
+                }
+                foreach ($line in ($errSb.ToString() -split "`r?`n")) {
+                    if ($line.Trim() -and $line -notmatch '^#< CLIXML') { Write-Log "[setup-venv:stderr] $line" }
+                }
+                $setupRc = $proc.ExitCode
+                $proc.Dispose()
+                if ($setupRc -eq 0) {
                     $PythonExe = Resolve-TrainingPythonExe -ConfiguredPath (Join-Path $BaseDir ".venv\Scripts\python.exe") -BaseTrainingDir $BaseDir
-                    if (Test-Path -LiteralPath $PythonExe -PathType Leaf) {
+                    if ((Test-Path -LiteralPath $PythonExe -PathType Leaf) -and (Test-PythonHasTorch $PythonExe)) {
                         $bootstrapped = $true
-                        Write-Log "Auto-provisioned training Python venv successfully at $PythonExe"
+                        Write-Log "Auto-provisioned CUDA training Python venv successfully at $PythonExe"
                     }
+                } else {
+                    Write-Log "WARNING: setup-venv.ps1 exited with code $setupRc"
                 }
             } catch {
                 Write-Log "WARNING: Auto-provision via setup-venv.ps1 failed: $($_.Exception.Message)"

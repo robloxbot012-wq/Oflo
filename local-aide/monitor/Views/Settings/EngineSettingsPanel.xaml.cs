@@ -725,6 +725,18 @@ public partial class EngineSettingsPanel : UserControl
     private void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressUiEvents) return;
+        var selected = GetSelectedModel();
+        if (selected != null && _selectedMode == SlotAllocationMode.Manual && _selectedManualSlots > 1 && _gpuTotalVramMb > 0)
+        {
+            double modelMb = selected.SizeBytes / (1024.0 * 1024.0);
+            if (modelMb > _gpuTotalVramMb * 0.90)
+            {
+                _selectedMode = SlotAllocationMode.Auto;
+                _suppressUiEvents = true;
+                try { SlotModeSegmented.SelectIndex(0, raiseEvent: false); UpdateManualRowState(); }
+                finally { _suppressUiEvents = false; }
+            }
+        }
         RecalculateVramPreview();
     }
 

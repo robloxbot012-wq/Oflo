@@ -261,7 +261,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "6.0.0-test.2";
+        return "6.0.0-test.3";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -2237,6 +2237,7 @@ try {{
 # Preserve jstack-router / llama-server across C#-only UI updates when staged jstack-router.exe hash matches!
 $stagedRouterExe = Get-ChildItem -LiteralPath $extractDir -Filter 'jstack-router.exe' -Recurse -File | Select-Object -First 1
 $installedRouterExe = Join-Path $localAideBinDir 'jstack-router.exe'
+$routerWasRunning = $null -ne (Get-Process -Name 'jstack-router' -ErrorAction SilentlyContinue | Select-Object -First 1)
 $routerNeedsUpdate = $true
 try {{
     if ($stagedRouterExe -and (Test-Path -LiteralPath $installedRouterExe)) {{
@@ -2259,12 +2260,37 @@ Start-Sleep -Milliseconds 500
 function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
     $parent = Split-Path -Parent $dst
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
+    try {{
+        if (Test-Path -LiteralPath $dst) {{
+            $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+            $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+            if ($srcHash -eq $dstHash) {{ return $true }}
+        }}
+    }} catch {{ }}
     $tmpDst = ""$dst.updating.$([Guid]::NewGuid().ToString('N').Substring(0,8))""
     for ($a = 1; $a -le 20; $a++) {{
         try {{
             Copy-Item -LiteralPath $src -Destination $tmpDst -Force
-            Move-Item -LiteralPath $tmpDst -Destination $dst -Force
-            return $true
+            try {{
+                Move-Item -LiteralPath $tmpDst -Destination $dst -Force
+                return $true
+            }} catch {{
+                if (Test-Path -LiteralPath $dst) {{
+                    $oldPath = ""$dst.old.$([Guid]::NewGuid().ToString('N').Substring(0,6))""
+                    try {{
+                        Move-Item -LiteralPath $dst -Destination $oldPath -Force -ErrorAction Stop
+                        Move-Item -LiteralPath $tmpDst -Destination $dst -Force -ErrorAction Stop
+                        try {{ Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }} catch {{ }}
+                        return $true
+                    }} catch {{
+                        if ((Test-Path -LiteralPath $oldPath) -and -not (Test-Path -LiteralPath $dst)) {{
+                            try {{ Move-Item -LiteralPath $oldPath -Destination $dst -Force -ErrorAction SilentlyContinue }} catch {{ }}
+                        }}
+                        throw
+                    }}
+                }}
+                throw
+            }}
         }}
         catch {{
             try {{ if (Test-Path -LiteralPath $tmpDst) {{ Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue }} }} catch {{ }}
@@ -2382,10 +2408,15 @@ if ($smEntry) {{
 
 $engEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'switch-engine.mjs' -Recurse -File | Select-Object -First 1
 if ($engEntry) {{
-    $engDstDir = Join-Path $primaryRoot 'local-aide\engine'
-    New-Item -ItemType Directory -Path $engDstDir -Force | Out-Null
-    Get-ChildItem -LiteralPath $engEntry.DirectoryName | ForEach-Object {{
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $engDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+    $engTargets = New-Object 'System.Collections.Generic.List[string]'
+    $engTargets.Add((Join-Path $primaryRoot 'local-aide\engine'))
+    $userEngDir = Join-Path $env:USERPROFILE 'local-aide\engine'
+    if (-not $engTargets.Contains($userEngDir)) {{ $engTargets.Add($userEngDir) }}
+    foreach ($engDstDir in $engTargets) {{
+        New-Item -ItemType Directory -Path $engDstDir -Force | Out-Null
+        Get-ChildItem -LiteralPath $engEntry.DirectoryName | Where-Object {{ $_.Name -notlike 'engine-config.json*' }} | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $engDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
     }}
 }}
 
@@ -2428,10 +2459,18 @@ if ($tsEntry) {{
     $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
     $activeTrainDirs.Add('A:\qwen4-lora')
     try {{
+        if ($cfgObj -and $cfgObj.paths -and $cfgObj.paths.trainingDir -and -not [string]::IsNullOrWhiteSpace([string]$cfgObj.paths.trainingDir)) {{
+            $cfgTrainDir = [string]$cfgObj.paths.trainingDir
+            if (-not $activeTrainDirs.Contains($cfgTrainDir)) {{ $activeTrainDirs.Add($cfgTrainDir) }}
+        }}
+    }} catch {{ }}
+    try {{
         foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
             if ($drv.IsReady -and $drv.DriveType -ne [System.IO.DriveType]::CDRom -and $drv.DriveType -ne [System.IO.DriveType]::NoRootDirectory) {{
                 $cand = Join-Path $drv.RootDirectory.FullName 'qwen4-lora'
                 if (-not $activeTrainDirs.Contains($cand)) {{ $activeTrainDirs.Add($cand) }}
+                $candOflo = Join-Path $drv.RootDirectory.FullName 'oflo\training'
+                if (-not $activeTrainDirs.Contains($candOflo)) {{ $activeTrainDirs.Add($candOflo) }}
             }}
         }}
     }} catch {{ }}
@@ -2565,6 +2604,29 @@ try {{
     }}
 }} catch {{
     Write-ApplyLog ""WARNING: State verification/restore failed: $($_.Exception.Message)""
+}}
+
+# 5.7 Relaunch jstack-router.exe cleanly detached if it was running before the Rust update
+if ($routerWasRunning -and $routerNeedsUpdate) {{
+    $routerExeToRun = $installedRouterExe
+    if (-not (Test-Path -LiteralPath $routerExeToRun)) {{
+        $routerExeToRun = Join-Path (Join-Path $primaryRoot 'rust\bin') 'jstack-router.exe'
+    }}
+    if ((Test-Path -LiteralPath $routerExeToRun) -and -not (Get-Process -Name 'jstack-router' -ErrorAction SilentlyContinue)) {{
+        try {{
+            $rDir = Split-Path -Parent $routerExeToRun
+            $rCmd = '""' + $routerExeToRun + '""'
+            $rCim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $rCmd; CurrentDirectory = $rDir }}
+            if ($null -ne $rCim -and $rCim.ReturnValue -eq 0) {{
+                Write-ApplyLog ""Relaunched jstack-router.exe after Rust update (pid=$($rCim.ProcessId))""
+            }} else {{
+                Start-Process -FilePath $routerExeToRun -WorkingDirectory $rDir -WindowStyle Hidden -ErrorAction SilentlyContinue
+                Write-ApplyLog ""Relaunched jstack-router.exe via Start-Process""
+            }}
+        }} catch {{
+            try {{ Start-Process -FilePath $routerExeToRun -WorkingDirectory (Split-Path -Parent $routerExeToRun) -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{ }}
+        }}
+    }}
 }}
 
 # 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached + post-launch rollback guard

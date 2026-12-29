@@ -2798,18 +2798,31 @@ impl ClusterSupervisorState {
                         (name, total, used, util)
                     }
                     _ => {
-                        let name = local
-                            .gpus
-                            .first()
-                            .map(|dev| dev.name.clone())
-                            .unwrap_or_default();
-                        let total = local.total_vram_mb();
-                        let used: u64 = local
-                            .gpus
-                            .iter()
-                            .map(|dev| dev.vram_total_mb.saturating_sub(dev.vram_free_mb))
-                            .sum();
-                        let live_util = crate::cluster::profiler::probe_live_gpu_telemetry().2;
+                        let (_, live_total, live_free, live_util, live_name) =
+                            crate::cluster::profiler::probe_live_gpus_telemetry();
+                        let name = if !live_name.trim().is_empty() {
+                            live_name
+                        } else {
+                            local
+                                .gpus
+                                .first()
+                                .map(|dev| dev.name.clone())
+                                .unwrap_or_default()
+                        };
+                        let total = if live_total > 0 {
+                            live_total
+                        } else {
+                            local.total_vram_mb()
+                        };
+                        let used = if live_total > 0 {
+                            live_total.saturating_sub(live_free)
+                        } else {
+                            local
+                                .gpus
+                                .iter()
+                                .map(|dev| dev.vram_total_mb.saturating_sub(dev.vram_free_mb))
+                                .sum()
+                        };
                         (name, total, used, live_util)
                     }
                 };
@@ -3574,17 +3587,31 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if cfg.cluster.effective_node_mode().is_server() && cfg.cluster.local_contributes_hardware() {
-            let gpu_name = local
-                .gpus
-                .first()
-                .map(|g| g.name.clone())
-                .unwrap_or_default();
-            let vram_total_mb = local.total_vram_mb();
-            let vram_used_mb: u64 = local
-                .gpus
-                .iter()
-                .map(|g| g.vram_total_mb.saturating_sub(g.vram_free_mb))
-                .sum();
+            let (_, live_total, live_free, live_util, live_name) =
+                crate::cluster::profiler::probe_live_gpus_telemetry();
+            let gpu_name = if !live_name.trim().is_empty() {
+                live_name
+            } else {
+                local
+                    .gpus
+                    .first()
+                    .map(|g| g.name.clone())
+                    .unwrap_or_default()
+            };
+            let vram_total_mb = if live_total > 0 {
+                live_total
+            } else {
+                local.total_vram_mb()
+            };
+            let vram_used_mb: u64 = if live_total > 0 {
+                live_total.saturating_sub(live_free)
+            } else {
+                local
+                    .gpus
+                    .iter()
+                    .map(|g| g.vram_total_mb.saturating_sub(g.vram_free_mb))
+                    .sum()
+            };
             leased_ids.insert(local.node_id.to_ascii_lowercase());
             if is_non_loopback_ip_str(&local.lan_ip) {
                 leased_ips.insert(local.lan_ip.trim().to_string());
@@ -3597,7 +3624,7 @@ impl ClusterSupervisorState {
                 vram_total_mb,
                 vram_used_mb,
                 ram_total_mb: local.ram_total_mb,
-                util_pct: 0.0,
+                util_pct: live_util,
                 online: true,
                 is_local_machine: true,
                 link_class: Some(WireLinkClass::EthernetDirect),
@@ -4004,9 +4031,25 @@ impl ClusterSupervisorState {
             .as_ref()
             .is_some_and(|h| h.expert_count > 1)
             || arch_spec.is_moe();
-        // When single-shard GGUF tensor totals are known directly from the header, prefer exact
-        // active tensor bytes (automatically excluding unused MTP/mmproj tensors).
-        let model_gguf_mb = if cfg.active_model.gguf_paths.len() <= 1 {
+        // Prefer cached multi-shard GGUF backbone bytes (automatically excluding Engram/PLE/MTP tables).
+        let multi_geom = if !cfg.active_model.gguf_paths.is_empty() {
+            crate::strata::from_gguf_paths(model_tag, model_digest, &cfg.active_model.gguf_paths)
+        } else {
+            None
+        };
+        let model_layers = multi_geom
+            .as_ref()
+            .map(|g| g.total_layers.max(1))
+            .or(model_layers);
+        let is_moe = is_moe || multi_geom.as_ref().is_some_and(|g| g.is_moe());
+        let model_gguf_mb = if let Some(ref g) = multi_geom {
+            let backbone_mb = g.backbone_bytes() / (1024 * 1024);
+            if backbone_mb >= 512 {
+                backbone_mb
+            } else {
+                arch_spec.effective_gguf_size_mb().max(512)
+            }
+        } else if cfg.active_model.gguf_paths.len() <= 1 {
             if let Some(ref h) = gguf_hdr {
                 let active_bytes = h.routed_expert_bytes.saturating_add(h.non_expert_bytes);
                 let active_mb = active_bytes / (1024 * 1024);
@@ -4071,8 +4114,8 @@ impl ClusterSupervisorState {
         let kv_cache_mb = crate::strata::estimate_worker_kv_cache_mb(
             cfg.active_model.gguf.as_ref(),
             effective_kv,
-            ctx_size,
             max_slots,
+            ctx_size,
         );
         let token = self
             .pairing
@@ -4092,6 +4135,13 @@ impl ClusterSupervisorState {
             is_moe,
             kv_cache_type: Some(effective_kv.to_string()),
             gguf_header: cfg.active_model.gguf.clone(),
+            model_gguf_paths: cfg.active_model.gguf_paths.clone(),
+            slot_mode: cfg.slots.mode,
+            context_mode: cfg.slots.context_mode,
+            manual_context_tokens: cfg.slots.manual_context_tokens,
+            strata_mode: cfg.strata_mode,
+            transport_mode: cfg.cluster.transport_mode,
+            engine_dir: Some(self.config_store.resolve_engine_dir()),
         };
         let plan = plan_inference_pool_with_options(
             self.lease_registry.current_epoch(),
@@ -4255,7 +4305,9 @@ impl ClusterSupervisorState {
         let st_clear = Arc::clone(self);
         let st_ready = Arc::clone(self);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .connect_timeout(Duration::from_millis(150))
+            .timeout(Duration::from_millis(2000))
+            .http1_only()
             .tcp_nodelay(true)
             .no_proxy()
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -4321,9 +4373,10 @@ impl ClusterSupervisorState {
                 let kv_cache_mb = crate::strata::estimate_worker_kv_cache_mb(
                     cfg.active_model.gguf.as_ref(),
                     effective_kv,
-                    ctx_size,
                     primary_max_slots,
+                    ctx_size,
                 );
+                let engine_dir = st_collect.config_store.resolve_engine_dir();
                 ReconcileInput {
                     cluster_epoch: st_collect.lease_registry.current_epoch(),
                     coordinator_ip: primary_node.preferred_ip.clone(),
@@ -4351,11 +4404,18 @@ impl ClusterSupervisorState {
                         is_moe,
                         kv_cache_type: Some(effective_kv.to_string()),
                         gguf_header: cfg.active_model.gguf.clone(),
+                        model_gguf_paths: cfg.active_model.gguf_paths.clone(),
+                        slot_mode: cfg.slots.mode,
+                        context_mode: cfg.slots.context_mode,
+                        manual_context_tokens: cfg.slots.manual_context_tokens,
+                        strata_mode: cfg.strata_mode,
+                        transport_mode: cfg.cluster.transport_mode,
+                        engine_dir: Some(engine_dir.clone()),
                     },
                     training_active: st_collect.is_cluster_training_active(),
                     router_base_url,
                     state_dir: st_collect.config_store.state_dir().to_path_buf(),
-                    engine_dir: st_collect.config_store.resolve_engine_dir(),
+                    engine_dir,
                 }
             },
             training_fn: move || st_train.is_cluster_training_active(),
@@ -4382,6 +4442,7 @@ impl ClusterSupervisorState {
                     .unwrap_or_else(|e| e.into_inner()) = plan.tensor_split.clone();
                 if !st_assign.is_cluster_training_active() {
                     let ep = st_assign.lease_registry.current_epoch();
+                    let mut wake_ids: Vec<String> = Vec::new();
                     for a in &plan.assignments {
                         if a.node_id != st_assign.node_id {
                             let _ = st_assign.lease_registry.assign_work_unit(
@@ -4391,13 +4452,22 @@ impl ClusterSupervisorState {
                                 Some(format!("inf-ep{ep}")),
                                 a.work_unit.clone(),
                             );
+                            wake_ids.push(a.node_id.clone());
                         }
                     }
-                    st_assign.worker_wake_notify.notify_waiters();
+                    if !wake_ids.is_empty() {
+                        st_assign.wake_remote_workers(
+                            Some(&wake_ids),
+                            "inference_assign".to_string(),
+                        );
+                    } else {
+                        st_assign.worker_wake_notify.notify_waiters();
+                    }
                 }
             },
             clear_fn: move || {
                 let now = Utc::now();
+                let mut wake_ids: Vec<String> = Vec::new();
                 for lease in st_clear.lease_registry.active_leases(now) {
                     if lease.node_id != st_clear.node_id
                         && matches!(
@@ -4414,7 +4484,14 @@ impl ClusterSupervisorState {
                             None,
                             WorkUnitSpec::Standby,
                         );
+                        wake_ids.push(lease.node_id);
                     }
+                }
+                if !wake_ids.is_empty() {
+                    st_clear.wake_remote_workers(
+                        Some(&wake_ids),
+                        "inference_clear".to_string(),
+                    );
                 }
             },
             rpc_ready_fn: {
@@ -5827,6 +5904,10 @@ async fn handle_cluster_start(
         ..NetcodeTelemetry::default()
     });
 
+    st.notify_inference_reconcile(
+        crate::cluster::inference_orchestrator::TransitionReason::ConfigChanged,
+    );
+
     Json(ClusterActionResponse {
         ok: true,
         message: format!(
@@ -5850,6 +5931,10 @@ async fn handle_cluster_stop(
     *st.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
     *st.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = st.stop_worker_runtime().await;
+    st.notify_inference_reconcile(
+        crate::cluster::inference_orchestrator::TransitionReason::ConfigChanged,
+    );
+
     Json(ClusterActionResponse {
         ok: true,
         message: "LAN Cluster stopped and worker leases released.".to_string(),
@@ -5874,6 +5959,10 @@ async fn handle_cluster_rebalance(
     let model = st.resolve_model_profile(req.model_id.as_deref(), None);
     let plan = st.compute_plan(&model, None, req.dropped_node_id.as_deref());
     *st.active_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan.clone());
+    st.notify_inference_reconcile(
+        crate::cluster::inference_orchestrator::TransitionReason::ConfigChanged,
+    );
+
     Json(ClusterActionResponse {
         ok: true,
         message: format!(
@@ -5936,6 +6025,10 @@ async fn handle_cluster_role(
         )
             .into_response();
     }
+    st.notify_inference_reconcile(
+        crate::cluster::inference_orchestrator::TransitionReason::ConfigChanged,
+    );
+
     Json(ClusterActionResponse {
         ok: true,
         message: "Updated peer role override.".to_string(),
@@ -9060,19 +9153,32 @@ async fn handle_node_update_push(
 
     if !force {
         let phase = st
-            .local_worker_phase
+            .worker_control
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0;
+            .as_ref()
+            .map(|wc| wc.live_appliance_snapshot().0)
+            .unwrap_or_else(|| {
+                st.local_worker_phase
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            });
         if matches!(
             phase,
-            WorkerPhase::Training | WorkerPhase::UploadingDelta | WorkerPhase::PullingShard
+            WorkerPhase::Training
+                | WorkerPhase::UploadingDelta
+                | WorkerPhase::PullingShard
+                | WorkerPhase::EvalOffload
+                | WorkerPhase::RpcServing
+                | WorkerPhase::SlotServing
+                | WorkerPhase::Draining
         ) {
             return Json(json!({
                 "ok": true,
                 "restartInitiated": false,
                 "deferred": true,
-                "message": "Deferred OfloNode remote update while cluster training is active."
+                "message": "Deferred OfloNode remote update while active cluster workload is serving."
             }))
             .into_response();
         }
@@ -9323,8 +9429,8 @@ async fn handle_node_update_push(
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008)
-            apply_cmd.creation_flags(0x0800_0008);
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200)
+            apply_cmd.creation_flags(0x0800_0200);
         }
         apply_cmd
             .spawn()

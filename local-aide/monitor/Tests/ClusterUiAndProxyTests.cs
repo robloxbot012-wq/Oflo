@@ -3122,6 +3122,126 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("Waiting for ServerPC", cards[0].PreciseActivity);
     }
 
+    [Fact]
+    public void GgufHeaderInfo_RoundTripsAllStrataFieldsAndExtensionDataLosslessly()
+    {
+        const string rustJson = @"{
+            ""ggufVersion"": 3,
+            ""architecture"": ""deepseek4"",
+            ""quantization"": ""IQ1_S"",
+            ""blockCount"": 40,
+            ""kvLayerCount"": 40,
+            ""headCount"": 64,
+            ""headCountKv"": 64,
+            ""headDimK"": 192,
+            ""headDimV"": 128,
+            ""contextLength"": 131072,
+            ""expertCount"": 384,
+            ""expertUsedCount"": 6,
+            ""embeddingLength"": 4096,
+            ""expertSharedCount"": 1,
+            ""encoderBlockCount"": 0,
+            ""hasEngramTensors"": true,
+            ""engramBytes"": 10737418240,
+            ""engramTensorNames"": [""blk.0.engram.weight""],
+            ""routedExpertBytes"": 214748364800,
+            ""nonExpertBytes"": 15032385536,
+            ""hasMtpTensors"": true,
+            ""hasChatTemplate"": true,
+            ""paramBillionsEst"": 219.5,
+            ""leadingDenseBlockCount"": 1,
+            ""kvLoraRank"": 512,
+            ""ropeDim"": 64,
+            ""hasSparseAttn"": true,
+            ""hasPleTensors"": false,
+            ""pleBytes"": 0,
+            ""denseFfnBytes"": 1073741824,
+            ""embdAndOutputBytes"": 2147483648,
+            ""perLayer"": [{ ""layerIndex"": 0, ""nonExpertBytes"": 100 }],
+            ""lookupSpans"": [{ ""name"": ""blk.0.engram.weight"", ""byteOffset"": 0, ""byteLen"": 1024 }],
+            ""futureStrataField"": 42
+        }";
+
+        var parsed = JsonSerializer.Deserialize<GgufHeaderInfo>(rustJson);
+        Assert.NotNull(parsed);
+        Assert.True(parsed!.HasEngramTensors);
+        Assert.Equal(10737418240UL, parsed.EngramBytes);
+        Assert.Equal(512, parsed.KvLoraRank);
+        Assert.Equal(64, parsed.RopeDim);
+        Assert.Equal(214748364800UL, parsed.RoutedExpertBytes);
+        Assert.Equal(15032385536UL, parsed.NonExpertBytes);
+
+        string reserialized = JsonSerializer.Serialize(parsed);
+        using var doc = JsonDocument.Parse(reserialized);
+        Assert.True(doc.RootElement.GetProperty("hasEngramTensors").GetBoolean());
+        Assert.Equal(10737418240UL, doc.RootElement.GetProperty("engramBytes").GetUInt64());
+        Assert.Equal(512, doc.RootElement.GetProperty("kvLoraRank").GetInt32());
+        Assert.Equal(42, doc.RootElement.GetProperty("futureStrataField").GetInt32());
+        Assert.Equal(1, doc.RootElement.GetProperty("perLayer").GetArrayLength());
+        Assert.Equal(1, doc.RootElement.GetProperty("lookupSpans").GetArrayLength());
+    }
+
+    [Fact]
+    public void SettingsDisclosure_AndCompactCharts_CollapseAdvancedAndRenderAt44Px()
+    {
+        Exception? staEx = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var root = new System.Windows.Controls.StackPanel();
+                var advExpander = new System.Windows.Controls.Expander { IsExpanded = true };
+                LocalAideMonitor.Theming.SettingsDisclosure.SetIsAdvanced(advExpander, true);
+                var innerPanel = new System.Windows.Controls.Border();
+                LocalAideMonitor.Theming.SettingsDisclosure.SetIsAdvanced(innerPanel, true);
+                root.Children.Add(advExpander);
+                root.Children.Add(innerPanel);
+
+                LocalAideMonitor.Theming.SettingsDisclosure.SetShowAdvanced(root, true);
+                Assert.Equal(System.Windows.Visibility.Visible, advExpander.Visibility);
+                Assert.Equal(System.Windows.Visibility.Visible, innerPanel.Visibility);
+
+                // Second click off must collapse every advanced element AND close expanders
+                LocalAideMonitor.Theming.SettingsDisclosure.SetShowAdvanced(root, false);
+                Assert.Equal(System.Windows.Visibility.Collapsed, advExpander.Visibility);
+                Assert.False(advExpander.IsExpanded);
+                Assert.Equal(System.Windows.Visibility.Collapsed, innerPanel.Visibility);
+
+                // Compact 44px GPU canvas must draw non-blank path geometry instead of bailing out
+                var canvas = new System.Windows.Controls.Canvas { Width = 220, Height = 44 };
+                canvas.Measure(new System.Windows.Size(220, 44));
+                canvas.Arrange(new System.Windows.Rect(0, 0, 220, 44));
+                LocalAideMonitor.Views.LocalChartRenderer.DrawHighFidelityChart(
+                    root,
+                    canvas,
+                    new List<double> { 12.0, 48.0, 84.0 },
+                    new List<double> { 50.0, 60.0, 72.0 },
+                    100.0,
+                    System.Windows.Media.Colors.DodgerBlue,
+                    System.Windows.Media.Colors.MediumPurple,
+                    "%");
+                Assert.True(canvas.Children.Count > 6, $"Expected non-blank compact GPU chart elements, got {canvas.Children.Count}");
+
+                // Training-domain venv error must be excluded by Inference GPU card domain filter
+                Assert.True(ClusterTelemetryFormatter.IsTrainingDomainError(
+                    "training",
+                    "ERROR: Python venv not found at C:\\Users\\Jaydon\\oflo\\training\\.venv\\Scripts\\python.exe"));
+                Assert.False(ClusterTelemetryFormatter.IsTrainingDomainError(
+                    "inference",
+                    "rpc-server connection refused on 192.168.0.49:50052"));
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (staEx != null)
+            throw new Exception("STA UI regression check failed", staEx);
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

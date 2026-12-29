@@ -151,7 +151,7 @@ public sealed class OfloControlClient : IDisposable
 
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan EngineApplyTimeout = TimeSpan.FromSeconds(125);
-    private static readonly TimeSpan UpdatePushTimeout = TimeSpan.FromSeconds(180);
+    private static readonly TimeSpan UpdatePushTimeout = TimeSpan.FromSeconds(240);
 
     private readonly OfloConfigStore? _configStore;
     private readonly HttpClient _http;
@@ -233,7 +233,16 @@ public sealed class OfloControlClient : IDisposable
         if (string.IsNullOrWhiteSpace(rawIp) && _configStore != null)
         {
             var cfg = _configStore.Load();
-            if (cfg.LanHost != null)
+            string? activeIp = App.Instance?.StatsPoller?.ActiveServerHost;
+            if (!string.IsNullOrWhiteSpace(activeIp)
+                && !string.Equals(activeIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(activeIp, "localhost", StringComparison.OrdinalIgnoreCase)
+                && LanAddressPolicy.TryValidateClusterLanIp(activeIp, allowEthernetDirectLinkLocal, out string validActiveIp, out _))
+            {
+                rawIp = validActiveIp;
+                if (port <= 0 && cfg.LanHost != null) port = cfg.LanHost.MonitorPort;
+            }
+            else if (cfg.LanHost != null)
             {
                 rawIp = cfg.LanHost.Ip;
                 if (port <= 0) port = cfg.LanHost.MonitorPort;

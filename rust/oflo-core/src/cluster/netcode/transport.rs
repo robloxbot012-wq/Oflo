@@ -195,8 +195,9 @@ pub async fn verify_tokenizer_parity(
     }
 
     for (idx, phrase) in TOKENIZER_CANARY_PHRASES.iter().enumerate() {
-        let t_ids = verify.tokenize(phrase).await?;
-        let d_ids = draft.tokenize(phrase).await?;
+        let (t_res, d_res) = tokio::join!(verify.tokenize(phrase), draft.tokenize(phrase));
+        let t_ids = t_res?;
+        let d_ids = d_res?;
         if t_ids != d_ids {
             return Err(NetcodeError::TokenizerMismatch(format!(
                 "helper '{}' failed canary phrase #{idx}: target={t_ids:?}, helper={d_ids:?}",
@@ -211,8 +212,12 @@ pub async fn verify_tokenizer_parity(
 // 1. HttpVerifydBackend (First-Class Loopback oflo-verifyd :11441)
 // ============================================================================
 
-fn build_netcode_http_client(timeout: Duration) -> Result<reqwest::Client, NetcodeError> {
+fn build_netcode_http_client(
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::Client, NetcodeError> {
     reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
         .timeout(timeout)
         .tcp_nodelay(true)
         .http1_only()
@@ -232,7 +237,7 @@ pub struct HttpVerifydBackend {
 impl HttpVerifydBackend {
     pub fn new(port: u16) -> Result<Self, NetcodeError> {
         let p = if port > 0 { port } else { 11441 };
-        let client = build_netcode_http_client(Duration::from_secs(30))?;
+        let client = build_netcode_http_client(Duration::from_secs(2), Duration::from_secs(120))?;
         Ok(Self {
             base_url: format!("http://127.0.0.1:{p}"),
             client,
@@ -246,7 +251,7 @@ impl HttpVerifydBackend {
                 "oflo-verifyd MUST be loopback-only (refused '{raw}')"
             )));
         }
-        let client = build_netcode_http_client(Duration::from_secs(30))?;
+        let client = build_netcode_http_client(Duration::from_secs(2), Duration::from_secs(120))?;
         Ok(Self {
             base_url: raw,
             client,
@@ -676,7 +681,7 @@ pub struct StockLlamaFallbackBackend {
 impl StockLlamaFallbackBackend {
     pub fn new(port: u16) -> Result<Self, NetcodeError> {
         let p = if port > 0 { port } else { 11436 };
-        let client = build_netcode_http_client(Duration::from_secs(30))?;
+        let client = build_netcode_http_client(Duration::from_secs(2), Duration::from_secs(60))?;
         Ok(Self {
             base_url: format!("http://127.0.0.1:{p}"),
             client,
@@ -846,7 +851,7 @@ impl HttpDraftHelperBackend {
                 "Refusing untrusted Elastic Helper IP '{norm}' on link class {link_class:?}"
             )));
         }
-        let client = build_netcode_http_client(Duration::from_millis(2500))?;
+        let client = build_netcode_http_client(Duration::from_millis(400), Duration::from_millis(2500))?;
         Ok(Self {
             helper_id: helper_id.into(),
             base_url: format!("http://{norm}:{port}"),

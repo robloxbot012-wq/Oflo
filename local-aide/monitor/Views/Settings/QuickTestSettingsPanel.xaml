@@ -68,33 +68,31 @@
 
                 <!-- 1-Click Quick Smoke Prompts -->
                 <WrapPanel Margin="0,0,0,10">
-                    <Button Content="Ping (16 tok)" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetPing_Click"/>
-                    <Button Content="Code FizzBuzz" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetCode_Click"/>
-                    <Button Content="Math Check" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,0,4" Click="PresetMath_Click"/>
+                    <Button x:Name="PresetPingBtn" Content="Ping (64 tok)" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetPing_Click"/>
+                    <Button x:Name="PresetCodeBtn" Content="Code FizzBuzz" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,6,4" Click="PresetCode_Click"/>
+                    <Button x:Name="PresetMathBtn" Content="Math Check" Style="{DynamicResource AppleSecondaryButton}" Margin="0,0,0,4" Click="PresetMath_Click"/>
                 </WrapPanel>
 
-                <!-- Streaming Transcript (High-contrast white code sheet for readability) -->
+                <!-- Streaming Transcript (High-contrast white code sheet for readability; native TextBox scroll avoids O(N^2) layout thrash) -->
                 <Border Background="#FFFFFF"
                         BorderBrush="#CBD5E1"
                         BorderThickness="1"
                         CornerRadius="10"
                         Padding="12,10"
                         Margin="0,0,0,10">
-                    <ScrollViewer x:Name="TranscriptScroll"
-                                  Height="260"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                        <TextBox x:Name="TranscriptBox"
-                                 Style="{DynamicResource SelectableReadOnlyText}"
-                                 Background="Transparent"
-                                 Foreground="#111827"
-                                 CaretBrush="#111827"
-                                 SelectionBrush="#93C5FD"
-                                 FontFamily="{StaticResource MonoFontFamily}"
-                                 FontSize="12.5"
-                                 TextWrapping="Wrap"
-                                 Text="Send a prompt below to test live streaming inference and tok/s."/>
-                    </ScrollViewer>
+                    <TextBox x:Name="TranscriptBox"
+                             Height="260"
+                             Style="{DynamicResource SelectableReadOnlyText}"
+                             Background="Transparent"
+                             Foreground="#111827"
+                             CaretBrush="#111827"
+                             SelectionBrush="#93C5FD"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12.5"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Disabled"
+                             Text="Send a prompt below to test live streaming inference and tok/s."/>
                 </Border>
 
                 <!-- Prompt Composer -->

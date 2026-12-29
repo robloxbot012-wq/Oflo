@@ -754,9 +754,9 @@ def _find_cached_hf_snapshot(query: str) -> tuple[Path, str, str] | None:
 
 
 def _normalize_ollama_or_hf_spec(raw: str) -> tuple[str, str | None]:
-    """Normalize Ollama / `hf.co/...-GGUF:Q8_0` tags into `(candidate_repo_or_name, gguf_repo_id)`."""
+    """Normalize Ollama / Oflo `gguf/...` / `hf.co/...-GGUF:Q8_0` tags into `(candidate_repo_or_name, gguf_repo_id)`."""
     cleaned = raw.strip()
-    for prefix in ("https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf.co/"):
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf.co/", "gguf/"):
         if cleaned.lower().startswith(prefix):
             cleaned = cleaned[len(prefix) :]
             break
@@ -764,6 +764,15 @@ def _normalize_ollama_or_hf_spec(raw: str) -> tuple[str, str | None]:
     # Strip trailing Ollama quant tag (e.g. `:Q8_0`, `:iq4xs`, `:latest`) when not a Windows drive letter.
     if ":" in cleaned and not (len(cleaned) >= 2 and cleaned[1] == ":"):
         cleaned = cleaned.split(":", 1)[0].strip()
+
+    # Strip trailing GGUF quant suffixes (e.g. `-UD-IQ1_S`, `-UD-Q4_K_XL`, `-IQ4_XS`, `-Q4_K_M`)
+    # so local GGUF tags map cleanly to base HF model names/repos.
+    cleaned = re.sub(
+        r"-(?:UD-)?(?:IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|FP16|FP8|MXFP4)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip("-/")
 
     gguf_repo: str | None = None
     if "/" in cleaned and _GGUF_SUFFIX_RE.search(cleaned):

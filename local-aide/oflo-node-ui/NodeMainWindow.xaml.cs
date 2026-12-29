@@ -269,6 +269,10 @@ public partial class NodeMainWindow : Window
                 await RefreshStatusAsync();
             }
         }
+        catch (Exception ex)
+        {
+            AppendLog($"[ERROR] {label}: {ex.Message}");
+        }
         finally
         {
             _busy = false;
@@ -297,8 +301,15 @@ public partial class NodeMainWindow : Window
 
     private async void RefreshBtn_Click(object sender, RoutedEventArgs e)
     {
-        await RefreshStatusAsync();
-        AppendLog("Refreshed node status.");
+        try
+        {
+            await RefreshStatusAsync();
+            AppendLog("Refreshed node status.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[ERROR] Refresh failed: {ex.Message}");
+        }
     }
 
     private void MinimizeTrayBtn_Click(object sender, RoutedEventArgs e)

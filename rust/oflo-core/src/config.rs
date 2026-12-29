@@ -991,8 +991,11 @@ impl OfloConfigStore {
             .map(|p| cfg.cluster.transport_mode != p.cluster.transport_mode)
             .unwrap_or(cfg.cluster.transport_mode != ClusterTransportMode::Auto);
 
+        let role_changed = prev.map(|p| cfg.role != p.role).unwrap_or(false);
         if cfg.role != OfloRole::Cluster
-            && (top_link_changed || cfg.cluster.transport_mode == ClusterTransportMode::Auto)
+            && (top_link_changed
+                || (role_changed && cfg.cluster.transport_mode == ClusterTransportMode::Auto)
+                || (!transport_changed && cfg.cluster.transport_mode == ClusterTransportMode::Auto))
         {
             cfg.cluster.set_network_link_mode(cfg.network_link_mode);
         } else if transport_changed {
@@ -1095,7 +1098,8 @@ impl OfloConfigStore {
             }
         }
         if let Some(ref lkh) = cfg.last_known_lan_host {
-            if !is_valid_host_ip(&lkh.ip) {
+            // Preserve direct-Ethernet 169.254/16 reconnect history across temporary Wi-Fi switches.
+            if lan_policy::validate_cluster_peer_ip(&lkh.ip, true).is_err() {
                 cfg.last_known_lan_host = None;
             }
         }

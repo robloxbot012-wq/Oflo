@@ -4452,9 +4452,9 @@ def run_continuous(args: argparse.Namespace) -> int:
     hf_home = configure_hf_env(cfg)
 
     ctx = resolve_run_context(cfg, training_root=cfg_path.parent)
-    if not cfg.get("local_gguf_shard1") and ctx.get("base_model_gguf_paths"):
+    if ctx.get("base_model_gguf_paths"):
         cfg["local_gguf_shard1"] = ctx["base_model_gguf_paths"][0]
-    if not cfg.get("fallback_gguf_repo") and ctx.get("base_model_hf_repo"):
+    if ctx.get("base_model_hf_repo") and not cfg.get("fallback_gguf_repo"):
         cfg["fallback_gguf_repo"] = ctx["base_model_hf_repo"]
     training_method: str = ctx["method"]
     selected_datasets: List[Dict[str, Any]] = ctx["datasets"]

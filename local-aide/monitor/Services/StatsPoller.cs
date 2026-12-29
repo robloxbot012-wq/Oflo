@@ -492,6 +492,14 @@ public sealed partial class StatsPoller : IDisposable
                 bool isLocal = node.IsLocalMachine
                     || projected.IsLocalMachine
                     || MatchesLocalHostNode(node, localHostNodeId, localMachine, localClusterIp);
+                bool projectedExplicitlyHealthy = !string.IsNullOrWhiteSpace(projected.WorkerPhase)
+                    && !string.Equals(projected.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                string? mergedWorkerError = !string.IsNullOrWhiteSpace(projected.WorkerError)
+                    ? projected.WorkerError
+                    : (projectedExplicitlyHealthy ? null : node.WorkerError);
+                string? mergedWorkerErrorDomain = !string.IsNullOrWhiteSpace(mergedWorkerError)
+                    ? (!string.IsNullOrWhiteSpace(projected.WorkerErrorDomain) ? projected.WorkerErrorDomain : node.WorkerErrorDomain)
+                    : null;
                 result.Add(node with
                 {
                     IsLocalMachine = isLocal,
@@ -501,9 +509,10 @@ public sealed partial class StatsPoller : IDisposable
                         : (projected.VramUsedMb > 0 ? projected.VramUsedMb : node.VramUsedMb),
                     UtilPct = isLocal
                         ? Math.Max(node.UtilPct, projected.UtilPct)
-                        : (projected.UtilPct > 0 || node.UtilPct == 0 ? projected.UtilPct : node.UtilPct),
+                        : (projected.Online ? projected.UtilPct : node.UtilPct),
                     WorkerPhase = !string.IsNullOrWhiteSpace(projected.WorkerPhase) ? projected.WorkerPhase : node.WorkerPhase,
-                    WorkerError = projected.WorkerError ?? node.WorkerError,
+                    WorkerError = mergedWorkerError,
+                    WorkerErrorDomain = mergedWorkerErrorDomain,
                     AssignedTrainingTier = !string.IsNullOrWhiteSpace(projected.AssignedTrainingTier) ? projected.AssignedTrainingTier : node.AssignedTrainingTier,
                     AssignedInferenceRole = !string.IsNullOrWhiteSpace(projected.AssignedInferenceRole) ? projected.AssignedInferenceRole : node.AssignedInferenceRole,
                     LinkClass = !string.IsNullOrWhiteSpace(projected.LinkClass) ? projected.LinkClass : node.LinkClass,
@@ -1916,15 +1925,19 @@ public sealed partial class StatsPoller : IDisposable
             }
         }
         var pollCfg = _ofloStore.Load();
-        await RefreshLiveClusterStatusForPollAsync(snap, pollCfg);
+        var clusterTask = RefreshLiveClusterStatusForPollAsync(snap, pollCfg);
+        var routerTask = ProbeRouterStatusAsync(snap);
+        await Task.WhenAll(clusterTask, routerTask);
         if (snap.ContributingNodes is { Count: > 1 })
             snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
-        var routerSnap = await ProbeRouterStatusAsync(snap);
+        var routerSnap = routerTask.Result;
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
         if (routerSnap != null && snap.SourceKind != SnapshotSourceKind.CachedFallback)
         {
             snap.ServerOnline = true;
+            if (snap.CurrentTps <= 0.1 && routerSnap.Mtp != null && routerSnap.Mtp.StrataDecodeTps > 0.1)
+                snap.CurrentTps = routerSnap.Mtp.StrataDecodeTps;
         }
         await EvaluateConnectionHealthAndSelfHealAsync(snap, pollCfg);
         Latest = snap;
@@ -1975,7 +1988,8 @@ public sealed partial class StatsPoller : IDisposable
                 candidates.RemoveAll(h => string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
         }
 
-        var (planned, allOpen) = SelectPeersWithCircuitBreaker(candidates, _ => 11434);
+        int routerPort = cfg.LanHost?.RouterPort is >= 1 and <= 65535 ? cfg.LanHost.RouterPort : 11434;
+        var (planned, allOpen) = SelectPeersWithCircuitBreaker(candidates, _ => routerPort);
         foreach (var (host, port) in planned)
         {
             bool isProbe = false;
@@ -2615,29 +2629,37 @@ public sealed partial class StatsPoller : IDisposable
             if (!File.Exists(_localTelemetryPath)) return;
             long len = new FileInfo(_localTelemetryPath).Length;
             if (len == _lastSyncedFileLen) return;
-            string[] lines;
+            List<string> pendingLines;
             using (var fs = new FileStream(_localTelemetryPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var sr = new StreamReader(fs, Encoding.UTF8))
             {
-                var content = await sr.ReadToEndAsync();
-                lines = content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                if (_lastSyncedFileLen > 0 && len > _lastSyncedFileLen)
+                {
+                    fs.Seek(_lastSyncedFileLen, SeekOrigin.Begin);
+                    using var sr = new StreamReader(fs, Encoding.UTF8);
+                    var delta = await sr.ReadToEndAsync();
+                    pendingLines = delta.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries).ToList();
+                }
+                else
+                {
+                    using var sr = new StreamReader(fs, Encoding.UTF8);
+                    var content = await sr.ReadToEndAsync();
+                    var all = content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                    if (_lastSyncedFileLen < 0 && _syncedLineCount == 0 && all.Length > 25)
+                        _syncedLineCount = all.Length - 25;
+                    if (all.Length < _syncedLineCount) _syncedLineCount = 0;
+                    pendingLines = all.Skip(_syncedLineCount).ToList();
+                }
             }
-            if (_lastSyncedFileLen < 0 && _syncedLineCount == 0 && lines.Length > 25)
-            {
-                // Cold boot: only sync the recent tail so reboot never floods Host with hundreds of old lines
-                _syncedLineCount = lines.Length - 25;
-            }
-            if (lines.Length < _syncedLineCount) _syncedLineCount = 0;
             int monitorPort = ResolveMonitorPortForHost(host);
-            for (int i = _syncedLineCount; i < lines.Length; i++)
+            for (int i = 0; i < pendingLines.Count; i++)
             {
                 if (_cts.IsCancellationRequested) return;
-                var line = TelemetryStore.StripUtf8Bom(lines[i]).Trim();
+                var line = TelemetryStore.StripUtf8Bom(pendingLines[i]).Trim();
                 if (string.IsNullOrEmpty(line)) continue;
                 using var body = new StringContent(line, Encoding.UTF8, "application/json");
                 using var resp = await _syncHttp.PostAsync($"http://{host}:{monitorPort}/ingest/finish", body, _cts.Token);
                 if (!resp.IsSuccessStatusCode) return;
-                _syncedLineCount = i + 1;
+                _syncedLineCount++;
             }
             _lastSyncedFileLen = len;
         }

@@ -36,6 +36,9 @@ use std::time::Instant;
 const MIB_U64: u64 = 1024 * 1024;
 const MIB_F64: f64 = 1_048_576.0;
 const EXTRA_UB2048_SCRATCH_MB: u64 = 256;
+const LARGE_MOE_UB2048_SCRATCH_MB: u64 = 4096;
+const RPC_TRAILING_COMPUTE_RESERVE_MB: u64 = 768;
+const RPC_TRAILING_OUTPUT_RESERVE_MAX_MB: u64 = 512;
 const ENGRAM_HOT_RAM_RESERVE_MB: u64 = 1536;
 
 fn bytes_to_mib_ceil(bytes: u64) -> u64 {
@@ -47,14 +50,47 @@ fn kv_budget_mb_for(geom: &StrataModelGeometry, kv_type: &str, total_tokens: i32
     (bytes / MIB_F64).ceil().max(64.0) as u64
 }
 
-fn resolve_threads(primary: &TopologyNode) -> (u32, u32) {
-    let decode = if primary.physical_cores > 0 {
-        primary.physical_cores.clamp(4, 16)
+fn compute_coord_scratch_mb(geom: &StrataModelGeometry, ubatch_size: u32) -> u64 {
+    let is_large_moe = geom.is_moe()
+        && (geom.total_model_bytes >= 64 * 1024 * MIB_U64 || geom.embedding_length >= 4096);
+    if is_large_moe && ubatch_size >= 2048 {
+        LARGE_MOE_UB2048_SCRATCH_MB
+    } else if is_large_moe {
+        768
     } else {
-        (primary.logical_cores / 2).max(4).clamp(4, 16)
+        EXTRA_UB2048_SCRATCH_MB
+    }
+}
+
+fn trailing_rpc_reserve_mb(geom: &StrataModelGeometry) -> u64 {
+    let output_est = (bytes_to_mib_ceil(geom.embd_and_output_bytes) / 2)
+        .min(RPC_TRAILING_OUTPUT_RESERVE_MAX_MB);
+    RPC_TRAILING_COMPUTE_RESERVE_MB.saturating_add(output_est)
+}
+
+fn resolve_threads_for_tier(primary: &TopologyNode, fit_tier: StrataFitTier) -> (u32, u32) {
+    let phys = if primary.physical_cores > 0 {
+        primary.physical_cores
+    } else {
+        (primary.logical_cores / 2).max(4)
     };
-    let batch = primary.logical_cores.max(decode).clamp(decode, 32);
-    (decode, batch)
+    match fit_tier {
+        StrataFitTier::VramOnly | StrataFitTier::ClusterPooledVram => {
+            let decode = phys.clamp(2, 4);
+            let batch = phys.clamp(4, 6);
+            (decode, batch)
+        }
+        _ => {
+            let reserve = if !primary.is_headless_server && phys >= 6 {
+                1
+            } else {
+                0
+            };
+            let decode = phys.saturating_sub(reserve).clamp(4, 16);
+            let batch = phys.clamp(decode, 16);
+            (decode, batch)
+        }
+    }
 }
 
 fn filter_rpc_peers<'a>(
@@ -138,10 +174,17 @@ fn compute_slot_plan(
         _ => native_ctx.min(32_768),
     };
 
+    let desired_total_tokens = if policy.slot_mode == SlotAllocationMode::Manual {
+        target_ctx.saturating_mul(policy.manual_slots.clamp(1, 8))
+    } else {
+        target_ctx
+    };
     let resolved_kv = if requested_kv != "auto" {
         resolve_concrete_kv_fallback(Some(requested_kv), None)
     } else if is_tiered_offload {
-        if kv_budget_mb_for(geom, "q8_0", 4096) <= kv_headroom_mb {
+        if kv_budget_mb_for(geom, "q8_0", desired_total_tokens.min(32_768)) <= kv_headroom_mb {
+            "q8_0"
+        } else if geom.is_mla() && kv_budget_mb_for(geom, "q8_0", 8_192) <= kv_headroom_mb {
             "q8_0"
         } else {
             "q4_0"
@@ -223,12 +266,28 @@ fn compute_slot_plan(
         }
     };
 
-    let ctx_total_tokens = resolved_count.saturating_mul(kv_per_slot_tokens);
+    let raw_ctx_total = resolved_count.saturating_mul(kv_per_slot_tokens);
+    let ctx_total_tokens = if is_tiered_offload
+        && policy.slot_mode == SlotAllocationMode::Manual
+        && resolved_count > 1
+        && policy.context_mode != ContextWindowMode::Manual
+        && kv_budget_mb_for(geom, resolved_kv, raw_ctx_total) > kv_headroom_mb
+    {
+        let max_pool = [65_536, 49_152, 32_768, 24_576, 16_384, 8_192, 4_096]
+            .into_iter()
+            .find(|&c| c <= raw_ctx_total && kv_budget_mb_for(geom, resolved_kv, c) <= kv_headroom_mb)
+            .unwrap_or(kv_per_slot_tokens);
+        max_pool.max(kv_per_slot_tokens)
+    } else {
+        raw_ctx_total
+    };
     let actual_kv_mb = kv_budget_mb_for(geom, resolved_kv, ctx_total_tokens);
+    let kv_overflows_headroom =
+        is_tiered_offload && actual_kv_mb > kv_headroom_mb.saturating_add(512);
 
     let fit_status = if primary.total_vram_mb() == 0 {
         VramFitStatus::UnknownHardware
-    } else if off_over_vram {
+    } else if off_over_vram || kv_overflows_headroom {
         VramFitStatus::CpuOffloadRisk
     } else if fit_tier == StrataFitTier::VramOnly && kv_per_slot_tokens < target_ctx {
         VramFitStatus::TightReducedCtx
@@ -349,22 +408,27 @@ fn evaluate_moe_candidate(
         / (total_layers as u64);
 
     let coord_vram_mb = primary.usable_vram_mb();
-    let extra_scratch = if coord_vram_mb > coord_non_exp_mb.saturating_add(coord_kv_mb).saturating_add(1024) {
-        EXTRA_UB2048_SCRATCH_MB
-    } else {
-        0
-    };
+    let scratch_req = compute_coord_scratch_mb(geom, 2048);
+    let extra_scratch =
+        if coord_vram_mb > coord_non_exp_mb.saturating_add(coord_kv_mb).saturating_add(scratch_req) {
+            scratch_req
+        } else {
+            EXTRA_UB2048_SCRATCH_MB.min(
+                coord_vram_mb.saturating_sub(coord_non_exp_mb.saturating_add(coord_kv_mb)),
+            )
+        };
     let c0_avail = coord_vram_mb
         .saturating_sub(coord_non_exp_mb)
         .saturating_sub(coord_kv_mb)
         .saturating_sub(extra_scratch)
         .min(coord_routed_mb);
 
-    // Compute exact VRAM used on each active remote peer (non-OOM verified).
+    // Compute exact VRAM used on each active remote peer (reserving compute + output.weight on trailing peer).
     let mut cursor = coord_layers;
     let mut active_peers: Vec<(&TopologyNode, u32)> = Vec::new();
     let mut peer_used_mb: Vec<u64> = Vec::new();
     let mut peer_slacks_and_weights: Vec<(u64, f64)> = Vec::new();
+    let last_active_peer_idx = remote_counts.iter().rposition(|&c| c > 0);
 
     for (idx, (&peer, &count)) in rpc_peers.iter().zip(remote_counts.iter()).enumerate() {
         if count == 0 {
@@ -374,6 +438,9 @@ fn evaluate_moe_candidate(
         let mut used = layer_slice_vram_mb(geom, cursor, end, total_kv_mb);
         if idx == 0 && embd_to_rpc0 {
             used = used.saturating_add(embd_mb);
+        }
+        if Some(idx) == last_active_peer_idx {
+            used = used.saturating_add(trailing_rpc_reserve_mb(geom));
         }
         cursor = end;
         let slack = peer.usable_vram_mb().saturating_sub(used);
@@ -460,6 +527,7 @@ fn select_io_modes(
     fit_tier: StrataFitTier,
     coord_vram_mb: u64,
     coord_ram_mb: u64,
+    remote_vram_mb: u64,
     nvme_spilling: bool,
     caps: &StrataBinaryCaps,
 ) -> (StrataLoadMode, StrataLazyMode) {
@@ -515,11 +583,12 @@ fn select_io_modes(
                     (StrataLoadMode::Mmap, lazy_off)
                 }
             } else {
-                let backbone_fits_vram_ram = geom.backbone_bytes()
+                let backbone_fits_pool = geom.backbone_bytes()
                     <= coord_vram_mb
+                        .saturating_add(remote_vram_mb)
                         .saturating_add(coord_ram_mb)
                         .saturating_mul(MIB_U64);
-                if backbone_fits_vram_ram && !has_lookup {
+                if backbone_fits_pool && !has_lookup {
                     (StrataLoadMode::None, lazy_off)
                 } else if has_lookup {
                     (StrataLoadMode::Mmap, lazy_on)
@@ -635,7 +704,6 @@ pub fn solve_topology_plan(
         filter_rpc_peers(topology, primary_idx, policy, &mut advisories)
     };
 
-    let (decode_threads, batch_threads) = resolve_threads(primary);
     let total_layers = geom.total_layers.max(1);
     let coord_vram_mb = primary.usable_vram_mb();
     let coord_ram_mb = primary.usable_ram_mb();
@@ -768,7 +836,7 @@ pub fn solve_topology_plan(
         let (sp, kv_mb) = compute_slot_plan(geom, kv_headroom, policy, fit_tier, primary, false);
         slot_plan = sp;
         vram_kv_budget_mb = kv_mb;
-        let (lm, lzm) = select_io_modes(geom, fit_tier, coord_vram_mb, coord_ram_mb, false, caps);
+        let (lm, lzm) = select_io_modes(geom, fit_tier, coord_vram_mb, coord_ram_mb, 0, false, caps);
         load_mode = lm;
         lazy_mode = lzm;
         forecast = forecast_strata_plan(geom, primary, &[], &offload, coord_layers, false, calibration);
@@ -816,7 +884,15 @@ pub fn solve_topology_plan(
         active_remote = rev_peers;
         let remote_sum: u32 = active_remote.iter().map(|(_, l, _)| *l).sum();
         coord_layers = total_layers.saturating_sub(remote_sum).max(1);
-        let (lm, lzm) = select_io_modes(geom, fit_tier, coord_vram_mb, coord_ram_mb, false, caps);
+        let (lm, lzm) = select_io_modes(
+            geom,
+            fit_tier,
+            coord_vram_mb,
+            coord_ram_mb,
+            total_rpc_vram_mb,
+            false,
+            caps,
+        );
         load_mode = lm;
         lazy_mode = lzm;
         let peer_slice: Vec<(&TopologyNode, u32)> =
@@ -928,11 +1004,16 @@ pub fn solve_topology_plan(
             InferencePoolMode::Solo
         };
         offload = StrataOffloadDirective::DenseFfnTiered { n_cpu_ffn_layers };
+        let active_remote_vram_mb: u64 = active_remote
+            .iter()
+            .map(|(p, _, _)| p.usable_vram_mb())
+            .sum();
         let (lm, lzm) = select_io_modes(
             geom,
             fit_tier,
             coord_vram_mb,
             coord_ram_mb,
+            active_remote_vram_mb,
             nvme_spilling,
             caps,
         );
@@ -952,13 +1033,21 @@ pub fn solve_topology_plan(
     } else {
         // Tier 4 & 5: Generalized MoE 3-Tier Strata (`VramRamHybrid` / `VramRamNvmeStream` / `ClusterHaldaStrata`).
         n_gpu_layers = 999;
-        let base_cpu_share = calibration
+        let raw_cpu_share = calibration
             .filter(|c| c.sample_count > 0 && c.next_cpu_share.is_finite())
             .map(|c| c.next_cpu_share.clamp(0.15, 0.85))
             .unwrap_or_else(|| optimal_cpu_share(primary.ram_gemv_gbps, primary.pcie_eff_gbps));
+        let base_cpu_share = if primary.total_ram_mb <= 34_000
+            && geom.total_model_bytes >= 100 * 1024 * MIB_U64
+        {
+            raw_cpu_share.min(0.35)
+        } else {
+            raw_cpu_share
+        };
 
         let non_exp_mb = bytes_to_mib_ceil(geom.non_expert_bytes());
-        let prelim_kv_headroom = coord_vram_mb.saturating_sub(non_exp_mb).max(min_kv_mb);
+        let post_non_exp = coord_vram_mb.saturating_sub(non_exp_mb);
+        let prelim_kv_headroom = ((post_non_exp * 25) / 100).clamp(min_kv_mb, 4096.max(min_kv_mb));
         let prelim_tier = if !rpc_peers.is_empty() {
             StrataFitTier::ClusterHaldaStrata
         } else if backbone_mb <= coord_vram_mb.saturating_add(coord_ram_mb) {
@@ -1005,8 +1094,11 @@ pub fn solve_topology_plan(
             for embd_to_rpc0 in embd_modes {
                 let mut end_cursor = total_layers;
                 let mut max_counts = vec![0u32; rpc_peers.len()];
+                let trailing_res = trailing_rpc_reserve_mb(geom);
                 for idx in (0..rpc_peers.len()).rev() {
-                    let reserve = if idx == 0 && embd_to_rpc0 { embd_mb } else { 0 };
+                    let embd_res = if idx == 0 && embd_to_rpc0 { embd_mb } else { 0 };
+                    let trail_res = if idx + 1 == rpc_peers.len() { trailing_res } else { 0 };
+                    let reserve = embd_res.saturating_add(trail_res);
                     let budget = rpc_peers[idx].usable_vram_mb().saturating_sub(reserve);
                     let (cnt, _) = max_trailing_layers_for_budget(
                         geom,
@@ -1097,17 +1189,24 @@ pub fn solve_topology_plan(
         } else {
             InferencePoolMode::Solo
         };
-        slot_plan.fit_status = if primary.total_vram_mb() == 0 {
-            VramFitStatus::UnknownHardware
-        } else {
-            fit_tier.to_vram_fit_status()
-        };
+        if slot_plan.fit_status != VramFitStatus::CpuOffloadRisk {
+            slot_plan.fit_status = if primary.total_vram_mb() == 0 {
+                VramFitStatus::UnknownHardware
+            } else {
+                fit_tier.to_vram_fit_status()
+            };
+        }
 
+        let active_remote_vram_mb: u64 = active_remote
+            .iter()
+            .map(|(p, _, _)| p.usable_vram_mb())
+            .sum();
         let (lm, lzm) = select_io_modes(
             geom,
             fit_tier,
             coord_vram_mb,
             coord_ram_mb,
+            active_remote_vram_mb,
             nvme_spilling,
             caps,
         );
@@ -1115,15 +1214,18 @@ pub fn solve_topology_plan(
         lazy_mode = lzm;
     }
 
+    let (decode_threads, batch_threads) = resolve_threads_for_tier(primary, fit_tier);
     let remote_layers: u32 = active_remote.iter().map(|(_, l, _)| *l).sum();
-    let batch_size = 2048u32;
-    let ubatch_size = if matches!(
-        fit_tier,
-        StrataFitTier::VramRamNvmeStream | StrataFitTier::ClusterHaldaStrata
-    ) {
-        2048
-    } else {
-        768
+    let (batch_size, ubatch_size) = match fit_tier {
+        StrataFitTier::VramRamNvmeStream | StrataFitTier::ClusterHaldaStrata => (2048u32, 2048u32),
+        StrataFitTier::VramRamHybrid | StrataFitTier::ClusterPooledVram => (4096u32, 2048u32),
+        StrataFitTier::VramOnly => {
+            if slot_plan.resolved_count <= 1 {
+                (4096u32, 2048u32)
+            } else {
+                (4096u32, 1024u32)
+            }
+        }
     };
 
     // Never enable `--kv-offload-dir` on Windows (and keep opt-in disabled unless configured).
@@ -1182,6 +1284,11 @@ pub fn solve_topology_plan(
 
     let (spec_type, spec_draft_n_max) = if geom.has_mtp_tensors {
         ("draft-mtp".to_string(), Some(3))
+    } else if !matches!(
+        fit_tier,
+        StrataFitTier::VramRamNvmeStream | StrataFitTier::ClusterHaldaStrata
+    ) {
+        ("ngram-simple".to_string(), None)
     } else {
         ("none".to_string(), None)
     };

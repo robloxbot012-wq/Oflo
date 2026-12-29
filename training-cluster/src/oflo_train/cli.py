@@ -3757,6 +3757,11 @@ def cmd_up(args: argparse.Namespace) -> int:
                                 run_id=run_id,
                                 verified_preflight=True,
                                 local_backend=backend,
+                                strata_mode=str(getattr(args, "strata_mode", "auto") or "auto"),
+                                strata_vram_cache_mb=int(getattr(args, "strata_vram_cache_mb", 0) or 0),
+                                strata_ram_cache_mb=int(getattr(args, "strata_ram_cache_mb", 0) or 0),
+                                strata_nvme_cache_dir=getattr(args, "strata_nvme_cache_dir", None),
+                                strata_routed_expert_lora=bool(getattr(args, "strata_routed_expert_lora", False)),
                             )
                             active_plan = cal.plan
                             hub.set_plan(active_plan)
@@ -3924,9 +3929,9 @@ def cmd_up(args: argparse.Namespace) -> int:
                                         coord_slot,
                                         backend,
                                         compute_dtype=prec_n.compute_dtype,
-                                        quantization_mode="none",
+                                        quantization_mode=prec_n.quantization_mode,
                                         lora_config=lora_spec,
-                                        probe_seq_len=512,
+                                        probe_seq_len=128,
                                     )
                                     # Re-scale measured layer_ms to 512-token reference if max_pos < 512
                                     c_tps = max(1e-3, coord_p1.measured_tps)
@@ -3954,6 +3959,13 @@ def cmd_up(args: argparse.Namespace) -> int:
                                         layer_ms_ckpt=max(0.06, c_ms_ckpt),
                                         measured_tps=c_tps,
                                         empirical=True,
+                                        resident_layer_weight_mb=c_ana.resident_layer_weight_mb,
+                                        routed_expert_layer_mb=c_ana.routed_expert_layer_mb,
+                                        strata_tile_workspace_mb=c_ana.strata_tile_workspace_mb,
+                                        ram_free_mb=c_ana.ram_free_mb,
+                                        nvme_read_mbps=c_ana.nvme_read_mbps,
+                                        nvme_cache_dir=c_ana.nvme_cache_dir,
+                                        is_server_pc=c_ana.is_server_pc,
                                     )
                                 except Exception:
                                     pass
@@ -3993,6 +4005,13 @@ def cmd_up(args: argparse.Namespace) -> int:
                                             layer_ms_ckpt=max(0.06, w_ms_ckpt),
                                             measured_tps=w_tps,
                                             empirical=True,
+                                            resident_layer_weight_mb=w_ana.resident_layer_weight_mb,
+                                            routed_expert_layer_mb=w_ana.routed_expert_layer_mb,
+                                            strata_tile_workspace_mb=w_ana.strata_tile_workspace_mb,
+                                            ram_free_mb=w_ana.ram_free_mb,
+                                            nvme_read_mbps=w_ana.nvme_read_mbps,
+                                            nvme_cache_dir=w_ana.nvme_cache_dir,
+                                            is_server_pc=w_ana.is_server_pc,
                                         )
 
                             cal = calibrate_cluster(

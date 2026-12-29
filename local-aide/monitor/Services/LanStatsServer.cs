@@ -63,8 +63,8 @@ public sealed partial class LanStatsServer : IDisposable
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
     internal Func<ClusterStatusSnapshot?>? ClusterStatusProviderOverride { get; set; }
-    private readonly HttpClient _clusterProxyHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
-    private readonly HttpClient _clusterTrainHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly HttpClient _clusterProxyHttp = OfloHttpClients.CreateLanClient(Timeout.InfiniteTimeSpan, TimeSpan.FromSeconds(3));
+    private readonly HttpClient _clusterTrainHttp = OfloHttpClients.CreateLanClient(Timeout.InfiniteTimeSpan, TimeSpan.FromSeconds(3));
     internal bool BackgroundServicesEnabled => _enableBackgroundServices;
     internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
 
@@ -87,7 +87,7 @@ public sealed partial class LanStatsServer : IDisposable
     private double _prevLlamaPredTokens = -1;
     private double _prevLlamaPredSec = -1;
     private DateTimeOffset _prevLlamaMetricsUtc = DateTimeOffset.MinValue;
-    private static readonly HttpClient LlamaMetricsHttp = new() { Timeout = TimeSpan.FromMilliseconds(600) };
+    private static readonly HttpClient LlamaMetricsHttp = OfloHttpClients.CreateLanClient(TimeSpan.FromMilliseconds(1500), TimeSpan.FromMilliseconds(400));
 
     public OfloConfigStore? OfloConfigStore { get; set; }
     public LanPairingManager? PairingManager { get; set; }
@@ -4108,6 +4108,13 @@ public sealed partial class LanStatsServer : IDisposable
                 if (_state != 0) return _state == 1;
                 try
                 {
+                    string nvsmiNvml = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                        "NVIDIA Corporation", "NVSMI", "nvml.dll");
+                    if (File.Exists(nvsmiNvml))
+                    {
+                        try { NativeLibrary.TryLoad(nvsmiNvml, out _); } catch { }
+                    }
                     if (nvmlInit_v2() != NVML_SUCCESS || nvmlDeviceGetHandleByIndex_v2(0, out var dev) != NVML_SUCCESS || dev == IntPtr.Zero)
                     {
                         Volatile.Write(ref _state, -1);

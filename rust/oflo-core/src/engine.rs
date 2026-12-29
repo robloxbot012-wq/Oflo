@@ -540,6 +540,21 @@ pub fn build_engine_plan_with_options(
         eng_obj.remove("loraScale");
         eng_obj.remove("modelDraft");
         eng_obj.remove("tensorOverrides");
+        eng_obj.remove("allCpuMoe");
+        eng_obj.remove("nCpuMoe");
+        eng_obj.remove("nCpuFfn");
+        eng_obj.remove("moeCacheMiB");
+        eng_obj.remove("perDeviceMoeCacheMiB");
+        eng_obj.remove("moeCacheCpuShare");
+        eng_obj.remove("useCudaMailbox");
+        eng_obj.remove("lazyMode");
+        eng_obj.remove("loadMode");
+        eng_obj.remove("fitEnabled");
+        eng_obj.remove("resolvedLlamaServerArgs");
+        eng_obj.remove("threads");
+        eng_obj.remove("threadsBatch");
+        eng_obj.remove("batchSize");
+        eng_obj.remove("ubatchSize");
     }
 
     eng_obj.insert("mode".into(), json!(engine_mode));
@@ -602,9 +617,7 @@ pub fn build_engine_plan_with_options(
             .into_owned()
     };
     if let Some(ref sp) = strata_plan {
-        if strata_mode == crate::strata::StrataMode::Auto
-            && sp.fit_tier != crate::strata::StrataFitTier::VramOnly
-        {
+        if strata_mode == crate::strata::StrataMode::Auto {
             crate::strata::apply_plan_to_engine_config(sp, &primary_model_path, &mut engine_config);
         } else if let Some(obj) = engine_config.as_object_mut() {
             obj.insert("strataSummary".into(), json!(sp.summary()));
@@ -694,7 +707,11 @@ pub fn build_llama_server_args(
     let slot_sim = cfg
         .get("slotPromptSimilarity")
         .and_then(Value::as_f64)
-        .unwrap_or(0.5);
+        .unwrap_or(0.10);
+    let keep_tokens = cfg
+        .get("keepTokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(512);
 
     let n_gpu_layers = cfg
         .get("nGpuLayers")
@@ -732,7 +749,7 @@ pub fn build_llama_server_args(
         if flash_attn { kv_type.to_string() } else { "f16".into() },
         "--context-shift".into(),
         "--keep".into(),
-        "-1".into(),
+        keep_tokens.to_string(),
         "--slot-prompt-similarity".into(),
         slot_sim.to_string(),
         "--slots".into(),
@@ -773,17 +790,24 @@ pub fn build_llama_server_args(
         a.push("-tb".into());
         a.push(tb.to_string());
     }
-    let prio = cfg.get("prio").and_then(Value::as_i64).unwrap_or(2);
+    let has_cpu_offload = cfg.get("allCpuMoe").and_then(Value::as_bool).unwrap_or(false)
+        || cfg.get("nCpuMoe").and_then(Value::as_u64).unwrap_or(0) > 0
+        || cfg.get("nCpuFfn").and_then(Value::as_u64).unwrap_or(0) > 0;
+    let default_prio = if has_cpu_offload { 1 } else { 0 };
+    let prio = cfg.get("prio").and_then(Value::as_i64).unwrap_or(default_prio);
     a.push("--prio".into());
     a.push(prio.to_string());
-    let prio_batch = cfg.get("prioBatch").and_then(Value::as_i64).unwrap_or(prio);
+    let prio_batch = cfg.get("prioBatch").and_then(Value::as_i64).unwrap_or(0);
     a.push("--prio-batch".into());
     a.push(prio_batch.to_string());
-    let poll = cfg.get("poll").and_then(Value::as_i64).unwrap_or(100);
+    let default_poll = if has_cpu_offload { 50 } else { 0 };
+    let poll = cfg.get("poll").and_then(Value::as_i64).unwrap_or(default_poll);
     if poll >= 0 {
         a.push("--poll".into());
         a.push(poll.to_string());
     }
+    a.push("--poll-batch".into());
+    a.push("0".into());
     let cache_reuse = cfg
         .get("cacheReuse")
         .and_then(Value::as_i64)
@@ -905,7 +929,15 @@ pub fn build_llama_server_args(
                 .iter()
                 .filter_map(|v| {
                     v.as_f64()
-                        .map(|f| format!("{f:.2}"))
+                        .map(|f| {
+                            let mut s = format!("{f:.4}");
+                            while s.ends_with('0')
+                                && s.split('.').nth(1).is_some_and(|d| d.len() > 2)
+                            {
+                                s.pop();
+                            }
+                            s
+                        })
                         .or_else(|| v.as_str().map(str::to_string))
                 })
                 .collect::<Vec<_>>()
@@ -960,7 +992,7 @@ pub fn build_llama_server_args(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "auto")
     {
-        if !(lazy == "on" && load_mode == "dio") {
+        if !(lazy == "on" && !matches!(load_mode, "mmap" | "mmap+mlock" | "auto")) {
             a.push("--lazy-mode".into());
             a.push(lazy.to_string());
         }
@@ -977,6 +1009,7 @@ pub fn build_llama_server_args(
         a.push(nf.to_string());
         strata_offload_active = true;
     }
+    let mut has_moe_cache = false;
     if let Some(per_dev) = cfg
         .get("perDeviceMoeCacheMiB")
         .or_else(|| cfg.get("moeCachePerDeviceMiB"))
@@ -991,19 +1024,23 @@ pub fn build_llama_server_args(
             a.push("--moe-cache-mib".into());
             a.push(joined.join(","));
             strata_offload_active = true;
+            has_moe_cache = per_dev.iter().filter_map(Value::as_u64).any(|n| n > 0);
         }
     } else if let Some(mib) = cfg.get("moeCacheMiB").and_then(Value::as_u64).filter(|&n| n > 0) {
         a.push("--moe-cache-mib".into());
         a.push(mib.to_string());
         strata_offload_active = true;
+        has_moe_cache = true;
     }
-    if let Some(share) = cfg
-        .get("moeCacheCpuShare")
-        .and_then(Value::as_f64)
-        .filter(|&f| f > 0.0 && f <= 1.0)
-    {
-        a.push("--moe-cache-cpu-share".into());
-        a.push(format!("{share:.2}"));
+    if has_moe_cache {
+        if let Some(share) = cfg
+            .get("moeCacheCpuShare")
+            .and_then(Value::as_f64)
+            .filter(|&f| f > 0.0 && f <= 1.0)
+        {
+            a.push("--moe-cache-cpu-share".into());
+            a.push(format!("{share:.2}"));
+        }
     }
     if cfg
         .get("useCudaMailbox")
@@ -1165,13 +1202,18 @@ pub fn stage_model_shards_atomic(
 // ============================================================================
 
 fn shared_health_http_client() -> &'static reqwest::Client {
-    crate::http_clients::fast_lan_client()
+    crate::http_clients::loopback_health_client()
 }
 
-/// Fires a non-blocking 1-token warmup request immediately after `llama-server` passes `/health`
-/// so CUDA graphs, scratch buffers, and KV cache pages are pre-allocated BEFORE the user's
-/// first interactive prompt arrives (shaving 1-3s off cold TTFT).
-fn spawn_post_health_warmup(probe_host: &str, engine_port: u16, model_tag: &str) {
+/// Fires a non-blocking 4-token warmup request immediately after `llama-server` passes `/health`
+/// so prefill + 1-tok decode CUDA graphs, scratch buffers, and Slot 0 KV cache pages are
+/// pre-allocated BEFORE the user's first interactive prompt arrives (shaving 1-3s off cold TTFT).
+fn spawn_post_health_warmup(
+    probe_host: &str,
+    engine_port: u16,
+    model_tag: &str,
+    api_key: Option<&str>,
+) {
     if cfg!(test) || env::var("OFLO_SKIP_WARMUP").ok().as_deref() == Some("1") {
         return;
     }
@@ -1181,21 +1223,34 @@ fn spawn_post_health_warmup(probe_host: &str, engine_port: u16, model_tag: &str)
     } else {
         model_tag.trim().to_string()
     };
+    let auth_header = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("Bearer {k}"));
     tokio::spawn(async move {
         let payload = json!({
             "model": model,
-            "messages": [{ "role": "user", "content": "ok" }],
+            "messages": [
+                { "role": "system", "content": "You are a concise, accurate coding and analysis assistant." },
+                { "role": "user", "content": "Reply ok." }
+            ],
             "max_tokens": 1,
             "temperature": 0,
             "stream": false,
-            "cache_prompt": true
+            "cache_prompt": true,
+            "id_slot": 0,
+            "chat_template_kwargs": { "enable_thinking": false }
         });
-        let _ = crate::http_clients::inference_client()
+        let mut req = crate::http_clients::inference_client()
             .post(&url)
-            .timeout(Duration::from_secs(20))
-            .json(&payload)
-            .send()
-            .await;
+            .timeout(Duration::from_secs(45))
+            .json(&payload);
+        if let Some(auth) = auth_header {
+            req = req.header("Authorization", auth);
+        }
+        if let Ok(resp) = req.send().await {
+            let _ = resp.bytes().await;
+        }
     });
 }
 
@@ -1207,7 +1262,11 @@ pub async fn probe_http_health(url: &str, timeout: Duration) -> bool {
         .send()
         .await
     {
-        Ok(resp) => resp.status().is_success(),
+        Ok(resp) => {
+            let ok = resp.status().is_success();
+            let _ = resp.bytes().await;
+            ok
+        }
         Err(_) => false,
     }
 }
@@ -1219,15 +1278,23 @@ pub async fn wait_for_health_or_exit(
     max_wait: Duration,
 ) -> Result<bool, String> {
     let client = shared_health_http_client();
-    let deadline = Instant::now() + max_wait;
+    let started = Instant::now();
+    let deadline = started + max_wait;
     while Instant::now() < deadline {
         if let Some(p) = pid {
             if !is_process_alive(p) {
                 return Err(format!("Process PID {p} exited before {url} became healthy."));
             }
         }
-        if let Ok(resp) = client.get(url).timeout(Duration::from_secs(2)).send().await {
-            if resp.status().is_success() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let req_timeout = remaining.min(Duration::from_millis(800));
+        if let Ok(resp) = client.get(url).timeout(req_timeout).send().await {
+            let ok = resp.status().is_success();
+            let _ = resp.bytes().await;
+            if ok {
                 if let Some(p) = pid {
                     if !is_process_alive(p) {
                         return Err(format!("Process PID {p} exited (port likely held by another process) before {url} became healthy."));
@@ -1241,7 +1308,19 @@ pub async fn wait_for_health_or_exit(
                 return Err(format!("Process PID {p} exited before {url} became healthy."));
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let elapsed = started.elapsed();
+        let step = if elapsed < Duration::from_secs(1) {
+            Duration::from_millis(25)
+        } else if elapsed < Duration::from_secs(5) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(100)
+        };
+        let sleep_for = step.min(deadline.saturating_duration_since(Instant::now()));
+        if sleep_for.is_zero() {
+            break;
+        }
+        tokio::time::sleep(sleep_for).await;
     }
     Ok(false)
 }
@@ -1359,19 +1438,21 @@ pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> Eng
 
     #[cfg(windows)]
     {
-        for pid in find_listening_llama_server_pids_on_port(engine_port) {
-            if !seen_pids.contains(&pid) {
-                seen_pids.push(pid);
-                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+        // Fast <0.1ms port-free gate: skip slow netstat/tasklist spawns when port is already free.
+        if std::net::TcpListener::bind(("127.0.0.1", engine_port)).is_err() {
+            for pid in find_listening_llama_server_pids_on_port(engine_port) {
+                if !seen_pids.contains(&pid) {
+                    seen_pids.push(pid);
+                    kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+                }
             }
-        }
-        // Give Windows a short window to release the listening socket before rebinding.
-        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
-        while std::time::Instant::now() < deadline {
-            if find_listening_llama_server_pids_on_port(engine_port).is_empty() {
-                break;
+            let deadline = std::time::Instant::now() + Duration::from_millis(1800);
+            while std::time::Instant::now() < deadline {
+                if std::net::TcpListener::bind(("127.0.0.1", engine_port)).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(120));
         }
     }
 
@@ -1470,18 +1551,20 @@ pub fn stop_verifyd_if_running(state_dir: &Path, verifyd_port: u16) -> EngineSto
     }
     #[cfg(windows)]
     {
-        for pid in find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd") {
-            if !seen_pids.contains(&pid) {
-                seen_pids.push(pid);
-                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+        if std::net::TcpListener::bind(("127.0.0.1", verifyd_port)).is_err() {
+            for pid in find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd") {
+                if !seen_pids.contains(&pid) {
+                    seen_pids.push(pid);
+                    kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+                }
             }
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
-        while std::time::Instant::now() < deadline {
-            if find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd").is_empty() {
-                break;
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                if std::net::TcpListener::bind(("127.0.0.1", verifyd_port)).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
     EngineStopResult {
@@ -1718,10 +1801,8 @@ pub fn spawn_llama_server_configured(
     model_path: &str,
 ) -> Result<u32, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let mut ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
+    let ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
     let ls_log_path = state_dir.join("llama-server-prod.log");
-    ls_args.push("--log-file".into());
-    ls_args.push(ls_log_path.to_string_lossy().into_owned());
     let ls_stdout = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1738,6 +1819,15 @@ pub fn spawn_llama_server_configured(
         .stdin(Stdio::null())
         .stdout(Stdio::from(ls_stdout))
         .stderr(Stdio::from(ls_stderr));
+    let uses_mmap_strata = engine_cfg
+        .get("loadMode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("mmap"))
+        && (engine_cfg.get("allCpuMoe").and_then(Value::as_bool).unwrap_or(false)
+            || engine_cfg.get("nCpuMoe").and_then(Value::as_u64).unwrap_or(0) > 0);
+    if uses_mmap_strata {
+        ls_cmd.env("LLAMA_MOE_CACHE_DIRECT_IO", "1");
+    }
 
     if let Some(lib_dir) = engine_exe.parent() {
         let cuda13 = lib_dir.join("cuda_v13");
@@ -1767,8 +1857,9 @@ pub fn spawn_llama_server_configured(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW (0x08000000) | HIGH_PRIORITY_CLASS (0x00000080)
-        ls_cmd.creation_flags(0x0800_0000 | 0x0000_0080);
+        // CREATE_NO_WINDOW (0x08000000) | ABOVE_NORMAL_PRIORITY_CLASS (0x00008000)
+        // Keeps llama-server above normal apps without priority-15 starving CUDA/RPC/router I/O.
+        ls_cmd.creation_flags(0x0800_0000 | 0x0000_8000);
     }
     #[cfg(not(windows))]
     hide_window(&mut ls_cmd);
@@ -1873,7 +1964,8 @@ pub async fn start_engine_stack(
             .await
         {
             Ok(true) => {
-                spawn_post_health_warmup("127.0.0.1", plan.engine_port, &plan.model_tag);
+                let api_key = plan.engine_config.get("apiKey").and_then(Value::as_str);
+                spawn_post_health_warmup("127.0.0.1", plan.engine_port, &plan.model_tag, api_key);
                 true
             }
             Ok(false) => {
@@ -2605,7 +2697,7 @@ fn read_new_log_tail_since(log_path: &Path, start_offset: u64, max_lines: usize)
     let slice = if (start_offset as usize) < bytes.len() {
         &bytes[start_offset as usize..]
     } else {
-        &[][..]
+        &bytes[..]
     };
     let text = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = text
@@ -2617,14 +2709,25 @@ fn read_new_log_tail_since(log_path: &Path, start_offset: u64, max_lines: usize)
     lines[start..].join(" | ")
 }
 
-async fn is_jstack_router_healthy(router_port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{router_port}/router/health");
-    shared_health_http_client()
+pub async fn is_jstack_router_alive(router_port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{router_port}/internal/cluster/pool-stats");
+    match shared_health_http_client()
         .get(&url)
-        .timeout(Duration::from_millis(900))
+        .timeout(Duration::from_millis(300))
         .send()
         .await
-        .is_ok_and(|r| r.status().is_success())
+    {
+        Ok(r) => {
+            let ok = r.status().is_success();
+            let _ = r.bytes().await;
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+async fn is_jstack_router_healthy(router_port: u16) -> bool {
+    is_jstack_router_alive(router_port).await
 }
 
 fn stop_ollama_if_squatting_router_port() {
@@ -2646,17 +2749,28 @@ fn stop_ollama_if_squatting_router_port() {
     }
 }
 
-async fn ensure_jstack_router_running_after_rpc_reload(
+pub async fn ensure_jstack_router_running_after_rpc_reload(
     state_dir: &Path,
     engine_dir: &Path,
     config_path: &Path,
     router_port: u16,
 ) {
-    if is_jstack_router_healthy(router_port).await {
+    ensure_jstack_router_running_with_hold(state_dir, engine_dir, config_path, router_port, false, 0)
+        .await;
+}
+
+async fn ensure_jstack_router_running_with_hold(
+    state_dir: &Path,
+    engine_dir: &Path,
+    config_path: &Path,
+    router_port: u16,
+    start_reconfiguring: bool,
+    hold_timeout_ms: u64,
+) {
+    if is_jstack_router_alive(router_port).await {
         return;
     }
     stop_ollama_if_squatting_router_port();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let Some(router_bin) = resolve_binary("jstack-router", state_dir, engine_dir, None) else {
         return;
     };
@@ -2677,12 +2791,24 @@ async fn ensure_jstack_router_running_after_rpc_reload(
         .stdin(Stdio::null())
         .stdout(Stdio::from(r_stdout))
         .stderr(Stdio::from(r_stderr));
+    if start_reconfiguring {
+        r_cmd.env("LOCAL_AIDE_START_RECONFIGURING", "1");
+        if hold_timeout_ms > 0 {
+            r_cmd.env("LOCAL_AIDE_RECONFIG_HOLD_TIMEOUT_MS", hold_timeout_ms.to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        r_cmd.creation_flags(0x0800_0000 | 0x0000_8000);
+    }
+    #[cfg(not(windows))]
     hide_window(&mut r_cmd);
     if let Ok(child) = r_cmd.spawn() {
         let _ = wait_for_health_or_exit(
-            &format!("http://127.0.0.1:{router_port}/router/health"),
+            &format!("http://127.0.0.1:{router_port}/internal/cluster/pool-stats"),
             Some(child.id()),
-            Duration::from_secs(12),
+            Duration::from_secs(5),
         )
         .await;
     }
@@ -2767,7 +2893,6 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 }
                 let _ = stop_verifyd_if_running(&sd, crate::cluster::models::DEFAULT_VERIFYD_PORT);
                 let _ = stop_llama_server_only_on_port(&sd, engine_port);
-                tokio::time::sleep(Duration::from_millis(100)).await;
                 let log_path = sd.join("llama-server-prod.log");
                 let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                 let pid = spawn_llama_server_configured(
@@ -2778,13 +2903,15 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     engine_port,
                     &model_path,
                 )?;
-                // Start jstack-router immediately alongside llama-server so :11434 responds in <200ms
-                // and queues incoming requests cleanly while llama-server finishes loading.
-                ensure_jstack_router_running_after_rpc_reload(
+                // Start jstack-router immediately alongside llama-server (with hold queue pre-armed)
+                // so :11434 responds in <200ms and queues requests while llama-server loads.
+                ensure_jstack_router_running_with_hold(
                     &sd,
                     &ed,
                     &cfg_file,
                     router_port,
+                    true,
+                    hold_timeout_ms,
                 )
                 .await;
                 let probe_host = if engine_host == "0.0.0.0" || engine_host == "::" {
@@ -2804,19 +2931,13 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                             .get("modelTag")
                             .and_then(Value::as_str)
                             .unwrap_or("default");
-                        spawn_post_health_warmup(probe_host, engine_port, warmup_model);
-                        ensure_jstack_router_running_after_rpc_reload(
-                            &sd,
-                            &ed,
-                            &cfg_file,
-                            router_port,
-                        )
-                        .await;
+                        let api_key = cfg_val.get("apiKey").and_then(Value::as_str);
+                        spawn_post_health_warmup(probe_host, engine_port, warmup_model, api_key);
                         Ok(())
                     }
                     Ok(false) => {
                         kill_pid_best_effort(pid);
-                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
+                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
                         if tail.is_empty() {
                             Err(format!(
                                 "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
@@ -2831,7 +2952,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     }
                     Err(e) => {
                         kill_pid_best_effort(pid);
-                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
+                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
                         if tail.is_empty() {
                             Err(format!(
                                 "llama-server failed during RPC pool reconfigure (no new log output — possible mismatched CUDA/CPU DLL ABI or GPU OOM): {e}"

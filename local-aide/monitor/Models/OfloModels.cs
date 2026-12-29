@@ -328,8 +328,30 @@ public sealed record GgufHeaderInfo(
     [property: JsonPropertyName("expertUsedCount")] int ExpertUsedCount,
     [property: JsonPropertyName("hasMtpTensors")] bool HasMtpTensors,
     [property: JsonPropertyName("hasChatTemplate")] bool HasChatTemplate,
-    [property: JsonPropertyName("paramBillionsEst")] double ParamBillionsEst
-);
+    [property: JsonPropertyName("paramBillionsEst")] double ParamBillionsEst,
+    [property: JsonPropertyName("embeddingLength")] int EmbeddingLength = 0,
+    [property: JsonPropertyName("expertSharedCount")] int ExpertSharedCount = 0,
+    [property: JsonPropertyName("encoderBlockCount")] int EncoderBlockCount = 0,
+    [property: JsonPropertyName("hasEngramTensors")] bool HasEngramTensors = false,
+    [property: JsonPropertyName("engramBytes")] ulong EngramBytes = 0,
+    [property: JsonPropertyName("engramTensorNames")] string[]? EngramTensorNames = null,
+    [property: JsonPropertyName("routedExpertBytes")] ulong RoutedExpertBytes = 0,
+    [property: JsonPropertyName("nonExpertBytes")] ulong NonExpertBytes = 0,
+    [property: JsonPropertyName("leadingDenseBlockCount")] int LeadingDenseBlockCount = 0,
+    [property: JsonPropertyName("kvLoraRank")] int KvLoraRank = 0,
+    [property: JsonPropertyName("ropeDim")] int RopeDim = 0,
+    [property: JsonPropertyName("hasSparseAttn")] bool HasSparseAttn = false,
+    [property: JsonPropertyName("hasPleTensors")] bool HasPleTensors = false,
+    [property: JsonPropertyName("pleBytes")] ulong PleBytes = 0,
+    [property: JsonPropertyName("denseFfnBytes")] ulong DenseFfnBytes = 0,
+    [property: JsonPropertyName("embdAndOutputBytes")] ulong EmbdAndOutputBytes = 0,
+    [property: JsonPropertyName("perLayer")] JsonElement[]? PerLayer = null,
+    [property: JsonPropertyName("lookupSpans")] JsonElement[]? LookupSpans = null
+)
+{
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
+}
 
 public sealed record ActiveModelSelection(
     [property: JsonPropertyName("tag")] string Tag,

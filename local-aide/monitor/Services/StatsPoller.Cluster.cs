@@ -634,12 +634,14 @@ public sealed partial class StatsPoller
                 using var disc = new LanDiscoveryService();
                 bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(cfg);
                 bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
+                bool wifiOnly = cfg.Cluster?.TransportMode == ClusterTransportMode.WifiLan;
                 var hints = ResolveServerCandidateIps(cfg);
                 found = await disc.ScanAsync(
                     timeout: TimeSpan.FromMilliseconds(1600),
                     ct: _cts.Token,
                     allowWiredLinkLocal: allowLl,
                     ethernetOnly: ethOnly,
+                    wifiOnly: wifiOnly,
                     hintIps: hints).ConfigureAwait(false);
             }
 

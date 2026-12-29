@@ -84,6 +84,11 @@ public partial class LocalTrainingView : UserControl
             if (store != null)
                 store.ConfigChanged -= OnOfloConfigChanged;
         };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+                DrawCharts(_lastSnap, includeGpuCharts: true);
+        };
 
         UpdateMethodSegmentStyles();
         UpdatePackMixSummary();
@@ -2132,7 +2137,7 @@ public partial class LocalTrainingView : UserControl
         UpdateClusterTrainingPoolPill(ResolveConfigStore()?.Load(), ts);
         RenderRunDetails(ts, tState, activeMethodKey);
         RenderTrainingLogs(ts);
-        DrawCharts(s);
+        DrawCharts(s, includeGpuCharts: false);
     }
 
     private static double? ValidLossScalar(double? value) =>
@@ -2368,9 +2373,11 @@ public partial class LocalTrainingView : UserControl
         }
     }
 
-    public void DrawCharts(StatsSnapshot s)
+    private ClusterGpuLayoutMode? _lastChartsLayoutMode;
+
+    public void DrawCharts(StatsSnapshot s, bool includeGpuCharts = true)
     {
-        if (Visibility != Visibility.Visible) return;
+        if (Visibility != Visibility.Visible || !IsVisible) return;
 
         var ts = s.TrainingStatus ?? new TrainingStatus();
         var lossHist = ts.LossHistory ?? new List<double>();
@@ -2402,30 +2409,33 @@ public partial class LocalTrainingView : UserControl
             emptyMessage: testHist.Count > 0 ? "" : "Waiting for training & testing loss steps...");
 
         DrawTestingLossSeries(TrainLossCanvas, testHist, testSteps, lossHist.Count, lossMax, cyan);
-        TrainClusterGpuCharts.RedrawCharts();
+        if (includeGpuCharts)
+            TrainClusterGpuCharts.RedrawCharts();
     }
 
     private void ApplyChartsLayoutMode(ClusterGpuLayoutMode mode)
     {
+        if (_lastChartsLayoutMode == mode) return;
+        _lastChartsLayoutMode = mode;
         switch (mode)
         {
             case ClusterGpuLayoutMode.ExpandedSideScroll:
                 TrainLossCol.Width = new GridLength(0.40, GridUnitType.Star);
                 TrainGpuCol.Width = new GridLength(0.60, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(260);
-                TrainChartsRow.MinHeight = 250;
+                TrainChartsRow.Height = new GridLength(330);
+                TrainChartsRow.MinHeight = 310;
                 break;
             case ClusterGpuLayoutMode.Grid2To4:
                 TrainLossCol.Width = new GridLength(0.45, GridUnitType.Star);
                 TrainGpuCol.Width = new GridLength(0.55, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(240);
-                TrainChartsRow.MinHeight = 220;
+                TrainChartsRow.Height = new GridLength(300);
+                TrainChartsRow.MinHeight = 280;
                 break;
             default:
                 TrainLossCol.Width = new GridLength(1, GridUnitType.Star);
                 TrainGpuCol.Width = new GridLength(1, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(178);
-                TrainChartsRow.MinHeight = 165;
+                TrainChartsRow.Height = new GridLength(188);
+                TrainChartsRow.MinHeight = 175;
                 break;
         }
     }

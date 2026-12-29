@@ -184,10 +184,10 @@ public partial class SupervisorRailControl : UserControl
             grid.Children.Add(activityText);
 
             var loadPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            string liveSuffix = node.LiveGpuUtilPct.HasValue ? string.Create(CultureInfo.InvariantCulture, $" · Live {node.LiveGpuUtilPct.Value:0}%") : "";
+            double displayGpuPct = Math.Clamp(node.LiveGpuUtilPct ?? node.ExpectedComputeLoadPct, 0.0, 100.0);
             var loadText = new TextBlock
             {
-                Text = string.Create(CultureInfo.InvariantCulture, $"{node.ExpectedVramLoadPct:0}% VRAM · ~{node.ExpectedComputeLoadPct:0}% GPU{liveSuffix}"),
+                Text = string.Create(CultureInfo.InvariantCulture, $"{node.ExpectedVramLoadPct:0}% VRAM · {displayGpuPct:0}% GPU"),
                 FontFamily = uiFont,
                 FontSize = 11,
                 FontWeight = FontWeights.Medium,
@@ -199,7 +199,7 @@ public partial class SupervisorRailControl : UserControl
             loadPanel.Children.Add(loadText);
 
             // Sleek rounded 5px pill load bar matching Local GPU pool bars
-            double fillPct = Math.Clamp(node.ExpectedComputeLoadPct, 0.0, 100.0);
+            double fillPct = displayGpuPct;
             var barTrack = new Border
             {
                 Width = 56,

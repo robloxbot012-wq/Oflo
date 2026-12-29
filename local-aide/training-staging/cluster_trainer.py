@@ -1849,7 +1849,10 @@ def write_hardware_maximized_config(
 
     # Keep existing 35B/large-model saturation profiles safe if present, otherwise align profiles to maximized hardware
     model_hint = str(merged.get("base_model_tag") or merged.get("base_model") or "").lower()
-    is_large_30b = any(tok in model_hint for tok in ("35b", "32b", "30b", "70b", "qwen4"))
+    is_large_30b = any(
+        tok in model_hint
+        for tok in ("35b", "32b", "30b", "70b", "100b", "219b", "235b", "671b", "qwen4", "deepseek", "moe")
+    )
     if not is_large_30b:
         merged["gpu_saturation_profiles"] = [
             {"name": "cluster-max", "offload_layers": 0, "offload_embedding": False, "batch_size": bs, "grad_accum": ga, "max_seq_len": seq},

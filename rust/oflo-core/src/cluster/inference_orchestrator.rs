@@ -353,6 +353,17 @@ pub trait OrchestratorRuntimeHooks: Send + Sync {
     fn verify_verifyd_healthy(&self, _verifyd_port: u16) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    fn verify_router_healthy(&self, _router_base_url: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn ensure_router_running(
+        &self,
+        _state_dir: PathBuf,
+        _engine_dir: PathBuf,
+        _router_base_url: String,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>>;
 }
 
@@ -634,18 +645,71 @@ where
         })
     }
 
+    fn verify_router_healthy(&self, router_base_url: String) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let base = router_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{base}/internal/cluster/pool-stats");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("GET {url} failed: {e}"))?;
+            let ok = resp.status().is_success();
+            let _ = resp.bytes().await;
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("GET {url} returned non-2xx"))
+            }
+        })
+    }
+
+    fn ensure_router_running(
+        &self,
+        state_dir: PathBuf,
+        engine_dir: PathBuf,
+        router_base_url: String,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let port = parse_helper_ip_port(&router_base_url)
+                .map(|(_, p)| p)
+                .unwrap_or(crate::engine::DEFAULT_ROUTER_PORT);
+            let cfg_path = state_dir.join("engine-config.json");
+            let effective_cfg = if cfg_path.is_file() {
+                cfg_path
+            } else {
+                engine_dir.join("engine-config.json")
+            };
+            crate::engine::ensure_jstack_router_running_after_rpc_reload(
+                &state_dir,
+                &engine_dir,
+                &effective_cfg,
+                port,
+            )
+            .await;
+            Ok(())
+        })
+    }
+
     fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>> {
         let client = self.http.clone();
         Box::pin(async move {
             let resp = client
-                .get("http://127.0.0.1:11436/props")
+                .get("http://127.0.0.1:11436/health")
+                .timeout(Duration::from_secs(3))
                 .send()
                 .await
-                .map_err(|e| format!("GET /props failed: {e}"))?;
-            if resp.status().is_success() {
+                .map_err(|e| format!("GET /health failed: {e}"))?;
+            let status = resp.status();
+            let _ = resp.bytes().await;
+            if status.is_success() {
                 Ok(())
             } else {
-                Err(format!("GET /props returned HTTP {}", resp.status()))
+                Err(format!("GET /health returned HTTP {}", status))
             }
         })
     }
@@ -704,6 +768,8 @@ impl InferenceOrchestratorHandle {
 /// Cooldown before retrying an identical topology fingerprint after a failed `llama-server` reload,
 /// preventing infinite crash/disconnect loops while allowing instant retry on explicit config/model change.
 const FAILED_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
+/// Cooldown after an RPC pool launch fails before retrying RPC again (Solo Strata runs uninterrupted in between).
+const RPC_DEMOTE_COOLDOWN: Duration = Duration::from_secs(90);
 
 /// Core single-writer actor driving `OrchestratorState`.
 pub struct InferenceOrchestratorActor {
@@ -718,6 +784,8 @@ pub struct InferenceOrchestratorActor {
     last_error: Option<String>,
     last_failed_fingerprint: Option<String>,
     last_failed_at: Option<Instant>,
+    rpc_demoted_until: Option<Instant>,
+    consecutive_health_failures: u32,
 }
 
 impl InferenceOrchestratorActor {
@@ -750,6 +818,8 @@ impl InferenceOrchestratorActor {
             last_error: None,
             last_failed_fingerprint: None,
             last_failed_at: None,
+            rpc_demoted_until: None,
+            consecutive_health_failures: 0,
         };
         let join = tokio::spawn(async move {
             let mut health_tick = tokio::time::interval(Duration::from_secs(10));
@@ -760,6 +830,32 @@ impl InferenceOrchestratorActor {
                     ev_opt = rx.recv() => {
                         match ev_opt {
                             Some(OrchestratorEvent::Shutdown) | None => break,
+                            Some(OrchestratorEvent::ReconcileRequested(mut best_reason)) => {
+                                // Coalesce bursty ReconcileRequested events queued during reloads.
+                                let mut deferred: Vec<OrchestratorEvent> = Vec::new();
+                                let mut shutdown = false;
+                                while let Ok(next) = rx.try_recv() {
+                                    match next {
+                                        OrchestratorEvent::Shutdown => {
+                                            shutdown = true;
+                                            break;
+                                        }
+                                        OrchestratorEvent::ReconcileRequested(r) => {
+                                            if reconcile_reason_priority(&r) > reconcile_reason_priority(&best_reason) {
+                                                best_reason = r;
+                                            }
+                                        }
+                                        other => deferred.push(other),
+                                    }
+                                }
+                                if shutdown {
+                                    break;
+                                }
+                                actor.handle_event(OrchestratorEvent::ReconcileRequested(best_reason)).await;
+                                for ev in deferred {
+                                    actor.handle_event(ev).await;
+                                }
+                            }
                             Some(other) => actor.handle_event(other).await,
                         }
                     }
@@ -919,23 +1015,35 @@ impl InferenceOrchestratorActor {
             return;
         }
 
-        // Reset draft demotion and failed-reload cooldown when model or config explicitly changes.
+        // Reset draft demotion, RPC demotion, and failed-reload cooldown when model or config explicitly changes.
         if matches!(reason, TransitionReason::ModelChanged | TransitionReason::ConfigChanged) {
             self.set_draft_demoted(false);
             self.last_failed_fingerprint = None;
             self.last_failed_at = None;
+            self.rpc_demoted_until = None;
         }
         self.force_pipeline_pool = input.options.force_pipeline_pool;
 
         let mut opts = input.options.clone();
         opts.draft_demoted = opts.draft_demoted || self.draft_demoted;
 
+        // If RPC was recently demoted after a live reload failure, plan Solo Strata cleanly
+        // so inference stays alive instead of crash-looping every 30s.
+        let rpc_temporarily_demoted = self
+            .rpc_demoted_until
+            .is_some_and(|until| Instant::now() < until);
+        let planning_workers = if rpc_temporarily_demoted {
+            &[][..]
+        } else {
+            &input.remote_workers[..]
+        };
+
         let plan = plan_inference_pool_with_options(
             input.cluster_epoch,
             &input.coordinator_ip,
             &input.auth_token,
             &input.primary_node,
-            &input.remote_workers,
+            planning_workers,
             &input.model_tag,
             &input.model_digest,
             input.model_gguf_mb,
@@ -951,14 +1059,71 @@ impl InferenceOrchestratorActor {
             .cloned()
             .unwrap_or_default();
 
-        // Self-healing liveness probe: detect a dead llama-server OR oflo-verifyd (e.g. after
-        // AutoUpdate restart or GPU crash) even when topology fingerprint is unchanged!
+        // Self-healing liveness probe: detect a dead llama-server OR oflo-verifyd OR dead jstack-router
+        // (e.g. after AutoUpdate restart or GPU crash) even when topology fingerprint is unchanged!
         let verifyd_port = crate::cluster::models::DEFAULT_VERIFYD_PORT;
-        let engine_healthy = if previous.draft_assignment.is_some() {
-            self.hooks.verify_verifyd_healthy(verifyd_port).await.is_ok()
+        let health_probe_res = if previous.draft_assignment.is_some() {
+            self.hooks.verify_verifyd_healthy(verifyd_port).await
         } else {
-            self.hooks.verify_engine_props_healthy().await.is_ok()
+            self.hooks.verify_engine_props_healthy().await
         };
+        let mut engine_healthy = health_probe_res.is_ok();
+        if engine_healthy {
+            self.consecutive_health_failures = 0;
+        } else if matches!(reason, TransitionReason::PeriodicHealthCheck)
+            && !previous.applied_fingerprint.is_empty()
+        {
+            let err_str = health_probe_res
+                .as_ref()
+                .err()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let definitely_dead = err_str.contains("connection refused")
+                || err_str.contains("os error 10061")
+                || err_str.contains("refused");
+            let active_slots = self
+                .hooks
+                .query_router_active_slots(input.router_base_url.clone())
+                .await
+                .map(|(active, _)| active)
+                .unwrap_or(0);
+            self.consecutive_health_failures = self.consecutive_health_failures.saturating_add(1);
+            // Never kill a busy engine mid-inference on a transient /health timeout!
+            if !definitely_dead && (active_slots > 0 || self.consecutive_health_failures < 3) {
+                engine_healthy = true;
+            }
+        }
+
+        // Ensure jstack-router (:11434) is always alive when the engine is healthy (fixes OTA update dead-router bug).
+        if engine_healthy
+            && self
+                .hooks
+                .verify_router_healthy(input.router_base_url.clone())
+                .await
+                .is_err()
+        {
+            let _ = self
+                .hooks
+                .ensure_router_running(
+                    input.state_dir.clone(),
+                    input.engine_dir.clone(),
+                    input.router_base_url.clone(),
+                )
+                .await;
+            let _ = self
+                .hooks
+                .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
+                .await;
+            let _ = self
+                .hooks
+                .push_router_bridge_config(
+                    input.router_base_url.clone(),
+                    plan.draft_assignment.clone(),
+                    input.cluster_epoch,
+                    input.auth_token.clone(),
+                )
+                .await;
+        }
 
         // Idempotency check: identical topology fingerprint never triggers redundant reloads
         // as long as the active inference engine itself is alive.
@@ -1342,60 +1507,9 @@ impl InferenceOrchestratorActor {
             estimate_link_bytes_per_sec(plan.slowest_rpc_link_class),
         );
         let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 240_000);
-        let _ = self
-            .hooks
-            .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
-            .await;
 
-        // 2) Enter Draining state and poll GET /internal/cluster/pool-stats up to drain_grace.
-        let started_at = Instant::now();
-        let deadline = started_at + self.drain_grace;
-        self.state = OrchestratorState::Draining {
-            previous: Box::new(previous.clone()),
-            target: Box::new(plan.clone()),
-            started_at,
-            deadline,
-            reason: reason.clone(),
-        };
-        self.publish_snapshot();
-
-        while Instant::now() < deadline {
-            if self.hooks.is_training_active() {
-                let _ = self
-                    .hooks
-                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
-                    .await;
-                self.hooks.clear_inference_work_units();
-                self.state = OrchestratorState::TrainingPaused {
-                    resume_hint_fingerprint: None,
-                    paused_at: Utc::now(),
-                };
-                self.publish_snapshot();
-                return;
-            }
-            match self
-                .hooks
-                .query_router_active_slots(input.router_base_url.clone())
-                .await
-            {
-                Ok((0, _)) => break,
-                Ok((_, _)) => {
-                    tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await;
-                }
-                Err(_) => break,
-            }
-        }
-
-        if self.hooks.is_training_active() {
-            let _ = self
-                .hooks
-                .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
-                .await;
-            self.enter_training_paused().await;
-            return;
-        }
-
-        // 3) Dispatch WorkUnitSpec::RpcBackbone to target workers and await WorkerPhase::RpcServing.
+        // 1) Dispatch WorkUnitSpec::RpcBackbone to target workers and await WorkerPhase::RpcServing
+        // BEFORE freezing jstack-router hold queue or draining ServerPC's healthy engine!
         self.hooks.assign_worker_units(&plan);
         let rpc_node_ids: Vec<String> = plan
             .assignments
@@ -1408,14 +1522,6 @@ impl InferenceOrchestratorActor {
             let mut all_rpc_ready = false;
             while Instant::now() < ready_deadline {
                 if self.hooks.is_training_active() {
-                    let _ = self
-                        .hooks
-                        .set_router_reconfiguring(
-                            input.router_base_url.clone(),
-                            false,
-                            hold_timeout_ms,
-                        )
-                        .await;
                     self.enter_training_paused().await;
                     return;
                 }
@@ -1423,23 +1529,78 @@ impl InferenceOrchestratorActor {
                     all_rpc_ready = true;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                let rem = ready_deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(Duration::from_millis(50).min(rem)).await;
             }
             if !all_rpc_ready {
-                let _ = self
-                    .hooks
-                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
-                    .await;
-                self.last_error = Some(format!(
-                    "RPC worker(s) [{}] did not reach RpcServing within {}s; preserving current topology.",
+                let err_msg = format!(
+                    "RPC worker(s) [{}] did not reach RpcServing within {}s; falling back to Solo Strata.",
                     rpc_node_ids.join(", "),
                     self.worker_ready_timeout.as_secs()
-                ));
+                );
+                self.hooks.clear_inference_work_units();
+                self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                self.last_error = Some(err_msg);
                 self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
                 self.last_failed_at = Some(Instant::now());
-                self.state = OrchestratorState::from_active(previous);
-                self.publish_snapshot();
+                if !engine_healthy {
+                    self.try_solo_strata_fallback(&input, &opts, &previous, hold_timeout_ms)
+                        .await;
+                } else {
+                    self.state = OrchestratorState::from_active(previous);
+                    self.publish_snapshot();
+                }
                 return;
+            }
+        }
+
+        // 2) Arm jstack-router hold queue and drain active slots only when a healthy engine is running.
+        let _ = self
+            .hooks
+            .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
+            .await;
+
+        let skip_drain = !engine_healthy
+            || matches!(reason, TransitionReason::PeerUnhealthy)
+            || (matches!(reason, TransitionReason::Startup) && previous.applied_fingerprint.is_empty());
+        if !skip_drain {
+            let started_at = Instant::now();
+            let deadline = started_at + self.drain_grace;
+            self.state = OrchestratorState::Draining {
+                previous: Box::new(previous.clone()),
+                target: Box::new(plan.clone()),
+                started_at,
+                deadline,
+                reason: reason.clone(),
+            };
+            self.publish_snapshot();
+
+            while Instant::now() < deadline {
+                if self.hooks.is_training_active() {
+                    let _ = self
+                        .hooks
+                        .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                        .await;
+                    self.hooks.clear_inference_work_units();
+                    self.state = OrchestratorState::TrainingPaused {
+                        resume_hint_fingerprint: None,
+                        paused_at: Utc::now(),
+                    };
+                    self.publish_snapshot();
+                    return;
+                }
+                match self
+                    .hooks
+                    .query_router_active_slots(input.router_base_url.clone())
+                    .await
+                {
+                    Ok((0, _)) => break,
+                    Ok((_, _)) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        tokio::time::sleep(Duration::from_millis(30).min(rem)).await;
+                    }
+                    Err(_) => break,
+                }
             }
         }
 
@@ -1488,7 +1649,9 @@ impl InferenceOrchestratorActor {
             strata_plan: plan.strata_plan.clone(),
             load_timeout,
             hold_timeout_ms,
-            router_reconfiguring_url: Some(input.router_base_url.clone()),
+            // Orchestrator already owns the router hold-queue bracket (true before drain,
+            // false strictly AFTER push_router_backends + push_router_bridge_config).
+            router_reconfiguring_url: None,
         };
 
         let reload_res = self
@@ -1498,7 +1661,6 @@ impl InferenceOrchestratorActor {
 
         match reload_res {
             Ok(outcome) if outcome.ok => {
-                let _ = self.hooks.verify_engine_props_healthy().await;
                 let _ = self
                     .hooks
                     .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
@@ -1536,33 +1698,155 @@ impl InferenceOrchestratorActor {
                 self.last_error = None;
                 self.last_failed_fingerprint = None;
                 self.last_failed_at = None;
+                self.consecutive_health_failures = 0;
                 self.state = OrchestratorState::from_active(next_topo);
             }
             Ok(outcome) => {
-                // Reload returned ok=false (already rolled back .bak + restarted fallback).
                 self.hooks.clear_inference_work_units();
+                let fail_msg = outcome.error_detail.or(Some(outcome.message));
+                self.last_error = fail_msg;
+                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
+                self.last_failed_at = Some(Instant::now());
+                if !plan.rpc_endpoints.is_empty() {
+                    self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                    let fallback_ok = self
+                        .hooks
+                        .verify_engine_props_healthy()
+                        .await
+                        .is_ok();
+                    if !fallback_ok {
+                        self.try_solo_strata_fallback(&input, &opts, &previous, hold_timeout_ms)
+                            .await;
+                        return;
+                    }
+                }
                 let _ = self
                     .hooks
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
                     .await;
-                self.last_error = outcome.error_detail.or(Some(outcome.message));
-                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
-                self.last_failed_at = Some(Instant::now());
                 self.state = OrchestratorState::from_active(previous);
             }
             Err(err) => {
                 self.hooks.clear_inference_work_units();
+                self.last_error = Some(err);
+                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
+                self.last_failed_at = Some(Instant::now());
+                if !plan.rpc_endpoints.is_empty() {
+                    self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                    let fallback_ok = self
+                        .hooks
+                        .verify_engine_props_healthy()
+                        .await
+                        .is_ok();
+                    if !fallback_ok {
+                        self.try_solo_strata_fallback(&input, &opts, &previous, hold_timeout_ms)
+                            .await;
+                        return;
+                    }
+                }
                 let _ = self
                     .hooks
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
                     .await;
-                self.last_error = Some(err);
-                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
-                self.last_failed_at = Some(Instant::now());
                 self.state = OrchestratorState::from_active(previous);
             }
         }
         self.publish_snapshot();
+    }
+
+    async fn try_solo_strata_fallback(
+        &mut self,
+        input: &ReconcileInput,
+        opts: &InferencePoolOptions,
+        previous: &ActiveTopology,
+        hold_timeout_ms: u64,
+    ) {
+        let mut solo_opts = opts.clone();
+        solo_opts.force_pipeline_pool = false;
+        let solo_plan = plan_inference_pool_with_options(
+            input.cluster_epoch,
+            &input.coordinator_ip,
+            &input.auth_token,
+            &input.primary_node,
+            &[],
+            &input.model_tag,
+            &input.model_digest,
+            input.model_gguf_mb,
+            input.kv_cache_mb,
+            input.primary_max_slots,
+            input.ctx_size,
+            &solo_opts,
+        );
+        let solo_reconf = RpcPoolReconfigureOptions {
+            device_order: solo_plan.device_order.clone(),
+            rpc_endpoints: Vec::new(),
+            tensor_split: None,
+            strata_plan: solo_plan.strata_plan.clone(),
+            load_timeout: Duration::from_secs(90),
+            hold_timeout_ms,
+            router_reconfiguring_url: None,
+        };
+        let solo_res = self
+            .hooks
+            .reload_llama_server(input.state_dir.clone(), input.engine_dir.clone(), solo_reconf)
+            .await;
+        match solo_res {
+            Ok(o) if o.ok => {
+                let _ = self
+                    .hooks
+                    .push_router_backends(
+                        input.router_base_url.clone(),
+                        solo_plan.router_payload.clone(),
+                    )
+                    .await;
+                let _ = self
+                    .hooks
+                    .push_router_bridge_config(
+                        input.router_base_url.clone(),
+                        None,
+                        input.cluster_epoch,
+                        input.auth_token.clone(),
+                    )
+                    .await;
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.state = OrchestratorState::from_active(ActiveTopology {
+                    pool_mode: InferencePoolMode::Solo,
+                    applied_fingerprint: solo_plan.desired_topology_fingerprint.clone(),
+                    device_order: solo_plan.device_order,
+                    rpc_endpoints: Vec::new(),
+                    tensor_split: Vec::new(),
+                    pipeline_stages: solo_plan.per_node_layers,
+                    node_activities: solo_plan.node_activities,
+                    draft_assignment: None,
+                    measured_tok_per_sec: previous.measured_tok_per_sec,
+                    speculative_accept_rate: None,
+                });
+            }
+            _ => {
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.state = OrchestratorState::from_active(previous.clone());
+            }
+        }
+        self.publish_snapshot();
+    }
+}
+
+fn reconcile_reason_priority(reason: &TransitionReason) -> u8 {
+    match reason {
+        TransitionReason::ModelChanged => 8,
+        TransitionReason::ConfigChanged => 7,
+        TransitionReason::PeerUnhealthy => 6,
+        TransitionReason::DraftDemoted => 5,
+        TransitionReason::TrainingResumed => 4,
+        TransitionReason::LeaseChanged => 3,
+        TransitionReason::Startup => 2,
+        TransitionReason::PeriodicHealthCheck => 1,
     }
 }
 

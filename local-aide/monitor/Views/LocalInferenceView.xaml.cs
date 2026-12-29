@@ -19,7 +19,9 @@ public partial class LocalInferenceView : UserControl
     private StatsSnapshot _lastSnap = new();
     private string _lastActiveTasksFingerprint = "";
     private string _lastRecentJobsFingerprint = "";
+    private readonly List<(string Ts, TextBox AgoBox)> _recentJobAgeBoxes = new();
     private string _lastWorkerCardsFingerprint = "";
+    private ClusterGpuLayoutMode? _lastChartsLayoutMode;
 
     public event Action<string, int>? StopJobRequested;
     public event Action? StopAllJobsRequested;
@@ -29,6 +31,11 @@ public partial class LocalInferenceView : UserControl
         InitializeComponent();
         Loaded += (_, _) => ThemeManager.Instance.ThemeChanged += OnThemeChanged;
         Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+                DrawCharts(_lastSnap, includeGpuCharts: true);
+        };
     }
 
     private void OnThemeChanged(AppAppearance _)
@@ -89,7 +96,7 @@ public partial class LocalInferenceView : UserControl
         ApplyChartsLayoutMode(gpuLayoutMode);
 
         RenderClusterTelemetryStrip(s);
-        DrawCharts(s);
+        DrawCharts(s, includeGpuCharts: false);
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
         RenderRecentJobs(s.RecentJobs);
@@ -97,25 +104,30 @@ public partial class LocalInferenceView : UserControl
 
     private void ApplyChartsLayoutMode(ClusterGpuLayoutMode mode)
     {
+        if (_lastChartsLayoutMode == mode) return;
+        _lastChartsLayoutMode = mode;
         switch (mode)
         {
             case ClusterGpuLayoutMode.ExpandedSideScroll:
                 TpsChartCol.Width = new GridLength(1.05, GridUnitType.Star);
                 GpuChartCol.Width = new GridLength(1.25, GridUnitType.Star);
                 ChartsRow.Height = GridLength.Auto;
-                ChartsRow.MinHeight = 320;
+                ChartsRow.MinHeight = 360;
+                if (GpuChartRow != null) GpuChartRow.MinHeight = 230;
                 break;
             case ClusterGpuLayoutMode.Grid2To4:
                 TpsChartCol.Width = new GridLength(1.20, GridUnitType.Star);
                 GpuChartCol.Width = new GridLength(1.10, GridUnitType.Star);
                 ChartsRow.Height = GridLength.Auto;
-                ChartsRow.MinHeight = 320;
+                ChartsRow.MinHeight = 340;
+                if (GpuChartRow != null) GpuChartRow.MinHeight = 205;
                 break;
             default:
                 TpsChartCol.Width = new GridLength(1.45, GridUnitType.Star);
                 GpuChartCol.Width = new GridLength(1.0, GridUnitType.Star);
                 ChartsRow.Height = GridLength.Auto;
                 ChartsRow.MinHeight = 310;
+                if (GpuChartRow != null) GpuChartRow.MinHeight = 160;
                 break;
         }
     }
@@ -269,8 +281,10 @@ public partial class LocalInferenceView : UserControl
                     var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? FontFamily;
                     foreach (var n in contribNodes)
                     {
-                        bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
+                        bool rawErr = !string.IsNullOrWhiteSpace(n.WorkerError)
                             || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                        bool isErr = rawErr
+                            && !ClusterTelemetryFormatter.IsTrainingDomainError(n.WorkerErrorDomain, n.WorkerError);
                         double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
                         bool vramTight = !isErr && vramPct >= 90.0;
 
@@ -281,7 +295,7 @@ public partial class LocalInferenceView : UserControl
                             Padding = new Thickness(14, 11, 14, 11),
                             Margin = new Thickness(5, 0, 5, 6),
                             SnapsToDevicePixels = true,
-                            ToolTip = string.IsNullOrWhiteSpace(n.WorkerError)
+                            ToolTip = (!isErr || string.IsNullOrWhiteSpace(n.WorkerError))
                                 ? FormatInferenceWorkerCardLine(n)
                                 : $"{FormatInferenceWorkerCardLine(n)}\nError: {n.WorkerError}"
                         };
@@ -515,7 +529,8 @@ public partial class LocalInferenceView : UserControl
         RenderInferenceWorkerCardsAndErrors(contribNodes, cluster);
         if (meshActive && cluster != null)
         {
-            bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
+            bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason)
+                && !ClusterTelemetryFormatter.IsTrainingDomainError(null, cluster.DegradedReason);
             ClusterStatusDot.SetResourceReference(Shape.FillProperty, degraded ? "SignalDanger" : "SignalLocal");
             ClusterMeshHeadlineText.Text = "LAN Cluster Mesh";
             ClusterMeshSubtitleText.Text = degraded
@@ -596,19 +611,20 @@ public partial class LocalInferenceView : UserControl
         ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
     }
 
-    public void DrawCharts(StatsSnapshot s)
+    public void DrawCharts(StatsSnapshot s, bool includeGpuCharts = true)
     {
-        if (Visibility != Visibility.Visible) return;
+        if (Visibility != Visibility.Visible || !IsVisible) return;
 
         double tpsMax = Math.Max(20, (s.TpsHistory.Count > 0 ? s.TpsHistory.Max() : 0) * 1.18);
         var green = LocalChartRenderer.GetBrushColor(this, "SignalLocal", Color.FromRgb(52, 208, 88));
         var blue = LocalChartRenderer.GetBrushColor(this, "AccentPrimary", Color.FromRgb(71, 163, 255));
 
         LocalChartRenderer.DrawHighFidelityChart(this, TpsCanvas, s.TpsHistory, null, tpsMax, green, blue, "t/s");
-        ClusterGpuCharts.RedrawCharts();
+        if (includeGpuCharts)
+            ClusterGpuCharts.RedrawCharts();
     }
 
-    private void Charts_SizeChanged(object sender, SizeChangedEventArgs e) => DrawCharts(_lastSnap);
+    private void Charts_SizeChanged(object sender, SizeChangedEventArgs e) => DrawCharts(_lastSnap, includeGpuCharts: false);
 
     private void StopAllTasks_Click(object sender, RoutedEventArgs e)
     {
@@ -788,9 +804,15 @@ public partial class LocalInferenceView : UserControl
         var top25 = jobs.Take(25).ToList();
         var nowUtc = DateTimeOffset.UtcNow;
         var ages = top25.Select(ev => Formatters.FormatTimeAgo(ev.Ts, nowUtc)).ToList();
-        string fp = string.Join(";", top25.Select((ev, i) => $"{ev.JobId}:{ev.Ts}:{ev.Status}:{ev.Caller}:{ev.Summary}:{ev.TokensPerSec:0.0}:{ages[i]}"));
-        if (fp == _lastRecentJobsFingerprint && RecentJobsPanel.Children.Count > 0) return;
-        _lastRecentJobsFingerprint = fp;
+        string structFp = string.Join(";", top25.Select(ev => $"{ev.JobId}:{ev.Ts}:{ev.Status}:{ev.Caller}:{ev.Summary}:{ev.TokensPerSec:0.0}"));
+        if (structFp == _lastRecentJobsFingerprint && RecentJobsPanel.Children.Count > 0 && _recentJobAgeBoxes.Count == top25.Count)
+        {
+            for (int i = 0; i < _recentJobAgeBoxes.Count; i++)
+                SetText(_recentJobAgeBoxes[i].AgoBox, ages[i]);
+            return;
+        }
+        _lastRecentJobsFingerprint = structFp;
+        _recentJobAgeBoxes.Clear();
 
         RecentJobsPanel.Children.Clear();
         var textSecondary = (Brush)FindResource("TextSecondary");
@@ -884,6 +906,7 @@ public partial class LocalInferenceView : UserControl
 
             var ago = LocalChartRenderer.CreateSelectableBox(this, ageText, failed ? redBrush : textSecondary, 11, fontFamily: mono, hAlign: HorizontalAlignment.Right, tooltip: exactLocal);
             Grid.SetColumn(ago, 5);
+            _recentJobAgeBoxes.Add((ev.Ts, ago));
 
             row.Children.Add(badge);
             row.Children.Add(callerBadge);

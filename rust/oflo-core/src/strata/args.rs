@@ -68,6 +68,7 @@ pub fn emit_llama_server_args(
     model_path: &str,
     base_cfg: Option<&Value>,
 ) -> Vec<String> {
+    let is_full_gpu = matches!(plan.offload, StrataOffloadDirective::FullGpu);
     let log_verbosity = base_cfg
         .and_then(|c| c.get("logVerbosity"))
         .and_then(Value::as_i64)
@@ -79,7 +80,7 @@ pub fn emit_llama_server_args(
     let slot_sim = base_cfg
         .and_then(|c| c.get("slotPromptSimilarity"))
         .and_then(Value::as_f64)
-        .unwrap_or(0.5);
+        .unwrap_or(0.10);
     let cont_batching = base_cfg
         .and_then(|c| c.get("contBatching"))
         .and_then(Value::as_bool)
@@ -88,22 +89,28 @@ pub fn emit_llama_server_args(
         .and_then(|c| c.get("kvUnified"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let default_prio = if is_full_gpu { 0 } else { 1 };
     let prio = base_cfg
         .and_then(|c| c.get("prio"))
         .and_then(Value::as_i64)
-        .unwrap_or(2);
+        .unwrap_or(default_prio);
     let prio_batch = base_cfg
         .and_then(|c| c.get("prioBatch"))
         .and_then(Value::as_i64)
-        .unwrap_or(prio);
+        .unwrap_or(0);
+    let default_poll = if is_full_gpu { 0 } else { 50 };
     let poll = base_cfg
         .and_then(|c| c.get("poll"))
         .and_then(Value::as_i64)
-        .unwrap_or(100);
+        .unwrap_or(default_poll);
     let cache_reuse = base_cfg
         .and_then(|c| c.get("cacheReuse"))
         .and_then(Value::as_i64)
         .unwrap_or(256);
+    let keep_tokens = base_cfg
+        .and_then(|c| c.get("keepTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(512);
 
     let kv_type = plan.slot_plan.effective_kv_cache_type();
     let n_parallel = plan.slot_plan.resolved_count.max(1);
@@ -123,7 +130,14 @@ pub fn emit_llama_server_args(
         plan.load_mode.as_cli_value().to_string(),
     ];
 
-    if plan.strata_mode == StrataMode::Auto && plan.lazy_mode != StrataLazyMode::Auto {
+    if plan.strata_mode == StrataMode::Auto
+        && plan.lazy_mode != StrataLazyMode::Auto
+        && !(plan.lazy_mode == StrataLazyMode::On
+            && !matches!(
+                plan.load_mode,
+                crate::strata::StrataLoadMode::Mmap | crate::strata::StrataLoadMode::Auto
+            ))
+    {
         args.push("--lazy-mode".to_string());
         args.push(plan.lazy_mode.as_cli_value().to_string());
     }
@@ -157,7 +171,7 @@ pub fn emit_llama_server_args(
         },
         "--context-shift".to_string(),
         "--keep".to_string(),
-        "-1".to_string(),
+        keep_tokens.to_string(),
         "--slot-prompt-similarity".to_string(),
         slot_sim.to_string(),
         "--slots".to_string(),
@@ -188,20 +202,33 @@ pub fn emit_llama_server_args(
         args.push("--poll".to_string());
         args.push(poll.to_string());
     }
+    args.push("--poll-batch".to_string());
+    args.push("0".to_string());
     if cache_reuse > 0 {
         args.push("--cache-reuse".to_string());
         args.push(cache_reuse.to_string());
     }
 
-    let cache_ram = base_cfg
-        .and_then(|c| c.get("cacheRamMiB"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let cache_idle = base_cfg
-        .and_then(|c| c.get("cacheIdleSlots"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let has_rpc = !plan.rpc_endpoints.is_empty();
+    let has_strata_offload = plan.strata_mode == StrataMode::Auto
+        && !matches!(plan.offload, StrataOffloadDirective::FullGpu);
+
+    // Keep `-cram 256` (small 256 MiB prompt-cache cap) with idle-slot KV retention on 1-2 slot
+    // Strata/RPC tiers so multi-turn chats reuse prefix KV (`cache_n > 0`) without host RAM bloat.
+    let (cache_ram, cache_idle) = if has_strata_offload || has_rpc {
+        (256i64, n_parallel <= 2)
+    } else {
+        let cr = base_cfg
+            .and_then(|c| c.get("cacheRamMiB"))
+            .and_then(Value::as_i64)
+            .unwrap_or(2048)
+            .max(0);
+        let ci = base_cfg
+            .and_then(|c| c.get("cacheIdleSlots"))
+            .and_then(Value::as_bool)
+            .unwrap_or(n_parallel <= 2);
+        (cr, ci)
+    };
     args.push("-cram".to_string());
     args.push(cache_ram.to_string());
     if !(cache_idle && cache_ram > 0) {
@@ -209,9 +236,6 @@ pub fn emit_llama_server_args(
     }
 
     // RPC registration MUST precede `--device`.
-    let has_rpc = !plan.rpc_endpoints.is_empty();
-    let has_strata_offload = plan.strata_mode == StrataMode::Auto
-        && !matches!(plan.offload, StrataOffloadDirective::FullGpu);
 
     if has_rpc {
         args.push("--rpc".to_string());
@@ -273,8 +297,14 @@ pub fn emit_llama_server_args(
                     args.push("--moe-cache-mib".to_string());
                     args.push(moe_cache_mib.to_string());
                 }
-                args.push("--moe-cache-cpu-share".to_string());
-                args.push(format!("{moe_cache_cpu_share:.2}"));
+                let has_moe_cache = per_device_cache_mib
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty() && v.iter().any(|&m| m > 0))
+                    || *moe_cache_mib > 0;
+                if has_moe_cache && *moe_cache_cpu_share > 0.0 {
+                    args.push("--moe-cache-cpu-share".to_string());
+                    args.push(format!("{moe_cache_cpu_share:.2}"));
+                }
                 if *use_cuda_mailbox {
                     args.push("--strata-mailbox".to_string());
                 }
@@ -334,9 +364,19 @@ pub fn emit_llama_server_args(
 }
 
 /// Emits required process environment variables for `llama-server` under Strata.
-/// Explicitly disables CUDA unified memory so WDDM never silently pages GPU tensors to host RAM.
-pub fn emit_llama_server_env(_plan: &StrataTopologyPlan) -> Vec<(&'static str, &'static str)> {
-    vec![("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")]
+/// Disables CUDA UVM (`cudaMallocManaged`) and enables DirectIO for MoE expert cache reads
+/// when NVMe-spilling models must run with `--load-mode mmap` for lazy Engram/PLE lookup tables.
+pub fn emit_llama_server_env(plan: &StrataTopologyPlan) -> Vec<(&'static str, &'static str)> {
+    let mut env = vec![("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")];
+    if matches!(
+        plan.fit_tier,
+        crate::strata::StrataFitTier::VramRamNvmeStream
+            | crate::strata::StrataFitTier::ClusterHaldaStrata
+    ) && plan.load_mode == crate::strata::StrataLoadMode::Mmap
+    {
+        env.push(("LLAMA_MOE_CACHE_DIRECT_IO", "1"));
+    }
+    env
 }
 
 /// Emits ABI-safe `oflo-verifyd` CLI arguments preserving `[CUDA0, RPC0..N]` device ordering,
@@ -362,6 +402,12 @@ pub fn emit_verifyd_args(
         plan.slot_plan.ctx_total_tokens.max(4096).to_string(),
         "--n-batch".to_string(),
         plan.batch_size.max(512).to_string(),
+        "--n-ubatch".to_string(),
+        plan.ubatch_size.clamp(256, 2048).min(plan.batch_size.max(512)).to_string(),
+        "--threads".to_string(),
+        plan.decode_threads.max(4).to_string(),
+        "--threads-batch".to_string(),
+        plan.batch_threads.max(4).to_string(),
         "--load-mode".to_string(),
         plan.load_mode.as_cli_value().to_string(),
     ];
@@ -523,6 +569,15 @@ pub fn apply_plan_to_engine_config(
             obj.remove("specDraftNMax");
         }
     }
+    let has_strata_or_rpc = !plan.rpc_endpoints.is_empty()
+        || (plan.strata_mode == StrataMode::Auto
+            && !matches!(plan.offload, StrataOffloadDirective::FullGpu));
+    let n_par = plan.slot_plan.resolved_count.max(1);
+    obj.insert(
+        "cacheRamMiB".to_string(),
+        json!(if has_strata_or_rpc { 256 } else { 2048 }),
+    );
+    obj.insert("cacheIdleSlots".to_string(), json!(n_par <= 2));
     obj.insert(
         "topologyFingerprint".to_string(),
         json!(plan.topology_fingerprint),

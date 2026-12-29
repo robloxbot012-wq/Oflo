@@ -524,6 +524,8 @@
                 <Expander x:Name="StrataAdvancedExpander"
                           Header="Advanced Strata Training"
                           IsExpanded="False"
+                          theming:SettingsDisclosure.IsAdvanced="True"
+                          Visibility="Collapsed"
                           Foreground="{DynamicResource TextSecondary}"
                           FontFamily="{StaticResource UiFontFamily}"
                           FontSize="11.5"

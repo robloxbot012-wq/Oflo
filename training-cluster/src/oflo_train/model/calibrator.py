@@ -574,7 +574,16 @@ def run_pass1_two_layer_probe(
         for e_attr in ("num_local_experts", "num_experts", "n_routed_experts", "moe_num_experts"):
             cur_e = getattr(mini_cfg, e_attr, None)
             if isinstance(cur_e, int) and cur_e > max(top_k * 2, 4):
-                setattr(mini_cfg, e_attr, min(cur_e, max(top_k * 2, 4)))
+                clamped_e = min(cur_e, max(top_k * 2, 4))
+                setattr(mini_cfg, e_attr, clamped_e)
+                # Reconcile DeepSeek-V3/V4 grouped-routing invariants (`n_routed_experts % n_group == 0`).
+                n_grp = getattr(mini_cfg, "n_group", None)
+                if isinstance(n_grp, int) and n_grp > 1:
+                    new_grp = math.gcd(n_grp, clamped_e) or 1
+                    setattr(mini_cfg, "n_group", new_grp)
+                    topk_grp = getattr(mini_cfg, "topk_group", None)
+                    if isinstance(topk_grp, int) and topk_grp > new_grp:
+                        setattr(mini_cfg, "topk_group", new_grp)
 
     backend.empty_cache(device_index)
     backend.synchronize(device_index)

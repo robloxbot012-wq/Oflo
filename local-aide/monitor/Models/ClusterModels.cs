@@ -1401,7 +1401,7 @@ public static class ClusterTelemetryFormatter
         _ => "SOLO"
     };
 
-    private static bool IsTrainingDomainError(string? domain, string? message)
+    public static bool IsTrainingDomainError(string? domain, string? message)
     {
         if (string.Equals(domain?.Trim(), "training", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -1664,7 +1664,9 @@ public enum ClusterTransportMode
 public static class ClusterTransportModeExtensions
 {
     public static bool AllowsWiredLinkLocal(this ClusterTransportMode mode) =>
-        mode == ClusterTransportMode.Auto || mode == ClusterTransportMode.EthernetDirect;
+        mode == ClusterTransportMode.Auto
+        || mode == ClusterTransportMode.EthernetDirect
+        || mode == ClusterTransportMode.MixedLan;
 
     public static string ToDisplayLabel(this ClusterTransportMode mode) => mode switch
     {
@@ -3451,6 +3453,7 @@ public sealed record ClusterTrainingDeviceTelemetryDto
             IsLocalMachine = isLocal,
             WorkerPhase = !string.IsNullOrWhiteSpace(errMsg) ? "error" : "training",
             WorkerError = errMsg,
+            WorkerErrorDomain = !string.IsNullOrWhiteSpace(errMsg) ? "training" : null,
             LinkClass = LinkClass,
             LastRttMs = RttMs is double r && double.IsFinite(r) && r >= 0 ? r : null,
             GoodputMbps = GoodputMbps is double g && double.IsFinite(g) && g > 0 ? g : null,

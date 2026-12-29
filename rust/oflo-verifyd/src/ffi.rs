@@ -1021,8 +1021,10 @@ impl LlamaLibrary {
         mparams.n_gpu_layers = n_gpu_layers;
 
         // Wire ABI-stable load_mode (`use_mmap` / `use_mlock`).
+        // Note: C ABI lacks a dedicated `use_direct_io` bit; map `dio` to `use_mmap=true` so
+        // oversized NVMe-streaming GGUFs never try to heap-allocate 200+ GB into host RAM.
         match strata_opts.load_mode.trim().to_ascii_lowercase().as_str() {
-            "none" | "dio" => {
+            "none" => {
                 mparams.use_mmap = false;
                 mparams.use_mlock = false;
             }
@@ -1030,7 +1032,7 @@ impl LlamaLibrary {
                 mparams.use_mmap = true;
                 mparams.use_mlock = true;
             }
-            "mmap" => {
+            "mmap" | "dio" => {
                 mparams.use_mmap = true;
                 mparams.use_mlock = false;
             }
@@ -1201,11 +1203,16 @@ impl LlamaLibrary {
         }
         let eff_batch = if n_batch > 0 {
             cparams.n_batch = n_batch;
-            cparams.n_ubatch = n_batch;
+            cparams.n_ubatch = n_batch.min(512);
             n_batch as usize
         } else {
             cparams.n_batch.max(512) as usize
         };
+        let threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(4, 16) as i32)
+            .unwrap_or(8);
+        cparams.n_threads = threads;
+        cparams.n_threads_batch = threads;
         let logical_slots = n_seq_max.max(1) as usize;
         // Double physical sequences so every logical slot owns a GPU-side shadow sequence
         // for zero-copy hybrid SSM/DeltaNet rollback via llama_memory_seq_cp.

@@ -301,12 +301,19 @@ pub fn select_matching_local_cluster_iface_from(
         return None;
     }
 
-    // Sort wired-first so any /24 or /16 tie naturally prefers physical wired Ethernet.
+    // Sort mode-compatible NICs first, then wired-first so WifiLan prefers Wi-Fi on a shared /24
+    // while Auto/Ethernet/MixedLan prefer physical wired Ethernet.
+    let filter = TransportFilter::new(mode);
     trusted.sort_by(|a, b| {
-        b.iface
-            .link_class
-            .priority_rank()
-            .cmp(&a.iface.link_class.priority_rank())
+        filter
+            .accepts_interface(b.iface.link_class, b.is_link_local)
+            .cmp(&filter.accepts_interface(a.iface.link_class, a.is_link_local))
+            .then_with(|| {
+                b.iface
+                    .link_class
+                    .priority_rank()
+                    .cmp(&a.iface.link_class.priority_rank())
+            })
             .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
             .then_with(|| a.is_link_local.cmp(&b.is_link_local))
             .then_with(|| a.iface.address.cmp(&b.iface.address))

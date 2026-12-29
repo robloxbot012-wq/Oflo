@@ -531,6 +531,25 @@ public partial class MainWindow : Window
             TimeWindowSegmented.Visibility = (_activeSection == NavSection.Local || _activeSection == NavSection.Workflow)
                 ? Visibility.Collapsed
                 : Visibility.Visible;
+
+            if (_lastLocalSnap != null)
+            {
+                if (_activeSection == NavSection.Local)
+                    LocalPanel.RenderSnapshot(_lastLocalSnap);
+                else if (_activeSection == NavSection.Overview)
+                    OverviewPanel.UpdateLocalSnapshot(_lastLocalSnap);
+                else if (_activeSection == NavSection.Workflow)
+                {
+                    WorkflowPanel.UpdateLiveStats(_lastLocalSnap);
+                    WorkflowPanel.UpdateClusterStatus(
+                        _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
+                        _lastLocalSnap.Gpu,
+                        _ofloConfigStore?.Load().MachineName,
+                        _lastLocalSnap.ActiveSlots,
+                        _lastLocalSnap.MaxSlots,
+                        contributingNodes: _lastLocalSnap.ContributingNodes);
+                }
+            }
         }
 
         if (animate && !ThemeManager.Instance.IsHeadlessCapture)
@@ -697,18 +716,26 @@ public partial class MainWindow : Window
         return 213.0; // Settings below 1px hairline + 16px divider margins
     }
 
+    private StatsSnapshot? _lastLocalSnap;
+
     private void OnLocalSnapshot(StatsSnapshot s)
     {
-        LocalPanel.RenderSnapshot(s);
-        OverviewPanel.UpdateLocalSnapshot(s);
-        WorkflowPanel.UpdateLiveStats(s);
-        WorkflowPanel.UpdateClusterStatus(
-            _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
-            s.Gpu,
-            _ofloConfigStore?.Load().MachineName,
-            s.ActiveSlots,
-            s.MaxSlots,
-            contributingNodes: s.ContributingNodes);
+        _lastLocalSnap = s;
+        if (_activeSection == NavSection.Local || ThemeManager.Instance.IsHeadlessCapture)
+            LocalPanel.RenderSnapshot(s);
+        if (_activeSection == NavSection.Overview || ThemeManager.Instance.IsHeadlessCapture)
+            OverviewPanel.UpdateLocalSnapshot(s);
+        if (_activeSection == NavSection.Workflow || ThemeManager.Instance.IsHeadlessCapture)
+        {
+            WorkflowPanel.UpdateLiveStats(s);
+            WorkflowPanel.UpdateClusterStatus(
+                _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
+                s.Gpu,
+                _ofloConfigStore?.Load().MachineName,
+                s.ActiveSlots,
+                s.MaxSlots,
+                contributingNodes: s.ContributingNodes);
+        }
 
         if (s.ActiveSlots > 0)
         {

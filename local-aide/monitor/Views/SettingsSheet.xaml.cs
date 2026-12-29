@@ -197,7 +197,7 @@ public partial class SettingsSheet : UserControl
         _suppressUiEvents = true;
         try
         {
-            if (AdvancedModeToggle != null)
+            if (AdvancedModeToggle != null && AdvancedModeToggle.IsChecked != isAdvanced)
                 AdvancedModeToggle.IsChecked = isAdvanced;
         }
         finally { _suppressUiEvents = false; }
@@ -205,17 +205,19 @@ public partial class SettingsSheet : UserControl
         if (SheetContentHost != null)
             SettingsDisclosure.SetShowAdvanced(SheetContentHost, isAdvanced);
         NetworkClusterTabPanel.SetAdvancedMode(isAdvanced);
+        HarnessesTabPanel.SetAdvancedMode(isAdvanced);
         RefreshAutoUpdateStatus();
 
         if (persist && _settingsStore != null)
         {
-            _working = _working with { SettingsAdvancedMode = isAdvanced };
+            var latest = _settingsStore.LoadSettings();
+            _working = latest with { SettingsAdvancedMode = isAdvanced };
             _settingsStore.SaveSettings(_working);
             SettingsSaved?.Invoke(_working);
         }
     }
 
-    private void AdvancedModeToggle_Changed(object sender, RoutedEventArgs e)
+    private void AdvancedModeToggle_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || AdvancedModeToggle == null) return;
         SetAdvancedMode(AdvancedModeToggle.IsChecked == true, persist: true);
@@ -330,6 +332,7 @@ public partial class SettingsSheet : UserControl
             "harnesses" or "harness" or "mcp" or "1" => "harnesses",
             "training-server" or "training & server" or "training" or "schedule" or "train" or "window" or "3" => "training",
             "server" or "server-mode" or "server_mode" or "server mode" or "4" => "server",
+            "quick-test" or "quick_test" or "quick test" or "quicktest" or "test" or "5" => "quick-test",
             _ => "general"
         };
         ApplyTabKey(resolved, immediate: false);
@@ -367,7 +370,7 @@ public partial class SettingsSheet : UserControl
             if (IncludePrereleaseUpdatesBox != null)
             {
                 string curVer = App.Instance?.AutoUpdateService?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion();
-                IncludePrereleaseUpdatesBox.IsChecked = AutoUpdateService.IsPrereleaseVersion(curVer) || (_working.IncludePrereleaseUpdates == true);
+                IncludePrereleaseUpdatesBox.IsChecked = _working.IncludePrereleaseUpdates ?? AutoUpdateService.IsPrereleaseVersion(curVer);
             }
             GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
         }
@@ -398,6 +401,7 @@ public partial class SettingsSheet : UserControl
         TrainingTabPanel.RefreshFromConfig();
         ServerTabPanel.RefreshView();
         NetworkClusterTabPanel.RefreshView();
+        QuickTestTabPanel.RefreshView();
         UpdateConditionalServerTabVisibility(_ofloConfigStore?.Load());
 
         Visibility = Visibility.Visible;
@@ -411,6 +415,7 @@ public partial class SettingsSheet : UserControl
         EngineTabPanel.StopTimers();
         TrainingTabPanel.StopTimers();
         NetworkClusterTabPanel.StopTimers();
+        QuickTestTabPanel.CancelActive();
         Visibility = Visibility.Collapsed;
         Closed?.Invoke();
     }
@@ -638,12 +643,12 @@ public partial class SettingsSheet : UserControl
                 Visibility = _isAdvancedMode ? Visibility.Visible : Visibility.Collapsed
             };
             pathTb.SetResourceReference(StyleProperty, "TypeCaption");
-            SettingsDisclosure.SetIsAdvanced(pathTb, true);
             left.Children.Add(pathTb);
 
             row.Children.Add(left);
             rowHost.Child = row;
             EnvDiscoveryPanel.Children.Add(rowHost);
+            SettingsDisclosure.SetIsAdvanced(pathTb, true);
         }
     }
 

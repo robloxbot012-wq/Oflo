@@ -359,8 +359,10 @@ public partial class NetworkClusterSettingsPanel
         if (ClusterScanBtn == null) return;
         var cfg = _configStore?.Load() ?? OfloConfig.Default;
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        bool allowLl = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
+        bool isWifi = cluster.TransportMode == ClusterTransportMode.WifiLan || cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+        bool isEth = !isWifi && (cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet
+            || cluster.TransportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch);
+        bool allowLl = !isWifi && (isEth || cluster.TransportMode.AllowsWiredLinkLocal());
 
         var hintIps = new List<string>();
         if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)) hintIps.Add(cfg.LanHost.Ip);
@@ -369,9 +371,11 @@ public partial class NetworkClusterSettingsPanel
 
         ClusterScanBtn.IsEnabled = false;
         SetPairFeedback(
-            isEth
-                ? "Scanning physical wired Ethernet (ARP neighbors, direct cable & switch) for Main Server PC..."
-                : "Scanning private LAN (UDP :11437 + ARP/HTTP :11435) for Main Server PCs...",
+            isWifi
+                ? "Scanning Wi-Fi LAN (UDP :11437 + ARP/HTTP :11435) for Main Server PCs..."
+                : (isEth
+                    ? "Scanning physical wired Ethernet (ARP neighbors, direct cable & switch) for Main Server PC..."
+                    : "Scanning private LAN (UDP :11437 + ARP/HTTP :11435) for Main Server PCs..."),
             isError: false);
         try
         {
@@ -383,7 +387,8 @@ public partial class NetworkClusterSettingsPanel
                     CancellationToken.None,
                     allowWiredLinkLocal: allowLl,
                     ethernetOnly: isEth,
-                    hintIps: hintIps);
+                    hintIps: hintIps,
+                    wifiOnly: isWifi);
             }
             else
             {
@@ -393,7 +398,8 @@ public partial class NetworkClusterSettingsPanel
                     CancellationToken.None,
                     allowWiredLinkLocal: allowLl,
                     ethernetOnly: isEth,
-                    hintIps: hintIps);
+                    hintIps: hintIps,
+                    wifiOnly: isWifi);
             }
 
             RenderClusterDiscoveredServers(hosts);

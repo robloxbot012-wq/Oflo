@@ -377,6 +377,8 @@ public sealed class RouterMtpTelemetry
     [JsonPropertyName("pos0AcceptPct")] public double Pos0AcceptPct { get; set; }
     [JsonPropertyName("backendsWithMtp")] public int BackendsWithMtp { get; set; }
     [JsonPropertyName("totalBackends")] public int TotalBackends { get; set; }
+    [JsonPropertyName("strataDecodeTps")] public double StrataDecodeTps { get; set; }
+    [JsonPropertyName("strataPromptTps")] public double StrataPromptTps { get; set; }
 }
 
 public sealed class RouterStatusSnapshot

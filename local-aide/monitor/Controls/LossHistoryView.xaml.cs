@@ -76,10 +76,17 @@ public partial class LossHistoryView : UserControl
             RenderFromStore();
     }
 
+    private string _lastRenderedHistoryFingerprint = "";
+
     public void NotifyLiveUpdate()
     {
         if (!IsLoaded || !IsVisible || _poller == null) return;
-        Dispatcher.BeginInvoke(new Action(RenderFromStore));
+        var history = _poller.LossHistory.GetSnapshot();
+        var latestSession = history.Sessions.Count > 0 ? history.Sessions[^1] : null;
+        string fp = $"{history.Sessions.Count}:{latestSession?.SessionId}:{latestSession?.TrainLosses.Count}:{latestSession?.TestLosses.Count}:{latestSession?.UpdatedUtc}:{_latestRunOnly}:{PromotedOnlyCheck?.IsChecked}:{AaV2OnlyCheck?.IsChecked}";
+        if (fp == _lastRenderedHistoryFingerprint) return;
+        _lastRenderedHistoryFingerprint = fp;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(RenderFromStore));
     }
 
     public async Task RefreshFromServerAsync()
@@ -488,10 +495,10 @@ public partial class LossHistoryView : UserControl
             }
         }
 
-        // 2. Session/version dividers + training time & AA badges (with anti-overlap staggering)
+        // 2. Session/version dividers + training time & AA badges (capped at 2 rows to protect plot area)
         var boundBrush = AlphaBrush(labelBrush, 95);
         var promoBrush = AlphaBrush(localBrush, 160);
-        double[] rowRightEdge = { -1, -1, -1 };
+        double[] rowRightEdge = { -1, -1 };
         foreach (var b in _currentSeries.SessionBoundaries)
         {
             double x = MapX(b.GlobalIndex);
@@ -589,12 +596,17 @@ public partial class LossHistoryView : UserControl
             BigLossCanvas.Children.Add(bestTag);
         }
 
-        // 4. Shaded generalization gap polygon
-        if (smoothTrain.Count >= 2 && testPts.Count >= 2)
+        // 4. Shaded generalization gap polygon (monotonically sorted by GlobalIndex to prevent bowtie artifacts)
+        var orderedTestPts = testPts
+            .OrderBy(tp => tp.GlobalIndex)
+            .GroupBy(tp => tp.GlobalIndex)
+            .Select(g => g.Last())
+            .ToList();
+        if (smoothTrain.Count >= 2 && orderedTestPts.Count >= 2)
         {
-            var upperPts = new List<Point>();
-            var lowerPts = new List<Point>();
-            foreach (var tp in testPts)
+            var upperPts = new List<Point>(orderedTestPts.Count);
+            var lowerPts = new List<Point>(orderedTestPts.Count);
+            foreach (var tp in orderedTestPts)
             {
                 int idx = Math.Clamp(tp.GlobalIndex, 0, smoothTrain.Count - 1);
                 double x = MapX(tp.GlobalIndex);
@@ -611,8 +623,16 @@ public partial class LossHistoryView : UserControl
             BigLossCanvas.Children.Add(poly);
         }
 
-        // 5. Raw per-step Training Loss trace
-        if (ShowRawCheck?.IsChecked == true && rawTrain.Count >= 2)
+        // 5. Raw per-step Training Loss trace (or single-step dot on step 1)
+        if (ShowRawCheck?.IsChecked == true && rawTrain.Count == 1)
+        {
+            var p = new Point(MapX(0), MapY(rawTrain[0]));
+            var dot = new Ellipse { Width = 7.5, Height = 7.5, Fill = trainBrush, Stroke = cardBg, StrokeThickness = 1.4 };
+            Canvas.SetLeft(dot, p.X - 3.75);
+            Canvas.SetTop(dot, p.Y - 3.75);
+            BigLossCanvas.Children.Add(dot);
+        }
+        else if (ShowRawCheck?.IsChecked == true && rawTrain.Count >= 2)
         {
             var pts = new List<Point>(rawTrain.Count);
             for (int i = 0; i < rawTrain.Count; i++)

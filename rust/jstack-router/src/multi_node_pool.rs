@@ -475,11 +475,7 @@ impl BackendRuntime {
         let s = &mut slots[slot_id];
         s.busy = true;
         s.lane = Some(lane.to_string());
-        if let Some(ph) = prefix_hash {
-            if s.last_prefix_hash.as_deref() != Some(ph) {
-                s.last_prefix_hash = Some(ph.to_string());
-            }
-        }
+        s.last_prefix_hash = prefix_hash.map(ToOwned::to_owned);
         s.last_used_ms = now_ms();
         self.active_slots.fetch_add(1, Ordering::AcqRel);
         drop(slots);
@@ -494,6 +490,7 @@ impl BackendRuntime {
     }
 
     fn pick_free_slot(slots: &[SlotEntry], lane: &str, prefix_hash: Option<&str>) -> Option<usize> {
+        // Priority 1: exact warm prefix match on any free slot.
         if let Some(ph) = prefix_hash {
             if let Some(exact) = slots
                 .iter()
@@ -502,17 +499,36 @@ impl BackendRuntime {
                 return Some(exact.id);
             }
         }
+        // Priority 2: cold/unused free slot (avoids evicting warm Slot 0 while Slots 1..N-1 sit empty).
         if lane == "interactive" {
-            if let Some(s0) = slots.iter().find(|s| !s.busy && s.id == 0) {
-                return Some(s0.id);
+            if let Some(cold0) = slots
+                .iter()
+                .find(|s| !s.busy && s.id == 0 && s.last_prefix_hash.is_none())
+            {
+                return Some(cold0.id);
             }
-        } else if let Some(best_nz) = slots
-            .iter()
-            .filter(|s| !s.busy && s.id != 0)
-            .min_by_key(|s| s.last_used_ms)
-        {
-            return Some(best_nz.id);
+            if let Some(cold_any) = slots
+                .iter()
+                .find(|s| !s.busy && s.last_prefix_hash.is_none())
+            {
+                return Some(cold_any.id);
+            }
+        } else {
+            if let Some(cold_nz) = slots
+                .iter()
+                .find(|s| !s.busy && s.id != 0 && s.last_prefix_hash.is_none())
+            {
+                return Some(cold_nz.id);
+            }
+            if let Some(best_nz) = slots
+                .iter()
+                .filter(|s| !s.busy && s.id != 0)
+                .min_by_key(|s| s.last_used_ms)
+            {
+                return Some(best_nz.id);
+            }
         }
+        // Priority 3: LRU free slot across all slots.
         slots
             .iter()
             .filter(|s| !s.busy)
@@ -812,6 +828,7 @@ pub struct MultiNodeSlotPool {
     prefix_affinity: Arc<Mutex<PrefixAffinityTable>>,
     pool_notify: Arc<Notify>,
     reconfig_tx: watch::Sender<bool>,
+    is_reconfiguring: AtomicBool,
     reconfig_hold_timeout_ms: AtomicU64,
     held_requests: AtomicUsize,
     circuit_cooldown: Duration,
@@ -845,12 +862,22 @@ impl MultiNodeSlotPool {
             Arc::clone(&prefix_affinity),
         )
         .expect("solo primary spec must be valid");
-        let (reconfig_tx, _) = watch::channel(false);
+        let start_reconfig = !cfg!(test)
+            && std::env::var("LOCAL_AIDE_START_RECONFIGURING")
+                .ok()
+                .as_deref()
+                == Some("1");
+        let hold_ms = std::env::var("LOCAL_AIDE_RECONFIG_HOLD_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.clamp(1_000, 240_000))
+            .unwrap_or(DEFAULT_RECONFIG_HOLD_TIMEOUT.as_millis() as u64);
+        let (reconfig_tx, _) = watch::channel(start_reconfig);
         Arc::new(Self {
             inner: Mutex::new(PoolInner {
                 cluster_epoch: 0,
                 pool_mode: PoolMode::Solo,
-                rpc_reconfiguring: false,
+                rpc_reconfiguring: start_reconfig,
                 primary,
                 workers: Vec::new(),
                 dispatch_counter: 0,
@@ -858,7 +885,8 @@ impl MultiNodeSlotPool {
             prefix_affinity,
             pool_notify,
             reconfig_tx,
-            reconfig_hold_timeout_ms: AtomicU64::new(DEFAULT_RECONFIG_HOLD_TIMEOUT.as_millis() as u64),
+            is_reconfiguring: AtomicBool::new(start_reconfig),
+            reconfig_hold_timeout_ms: AtomicU64::new(hold_ms),
             held_requests: AtomicUsize::new(0),
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             worker_first_byte_timeout: DEFAULT_WORKER_FIRST_BYTE_TIMEOUT,
@@ -948,6 +976,8 @@ impl MultiNodeSlotPool {
         }
 
         // Atomically publish new rpc_reconfiguring state; true -> false wakes all held requests immediately.
+        self.is_reconfiguring
+            .store(update.rpc_reconfiguring, Ordering::Release);
         self.reconfig_tx.send_replace(update.rpc_reconfiguring);
         self.pool_notify.notify_waiters();
 
@@ -964,6 +994,7 @@ impl MultiNodeSlotPool {
             inner.rpc_reconfiguring = reconfiguring;
             Self::build_stats(&inner)
         };
+        self.is_reconfiguring.store(reconfiguring, Ordering::Release);
         self.reconfig_tx.send_replace(reconfiguring);
         self.pool_notify.notify_waiters();
         stats
@@ -1044,6 +1075,10 @@ impl MultiNodeSlotPool {
     }
 
     pub async fn wait_if_reconfiguring(&self) -> Result<(), PoolDispatchError> {
+        // Lock-free fast path avoids watch::subscribe() contention on steady-state inference.
+        if !self.is_reconfiguring.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut rx = self.reconfig_tx.subscribe();
         if !*rx.borrow_and_update() {
             return Ok(());
@@ -1261,8 +1296,53 @@ impl MultiNodeSlotPool {
             }
         }
 
-        self.send_to_primary(client, guard, upstream_path, want_stream, &build_payload)
+        match self
+            .send_to_primary(client, guard, upstream_path, want_stream, &build_payload)
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                // If an RPC reconfigure flipped active while we tried primary, hold cleanly and retry once.
+                if self.is_reconfiguring.load(Ordering::Acquire) {
+                    self.wait_if_reconfiguring().await?;
+                    let retry_guard = self.acquire_primary(lane, prefix_hash).await;
+                    return self
+                        .send_to_primary(
+                            client,
+                            retry_guard,
+                            upstream_path,
+                            want_stream,
+                            &build_payload,
+                        )
+                        .await;
+                }
+                // If healthy remote ParallelSlots/Hybrid workers exist, fail over cleanly before returning 503.
+                let fallback_worker = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    inner
+                        .workers
+                        .iter()
+                        .find(|w| w.is_eligible(now, self.circuit_cooldown))
+                        .and_then(|w| w.try_acquire_slot(lane, prefix_hash, now, self.circuit_cooldown))
+                };
+                if let Some(worker_guard) = fallback_worker {
+                    if let Ok(resp) = self
+                        .try_remote_worker(
+                            client,
+                            worker_guard,
+                            upstream_path,
+                            want_stream,
+                            &build_payload,
+                        )
+                        .await
+                    {
+                        return Ok(resp);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     async fn try_remote_worker<F>(
@@ -1381,23 +1461,62 @@ impl MultiNodeSlotPool {
     {
         let started_at = Instant::now();
         let payload = build_payload(guard.slot_id());
+        // Serialize upstream JSON once into Bytes so retries never re-serialize serde_json::Value.
+        let payload_bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
         let url = format!("{}{}", guard.base_url(), upstream_path);
         let auth_header = guard.auth_token().map(|tok| format!("Bearer {tok}"));
 
-        let up_res = match crate::send_upstream_with_retry(|| {
-            let mut req = client.post(&url).json(&payload);
-            if let Some(ref auth) = auth_header {
-                req = req.header(AUTHORIZATION, auth.as_str());
+        let mut loading_retries = 0u32;
+        let up_res = loop {
+            let resp = match crate::send_upstream_with_retry(|| {
+                let mut req = client
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload_bytes.clone());
+                if let Some(ref auth) = auth_header {
+                    req = req.header(AUTHORIZATION, auth.as_str());
+                }
+                req
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    guard.mark_degraded();
+                    return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+                }
+            };
+            // When llama-server is bound on :11436 and finishing model load (HTTP 503 "Loading model"),
+            // hold briefly and retry (up to ~10s) instead of immediately surfacing 503 to Quick Test.
+            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && !cfg!(test)
+                && loading_retries < 20
+            {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                match resp.bytes().await {
+                    Ok(body) => {
+                        let body_str = String::from_utf8_lossy(&body);
+                        if body_str.contains("Loading model") || body_str.contains("unavailable_error") {
+                            loading_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                        return Ok(PoolUpstreamResponse::Buffered {
+                            guard,
+                            status,
+                            headers,
+                            body,
+                            elapsed: started_at.elapsed(),
+                        });
+                    }
+                    Err(e) => {
+                        guard.mark_degraded();
+                        return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+                    }
+                }
             }
-            req
-        })
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                guard.mark_degraded();
-                return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
-            }
+            break resp;
         };
 
         let status = up_res.status();
@@ -1957,6 +2076,7 @@ mod tests {
             prefix_affinity,
             pool_notify,
             reconfig_tx,
+            is_reconfiguring: AtomicBool::new(false),
             reconfig_hold_timeout_ms: AtomicU64::new(15_000),
             held_requests: AtomicUsize::new(0),
             circuit_cooldown: Duration::from_millis(35),

@@ -278,7 +278,7 @@ impl axum::serve::Listener for NoDelayTcpListener {
         loop {
             match self.0.accept().await {
                 Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
+                    let _ = crate::cluster::rpc_guard::configure_rpc_tcp_nodelay(&stream);
                     return (stream, addr);
                 }
                 Err(err) => {
@@ -317,10 +317,11 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
             ));
         }
     }
-    let listener = bind_tuned_tcp_listener(cfg.bind_addr, Some(1024 * 1024))?;
+    let listener = bind_tuned_tcp_listener(cfg.bind_addr, Some(4 * 1024 * 1024))?;
     let local_addr = listener.local_addr()?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
+        .http1_only()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .no_proxy()
@@ -328,7 +329,8 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
         .pool_max_idle_per_host(16)
         .build()
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let ttl = cfg.lease_ttl.min(Duration::from_millis(DEFAULT_CLUSTER_LEASE_TTL_MS));
+    let max_ttl = Duration::from_secs(crate::cluster::models::MAX_WIFI_LEASE_TTL_SEC);
+    let ttl = cfg.lease_ttl.min(max_ttl);
     let initial_deadline = Instant::now() + ttl;
     let (deadline_tx, mut deadline_rx) = watch::channel(initial_deadline);
     let state = Arc::new(SlotGuardState {

@@ -374,7 +374,7 @@ public partial class LocalView : UserControl
             bool monitorConnected = _poller.IsServerHostMode
                 || StatsPoller.IsRemoteHostSnapshot(_lastSnap)
                 || (_lastSnap.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
-            bool isRunning = state == "running" || state == "evaluating";
+            bool isRunning = state is "running" or "evaluating" or "preflight" or "calibrating" or "starting" or "preparing";
             bool isContinuousArmed = ts?.ContinuousEnabled == true || (!monitorConnected && _persistedContinuous);
             bool isFinalizing = ts?.StopRequested == true && isRunning;
 
@@ -409,7 +409,12 @@ public partial class LocalView : UserControl
 
             if (_poller.IsServerHostMode)
             {
-                if (_poller.TryLocalHostTrainAction(startingNew, isFinalizing, out var localErr)) anyOk = true;
+                var (okLocal, localErr) = await Task.Run(() =>
+                {
+                    bool res = _poller.TryLocalHostTrainAction(startingNew, isFinalizing, out var err);
+                    return (res, err);
+                });
+                if (okLocal) anyOk = true;
                 else lastError = localErr;
             }
             else
@@ -550,7 +555,7 @@ public partial class LocalView : UserControl
             StatsPoller.SavePersistedContinuousMode(ts.ContinuousEnabled);
         }
 
-        bool isRunning = state == "running" || state == "evaluating";
+        bool isRunning = state is "running" or "evaluating" or "preflight" or "calibrating" or "starting" or "preparing";
         bool continuousArmed = (ts?.ContinuousEnabled == true) || (!monitorConnected && _persistedContinuous);
         bool isFinalizing = (ts?.StopRequested == true) && isRunning;
 

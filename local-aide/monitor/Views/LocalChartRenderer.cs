@@ -22,12 +22,14 @@ internal static class LocalChartRenderer
         RenderOptions.SetEdgeMode(canvas, EdgeMode.Unspecified);
         double totalW = canvas.ActualWidth;
         double totalH = canvas.ActualHeight;
-        if (totalW < 60 || totalH < 40) return;
+        if (totalW < 48 || totalH < 32) return;
 
-        const double padL = 38, padR = 8, padT = 8, padB = 18;
+        bool compact = totalH < 72;
+        double padL = 38, padR = 8, padT = compact ? 4 : 8, padB = compact ? 14 : 18;
         double plotW = totalW - padL - padR;
         double plotH = totalH - padT - padB;
-        if (plotW < 20 || plotH < 20) return;
+        if (plotW < 16 || plotH < (compact ? 14 : 20)) return;
+        if (!double.IsFinite(yMax) || yMax <= 0) yMax = 1.0;
 
         var pts = new List<Point>(testHist.Count);
         bool useStepMap = stepIndices != null && stepIndices.Count == testHist.Count && trainPointCount >= 2;
@@ -82,12 +84,14 @@ internal static class LocalChartRenderer
         RenderOptions.SetEdgeMode(canvas, EdgeMode.Unspecified);
         double totalW = canvas.ActualWidth;
         double totalH = canvas.ActualHeight;
-        if (totalW < 60 || totalH < 40) return;
+        if (totalW < 48 || totalH < 32) return;
 
-        const double padL = 38, padR = 8, padT = 8, padB = 18;
+        bool compact = totalH < 72;
+        double padL = 38, padR = 8, padT = compact ? 4 : 8, padB = compact ? 14 : 18;
         double plotW = totalW - padL - padR;
         double plotH = totalH - padT - padB;
-        if (plotW < 20 || plotH < 20) return;
+        if (plotW < 16 || plotH < (compact ? 14 : 20)) return;
+        if (!double.IsFinite(yMax) || yMax <= 0) yMax = 1.0;
 
         var gridStroke = resourceOwner.TryFindResource("ChartGridStroke") as Brush
             ?? new SolidColorBrush(Color.FromArgb(38, 139, 148, 158));
@@ -162,10 +166,13 @@ internal static class LocalChartRenderer
         {
             var secPts = MapPoints(secondary, padL, padT, plotW, plotH, yMax, fitToWidth);
             var secGeo = BuildMonotoneBezierPath(secPts, false, 0);
+            secGeo.Freeze();
+            var secStroke = new SolidColorBrush(Color.FromArgb(165, secondaryColor.R, secondaryColor.G, secondaryColor.B));
+            secStroke.Freeze();
             canvas.Children.Add(new Path
             {
                 Data = secGeo,
-                Stroke = new SolidColorBrush(Color.FromArgb(165, secondaryColor.R, secondaryColor.G, secondaryColor.B)),
+                Stroke = secStroke,
                 StrokeThickness = 1.6,
                 StrokeLineJoin = PenLineJoin.Round,
                 StrokeStartLineCap = PenLineCap.Round,
@@ -174,11 +181,9 @@ internal static class LocalChartRenderer
             });
         }
 
-        if (primary == null || primary.Count < 2)
+        if (primary == null || primary.Count == 0)
         {
-            string msg = emptyMessage ?? (primary == null || primary.Count == 0
-                ? "Waiting for real samples..."
-                : $"Collecting real samples ({primary.Count}s)...");
+            string msg = emptyMessage ?? "Waiting for real samples...";
             var waitLbl = new TextBlock
             {
                 Text = msg,
@@ -191,20 +196,26 @@ internal static class LocalChartRenderer
             return;
         }
 
-        var pts = MapPoints(primary, padL, padT, plotW, plotH, yMax, fitToWidth);
+        var plotPrimary = primary.Count == 1 ? new List<double> { primary[0], primary[0] } : primary;
+        var pts = MapPoints(plotPrimary, padL, padT, plotW, plotH, yMax, fitToWidth);
 
         var areaGeo = BuildMonotoneBezierPath(pts, true, padT + plotH);
+        areaGeo.Freeze();
         var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
         grad.GradientStops.Add(new GradientStop(Color.FromArgb(82, primaryColor.R, primaryColor.G, primaryColor.B), 0.0));
         grad.GradientStops.Add(new GradientStop(Color.FromArgb(24, primaryColor.R, primaryColor.G, primaryColor.B), 0.65));
         grad.GradientStops.Add(new GradientStop(Color.FromArgb(0, primaryColor.R, primaryColor.G, primaryColor.B), 1.0));
+        grad.Freeze();
         canvas.Children.Add(new Path { Data = areaGeo, Fill = grad });
 
         var lineGeo = BuildMonotoneBezierPath(pts, false, 0);
+        lineGeo.Freeze();
+        var primaryBrush = new SolidColorBrush(primaryColor);
+        primaryBrush.Freeze();
         canvas.Children.Add(new Path
         {
             Data = lineGeo,
-            Stroke = new SolidColorBrush(primaryColor),
+            Stroke = primaryBrush,
             StrokeThickness = 2.25,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
@@ -212,10 +223,12 @@ internal static class LocalChartRenderer
         });
 
         var lastPt = pts[^1];
+        var haloBrush = new SolidColorBrush(Color.FromArgb(64, primaryColor.R, primaryColor.G, primaryColor.B));
+        haloBrush.Freeze();
         var halo = new Ellipse
         {
             Width = 12, Height = 12,
-            Fill = new SolidColorBrush(Color.FromArgb(64, primaryColor.R, primaryColor.G, primaryColor.B))
+            Fill = haloBrush
         };
         Canvas.SetLeft(halo, lastPt.X - 6);
         Canvas.SetTop(halo, lastPt.Y - 6);
@@ -224,7 +237,7 @@ internal static class LocalChartRenderer
         var dot = new Ellipse
         {
             Width = 6.5, Height = 6.5,
-            Fill = new SolidColorBrush(primaryColor)
+            Fill = primaryBrush
         };
         Canvas.SetLeft(dot, lastPt.X - 3.25);
         Canvas.SetTop(dot, lastPt.Y - 3.25);
@@ -235,6 +248,7 @@ internal static class LocalChartRenderer
     {
         var pts = new List<Point>(values.Count);
         if (values.Count == 0) return pts;
+        double safeYMax = double.IsFinite(yMax) && yMax > 0 ? yMax : 1.0;
 
         if (fitToWidth)
         {
@@ -242,8 +256,9 @@ internal static class LocalChartRenderer
             for (int i = 0; i < values.Count; i++)
             {
                 double x = padL + i * (plotW / denom);
-                double clamped = Math.Max(0, Math.Min(yMax, values[i]));
-                double y = padT + plotH - (clamped / yMax) * plotH;
+                double raw = double.IsFinite(values[i]) ? values[i] : 0.0;
+                double clamped = Math.Max(0, Math.Min(safeYMax, raw));
+                double y = padT + plotH - (clamped / safeYMax) * plotH;
                 pts.Add(new Point(x, y));
             }
             return pts;
@@ -254,8 +269,9 @@ internal static class LocalChartRenderer
         for (int i = 0; i < values.Count; i++)
         {
             double x = padL + (offset + i) * (plotW / (windowSize - 1));
-            double clamped = Math.Max(0, Math.Min(yMax, values[i]));
-            double y = padT + plotH - (clamped / yMax) * plotH;
+            double raw = double.IsFinite(values[i]) ? values[i] : 0.0;
+            double clamped = Math.Max(0, Math.Min(safeYMax, raw));
+            double y = padT + plotH - (clamped / safeYMax) * plotH;
             pts.Add(new Point(x, y));
         }
         return pts;

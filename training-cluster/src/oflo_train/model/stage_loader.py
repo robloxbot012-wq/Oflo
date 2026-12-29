@@ -1366,7 +1366,7 @@ def load_pipeline_stage(
     )
 
     consumed_nf4_keys: set[str] = set()
-    if effective_quant == "nf4" and loaded_weights:
+    if effective_quant == "nf4":
         consumed_nf4_keys = _quantize_decoder_linears_nf4(
             stage.layers_dict,
             loaded_weights,

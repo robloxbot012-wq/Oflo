@@ -50,7 +50,7 @@ function Copy-TreeFiltered {
     param(
         [string]$SrcDir,
         [string]$DstDir,
-        [string[]]$ExcludeDirs = @(".git", ".venv", "__pycache__", "node_modules", "tests", "logs", "state", "reports"),
+        [string[]]$ExcludeDirs = @(".git", ".venv", "__pycache__", ".pytest_cache", "unsloth_compiled_cache", "checkpoints", "adapters", "datasets", "node_modules", "tests", "logs", "state", "reports"),
         [string[]]$ExcludeFilePatterns = @("*.pyc", "*.pyo", "verify-*.mjs")
     )
     if (-not (Test-Path -LiteralPath $SrcDir)) { return }
@@ -200,8 +200,11 @@ Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path
 
 # Worker training scripts so OfloNode can join DiLoCo multi-GPU cluster training out of the box
 $nodeTrainFiles = @(
+    "TrainingEnv.ps1",
     "cluster_client.py", "cluster_worker_runner.py", "pipeline_parallel_runner.py",
-    "cluster_trainer.py", "train_lora.py", "run-training.ps1", "setup-venv.ps1",
+    "cluster_trainer.py", "continuous_trainer.py", "train_lora.py",
+    "async_diloco_merge.py", "background_uploader.py", "wire_codec.py",
+    "run-training.ps1", "setup-venv.ps1", "cleanup-storage.ps1",
     "status_writer.py", "adapter_state.py", "dataset_cursor.py", "dataset_stream.py",
     "dataset_packs.py", "prepare_dataset.py", "distill.py", "grpo_rewards.py",
     "fit_control.py", "method_runners.py", "training_advisor.py",
