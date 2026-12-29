@@ -324,11 +324,23 @@ impl LanPairingManager {
         save_paired_clients(&self.paired_clients_path, &st.paired_clients);
 
         let host_lan_ip = resolve_host_lan_ip_for_client(norm_ip);
+        let mut host_lan_ips = lan_policy::get_local_cluster_ips(
+            crate::cluster::models::ClusterTransportMode::Auto,
+            None,
+        );
+        if !host_lan_ip.trim().is_empty()
+            && !host_lan_ips
+                .iter()
+                .any(|ip| ip.eq_ignore_ascii_case(&host_lan_ip))
+        {
+            host_lan_ips.insert(0, host_lan_ip.clone());
+        }
         let cfg = self.config_store.load();
         let resp = PairClaimResponse {
             token,
             host_name: cfg.machine_name.clone(),
             lan_ip: host_lan_ip,
+            lan_ips: host_lan_ips,
             router_port: if router_port > 0 { router_port } else { 11434 },
             monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
             paired_at_utc: now,

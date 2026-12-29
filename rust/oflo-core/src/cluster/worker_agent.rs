@@ -13,18 +13,21 @@ use crate::cluster::model_relay::{
     ModelCacheManager, ModelManifest, TrainingBundleManifest,
 };
 use crate::cluster::models::{
-    ClusterNodeCapability, ClusterTransportMode, HeartbeatDirective, LinkClass,
-    StorageDriveProfile, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
-    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC,
-    DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,
-    DEFAULT_SLOT_GUARD_PORT,
+    ClusterNodeCapability, ClusterTransportMode, ConnectionErrorKind, HeartbeatDirective,
+    LinkClass, PeerConnectionState, StorageDriveProfile, TrainingTier, WireLinkClass,
+    WorkUnitSpec, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HEARTBEAT_INTERVAL_SEC,
+    DEFAULT_LEASE_TTL_SEC, DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT,
+    DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
 };
 use crate::cluster::profiler;
 use crate::cluster::rpc_guard::{start_rpc_guard, RpcGuardConfig, RpcGuardHandle};
 use crate::cluster::slot_guard::{start_slot_guard, SlotGuardConfig, SlotGuardHandle};
 use crate::cluster::supervisor::ZeroZombieChildGuard;
+use crate::config::OfloConfigStore;
+use crate::lan_discovery::{LanDiscoveryService, DISCOVERY_PORT};
 use crate::lan_policy;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -374,28 +377,125 @@ fn sort_coordinator_endpoints_fastest_first(list: &mut Vec<String>) {
     list.extend(sorted.into_iter().map(|(_, _, u)| u));
 }
 
+/// Structured per-worker connection health snapshot exposed on `/oflo/node/status` and
+/// `/oflo/cluster/status` so both PCs share synchronized Connected / Reconnecting / Disconnected
+/// / AuthRejected visibility plus self-healing telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerConnectionHealth {
+    #[serde(default)]
+    pub connection_state: PeerConnectionState,
+    #[serde(default)]
+    pub error_kind: ConnectionErrorKind,
+    #[serde(default)]
+    pub active_coordinator_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_coordinator_endpoints: Vec<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lease_expires_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_self_heal_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct EndpointHealthEntry {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_success: Option<Instant>,
+    last_rtt_ms: Option<f64>,
+    last_error: Option<String>,
+}
+
 /// Multi-NIC Coordinator endpoint pool providing fastest-first ordering (Direct Ethernet >
-/// Wired Switch Ethernet > Wi-Fi), seamless failover on transport error, and periodic
-/// automatic failback/upgrade to faster Ethernet links when they become reachable again.
+/// Wired Switch Ethernet > Wi-Fi), per-endpoint failure cooldowns, same-tick failover across
+/// healthy links, dynamic NIC re-ranking, and authenticated automatic failback/upgrade.
 #[derive(Debug)]
 pub struct CoordinatorEndpointPool {
     endpoints: Mutex<Vec<String>>,
     active_idx: AtomicUsize,
     last_upgrade_probe: Mutex<Option<Instant>>,
+    health: Mutex<HashMap<String, EndpointHealthEntry>>,
 }
 
 const FASTER_LINK_UPGRADE_PROBE_INTERVAL_SEC: u64 = 15;
+const ENDPOINT_COOLDOWN_BASE_SEC: u64 = 2;
+const ENDPOINT_COOLDOWN_MAX_SEC: u64 = 15;
+const SELF_HEAL_REDISCOVERY_INTERVAL_SEC: u64 = 10;
+
+pub fn classify_reqwest_error(err: &reqwest::Error) -> (ConnectionErrorKind, String) {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if err.is_timeout() || lower.contains("timed out") || lower.contains("timeout") {
+        (
+            ConnectionErrorKind::Timeout,
+            format!("Coordinator connection timed out ({raw})"),
+        )
+    } else if lower.contains("connection refused") || lower.contains("actively refused") {
+        (
+            ConnectionErrorKind::ConnectionRefused,
+            format!("Coordinator refused connection — ensure Oflo cluster daemon (:11438) is running ({raw})"),
+        )
+    } else if err.is_connect()
+        || lower.contains("unreachable")
+        || lower.contains("no route")
+        || lower.contains("network is down")
+        || lower.contains("reset by peer")
+    {
+        (
+            ConnectionErrorKind::NetworkUnreachable,
+            format!("Coordinator network unreachable ({raw})"),
+        )
+    } else {
+        (
+            ConnectionErrorKind::Unknown,
+            format!("Coordinator transport error ({raw})"),
+        )
+    }
+}
+
+pub fn classify_http_status(status: reqwest::StatusCode) -> (ConnectionErrorKind, String) {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => (
+            ConnectionErrorKind::AuthRejected,
+            "Pairing token rejected by Main Server PC (HTTP 401) — re-pair with a 6-digit PIN".to_string(),
+        ),
+        reqwest::StatusCode::FORBIDDEN => (
+            ConnectionErrorKind::ForbiddenPolicy,
+            "Main Server PC rejected link policy (HTTP 403) — verify Ethernet/LAN mode allows this subnet".to_string(),
+        ),
+        reqwest::StatusCode::CONFLICT => (
+            ConnectionErrorKind::EpochConflict,
+            "Cluster epoch changed on Main Server PC (HTTP 409) — resynchronizing".to_string(),
+        ),
+        s if s.is_server_error() => (
+            ConnectionErrorKind::ServerError,
+            format!("Main Server PC daemon error (HTTP {})", s.as_u16()),
+        ),
+        s => (
+            ConnectionErrorKind::Unknown,
+            format!("Coordinator HTTP {}", s.as_u16()),
+        ),
+    }
+}
 
 impl CoordinatorEndpointPool {
     pub fn new(primary: String, backups: Vec<String>) -> Self {
         let mut list = Vec::new();
-        let p = primary.trim_end_matches('/').to_string();
+        let p = primary.trim().trim_end_matches('/').to_string();
         if !p.is_empty() {
             list.push(p);
         }
         for b in backups {
-            let norm = b.trim_end_matches('/').to_string();
-            if !norm.is_empty() && !list.contains(&norm) {
+            let norm = b.trim().trim_end_matches('/').to_string();
+            if !norm.is_empty() && !list.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
                 list.push(norm);
             }
         }
@@ -404,6 +504,7 @@ impl CoordinatorEndpointPool {
             endpoints: Mutex::new(list),
             active_idx: AtomicUsize::new(0),
             last_upgrade_probe: Mutex::new(None),
+            health: Mutex::new(HashMap::new()),
         }
     }
 
@@ -414,6 +515,13 @@ impl CoordinatorEndpointPool {
         }
         let idx = self.active_idx.load(Ordering::Relaxed) % list.len();
         list[idx].clone()
+    }
+
+    pub fn all_endpoints(&self) -> Vec<String> {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn active_index(&self) -> usize {
@@ -432,6 +540,114 @@ impl CoordinatorEndpointPool {
         }
         let next = (self.active_idx.fetch_add(1, Ordering::Relaxed) + 1) % list.len();
         list[next].clone()
+    }
+
+    /// Returns candidate `(index, url)` pairs ordered for same-tick failover:
+    /// 1. Currently active endpoint if not in cooldown.
+    /// 2. Other non-cooled-down endpoints in fastest-first priority order.
+    /// 3. Cooled-down endpoints sorted by earliest cooldown expiry (never starves/deadlocks).
+    pub fn ordered_failover_candidates(&self) -> Vec<(usize, String)> {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let active = self.active_idx.load(Ordering::Relaxed) % list.len();
+        let now = Instant::now();
+        let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut ready = Vec::with_capacity(list.len());
+        let mut cooled: Vec<(Instant, usize, String)> = Vec::new();
+
+        let is_cooled = |url: &str| -> Option<Instant> {
+            health
+                .get(url)
+                .and_then(|h| h.cooldown_until)
+                .filter(|&until| until > now)
+        };
+
+        if let Some(until) = is_cooled(&list[active]) {
+            cooled.push((until, active, list[active].clone()));
+        } else {
+            ready.push((active, list[active].clone()));
+        }
+
+        for (idx, url) in list.iter().enumerate() {
+            if idx == active {
+                continue;
+            }
+            if let Some(until) = is_cooled(url) {
+                cooled.push((until, idx, url.clone()));
+            } else {
+                ready.push((idx, url.clone()));
+            }
+        }
+
+        cooled.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, idx, url) in cooled {
+            ready.push((idx, url));
+        }
+        ready
+    }
+
+    pub fn record_success(&self, url: &str, rtt_ms: f64) {
+        let norm = url.trim().trim_end_matches('/').to_string();
+        {
+            let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = health.entry(norm.clone()).or_default();
+            entry.consecutive_failures = 0;
+            entry.cooldown_until = None;
+            entry.last_success = Some(Instant::now());
+            entry.last_rtt_ms = Some(rtt_ms);
+            entry.last_error = None;
+        }
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = list.iter().position(|u| u.eq_ignore_ascii_case(&norm)) {
+            self.active_idx.store(pos, Ordering::SeqCst);
+        }
+    }
+
+    pub fn record_failure(&self, url: &str, err: &str) {
+        let norm = url.trim().trim_end_matches('/').to_string();
+        let multi = self.endpoints.lock().unwrap_or_else(|e| e.into_inner()).len() > 1;
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = health.entry(norm).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_error = Some(err.to_string());
+        if multi {
+            let shift = entry.consecutive_failures.saturating_sub(1).min(4);
+            let secs = (ENDPOINT_COOLDOWN_BASE_SEC << shift).min(ENDPOINT_COOLDOWN_MAX_SEC);
+            entry.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        } else {
+            entry.cooldown_until = None;
+        }
+    }
+
+    pub fn reset_cooldowns(&self) {
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in health.values_mut() {
+            entry.cooldown_until = None;
+        }
+        *self
+            .last_upgrade_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn refresh_rankings(&self) {
+        let mut list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return;
+        }
+        let cur_idx = self.active_idx.load(Ordering::Relaxed) % list.len();
+        let cur_url = list[cur_idx].clone();
+        sort_coordinator_endpoints_fastest_first(&mut list);
+        if let Some(pos) = list.iter().position(|u| u.eq_ignore_ascii_case(&cur_url)) {
+            self.active_idx.store(pos, Ordering::SeqCst);
+        } else {
+            self.active_idx.store(0, Ordering::SeqCst);
+        }
+        drop(list);
+        self.reset_cooldowns();
     }
 
     /// Returns higher-priority (faster) endpoints ahead of the currently active backup link
@@ -465,7 +681,12 @@ impl CoordinatorEndpointPool {
         }
         let clamped = idx.min(list.len() - 1);
         self.active_idx.store(clamped, Ordering::SeqCst);
-        list[clamped].clone()
+        let url = list[clamped].clone();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = health.get_mut(&url) {
+            entry.cooldown_until = None;
+        }
+        url
     }
 
     pub fn merge_endpoints(&self, extra_urls: &[String]) {
@@ -479,7 +700,7 @@ impl CoordinatorEndpointPool {
         let mut changed = false;
         for raw in extra_urls {
             let norm = raw.trim().trim_end_matches('/').to_string();
-            if !norm.is_empty() && !list.contains(&norm) {
+            if !norm.is_empty() && !list.iter().any(|u| u.eq_ignore_ascii_case(&norm)) {
                 list.push(norm);
                 changed = true;
             }
@@ -487,7 +708,7 @@ impl CoordinatorEndpointPool {
         if changed {
             sort_coordinator_endpoints_fastest_first(&mut list);
             if let Some(cur) = current_url {
-                if let Some(pos) = list.iter().position(|u| u == &cur) {
+                if let Some(pos) = list.iter().position(|u| u.eq_ignore_ascii_case(&cur)) {
                     self.active_idx.store(pos, Ordering::SeqCst);
                 }
             }
@@ -496,19 +717,20 @@ impl CoordinatorEndpointPool {
 
     pub fn retarget(&self, primary: String, backups: Vec<String>) {
         let mut list = Vec::new();
-        let p = primary.trim_end_matches('/').to_string();
+        let p = primary.trim().trim_end_matches('/').to_string();
         if !p.is_empty() {
             list.push(p);
         }
         for b in backups {
-            let norm = b.trim_end_matches('/').to_string();
-            if !norm.is_empty() && !list.contains(&norm) {
+            let norm = b.trim().trim_end_matches('/').to_string();
+            if !norm.is_empty() && !list.iter().any(|u| u.eq_ignore_ascii_case(&norm)) {
                 list.push(norm);
             }
         }
         sort_coordinator_endpoints_fastest_first(&mut list);
         *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = list;
         self.active_idx.store(0, Ordering::SeqCst);
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.last_upgrade_probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -632,6 +854,33 @@ impl WorkerControlHandle {
 
     pub fn retarget_coordinator(&self, coordinator_url: String, auth_token: String) {
         self.agent.retarget_coordinator(coordinator_url, auth_token);
+    }
+
+    pub fn retarget_coordinator_endpoints(
+        &self,
+        primary_url: String,
+        backup_urls: Vec<String>,
+        auth_token: String,
+        transport_mode: Option<ClusterTransportMode>,
+    ) {
+        self.agent.retarget_coordinator_endpoints(
+            primary_url,
+            backup_urls,
+            auth_token,
+            transport_mode,
+        );
+    }
+
+    pub fn set_transport_mode(&self, mode: ClusterTransportMode) {
+        self.agent.set_transport_mode(mode);
+    }
+
+    pub fn refresh_network(&self) {
+        self.agent.refresh_network();
+    }
+
+    pub fn connection_health_snapshot(&self) -> WorkerConnectionHealth {
+        self.agent.connection_health_snapshot()
     }
 
     pub fn live_appliance_snapshot(
@@ -1855,6 +2104,8 @@ pub struct WorkerAgent {
     wake_notify: Arc<Notify>,
     snapshot_callback: Mutex<Option<SnapshotCallback>>,
     endpoint_pool: Arc<CoordinatorEndpointPool>,
+    connection_health: Mutex<WorkerConnectionHealth>,
+    last_rediscovery_attempt: Mutex<Option<Instant>>,
     async_venv_probe: Arc<AsyncVenvProbe>,
     last_rtt_ms: Mutex<Option<f64>>,
     sync_tx: watch::Sender<ArtifactSyncRequest>,
@@ -1928,6 +2179,13 @@ impl WorkerAgent {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let initial_coord_url = endpoint_pool.current();
+        let initial_known_eps = endpoint_pool.all_endpoints();
+        let initial_conn_state = if initial_coord_url.trim().is_empty() {
+            PeerConnectionState::Unpaired
+        } else {
+            PeerConnectionState::Connecting
+        };
         let node_id_for_drain = config.node_id.clone();
         Self {
             config: Mutex::new(config),
@@ -1944,6 +2202,19 @@ impl WorkerAgent {
             wake_notify,
             snapshot_callback: Mutex::new(None),
             endpoint_pool,
+            connection_health: Mutex::new(WorkerConnectionHealth {
+                connection_state: initial_conn_state,
+                error_kind: ConnectionErrorKind::None,
+                active_coordinator_url: initial_coord_url,
+                known_coordinator_endpoints: initial_known_eps,
+                consecutive_failures: 0,
+                last_ack_utc: None,
+                last_lease_expires_utc: None,
+                last_rtt_ms: None,
+                last_error: None,
+                last_self_heal_action: None,
+            }),
+            last_rediscovery_attempt: Mutex::new(None),
             async_venv_probe: Arc::new(AsyncVenvProbe::new()),
             last_rtt_ms: Mutex::new(None),
             sync_tx,
@@ -2023,15 +2294,89 @@ impl WorkerAgent {
     }
 
     pub fn retarget_coordinator(&self, coordinator_url: String, auth_token: String) {
-        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.coordinator_url = coordinator_url.clone();
-        if !auth_token.trim().is_empty() {
-            cfg.auth_token = auth_token;
+        let backups = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backup_coordinator_urls
+            .clone();
+        self.retarget_coordinator_endpoints(coordinator_url, backups, auth_token, None);
+    }
+
+    pub fn retarget_coordinator_endpoints(
+        &self,
+        primary_url: String,
+        backup_urls: Vec<String>,
+        auth_token: String,
+        transport_mode: Option<ClusterTransportMode>,
+    ) {
+        {
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.coordinator_url = primary_url.clone();
+            cfg.backup_coordinator_urls = backup_urls.clone();
+            if !auth_token.trim().is_empty() {
+                cfg.auth_token = auth_token;
+            }
+            if let Some(mode) = transport_mode {
+                cfg.transport_mode = mode;
+            }
         }
-        let backups = cfg.backup_coordinator_urls.clone();
-        drop(cfg);
-        self.endpoint_pool.retarget(coordinator_url, backups);
+        self.endpoint_pool.retarget(primary_url, backup_urls);
+        {
+            let mut ch = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ch.active_coordinator_url = self.endpoint_pool.current();
+            ch.known_coordinator_endpoints = self.endpoint_pool.all_endpoints();
+            ch.consecutive_failures = 0;
+            ch.error_kind = ConnectionErrorKind::None;
+            ch.last_error = None;
+            ch.connection_state = if ch.active_coordinator_url.trim().is_empty() {
+                PeerConnectionState::Unpaired
+            } else {
+                PeerConnectionState::Connecting
+            };
+        }
+        *self
+            .last_rediscovery_attempt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.wake_notify.notify_one();
+    }
+
+    pub fn set_transport_mode(&self, mode: ClusterTransportMode) {
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).transport_mode = mode;
+        self.endpoint_pool.refresh_rankings();
+        self.wake_notify.notify_one();
+    }
+
+    pub fn refresh_network(&self) {
+        self.endpoint_pool.refresh_rankings();
+        {
+            let mut ch = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ch.active_coordinator_url = self.endpoint_pool.current();
+            ch.known_coordinator_endpoints = self.endpoint_pool.all_endpoints();
+        }
+        *self
+            .last_rediscovery_attempt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.wake_notify.notify_one();
+    }
+
+    pub fn connection_health_snapshot(&self) -> WorkerConnectionHealth {
+        let mut snap = self
+            .connection_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.active_coordinator_url = self.endpoint_pool.current();
+        snap.known_coordinator_endpoints = self.endpoint_pool.all_endpoints();
+        snap
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -2274,6 +2619,11 @@ impl WorkerAgent {
     }
 
     pub fn build_capability(&self) -> ClusterNodeCapability {
+        let current_endpoint = self.endpoint_pool.current();
+        self.build_capability_for_endpoint(&current_endpoint)
+    }
+
+    pub fn build_capability_for_endpoint(&self, endpoint_url: &str) -> ClusterNodeCapability {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let snap = self.snapshot();
         let mut cap = profiler::build_local_node_capability(
@@ -2286,15 +2636,14 @@ impl WorkerAgent {
             cfg.rpc_guard_port,
             cfg.slot_guard_port,
         );
-        // Detect the exact local NIC matching `endpoint_pool.current()` rather than blindly
+        // Detect the exact local NIC matching `endpoint_url` rather than blindly
         // picking `mode_ifaces.first()`, preventing dual-homed Wi-Fi peers from misreporting as wired.
-        let current_endpoint = self.endpoint_pool.current();
         let all_ifaces = lan_policy::get_local_cluster_interfaces(
             ClusterTransportMode::Auto,
             cfg.preferred_nic_name.as_deref(),
         );
         if let Some((route_wlc, route_ip, route_bw)) =
-            resolve_capability_nic_for_endpoint(&all_ifaces, &current_endpoint, cfg.transport_mode)
+            resolve_capability_nic_for_endpoint(&all_ifaces, endpoint_url, cfg.transport_mode)
         {
             cap.link_class = route_wlc;
             cap.preferred_ip = route_ip;
@@ -4089,17 +4438,158 @@ impl WorkerAgent {
         let _ = req.send().await;
     }
 
+    fn try_reload_paired_token_from_store(&self, state_dir: &Path, current_token: &str) -> Option<String> {
+        let store = OfloConfigStore::new(state_dir, None);
+        let fresh = store.load_secrets().paired_host_token.trim().to_string();
+        if fresh.len() >= 24 && fresh != current_token.trim() {
+            self.config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .auth_token = fresh.clone();
+            return Some(fresh);
+        }
+        None
+    }
+
+    /// Self-healing auto-rediscovery when all known Coordinator endpoints fail:
+    /// scans active LAN/Ethernet NICs over UDP `:11437`, cryptographically verifies any responding
+    /// Coordinator with our paired Bearer token against `GET /oflo/cluster/status`, merges all of
+    /// its bound Ethernet/Wi-Fi endpoints, persists the healed IP, and returns true if recovered.
+    async fn try_self_heal_rediscover_coordinator(&self, cfg: &WorkerAgentConfig) -> Option<String> {
+        let existing_eps = self.endpoint_pool.all_endpoints();
+        let all_loopback = !existing_eps.is_empty()
+            && existing_eps
+                .iter()
+                .all(|u| parse_endpoint_ip(u).is_some_and(lan_policy::is_loopback));
+        if all_loopback || cfg.auth_token.trim().is_empty() {
+            return None;
+        }
+        {
+            let mut last = self
+                .last_rediscovery_attempt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(SELF_HEAL_REDISCOVERY_INTERVAL_SEC)) {
+                return None;
+            }
+            *last = Some(Instant::now());
+        }
+
+        let hint_ips: Vec<String> = existing_eps
+            .iter()
+            .filter_map(|u| parse_endpoint_ip(u).map(|ip| ip.to_string()))
+            .collect();
+        let disc = LanDiscoveryService::new(DISCOVERY_PORT);
+        let found = disc
+            .scan_once_for_mode_with_hints(
+                Duration::from_millis(1200),
+                cfg.transport_mode,
+                cfg.preferred_nic_name.as_deref(),
+                &hint_ips,
+            )
+            .await;
+
+        let mut candidate_bases = Vec::new();
+        for host in found {
+            let port = host.cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let base = format!("http://{}:{port}", host.lan_ip.trim());
+            if !candidate_bases.iter().any(|u: &String| u.eq_ignore_ascii_case(&base)) {
+                candidate_bases.push(base);
+            }
+        }
+        sort_coordinator_endpoints_fastest_first(&mut candidate_bases);
+
+        for base in candidate_bases {
+            let status_url = format!("{}/oflo/cluster/status", base.trim_end_matches('/'));
+            let resp = self
+                .heartbeat_http_client
+                .get(&status_url)
+                .timeout(Duration::from_millis(1800))
+                .header("Authorization", format!("Bearer {}", cfg.auth_token.trim()))
+                .send()
+                .await;
+            let Ok(r) = resp else { continue };
+            if !r.status().is_success() {
+                continue;
+            }
+            let body_json = r.json::<serde_json::Value>().await.ok();
+            let mut discovered_urls = vec![base.clone()];
+            if let Some(val) = body_json {
+                // Only adopt genuine coordinator daemons, not another worker node.
+                if val.get("isCoordinator").and_then(|v| v.as_bool()) == Some(false) {
+                    continue;
+                }
+                if let Some(eps) = val.get("boundCoordinatorEndpoints").and_then(|v| v.as_array()) {
+                    for ep in eps {
+                        let ip = ep
+                            .get("localIp")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let port = ep
+                            .get("port")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|p| u16::try_from(p).ok())
+                            .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+                        if !ip.is_empty()
+                            && parse_endpoint_ip(&format!("http://{ip}:{port}")).is_some_and(|parsed| {
+                                !lan_policy::is_loopback(parsed)
+                                    && lan_policy::is_trusted_cluster_lan_ip(
+                                        parsed,
+                                        LinkClass::WiredEthernet,
+                                    )
+                            })
+                        {
+                            let ep_url = format!("http://{ip}:{port}");
+                            if !discovered_urls
+                                .iter()
+                                .any(|u| u.eq_ignore_ascii_case(&ep_url))
+                            {
+                                discovered_urls.push(ep_url);
+                            }
+                        }
+                    }
+                }
+            }
+            self.endpoint_pool.merge_endpoints(&discovered_urls);
+            self.endpoint_pool.refresh_rankings();
+            let best_url = self.endpoint_pool.current();
+            self.config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .coordinator_url = best_url.clone();
+
+            // Persist healed IP into config store so future restarts start directly on the healed route.
+            if let Some(best_ip) = parse_endpoint_ip(&best_url) {
+                let ip_str = best_ip.to_string();
+                let store = OfloConfigStore::new(&cfg.state_dir, None);
+                let mut persisted = store.load();
+                persisted
+                    .cluster
+                    .manual_peer_ips
+                    .retain(|ip| !ip.eq_ignore_ascii_case(&ip_str));
+                persisted.cluster.manual_peer_ips.insert(0, ip_str.clone());
+                if let Some(ref mut lh) = persisted.lan_host {
+                    lh.ip = ip_str;
+                }
+                let _ = store.save(persisted, false);
+            }
+            return Some(best_url);
+        }
+        None
+    }
+
     pub async fn send_heartbeat_once(&self) -> Result<HeartbeatDirective, String> {
-        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !self.contribute_hardware.load(Ordering::SeqCst) {
             self.stop_active_workload().await;
             self.send_release_lease("contribute_hardware_disabled").await;
             self.set_phase(WorkerPhase::Idle, None);
             return Err("contribute_hardware_disabled".to_string());
         }
-        // Automatic failback/upgrade: whenever currently running on a slower backup endpoint
-        // (e.g., Wi-Fi LAN), periodically probe higher-priority Ethernet endpoints and upgrade
-        // immediately as soon as the faster link is reachable.
+        // Authenticated automatic failback/upgrade: whenever currently running on a slower backup
+        // endpoint (e.g., Wi-Fi LAN), periodically probe higher-priority Ethernet endpoints and
+        // ONLY promote on verified HTTP 200 OK (never on 401 Unauthorized or unverified errors).
         if cfg.transport_mode != ClusterTransportMode::WifiLan {
             for (faster_idx, faster_base) in self.endpoint_pool.take_faster_upgrade_candidates() {
                 let probe_url = format!("{}/oflo/cluster/status", faster_base.trim_end_matches('/'));
@@ -4112,96 +4602,312 @@ impl WorkerAgent {
                         .header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
                 }
                 if let Ok(r) = probe_req.send().await {
-                    if r.status().is_success() || r.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    if r.status().is_success() {
                         let promoted = self.endpoint_pool.promote_to(faster_idx);
                         self.config
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .coordinator_url = promoted;
+                            .coordinator_url = promoted.clone();
+                        self.connection_health
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_self_heal_action =
+                            Some(format!("upgraded_to_faster_link:{promoted}"));
                         break;
                     }
                 }
             }
         }
 
-        let cap = self.build_capability();
-        let active_base = self.endpoint_pool.current();
-        let url = format!("{}/oflo/cluster/heartbeat", active_base.trim_end_matches('/'));
-        let prev_rtt_ms = *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
-        let requested_ttl_sec = resolve_lease_ttl_for_link(
-            cap.link_class,
-            Some(cfg.lease_ttl_sec),
-            DEFAULT_LEASE_TTL_SEC,
-        );
-        let mut body = serde_json::json!({
-            "leaseTtlSec": requested_ttl_sec,
-            "capability": cap,
-        });
-        if let Some(rtt) = prev_rtt_ms {
-            body["lastRttMs"] = serde_json::json!(rtt);
+        let prev_active_base = self.endpoint_pool.current();
+        let candidates = self.endpoint_pool.ordered_failover_candidates();
+        if candidates.is_empty() {
+            let err_msg = "No Coordinator endpoint configured — pair this PC with your Main Server PC.".to_string();
+            let mut ch = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ch.connection_state = PeerConnectionState::Unpaired;
+            ch.error_kind = ConnectionErrorKind::NetworkUnreachable;
+            ch.last_error = Some(err_msg.clone());
+            return Err(err_msg);
         }
-        let is_wifi_retry = cap.link_class == WireLinkClass::LanWifi
-            && !parse_endpoint_ip(&active_base).is_some_and(lan_policy::is_loopback);
-        let retry_delays: &[u64] = if is_wifi_retry {
-            &cfg.wifi_heartbeat_retry_delays_ms
-        } else {
-            &[]
-        };
 
-        let mut rtt_start;
-        let mut attempt = 0usize;
-        let resp = loop {
-            rtt_start = Instant::now();
-            let mut req = self.heartbeat_http_client.post(&url).json(&body);
-            if !cfg.auth_token.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+        let prev_rtt_ms = *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_err_kind = ConnectionErrorKind::NetworkUnreachable;
+        let mut last_err_msg = String::from("Heartbeat unreachable");
+        let mut saw_auth_rejection = false;
+        let mut token_reloaded_once = false;
+        let mut self_heal_note: Option<String> = None;
+
+        // Same-tick multi-endpoint failover: walk every candidate (active first, then fastest
+        // Ethernet -> Wi-Fi backups) within the same heartbeat cycle so link switches happen
+        // smoothly in <2s instead of stalling multiple ticks.
+        let mut succeeded: Option<(String, f64, HeartbeatDirective)> = None;
+        let mut attempt_queue = candidates;
+        let mut idx = 0usize;
+        while idx < attempt_queue.len() {
+            let (_, candidate_base) = attempt_queue[idx].clone();
+            idx += 1;
+
+            let cap = self.build_capability_for_endpoint(&candidate_base);
+            let url = format!(
+                "{}/oflo/cluster/heartbeat",
+                candidate_base.trim_end_matches('/')
+            );
+            let requested_ttl_sec = resolve_lease_ttl_for_link(
+                cap.link_class,
+                Some(cfg.lease_ttl_sec),
+                DEFAULT_LEASE_TTL_SEC,
+            );
+            let mut body = serde_json::json!({
+                "leaseTtlSec": requested_ttl_sec,
+                "capability": cap,
+            });
+            if let Some(rtt) = prev_rtt_ms {
+                body["lastRttMs"] = serde_json::json!(rtt);
             }
-            match req.send().await {
-                Ok(r) => break r,
+
+            let is_single_wifi = attempt_queue.len() == 1
+                && cap.link_class == WireLinkClass::LanWifi
+                && !parse_endpoint_ip(&candidate_base).is_some_and(lan_policy::is_loopback);
+            let retry_delays: &[u64] = if is_single_wifi {
+                &cfg.wifi_heartbeat_retry_delays_ms
+            } else {
+                &[]
+            };
+            let per_attempt_timeout = if attempt_queue.len() > 1 {
+                Duration::from_millis(3500)
+            } else if cap.link_class == WireLinkClass::LanWifi {
+                Duration::from_millis(5500)
+            } else {
+                Duration::from_millis(4500)
+            };
+
+            let mut rtt_start;
+            let mut retry_idx = 0usize;
+            let resp = loop {
+                rtt_start = Instant::now();
+                let mut req = self
+                    .heartbeat_http_client
+                    .post(&url)
+                    .timeout(per_attempt_timeout)
+                    .json(&body);
+                if !cfg.auth_token.trim().is_empty() {
+                    req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+                }
+                match req.send().await {
+                    Ok(r) => break Ok(r),
+                    Err(e) => {
+                        if retry_idx < retry_delays.len() {
+                            let base_ms = retry_delays[retry_idx];
+                            let delay_ms = compute_wifi_heartbeat_backoff_ms(
+                                base_ms,
+                                rand::random::<f64>(),
+                            );
+                            retry_idx += 1;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                }
+            };
+
+            let resp = match resp {
+                Ok(r) => r,
                 Err(e) => {
-                    if attempt < retry_delays.len() {
-                        let base_ms = retry_delays[attempt];
-                        let delay_ms = compute_wifi_heartbeat_backoff_ms(
-                            base_ms,
-                            rand::random::<f64>(),
-                        );
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let (kind, msg) = classify_reqwest_error(&e);
+                    self.endpoint_pool.record_failure(&candidate_base, &msg);
+                    last_err_kind = kind;
+                    last_err_msg = msg;
+                    continue;
+                }
+            };
+
+            let rtt_ms = (rtt_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            let status = resp.status();
+
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                // Self-Heal #1: reload paired_host_token from secrets store once before failing auth!
+                if !token_reloaded_once {
+                    token_reloaded_once = true;
+                    if let Some(fresh_tok) =
+                        self.try_reload_paired_token_from_store(&cfg.state_dir, &cfg.auth_token)
+                    {
+                        cfg.auth_token = fresh_tok;
+                        self_heal_note = Some("reloaded_paired_token_from_store".to_string());
+                        attempt_queue.insert(idx, (0, candidate_base));
                         continue;
                     }
-                    // Multi-NIC failover: rotate to backup Coordinator IP on transport error.
-                    if self.endpoint_pool.len() > 1 {
-                        let next_base = self.endpoint_pool.rotate_next();
-                        self.config.lock().unwrap_or_else(|e| e.into_inner()).coordinator_url =
-                            next_base;
-                    }
-                    return Err(format!("Heartbeat unreachable: {e}"));
+                }
+                saw_auth_rejection = true;
+                let (kind, msg) = classify_http_status(status);
+                last_err_kind = kind;
+                last_err_msg = msg;
+                break;
+            }
+
+            if !status.is_success() {
+                let (kind, msg) = classify_http_status(status);
+                self.endpoint_pool.record_failure(&candidate_base, &msg);
+                last_err_kind = kind;
+                last_err_msg = msg;
+                // On 403 (e.g. Server rejects 169.254 while RFC1918 Wi-Fi works) or 5xx, try next candidate!
+                continue;
+            }
+
+            match resp.json::<HeartbeatDirective>().await {
+                Ok(directive) => {
+                    succeeded = Some((candidate_base, rtt_ms, directive));
+                    break;
+                }
+                Err(e) => {
+                    let msg = format!("Invalid directive JSON: {e}");
+                    self.endpoint_pool.record_failure(&candidate_base, &msg);
+                    last_err_kind = ConnectionErrorKind::InvalidPayload;
+                    last_err_msg = msg;
+                    continue;
                 }
             }
-        };
-        let rtt_ms = (rtt_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-        if !resp.status().is_success() {
-            return Err(format!("Heartbeat HTTP {}", resp.status()));
         }
-        *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(rtt_ms);
-        let directive = resp
-            .json::<HeartbeatDirective>()
-            .await
-            .map_err(|e| format!("Invalid directive JSON: {e}"))?;
-        if let Some(ref resolved_coord) = directive.coordinator_base_url {
-            let clean = resolved_coord.trim().trim_end_matches('/');
-            if !clean.is_empty()
-                && parse_endpoint_ip(clean).is_some_and(|ip| {
-                    lan_policy::is_trusted_cluster_lan_ip(ip, LinkClass::WiredEthernet)
-                })
-            {
-                self.endpoint_pool.merge_endpoints(&[clean.to_string()]);
-                self.config
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .coordinator_url = self.endpoint_pool.current();
+
+        // Self-Heal #2: If ALL known endpoints failed due to network/policy errors (e.g. Server PC
+        // DHCP IP changed or switched between Wi-Fi and Ethernet), scan LAN/Ethernet & verify with token.
+        if succeeded.is_none() && !saw_auth_rejection {
+            let prev_failures = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .consecutive_failures;
+            if prev_failures >= 1 {
+                if let Some(healed_base) = self.try_self_heal_rediscover_coordinator(&cfg).await {
+                    let cap = self.build_capability_for_endpoint(&healed_base);
+                    let url = format!("{}/oflo/cluster/heartbeat", healed_base.trim_end_matches('/'));
+                    let requested_ttl_sec = resolve_lease_ttl_for_link(
+                        cap.link_class,
+                        Some(cfg.lease_ttl_sec),
+                        DEFAULT_LEASE_TTL_SEC,
+                    );
+                    let mut body = serde_json::json!({
+                        "leaseTtlSec": requested_ttl_sec,
+                        "capability": cap,
+                    });
+                    if let Some(rtt) = prev_rtt_ms {
+                        body["lastRttMs"] = serde_json::json!(rtt);
+                    }
+                    let rtt_start = Instant::now();
+                    let mut req = self
+                        .heartbeat_http_client
+                        .post(&url)
+                        .timeout(Duration::from_millis(3500))
+                        .json(&body);
+                    if !cfg.auth_token.trim().is_empty() {
+                        req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+                    }
+                    if let Ok(r) = req.send().await {
+                        if r.status().is_success() {
+                            let rtt_ms = (rtt_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                            if let Ok(dir) = r.json::<HeartbeatDirective>().await {
+                                self_heal_note = Some(format!("rediscovered_coordinator:{healed_base}"));
+                                succeeded = Some((healed_base, rtt_ms, dir));
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        let Some((winning_base, rtt_ms, directive)) = succeeded else {
+            let now = Utc::now();
+            let mut ch = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ch.consecutive_failures = ch.consecutive_failures.saturating_add(1);
+            ch.error_kind = last_err_kind;
+            ch.last_error = Some(last_err_msg.clone());
+            ch.active_coordinator_url = self.endpoint_pool.current();
+            ch.known_coordinator_endpoints = self.endpoint_pool.all_endpoints();
+            if saw_auth_rejection {
+                ch.connection_state = PeerConnectionState::AuthRejected;
+            } else {
+                let within_lease = ch
+                    .last_lease_expires_utc
+                    .is_some_and(|exp| now < exp);
+                if within_lease && ch.consecutive_failures <= 2 {
+                    ch.connection_state = PeerConnectionState::Reconnecting;
+                } else {
+                    ch.connection_state = PeerConnectionState::Disconnected;
+                }
+            }
+            return Err(last_err_msg);
+        };
+
+        self.endpoint_pool.record_success(&winning_base, rtt_ms);
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .coordinator_url = winning_base.clone();
+        *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(rtt_ms);
+
+        // Merge ALL advertised Coordinator endpoints (Ethernet Direct + Switch + Wi-Fi) so
+        // seamless multi-NIC failover & automatic faster-link upgrades stay live continuously!
+        let mut advertised_valid = Vec::new();
+        let allow_loopback_adv = parse_endpoint_ip(&winning_base).is_some_and(lan_policy::is_loopback);
+        for raw_ep in directive
+            .coordinator_endpoints
+            .iter()
+            .chain(directive.coordinator_base_url.iter())
+        {
+            let clean = raw_ep.trim().trim_end_matches('/');
+            if clean.is_empty() {
+                continue;
+            }
+            let trusted = parse_endpoint_ip(clean).is_some_and(|ip| {
+                (allow_loopback_adv && lan_policy::is_loopback(ip))
+                    || (!lan_policy::is_loopback(ip)
+                        && lan_policy::is_trusted_cluster_lan_ip(ip, LinkClass::WiredEthernet))
+            });
+            if trusted && !advertised_valid.iter().any(|u: &String| u.eq_ignore_ascii_case(clean)) {
+                advertised_valid.push(clean.to_string());
+            }
+        }
+        if !advertised_valid.is_empty() {
+            self.endpoint_pool.merge_endpoints(&advertised_valid);
+            self.config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .coordinator_url = self.endpoint_pool.current();
+        }
+
+        if self_heal_note.is_none()
+            && !prev_active_base.is_empty()
+            && !prev_active_base.eq_ignore_ascii_case(&winning_base)
+        {
+            self_heal_note = Some(format!("failed_over_to:{winning_base}"));
+        }
+
+        {
+            let now = Utc::now();
+            let mut ch = self
+                .connection_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ch.connection_state = PeerConnectionState::Connected;
+            ch.error_kind = ConnectionErrorKind::None;
+            ch.active_coordinator_url = self.endpoint_pool.current();
+            ch.known_coordinator_endpoints = self.endpoint_pool.all_endpoints();
+            ch.consecutive_failures = 0;
+            ch.last_ack_utc = Some(now);
+            ch.last_lease_expires_utc = Some(directive.expires_utc);
+            ch.last_rtt_ms = Some(rtt_ms);
+            ch.last_error = None;
+            if let Some(note) = self_heal_note {
+                ch.last_self_heal_action = Some(note);
+            }
+        }
+
         // Single-flight ArtifactSyncActor: enqueue sync non-blockingly so heartbeats stay <200ms!
         let sync_req = ArtifactSyncRequest {
             training_bundle_version: directive.training_bundle_version.clone(),
@@ -4285,7 +4991,19 @@ impl WorkerAgent {
                         }
                         Err(e) => {
                             if e != "contribute_hardware_disabled" {
-                                self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                                let ch = self.connection_health_snapshot();
+                                match ch.connection_state {
+                                    PeerConnectionState::AuthRejected => {
+                                        self.set_phase(WorkerPhase::Error, Some(e));
+                                    }
+                                    PeerConnectionState::Reconnecting => {
+                                        // Stay out of OfflineSolo while Coordinator's active lease window still holds.
+                                        self.emit_snapshot();
+                                    }
+                                    _ => {
+                                        self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                                    }
+                                }
                             }
                             let is_training_wu = matches!(
                                 &*self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
@@ -4316,7 +5034,18 @@ impl WorkerAgent {
                         }
                         Err(e) => {
                             if e != "contribute_hardware_disabled" {
-                                self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                                let ch = self.connection_health_snapshot();
+                                match ch.connection_state {
+                                    PeerConnectionState::AuthRejected => {
+                                        self.set_phase(WorkerPhase::Error, Some(e));
+                                    }
+                                    PeerConnectionState::Reconnecting => {
+                                        self.emit_snapshot();
+                                    }
+                                    _ => {
+                                        self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                                    }
+                                }
                             }
                         }
                     }
@@ -4399,6 +5128,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: None,
             preferred_delta_format: None,
             message: "ok".into(),
@@ -4581,6 +5312,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: None,
             preferred_delta_format: None,
             message: "ok".into(),
@@ -5066,6 +5799,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: None,
             preferred_delta_format: None,
             message: "ok".into(),
@@ -5406,6 +6141,8 @@ mod tests {
                         desired_model_digest: None,
                         desired_model_tag: None,
                         coordinator_base_url: None,
+                        coordinator_endpoints: Vec::new(),
+                        observed_peer_ip: None,
                         effective_link_class: None,
                         preferred_delta_format: None,
                         message: "ok".into(),
@@ -5858,6 +6595,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: Some(WireLinkClass::EthernetDirect),
             preferred_delta_format: None,
             message: "container train".into(),
@@ -5971,6 +6710,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: None,
             preferred_delta_format: None,
             message: "draft".into(),
@@ -5983,5 +6724,267 @@ mod tests {
             after_first,
             "DraftHelper retry timer must throttle repeated heartbeats during backoff"
         );
+    }
+
+    #[tokio::test]
+    async fn same_tick_failover_token_reload_and_synchronized_hysteresis() {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+
+        let expected_token = Arc::new(Mutex::new("b".repeat(64)));
+        let expected_tok_hb = Arc::clone(&expected_token);
+        let advertised_ep = "http://192.168.55.10:11438".to_string();
+        let adv_clone = advertised_ep.clone();
+
+        let app = Router::new()
+            .route(
+                "/oflo/cluster/status",
+                get(|headers: HeaderMap, State(tok): State<Arc<Mutex<String>>>| async move {
+                    let cur = tok.lock().unwrap().clone();
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == format!("Bearer {cur}") {
+                        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "isCoordinator": true }))).into_response()
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false }))).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/oflo/cluster/heartbeat",
+                post(move |headers: HeaderMap, State(tok): State<Arc<Mutex<String>>>| {
+                    let adv = adv_clone.clone();
+                    async move {
+                        let cur = tok.lock().unwrap().clone();
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != format!("Bearer {cur}") {
+                            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false }))).into_response();
+                        }
+                        Json(HeartbeatDirective {
+                            ok: true,
+                            cluster_epoch: 7,
+                            lease_state: LeaseState::Active,
+                            lease_ttl_sec: 12,
+                            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+                            next_heartbeat_sec: 3,
+                            assigned_training_tier: TrainingTier::SoloExcluded,
+                            assigned_inference_role: InferenceRole::Offline,
+                            work_unit_id: None,
+                            work_unit: WorkUnitSpec::Standby,
+                            training_bundle_version: None,
+                            engine_bundle_version: None,
+                            desired_model_digest: None,
+                            desired_model_tag: None,
+                            coordinator_base_url: Some(adv.clone()),
+                            coordinator_endpoints: vec![adv],
+                            observed_peer_ip: Some("127.0.0.1".into()),
+                            effective_link_class: Some(WireLinkClass::EthernetSwitch),
+                            preferred_delta_format: None,
+                            message: "ok".into(),
+                        })
+                        .into_response()
+                    }
+                }),
+            )
+            .with_state(expected_tok_hb);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let (srv_tx, srv_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = srv_rx.await;
+                })
+                .await;
+        });
+
+        // Pick an unused closed local port to simulate a dead primary NIC
+        let dead_port = {
+            let tmp_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp_l.local_addr().unwrap().port()
+        };
+
+        let tmp = tempdir().unwrap();
+        let store = OfloConfigStore::new(tmp.path(), None);
+        let mut sec = store.load_secrets();
+        sec.paired_host_token = "b".repeat(64);
+        store.save_secrets(&sec).unwrap();
+
+        let mut cfg = WorkerAgentConfig::default_for_node(
+            format!("http://127.0.0.1:{dead_port}"),
+            "a".repeat(64), // stale in-memory token -> triggers 401 self-heal reload from disk!
+            "w-failover-test".into(),
+            "HOST-TEST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        cfg.backup_coordinator_urls = vec![format!("http://127.0.0.1:{}", live_addr.port())];
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("ws"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+
+        // 1. Single heartbeat tick must BOTH fail over from dead port -> live port AND reload
+        //    the fresh paired_host_token from disk after 401, succeeding on the SAME tick!
+        let dir = agent
+            .send_heartbeat_once()
+            .await
+            .expect("same-tick failover + 401 token disk reload must succeed");
+        assert_eq!(dir.cluster_epoch, 7);
+        let health = agent.connection_health_snapshot();
+        assert_eq!(health.connection_state, PeerConnectionState::Connected);
+        assert_eq!(health.error_kind, ConnectionErrorKind::None);
+        assert_eq!(health.consecutive_failures, 0);
+        assert_eq!(
+            health.last_self_heal_action.as_deref(),
+            Some("reloaded_paired_token_from_store")
+        );
+        assert!(
+            health
+                .known_coordinator_endpoints
+                .iter()
+                .any(|u| u == &advertised_ep),
+            "Coordinator advertised endpoints must be merged into pool: {:?}",
+            health.known_coordinator_endpoints
+        );
+
+        // 2. When token is genuinely revoked on server (doesn't match disk), classify AuthRejected.
+        *expected_token.lock().unwrap() = "c".repeat(64);
+        let auth_err = agent.send_heartbeat_once().await.unwrap_err();
+        assert!(auth_err.contains("401"), "err={auth_err}");
+        let auth_health = agent.connection_health_snapshot();
+        assert_eq!(auth_health.connection_state, PeerConnectionState::AuthRejected);
+        assert_eq!(auth_health.error_kind, ConnectionErrorKind::AuthRejected);
+
+        // 3. Restore valid token, re-establish active 12s lease, then kill server -> verify
+        //    synchronized hysteresis: Reconnecting while within lease TTL, Disconnected after 3 misses.
+        *expected_token.lock().unwrap() = "b".repeat(64);
+        agent.send_heartbeat_once().await.unwrap();
+        assert_eq!(
+            agent.connection_health_snapshot().connection_state,
+            PeerConnectionState::Connected
+        );
+
+        // Remove unroutable LAN IP so shutdown test fails immediately on dead loopback ports.
+        agent.retarget_coordinator_endpoints(
+            format!("http://127.0.0.1:{}", live_addr.port()),
+            Vec::new(),
+            "b".repeat(64),
+            None,
+        );
+        agent.send_heartbeat_once().await.unwrap();
+        let _ = srv_tx.send(());
+        let _ = srv_handle.await;
+
+        assert!(agent.send_heartbeat_once().await.is_err());
+        assert_eq!(
+            agent.connection_health_snapshot().connection_state,
+            PeerConnectionState::Reconnecting,
+            "1st miss within active lease TTL must stay Reconnecting, not flap to Disconnected"
+        );
+        assert!(agent.send_heartbeat_once().await.is_err());
+        assert_eq!(
+            agent.connection_health_snapshot().connection_state,
+            PeerConnectionState::Reconnecting,
+            "2nd miss within active lease TTL must stay Reconnecting"
+        );
+        assert!(agent.send_heartbeat_once().await.is_err());
+        assert_eq!(
+            agent.connection_health_snapshot().connection_state,
+            PeerConnectionState::Disconnected,
+            "3rd consecutive miss must transition to Disconnected"
+        );
+    }
+
+    #[tokio::test]
+    async fn faster_link_upgrade_rejects_401_and_promotes_only_on_200() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        // Faster-ranked endpoint returns 401 Unauthorized -> MUST NOT be promoted!
+        let app_401 = Router::new().route(
+            "/oflo/cluster/status",
+            get(|| async { (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false }))) }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_401).await;
+        });
+
+        let app_ok = Router::new().route(
+            "/oflo/cluster/heartbeat",
+            axum::routing::post(|| async {
+                Json(HeartbeatDirective {
+                    ok: true,
+                    cluster_epoch: 1,
+                    lease_state: LeaseState::Active,
+                    lease_ttl_sec: 12,
+                    expires_utc: Utc::now() + chrono::Duration::seconds(12),
+                    next_heartbeat_sec: 3,
+                    assigned_training_tier: TrainingTier::SoloExcluded,
+                    assigned_inference_role: InferenceRole::Offline,
+                    work_unit_id: None,
+                    work_unit: WorkUnitSpec::Standby,
+                    training_bundle_version: None,
+                    engine_bundle_version: None,
+                    desired_model_digest: None,
+                    desired_model_tag: None,
+                    coordinator_base_url: None,
+                    coordinator_endpoints: Vec::new(),
+                    observed_peer_ip: None,
+                    effective_link_class: None,
+                    preferred_delta_format: None,
+                    message: "ok".into(),
+                })
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_ok).await;
+        });
+
+        let tmp = tempdir().unwrap();
+        let mut cfg = WorkerAgentConfig::default_for_node(
+            format!("http://127.0.0.1:{}", a1.port()),
+            "tok-12345678901234567890123456".into(),
+            "w-upgrade-401".into(),
+            "HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        cfg.backup_coordinator_urls = vec![format!("http://127.0.0.1:{}", a2.port())];
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("ws"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        // Start on index 1 (the healthy backup) so index 0 (401 server) is probed for upgrade.
+        agent.endpoint_pool.promote_to(1);
+        assert_eq!(agent.endpoint_pool.active_index(), 1);
+        agent.send_heartbeat_once().await.unwrap();
+        assert_eq!(
+            agent.endpoint_pool.active_index(),
+            1,
+            "401 Unauthorized on faster candidate must NEVER promote over working endpoint"
+        );
+        h1.abort();
+        h2.abort();
     }
 }

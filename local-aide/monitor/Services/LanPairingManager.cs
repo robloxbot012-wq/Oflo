@@ -295,6 +295,12 @@ public sealed class LanPairingManager
 
                     var record = UpsertPairedClientUnsafe(normalizedClientName, ipKey, now);
                     string hostLanIp = ResolveHostLanIpForClient(remoteIp);
+                    var advertisedIps = GetLocalLanIps().ToList();
+                    if (!string.IsNullOrWhiteSpace(hostLanIp)
+                        && !advertisedIps.Any(ip => string.Equals(ip, hostLanIp, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        advertisedIps.Insert(0, hostLanIp);
+                    }
                     var cfg = _configStore.Load();
 
                     var claimResp = new PairClaimResponse(
@@ -304,7 +310,8 @@ public sealed class LanPairingManager
                         RouterPort: routerPort > 0 ? routerPort : 11434,
                         MonitorPort: monitorPort > 0 ? monitorPort : LanStatsServer.DefaultPort,
                         PairedAtUtc: now,
-                        Config: cfg);
+                        Config: cfg,
+                        LanIps: advertisedIps.Count > 0 ? advertisedIps.ToArray() : null);
 
                     result = new PairClaimResult(
                         PairClaimOutcome.Success,

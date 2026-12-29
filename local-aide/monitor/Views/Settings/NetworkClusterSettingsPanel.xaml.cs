@@ -151,6 +151,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
         {
             _subscribedPoller = poller;
             _subscribedPoller.RemotePairingRevoked += OnRemotePairingRevoked;
+            _subscribedPoller.ConnectionHealthChanged += OnConnectionHealthChanged;
         }
     }
 
@@ -169,7 +170,90 @@ public partial class NetworkClusterSettingsPanel : UserControl
         if (_subscribedPoller != null)
         {
             _subscribedPoller.RemotePairingRevoked -= OnRemotePairingRevoked;
+            _subscribedPoller.ConnectionHealthChanged -= OnConnectionHealthChanged;
             _subscribedPoller = null;
+        }
+    }
+
+    private void OnConnectionHealthChanged(ConnectionHealthSnapshot health)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_configStore == null) return;
+            var cfg = _configStore.Load();
+            ApplyPairedServerBanner(cfg, health);
+        });
+    }
+
+    public static (string Text, string ToneResourceKey) FormatPairedServerBanner(
+        OfloConfig cfg,
+        ConnectionHealthSnapshot? health)
+    {
+        if (cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            return ("", "TextSecondary");
+
+        string hostName = !string.IsNullOrWhiteSpace(health?.HostName)
+            ? health!.HostName
+            : (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName : cfg.LanHost.Ip);
+        string activeIp = !string.IsNullOrWhiteSpace(health?.ActiveServerIp)
+            ? health!.ActiveServerIp
+            : cfg.LanHost.Ip;
+        int port = health is { ActiveMonitorPort: > 0 } ? health.ActiveMonitorPort : cfg.LanHost.MonitorPort;
+        string linkPart = !string.IsNullOrWhiteSpace(health?.ActiveLinkClass) ? $" · {health!.ActiveLinkClass}" : "";
+        string rttPart = health?.LastRttMs is double rtt && double.IsFinite(rtt) ? $" · {rtt:0.#} ms" : "";
+        string backupPart = health?.CandidateEndpoints is { Count: > 1 }
+            ? $" · {health.CandidateEndpoints.Count} redundant links"
+            : "";
+
+        var state = health?.State ?? ClusterConnectionState.Connecting;
+        return state switch
+        {
+            ClusterConnectionState.Connected => (
+                $"CONNECTED TO MAIN SERVER PC: {hostName} ({activeIp}:{port}{linkPart}{rttPart}{backupPart})",
+                "SignalLocal"),
+            ClusterConnectionState.Degraded => (
+                $"SYNCING CLUSTER WORKER: {hostName} ({activeIp}:{port}{linkPart}) — Monitor online, self-healing worker lease...",
+                "SignalWarning"),
+            ClusterConnectionState.Reconnecting => (
+                $"RECONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port}) — {(string.IsNullOrWhiteSpace(health?.LastError) ? "trying backup routes..." : health!.LastError)}",
+                "SignalWarning"),
+            ClusterConnectionState.AuthRejected => (
+                $"PAIRING TOKEN REJECTED: {hostName} ({activeIp}:{port}) — Re-pair with a fresh 6-digit PIN",
+                "SignalDanger"),
+            ClusterConnectionState.Disconnected => (
+                $"OFFLINE — MAIN SERVER PC UNREACHABLE: {hostName} ({activeIp}:{port}) — auto-reconnecting...",
+                "SignalDanger"),
+            _ => (
+                $"CONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port})...",
+                "SignalWarning")
+        };
+    }
+
+    private void ApplyPairedServerBanner(OfloConfig cfg, ConnectionHealthSnapshot? health)
+    {
+        if (ClusterPairedServerBanner == null || ClusterPairedServerText == null) return;
+        bool isServer = NetworkClusterViewState.ResolveMachineMode(cfg) == BasicMachineMode.MainServer;
+        if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        {
+            var (text, tone) = FormatPairedServerBanner(cfg, health);
+            ClusterPairedServerBanner.Visibility = Visibility.Visible;
+            ClusterPairedServerText.Text = text;
+            ClusterPairedServerText.SetResourceReference(TextBlock.ForegroundProperty, tone);
+            ClusterPairedServerBanner.SetResourceReference(Border.BorderBrushProperty, tone);
+            if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
+                ClusterCoordIpBox.Text = cfg.LanHost.Ip;
+        }
+        else
+        {
+            ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
+            if (!isServer
+                && ClusterCoordIpBox != null
+                && string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text)
+                && cfg.LastKnownLanHost != null
+                && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
+            {
+                ClusterCoordIpBox.Text = cfg.LastKnownLanHost.Ip;
+            }
         }
     }
 
@@ -1522,28 +1606,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             RefreshClusterPairedClientsList();
         }
 
-        if (ClusterPairedServerBanner != null && ClusterPairedServerText != null)
-        {
-            if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
-            {
-                ClusterPairedServerBanner.Visibility = Visibility.Visible;
-                ClusterPairedServerText.Text = $"CONNECTED TO MAIN SERVER PC: {cfg.LanHost.HostName} ({cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort})";
-                if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
-                    ClusterCoordIpBox.Text = cfg.LanHost.Ip;
-            }
-            else
-            {
-                ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
-                if (!isServer
-                    && ClusterCoordIpBox != null
-                    && string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text)
-                    && cfg.LastKnownLanHost != null
-                    && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
-                {
-                    ClusterCoordIpBox.Text = cfg.LastKnownLanHost.Ip;
-                }
-            }
-        }
+        ApplyPairedServerBanner(cfg, App.Instance?.StatsPoller?.LatestConnectionHealth);
 
         if (ClusterHostEthernetBanner != null && ClusterHostEthernetText != null)
         {

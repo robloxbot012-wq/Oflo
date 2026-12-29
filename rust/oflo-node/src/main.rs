@@ -904,9 +904,31 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                 store_factory.resolve_engine_dir(),
             );
             for extra_ip in &cfg.cluster.manual_peer_ips {
-                let cand = format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", extra_ip.trim());
-                if cand != coord_url && !wcfg.backup_coordinator_urls.contains(&cand) {
-                    wcfg.backup_coordinator_urls.push(cand);
+                let trimmed = extra_ip.trim();
+                if !trimmed.is_empty() {
+                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
+                    if !cand.eq_ignore_ascii_case(coord_url)
+                        && !wcfg
+                            .backup_coordinator_urls
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    {
+                        wcfg.backup_coordinator_urls.push(cand);
+                    }
+                }
+            }
+            for h in [&cfg.lan_host, &cfg.last_known_lan_host].into_iter().flatten() {
+                let trimmed = h.ip.trim();
+                if !trimmed.is_empty() {
+                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
+                    if !cand.eq_ignore_ascii_case(coord_url)
+                        && !wcfg
+                            .backup_coordinator_urls
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    {
+                        wcfg.backup_coordinator_urls.push(cand);
+                    }
                 }
             }
             wcfg.transport_mode = cfg.cluster.transport_mode;
@@ -1399,6 +1421,7 @@ mod tests {
                         axum::http::StatusCode::OK,
                         Json(serde_json::to_value(PairClaimResponse {
                             lan_ip: "127.0.0.1".to_string(),
+                            lan_ips: vec!["127.0.0.1".to_string()],
                             token: "a".repeat(64),
                             host_name: "MAIN-SERVER".to_string(),
                             router_port: 11434,
@@ -1616,6 +1639,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: Some(WireLinkClass::EthernetDirect),
             preferred_delta_format: None,
             message: "launch container train".into(),

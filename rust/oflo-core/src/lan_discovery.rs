@@ -3,7 +3,8 @@ use crate::lan_policy;
 use crate::models::{DiscoveredLanHost, LanBeaconPacket};
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -14,6 +15,56 @@ pub const PROBE_PROTOCOL: &str = "oflo-probe-v1";
 pub const BEACON_INTERVAL_SECS: u64 = 3;
 pub const HOST_EXPIRY_SECS: i64 = 12;
 const MAX_DATAGRAM_BYTES: usize = 4096;
+
+#[cfg(windows)]
+fn disable_windows_udp_connreset(sock: &Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET};
+    let mut enabled: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            &mut enabled as *mut u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_windows_udp_connreset(_sock: &Socket) {}
+
+/// Binds a shared IPv4 UDP listener on `0.0.0.0:<port>` with `SO_REUSEADDR` (and Windows
+/// `SIO_UDP_CONNRESET` disabled) so Rust daemons (`oflo-mcp` / `oflo-node`) and C# Monitor
+/// (`LanDiscoveryService`) can coexist peacefully on UDP `:11437` without blocking each other.
+pub fn bind_shared_udp_listener(port: u16) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    let _ = sock.set_broadcast(true);
+    disable_windows_udp_connreset(&sock);
+    sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
+/// Binds an outbound IPv4 UDP socket on a specific local interface IP with `SO_BROADCAST`
+/// and Windows `SIO_UDP_CONNRESET` disabled so ICMP Port Unreachable cannot poison receive loops.
+pub fn bind_broadcast_udp_socket(local_ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_broadcast(true);
+    disable_windows_udp_connreset(&sock);
+    sock.bind(&SocketAddrV4::new(local_ip, 0).into())?;
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
 
 /// Validates and parses a raw UDP beacon datagram. Strictly rejects Tailscale CGNAT (`100.64.0.0/10`)
 /// and all non-RFC1918 sender/payload addresses (preserving existing non-cluster behavior).
@@ -240,8 +291,7 @@ impl LanDiscoveryService {
                             pkt.lan_ip = ip_str;
                             if let Ok(payload) = serde_json::to_vec(&pkt) {
                                 if payload.len() <= MAX_DATAGRAM_BYTES {
-                                    if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(iface.address), 0)).await {
-                                        let _ = sock.set_broadcast(true);
+                                    if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
                                         let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
                                         let _ = sock.send_to(&payload, target).await;
                                     }
@@ -253,28 +303,58 @@ impl LanDiscoveryService {
             }
         });
 
-        // Probe responder
+        // Self-healing shared probe responder (retries bind & socket errors with bounded backoff)
         tokio::spawn(async move {
-            let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await else {
-                return;
-            };
-            let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+            let mut backoff_ms: u64 = 250;
             loop {
-                tokio::select! {
-                    _ = rx.changed() => {
-                        if *rx.borrow() { break; }
+                if *rx.borrow() {
+                    break;
+                }
+                let sock = match bind_shared_udp_listener(port) {
+                    Ok(s) => {
+                        backoff_ms = 250;
+                        s
                     }
-                    recv = sock.recv_from(&mut buf) => {
-                        if let Ok((len, peer)) = recv {
-                            if is_valid_probe_datagram(&buf[..len], peer.ip(), false) {
-                                let reply_ip = lan_policy::select_matching_local_lan_ip(Some(peer.ip()));
-                                if !reply_ip.is_empty() {
-                                    let mut pkt = factory(&reply_ip);
-                                    pkt.proto = BEACON_PROTOCOL.to_string();
-                                    pkt.lan_ip = reply_ip;
-                                    if let Ok(payload) = serde_json::to_vec(&pkt) {
-                                        let _ = sock.send_to(&payload, peer).await;
+                    Err(_) => {
+                        tokio::select! {
+                            _ = rx.changed() => {
+                                if *rx.borrow() { break; }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(2000);
+                        continue;
+                    }
+                };
+                let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+                let mut consecutive_err: u32 = 0;
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() { return; }
+                        }
+                        recv = sock.recv_from(&mut buf) => {
+                            match recv {
+                                Ok((len, peer)) => {
+                                    consecutive_err = 0;
+                                    if is_valid_probe_datagram(&buf[..len], peer.ip(), false) {
+                                        let reply_ip = lan_policy::select_matching_local_lan_ip(Some(peer.ip()));
+                                        if !reply_ip.is_empty() {
+                                            let mut pkt = factory(&reply_ip);
+                                            pkt.proto = BEACON_PROTOCOL.to_string();
+                                            pkt.lan_ip = reply_ip;
+                                            if let Ok(payload) = serde_json::to_vec(&pkt) {
+                                                let _ = sock.send_to(&payload, peer).await;
+                                            }
+                                        }
                                     }
+                                }
+                                Err(_) => {
+                                    consecutive_err = consecutive_err.saturating_add(1);
+                                    if consecutive_err >= 5 {
+                                        break; // Rebind socket cleanly
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                 }
                             }
                         }
@@ -314,9 +394,28 @@ impl LanDiscoveryService {
         mode: ClusterTransportMode,
         preferred_nic: Option<&str>,
     ) -> Vec<DiscoveredLanHost> {
+        self.scan_once_for_mode_with_hints(timeout, mode, preferred_nic, &[])
+            .await
+    }
+
+    /// Multi-NIC cluster-aware UDP `:11437` scan with optional unicast hint IPs (e.g. previously
+    /// known peer IPs or direct-cable neighbors) plus dual subnet + limited broadcast on wired NICs.
+    pub async fn scan_once_for_mode_with_hints(
+        &self,
+        timeout: std::time::Duration,
+        mode: ClusterTransportMode,
+        preferred_nic: Option<&str>,
+        hint_ips: &[String],
+    ) -> Vec<DiscoveredLanHost> {
         let probe_payload = format!(r#"{{"proto":"{PROBE_PROTOCOL}"}}"#).into_bytes();
         let cluster_ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic);
         let allow_ll = mode.allows_wired_link_local();
+        let valid_hints: Vec<Ipv4Addr> = hint_ips
+            .iter()
+            .filter_map(|raw| lan_policy::validate_cluster_peer_ip(raw, allow_ll).ok())
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_loopback())
+            .collect();
         let mut handles = Vec::new();
         let window = timeout.max(std::time::Duration::from_millis(250));
 
@@ -324,16 +423,26 @@ impl LanDiscoveryService {
             let iface = ciface.iface;
             let discovered = Arc::clone(&self.discovered);
             let payload = probe_payload.clone();
+            let hints = valid_hints.clone();
             let port = self.port;
             handles.push(tokio::spawn(async move {
-                let Ok(sock) =
-                    UdpSocket::bind(SocketAddr::new(IpAddr::V4(iface.address), 0)).await
-                else {
+                let Ok(sock) = bind_broadcast_udp_socket(iface.address) else {
                     return;
                 };
-                let _ = sock.set_broadcast(true);
                 let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
                 let _ = sock.send_to(&payload, target).await;
+                if iface.link_class == LinkClass::WiredEthernet
+                    && iface.broadcast != Ipv4Addr::BROADCAST
+                {
+                    let _ = sock
+                        .send_to(&payload, SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port))
+                        .await;
+                }
+                for hint in hints.iter().take(16) {
+                    let _ = sock
+                        .send_to(&payload, SocketAddr::new(IpAddr::V4(*hint), port))
+                        .await;
+                }
 
                 let deadline = tokio::time::Instant::now() + window;
                 let mut buf = [0u8; MAX_DATAGRAM_BYTES];
@@ -413,10 +522,19 @@ impl LanDiscoveryService {
                                 iface.link_class,
                             ) {
                                 if payload.len() <= MAX_DATAGRAM_BYTES {
-                                    if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(iface.address), 0)).await {
-                                        let _ = sock.set_broadcast(true);
+                                    if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
                                         let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
                                         let _ = sock.send_to(&payload, target).await;
+                                        if iface.link_class == LinkClass::WiredEthernet
+                                            && iface.broadcast != Ipv4Addr::BROADCAST
+                                        {
+                                            let _ = sock
+                                                .send_to(
+                                                    &payload,
+                                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
                             }
@@ -426,47 +544,77 @@ impl LanDiscoveryService {
             }
         });
 
-        // Probe responder supporting wired link-local peers when mode allows it
+        // Self-healing shared probe responder supporting wired link-local peers when mode allows it
         let allow_ll = mode.allows_wired_link_local();
         tokio::spawn(async move {
-            let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await else {
-                return;
-            };
-            let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+            let mut backoff_ms: u64 = 250;
             loop {
-                tokio::select! {
-                    _ = rx.changed() => {
-                        if *rx.borrow() { break; }
+                if *rx.borrow() {
+                    break;
+                }
+                let sock = match bind_shared_udp_listener(port) {
+                    Ok(s) => {
+                        backoff_ms = 250;
+                        s
                     }
-                    recv = sock.recv_from(&mut buf) => {
-                        if let Ok((len, peer)) = recv {
-                            let peer_ip = lan_policy::normalize_ip(peer.ip());
-                            let probe_ok = is_valid_probe_datagram(&buf[..len], peer_ip, false)
-                                || (allow_ll
-                                    && lan_policy::is_rfc3927_link_local(peer_ip)
-                                    && serde_json::from_slice::<serde_json::Value>(&buf[..len])
-                                        .ok()
-                                        .and_then(|v| v.get("proto").and_then(|p| p.as_str()).map(|p| p == PROBE_PROTOCOL))
-                                        .unwrap_or(false));
-                            if probe_ok {
-                                let ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic.as_deref());
-                                if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
-                                    &ifaces,
-                                    Some(peer_ip),
-                                    mode,
-                                ) {
-                                    let reply_ip = chosen.iface.address.to_string();
-                                    let mut pkt = factory(&reply_ip);
-                                    pkt.proto = BEACON_PROTOCOL.to_string();
-                                    pkt.lan_ip = reply_ip;
-                                    if let Some(payload) = encode_cluster_beacon_datagram(
-                                        &pkt,
-                                        true,
-                                        Some(cluster_port),
-                                        chosen.iface.link_class,
-                                    ) {
-                                        let _ = sock.send_to(&payload, peer).await;
+                    Err(_) => {
+                        tokio::select! {
+                            _ = rx.changed() => {
+                                if *rx.borrow() { break; }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(2000);
+                        continue;
+                    }
+                };
+                let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+                let mut consecutive_err: u32 = 0;
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() { return; }
+                        }
+                        recv = sock.recv_from(&mut buf) => {
+                            match recv {
+                                Ok((len, peer)) => {
+                                    consecutive_err = 0;
+                                    let peer_ip = lan_policy::normalize_ip(peer.ip());
+                                    let probe_ok = is_valid_probe_datagram(&buf[..len], peer_ip, false)
+                                        || (allow_ll
+                                            && lan_policy::is_rfc3927_link_local(peer_ip)
+                                            && serde_json::from_slice::<serde_json::Value>(&buf[..len])
+                                                .ok()
+                                                .and_then(|v| v.get("proto").and_then(|p| p.as_str()).map(|p| p == PROBE_PROTOCOL))
+                                                .unwrap_or(false));
+                                    if probe_ok {
+                                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic.as_deref());
+                                        if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
+                                            &ifaces,
+                                            Some(peer_ip),
+                                            mode,
+                                        ) {
+                                            let reply_ip = chosen.iface.address.to_string();
+                                            let mut pkt = factory(&reply_ip);
+                                            pkt.proto = BEACON_PROTOCOL.to_string();
+                                            pkt.lan_ip = reply_ip;
+                                            if let Some(payload) = encode_cluster_beacon_datagram(
+                                                &pkt,
+                                                true,
+                                                Some(cluster_port),
+                                                chosen.iface.link_class,
+                                            ) {
+                                                let _ = sock.send_to(&payload, peer).await;
+                                            }
+                                        }
                                     }
+                                }
+                                Err(_) => {
+                                    consecutive_err = consecutive_err.saturating_add(1);
+                                    if consecutive_err >= 5 {
+                                        break; // Rebind socket cleanly
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                 }
                             }
                         }
@@ -549,5 +697,14 @@ mod cluster_beacon_tests {
             LinkClass::WiredEthernet,
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_udp_listener_allows_concurrent_coexistence_on_same_port() {
+        let s1 = bind_shared_udp_listener(0).expect("first shared UDP bind");
+        let port = s1.local_addr().unwrap().port();
+        let s2 = bind_shared_udp_listener(port)
+            .expect("second shared UDP listener on same port must succeed with SO_REUSEADDR");
+        assert_eq!(s2.local_addr().unwrap().port(), port);
     }
 }

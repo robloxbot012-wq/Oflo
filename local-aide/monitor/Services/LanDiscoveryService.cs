@@ -575,65 +575,80 @@ public sealed class LanDiscoveryService : IDisposable
         Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
-        using var listener = TryCreateSharedListener(_port);
-        if (listener == null) return;
-
-        int backoffMs = 0;
+        int bindBackoffMs = 250;
         while (!ct.IsCancellationRequested)
         {
-            try
+            using var listener = TryCreateSharedListener(_port);
+            if (listener == null)
             {
-                var result = await listener.ReceiveAsync(ct);
-                backoffMs = 0;
-                var remoteIp = result.RemoteEndPoint.Address;
-                var (allowLl, ethOnly) = linkPolicyProvider();
-                bool includeLl = allowLl || ethOnly;
-                if (!IsValidProbeDatagram(result.Buffer, remoteIp, allowLoopbackForTest: false, allowWiredLinkLocal: includeLl))
-                    continue;
+                try { await Task.Delay(bindBackoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+                bindBackoffMs = Math.Min(2000, bindBackoffMs * 2);
+                continue;
+            }
+            bindBackoffMs = 250;
 
-                if (ethOnly)
+            int backoffMs = 0;
+            int consecutiveErrors = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                try
                 {
-                    var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
-                    if (!LanAddressPolicy.IsPeerOnWiredInterfaces(remoteIp, wired))
+                    var result = await listener.ReceiveAsync(ct);
+                    backoffMs = 0;
+                    consecutiveErrors = 0;
+                    var remoteIp = result.RemoteEndPoint.Address;
+                    var (allowLl, ethOnly) = linkPolicyProvider();
+                    bool includeLl = allowLl || ethOnly;
+                    if (!IsValidProbeDatagram(result.Buffer, remoteIp, allowLoopbackForTest: false, allowWiredLinkLocal: includeLl))
                         continue;
-                }
 
-                string replyLanIp = SelectMatchingLocalLanIp(remoteIp, allowWiredLinkLocal: includeLl, ethernetOnly: ethOnly);
-                if (string.IsNullOrEmpty(replyLanIp))
-                    continue;
+                    if (ethOnly)
+                    {
+                        var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                        if (!LanAddressPolicy.IsPeerOnWiredInterfaces(remoteIp, wired))
+                            continue;
+                    }
 
-                var pkt = packetFactory(replyLanIp) with
-                {
-                    Proto = BeaconProtocol,
-                    LanIp = replyLanIp
-                };
-                byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
-                if (payload.Length <= MaxDatagramBytes)
-                {
-                    await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                    string replyLanIp = SelectMatchingLocalLanIp(remoteIp, allowWiredLinkLocal: includeLl, ethernetOnly: ethOnly);
+                    if (string.IsNullOrEmpty(replyLanIp))
+                        continue;
+
+                    var pkt = packetFactory(replyLanIp) with
+                    {
+                        Proto = BeaconProtocol,
+                        LanIp = replyLanIp
+                    };
+                    byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
+                    if (payload.Length <= MaxDatagramBytes)
+                    {
+                        await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                    }
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (SocketException)
-            {
-                if (ct.IsCancellationRequested) break;
-                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
-                try { await Task.Delay(backoffMs, ct); }
-                catch (OperationCanceledException) { break; }
-            }
-            catch
-            {
-                if (ct.IsCancellationRequested) break;
-                backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
-                try { await Task.Delay(backoffMs, ct); }
-                catch (OperationCanceledException) { break; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (++consecutiveErrors >= 5) break; // Rebind cleanly after NIC reset / sleep-wake
+                    backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                    try { await Task.Delay(backoffMs, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
+                catch
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (++consecutiveErrors >= 5) break;
+                    backoffMs = backoffMs == 0 ? 100 : Math.Min(500, backoffMs * 2);
+                    try { await Task.Delay(backoffMs, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
             }
         }
     }
@@ -642,9 +657,25 @@ public sealed class LanDiscoveryService : IDisposable
         Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
-        using var listener = TryCreateSharedListener(_port);
-        if (listener == null) return;
-        await ReceiveBeaconsUntilCancelledAsync(listener, linkPolicyProvider, null, ct);
+        int bindBackoffMs = 250;
+        while (!ct.IsCancellationRequested)
+        {
+            using var listener = TryCreateSharedListener(_port);
+            if (listener == null)
+            {
+                try { await Task.Delay(bindBackoffMs, ct); }
+                catch (OperationCanceledException) { break; }
+                bindBackoffMs = Math.Min(2000, bindBackoffMs * 2);
+                continue;
+            }
+            bindBackoffMs = 250;
+            await ReceiveBeaconsUntilCancelledAsync(listener, linkPolicyProvider, null, ct);
+            if (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(250, ct); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
     }
 
     private async Task ReceiveBeaconsUntilCancelledAsync(

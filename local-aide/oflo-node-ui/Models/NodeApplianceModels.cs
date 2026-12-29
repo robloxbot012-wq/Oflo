@@ -294,6 +294,20 @@ public sealed class NodeApplianceStatus
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("strata_training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NodeStrataTrainingTelemetry? StrataTrainingSnake { get => null; set { if (value != null && _strataTraining == null) _strataTraining = value; } }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConnectionState { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConnectionErrorKind { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastHeartbeatAckUtc { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveCoordinatorUrl { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? KnownCoordinatorEndpoints { get; set; }
+    public int ConsecutiveHeartbeatFailures { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastSelfHealAction { get; set; }
+
     public string StatusMessage { get; set; } = "Cluster appliance standby";
     public string UpdatedUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
@@ -423,6 +437,19 @@ public static class NodeApplianceFormatting
     public static string FormatHeaderBanner(NodeApplianceStatus status)
     {
         if (status == null) return "DAEMON STANDBY";
+        string conn = (status.ConnectionState ?? string.Empty).Trim().ToLowerInvariant();
+        if (conn == "auth_rejected")
+        {
+            return "PAIRING REJECTED — RE-PAIR";
+        }
+        if (conn == "reconnecting")
+        {
+            return "RECONNECTING TO SERVER";
+        }
+        if (conn == "disconnected" && status.Coordinator.Paired)
+        {
+            return "OFFLINE — RECONNECTING";
+        }
         if (!string.IsNullOrWhiteSpace(status.WorkerError) ||
             string.Equals(status.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase))
         {
@@ -453,6 +480,28 @@ public static class NodeApplianceFormatting
             NodeOperatingState.Paused => "PAUSED — DESKTOP BASELINE",
             NodeOperatingState.Offline => "DAEMON OFFLINE",
             _ => "CLUSTER NODE STANDBY"
+        };
+    }
+
+    public static string FormatPairedCoordinatorLine(NodeApplianceStatus? status)
+    {
+        if (status == null || !status.Coordinator.Paired || string.IsNullOrWhiteSpace(status.Coordinator.Ip))
+            return "UNPAIRED — READY FOR MAIN SERVER PC";
+
+        string hostLabel = string.IsNullOrWhiteSpace(status.Coordinator.HostName)
+            ? status.Coordinator.Ip
+            : $"{status.Coordinator.HostName} ({status.Coordinator.Ip})";
+        int epCount = status.KnownCoordinatorEndpoints?.Count ?? 0;
+        string redundancy = epCount > 1 ? $" · {epCount} links" : string.Empty;
+        string conn = (status.ConnectionState ?? string.Empty).Trim().ToLowerInvariant();
+        return conn switch
+        {
+            "connected" => $"CONNECTED: {hostLabel}{redundancy}",
+            "reconnecting" => $"RECONNECTING: {hostLabel}{redundancy}",
+            "connecting" => $"CONNECTING: {hostLabel}{redundancy}",
+            "auth_rejected" => $"TOKEN REJECTED: {hostLabel} — RE-PAIR REQUIRED",
+            "disconnected" => $"OFFLINE: {hostLabel} — AUTO-RECONNECTING",
+            _ => $"PAIRED: {hostLabel}{redundancy}"
         };
     }
 

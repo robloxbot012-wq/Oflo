@@ -1270,6 +1270,9 @@ public sealed record ClusterLocalConfigPushDto
     [JsonPropertyName("coordinatorIp")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? CoordinatorIp { get; init; }
+    [JsonPropertyName("coordinatorIps")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? CoordinatorIps { get; init; }
     [JsonPropertyName("containerEngine")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ContainerEngine { get; init; }
@@ -2311,6 +2314,41 @@ public static class ClusterEnumExtensions
     };
 }
 
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterConnectionState>))]
+public enum ClusterConnectionState
+{
+    Unpaired,
+    Connecting,
+    Connected,
+    Degraded,
+    Reconnecting,
+    Disconnected,
+    AuthRejected
+}
+
+/// <summary>
+/// Canonical bidirectional connection truth computed by <see cref="Services.StatsPoller"/>
+/// combining live <c>:11435</c> Monitor reachability AND live <c>:11438</c> Cluster lease confirmation
+/// so neither PC falsely displays "Connected" during split-brain or transport drops.
+/// </summary>
+public sealed record ConnectionHealthSnapshot
+{
+    public ClusterConnectionState State { get; init; } = ClusterConnectionState.Unpaired;
+    public bool MonitorReachable { get; init; }
+    public bool ClusterLeaseConfirmed { get; init; }
+    public bool RequiresClusterLease { get; init; }
+    public string HostName { get; init; } = "";
+    public string ActiveServerIp { get; init; } = "";
+    public int ActiveMonitorPort { get; init; } = 11435;
+    public string ActiveLinkClass { get; init; } = "";
+    public double? LastRttMs { get; init; }
+    public IReadOnlyList<string> CandidateEndpoints { get; init; } = Array.Empty<string>();
+    public int ConsecutiveFailures { get; init; }
+    public DateTimeOffset? LastSuccessUtc { get; init; }
+    public string LastError { get; init; } = "";
+    public string LastSelfHealAction { get; init; } = "";
+}
+
 [JsonConverter(typeof(CamelCaseEnumConverter<ClusterLinkClass>))]
 public enum ClusterLinkClass
 {
@@ -2983,6 +3021,26 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("localWorkerThroughput")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? LocalWorkerThroughput { get; init; }
+    [JsonPropertyName("connectionState")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConnectionState { get; init; }
+    [JsonPropertyName("connectionErrorKind")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConnectionErrorKind { get; init; }
+    [JsonPropertyName("lastHeartbeatAckUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastHeartbeatAckUtc { get; init; }
+    [JsonPropertyName("activeCoordinatorUrl")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveCoordinatorUrl { get; init; }
+    [JsonPropertyName("knownCoordinatorEndpoints")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? KnownCoordinatorEndpoints { get; init; }
+    [JsonPropertyName("consecutiveHeartbeatFailures")]
+    public int ConsecutiveHeartbeatFailures { get; init; }
+    [JsonPropertyName("lastSelfHealAction")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastSelfHealAction { get; init; }
     [JsonPropertyName("localDrives")] public List<StorageDriveProfileDto> LocalDrives { get; init; } = new();
     [JsonPropertyName("driveSelection")] public DriveSelectionResultDto? DriveSelection { get; init; }
     [JsonPropertyName("activePlan")] public PlacementPlanDto? ActivePlan { get; init; }

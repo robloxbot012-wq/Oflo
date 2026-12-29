@@ -1153,52 +1153,58 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         None
     };
 
-    // Spawn shared persistent WorkerAgent in worker mode
-    let worker_handle = if is_worker {
-        let cfg = store.load();
-        let coord_url = flag_value(args, "--coordinator-url")
-            .or_else(|| {
-                flag_value(args, "--join")
-                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
-            })
-            .or_else(|| {
-                cfg.cluster
-                    .manual_peer_ips
-                    .first()
-                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
-            })
-            .or_else(|| {
-                cfg.lan_host
-                    .as_ref()
-                    .filter(|h| !h.ip.trim().is_empty())
-                    .map(|h| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", h.ip.trim()))
-            });
-        coord_url.map(|url| {
-            let token = pairing
-                .get_paired_host_token()
-                .or_else(|| pairing.get_expected_host_token())
-                .unwrap_or_default();
+    // Register live supervised WorkerAgent spawn factory so `oflo-mcp worker` can lazily spawn
+    // or retarget its WorkerAgent whenever `/oflo/cluster/config` or `/oflo/node/join` delivers
+    // Coordinator endpoints (eliminating split-brain where UI paired but daemon had no worker).
+    type CliWorkerSlot = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    );
+    let worker_slot: Arc<std::sync::Mutex<Option<CliWorkerSlot>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    if is_worker {
+        let sup_spawn = Arc::clone(&sup);
+        let store_spawn = Arc::clone(&store);
+        let slot_spawn = Arc::clone(&worker_slot);
+        let state_dir_spawn = state_dir.clone();
+        let bundle_dir_spawn = bundle_dir.clone();
+        let spawn_fn = move |url: String, token: String| {
+            let prev = slot_spawn.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((old_tx, _old_h)) = prev {
+                let _ = old_tx.send(());
+            }
+            let cfg = store_spawn.load();
             let route_wlc = lan_policy::select_matching_local_cluster_iface(
                 parse_endpoint_ip(&url),
                 cfg.cluster.transport_mode,
                 cfg.cluster.preferred_nic_name.as_deref(),
             )
-            .map(|c| lan_policy::classify_wire_link_class(IpAddr::V4(c.iface.address), c.iface.link_class))
+            .map(|c| {
+                lan_policy::classify_wire_link_class(
+                    IpAddr::V4(c.iface.address),
+                    c.iface.link_class,
+                )
+            })
             .unwrap_or(WireLinkClass::LanWifi);
             let mut wcfg = WorkerAgentConfig::default_for_node(
                 url.clone(),
                 token,
-                sup.node_id.clone(),
+                sup_spawn.node_id.clone(),
                 cfg.machine_name.clone(),
                 "host".to_string(),
-                state_dir.clone(),
-                store.resolve_engine_dir(),
+                state_dir_spawn.clone(),
+                store_spawn.resolve_engine_dir(),
             );
             for extra_ip in &cfg.cluster.manual_peer_ips {
                 let trimmed = extra_ip.trim();
                 if !trimmed.is_empty() {
                     let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
-                    if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                    if !cand.eq_ignore_ascii_case(&url)
+                        && !wcfg
+                            .backup_coordinator_urls
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    {
                         wcfg.backup_coordinator_urls.push(cand);
                     }
                 }
@@ -1207,12 +1213,17 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                 let trimmed = h.ip.trim();
                 if !trimmed.is_empty() {
                     let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
-                    if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                    if !cand.eq_ignore_ascii_case(&url)
+                        && !wcfg
+                            .backup_coordinator_urls
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    {
                         wcfg.backup_coordinator_urls.push(cand);
                     }
                 }
             }
-            wcfg.bundle_source_dir = Some(bundle_dir.clone());
+            wcfg.bundle_source_dir = Some(bundle_dir_spawn.clone());
             wcfg.transport_mode = cfg.cluster.transport_mode;
             wcfg.preferred_nic_name = cfg.cluster.preferred_nic_name.clone();
             wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
@@ -1223,9 +1234,10 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             );
             wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
             wcfg.local_daemon_port = port;
-            let (agent, wtx, wh) = spawn_worker_agent(wcfg, Arc::clone(&sup.worker_wake_notify));
-            sup.attach_worker_control(agent.control_handle());
-            let sup_cb = Arc::clone(&sup);
+            let (agent, wtx, wh) =
+                spawn_worker_agent(wcfg, Arc::clone(&sup_spawn.worker_wake_notify));
+            let wc = agent.control_handle();
+            let sup_cb = Arc::clone(&sup_spawn);
             agent.set_snapshot_callback(Arc::new(move |snap| {
                 let throughput = if matches!(
                     snap.phase,
@@ -1249,11 +1261,40 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                     Some(snap.active_work_unit),
                 );
             }));
-            (agent, wtx, wh)
-        })
-    } else {
-        None
-    };
+            *slot_spawn.lock().unwrap_or_else(|e| e.into_inner()) = Some((wtx, wh));
+            Some(wc)
+        };
+        let spawn_arc: oflo_core::cluster::supervisor::WorkerSpawnFactory = Arc::new(spawn_fn);
+        sup.set_worker_spawn_factory(Arc::clone(&spawn_arc));
+
+        let cfg = store.load();
+        let coord_url = flag_value(args, "--coordinator-url")
+            .or_else(|| {
+                flag_value(args, "--join")
+                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
+            })
+            .or_else(|| {
+                cfg.cluster
+                    .manual_peer_ips
+                    .first()
+                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
+            })
+            .or_else(|| {
+                cfg.lan_host
+                    .as_ref()
+                    .filter(|h| !h.ip.trim().is_empty())
+                    .map(|h| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", h.ip.trim()))
+            });
+        if let Some(url) = coord_url {
+            let token = pairing
+                .get_paired_host_token()
+                .or_else(|| pairing.get_expected_host_token())
+                .unwrap_or_default();
+            if let Some(wc) = spawn_arc(url, token) {
+                sup.attach_worker_control(wc);
+            }
+        }
+    }
 
     eprintln!(
         "oflo-mcp {} listening on {}",
@@ -1265,7 +1306,8 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     if let Some(discovery) = discovery_opt {
         discovery.stop_host_beacon();
     }
-    if let Some((_agent, wtx, wh)) = worker_handle {
+    let active_worker = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((wtx, wh)) = active_worker {
         let _ = wtx.send(());
         let _ = wh.await;
     }

@@ -345,11 +345,40 @@ public partial class MainWindow : Window
             {
                 bool paired = OfloConfigStore.ResolveEngineTargetMode(cfg) == EngineTargetMode.ClientPaired;
                 bool contrib = cfg.Cluster?.ContributeHostHardware == true;
-                SidebarRoleText.Text = contrib ? "Cluster Host (Pool)" : "Cluster Host";
-                SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
-                SidebarRoleBtn.ToolTip = paired && cfg.LanHost != null
-                    ? $"Connected to Main Server {cfg.LanHost.Ip}"
-                    : "Not paired to Main Server";
+                var health = App.Instance?.StatsPoller?.LatestConnectionHealth;
+                string activeIp = !string.IsNullOrWhiteSpace(health?.ActiveServerIp)
+                    ? health!.ActiveServerIp
+                    : (cfg.LanHost?.Ip ?? "");
+                var connState = !paired
+                    ? ClusterConnectionState.Unpaired
+                    : (health?.State ?? ClusterConnectionState.Connecting);
+                string tone = connState switch
+                {
+                    ClusterConnectionState.Connected => "SignalLocal",
+                    ClusterConnectionState.Degraded or ClusterConnectionState.Reconnecting or ClusterConnectionState.Connecting => "SignalWarning",
+                    ClusterConnectionState.Disconnected or ClusterConnectionState.AuthRejected => "SignalDanger",
+                    _ => "SignalWarning"
+                };
+                string baseLabel = contrib ? "Cluster Host (Pool)" : "Cluster Host";
+                SidebarRoleText.Text = connState switch
+                {
+                    ClusterConnectionState.Connected => baseLabel,
+                    ClusterConnectionState.Degraded => $"{baseLabel} · Syncing",
+                    ClusterConnectionState.Reconnecting => $"{baseLabel} · Reconnecting",
+                    ClusterConnectionState.Disconnected => $"{baseLabel} · Offline",
+                    ClusterConnectionState.AuthRejected => $"{baseLabel} · Re-pair",
+                    _ => baseLabel
+                };
+                SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, tone);
+                SidebarRoleBtn.ToolTip = connState switch
+                {
+                    ClusterConnectionState.Connected => $"Connected to Main Server {activeIp} ({health?.ActiveLinkClass ?? "LAN"})",
+                    ClusterConnectionState.Degraded => $"Monitor connected ({activeIp}) — syncing cluster worker lease...",
+                    ClusterConnectionState.Reconnecting => $"Reconnecting to Main Server {activeIp}...",
+                    ClusterConnectionState.Disconnected => $"Main Server {activeIp} unreachable — auto-reconnecting",
+                    ClusterConnectionState.AuthRejected => $"Pairing token rejected by {activeIp} — re-pair required",
+                    _ => paired ? $"Connecting to Main Server {activeIp}..." : "Not paired to Main Server"
+                };
             }
         }
         else if (cfg.Role == OfloRole.Host)
@@ -361,11 +390,32 @@ public partial class MainWindow : Window
         else if (cfg.Role == OfloRole.Client)
         {
             bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
-            SidebarRoleText.Text = "Client PC";
-            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
-            SidebarRoleBtn.ToolTip = paired
-                ? $"Client PC connected to {cfg.LanHost!.Ip}"
-                : "Client PC (unpaired)";
+            var health = App.Instance?.StatsPoller?.LatestConnectionHealth;
+            string activeIp = !string.IsNullOrWhiteSpace(health?.ActiveServerIp)
+                ? health!.ActiveServerIp
+                : (cfg.LanHost?.Ip ?? "");
+            var connState = !paired
+                ? ClusterConnectionState.Unpaired
+                : (health?.State ?? ClusterConnectionState.Connecting);
+            string tone = connState switch
+            {
+                ClusterConnectionState.Connected => "SignalLocal",
+                ClusterConnectionState.Reconnecting or ClusterConnectionState.Connecting => "SignalWarning",
+                ClusterConnectionState.Disconnected or ClusterConnectionState.AuthRejected => "SignalDanger",
+                _ => "SignalWarning"
+            };
+            SidebarRoleText.Text = connState == ClusterConnectionState.Disconnected
+                ? "Client PC · Offline"
+                : (connState == ClusterConnectionState.Reconnecting ? "Client PC · Reconnecting" : "Client PC");
+            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, tone);
+            SidebarRoleBtn.ToolTip = connState switch
+            {
+                ClusterConnectionState.Connected => $"Client PC connected to {activeIp}",
+                ClusterConnectionState.Reconnecting => $"Client PC reconnecting to {activeIp}...",
+                ClusterConnectionState.Disconnected => $"Client PC offline — {activeIp} unreachable",
+                ClusterConnectionState.AuthRejected => $"Pairing revoked by {activeIp} — re-pair required",
+                _ => paired ? $"Client PC connecting to {activeIp}..." : "Client PC (unpaired)"
+            };
         }
         else
         {
@@ -700,6 +750,10 @@ public partial class MainWindow : Window
             SideServerText.Text = "GPU Offline";
         }
 
+        if (_ofloConfigStore != null)
+        {
+            UpdateSidebarRoleBadge(_ofloConfigStore.Load());
+        }
         SideLiveMetrics.Text = $"{s.ActiveSlots}/{s.MaxSlots} slots · {s.CurrentTps:0.0} t/s";
         var contribNodes = s.ContributingNodes;
         if (contribNodes != null && contribNodes.Count > 1 && s.Gpu.Available)

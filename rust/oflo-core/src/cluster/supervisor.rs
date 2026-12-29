@@ -30,11 +30,11 @@ use crate::cluster::models::{
     ClusterPeerOverride, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
     ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainingActionResponse,
     ClusterTrainingPlan, ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot,
-    ClusterTransportMode, ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec,
-    HeartbeatRequest, HostContributionReport, HostContributionResponse, InferencePoolMode,
-    InferenceRole, LeaseReleaseRequest, LinkClass, MoEModelProfile, NetcodeTelemetry,
-    NodeActivitySummary, NodeHardwareProfile, PipelineInferenceStage, PlacementPlan,
-    RouterBackendsPushPayload, SessionPhase,
+    ClusterTransportMode, ConnectionErrorKind, ContributingGpuNode, DriveSelectionResult,
+    GpuDeviceSpec, HeartbeatRequest, HostContributionReport, HostContributionResponse,
+    InferencePoolMode, InferenceRole, LeaseReleaseRequest, LinkClass, MoEModelProfile,
+    NetcodeTelemetry, NodeActivitySummary, NodeHardwareProfile, PeerConnectionState,
+    PipelineInferenceStage, PlacementPlan, RouterBackendsPushPayload, SessionPhase,
     StorageDriveProfile, SyncCoupling, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
     WorkerPhaseUpdateRequest, WorkerWakeRequest, DEFAULT_CLUSTER_DAEMON_PORT,
     DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
@@ -549,6 +549,20 @@ pub struct ClusterStatusSnapshot {
     pub local_worker_work_unit: Option<WorkUnitSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_worker_throughput: Option<f64>,
+    #[serde(default)]
+    pub connection_state: PeerConnectionState,
+    #[serde(default)]
+    pub connection_error_kind: ConnectionErrorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_ack_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_coordinator_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_coordinator_endpoints: Vec<String>,
+    #[serde(default)]
+    pub consecutive_heartbeat_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_self_heal_action: Option<String>,
     pub warnings: Vec<String>,
     pub message: String,
 }
@@ -791,6 +805,20 @@ pub struct NodeApplianceStatusDto {
     pub goodput_mbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_rerouted_reason: Option<String>,
+    #[serde(default)]
+    pub connection_state: PeerConnectionState,
+    #[serde(default)]
+    pub connection_error_kind: ConnectionErrorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_ack_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_coordinator_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_coordinator_endpoints: Vec<String>,
+    #[serde(default)]
+    pub consecutive_heartbeat_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_self_heal_action: Option<String>,
     pub status_message: String,
     pub updated_utc: String,
 }
@@ -954,6 +982,7 @@ pub struct ClusterSupervisorState {
     pub train_coordinator: Arc<TrainRoundCoordinator>,
     pub container_orchestrator: Arc<ContainerTrainOrchestrator>,
     pub worker_wake_notify: Arc<Notify>,
+    pub network_refresh_notify: Arc<Notify>,
     worker_control: Mutex<Option<WorkerControlHandle>>,
     worker_spawn_factory: Mutex<Option<WorkerSpawnFactory>>,
     pub local_worker_phase: Mutex<(WorkerPhase, Option<String>, Option<f64>)>,
@@ -1056,6 +1085,7 @@ impl ClusterSupervisorState {
             train_coordinator,
             container_orchestrator: Arc::new(ContainerTrainOrchestrator::default()),
             worker_wake_notify: Arc::new(Notify::new()),
+            network_refresh_notify: Arc::new(Notify::new()),
             worker_control: Mutex::new(None),
             worker_spawn_factory: Mutex::new(None),
             local_worker_phase: Mutex::new((WorkerPhase::Idle, None, None)),
@@ -1159,6 +1189,136 @@ impl ClusterSupervisorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Re-enumerates live OS cluster NICs and refreshes `local_profile` (`lan_ip`, `link_class`,
+    /// `link_speed_mbps`) so status snapshots never advertise stale IPs after Ethernet/Wi-Fi hotplug.
+    pub fn refresh_local_network_profile(&self) {
+        let cfg = self.config_store.load();
+        let ifaces = lan_policy::get_local_cluster_interfaces(
+            cfg.cluster.transport_mode,
+            cfg.cluster.preferred_nic_name.as_deref(),
+        );
+        if let Some(best) = ifaces.first() {
+            let mut lp = self.local_profile.lock().unwrap_or_else(|e| e.into_inner());
+            lp.lan_ip = best.iface.address.to_string();
+            lp.link_class = best.iface.link_class;
+            lp.link_speed_mbps = best.iface.link_speed_mbps;
+        }
+    }
+
+    /// Returns all currently bound non-loopback Coordinator URLs (`http://<ip>:<port>`) sorted
+    /// fastest-first (Direct Ethernet > Switch Ethernet > Wi-Fi) for multi-NIC heartbeat advertisement.
+    pub fn collect_advertised_coordinator_endpoints(&self, allow_link_local: bool) -> Vec<String> {
+        let mut metas = self
+            .bound_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        metas.retain(|m| {
+            !lan_policy::is_loopback(m.local_ip)
+                && (allow_link_local || !lan_policy::is_rfc3927_link_local(m.local_ip))
+        });
+        metas.sort_by(|a, b| {
+            let rank = |m: &BoundListenerMeta| -> (u8, u8) {
+                let tier = match m.wire_link_class {
+                    WireLinkClass::EthernetDirect => 4,
+                    WireLinkClass::EthernetSwitch => 3,
+                    WireLinkClass::LanWifi => 1,
+                };
+                let lc = m.link_class.priority_rank();
+                (tier, lc)
+            };
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| a.local_ip.to_string().cmp(&b.local_ip.to_string()))
+        });
+        let mut out = Vec::with_capacity(metas.len());
+        for m in metas {
+            let url = format!("http://{}:{}", m.local_ip, m.port);
+            if !out.iter().any(|u: &String| u.eq_ignore_ascii_case(&url)) {
+                out.push(url);
+            }
+        }
+        out
+    }
+
+    /// Retargets an active `WorkerAgent` or lazily spawns one via `worker_spawn_factory`
+    /// with the full ordered multi-NIC endpoint list (`primary` + `backups`), fresh token,
+    /// and transport mode so Ethernet/Wi-Fi failover is active immediately without restarts.
+    pub fn retarget_or_spawn_worker_endpoints(
+        &self,
+        primary_ip_or_url: &str,
+        extra_ips_or_urls: &[String],
+        auth_token: &str,
+        transport_mode: Option<ClusterTransportMode>,
+    ) -> bool {
+        let default_port = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+        let target_port = if default_port > 0 {
+            default_port
+        } else {
+            DEFAULT_CLUSTER_DAEMON_PORT
+        };
+        let to_url = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                Some(trimmed.to_string())
+            } else {
+                Some(format!("http://{trimmed}:{target_port}"))
+            }
+        };
+
+        let Some(primary_url) = to_url(primary_ip_or_url) else {
+            return false;
+        };
+        let mut backups = Vec::new();
+        for raw in extra_ips_or_urls {
+            if let Some(u) = to_url(raw) {
+                if !u.eq_ignore_ascii_case(&primary_url)
+                    && !backups.iter().any(|b: &String| b.eq_ignore_ascii_case(&u))
+                {
+                    backups.push(u);
+                }
+            }
+        }
+
+        let existing_wc = self
+            .worker_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(wc) = existing_wc {
+            wc.retarget_coordinator_endpoints(
+                primary_url,
+                backups,
+                auth_token.to_string(),
+                transport_mode,
+            );
+            return true;
+        }
+        let factory_opt = self
+            .worker_spawn_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(factory) = factory_opt {
+            if let Some(wc) = factory(primary_url.clone(), auth_token.to_string()) {
+                if !backups.is_empty() || transport_mode.is_some() {
+                    wc.retarget_coordinator_endpoints(
+                        primary_url,
+                        backups,
+                        auth_token.to_string(),
+                        transport_mode,
+                    );
+                }
+                self.attach_worker_control(wc);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_local_worker_snapshot(
@@ -3603,6 +3763,58 @@ impl ClusterSupervisorState {
             });
         let measured_tok_per_sec = orch_snap.as_ref().and_then(|s| s.measured_tok_per_sec);
         let speculative_accept_rate = orch_snap.as_ref().and_then(|s| s.speculative_accept_rate);
+        let worker_conn = self
+            .worker_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|wc| wc.connection_health_snapshot());
+        let (
+            connection_state,
+            connection_error_kind,
+            last_heartbeat_ack_utc,
+            active_coordinator_url,
+            known_coordinator_endpoints,
+            consecutive_heartbeat_failures,
+            last_self_heal_action,
+        ) = if let Some(ch) = worker_conn {
+            (
+                ch.connection_state,
+                ch.error_kind,
+                ch.last_ack_utc.map(|t| t.to_rfc3339()),
+                (!ch.active_coordinator_url.is_empty()).then_some(ch.active_coordinator_url),
+                ch.known_coordinator_endpoints,
+                ch.consecutive_failures,
+                ch.last_self_heal_action,
+            )
+        } else if cfg.cluster.effective_node_mode().is_server() {
+            (
+                PeerConnectionState::Connected,
+                ConnectionErrorKind::None,
+                None,
+                None,
+                self.collect_advertised_coordinator_endpoints(
+                    cfg.cluster.transport_mode.allows_wired_link_local(),
+                ),
+                0,
+                None,
+            )
+        } else {
+            let unpaired = cfg.lan_host.is_none() && cfg.cluster.manual_peer_ips.is_empty();
+            (
+                if unpaired {
+                    PeerConnectionState::Unpaired
+                } else {
+                    PeerConnectionState::Disconnected
+                },
+                ConnectionErrorKind::None,
+                None,
+                None,
+                Vec::new(),
+                0,
+                None,
+            )
+        };
 
         ClusterStatusSnapshot {
             active,
@@ -3641,6 +3853,13 @@ impl ClusterSupervisorState {
             local_worker_error,
             local_worker_work_unit,
             local_worker_throughput,
+            connection_state,
+            connection_error_kind,
+            last_heartbeat_ack_utc,
+            active_coordinator_url,
+            known_coordinator_endpoints,
+            consecutive_heartbeat_failures,
+            last_self_heal_action,
             warnings,
             message: if active {
                 format!("LAN Cluster active (epoch #{epoch}).")
@@ -4367,9 +4586,10 @@ impl ClusterSupervisorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let live_conn_health = live_wc.as_ref().map(|wc| wc.connection_health_snapshot());
         let (live_worker_phase, live_worker_error, live_work_unit) = if let Some(ref wc) = live_wc {
             let (phase, err, _pct, wu, coord_url) = wc.live_appliance_snapshot();
-            if !coord.paired && !coord_url.trim().is_empty() {
+            if !coord_url.trim().is_empty() {
                 if let Some(host_part) = coord_url
                     .trim_start_matches("http://")
                     .trim_start_matches("https://")
@@ -4384,6 +4604,11 @@ impl ClusterSupervisorState {
                             coord.host_name = ip_only.to_string();
                         }
                     }
+                }
+            }
+            if let Some(ref ch) = live_conn_health {
+                if let Some(ack) = ch.last_ack_utc {
+                    coord.last_seen_utc = Some(ack.to_rfc3339());
                 }
             }
             (Some(phase), err, Some(wu))
@@ -4461,10 +4686,73 @@ impl ClusterSupervisorState {
             })
         };
 
+        let (
+            node_conn_state,
+            node_err_kind,
+            node_last_ack_utc,
+            node_active_coord_url,
+            node_known_coord_eps,
+            node_consec_failures,
+            node_self_heal_action,
+            node_live_rtt_ms,
+        ) = if let Some(ref ch) = live_conn_health {
+            (
+                ch.connection_state,
+                ch.error_kind,
+                ch.last_ack_utc.map(|t| t.to_rfc3339()),
+                (!ch.active_coordinator_url.is_empty()).then(|| ch.active_coordinator_url.clone()),
+                ch.known_coordinator_endpoints.clone(),
+                ch.consecutive_failures,
+                ch.last_self_heal_action.clone(),
+                ch.last_rtt_ms,
+            )
+        } else if !coord.paired {
+            (
+                PeerConnectionState::Unpaired,
+                ConnectionErrorKind::None,
+                None,
+                None,
+                Vec::new(),
+                0,
+                None,
+                None,
+            )
+        } else if matches!(live_worker_phase, Some(WorkerPhase::OfflineSolo)) {
+            (
+                PeerConnectionState::Disconnected,
+                ConnectionErrorKind::NetworkUnreachable,
+                None,
+                None,
+                Vec::new(),
+                1,
+                None,
+                None,
+            )
+        } else {
+            (
+                PeerConnectionState::Connecting,
+                ConnectionErrorKind::None,
+                None,
+                None,
+                Vec::new(),
+                0,
+                None,
+                None,
+            )
+        };
+
         let operating_state = match active_lease.as_ref().map(|l| l.role.as_str()) {
             Some("Backbone") => "ActiveBackbone",
             Some("ElasticHelper") => "ElasticHelper",
-            _ => "Ready",
+            _ => match node_conn_state {
+                PeerConnectionState::Disconnected | PeerConnectionState::AuthRejected
+                    if coord.paired =>
+                {
+                    "Offline"
+                }
+                PeerConnectionState::Reconnecting if coord.paired => "Standby",
+                _ => "Ready",
+            },
         }
         .to_string();
 
@@ -4541,7 +4829,9 @@ impl ClusterSupervisorState {
         };
 
         let ram_used_mb = local.ram_total_mb.saturating_sub(local.ram_free_mb) as f64;
-        let coord_route_ip = (!coord.ip.trim().is_empty()).then(|| coord.ip.clone());
+        let coord_ip_label = coord.ip.clone();
+        let coord_paired = coord.paired;
+        let coord_route_ip = (!coord_ip_label.trim().is_empty()).then(|| coord_ip_label.clone());
         let goodput_mbps = Some(local.estimated_goodput_mbps()).filter(|v| v.is_finite() && *v > 0.0);
         NodeApplianceStatusDto {
             schema_version: 1,
@@ -4561,7 +4851,7 @@ impl ClusterSupervisorState {
                 adapter_name,
                 local_ip: local.lan_ip,
                 link_speed_mbps: local.link_speed_mbps as f64,
-                rtt_ms: None,
+                rtt_ms: node_live_rtt_ms,
             },
             gpu: gpu_dto,
             drives,
@@ -4602,7 +4892,28 @@ impl ClusterSupervisorState {
             monotonic_speedup_pct: train_snap.monotonic_speedup_pct,
             goodput_mbps,
             auto_rerouted_reason: train_snap.auto_rerouted_reason,
-            status_message: "OfloNode cluster appliance daemon online.".to_string(),
+            connection_state: node_conn_state,
+            connection_error_kind: node_err_kind,
+            last_heartbeat_ack_utc: node_last_ack_utc,
+            active_coordinator_url: node_active_coord_url,
+            known_coordinator_endpoints: node_known_coord_eps,
+            consecutive_heartbeat_failures: node_consec_failures,
+            last_self_heal_action: node_self_heal_action,
+            status_message: match node_conn_state {
+                PeerConnectionState::Connected => {
+                    format!("Connected to Main Server PC ({coord_ip_label})")
+                }
+                PeerConnectionState::Reconnecting => {
+                    format!("Reconnecting to Main Server PC ({coord_ip_label})...")
+                }
+                PeerConnectionState::Disconnected if coord_paired => {
+                    format!("Main Server PC unreachable ({coord_ip_label}) — self-healing...")
+                }
+                PeerConnectionState::AuthRejected => {
+                    "Pairing token rejected by Main Server PC — re-pair required.".to_string()
+                }
+                _ => "OfloNode cluster appliance daemon online.".to_string(),
+            },
             updated_utc: Utc::now().to_rfc3339(),
         }
     }
@@ -4808,6 +5119,10 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
             get(handle_cluster_worker_status),
         )
         .route("/oflo/cluster/config", post(handle_cluster_config_patch))
+        .route(
+            "/oflo/cluster/network/refresh",
+            post(handle_cluster_network_refresh),
+        )
         .route(
             "/oflo/cluster/worker/phase",
             post(handle_cluster_worker_phase),
@@ -5069,6 +5384,81 @@ pub async fn start_cluster_daemon(
 /// Starts `:11438` bound simultaneously to all trusted private wired + Wi-Fi NICs + `127.0.0.1`
 /// (enforcing private NIC binding without exposing public/Tailscale interfaces) and attaches
 /// socket-ground-truth `Extension(BoundListenerMeta)` to every per-NIC listener.
+fn bind_reusable_tcp_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_tcp_nodelay(true);
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    tokio::net::TcpListener::from_std(std_listener)
+}
+
+struct ActiveBoundListener {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+    meta: BoundListenerMeta,
+}
+
+fn spawn_bound_axum_listener(
+    state: Arc<ClusterSupervisorState>,
+    listener: tokio::net::TcpListener,
+    meta: BoundListenerMeta,
+    mut parent_shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> ActiveBoundListener {
+    let (local_tx, mut local_rx) = tokio::sync::watch::channel(false);
+    let app = build_cluster_router(state)
+        .layer(Extension(meta.clone()))
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let handle = tokio::spawn(async move {
+        let nodelay_listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
+        let _ = axum::serve(nodelay_listener, app)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = parent_shutdown_rx.wait_for(|&v| v) => {}
+                    _ = local_rx.wait_for(|&v| v) => {}
+                }
+            })
+            .await;
+    });
+    ActiveBoundListener {
+        shutdown_tx: local_tx,
+        handle,
+        meta,
+    }
+}
+
+fn publish_active_bound_endpoints(
+    state: &ClusterSupervisorState,
+    active_map: &std::collections::HashMap<IpAddr, ActiveBoundListener>,
+) {
+    let mut metas: Vec<BoundListenerMeta> = active_map.values().map(|e| e.meta.clone()).collect();
+    metas.sort_by(|a, b| {
+        let a_lo = lan_policy::is_loopback(a.local_ip);
+        let b_lo = lan_policy::is_loopback(b.local_ip);
+        a_lo.cmp(&b_lo)
+            .then_with(|| b.link_class.priority_rank().cmp(&a.link_class.priority_rank()))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.local_ip.to_string().cmp(&b.local_ip.to_string()))
+    });
+    *state
+        .bound_endpoints
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = metas;
+    state.refresh_local_network_profile();
+}
+
+/// Multi-bind `:11438` Cluster Daemon startup with self-healing NIC lifecycle reconciliation:
+/// binds every trusted LAN/Ethernet/Wi-Fi IP + `127.0.0.1`, prunes vanished NICs cleanly,
+/// detects and immediately rebinds dead listeners or hot-plugged NICs (Ethernet cable plug/unplug,
+/// Wi-Fi reconnect, sleep/wake), and reacts immediately to `/oflo/cluster/network/refresh`.
 pub async fn start_cluster_daemon_multi_bind(
     state: Arc<ClusterSupervisorState>,
     bind_ips: &[IpAddr],
@@ -5081,23 +5471,23 @@ pub async fn start_cluster_daemon_multi_bind(
     let mut listeners = Vec::new();
     let mut addrs = Vec::new();
     for &ip in bind_ips {
-        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+        match bind_reusable_tcp_listener(SocketAddr::new(ip, port)) {
             Ok(l) => {
                 addrs.push(l.local_addr()?);
                 listeners.push(l);
             }
             Err(_) if !lan_policy::is_loopback(ip) => {
-                // Non-fatal if a secondary LAN IP disappears transiently; loopback stays bound.
+                // Non-fatal if a secondary LAN IP disappears transiently; loopback stays bound
+                // and the self-healing NIC reconciler will bind it as soon as it becomes ready.
             }
             Err(e) => return Err(e),
         }
     }
     if listeners.is_empty() {
-        let l = tokio::net::TcpListener::bind(SocketAddr::new(
+        let l = bind_reusable_tcp_listener(SocketAddr::new(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
-        ))
-        .await?;
+        ))?;
         addrs.push(l.local_addr()?);
         listeners.push(l);
     }
@@ -5155,22 +5545,21 @@ pub async fn start_cluster_daemon_multi_bind(
         }
     });
 
-    let mut server_handles = Vec::with_capacity(listeners.len());
-    for (listener, meta) in listeners.into_iter().zip(listener_metas) {
-        let app = build_cluster_router(Arc::clone(&state))
-            .layer(Extension(meta))
-            .into_make_service_with_connect_info::<SocketAddr>();
-        let mut sr = shutdown_rx.clone();
-        server_handles.push(tokio::spawn(async move {
-            let nodelay_listener = listener.tap_io(|stream| {
-                let _ = stream.set_nodelay(true);
-            });
-            let _ = axum::serve(nodelay_listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = sr.wait_for(|&v| v).await;
-                })
-                .await;
-        }));
+    let active_listeners: Arc<tokio::sync::Mutex<std::collections::HashMap<IpAddr, ActiveBoundListener>>> =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut map = active_listeners.lock().await;
+        for (listener, meta) in listeners.into_iter().zip(listener_metas) {
+            let norm_ip = lan_policy::normalize_ip(meta.local_ip);
+            let entry = spawn_bound_axum_listener(
+                Arc::clone(&state),
+                listener,
+                meta,
+                shutdown_rx.clone(),
+            );
+            map.insert(norm_ip, entry);
+        }
+        publish_active_bound_endpoints(&state, &map);
     }
 
     let actual_port = addrs.first().map(|a| a.port()).unwrap_or(port);
@@ -5178,62 +5567,92 @@ pub async fn start_cluster_daemon_multi_bind(
         && !bind_ips.iter().any(|ip| ip.is_unspecified())
         && (bind_ips.len() > 1 || bind_ips.iter().any(|ip| !lan_policy::is_loopback(*ip)));
 
-    let mut initial_bound_ips: std::collections::HashSet<IpAddr> =
-        addrs.iter().map(|a| lan_policy::normalize_ip(a.ip())).collect();
     let nic_watcher_task = if enable_nic_hot_bind {
         let watch_state = Arc::clone(&state);
+        let watch_map = Arc::clone(&active_listeners);
         let mut watch_sr = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(8));
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
             interval.tick().await; // skip immediate first tick
             loop {
                 tokio::select! {
                     _ = watch_sr.wait_for(|&v| v) => break,
                     _ = interval.tick() => {}
+                    _ = watch_state.network_refresh_notify.notified() => {}
+                }
+                if *watch_sr.borrow() {
+                    break;
                 }
                 let cfg = watch_state.config_store.load();
                 let ifaces = lan_policy::get_local_cluster_interfaces(
                     ClusterTransportMode::Auto,
                     cfg.cluster.preferred_nic_name.as_deref(),
                 );
-                for cif in ifaces {
-                    let ip = IpAddr::V4(cif.iface.address);
-                    if initial_bound_ips.contains(&ip) {
+                let desired_non_loopback: std::collections::HashSet<IpAddr> = ifaces
+                    .iter()
+                    .map(|cif| IpAddr::V4(cif.iface.address))
+                    .collect();
+
+                let mut map = watch_map.lock().await;
+                let mut changed = false;
+
+                // 1. Prune vanished non-loopback NICs OR dead/finished listeners so stale/broken
+                //    sockets are never stuck forever in bound_endpoints.
+                let stale_or_dead: Vec<IpAddr> = map
+                    .iter()
+                    .filter(|(ip, entry)| {
+                        entry.handle.is_finished()
+                            || (!lan_policy::is_loopback(**ip) && !desired_non_loopback.contains(ip))
+                    })
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                for dead_ip in stale_or_dead {
+                    if let Some(removed) = map.remove(&dead_ip) {
+                        let _ = removed.shutdown_tx.send(true);
+                        removed.handle.abort();
+                        changed = true;
+                    }
+                }
+
+                // 2. Ensure loopback + every currently active trusted NIC IP has a live listener.
+                let mut desired_all: Vec<IpAddr> = desired_non_loopback.into_iter().collect();
+                let lo = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                if !desired_all.contains(&lo) {
+                    desired_all.push(lo);
+                }
+                for ip in desired_all {
+                    if map.contains_key(&ip) {
                         continue;
                     }
-                    if let Ok(listener) =
-                        tokio::net::TcpListener::bind(SocketAddr::new(ip, actual_port)).await
+                    if let Ok(listener) = bind_reusable_tcp_listener(SocketAddr::new(ip, actual_port))
                     {
                         if let Ok(local_addr) = listener.local_addr() {
                             let meta = build_bound_listener_meta(
                                 local_addr,
                                 cfg.cluster.preferred_nic_name.as_deref(),
                             );
-                            {
-                                let mut eps = watch_state
-                                    .bound_endpoints
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if !eps.iter().any(|e| e.local_ip == meta.local_ip && e.port == meta.port) {
-                                    eps.push(meta.clone());
-                                }
-                            }
-                            initial_bound_ips.insert(ip);
-                            let app = build_cluster_router(Arc::clone(&watch_state))
-                                .layer(Extension(meta))
-                                .into_make_service_with_connect_info::<SocketAddr>();
-                            let mut child_sr = watch_sr.clone();
-                            tokio::spawn(async move {
-                                let nodelay_listener = listener.tap_io(|stream| {
-                                    let _ = stream.set_nodelay(true);
-                                });
-                                let _ = axum::serve(nodelay_listener, app)
-                                    .with_graceful_shutdown(async move {
-                                        let _ = child_sr.wait_for(|&v| v).await;
-                                    })
-                                    .await;
-                            });
+                            let entry = spawn_bound_axum_listener(
+                                Arc::clone(&watch_state),
+                                listener,
+                                meta,
+                                watch_sr.clone(),
+                            );
+                            map.insert(ip, entry);
+                            changed = true;
                         }
+                    }
+                }
+
+                if changed {
+                    publish_active_bound_endpoints(&watch_state, &map);
+                    // Also wake any attached local WorkerAgent so it re-ranks routes immediately.
+                    if let Some(wc) = watch_state
+                        .worker_control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        wc.refresh_network();
                     }
                 }
             }
@@ -5242,14 +5661,21 @@ pub async fn start_cluster_daemon_multi_bind(
         None
     };
 
+    let mut shutdown_wait = shutdown_rx;
     let handle = tokio::spawn(async move {
-        for h in server_handles {
-            let _ = h.await;
-        }
-        reaper_task.abort();
+        let _ = shutdown_wait.wait_for(|&v| v).await;
         if let Some(wt) = nic_watcher_task {
             wt.abort();
         }
+        let entries: Vec<ActiveBoundListener> = {
+            let mut map = active_listeners.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for entry in entries {
+            let _ = entry.shutdown_tx.send(true);
+            let _ = entry.handle.await;
+        }
+        reaper_task.abort();
         let _ = state.stop_worker_runtime().await;
         let _ = state.stop_container_training("daemon_shutdown", None).await;
     });
@@ -6548,13 +6974,16 @@ async fn handle_cluster_heartbeat(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
 
-    Json(st.lease_registry.build_directive_with_url(
+    let allow_ll = cfg_now.cluster.transport_mode.allows_wired_link_local();
+    let advertised_endpoints = st.collect_advertised_coordinator_endpoints(allow_ll);
+    Json(st.lease_registry.build_directive_with_endpoints(
         &updated,
         bundle_ver,
         engine_bundle_ver,
         desired_digest,
         desired_tag,
         coordinator_base_url,
+        advertised_endpoints,
     ))
     .into_response()
 }
@@ -6768,14 +7197,35 @@ async fn handle_cluster_config_patch(
         if let Some(cap) = req.model_cache_cap_gb {
             cfg.cluster.model_cache_cap_gb = cap.max(1);
         }
+        let mut retarget_requested = false;
+        let mut requested_transport_mode: Option<ClusterTransportMode> = None;
         if let Some(mode) = req.transport_mode {
             cfg.cluster.set_transport_mode(mode);
+            requested_transport_mode = Some(mode);
         }
         if let Some(ref ip) = req.coordinator_ip {
             let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
             if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
-                if !cfg.cluster.manual_peer_ips.contains(&clean) {
-                    cfg.cluster.manual_peer_ips.insert(0, clean);
+                cfg.cluster
+                    .manual_peer_ips
+                    .retain(|existing| !existing.eq_ignore_ascii_case(&clean));
+                cfg.cluster.manual_peer_ips.insert(0, clean);
+                retarget_requested = true;
+            }
+        }
+        if let Some(ref extra_ips) = req.coordinator_ips {
+            let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+            for raw in extra_ips {
+                if let Ok(clean) = lan_policy::validate_cluster_peer_ip(raw, allow_ll) {
+                    if !cfg
+                        .cluster
+                        .manual_peer_ips
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&clean))
+                    {
+                        cfg.cluster.manual_peer_ips.push(clean);
+                        retarget_requested = true;
+                    }
                 }
             }
         }
@@ -6784,6 +7234,35 @@ async fn handle_cluster_config_patch(
         }
         if let Some(dig) = req.desired_model_digest {
             *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(dig);
+        }
+        if retarget_requested && !cfg.cluster.effective_node_mode().is_server() {
+            if let Some(primary) = cfg.cluster.manual_peer_ips.first().cloned() {
+                let backups = cfg.cluster.manual_peer_ips[1..].to_vec();
+                let fresh_tok = st
+                    .pairing
+                    .get_paired_host_token()
+                    .or_else(|| st.pairing.get_expected_host_token())
+                    .unwrap_or_default();
+                let _ = st.retarget_or_spawn_worker_endpoints(
+                    &primary,
+                    &backups,
+                    &fresh_tok,
+                    requested_transport_mode,
+                );
+            }
+        } else if let Some(mode) = requested_transport_mode {
+            if let Some(wc) = st
+                .worker_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                wc.set_transport_mode(mode);
+            }
+        }
+        if requested_transport_mode.is_some() || retarget_requested {
+            st.refresh_local_network_profile();
+            st.network_refresh_notify.notify_waiters();
         }
     }
     if let Some(force_pp) = req.force_pipeline_pool {
@@ -6866,6 +7345,43 @@ async fn handle_cluster_config_patch(
         "restartBackoffBaseMs": cfg.cluster.training.restart_backoff_base_ms,
         "restartBackoffMaxMs": cfg.cluster.training.restart_backoff_max_ms,
         "rollbackEvalTolerance": cfg.cluster.training.rollback_eval_tolerance,
+    }))
+    .into_response()
+}
+
+async fn handle_cluster_network_refresh(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if !lan_policy::is_loopback(addr.ip()) {
+        if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+            return resp;
+        }
+    }
+    st.refresh_local_network_profile();
+    st.network_refresh_notify.notify_waiters();
+    if let Some(wc) = st
+        .worker_control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        wc.refresh_network();
+    }
+    let cfg = st.config_store.load();
+    let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+    let endpoints = st.collect_advertised_coordinator_endpoints(allow_ll);
+    let conn = st
+        .worker_control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|wc| wc.connection_health_snapshot());
+    Json(json!({
+        "ok": true,
+        "boundEndpoints": endpoints,
+        "connectionHealth": conn,
     }))
     .into_response()
 }
@@ -8994,12 +9510,36 @@ async fn handle_node_join(
     }
 
     let claimed = claim.data.unwrap();
-    // ROLE-3 fix: persist `clean_ip` at manual_peer_ips[0] AND lan_host, then immediately
-    // retarget or spawn the local WorkerAgent with `paired_host_token`!
+    // Persist primary `clean_ip` + ALL alternate Server PC LAN/Ethernet/Wi-Fi IPs returned by
+    // `/pair/claim`, then immediately retarget or spawn the local WorkerAgent with full multi-NIC pool!
+    let mut backup_ips: Vec<String> = Vec::new();
     {
         let mut post_cfg = st.config_store.load();
-        post_cfg.cluster.manual_peer_ips.retain(|ip| ip != &clean_ip);
+        post_cfg
+            .cluster
+            .manual_peer_ips
+            .retain(|ip| !ip.eq_ignore_ascii_case(&clean_ip));
         post_cfg.cluster.manual_peer_ips.insert(0, clean_ip.clone());
+        for extra_ip in &claimed.lan_ips {
+            if let Ok(clean_extra) = lan_policy::validate_cluster_peer_ip(extra_ip, allow_ll) {
+                if !clean_extra.eq_ignore_ascii_case(&clean_ip) {
+                    if !backup_ips
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&clean_extra))
+                    {
+                        backup_ips.push(clean_extra.clone());
+                    }
+                    if !post_cfg
+                        .cluster
+                        .manual_peer_ips
+                        .iter()
+                        .any(|ip| ip.eq_ignore_ascii_case(&clean_extra))
+                    {
+                        post_cfg.cluster.manual_peer_ips.push(clean_extra);
+                    }
+                }
+            }
+        }
         post_cfg.cluster.enabled = true;
         post_cfg.lan_host = Some(crate::models::LanHostBinding {
             host_name: if claimed.host_name.trim().is_empty() {
@@ -9014,28 +9554,11 @@ async fn handle_node_join(
         });
         let _ = st.config_store.save(post_cfg, false);
     }
-    let coord_url = format!("http://{clean_ip}:{DEFAULT_CLUSTER_DAEMON_PORT}");
     let paired_token = st
         .pairing
         .get_paired_host_token()
         .unwrap_or_else(|| claimed.token.clone());
-    let existing_wc = st
-        .worker_control
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(wc) = existing_wc {
-        wc.retarget_coordinator(coord_url, paired_token);
-    } else if let Some(factory) = st
-        .worker_spawn_factory
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
-        if let Some(wc) = factory(coord_url, paired_token) {
-            st.attach_worker_control(wc);
-        }
-    }
+    let _ = st.retarget_or_spawn_worker_endpoints(&clean_ip, &backup_ips, &paired_token, Some(mode));
     {
         let mut coord = st
             .paired_coordinator
@@ -9082,6 +9605,16 @@ async fn handle_node_transport(
     let mut cfg = st.config_store.load();
     cfg.cluster.set_transport_mode(mode);
     let _ = st.config_store.save(cfg, false);
+    if let Some(wc) = st
+        .worker_control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        wc.set_transport_mode(mode);
+    }
+    st.refresh_local_network_profile();
+    st.network_refresh_notify.notify_waiters();
     Json(NodeCommandResultDto {
         ok: true,
         message: format!("Transport mode updated to {mode:?}."),
@@ -13563,6 +14096,85 @@ mod tests {
         let reloaded = sup.config_store.load();
         assert!(!reloaded.cluster.training.enabled);
         assert_eq!(reloaded.cluster.training.sync_every_steps, 4);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn config_patch_retargets_and_lazy_spawns_worker_and_network_refresh_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let sup = make_test_supervisor(&tmp, None, false);
+        {
+            let mut cfg = sup.config_store.load();
+            cfg.role = crate::models::OfloRole::Cluster;
+            cfg.cluster.enabled = true;
+            cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+            sup.config_store.save(cfg, false).unwrap();
+        }
+        let spawned_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawned_urls_cb = Arc::clone(&spawned_urls);
+        let state_dir_cb = tmp.path().to_path_buf();
+        let wake_cb = Arc::clone(&sup.worker_wake_notify);
+        sup.set_worker_spawn_factory(Arc::new(move |url, tok| {
+            spawned_urls_cb.lock().unwrap().push(url.clone());
+            let wcfg = crate::cluster::worker_agent::WorkerAgentConfig::default_for_node(
+                url,
+                tok,
+                "w-lazy".into(),
+                "HOST".into(),
+                "host".into(),
+                state_dir_cb.clone(),
+                state_dir_cb.join("engine"),
+            );
+            let agent = Arc::new(crate::cluster::worker_agent::WorkerAgent::new_with_workspace(
+                wcfg,
+                state_dir_cb.join("ws"),
+                200 * 1024 * 1024 * 1024,
+                Arc::clone(&wake_cb),
+            ));
+            Some(agent.control_handle())
+        }));
+
+        let (addr, tx, handle) =
+            start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Config patch with coordinatorIp + coordinatorIps lazily spawns WorkerAgent with multi-NIC pool!
+        assert!(!sup.has_worker_control());
+        let resp: serde_json::Value = client
+            .post(format!("{base}/oflo/cluster/config"))
+            .json(&serde_json::json!({
+                "coordinatorIp": "192.168.1.50",
+                "coordinatorIps": ["192.168.1.50", "192.168.137.1"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        assert!(sup.has_worker_control(), "config patch must lazy-spawn WorkerAgent");
+        assert_eq!(spawned_urls.lock().unwrap().len(), 1);
+
+        // 2. Network refresh endpoint responds with live endpoints & connectionHealth
+        let net_resp: serde_json::Value = client
+            .post(format!("{base}/oflo/cluster/network/refresh"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(net_resp["ok"], true);
+        let eps = net_resp["connectionHealth"]["knownCoordinatorEndpoints"]
+            .as_array()
+            .expect("knownCoordinatorEndpoints present");
+        assert_eq!(eps.len(), 2, "both primary and backup coordinator endpoints must be tracked: {eps:?}");
 
         let _ = tx.send(());
         let _ = handle.await;

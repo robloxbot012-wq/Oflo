@@ -567,4 +567,32 @@ public sealed class NodeApplianceTests
         string fallback = NodeApplianceFormatting.FormatStrataBadge(parsed);
         Assert.Contains("STRATA: CLUSTER RPC CONTRIBUTOR", fallback);
     }
+
+    [Fact]
+    public void NodeApplianceFormatting_ConnectionStates_DisplayHonestConnectedReconnectingOfflineAndAuthRejected()
+    {
+        var baseStatus = new NodeApplianceStatus
+        {
+            DaemonOnline = true,
+            OperatingState = NodeOperatingState.Ready,
+            Coordinator = new NodeCoordinatorInfo { Paired = true, HostName = "MAIN-SERVER", Ip = "192.168.137.1" },
+            KnownCoordinatorEndpoints = new List<string> { "http://192.168.137.1:11438", "http://192.168.1.50:11438" }
+        };
+
+        baseStatus.ConnectionState = "connected";
+        Assert.Equal("CLUSTER NODE READY", NodeApplianceFormatting.FormatHeaderBanner(baseStatus));
+        Assert.Equal("CONNECTED: MAIN-SERVER (192.168.137.1) · 2 links", NodeApplianceFormatting.FormatPairedCoordinatorLine(baseStatus));
+
+        baseStatus.ConnectionState = "reconnecting";
+        Assert.Equal("RECONNECTING TO SERVER", NodeApplianceFormatting.FormatHeaderBanner(baseStatus));
+        Assert.StartsWith("RECONNECTING: MAIN-SERVER", NodeApplianceFormatting.FormatPairedCoordinatorLine(baseStatus));
+
+        baseStatus.ConnectionState = "disconnected";
+        Assert.Equal("OFFLINE — RECONNECTING", NodeApplianceFormatting.FormatHeaderBanner(baseStatus));
+        Assert.Contains("OFFLINE: MAIN-SERVER", NodeApplianceFormatting.FormatPairedCoordinatorLine(baseStatus));
+
+        baseStatus.ConnectionState = "auth_rejected";
+        Assert.Equal("PAIRING REJECTED — RE-PAIR", NodeApplianceFormatting.FormatHeaderBanner(baseStatus));
+        Assert.Contains("TOKEN REJECTED", NodeApplianceFormatting.FormatPairedCoordinatorLine(baseStatus));
+    }
 }

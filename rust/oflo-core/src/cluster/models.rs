@@ -2208,6 +2208,8 @@ mod tests {
             desired_model_digest: None,
             desired_model_tag: None,
             coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
             effective_link_class: None,
             preferred_delta_format: None,
             message: "ok".into(),
@@ -2308,6 +2310,34 @@ impl SyncCoupling {
             SyncCoupling::Tier3Offload => "tier3_offload",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerConnectionState {
+    #[default]
+    Unpaired,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Disconnected,
+    AuthRejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionErrorKind {
+    #[default]
+    None,
+    Timeout,
+    ConnectionRefused,
+    NetworkUnreachable,
+    AuthRejected,
+    ForbiddenPolicy,
+    EpochConflict,
+    ServerError,
+    InvalidPayload,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -2982,6 +3012,10 @@ pub struct HeartbeatDirective {
     pub desired_model_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coordinator_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_peer_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_link_class: Option<WireLinkClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3025,6 +3059,8 @@ pub struct ClusterConfigPatchRequest {
     pub desired_model_digest: Option<String>,
     #[serde(default)]
     pub coordinator_ip: Option<String>,
+    #[serde(default)]
+    pub coordinator_ips: Option<Vec<String>>,
     #[serde(default)]
     pub transport_mode: Option<ClusterTransportMode>,
     #[serde(default)]

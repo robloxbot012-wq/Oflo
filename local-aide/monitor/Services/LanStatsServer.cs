@@ -1291,6 +1291,18 @@ public sealed class LanStatsServer : IDisposable
         var snap = _store.BuildSnapshot("serverpc-host", Environment.MachineName, serverOnline, effectiveGpu, _latestModels);
         snap.ContributingNodes = contributingNodes;
         snap.ConfiguredPendingNodes = pendingNodes;
+        try
+        {
+            bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(ofloCfg);
+            bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
+            var activeIps = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
+                .Select(i => i.Address.ToString())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (activeIps.Count > 0)
+                snap.ServerLanIps = activeIps;
+        }
+        catch { }
         if (ofloCfg != null)
         {
             snap.ConfigVersion = ofloCfg.ConfigVersion;
@@ -5855,8 +5867,35 @@ public sealed class LanStatsServer : IDisposable
         }
     }
 
+    private int _listenerRecoveryRunning;
+
+    private void ScheduleListenerSelfHeal(TcpListener? brokenListener)
+    {
+        if (_cts.IsCancellationRequested) return;
+        if (brokenListener != null)
+        {
+            Interlocked.CompareExchange(ref _listener, null, brokenListener);
+            try { brokenListener.Stop(); } catch { }
+        }
+        if (Interlocked.CompareExchange(ref _listenerRecoveryRunning, 1, 0) == 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await EnsureListenerBoundLoopAsync(_cts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _listenerRecoveryRunning, 0);
+                }
+            });
+        }
+    }
+
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
+        int consecutiveAcceptErrors = 0;
         while (!ct.IsCancellationRequested)
         {
             var listener = Volatile.Read(ref _listener);
@@ -5875,6 +5914,7 @@ public sealed class LanStatsServer : IDisposable
                 {
                     break;
                 }
+                consecutiveAcceptErrors = 0;
 
                 try { client.NoDelay = true; } catch { }
                 var accepted = client;
@@ -5897,17 +5937,26 @@ public sealed class LanStatsServer : IDisposable
             }
             catch (ObjectDisposedException)
             {
+                if (!ct.IsCancellationRequested)
+                    ScheduleListenerSelfHeal(listener);
                 break;
             }
-            catch (SocketException) when (ct.IsCancellationRequested || Volatile.Read(ref _listener) == null)
+            catch (SocketException ex) when (ct.IsCancellationRequested || Volatile.Read(ref _listener) == null)
             {
+                _ = ex;
                 break;
             }
             catch (Exception ex)
             {
                 RecordRecoveryErrorThrottled("AcceptLoopAsync", ex);
                 if (Volatile.Read(ref _listener) == null || ct.IsCancellationRequested) break;
-                try { await Task.Delay(100, ct); } catch { break; }
+                if (++consecutiveAcceptErrors >= 5)
+                {
+                    // Self-heal broken TcpListener (e.g. post-sleep or NIC reset) by tearing down and rebinding.
+                    ScheduleListenerSelfHeal(listener);
+                    break;
+                }
+                try { await Task.Delay(Math.Min(1000, 100 * consecutiveAcceptErrors), ct); } catch { break; }
             }
             finally
             {
@@ -7214,11 +7263,25 @@ public sealed class LanStatsServer : IDisposable
                     {
                         if (!IsLoopbackIp(remoteIp))
                             PairingManager?.TouchClientLastSeen(remoteIp);
-                        string hostName = !string.IsNullOrWhiteSpace(OfloConfigStore?.Load().MachineName)
-                            ? OfloConfigStore!.Load().MachineName
+                        var curCfg = OfloConfigStore?.Load();
+                        string hostName = !string.IsNullOrWhiteSpace(curCfg?.MachineName)
+                            ? curCfg!.MachineName
                             : Environment.MachineName;
                         int count = PairingManager?.GetPairedClients().Count ?? 0;
-                        await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new PairStatusResponse(true, true, hostName, count)));
+                        string[]? activeLanIps = null;
+                        try
+                        {
+                            bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(curCfg);
+                            bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(curCfg);
+                            var ips = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
+                                .Select(i => i.Address.ToString())
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            if (ips.Length > 0)
+                                activeLanIps = ips;
+                        }
+                        catch { }
+                        await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new PairStatusResponse(true, true, hostName, count, activeLanIps)));
                         return;
                     }
                     if (!IsLoopbackIp(remoteIp))

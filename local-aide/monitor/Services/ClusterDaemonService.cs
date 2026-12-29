@@ -388,7 +388,10 @@ public sealed class ClusterDaemonService : IDisposable
     /// (<c>POST http://127.0.0.1:11438/oflo/cluster/config</c>).
     /// Never silently swallows failures: populates <see cref="LastError"/> on any non-2xx or network error.
     /// </summary>
-    public async Task<(bool Ok, string Message)> PushLocalConfigAsync(OfloConfig? cfg = null, CancellationToken ct = default)
+    public async Task<(bool Ok, string Message)> PushLocalConfigAsync(
+        OfloConfig? cfg = null,
+        CancellationToken ct = default,
+        IReadOnlyList<string>? extraCoordinatorIps = null)
     {
         if (_disposed) return (false, "ClusterDaemonService disposed.");
         cfg ??= _configStore.Load();
@@ -397,7 +400,7 @@ public sealed class ClusterDaemonService : IDisposable
             ? cluster.CoordinatorPort
             : DefaultDaemonPort;
 
-        var payload = BuildLocalConfigPushDto(cfg);
+        var payload = BuildLocalConfigPushDto(cfg, extraCoordinatorIps);
         string json = JsonSerializer.Serialize(payload);
         // Local POST /oflo/cluster/config authenticates against the local node's host_auth_token
         // without clobbering or substituting the coordinator's paired_host_token.
@@ -416,31 +419,57 @@ public sealed class ClusterDaemonService : IDisposable
             if (resp.IsSuccessStatusCode)
             {
                 // When running as a Cluster Host PC, also forward cluster-wide inference policy
-                // (forcePipelinePool, draftModelTag, draftModelPath) to the paired Server PC coordinator
-                // so toggling Settings -> CLUSTER works seamlessly over LAN, Ethernet, or Wi-Fi.
-                if (!cluster.EffectiveIsServer() && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                // (forcePipelinePool, draftModelTag, draftModelPath) across ALL candidate Server PC IPs
+                // so toggling Settings -> CLUSTER succeeds seamlessly over Ethernet, LAN, or Wi-Fi failover.
+                if (!cluster.EffectiveIsServer())
                 {
-                    try
+                    var remoteTargets = new List<string>();
+                    void AddRemote(string? raw)
                     {
-                        string remoteIp = cfg.LanHost.Ip.Trim();
-                        string? pairedToken = _configStore.LoadSecrets().PairedHostToken;
-                        if (!string.IsNullOrWhiteSpace(pairedToken))
+                        string t = (raw ?? "").Trim();
+                        if (!string.IsNullOrEmpty(t)
+                            && !remoteTargets.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
                         {
-                            string remotePayload = JsonSerializer.Serialize(new
-                            {
-                                forcePipelinePool = payload.ForcePipelinePool,
-                                draftModelTag = payload.DraftModelTag,
-                                draftModelPath = payload.DraftModelPath
-                            });
-                            using var remoteReq = new HttpRequestMessage(HttpMethod.Post, $"http://{remoteIp}:{DaemonPort}/oflo/cluster/config")
-                            {
-                                Content = new StringContent(remotePayload, Encoding.UTF8, "application/json")
-                            };
-                            remoteReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken.Trim());
-                            using var _ = await _http.SendAsync(remoteReq, ct).ConfigureAwait(false);
+                            remoteTargets.Add(t);
                         }
                     }
-                    catch { }
+                    if (extraCoordinatorIps != null)
+                    {
+                        foreach (var ip in extraCoordinatorIps) AddRemote(ip);
+                    }
+                    AddRemote(cfg.LanHost?.Ip);
+                    if (cluster.ManualPeerIps != null)
+                    {
+                        foreach (var ip in cluster.ManualPeerIps) AddRemote(ip);
+                    }
+
+                    string? pairedToken = _configStore.LoadSecrets().PairedHostToken;
+                    if (remoteTargets.Count > 0 && !string.IsNullOrWhiteSpace(pairedToken))
+                    {
+                        string remotePayload = JsonSerializer.Serialize(new
+                        {
+                            forcePipelinePool = payload.ForcePipelinePool,
+                            draftModelTag = payload.DraftModelTag,
+                            draftModelPath = payload.DraftModelPath
+                        });
+                        foreach (var remoteIp in remoteTargets)
+                        {
+                            try
+                            {
+                                using var remoteCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                remoteCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                                using var remoteReq = new HttpRequestMessage(HttpMethod.Post, $"http://{remoteIp}:{DaemonPort}/oflo/cluster/config")
+                                {
+                                    Content = new StringContent(remotePayload, Encoding.UTF8, "application/json")
+                                };
+                                remoteReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken.Trim());
+                                using var remoteResp = await _http.SendAsync(remoteReq, remoteCts.Token).ConfigureAwait(false);
+                                if (remoteResp.IsSuccessStatusCode)
+                                    break;
+                            }
+                            catch { }
+                        }
+                    }
                 }
 
                 ResetCrashCircuitBreaker();
@@ -461,12 +490,68 @@ public sealed class ClusterDaemonService : IDisposable
         }
     }
 
-    public static ClusterLocalConfigPushDto BuildLocalConfigPushDto(OfloConfig cfg)
+    /// <summary>
+    /// Immediately notifies the local Rust <c>:11438</c> daemon that OS network adapters or routes
+    /// changed (<c>POST /oflo/cluster/network/refresh</c>) so multi-bind listeners rebind hot-plugged
+    /// Ethernet/Wi-Fi NICs and <c>WorkerAgent</c> re-ranks routes in under 100ms.
+    /// </summary>
+    public async Task<bool> NotifyNetworkRefreshAsync(CancellationToken ct = default)
+    {
+        if (_disposed) return false;
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+            string? token = ResolveLocalControlToken();
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/oflo/cluster/network/refresh")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static ClusterLocalConfigPushDto BuildLocalConfigPushDto(
+        OfloConfig cfg,
+        IReadOnlyList<string>? extraCoordinatorIps = null)
     {
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        string? coordIp = !cluster.EffectiveIsServer() && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)
-            ? cfg.LanHost.Ip.Trim()
-            : null;
+        string? coordIp = null;
+        List<string>? coordIps = null;
+        if (!cluster.EffectiveIsServer())
+        {
+            var ips = new List<string>();
+            void AddIp(string? raw)
+            {
+                string t = (raw ?? "").Trim();
+                if (!string.IsNullOrEmpty(t)
+                    && !ips.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
+                {
+                    ips.Add(t);
+                }
+            }
+            if (extraCoordinatorIps != null)
+            {
+                foreach (var ip in extraCoordinatorIps) AddIp(ip);
+            }
+            AddIp(cfg.LanHost?.Ip);
+            if (cluster.ManualPeerIps != null)
+            {
+                foreach (var ip in cluster.ManualPeerIps) AddIp(ip);
+            }
+            if (ips.Count > 0)
+            {
+                coordIp = ips[0];
+                coordIps = ips;
+            }
+        }
         return new ClusterLocalConfigPushDto
         {
             ContributeHostHardware = cluster.EffectiveIsServer() || cluster.ContributeHostHardware,
@@ -476,7 +561,8 @@ public sealed class ClusterDaemonService : IDisposable
             ModelCacheCapGb = cluster.ModelCacheCapGb,
             LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec),
             TransportMode = cluster.TransportMode,
-            CoordinatorIp = coordIp
+            CoordinatorIp = coordIp,
+            CoordinatorIps = coordIps
         };
     }
 

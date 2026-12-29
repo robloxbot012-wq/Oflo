@@ -316,7 +316,26 @@ impl OfloControlClient {
                     paired_at_utc: claimed.paired_at_utc,
                 };
                 merged.lan_host = Some(binding.clone());
-                merged.last_known_lan_host = Some(binding);
+                merged.last_known_lan_host = Some(binding.clone());
+                merged
+                    .cluster
+                    .manual_peer_ips
+                    .retain(|ip| !ip.eq_ignore_ascii_case(&binding.ip));
+                merged.cluster.manual_peer_ips.insert(0, binding.ip.clone());
+                for extra_ip in &claimed.lan_ips {
+                    if let Ok(clean_extra) =
+                        lan_policy::validate_cluster_peer_ip(extra_ip, allow_wired_link_local)
+                    {
+                        if !merged
+                            .cluster
+                            .manual_peer_ips
+                            .iter()
+                            .any(|ip| ip.eq_ignore_ascii_case(&clean_extra))
+                        {
+                            merged.cluster.manual_peer_ips.push(clean_extra);
+                        }
+                    }
+                }
                 let _ = store.save(merged, false);
             }
         }

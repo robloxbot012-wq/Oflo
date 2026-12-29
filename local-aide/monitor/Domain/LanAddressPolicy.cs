@@ -182,6 +182,72 @@ public static class LanAddressPolicy
         return false;
     }
 
+    /// <summary>
+    /// Classifies a network adapter identically to Rust <c>lan_policy::classify_adapter_link_class</c>:
+    /// rejects VPN/tunnel/virtual-non-physical adapters and classifies USB-C/Thunderbolt GbE adapters
+    /// reliably even when Windows reports <c>NetworkInterfaceType.Unknown</c>.
+    /// </summary>
+    public static (ClusterLinkClass LinkClass, bool IsVpnOrVirtual) ClassifyAdapterLinkClass(
+        NetworkInterfaceType nicType,
+        string? description,
+        string? name)
+    {
+        if (nicType == NetworkInterfaceType.Loopback)
+            return (ClusterLinkClass.Loopback, false);
+        if (nicType == NetworkInterfaceType.Tunnel)
+            return (ClusterLinkClass.Unknown, true);
+
+        string combined = ((description ?? "") + " " + (name ?? "")).ToLowerInvariant();
+        bool isVpn = combined.Contains("tailscale")
+            || combined.Contains("wireguard")
+            || combined.Contains("zerotier")
+            || combined.Contains("openvpn")
+            || combined.Contains("wintun")
+            || combined.Contains("nordlynx")
+            || combined.Contains("tap-windows")
+            || combined.Contains("cloudflare warp")
+            || combined.Contains("mullvad")
+            || combined.Contains("anyconnect")
+            || combined.Contains("vpn")
+            || combined.Contains("hamachi")
+            || combined.Contains("radmin");
+        if (isVpn)
+            return (ClusterLinkClass.Unknown, true);
+
+        bool looksWireless = nicType == NetworkInterfaceType.Wireless80211
+            || combined.Contains("wi-fi")
+            || combined.Contains("wifi")
+            || combined.Contains("wireless")
+            || combined.Contains("802.11")
+            || combined.Contains("wlan");
+        if (looksWireless)
+            return (ClusterLinkClass.Wifi, false);
+
+        bool isVirtualNonPhysical = combined.Contains("bluetooth")
+            || combined.Contains("hyper-v")
+            || combined.Contains("vethernet")
+            || combined.Contains("wsl")
+            || combined.Contains("virtualbox")
+            || combined.Contains("vmware");
+        if (isVirtualNonPhysical)
+            return (ClusterLinkClass.Unknown, true);
+
+        if (nicType is NetworkInterfaceType.Ethernet
+            or NetworkInterfaceType.GigabitEthernet
+            or NetworkInterfaceType.FastEthernetT
+            or NetworkInterfaceType.FastEthernetFx
+            or NetworkInterfaceType.Ethernet3Megabit
+            || combined.Contains("ethernet")
+            || combined.Contains("gbe")
+            || combined.Contains("lan controller")
+            || combined.Contains("thunderbolt networking"))
+        {
+            return (ClusterLinkClass.WiredEthernet, false);
+        }
+
+        return (ClusterLinkClass.Unknown, false);
+    }
+
     public static IReadOnlyList<LocalClusterInterfaceInfo> GetLocalClusterInterfaces()
     {
         var results = new List<LocalClusterInterfaceInfo>();
@@ -190,28 +256,12 @@ public static class LanAddressPolicy
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback
-                    || nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                var (linkClass, skipVpnOrVirtual) = ClassifyAdapterLinkClass(
+                    nic.NetworkInterfaceType,
+                    nic.Description,
+                    nic.Name);
+                if (skipVpnOrVirtual || linkClass == ClusterLinkClass.Loopback)
                     continue;
-                string desc = (nic.Description ?? "") + " " + (nic.Name ?? "");
-                if (desc.Contains("Tailscale", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("WireGuard", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("vEthernet", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("VPN", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var linkClass = nic.NetworkInterfaceType switch
-                {
-                    NetworkInterfaceType.Ethernet
-                        or NetworkInterfaceType.GigabitEthernet
-                        or NetworkInterfaceType.FastEthernetT
-                        or NetworkInterfaceType.FastEthernetFx
-                        or NetworkInterfaceType.Ethernet3Megabit => ClusterLinkClass.WiredEthernet,
-                    NetworkInterfaceType.Wireless80211 => ClusterLinkClass.Wifi,
-                    _ => ClusterLinkClass.Unknown
-                };
 
                 IPInterfaceProperties props;
                 try { props = nic.GetIPProperties(); }

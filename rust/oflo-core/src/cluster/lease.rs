@@ -734,6 +734,38 @@ impl ClusterLeaseRegistry {
         desired_model_tag: Option<String>,
         coordinator_base_url: Option<String>,
     ) -> HeartbeatDirective {
+        self.build_directive_with_endpoints(
+            rec,
+            training_bundle_version,
+            engine_bundle_version,
+            desired_model_digest,
+            desired_model_tag,
+            coordinator_base_url,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_directive_with_endpoints(
+        &self,
+        rec: &ClusterLeaseRecord,
+        training_bundle_version: Option<String>,
+        engine_bundle_version: Option<String>,
+        desired_model_digest: Option<String>,
+        desired_model_tag: Option<String>,
+        coordinator_base_url: Option<String>,
+        mut coordinator_endpoints: Vec<String>,
+    ) -> HeartbeatDirective {
+        if let Some(ref base) = coordinator_base_url {
+            let trimmed = base.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty()
+                && !coordinator_endpoints
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&trimmed))
+            {
+                coordinator_endpoints.insert(0, trimmed);
+            }
+        }
         let preferred_delta_format = match rec.effective_link_class {
             WireLinkClass::LanWifi => {
                 if rec.capability.supported_delta_formats.is_empty()
@@ -768,6 +800,8 @@ impl ClusterLeaseRegistry {
             desired_model_digest,
             desired_model_tag,
             coordinator_base_url,
+            coordinator_endpoints,
+            observed_peer_ip: rec.observed_peer_ip.clone(),
             effective_link_class: Some(rec.effective_link_class),
             preferred_delta_format,
             message: format!(

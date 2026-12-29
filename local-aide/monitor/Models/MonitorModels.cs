@@ -352,6 +352,8 @@ public sealed class StatsSnapshot
     [JsonPropertyName("cluster")] public NetcodeTelemetryDto? Cluster { get; set; }
     [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; set; } = new();
     [JsonPropertyName("configuredPendingNodes")] public List<ContributingGpuNodeDto> ConfiguredPendingNodes { get; set; } = new();
+    [JsonPropertyName("serverLanIps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ServerLanIps { get; set; }
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; set; }
 }
 

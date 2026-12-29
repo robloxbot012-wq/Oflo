@@ -79,15 +79,20 @@ public partial class NodeMainWindow : Window
                 ? $"{status.MachineName} · {mixedHeaderStrip} · {status.StatusMessage}"
                 : $"{status.MachineName} · {status.StatusMessage}");
 
-        bool isActive = status.DaemonOnline &&
+        string connState = (status.ConnectionState ?? string.Empty).Trim().ToLowerInvariant();
+        bool connDisconnected = status.Coordinator.Paired && connState is "disconnected" or "auth_rejected";
+        bool connReconnecting = status.Coordinator.Paired && connState is "reconnecting" or "connecting";
+        bool isActive = status.DaemonOnline && !connDisconnected && !connReconnecting &&
             status.OperatingState is NodeOperatingState.Ready or NodeOperatingState.ActiveBackbone or NodeOperatingState.ElasticHelper;
-        StatusDot.Background = hasWorkerErr
+        StatusDot.Background = (hasWorkerErr || connDisconnected)
             ? (Brush)FindResource("SignalDanger")
-            : isActive
-                ? (Brush)FindResource("SignalLocal")
-                : status.OperatingState == NodeOperatingState.Paused
-                    ? (Brush)FindResource("SignalBlue")
-                    : (Brush)FindResource("SignalWarning");
+            : connReconnecting
+                ? (Brush)FindResource("SignalWarning")
+                : isActive
+                    ? (Brush)FindResource("SignalLocal")
+                    : status.OperatingState == NodeOperatingState.Paused
+                        ? (Brush)FindResource("SignalBlue")
+                        : (Brush)FindResource("SignalWarning");
 
         // Transport mode & NIC details
         TransportBadgeText.Text = NodeApplianceFormatting.FormatTransportBadge(status.Network.TransportMode, status.Network);
@@ -110,21 +115,14 @@ public partial class NodeMainWindow : Window
         NetworkDetailsText.Text =
             $"NIC: {status.Network.AdapterName} ({status.Network.LinkClass}) | IP: {ipText} | Link: {speedText} | RTT: {rttText}{routeSuffix} | {linkNote}";
 
-        // Pairing
+        // Pairing & live bidirectional connection state
+        PairedHostText.Text = NodeApplianceFormatting.FormatPairedCoordinatorLine(status);
         if (status.Coordinator.Paired && !string.IsNullOrWhiteSpace(status.Coordinator.Ip))
         {
-            string hostLabel = string.IsNullOrWhiteSpace(status.Coordinator.HostName)
-                ? status.Coordinator.Ip
-                : $"{status.Coordinator.HostName} ({status.Coordinator.Ip})";
-            PairedHostText.Text = $"PAIRED: {hostLabel}";
             if (string.IsNullOrWhiteSpace(CoordinatorIpInput.Text))
             {
                 CoordinatorIpInput.Text = status.Coordinator.Ip;
             }
-        }
-        else
-        {
-            PairedHostText.Text = "UNPAIRED — READY FOR MAIN SERVER PC";
         }
         PairingPinText.Text = NodeApplianceFormatting.FormatPinDisplay(status.Coordinator.PairingPin);
         AutoRejoinCheck.IsChecked = status.Coordinator.AutoRejoin;

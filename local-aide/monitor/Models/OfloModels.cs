@@ -529,7 +529,8 @@ public sealed record PairClaimResponse(
     [property: JsonPropertyName("routerPort")] int RouterPort,
     [property: JsonPropertyName("monitorPort")] int MonitorPort,
     [property: JsonPropertyName("pairedAtUtc")] DateTimeOffset PairedAtUtc,
-    [property: JsonPropertyName("config")] OfloConfig Config
+    [property: JsonPropertyName("config")] OfloConfig Config,
+    [property: JsonPropertyName("lanIps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? LanIps = null
 );
 
 public sealed record PairUnpairRequest(
@@ -549,7 +550,8 @@ public sealed record PairStatusResponse(
     [property: JsonPropertyName("ok")] bool Ok,
     [property: JsonPropertyName("paired")] bool Paired,
     [property: JsonPropertyName("hostName")] string HostName = "",
-    [property: JsonPropertyName("pairedClientCount")] int PairedClientCount = 0
+    [property: JsonPropertyName("pairedClientCount")] int PairedClientCount = 0,
+    [property: JsonPropertyName("lanIps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? LanIps = null
 );
 
 public sealed record HarnessConfigTarget(

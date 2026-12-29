@@ -412,16 +412,46 @@ public sealed class OfloControlClient : IDisposable
             var updated = OfloConfigStore.MergeRemoteHostConfig(localWithBinding, remoteCfg);
             if (keepCluster)
             {
+                var mergedCluster = updated.Cluster ?? ClusterConfigDto.Default;
+                var peerIps = new List<string> { normalizedIp };
+                if (claimed.LanIps is { Length: > 0 })
+                {
+                    foreach (var extraRaw in claimed.LanIps)
+                    {
+                        if (LanAddressPolicy.TryValidateClusterLanIp(
+                                extraRaw,
+                                allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal || existingCluster.TransportMode.AllowsWiredLinkLocal(),
+                                out string cleanExtra,
+                                out _)
+                            && !peerIps.Exists(p => string.Equals(p, cleanExtra, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            peerIps.Add(cleanExtra);
+                        }
+                    }
+                }
+                if (existingCluster.ManualPeerIps != null)
+                {
+                    foreach (var oldIp in existingCluster.ManualPeerIps)
+                    {
+                        string trimmed = (oldIp ?? "").Trim();
+                        if (!string.IsNullOrEmpty(trimmed)
+                            && !peerIps.Exists(p => string.Equals(p, trimmed, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            peerIps.Add(trimmed);
+                        }
+                    }
+                }
                 updated = updated with
                 {
                     Role = OfloRole.Cluster,
-                    Cluster = (updated.Cluster ?? ClusterConfigDto.Default) with
+                    Cluster = mergedCluster with
                     {
                         Enabled = true,
                         NodeMode = ClusterMachineRole.Host,
                         ContributeHostHardware = existingCluster.ContributeHostHardware,
                         NetworkLinkMode = existingCluster.NetworkLinkMode,
-                        TransportMode = existingCluster.TransportMode
+                        TransportMode = existingCluster.TransportMode,
+                        ManualPeerIps = peerIps
                     }
                 };
             }
@@ -1182,7 +1212,10 @@ public sealed class OfloControlClient : IDisposable
             }
             else if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
             {
-                effectiveHost = cfg.LanHost.Ip;
+                string? activeFailoverIp = App.Instance?.StatsPoller?.ActiveServerHost;
+                effectiveHost = !string.IsNullOrWhiteSpace(activeFailoverIp)
+                    ? activeFailoverIp.Trim()
+                    : cfg.LanHost.Ip;
                 if (effectivePort <= 0) effectivePort = cfg.LanHost.MonitorPort;
             }
             else

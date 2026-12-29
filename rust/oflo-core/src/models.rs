@@ -933,6 +933,8 @@ pub struct PairClaimResponse {
     pub token: String,
     pub host_name: String,
     pub lan_ip: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ips: Vec<String>,
     pub router_port: u16,
     pub monitor_port: u16,
     pub paired_at_utc: DateTime<Utc>,
