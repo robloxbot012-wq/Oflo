@@ -378,7 +378,9 @@ public sealed class EngineOrchestratorService : IDisposable
                 }
 
                 // Optional graceful Ollama fallback if llama-server rejected an unsupported GGUF arch
-                if (engineTarget == "llama-server" && allowOllamaFallback)
+                // Never fall back to Ollama for standalone gguf/ models (Ollama has no manifest for them).
+                bool isStandaloneGguf = saved.ActiveModel.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
+                if (engineTarget == "llama-server" && allowOllamaFallback && !isStandaloneGguf)
                 {
                     var fallbackCfg = saved with
                     {
