@@ -383,7 +383,7 @@ public partial class SettingsSheet : UserControl
             if (IncludePrereleaseUpdatesBox != null)
             {
                 string curVer = App.Instance?.AutoUpdateService?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion();
-                IncludePrereleaseUpdatesBox.IsChecked = _working.IncludePrereleaseUpdates ?? AutoUpdateService.IsPrereleaseVersion(curVer);
+                IncludePrereleaseUpdatesBox.IsChecked = AutoUpdateService.IsPrereleaseVersion(curVer) || (_working.IncludePrereleaseUpdates == true);
             }
             GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
         }

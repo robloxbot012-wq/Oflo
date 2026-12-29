@@ -176,6 +176,16 @@ public sealed class AutoUpdateOverhaulTests
             Assert.True(check.Ok, check.Message);
             Assert.True(check.UpdateAvailable);
             Assert.Equal("5.1.0-test.3", check.LatestVersion);
+
+            // Stale IncludePrereleaseUpdates=false persisted from an older stable 5.0.0 install must not block test builds
+            using var staleFlagSvc = new AutoUpdateService(
+                stateDir: tempDir,
+                httpClient: http,
+                releaseApiUrl: AutoUpdateService.DefaultReleaseApiUrl,
+                currentVersionOverride: "5.1.0-test.2",
+                isPrereleaseEnabled: () => false);
+            Assert.True(staleFlagSvc.IncludePrereleases);
+            Assert.True(staleFlagSvc.ResolveIncludePrereleases(overrideValue: false));
             Assert.NotNull(check.Asset);
             Assert.Equal("https://example.invalid/SHA256SUMS.txt", check.Asset!.ChecksumsUrl);
             Assert.Contains(handler.RequestedUrls, u => u.Contains("/releases?per_page=15", StringComparison.OrdinalIgnoreCase));

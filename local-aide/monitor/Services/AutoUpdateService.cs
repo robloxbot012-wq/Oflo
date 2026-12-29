@@ -350,8 +350,8 @@ public sealed class AutoUpdateService : IDisposable
 
     internal bool ResolveIncludePrereleases(bool? overrideValue = null)
     {
-        if (overrideValue.HasValue)
-            return overrideValue.Value;
+        if (overrideValue == true)
+            return true;
 
         string? envChannel = Environment.GetEnvironmentVariable("OFLO_UPDATE_CHANNEL")?.Trim();
         if (!string.IsNullOrWhiteSpace(envChannel))
@@ -369,11 +369,19 @@ public sealed class AutoUpdateService : IDisposable
                 return true;
         }
 
+        // Running a pre-release build (e.g. 5.1.0-test.x) must keep tracking pre-releases even when
+        // a previous stable 5.0.0 session persisted IncludePrereleaseUpdates = false.
+        if (IsPrereleaseVersion(_currentVersion))
+            return true;
+
+        if (overrideValue.HasValue)
+            return overrideValue.Value;
+
         bool? configured = _isPrereleaseEnabled?.Invoke();
         if (configured.HasValue)
             return configured.Value;
 
-        return IsPrereleaseVersion(_currentVersion);
+        return false;
     }
 
     /// <summary>
