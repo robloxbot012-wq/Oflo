@@ -356,7 +356,8 @@ impl OllamaCatalogService {
             return None;
         }
         let all = self.scan_installed_models(gpu_total_vram_mb, models_dir_override);
-        all.iter()
+        if let Some(found) = all
+            .iter()
             .find(|m| m.tag.eq_ignore_ascii_case(needle))
             .or_else(|| {
                 all.iter().find(|m| {
@@ -365,6 +366,19 @@ impl OllamaCatalogService {
                 })
             })
             .cloned()
+        {
+            return Some(found);
+        }
+        if needle.to_ascii_lowercase().starts_with("gguf/") {
+            let standalone = scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), gpu_total_vram_mb);
+            if let Some(found) = standalone
+                .into_iter()
+                .find(|m| m.tag.eq_ignore_ascii_case(needle))
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Starts a non-disruptive isolated pull on ephemeral CPU-only `127.0.0.1:11440` using native
