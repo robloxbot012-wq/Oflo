@@ -346,7 +346,7 @@
                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
                         <TextBlock Text="Network Links"
                                    Style="{DynamicResource TypeHeadline}"/>
-                        <TextBlock Text="Ethernet and Wi-Fi bridge automatically across paired PCs."
+                        <TextBlock Text="Choose Auto or manually force Ethernet, Mixed LAN, or Wi-Fi."
                                    Style="{DynamicResource TypeCallout}"
                                    Margin="0,2,0,0"/>
                     </StackPanel>
@@ -365,8 +365,8 @@
                     </Border>
                 </Grid>
 
-                <!-- Legacy 4-card selector kept collapsed for binding compatibility; hybrid Ethernet+Wi-Fi is always active -->
-                <Grid Visibility="Collapsed">
+                <!-- 4-card manual Network Links selector (Auto / Ethernet / Mixed LAN / Wi-Fi) -->
+                <Grid x:Name="NetworkLinkModeSelectorGrid" Visibility="Visible" Margin="0,2,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="8"/>
