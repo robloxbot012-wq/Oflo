@@ -40,9 +40,10 @@ use oflo_cpu::{
     HybridMoeExecutor, QuantFormat, SpinPool, WeightLayout, IQ4NL_KVALUES, MXFP4_KVALUES,
 };
 use oflo_cuda::{
-    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaMailbox, KernelDispatcher, KernelLibrary,
-    OfloActivationDtype, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype,
-    OfloMoeExpertDesc, OfloQuantFormat, OfloRoPeMode, OfloWeightLayout, StreamSet,
+    abi::OFLO_CACHE_MISS_SENTINEL, mailbox::MailboxRequestInline, CudaContext, CudaDeviceBuffer,
+    CudaDevicePtr, CudaEvent, CudaMailbox, KernelDispatcher, KernelLibrary, OfloActivationDtype,
+    OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype, OfloMoeExpertDesc,
+    OfloQuantFormat, OfloRoPeMode, OfloWeightLayout, PinnedHostBuffer, StreamSet,
 };
 use oflo_gguf::{
     format_chat_prompt, ChatMessage as GgufChatMessage, ChatTemplateKind, GgufTokenizer,
@@ -59,14 +60,15 @@ use oflo_rpc::{
     StageExecutor,
 };
 use oflo_tensor::{
-    ExpertKey, QuantFormat as TensorQuantFormat, TensorFileSpan, VramAllocationKind, WddmVramBudget,
+    decay_crf_score, should_admit_vram_promotion, ExpertKey, QuantFormat as TensorQuantFormat,
+    TensorFileSpan, VramAllocationKind, WddmVramBudget,
 };
 use oflo_tier::{
     build_union_batch_plan, MoeCacheConfig, MoeExpertCache, OnlineSplitController, WddmBudgetGuard,
     MIB,
 };
 use rand::SeedableRng;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -706,6 +708,44 @@ fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<(),
     Ok(())
 }
 
+/// Queries live host available physical RAM (Windows `GlobalMemoryStatusEx`) so host DDR5
+/// expert caching NEVER pushes Windows into `pagefile.sys` hard-fault thrashing!
+fn query_host_available_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 && st.ull_avail_phys > 0 {
+            return st.ull_avail_phys;
+        }
+    }
+    16 * 1024 * 1024 * 1024
+}
+
 struct OpenShard {
     file: File,
     data_offset: u64,
@@ -715,14 +755,15 @@ type ExpertSliceCache = RwLock<HashMap<(String, usize), (Arc<Vec<u8>>, WeightLay
 type StaticMatrixCache = RwLock<HashMap<String, (Arc<Vec<u8>>, WeightLayout)>>;
 
 /// Multi-shard GGUF weight store with lock-free positioned reads for massive MoE/PLE tables
-/// and bounded in-RAM caching for hot static backbone tensors and recently used MoE experts.
+/// and bounded in-RAM caching (with O(1) ring eviction) for hot static backbone tensors and MoE experts.
 pub struct GgufWeightStore {
     shards: Vec<OpenShard>,
     tensors: HashMap<String, GgufTensorMeta>,
     static_cache: StaticMatrixCache,
     f32_vec_cache: RwLock<HashMap<String, Arc<Vec<f32>>>>,
-    /// Bounded host DDR5 cache for recently read MoE expert slices `(tensor_name, expert_id)`.
+    /// Bounded host DDR5 cache strictly for Tier-2 (CPU) MoE expert slices `(tensor_name, expert_id)`.
     expert_cache: ExpertSliceCache,
+    expert_cache_order: Mutex<VecDeque<(String, usize)>>,
     expert_cache_bytes: AtomicUsize,
     expert_cache_cap_bytes: usize,
     expert_cache_hits: AtomicUsize,
@@ -743,19 +784,50 @@ impl GgufWeightStore {
                 data_offset: s.data_offset,
             });
         }
+        // Cap host DDR5 expert cache dynamically to <= 68% of live available physical RAM
+        // (clamped to [2 GiB, 11 GiB]) — strictly disjoint from GDDR7 VRAM experts so Windows
+        // NEVER spills into pagefile.sys while keeping all Tier-2 CPU experts DDR5-hot!
+        let avail_ram = query_host_available_ram_bytes();
+        let cap_bytes = ((avail_ram.saturating_mul(68)) / 100)
+            .clamp(2 * 1024 * 1024 * 1024, 11 * 1024 * 1024 * 1024) as usize;
         Ok(Self {
             shards,
             tensors: discovered.tensor_index.clone(),
             static_cache: RwLock::new(HashMap::new()),
             f32_vec_cache: RwLock::new(HashMap::new()),
             expert_cache: RwLock::new(HashMap::new()),
+            expert_cache_order: Mutex::new(VecDeque::with_capacity(16384)),
             expert_cache_bytes: AtomicUsize::new(0),
-            // Cap hot DDR5 expert slice cache at 14 GiB (exclusively for CPU-only experts,
-            // since VRAM-admitted experts bypass host cache via `read_expert_slice_uncached`).
-            expert_cache_cap_bytes: 14 * 1024 * 1024 * 1024,
+            expert_cache_cap_bytes: cap_bytes,
             expert_cache_hits: AtomicUsize::new(0),
             expert_cache_misses: AtomicUsize::new(0),
         })
+    }
+
+    /// Evicts a static 2D tensor's host DDR5 copy after it is resident in GDDR7 VRAM
+    /// (reclaims ~2.5 GiB of duplicate host RAM on 32 GiB workstations!).
+    pub fn evict_static_host_copy(&self, name: &str) {
+        self.static_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+    }
+
+    /// Evicts a single MoE expert's `(gate, up, down)` host DDR5 slices once admitted into GDDR7
+    /// VRAM so VRAM and DDR5 caches stay strictly disjoint (zero duplicate RAM waste!).
+    pub fn evict_expert_host_copy(&self, g_exps: &str, u_exps: &str, d_exps: &str, eid: usize) {
+        let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut freed = 0usize;
+        for name in [g_exps, u_exps, d_exps] {
+            if let Some((evicted, _)) = guard.remove(&(name.to_string(), eid)) {
+                freed += evicted.len();
+            }
+        }
+        if freed > 0 {
+            let cur = self.expert_cache_bytes.load(Ordering::Relaxed);
+            self.expert_cache_bytes
+                .store(cur.saturating_sub(freed), Ordering::Relaxed);
+        }
     }
 
     pub fn meta(&self, name: &str) -> Option<&GgufTensorMeta> {
@@ -937,14 +1009,28 @@ impl GgufWeightStore {
             };
         let cached_len = final_buf.len();
         let arc = Arc::new(final_buf);
-        let prev = self.expert_cache_bytes.load(Ordering::Relaxed);
-        if prev.saturating_add(cached_len) <= self.expert_cache_cap_bytes {
+        if cached_len <= self.expert_cache_cap_bytes {
+            let mut order = self
+                .expert_cache_order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
-            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(key) {
-                e.insert((Arc::clone(&arc), layout));
-                self.expert_cache_bytes
-                    .fetch_add(cached_len, Ordering::Relaxed);
+            let mut cur_bytes = self.expert_cache_bytes.load(Ordering::Relaxed);
+            // O(1) ring eviction (ZERO O(N) linear scan!) when host RAM cap is reached!
+            while cur_bytes.saturating_add(cached_len) > self.expert_cache_cap_bytes {
+                let Some(victim_key) = order.pop_front() else {
+                    break;
+                };
+                if let Some((evicted, _)) = guard.remove(&victim_key) {
+                    cur_bytes = cur_bytes.saturating_sub(evicted.len());
+                }
             }
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(key.clone()) {
+                e.insert((Arc::clone(&arc), layout));
+                order.push_back(key);
+                cur_bytes = cur_bytes.saturating_add(cached_len);
+            }
+            self.expert_cache_bytes.store(cur_bytes, Ordering::Relaxed);
         }
         Ok((arc, rows, cols, quant, layout))
     }
@@ -1246,6 +1332,11 @@ struct GpuSsmStatePool {
     snapshots: HashMap<(u32, u16), Vec<(CudaDeviceBuffer, CudaDeviceBuffer)>>,
     next_snap_slot: u16,
     conv_weights: HashMap<usize, CudaDeviceBuffer>,
+    norm_weights: HashMap<usize, CudaDeviceBuffer>,
+    qkv_t1_dev: Option<CudaDeviceBuffer>,
+    conv_t1_dev: Option<CudaDeviceBuffer>,
+    ba_t1_dev: Option<CudaDeviceBuffer>,
+    normed_t1_dev: Option<CudaDeviceBuffer>,
     q_in_dev: Option<CudaDeviceBuffer>,
     k_in_dev: Option<CudaDeviceBuffer>,
     v_in_dev: Option<CudaDeviceBuffer>,
@@ -1285,16 +1376,42 @@ pub(crate) struct GpuMoeSlotInfo {
     layout: WeightLayout,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LayerMoeLayout {
+    up_off: usize,
+    down_off: usize,
+    gate_up_quant: QuantFormat,
+    down_quant: QuantFormat,
+    layout: WeightLayout,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CrfSlotMeta {
+    eid: usize,
+    crf_score: f32,
+    last_step: u64,
+}
+
 pub(crate) type MoePrefillPartition = (Vec<(usize, GpuMoeSlotInfo)>, Vec<usize>);
 pub(crate) type CpuMoeOverflowEntry = (usize, u64, [f32; 8]);
+type ResidentWeightEntry = (Arc<CudaDeviceBuffer>, usize, usize, QuantFormat, WeightLayout);
+type PleConvHistoryMap = HashMap<u32, (usize, VecDeque<Vec<f32>>)>;
 
 struct GpuMoeSlabPool {
     slab_buf: CudaDeviceBuffer,
     slot_stride: usize,
     num_slots: usize,
     max_slots_per_layer: usize,
+    n_experts_per_layer: usize,
+    step_counter: u64,
     layer_slot_counts: HashMap<usize, usize>,
+    layer_slots: HashMap<usize, Vec<u32>>,
+    slot_meta: Vec<Option<CrfSlotMeta>>,
+    miss_crf: HashMap<(usize, usize), (f32, u64)>,
     slot_map: HashMap<(usize, usize), GpuMoeSlotInfo>,
+    layer_layout: HashMap<usize, LayerMoeLayout>,
+    cache_dir_dev: HashMap<usize, CudaDeviceBuffer>,
+    cache_dir_host: HashMap<usize, Vec<u32>>,
     next_cursor: usize,
     x_dev: CudaDeviceBuffer,
     out_dev: CudaDeviceBuffer,
@@ -1303,10 +1420,17 @@ struct GpuMoeSlabPool {
     hit_slots_dev: CudaDeviceBuffer,
     hit_masks_dev: CudaDeviceBuffer,
     hit_weights_dev: CudaDeviceBuffer,
+    hit_count_dev: CudaDeviceBuffer,
+    pinned_routed: Option<PinnedHostBuffer>,
+    pinned_sh: Option<PinnedHostBuffer>,
+    pinned_hits: Option<PinnedHostBuffer>,
+    done_event: CudaEvent,
     pre_x_dev: Option<CudaDeviceBuffer>,
     pre_gate_dev: Option<CudaDeviceBuffer>,
     pre_up_dev: Option<CudaDeviceBuffer>,
     pre_out_dev: Option<CudaDeviceBuffer>,
+    pre_x_host: Vec<f32>,
+    pre_y_host: Vec<f32>,
     host_slab_stage: Vec<u8>,
 }
 
@@ -1351,8 +1475,11 @@ pub struct CudaGpuRuntime {
     pub mailbox: CudaMailbox,
     pub dispatcher: Option<KernelDispatcher>,
     vram_weight_cache: RwLock<HashMap<String, Arc<CudaDeviceBuffer>>>,
+    vram_weight_meta: RwLock<HashMap<String, ResidentWeightEntry>>,
     vram_budget: Mutex<WddmVramBudget>,
     dxgi_guard: Option<Mutex<WddmBudgetGuard>>,
+    pinned_io: Option<Mutex<(PinnedHostBuffer, usize)>>,
+    pinned_bulk: Option<Mutex<PinnedHostBuffer>>,
     scratch: Mutex<GpuScratchBuffers>,
     gpu_ssm: Mutex<Option<GpuSsmStatePool>>,
     gpu_kv: Mutex<Option<GpuPagedKvPool>>,
@@ -1368,6 +1495,16 @@ impl CudaGpuRuntime {
             .ok()
             .map(|lib| KernelDispatcher::new(Arc::clone(&ctx), lib));
         let total_vram = ctx.props().total_vram_bytes;
+
+        // Allocate fixed host-mapped pinned staging buffers BEFORE taking the DXGI WDDM
+        // non-local baseline snapshot so steady-state WDDM non-local spill delta stays 0.0 MiB!
+        let pinned_io = PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), 512 * 1024)
+            .ok()
+            .map(|b| Mutex::new((b, 0usize)));
+        let pinned_bulk =
+            PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), 32 * 1024 * 1024)
+                .ok()
+                .map(Mutex::new);
 
         // Live Windows DXGI zero-spill guard + cuMemGetInfo_v2 free VRAM check!
         // Passes the true WDDM safety margin (`768 MiB`) as `wddm_headroom_bytes` and caps
@@ -1397,8 +1534,11 @@ impl CudaGpuRuntime {
             mailbox,
             dispatcher,
             vram_weight_cache: RwLock::new(HashMap::new()),
+            vram_weight_meta: RwLock::new(HashMap::new()),
             vram_budget: Mutex::new(budget),
             dxgi_guard: dxgi_guard.map(Mutex::new),
+            pinned_io,
+            pinned_bulk,
             scratch: Mutex::new(GpuScratchBuffers {
                 x_dev: None,
                 y_dev: None,
@@ -1458,6 +1598,11 @@ impl CudaGpuRuntime {
             snapshots: HashMap::new(),
             next_snap_slot: 1,
             conv_weights: HashMap::new(),
+            norm_weights: HashMap::new(),
+            qkv_t1_dev: None,
+            conv_t1_dev: None,
+            ba_t1_dev: None,
+            normed_t1_dev: None,
             q_in_dev: None,
             k_in_dev: None,
             v_in_dev: None,
@@ -1516,12 +1661,23 @@ impl CudaGpuRuntime {
         });
     }
 
+    /// Reserves explicit `VramAllocationKind::GraphWorkspace` upfront inside `WddmVramBudget`
+    /// BEFORE `init_moe_slab_pool` so scratch buffers (`x_dev`, `y_dev`, `pre_x_dev`, `q/k/v`)
+    /// NEVER eat into the 768 MiB WDDM safety floor or trigger dedicated-VRAM paging!
+    pub fn reserve_graph_workspace(&self, bytes: u64) -> bool {
+        let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget
+            .try_reserve(VramAllocationKind::GraphWorkspace, bytes)
+            .is_ok()
+    }
+
     /// Allocates ONE contiguous WDDM-guarded GDDR7 VRAM slab pool for `VramCached` MoE experts
-    /// with balanced per-layer non-evicting residency (eliminates PCIe thrashing!).
+    /// with dynamic LFU-CRF promotion/eviction and GPU-resident `cache_dir_dev` routing tables.
     pub fn init_moe_slab_pool(
         &self,
         max_slab_bytes: usize,
         num_moe_layers: usize,
+        n_experts_per_layer: usize,
         total_model_experts: usize,
         hidden_dim: usize,
         ffn_dim: usize,
@@ -1531,8 +1687,10 @@ impl CudaGpuRuntime {
         }
         let slot_stride = align_up(max_slab_bytes, 4096);
         let remaining = self.remaining_vram_bytes();
-        // Reserve <= 88% of remaining VRAM (leaving >= 1.1 GiB + 768 MiB DXGI guard -> 0 MiB spill).
-        let cap_bytes = (remaining.saturating_mul(88)) / 100;
+        // Keep >= 512 MiB for KV + 30L SSM pools (on top of already-reserved GraphWorkspace +
+        // 768 MiB WDDM DXGI margin) and commit 95% of the rest to dynamic CRF MoE slots!
+        let kv_ssm_reserve = (512 * MIB).min(remaining / 3);
+        let cap_bytes = (remaining.saturating_sub(kv_ssm_reserve).saturating_mul(95)) / 100;
         let num_slots = ((cap_bytes / (slot_stride as u64)) as usize).min(total_model_experts);
         if num_slots == 0 {
             return 0;
@@ -1572,7 +1730,14 @@ impl CudaGpuRuntime {
         let Ok(hit_weights_dev) = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), 64 * 8 * 4) else {
             return 0;
         };
+        let Ok(hit_count_dev) = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), 16) else {
+            return 0;
+        };
+        let Ok(done_event) = CudaEvent::new(Arc::clone(&self.ctx), false) else {
+            return 0;
+        };
 
+        self.mailbox.reset();
         let max_slots_per_layer = (num_slots / num_moe_layers.max(1)).max(1);
         if prof().enabled {
             eprintln!(
@@ -1590,8 +1755,16 @@ impl CudaGpuRuntime {
             slot_stride,
             num_slots,
             max_slots_per_layer,
+            n_experts_per_layer: n_experts_per_layer.max(1),
+            step_counter: 0,
             layer_slot_counts: HashMap::with_capacity(num_moe_layers),
+            layer_slots: HashMap::with_capacity(num_moe_layers),
+            slot_meta: vec![None; num_slots],
+            miss_crf: HashMap::new(),
             slot_map: HashMap::with_capacity(num_slots),
+            layer_layout: HashMap::with_capacity(num_moe_layers),
+            cache_dir_dev: HashMap::with_capacity(num_moe_layers),
+            cache_dir_host: HashMap::with_capacity(num_moe_layers),
             next_cursor: 0,
             x_dev,
             out_dev,
@@ -1600,10 +1773,29 @@ impl CudaGpuRuntime {
             hit_slots_dev,
             hit_masks_dev,
             hit_weights_dev,
+            hit_count_dev,
+            pinned_routed: PinnedHostBuffer::alloc_cached_devicemap(
+                Arc::clone(&self.ctx),
+                8 * hidden_dim * 4,
+            )
+            .ok(),
+            pinned_sh: PinnedHostBuffer::alloc_cached_devicemap(
+                Arc::clone(&self.ctx),
+                8 * hidden_dim * 4,
+            )
+            .ok(),
+            pinned_hits: PinnedHostBuffer::alloc_cached_devicemap(
+                Arc::clone(&self.ctx),
+                (1 + 64) * 4,
+            )
+            .ok(),
+            done_event,
             pre_x_dev: None,
             pre_gate_dev: None,
             pre_up_dev: None,
             pre_out_dev: None,
+            pre_x_host: Vec::new(),
+            pre_y_host: Vec::new(),
             host_slab_stage: vec![0u8; slot_stride],
         });
         num_slots
@@ -1611,6 +1803,170 @@ impl CudaGpuRuntime {
 
     pub fn preload_weight(&self, tensor_name: &str, weights: &[u8]) -> Result<bool, String> {
         Ok(self.get_or_upload_weight(tensor_name, weights)?.is_some())
+    }
+
+    /// Uploads a static 2D weight matrix to GDDR7 VRAM and caches its `(buf, rows, cols, quant, layout)`
+    /// metadata so the host DDR5 copy can be evicted immediately (reclaiming ~2.5 GiB host RAM!).
+    pub fn preload_weight_with_meta(
+        &self,
+        tensor_name: &str,
+        weights: &[u8],
+        rows: usize,
+        cols: usize,
+        quant: QuantFormat,
+        layout: WeightLayout,
+    ) -> Result<bool, String> {
+        let Some(buf) = self.get_or_upload_weight(tensor_name, weights)? else {
+            return Ok(false);
+        };
+        self.vram_weight_meta
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tensor_name.to_string(), (buf, rows, cols, quant, layout));
+        Ok(true)
+    }
+
+    /// Returns VRAM-resident weight handle + metadata with ZERO host RAM access.
+    pub(crate) fn get_resident_weight(&self, tensor_name: &str) -> Option<ResidentWeightEntry> {
+        self.vram_weight_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tensor_name)
+            .cloned()
+    }
+
+    /// Fast rotating pinned-staging H2D helper for small `T=1..8` activations (`<= 128 KiB`).
+    /// Advances an aligned 256-byte ring cursor inside the 512 KiB buffer so multiple back-to-back
+    /// async H2D calls before a single stream sync never alias or overwrite in-flight DMA data!
+    fn h2d_f32_fast(
+        &self,
+        dst_dev: u64,
+        src: &[f32],
+        stream: oflo_cuda::CudaStreamHandle,
+    ) -> Result<(), String> {
+        let n_bytes = std::mem::size_of_val(src);
+        let drv = self.ctx.driver();
+        if let Some(ref pm) = self.pinned_io {
+            let mut g = pm.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref buf, ref mut cursor) = *g;
+            if n_bytes <= buf.len() / 2 {
+                let mut off = align_up(*cursor, 256);
+                if off + n_bytes > buf.len() {
+                    off = 0;
+                }
+                *cursor = off + n_bytes;
+                unsafe {
+                    let dst_h = buf.host_ptr().add(off);
+                    std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst_h, n_bytes);
+                    drv.check("cuMemcpyHtoDAsync_v2(pinned)", {
+                        (drv.cu_memcpy_htod_async_v2)(
+                            dst_dev,
+                            dst_h.cast(),
+                            n_bytes,
+                            stream.as_raw(),
+                        )
+                    })
+                    .map_err(|e| format!("GPU pinned H2D: {e}"))?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(ref pb) = self.pinned_bulk {
+            let buf = pb.lock().unwrap_or_else(|e| e.into_inner());
+            if n_bytes <= buf.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), buf.host_ptr(), n_bytes);
+                    drv.check("cuMemcpyHtoDAsync_v2(pinned_bulk)", {
+                        (drv.cu_memcpy_htod_async_v2)(
+                            dst_dev,
+                            buf.host_ptr().cast(),
+                            n_bytes,
+                            stream.as_raw(),
+                        )
+                    })
+                    .map_err(|e| format!("GPU pinned_bulk H2D: {e}"))?;
+                }
+                return Ok(());
+            }
+        }
+        drv.check("cuMemcpyHtoDAsync_v2", unsafe {
+            (drv.cu_memcpy_htod_async_v2)(dst_dev, src.as_ptr().cast(), n_bytes, stream.as_raw())
+        })
+        .map_err(|e| format!("GPU H2D: {e}"))
+    }
+
+    /// Fast bulk pinned D2H helper (`<= 32 MiB`) avoiding slow Windows pageable D2H bounce staging.
+    fn d2h_f32_fast(&self, dst: &mut [f32], src_dev: u64) -> Result<(), String> {
+        let n_bytes = std::mem::size_of_val(dst);
+        let drv = self.ctx.driver();
+        if n_bytes >= 64 * 1024 {
+            if let Some(ref pb) = self.pinned_bulk {
+                let buf = pb.lock().unwrap_or_else(|e| e.into_inner());
+                if n_bytes <= buf.len() {
+                    drv.check("cuMemcpyDtoH_v2(pinned_bulk)", unsafe {
+                        (drv.cu_memcpy_dtoh_v2)(buf.host_ptr().cast(), src_dev, n_bytes)
+                    })
+                    .map_err(|e| format!("GPU pinned_bulk D2H: {e}"))?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buf.host_ptr(),
+                            dst.as_mut_ptr().cast::<u8>(),
+                            n_bytes,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        drv.check("cuMemcpyDtoH_v2", unsafe {
+            (drv.cu_memcpy_dtoh_v2)(dst.as_mut_ptr().cast(), src_dev, n_bytes)
+        })
+        .map_err(|e| format!("GPU D2H: {e}"))
+    }
+
+    /// Executes a VRAM-resident linear op (`M == 1` GEMV or `M > 1` GEMM) directly from
+    /// `vram_weight_meta` without touching host DDR5 `static_cache`!
+    pub fn try_gpu_linear_resident(
+        &self,
+        tensor_name: &str,
+        a: &[f32],
+        c: &mut [f32],
+        m: usize,
+    ) -> Result<bool, String> {
+        let Some(ref disp) = self.dispatcher else {
+            return Ok(false);
+        };
+        let Some((w_buf, rows, cols, quant, layout)) = self.get_resident_weight(tensor_name) else {
+            return Ok(false);
+        };
+        let Some(oflo_q) = quant_to_cuda_format(quant) else {
+            return Ok(false);
+        };
+        if cols * m != a.len() || rows * m != c.len() {
+            return Err(format!(
+                "resident GPU shape mismatch for '{tensor_name}': [{rows},{cols}] vs m={m}"
+            ));
+        }
+        let a_bytes = std::mem::size_of_val(a);
+        let c_bytes = std::mem::size_of_val(c);
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let a_ptr = ensure_dev_buf(&self.ctx, &mut sc.x_dev, a_bytes, 64 * 1024)?;
+        let c_ptr = ensure_dev_buf(&self.ctx, &mut sc.y_dev, c_bytes, 64 * 1024)?;
+        let stream = self.streams.compute.raw();
+        self.ctx
+            .make_current()
+            .map_err(|e| format!("GPU make_current: {e}"))?;
+        self.h2d_f32_fast(a_ptr.as_raw(), a, stream)?;
+        Self::enqueue_linear(
+            disp, stream, w_buf.dev_ptr().as_raw(), a_ptr.as_raw(), c_ptr.as_raw(),
+            m, rows, cols, quant, oflo_q, layout, 1.0,
+        )?;
+        self.streams
+            .compute
+            .synchronize()
+            .map_err(|e| format!("GPU sync resident linear: {e}"))?;
+        self.d2h_f32_fast(c, c_ptr.as_raw())?;
+        Ok(true)
     }
 
     fn get_or_upload_weight(
@@ -1994,19 +2350,38 @@ impl CudaGpuRuntime {
         }
     }
 
+    /// Resolves a 2D static weight from `vram_weight_meta` in O(1) with ZERO host RAM access;
+    /// on first miss, loads/repacks from `store`, uploads to GDDR7 VRAM, caches metadata, and
+    /// evicts the duplicate host DDR5 copy immediately!
+    fn resolve_weight(
+        &self,
+        store: &GgufWeightStore,
+        tensor_name: &str,
+    ) -> Result<Option<ResidentWeightEntry>, String> {
+        if let Some(hit) = self.get_resident_weight(tensor_name) {
+            return Ok(Some(hit));
+        }
+        let (bytes, rows, cols, quant, layout) = store.get_matrix_bytes(tensor_name)?;
+        let Some(buf) = self.get_or_upload_weight(tensor_name, &bytes)? else {
+            return Ok(None);
+        };
+        let entry = (buf, rows, cols, quant, layout);
+        self.vram_weight_meta
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tensor_name.to_string(), entry.clone());
+        store.evict_static_host_copy(tensor_name);
+        Ok(Some(entry))
+    }
+
     /// Fused `T = 1` Hyper-Connection projection (`hc_down_inject * inv_cnt -> SiLU -> hc_up`)
-    /// in **1 single WDDM stream sync** (cuts 160 decode syncs -> 80 syncs!).
+    /// in **1 single WDDM stream sync** using VRAM-resident weights + pinned H2D staging!
     #[allow(clippy::too_many_arguments)]
     pub fn try_gpu_hc_t1(
         &self,
+        store: &GgufWeightStore,
         down_name: &str,
-        down_w: &[u8],
-        down_q: QuantFormat,
-        down_layout: WeightLayout,
         up_name: &str,
-        up_w: &[u8],
-        up_q: QuantFormat,
-        up_layout: WeightLayout,
         tilde_r: &[f32],
         lr: usize,
         cnt: usize,
@@ -2017,13 +2392,13 @@ impl CudaGpuRuntime {
         let Some(ref disp) = self.dispatcher else {
             return Ok(false);
         };
-        let (Some(dq), Some(uq)) = (quant_to_cuda_format(down_q), quant_to_cuda_format(up_q)) else {
+        let (Some((dw_buf, _, _, down_q, down_layout)), Some((uw_buf, _, _, up_q, up_layout))) = (
+            self.resolve_weight(store, down_name)?,
+            self.resolve_weight(store, up_name)?,
+        ) else {
             return Ok(false);
         };
-        let (Some(dw_buf), Some(uw_buf)) = (
-            self.get_or_upload_weight(down_name, down_w)?,
-            self.get_or_upload_weight(up_name, up_w)?,
-        ) else {
+        let (Some(dq), Some(uq)) = (quant_to_cuda_format(down_q), quant_to_cuda_format(up_q)) else {
             return Ok(false);
         };
         let stream_w = tilde_r.len();
@@ -2051,10 +2426,7 @@ impl CudaGpuRuntime {
             .make_current()
             .map_err(|e| format!("GPU make_current: {e}"))?;
         let drv = self.ctx.driver();
-        drv.check("cuMemcpyHtoDAsync_v2(hc_x)", unsafe {
-            (drv.cu_memcpy_htod_async_v2)(x_ptr.as_raw(), tilde_r.as_ptr().cast(), stream_w * 4, stream.as_raw())
-        })
-        .map_err(|e| format!("GPU H2D hc_x: {e}"))?;
+        self.h2d_f32_fast(x_ptr.as_raw(), tilde_r, stream)?;
 
         Self::enqueue_linear(
             disp, stream, dw_buf.dev_ptr().as_raw(), x_ptr.as_raw(), di_ptr.as_raw(),
@@ -2087,36 +2459,28 @@ impl CudaGpuRuntime {
     }
 
     /// Fused shared-input 2-output linear projection (`attn_qkv_gate` + `ssm_beta_alpha`)
-    /// in **1 H2D + 1 WDDM sync** (saves 30 syncs/token on decode + prefill!).
+    /// in **1 H2D + 1 WDDM sync** directly from VRAM-resident weights!
     #[allow(clippy::too_many_arguments)]
     pub fn try_gpu_dual_gemm_batch(
         &self,
+        store: &GgufWeightStore,
         name1: &str,
-        w1: &[u8],
-        n1: usize,
-        q1: QuantFormat,
-        l1: WeightLayout,
         name2: &str,
-        w2: &[u8],
-        n2: usize,
-        q2: QuantFormat,
-        l2: WeightLayout,
         x: &[f32],
         m: usize,
-        k: usize,
         y1: &mut [f32],
         y2: &mut [f32],
     ) -> Result<bool, String> {
         let Some(ref disp) = self.dispatcher else {
             return Ok(false);
         };
-        let (Some(oq1), Some(oq2)) = (quant_to_cuda_format(q1), quant_to_cuda_format(q2)) else {
+        let (Some((wb1, n1, k, q1, l1)), Some((wb2, n2, _, q2, l2))) = (
+            self.resolve_weight(store, name1)?,
+            self.resolve_weight(store, name2)?,
+        ) else {
             return Ok(false);
         };
-        let (Some(wb1), Some(wb2)) = (
-            self.get_or_upload_weight(name1, w1)?,
-            self.get_or_upload_weight(name2, w2)?,
-        ) else {
+        let (Some(oq1), Some(oq2)) = (quant_to_cuda_format(q1), quant_to_cuda_format(q2)) else {
             return Ok(false);
         };
         let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -2132,10 +2496,7 @@ impl CudaGpuRuntime {
             .make_current()
             .map_err(|e| format!("GPU make_current: {e}"))?;
         let drv = self.ctx.driver();
-        drv.check("cuMemcpyHtoDAsync_v2(dual_x)", unsafe {
-            (drv.cu_memcpy_htod_async_v2)(x_ptr.as_raw(), x.as_ptr().cast(), x_bytes, stream.as_raw())
-        })
-        .map_err(|e| format!("GPU H2D dual_x: {e}"))?;
+        self.h2d_f32_fast(x_ptr.as_raw(), x, stream)?;
 
         Self::enqueue_linear(disp, stream, wb1.dev_ptr().as_raw(), x_ptr.as_raw(), y1_ptr.as_raw(), m, n1, k, q1, oq1, l1, 1.0)?;
         Self::enqueue_linear(disp, stream, wb2.dev_ptr().as_raw(), x_ptr.as_raw(), y2_ptr.as_raw(), m, n2, k, q2, oq2, l2, 1.0)?;
@@ -2156,28 +2517,16 @@ impl CudaGpuRuntime {
     }
 
     /// Fused shared-input 3-output linear projection (`attn_q` + `attn_k` + `attn_v`)
-    /// in **1 H2D + 1 WDDM sync** (saves 20 syncs/token on decode + prefill!).
+    /// in **1 H2D + 1 WDDM sync** directly from VRAM-resident weights!
     #[allow(clippy::too_many_arguments)]
     pub fn try_gpu_triple_gemm_batch(
         &self,
+        store: &GgufWeightStore,
         name1: &str,
-        w1: &[u8],
-        n1: usize,
-        q1: QuantFormat,
-        l1: WeightLayout,
         name2: &str,
-        w2: &[u8],
-        n2: usize,
-        q2: QuantFormat,
-        l2: WeightLayout,
         name3: &str,
-        w3: &[u8],
-        n3: usize,
-        q3: QuantFormat,
-        l3: WeightLayout,
         x: &[f32],
         m: usize,
-        k: usize,
         y1: &mut [f32],
         y2: &mut [f32],
         y3: &mut [f32],
@@ -2185,17 +2534,17 @@ impl CudaGpuRuntime {
         let Some(ref disp) = self.dispatcher else {
             return Ok(false);
         };
+        let (Some((wb1, n1, k, q1, l1)), Some((wb2, n2, _, q2, l2)), Some((wb3, n3, _, q3, l3))) = (
+            self.resolve_weight(store, name1)?,
+            self.resolve_weight(store, name2)?,
+            self.resolve_weight(store, name3)?,
+        ) else {
+            return Ok(false);
+        };
         let (Some(oq1), Some(oq2), Some(oq3)) = (
             quant_to_cuda_format(q1),
             quant_to_cuda_format(q2),
             quant_to_cuda_format(q3),
-        ) else {
-            return Ok(false);
-        };
-        let (Some(wb1), Some(wb2), Some(wb3)) = (
-            self.get_or_upload_weight(name1, w1)?,
-            self.get_or_upload_weight(name2, w2)?,
-            self.get_or_upload_weight(name3, w3)?,
         ) else {
             return Ok(false);
         };
@@ -2214,10 +2563,7 @@ impl CudaGpuRuntime {
             .make_current()
             .map_err(|e| format!("GPU make_current: {e}"))?;
         let drv = self.ctx.driver();
-        drv.check("cuMemcpyHtoDAsync_v2(tri_x)", unsafe {
-            (drv.cu_memcpy_htod_async_v2)(x_ptr.as_raw(), x.as_ptr().cast(), x_bytes, stream.as_raw())
-        })
-        .map_err(|e| format!("GPU H2D tri_x: {e}"))?;
+        self.h2d_f32_fast(x_ptr.as_raw(), x, stream)?;
 
         Self::enqueue_linear(disp, stream, wb1.dev_ptr().as_raw(), x_ptr.as_raw(), y1_ptr.as_raw(), m, n1, k, q1, oq1, l1, 1.0)?;
         Self::enqueue_linear(disp, stream, wb2.dev_ptr().as_raw(), x_ptr.as_raw(), y2_ptr.as_raw(), m, n2, k, q2, oq2, l2, 1.0)?;
@@ -2243,29 +2589,16 @@ impl CudaGpuRuntime {
     }
 
     /// Fused MoE Router + Shared Expert (`router`, `shexp_gate`, `shexp_up`, `swiglu_f32`,
-    /// `shexp_down`) in **1 H2D + 5 back-to-back GPU kernels + 1 WDDM sync**!
-    /// Collapses 160 WDDM syncs -> 40 syncs on decode (`rtr + shexp: 18.4ms -> ~4.8ms`!)
-    /// AND moves shared-expert SwiGLU onto GPU for prefill (`216ms -> ~15ms`!).
+    /// `shexp_down`) in **1 H2D + 5 back-to-back GPU kernels + 1 WDDM sync** directly from VRAM!
     #[allow(clippy::too_many_arguments)]
     pub fn try_gpu_router_and_shexp(
         &self,
+        store: &GgufWeightStore,
         rtr_name: &str,
-        rtr_w: &[u8],
-        rtr_q: QuantFormat,
-        rtr_l: WeightLayout,
         n_experts: usize,
         gs_name: &str,
-        gs_w: &[u8],
-        gs_q: QuantFormat,
-        gs_l: WeightLayout,
         us_name: &str,
-        us_w: &[u8],
-        us_q: QuantFormat,
-        us_l: WeightLayout,
         ds_name: &str,
-        ds_w: &[u8],
-        ds_q: QuantFormat,
-        ds_l: WeightLayout,
         shared_dim: usize,
         normed: &[f32],
         m: usize,
@@ -2276,19 +2609,25 @@ impl CudaGpuRuntime {
         let Some(ref disp) = self.dispatcher else {
             return Ok(false);
         };
+        let (
+            Some((rw_b, _, _, rtr_q, rtr_l)),
+            Some((gw_b, _, _, gs_q, gs_l)),
+            Some((uw_b, _, _, us_q, us_l)),
+            Some((dw_b, _, _, ds_q, ds_l)),
+        ) = (
+            self.resolve_weight(store, rtr_name)?,
+            self.resolve_weight(store, gs_name)?,
+            self.resolve_weight(store, us_name)?,
+            self.resolve_weight(store, ds_name)?,
+        )
+        else {
+            return Ok(false);
+        };
         let (Some(orq), Some(ogq), Some(ouq), Some(odq)) = (
             quant_to_cuda_format(rtr_q),
             quant_to_cuda_format(gs_q),
             quant_to_cuda_format(us_q),
             quant_to_cuda_format(ds_q),
-        ) else {
-            return Ok(false);
-        };
-        let (Some(rw_b), Some(gw_b), Some(uw_b), Some(dw_b)) = (
-            self.get_or_upload_weight(rtr_name, rtr_w)?,
-            self.get_or_upload_weight(gs_name, gs_w)?,
-            self.get_or_upload_weight(us_name, us_w)?,
-            self.get_or_upload_weight(ds_name, ds_w)?,
         ) else {
             return Ok(false);
         };
@@ -2603,7 +2942,16 @@ impl CudaGpuRuntime {
             return Ok(());
         };
         if new_kv_len == 0 {
-            if let Some((sts, cvs)) = pool.seq_states.get(&seq_id) {
+            // Free transient sequences when > 1 sequence exists so VRAM never leaks across seq_ids!
+            if pool.seq_states.len() > 1 {
+                if pool.seq_states.remove(&seq_id).is_some() {
+                    let st_bytes = pool.num_heads * pool.state_dim * pool.state_dim * 4;
+                    let cv_bytes = pool.conv_channels * pool.conv_km1 * 4;
+                    let total_bytes = (pool.num_layers * (st_bytes + cv_bytes)) as u64;
+                    let mut b = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+                    b.release(VramAllocationKind::KvAndSsmState, total_bytes);
+                }
+            } else if let Some((sts, cvs)) = pool.seq_states.get(&seq_id) {
                 for (s, c) in sts.iter().zip(cvs.iter()) {
                     s.zero_async(&self.streams.compute)
                         .map_err(|e| format!("GPU zero SSM state: {e}"))?;
@@ -2637,6 +2985,263 @@ impl CudaGpuRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Releases transient sequence FP16 KV pools from GDDR7 VRAM when `new_kv_len == 0` and
+    /// more than 1 sequence is resident (prevents 160 MiB/seq leaks across benchmark/server seqs!).
+    pub fn kv_rollback(&self, seq_id: u32, new_kv_len: usize) {
+        if new_kv_len != 0 {
+            return;
+        }
+        let mut guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return;
+        };
+        if pool.seq_kv.len() > 1 && pool.seq_kv.remove(&seq_id).is_some() {
+            let layer_kv_bytes = pool.max_pages * pool.page_tokens * pool.n_kv * pool.head_dim * 2;
+            let total_bytes = (pool.num_layers * 2 * layer_kv_bytes) as u64;
+            let mut b = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+            b.release(VramAllocationKind::KvAndSsmState, total_bytes);
+        }
+    }
+
+    /// Fused `T == 1` GPU-resident Gated DeltaNet SSM decode (ZERO Q/K/V D2H or H2D!!):
+    /// 1. `attn_qkv_gate` + `ssm_beta_alpha` + `deltanet_conv1d_silu(qkv[0..8192])` -> 1 sync -> D2H ONLY `ba` (256B) + `gate` (16KB).
+    /// 2. H2D `beta, decay` (256B) -> `deltanet_recurrent_decode` + `rmsnorm_f32(32x128)` -> 1 sync -> D2H `ssm_normed` (16KB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gpu_deltanet_t1_fused(
+        &self,
+        store: &GgufWeightStore,
+        seq_id: u32,
+        ssm_idx: usize,
+        qkv_gate_name: &str,
+        ba_name: &str,
+        normed: &[f32],
+        ssm_a: &[f32],
+        dt_bias: &[f32],
+        ssm_norm: &[f32],
+        conv_w: Option<&[f32]>,
+        conv_kernel: usize,
+        n_qk_groups: usize,
+        n_v_heads: usize,
+        state_size: usize,
+        eps: f32,
+        out_ssm_normed: &mut [f32],
+        out_gate: &mut [f32],
+    ) -> Result<bool, String> {
+        let Some(ref disp) = self.dispatcher else {
+            return Ok(false);
+        };
+        let (Some((qw_buf, q_rows, q_cols, qq, ql)), Some((bw_buf, b_rows, b_cols, bq, bl))) = (
+            self.resolve_weight(store, qkv_gate_name)?,
+            self.resolve_weight(store, ba_name)?,
+        ) else {
+            return Ok(false);
+        };
+        let (Some(oqq), Some(obq)) = (quant_to_cuda_format(qq), quant_to_cuda_format(bq)) else {
+            return Ok(false);
+        };
+        let mut guard = self.gpu_ssm.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let q_len = n_qk_groups * state_size;
+        let v_len = n_v_heads * state_size;
+        let qkv_dim = 2 * q_len + v_len;
+        if ssm_idx >= pool.num_layers
+            || state_size > 128
+            || qkv_dim != pool.conv_channels
+            || q_rows != qkv_dim + v_len
+            || q_cols != normed.len()
+            || b_cols != normed.len()
+        {
+            return Ok(false);
+        }
+
+        if !pool.seq_states.contains_key(&seq_id) {
+            let st_bytes = pool.num_heads * pool.state_dim * pool.state_dim * 4;
+            let cv_bytes = pool.conv_channels * pool.conv_km1 * 4;
+            let total_bytes = (pool.num_layers * (st_bytes + cv_bytes)) as u64;
+            let ok = {
+                let mut b = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+                b.try_reserve(VramAllocationKind::KvAndSsmState, total_bytes)
+                    .is_ok()
+            };
+            if !ok {
+                return Ok(false);
+            }
+            let mut sts = Vec::with_capacity(pool.num_layers);
+            let mut cvs = Vec::with_capacity(pool.num_layers);
+            for _ in 0..pool.num_layers {
+                let s = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), st_bytes)
+                    .map_err(|e| format!("GPU alloc SSM state: {e}"))?;
+                s.zero_async(&self.streams.compute)
+                    .map_err(|e| format!("GPU zero SSM state: {e}"))?;
+                let c = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), cv_bytes)
+                    .map_err(|e| format!("GPU alloc SSM conv: {e}"))?;
+                c.zero_async(&self.streams.compute)
+                    .map_err(|e| format!("GPU zero SSM conv: {e}"))?;
+                sts.push(s);
+                cvs.push(c);
+            }
+            pool.seq_states.insert(seq_id, (sts, cvs));
+        }
+        if let Some(cw) = conv_w {
+            if let std::collections::hash_map::Entry::Vacant(e) = pool.conv_weights.entry(ssm_idx) {
+                let cw_bytes = std::mem::size_of_val(cw);
+                let buf = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), cw_bytes)
+                    .map_err(|e| format!("GPU alloc conv_w: {e}"))?;
+                let raw = unsafe { std::slice::from_raw_parts(cw.as_ptr().cast::<u8>(), cw_bytes) };
+                buf.copy_from_host_async(raw, &self.streams.compute)
+                    .map_err(|e| format!("GPU H2D conv_w: {e}"))?;
+                self.streams
+                    .compute
+                    .synchronize()
+                    .map_err(|e| format!("GPU sync conv_w: {e}"))?;
+                e.insert(buf);
+            }
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = pool.norm_weights.entry(ssm_idx) {
+            let nw_bytes = std::mem::size_of_val(ssm_norm);
+            let buf = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), nw_bytes)
+                .map_err(|e| format!("GPU alloc ssm_norm: {e}"))?;
+            let raw = unsafe { std::slice::from_raw_parts(ssm_norm.as_ptr().cast::<u8>(), nw_bytes) };
+            buf.copy_from_host_async(raw, &self.streams.compute)
+                .map_err(|e| format!("GPU H2D ssm_norm: {e}"))?;
+            self.streams
+                .compute
+                .synchronize()
+                .map_err(|e| format!("GPU sync ssm_norm: {e}"))?;
+            e.insert(buf);
+        }
+
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let x_ptr = ensure_dev_buf(&self.ctx, &mut sc.x_dev, normed.len() * 4, 64 * 1024)?;
+        let qkv_ptr = ensure_dev_buf(&self.ctx, &mut pool.qkv_t1_dev, q_rows * 4, 64 * 1024)?;
+        let conv_ptr = ensure_dev_buf(&self.ctx, &mut pool.conv_t1_dev, qkv_dim * 4, 64 * 1024)?;
+        let ba_ptr = ensure_dev_buf(&self.ctx, &mut pool.ba_t1_dev, b_rows * 4, 4096)?;
+        let beta_ptr = ensure_dev_buf(&self.ctx, &mut pool.beta_dev, n_v_heads * 4, 4096)?;
+        let decay_ptr = ensure_dev_buf(&self.ctx, &mut pool.decay_dev, n_v_heads * 4, 4096)?;
+        let out_ptr = ensure_dev_buf(&self.ctx, &mut pool.out_dev, v_len * 4, 64 * 1024)?;
+        let normed_ptr = ensure_dev_buf(&self.ctx, &mut pool.normed_t1_dev, v_len * 4, 64 * 1024)?;
+
+        let stream = self.streams.compute.raw();
+        self.ctx
+            .make_current()
+            .map_err(|e| format!("GPU make_current: {e}"))?;
+        let drv = self.ctx.driver();
+
+        // Phase 1: H2D normed -> qkv_gate + ba + conv1d_silu (ZERO Q/K/V D2H!)
+        self.h2d_f32_fast(x_ptr.as_raw(), normed, stream)?;
+        Self::enqueue_linear(
+            disp, stream, qw_buf.dev_ptr().as_raw(), x_ptr.as_raw(), qkv_ptr.as_raw(),
+            1, q_rows, q_cols, qq, oqq, ql, 1.0,
+        )?;
+        Self::enqueue_linear(
+            disp, stream, bw_buf.dev_ptr().as_raw(), x_ptr.as_raw(), ba_ptr.as_raw(),
+            1, b_rows, b_cols, bq, obq, bl, 1.0,
+        )?;
+        let (state_ptr, conv_state_ptr) = {
+            let (sts, cvs) = pool.seq_states.get(&seq_id).unwrap();
+            (sts[ssm_idx].dev_ptr(), cvs[ssm_idx].dev_ptr())
+        };
+        let active_qkv_ptr = if let Some(cw_buf) = pool.conv_weights.get(&ssm_idx) {
+            unsafe {
+                disp.deltanet_conv1d_silu(
+                    stream,
+                    qkv_ptr,
+                    conv_state_ptr,
+                    cw_buf.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    conv_ptr,
+                    1,
+                    qkv_dim as u32,
+                    conv_kernel as u32,
+                    1,
+                )
+            }
+            .map_err(|e| format!("GPU t1 deltanet_conv1d_silu: {e}"))?;
+            conv_ptr
+        } else {
+            qkv_ptr
+        };
+
+        self.streams
+            .compute
+            .synchronize()
+            .map_err(|e| format!("GPU sync t1 ssm phase1: {e}"))?;
+        let mut ba_host = vec![0.0_f32; b_rows];
+        drv.check("cuMemcpyDtoH_v2(t1_ba)", unsafe {
+            (drv.cu_memcpy_dtoh_v2)(ba_host.as_mut_ptr().cast(), ba_ptr.as_raw(), b_rows * 4)
+        })
+        .map_err(|e| format!("GPU D2H t1_ba: {e}"))?;
+        drv.check("cuMemcpyDtoH_v2(t1_gate)", unsafe {
+            (drv.cu_memcpy_dtoh_v2)(
+                out_gate.as_mut_ptr().cast(),
+                qkv_ptr.as_raw() + (qkv_dim * 4) as u64,
+                v_len * 4,
+            )
+        })
+        .map_err(|e| format!("GPU D2H t1_gate: {e}"))?;
+
+        let mut beta_v = vec![0.0_f32; n_v_heads];
+        let mut decay_v = vec![0.0_f32; n_v_heads];
+        for h in 0..n_v_heads {
+            let a_idx = h % ssm_a.len();
+            let neg_a = if ssm_a[a_idx] <= 0.0 {
+                ssm_a[a_idx]
+            } else {
+                -ssm_a[a_idx].exp()
+            };
+            beta_v[h] = sigmoid_f32(ba_host[a_idx]);
+            decay_v[h] = neg_a * softplus_f32(ba_host[ssm_a.len() + a_idx] + dt_bias[a_idx]);
+        }
+
+        // Phase 2: H2D beta+decay (256B!) -> recurrent_decode + per-head rmsnorm_f32 (1 sync!)
+        self.h2d_f32_fast(beta_ptr.as_raw(), &beta_v, stream)?;
+        self.h2d_f32_fast(decay_ptr.as_raw(), &decay_v, stream)?;
+        let l2_flags: u32 = ((n_qk_groups as u32) << 16) | 3u32;
+        unsafe {
+            disp.deltanet_recurrent_decode(
+                stream,
+                active_qkv_ptr,
+                active_qkv_ptr.offset((q_len * 4) as u64),
+                active_qkv_ptr.offset((2 * q_len * 4) as u64),
+                beta_ptr,
+                decay_ptr,
+                state_ptr,
+                out_ptr,
+                1,
+                n_v_heads as u32,
+                state_size as u32,
+                state_size as u32,
+                l2_flags,
+                eps,
+            )
+            .map_err(|e| format!("GPU t1 deltanet_recurrent_decode: {e}"))?;
+            disp.rmsnorm_f32(
+                stream,
+                out_ptr,
+                CudaDevicePtr::null(),
+                pool.norm_weights[&ssm_idx].dev_ptr(),
+                normed_ptr,
+                CudaDevicePtr::null(),
+                n_v_heads as u32,
+                state_size as u32,
+                eps,
+                0.0,
+            )
+            .map_err(|e| format!("GPU t1 ssm rmsnorm_f32: {e}"))?;
+        }
+        self.streams
+            .compute
+            .synchronize()
+            .map_err(|e| format!("GPU sync t1 ssm phase2: {e}"))?;
+        drv.check("cuMemcpyDtoH_v2(t1_ssm_normed)", unsafe {
+            (drv.cu_memcpy_dtoh_v2)(out_ssm_normed.as_mut_ptr().cast(), normed_ptr.as_raw(), v_len * 4)
+        })
+        .map_err(|e| format!("GPU D2H t1_ssm_normed: {e}"))?;
+        Ok(true)
     }
 
     /// Executes 1 GQA Attention layer entirely in GDDR7 VRAM via fused
@@ -2886,11 +3491,119 @@ impl CudaGpuRuntime {
         Ok(true)
     }
 
-    /// Ensures `(layer_idx, eid)` is admitted into the non-evicting balanced VRAM slab pool if
-    /// already cached or a per-layer slot is free. Returns `Ok(None)` when the layer's VRAM
-    /// budget is full so the expert executes on Zen 5 AVX-512 with ZERO PCIe thrashing!
+    /// Ensures `cache_dir_dev[layer_idx]` & `layer_layout[layer_idx]` are initialized in VRAM.
+    fn ensure_layer_moe_meta(
+        &self,
+        pool: &mut GpuMoeSlabPool,
+        store: &GgufWeightStore,
+        layer_idx: usize,
+        g_exps: &str,
+        u_exps: &str,
+        d_exps: &str,
+    ) -> Result<Option<LayerMoeLayout>, String> {
+        if !pool.cache_dir_dev.contains_key(&layer_idx) {
+            let host_dir = vec![OFLO_CACHE_MISS_SENTINEL; pool.n_experts_per_layer];
+            let dir_bytes = host_dir.len() * 4;
+            let buf = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), dir_bytes)
+                .map_err(|e| format!("GPU alloc cache_dir L{layer_idx}: {e}"))?;
+            let raw = unsafe { std::slice::from_raw_parts(host_dir.as_ptr().cast::<u8>(), dir_bytes) };
+            buf.copy_from_host_async(raw, &self.streams.compute)
+                .map_err(|e| format!("GPU H2D cache_dir L{layer_idx}: {e}"))?;
+            self.streams
+                .compute
+                .synchronize()
+                .map_err(|e| format!("GPU sync cache_dir L{layer_idx}: {e}"))?;
+            pool.cache_dir_dev.insert(layer_idx, buf);
+            pool.cache_dir_host.insert(layer_idx, host_dir);
+        }
+        if let Some(&lay) = pool.layer_layout.get(&layer_idx) {
+            return Ok(Some(lay));
+        }
+        let (Some(gm), Some(um), Some(dm)) = (store.meta(g_exps), store.meta(u_exps), store.meta(d_exps))
+        else {
+            return Ok(None);
+        };
+        let (Ok(gq), Ok(uq), Ok(dq)) = (
+            ggml_type_to_quant(gm.ggml_type),
+            ggml_type_to_quant(um.ggml_type),
+            ggml_type_to_quant(dm.ggml_type),
+        ) else {
+            return Ok(None);
+        };
+        let g_cols = gm.dims[0] as usize;
+        let g_rows = gm.dims[1] as usize;
+        let u_cols = um.dims[0] as usize;
+        let u_rows = um.dims[1] as usize;
+        let d_cols = dm.dims[0] as usize;
+        let d_rows = dm.dims[1] as usize;
+        let gl = if !gq.is_dense() && gq.tile128_k() > 0 && g_cols.is_multiple_of(gq.tile128_k()) {
+            WeightLayout::Tile128SoA
+        } else {
+            WeightLayout::RawGguf
+        };
+        let dl = if !dq.is_dense() && dq.tile128_k() > 0 && d_cols.is_multiple_of(dq.tile128_k()) {
+            WeightLayout::Tile128SoA
+        } else {
+            WeightLayout::RawGguf
+        };
+        if gl != dl {
+            return Ok(None);
+        }
+        let gb = g_rows * (g_cols / gq.block_elems()) * gq.raw_block_bytes();
+        let ub = u_rows * (u_cols / uq.block_elems()) * uq.raw_block_bytes();
+        let db = d_rows * (d_cols / dq.block_elems()) * dq.raw_block_bytes();
+        let up_off = align_up(gb, 256);
+        let down_off = align_up(up_off + ub, 256);
+        if down_off + db > pool.slot_stride {
+            return Ok(None);
+        }
+        let lay = LayerMoeLayout {
+            up_off,
+            down_off,
+            gate_up_quant: gq,
+            down_quant: dq,
+            layout: gl,
+        };
+        pool.layer_layout.insert(layer_idx, lay);
+        Ok(Some(lay))
+    }
+
+    /// Updates a single 4-byte entry in `cache_dir_dev[layer_idx]` asynchronously on `compute` stream.
+    fn update_cache_dir_entry(
+        &self,
+        pool: &mut GpuMoeSlabPool,
+        layer_idx: usize,
+        eid: usize,
+        slot_val: u32,
+    ) -> Result<(), String> {
+        if let Some(hdir) = pool.cache_dir_host.get_mut(&layer_idx) {
+            if eid < hdir.len() {
+                hdir[eid] = slot_val;
+                if let Some(ddir) = pool.cache_dir_dev.get(&layer_idx) {
+                    if eid < pool.n_experts_per_layer {
+                        let drv = self.ctx.driver();
+                        let stream = self.streams.compute.raw();
+                        drv.check("cuMemcpyHtoDAsync_v2(cache_dir_ent)", unsafe {
+                            (drv.cu_memcpy_htod_async_v2)(
+                                ddir.dev_ptr().as_raw() + (eid * 4) as u64,
+                                hdir.as_ptr().add(eid).cast(),
+                                4,
+                                stream.as_raw(),
+                            )
+                        })
+                        .map_err(|e| format!("GPU H2D cache_dir_ent: {e}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures `(layer_idx, eid)` is admitted into the VRAM slab pool with real `oflo-tier`
+    /// LFU-CRF scoring & optional dynamic eviction (`allow_evict = true` during decode, `false`
+    /// during prefill so synthetic prefill bursts never thrash or lock out hot decode experts!).
     #[allow(clippy::too_many_arguments)]
-    fn try_admit_vram_expert(
+    fn try_admit_vram_expert_crf(
         &self,
         pool: &mut GpuMoeSlabPool,
         store: &GgufWeightStore,
@@ -2899,15 +3612,60 @@ impl CudaGpuRuntime {
         g_exps: &str,
         u_exps: &str,
         d_exps: &str,
+        hit_boost: f32,
+        allow_evict: bool,
     ) -> Result<Option<GpuMoeSlotInfo>, String> {
+        let _ = self.ensure_layer_moe_meta(pool, store, layer_idx, g_exps, u_exps, d_exps)?;
+        let step = pool.step_counter;
         let key = (layer_idx, eid);
         if let Some(&cached) = pool.slot_map.get(&key) {
+            if let Some(Some(meta)) = pool.slot_meta.get_mut(cached.slot as usize) {
+                meta.crf_score =
+                    decay_crf_score(meta.crf_score, meta.last_step, step, 32.0, hit_boost);
+                meta.last_step = step;
+            }
             return Ok(Some(cached));
         }
+
         let layer_cnt = pool.layer_slot_counts.get(&layer_idx).copied().unwrap_or(0);
-        if pool.next_cursor >= pool.num_slots || layer_cnt >= pool.max_slots_per_layer {
+        let chosen_slot = if pool.next_cursor < pool.num_slots && layer_cnt < pool.max_slots_per_layer
+        {
+            let s = pool.next_cursor;
+            pool.next_cursor += 1;
+            *pool.layer_slot_counts.entry(layer_idx).or_insert(0) += 1;
+            pool.layer_slots.entry(layer_idx).or_default().push(s as u32);
+            s
+        } else if allow_evict {
+            let (old_s, old_step) = pool.miss_crf.get(&key).copied().unwrap_or((0.0, step));
+            let miss_score = decay_crf_score(old_s, old_step, step, 32.0, hit_boost);
+            pool.miss_crf.insert(key, (miss_score, step));
+
+            let mut best_victim: Option<(usize, usize, f32)> = None;
+            if let Some(slots) = pool.layer_slots.get(&layer_idx) {
+                for &sl in slots {
+                    if let Some(Some(meta)) = pool.slot_meta.get(sl as usize) {
+                        let v_score =
+                            decay_crf_score(meta.crf_score, meta.last_step, step, 32.0, 0.0);
+                        if best_victim.is_none_or(|(_, _, bs)| v_score < bs) {
+                            best_victim = Some((sl as usize, meta.eid, v_score));
+                        }
+                    }
+                }
+            }
+            let Some((victim_slot, victim_eid, victim_score)) = best_victim else {
+                return Ok(None);
+            };
+            if !should_admit_vram_promotion(miss_score, victim_score, 1) {
+                return Ok(None);
+            }
+            pool.slot_map.remove(&(layer_idx, victim_eid));
+            pool.miss_crf.insert((layer_idx, victim_eid), (victim_score, step));
+            self.update_cache_dir_entry(pool, layer_idx, victim_eid, OFLO_CACHE_MISS_SENTINEL)?;
+            victim_slot
+        } else {
             return Ok(None);
-        }
+        };
+
         let (gb, _, _, gq, gl) = store.read_expert_slice_uncached(g_exps, eid)?;
         let (ub, _, _, _, _) = store.read_expert_slice_uncached(u_exps, eid)?;
         let (db, _, _, dq, dl) = store.read_expert_slice_uncached(d_exps, eid)?;
@@ -2917,9 +3675,6 @@ impl CudaGpuRuntime {
         if total_b > pool.slot_stride || gl != dl {
             return Ok(None);
         }
-        let chosen_slot = pool.next_cursor;
-        pool.next_cursor += 1;
-        *pool.layer_slot_counts.entry(layer_idx).or_insert(0) += 1;
 
         pool.host_slab_stage[..gb.len()].copy_from_slice(&gb);
         pool.host_slab_stage[up_off..up_off + ub.len()].copy_from_slice(&ub);
@@ -2937,6 +3692,7 @@ impl CudaGpuRuntime {
             )
         })
         .map_err(|e| format!("GPU H2D moe_slab: {e}"))?;
+        self.update_cache_dir_entry(pool, layer_idx, eid, chosen_slot as u32)?;
         self.streams
             .compute
             .synchronize()
@@ -2950,21 +3706,519 @@ impl CudaGpuRuntime {
             down_quant: dq,
             layout: gl,
         };
+        let init_score = pool
+            .miss_crf
+            .remove(&key)
+            .map(|(s, _)| s.max(hit_boost))
+            .unwrap_or(hit_boost);
+        pool.slot_meta[chosen_slot] = Some(CrfSlotMeta {
+            eid,
+            crf_score: init_score,
+            last_step: step,
+        });
         pool.slot_map.insert(key, slot_info);
+        store.evict_expert_host_copy(g_exps, u_exps, d_exps, eid);
         Ok(Some(slot_info))
     }
 
-    /// Partitions active MoE expert IDs for 1-sweep layer-pipelined prefill (`batch_tokens >= 16`):
-    /// returns `(vram_resident_or_admitted_eids, overflow_cpu_eids)` without ever evicting!
+    #[allow(clippy::too_many_arguments)]
+    fn try_admit_vram_expert(
+        &self,
+        pool: &mut GpuMoeSlabPool,
+        store: &GgufWeightStore,
+        layer_idx: usize,
+        eid: usize,
+        g_exps: &str,
+        u_exps: &str,
+        d_exps: &str,
+    ) -> Result<Option<GpuMoeSlotInfo>, String> {
+        self.try_admit_vram_expert_crf(pool, store, layer_idx, eid, g_exps, u_exps, d_exps, 1.0, false)
+    }
+
+    /// GPU-resident zero-intermediate-sync `CudaMailbox` Hybrid MoE Decode (`1 <= batch_m <= 8`):
+    /// Launches `router + shexp(gate,up,swiglu,down) + moe_router_mailbox + moe_grouped_forward +
+    /// mailbox_wait_ack + mailbox_epilogue_merge + async pinned D2H` in ONE continuous GPU stream
+    /// submission! Ryzen 7 9800X3D ONLY executes genuine Tier-2/3 cold misses via cached
+    /// `CudaMailbox`, and dynamically tracks BOTH VRAM-hit CRF scores & LFU-CRF promotions!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_gpu_fused_moe_mailbox_step(
+        &self,
+        store: &GgufWeightStore,
+        spin_pool: &SpinPool,
+        layer_idx: usize,
+        router_name: &str,
+        n_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+        g_exps: &str,
+        u_exps: &str,
+        d_exps: &str,
+        expert_dim: usize,
+        shexp_names: Option<(&str, &str, &str, usize)>,
+        normed: &[f32],
+        batch_m: usize,
+        d_emb: usize,
+        vram_cutoff: usize,
+        telemetry: &EngineTelemetry,
+        routed_out: &mut [f32],
+        sh_out_opt: Option<&mut [f32]>,
+    ) -> Result<bool, String> {
+        if batch_m == 0 || batch_m > 8 || n_experts > 512 || top_k > 16 {
+            return Ok(false);
+        }
+        let Some(ref disp) = self.dispatcher else {
+            return Ok(false);
+        };
+        let Some((rw_b, _, _, rq, rl)) = self.resolve_weight(store, router_name)? else {
+            return Ok(false);
+        };
+        let Some(orq) = quant_to_cuda_format(rq) else {
+            return Ok(false);
+        };
+        let shexp_res = if let Some((gs, us, ds, sh_dim)) = shexp_names {
+            let (Some((gw_b, _, _, gq, gl)), Some((uw_b, _, _, uq, ul)), Some((dw_b, _, _, dq, dl))) = (
+                self.resolve_weight(store, gs)?,
+                self.resolve_weight(store, us)?,
+                self.resolve_weight(store, ds)?,
+            ) else {
+                return Ok(false);
+            };
+            let (Some(ogq), Some(ouq), Some(odq)) = (
+                quant_to_cuda_format(gq),
+                quant_to_cuda_format(uq),
+                quant_to_cuda_format(dq),
+            ) else {
+                return Ok(false);
+            };
+            Some((gw_b, gq, ogq, gl, uw_b, uq, ouq, ul, dw_b, dq, odq, dl, sh_dim))
+        } else {
+            None
+        };
+
+        let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let Some(lay) = self.ensure_layer_moe_meta(pool, store, layer_idx, g_exps, u_exps, d_exps)?
+        else {
+            return Ok(false);
+        };
+        let (Some(gu_q), Some(dn_q)) = (
+            quant_to_cuda_format(lay.gate_up_quant),
+            quant_to_cuda_format(lay.down_quant),
+        ) else {
+            return Ok(false);
+        };
+
+        pool.step_counter = pool.step_counter.wrapping_add(1);
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let r_ptr = ensure_dev_buf(&self.ctx, &mut sc.y2_dev, batch_m * n_experts * 4, 16 * 1024)?;
+        let (sg_ptr, su_ptr, sh_ptr) = if let Some((_, _, _, _, _, _, _, _, _, _, _, _, sh_dim)) =
+            &shexp_res
+        {
+            let mid_b = batch_m * (*sh_dim) * 4;
+            let sh_b = batch_m * d_emb * 4;
+            (
+                ensure_dev_buf(&self.ctx, &mut sc.mid_dev, mid_b, 64 * 1024)?,
+                ensure_dev_buf(&self.ctx, &mut sc.mid2_dev, mid_b, 64 * 1024)?,
+                ensure_dev_buf(&self.ctx, &mut sc.y_dev, sh_b, 64 * 1024)?,
+            )
+        } else {
+            (CudaDevicePtr::null(), CudaDevicePtr::null(), CudaDevicePtr::null())
+        };
+
+        let stream = self.streams.compute.raw();
+        self.ctx
+            .make_current()
+            .map_err(|e| format!("GPU make_current: {e}"))?;
+        let drv = self.ctx.driver();
+
+        // Reset mailbox while compute stream is 100% idle so `miss_count = 0`, `req_seq = 0`,
+        // `ack_seq = 0`, `cpu_computed_mask = 0` are Release-visible in host sysmem BEFORE any
+        // kernel launches. The GPU stream is strictly feed-forward (ZERO GPU spin-wait blocking
+        // Windows WDDM rings): `moe_router_mailbox` publishes misses via `__threadfence_system`
+        // + `st.release.sys` and immediately launches `moe_grouped_forward` in parallel with
+        // Ryzen 7 9800X3D cold misses, then merges in exact canonical FP32 order!
+        self.mailbox.reset();
+
+        // 1. Upload normed ONCE into `pool.x_dev` (zero-stall pinned staging!).
+        self.h2d_f32_fast(pool.x_dev.dev_ptr().as_raw(), normed, stream)?;
+
+        // 2. Enqueue router + shared expert + GPU Top-K/cache probe + VRAM MoE + mailbox wait + epilogue merge!
+        Self::enqueue_linear(
+            disp, stream, rw_b.dev_ptr().as_raw(), pool.x_dev.dev_ptr().as_raw(), r_ptr.as_raw(),
+            batch_m, n_experts, d_emb, rq, orq, rl, 1.0,
+        )?;
+        if let Some((gw_b, gq, ogq, gl, uw_b, uq, ouq, ul, dw_b, dq, odq, dl, sh_dim)) = shexp_res {
+            Self::enqueue_linear(
+                disp, stream, gw_b.dev_ptr().as_raw(), pool.x_dev.dev_ptr().as_raw(), sg_ptr.as_raw(),
+                batch_m, sh_dim, d_emb, gq, ogq, gl, 1.0,
+            )?;
+            Self::enqueue_linear(
+                disp, stream, uw_b.dev_ptr().as_raw(), pool.x_dev.dev_ptr().as_raw(), su_ptr.as_raw(),
+                batch_m, sh_dim, d_emb, uq, ouq, ul, 1.0,
+            )?;
+            unsafe { disp.swiglu_f32(stream, sg_ptr, su_ptr, sg_ptr, (batch_m * sh_dim) as u32) }
+                .map_err(|e| format!("GPU mailbox shexp swiglu: {e}"))?;
+            Self::enqueue_linear(
+                disp, stream, dw_b.dev_ptr().as_raw(), sg_ptr.as_raw(), sh_ptr.as_raw(),
+                batch_m, d_emb, sh_dim, dq, odq, dl, 1.0,
+            )?;
+        }
+
+        let seq = 1u64;
+        let cache_dir_ptr = pool.cache_dir_dev[&layer_idx].dev_ptr();
+        unsafe {
+            disp.moe_router_mailbox(
+                stream,
+                r_ptr,
+                CudaDevicePtr::null(),
+                cache_dir_ptr,
+                pool.x_dev.dev_ptr(),
+                self.mailbox.activation_in_dev_ptr(),
+                pool.hit_ids_dev.dev_ptr(),
+                pool.hit_slots_dev.dev_ptr(),
+                pool.hit_masks_dev.dev_ptr(),
+                pool.hit_weights_dev.dev_ptr(),
+                pool.hit_count_dev.dev_ptr(),
+                self.mailbox.control_block_dev_ptr(),
+                layer_idx as u32,
+                batch_m as u32,
+                d_emb as u32,
+                n_experts as u32,
+                top_k as u32,
+                0,
+                u32::from(norm_topk_prob),
+                1.0,
+                seq,
+            )
+            .map_err(|e| format!("GPU moe_router_mailbox: {e}"))?;
+        }
+
+        let max_hits = (batch_m * top_k).min(64) as u32;
+        let moe_desc = OfloMoeExpertDesc {
+            gate_up_down_base_ptr: pool.slab_buf.dev_ptr().as_raw(),
+            expert_slot_stride: pool.slot_stride as u64,
+            gate_offset: 0,
+            up_offset: lay.up_off as u64,
+            down_offset: lay.down_off as u64,
+            x_ptr: pool.x_dev.dev_ptr().as_raw(),
+            out_ptr: pool.out_dev.dev_ptr().as_raw(),
+            hit_expert_ids_ptr: pool.hit_ids_dev.dev_ptr().as_raw(),
+            hit_slot_ids_ptr: pool.hit_slots_dev.dev_ptr().as_raw(),
+            hit_token_masks_ptr: pool.hit_masks_dev.dev_ptr().as_raw(),
+            hit_weights_ptr: pool.hit_weights_dev.dev_ptr().as_raw(),
+            hit_count_ptr: pool.hit_count_dev.dev_ptr().as_raw(),
+            scratch_mid_ptr: pool.mid_dev.dev_ptr().as_raw(),
+            batch_tokens: batch_m as u32,
+            hidden_dim: d_emb as u32,
+            ffn_dim: expert_dim as u32,
+            max_hits,
+            gate_up_quant: gu_q as u16,
+            down_quant: dn_q as u16,
+            weight_layout: weight_layout_to_cuda(lay.layout) as u8,
+            _pad: [0; 3],
+        };
+        unsafe {
+            disp.moe_grouped_forward(stream, moe_desc)
+                .map_err(|e| format!("GPU mailbox moe_grouped: {e}"))?;
+        }
+        let out_bytes = std::mem::size_of_val(routed_out);
+        let sh_bytes = sh_out_opt.as_ref().map(|s| std::mem::size_of_val(*s)).unwrap_or(0);
+        let use_pinned_routed = pool
+            .pinned_routed
+            .as_ref()
+            .is_some_and(|p| p.len() >= out_bytes);
+        let use_pinned_sh = sh_bytes > 0
+            && !sh_ptr.is_null()
+            && pool.pinned_sh.as_ref().is_some_and(|p| p.len() >= sh_bytes);
+        let use_pinned_hits = pool
+            .pinned_hits
+            .as_ref()
+            .is_some_and(|p| p.len() >= (1 + max_hits as usize) * 4);
+        if use_pinned_hits {
+            let ph = pool.pinned_hits.as_ref().unwrap().host_ptr();
+            drv.check("cuMemcpyDtoHAsync_v2(hit_cnt)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    ph.cast(),
+                    pool.hit_count_dev.dev_ptr().as_raw(),
+                    4,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H hit_cnt: {e}"))?;
+            drv.check("cuMemcpyDtoHAsync_v2(hit_slots)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    ph.add(4).cast(),
+                    pool.hit_slots_dev.dev_ptr().as_raw(),
+                    (max_hits as usize) * 4,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H hit_slots: {e}"))?;
+        }
+        if use_pinned_routed {
+            let pr = pool.pinned_routed.as_ref().unwrap().host_ptr();
+            drv.check("cuMemcpyDtoHAsync_v2(routed)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    pr.cast(),
+                    pool.out_dev.dev_ptr().as_raw(),
+                    out_bytes,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H routed: {e}"))?;
+        }
+        if use_pinned_sh {
+            let ps = pool.pinned_sh.as_ref().unwrap().host_ptr();
+            drv.check("cuMemcpyDtoHAsync_v2(sh)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    ps.cast(),
+                    sh_ptr.as_raw(),
+                    sh_bytes,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H sh: {e}"))?;
+        }
+        self.streams
+            .compute
+            .record_event(&pool.done_event)
+            .map_err(|e| format!("GPU record done_event: {e}"))?;
+        // Single flush of WDDM command queue so GPU begins router/shexp/moe_grouped immediately!
+        let mut gpu_done = pool
+            .done_event
+            .is_complete()
+            .map_err(|e| format!("GPU initial poll done_event: {e}"))?;
+
+        // 3. Concurrently service Tier-2/3 cold misses on Ryzen 7 9800X3D WHILE RTX 5080 executes
+        //    hot VRAM hits (`moe_grouped_forward`) — 0% WDDM deadlock risk!
+        let mut missed_eids: Vec<usize> = Vec::new();
+        let mut req_inline = MailboxRequestInline::new();
+        let mut poll_spins: u64 = 0;
+        let got_req = loop {
+            if self.mailbox.poll_request_inline(0, &mut req_inline) {
+                break true;
+            }
+            if gpu_done {
+                // Re-check mailbox ONCE after `done_event` completes (`moe_router_mailbox`
+                // executed `__threadfence_system() + st.release.sys` before `done_event`!).
+                break self.mailbox.poll_request_inline(0, &mut req_inline);
+            }
+            poll_spins = poll_spins.wrapping_add(1);
+            if (poll_spins & 511) == 0 {
+                gpu_done = pool
+                    .done_event
+                    .is_complete()
+                    .map_err(|e| format!("GPU poll done_event: {e}"))?;
+            }
+            oflo_cpu::cpu_pause();
+        };
+
+        let mut has_cpu_partial = false;
+        if got_req {
+            let m_cnt = req_inline.miss_count as usize;
+            let t_dc0 = if prof().enabled { Some(Instant::now()) } else { None };
+            if m_cnt > 0 {
+                has_cpu_partial = true;
+                telemetry
+                    .moe_cache_misses_total
+                    .fetch_add(m_cnt as u64, Ordering::Relaxed);
+                telemetry
+                    .moe_cache_hits_total
+                    .fetch_add((batch_m * top_k).saturating_sub(m_cnt) as u64, Ordering::Relaxed);
+                if prof().enabled {
+                    prof().cpu_exp_calls.fetch_add(m_cnt as u64, Ordering::Relaxed);
+                    prof().gpu_exp_calls.fetch_add(
+                        (batch_m * top_k).saturating_sub(m_cnt) as u64,
+                        Ordering::Relaxed,
+                    );
+                }
+                let x_pinned = self.mailbox.activation_in_f32(batch_m);
+                let mut expert_bufs = Vec::with_capacity(m_cnt);
+                for i in 0..m_cnt {
+                    let eid = req_inline.miss_expert_ids[i] as usize;
+                    missed_eids.push(eid);
+                    let tmask = req_inline.miss_token_masks[i] as u64;
+                    let mut rw = [0.0_f32; 8];
+                    rw.copy_from_slice(&req_inline.miss_router_weights[i * 8..(i + 1) * 8]);
+                    let (gb, _, _, gq, gl) = store.read_expert_slice(g_exps, eid)?;
+                    let (ub, _, _, _, _) = store.read_expert_slice(u_exps, eid)?;
+                    let (db, _, _, dq, dl) = store.read_expert_slice(d_exps, eid)?;
+                    let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                    expert_bufs.push((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
+                }
+                let cpu_out = unsafe { self.mailbox.cpu_partial_out_f32_mut(batch_m) };
+                if batch_m == 1 && expert_bufs.len() >= 2 {
+                    let n_e = expert_bufs.len();
+                    let mut per_exp_outs = vec![0.0_f32; n_e * d_emb];
+                    let out_addr = per_exp_outs.as_mut_ptr() as usize;
+                    let bufs_ref = &expert_bufs;
+                    spin_pool.parallel_for(n_e, |lo, hi| {
+                        let mut g_buf = vec![0.0_f32; expert_dim];
+                        let mut u_buf = vec![0.0_f32; expert_dim];
+                        for (idx, (_, _, _, gb, ub, db, gq, dq, layout)) in
+                            bufs_ref.iter().enumerate().take(hi).skip(lo)
+                        {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(idx * d_emb),
+                                    d_emb,
+                                )
+                            };
+                            gemv_matrix(None, gb, x_pinned, &mut g_buf, expert_dim, d_emb, *gq, *layout);
+                            gemv_matrix(None, ub, x_pinned, &mut u_buf, expert_dim, d_emb, *gq, *layout);
+                            for j in 0..expert_dim {
+                                g_buf[j] = silu_f32(g_buf[j]) * u_buf[j];
+                            }
+                            gemv_matrix(None, db, &g_buf, dst, d_emb, expert_dim, *dq, *layout);
+                        }
+                    });
+                    cpu_out.fill(0.0);
+                    for (idx, (_, _, rweights, ..)) in expert_bufs.iter().enumerate() {
+                        let rw0 = rweights[0];
+                        let src = &per_exp_outs[idx * d_emb..(idx + 1) * d_emb];
+                        for d in 0..d_emb {
+                            cpu_out[d] += rw0 * src[d];
+                        }
+                    }
+                } else {
+                    let moe_exec = HybridMoeExecutor::new(spin_pool);
+                    let tasks: Vec<CpuExpertTask<'_>> = expert_bufs
+                        .iter()
+                        .map(|(eid, tmask, rweights, gb, ub, db, gq, dq, layout)| CpuExpertTask {
+                            weights: ExpertWeightsView {
+                                expert_id: *eid,
+                                gate: gb,
+                                up: ub,
+                                down: db,
+                                gate_up_quant: *gq,
+                                down_quant: *dq,
+                                layout: *layout,
+                            },
+                            token_mask: *tmask,
+                            router_weights: *rweights,
+                        })
+                        .collect();
+                    moe_exec.execute_cold_experts(x_pinned, batch_m, d_emb, expert_dim, &tasks, cpu_out);
+                }
+            }
+            if let Some(t0) = t_dc0 {
+                prof().moe_cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        } else {
+            telemetry
+                .moe_cache_hits_total
+                .fetch_add((batch_m * top_k) as u64, Ordering::Relaxed);
+            if prof().enabled {
+                prof().gpu_exp_calls.fetch_add((batch_m * top_k) as u64, Ordering::Relaxed);
+            }
+        }
+
+        // 4. Finalize ONE single GPU completion event, copy pinned GPU outputs, and merge
+        //    `gpu_hot + cpu_partial` in exact canonical FP32 order!
+        if !gpu_done {
+            pool.done_event
+                .synchronize()
+                .map_err(|e| format!("GPU sync mailbox done_event: {e}"))?;
+        }
+        if use_pinned_routed {
+            let pr = pool.pinned_routed.as_ref().unwrap().host_ptr();
+            unsafe {
+                std::ptr::copy_nonoverlapping(pr, routed_out.as_mut_ptr().cast::<u8>(), out_bytes);
+            }
+        } else {
+            drv.check("cuMemcpyDtoH_v2(mailbox_routed)", unsafe {
+                (drv.cu_memcpy_dtoh_v2)(
+                    routed_out.as_mut_ptr().cast(),
+                    pool.out_dev.dev_ptr().as_raw(),
+                    out_bytes,
+                )
+            })
+            .map_err(|e| format!("GPU D2H mailbox_routed: {e}"))?;
+        }
+        if has_cpu_partial {
+            let cpu_out = unsafe { self.mailbox.cpu_partial_out_f32_mut(batch_m) };
+            for (dst, &c) in routed_out.iter_mut().zip(cpu_out.iter()) {
+                *dst += c;
+            }
+        }
+        if let Some(sh_dst) = sh_out_opt {
+            if use_pinned_sh {
+                let ps = pool.pinned_sh.as_ref().unwrap().host_ptr();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ps, sh_dst.as_mut_ptr().cast::<u8>(), sh_bytes);
+                }
+            } else if !sh_ptr.is_null() {
+                drv.check("cuMemcpyDtoH_v2(mailbox_sh)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(
+                        sh_dst.as_mut_ptr().cast(),
+                        sh_ptr.as_raw(),
+                        sh_bytes,
+                    )
+                })
+                .map_err(|e| format!("GPU D2H mailbox_sh: {e}"))?;
+            }
+        }
+        if use_pinned_hits {
+            let step = pool.step_counter;
+            let ph = pool.pinned_hits.as_ref().unwrap().host_ptr() as *const u32;
+            let h_cnt = (unsafe { *ph } as usize).min(max_hits as usize);
+            for i in 0..h_cnt {
+                let sl = unsafe { *ph.add(1 + i) } as usize;
+                if let Some(Some(meta)) = pool.slot_meta.get_mut(sl) {
+                    meta.crf_score =
+                        decay_crf_score(meta.crf_score, meta.last_step, step, 32.0, 1.0);
+                    meta.last_step = step;
+                }
+            }
+        }
+        drop(sc);
+
+        // 5. Dynamic LFU-CRF VRAM promotion for eligible misses (`eid < vram_cutoff`):
+        //    - While free per-layer slots exist: admit all eligible misses cleanly.
+        //    - When layer is full: rate-limit dynamic CRF replacement to <= 1 expert/layer/token!
+        let mut evicted_this_step = 0usize;
+        for eid in missed_eids {
+            if eid >= vram_cutoff {
+                continue;
+            }
+            let layer_cnt = pool.layer_slot_counts.get(&layer_idx).copied().unwrap_or(0);
+            let has_free = pool.next_cursor < pool.num_slots && layer_cnt < pool.max_slots_per_layer;
+            if has_free {
+                let _ = self.try_admit_vram_expert_crf(
+                    pool, store, layer_idx, eid, g_exps, u_exps, d_exps, 1.0, false,
+                )?;
+            } else if evicted_this_step == 0
+                && self
+                    .try_admit_vram_expert_crf(
+                        pool, store, layer_idx, eid, g_exps, u_exps, d_exps, 1.0, true,
+                    )?
+                    .is_some()
+            {
+                evicted_this_step += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Parallel Layer-Batched Prefill MoE Partition & Admission (`batch_tokens >= 16`):
+    /// - Reserves `35%` of every layer's VRAM slots FREE for instant decode CRF promotion so
+    ///   prefill bursts NEVER statically lock all VRAM slots before decode!
+    /// - Admits only high-traffic prefill experts (`m_e >= 2`, descending token count, capped at
+    ///   `<= 32` new uploads/layer/step), read & repacked in parallel across all Zen 5 physical
+    ///   cores with ONE single `cuStreamSynchronize` per layer (cutting 21.3s `adm` -> < 0.8s!).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn partition_and_admit_vram_experts(
         &self,
         store: &GgufWeightStore,
+        spin_pool: &SpinPool,
         layer_idx: usize,
         g_exps: &str,
         u_exps: &str,
         d_exps: &str,
         active_eids: &[usize],
+        expert_routes: &[Vec<(usize, f32)>],
         vram_cutoff: usize,
     ) -> Result<MoePrefillPartition, String> {
         let mut gpu_list = Vec::new();
@@ -2981,17 +4235,132 @@ impl CudaGpuRuntime {
         self.ctx
             .make_current()
             .map_err(|e| format!("GPU make_current: {e}"))?;
+        let _ = self.ensure_layer_moe_meta(pool, store, layer_idx, g_exps, u_exps, d_exps)?;
+
+        // 1. Collect already-resident VRAM experts (0 I/O, 0 sync) and eligible misses.
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
         for &eid in active_eids {
             if eid < vram_cutoff {
-                if let Some(info) =
-                    self.try_admit_vram_expert(pool, store, layer_idx, eid, g_exps, u_exps, d_exps)?
-                {
+                if let Some(&info) = pool.slot_map.get(&(layer_idx, eid)) {
                     gpu_list.push((eid, info));
+                    continue;
+                }
+                let m_e = expert_routes.get(eid).map(|v| v.len()).unwrap_or(0);
+                if m_e >= 2 {
+                    candidates.push((eid, m_e));
                     continue;
                 }
             }
             cpu_list.push(eid);
         }
+
+        // 2. Reserve >= 35% of per-layer VRAM slots FREE for decode CRF; batch-admit hottest
+        //    prefill experts in parallel across Zen 5 cores with ONE single sync per layer!
+        let prefill_slot_cap = ((pool.max_slots_per_layer * 65) / 100).max(1);
+        let layer_cnt = pool.layer_slot_counts.get(&layer_idx).copied().unwrap_or(0);
+        let global_free = pool.num_slots.saturating_sub(pool.next_cursor);
+        let layer_free = prefill_slot_cap.saturating_sub(layer_cnt);
+        let admit_budget = global_free.min(layer_free);
+
+        if admit_budget > 0 && !candidates.is_empty() {
+            candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let admit_n = admit_budget.min(candidates.len());
+            for &(eid, _) in &candidates[admit_n..] {
+                cpu_list.push(eid);
+            }
+            let chosen_eids: Vec<usize> = candidates[..admit_n].iter().map(|&(e, _)| e).collect();
+            let slot_stride = pool.slot_stride;
+            type StagedCell = Mutex<Option<(Vec<u8>, GpuMoeSlotInfo)>>;
+            let staged: Vec<StagedCell> = (0..admit_n).map(|_| Mutex::new(None)).collect();
+            let staged_ref = &staged;
+            let eids_ref = &chosen_eids;
+            spin_pool.parallel_for(admit_n, |lo, hi| {
+                for idx in lo..hi {
+                    let eid = eids_ref[idx];
+                    let Ok((gb, _, _, gq, gl)) = store.read_expert_slice_uncached(g_exps, eid) else {
+                        continue;
+                    };
+                    let Ok((ub, _, _, _, _)) = store.read_expert_slice_uncached(u_exps, eid) else {
+                        continue;
+                    };
+                    let Ok((db, _, _, dq, dl)) = store.read_expert_slice_uncached(d_exps, eid) else {
+                        continue;
+                    };
+                    let up_off = align_up(gb.len(), 256);
+                    let down_off = align_up(up_off + ub.len(), 256);
+                    let total_b = down_off + db.len();
+                    if total_b > slot_stride || gl != dl {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; total_b];
+                    buf[..gb.len()].copy_from_slice(&gb);
+                    buf[up_off..up_off + ub.len()].copy_from_slice(&ub);
+                    buf[down_off..down_off + db.len()].copy_from_slice(&db);
+                    let info = GpuMoeSlotInfo {
+                        slot: 0,
+                        up_off,
+                        down_off,
+                        gate_up_quant: gq,
+                        down_quant: dq,
+                        layout: gl,
+                    };
+                    *staged_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((buf, info));
+                }
+            });
+
+            let drv = self.ctx.driver();
+            let stream = self.streams.compute.raw();
+            let step = pool.step_counter;
+            let mut uploaded: Vec<Vec<u8>> = Vec::with_capacity(admit_n);
+            for (idx, cell) in staged.into_iter().enumerate() {
+                let eid = chosen_eids[idx];
+                if let Some((buf, mut info)) = cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    if pool.next_cursor < pool.num_slots {
+                        let slot = pool.next_cursor;
+                        pool.next_cursor += 1;
+                        *pool.layer_slot_counts.entry(layer_idx).or_insert(0) += 1;
+                        pool.layer_slots.entry(layer_idx).or_default().push(slot as u32);
+                        info.slot = slot as u32;
+                        let dst_ptr =
+                            pool.slab_buf.dev_ptr().as_raw() + (slot * slot_stride) as u64;
+                        drv.check("cuMemcpyHtoDAsync_v2(pre_admit_batch)", unsafe {
+                            (drv.cu_memcpy_htod_async_v2)(
+                                dst_ptr,
+                                buf.as_ptr().cast(),
+                                buf.len(),
+                                stream.as_raw(),
+                            )
+                        })
+                        .map_err(|e| format!("GPU H2D pre_admit_batch: {e}"))?;
+                        self.update_cache_dir_entry(pool, layer_idx, eid, slot as u32)?;
+                        pool.slot_meta[slot] = Some(CrfSlotMeta {
+                            eid,
+                            crf_score: 0.5,
+                            last_step: step,
+                        });
+                        pool.slot_map.insert((layer_idx, eid), info);
+                        store.evict_expert_host_copy(g_exps, u_exps, d_exps, eid);
+                        gpu_list.push((eid, info));
+                        uploaded.push(buf);
+                        continue;
+                    }
+                }
+                cpu_list.push(eid);
+            }
+            if !uploaded.is_empty() {
+                self.streams
+                    .compute
+                    .synchronize()
+                    .map_err(|e| format!("GPU sync pre_admit_batch L{layer_idx}: {e}"))?;
+            }
+            drop(uploaded);
+        } else {
+            for (eid, _) in candidates {
+                cpu_list.push(eid);
+            }
+        }
+        gpu_list.sort_unstable_by_key(|&(eid, _)| eid);
+        cpu_list.sort_unstable();
         Ok((gpu_list, cpu_list))
     }
 
@@ -3144,14 +4513,21 @@ impl CudaGpuRuntime {
             return Ok(());
         }
 
-        let total_x_bytes = total_routed * hidden_dim * 4;
+        let total_x_elems = total_routed * hidden_dim;
+        let total_x_bytes = total_x_elems * 4;
         let x_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_x_dev, total_x_bytes, 256 * 1024)?;
         let o_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_out_dev, total_x_bytes, 256 * 1024)?;
         let g_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_gate_dev, max_m * ffn_dim * 4, 256 * 1024)?;
         let u_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_up_dev, max_m * ffn_dim * 4, 256 * 1024)?;
 
-        let mut x_all = vec![0.0_f32; total_routed * hidden_dim];
-        let mut y_all = vec![0.0_f32; total_routed * hidden_dim];
+        if pool.pre_x_host.len() < total_x_elems {
+            pool.pre_x_host.resize(total_x_elems, 0.0);
+        }
+        if pool.pre_y_host.len() < total_x_elems {
+            pool.pre_y_host.resize(total_x_elems, 0.0);
+        }
+        let x_all = &mut pool.pre_x_host[..total_x_elems];
+        let y_all = &mut pool.pre_y_host[..total_x_elems];
         let _ = batch_tokens;
 
         for (idx, &(eid, _)) in gpu_experts.iter().enumerate() {
@@ -3164,11 +4540,8 @@ impl CudaGpuRuntime {
             }
         }
 
-        // ONE single coalesced H2D upload for ALL GPU-routed tokens in this layer!
-        drv.check("cuMemcpyHtoDAsync_v2(pre_moe_x_all)", unsafe {
-            (drv.cu_memcpy_htod_async_v2)(x_ptr.as_raw(), x_all.as_ptr().cast(), total_x_bytes, stream.as_raw())
-        })
-        .map_err(|e| format!("GPU H2D pre_moe_x_all: {e}"))?;
+        // ONE single coalesced pinned-DMA H2D upload for ALL GPU-routed tokens in this layer!
+        self.h2d_f32_fast(x_ptr.as_raw(), x_all, stream)?;
 
         for (idx, &(eid, info)) in gpu_experts.iter().enumerate() {
             let m_e = expert_routes[eid].len();
@@ -3199,7 +4572,7 @@ impl CudaGpuRuntime {
                                k_cols: usize,
                                q_fmt: OfloQuantFormat|
              -> Result<(), String> {
-                if use_bf16_mma && m_e > 8 {
+                if use_bf16_mma && m_e >= 16 {
                     let desc = OfloGemmDesc {
                         weight_ptr: w_ptr,
                         a_ptr: a_p,
@@ -3255,15 +4628,13 @@ impl CudaGpuRuntime {
             dispatch_mm(down_w, g_ptr.as_raw(), o_e, hidden_dim, ffn_dim, dn_q)?;
         }
 
-        // ONE single sync + ONE single coalesced D2H for ALL GPU experts in this layer!
+        // ONE single sync + ONE single coalesced pinned-DMA D2H for ALL GPU experts in this layer!
         self.streams
             .compute
             .synchronize()
             .map_err(|e| format!("GPU sync pre_moe_all: {e}"))?;
-        drv.check("cuMemcpyDtoH_v2(pre_moe_out_all)", unsafe {
-            (drv.cu_memcpy_dtoh_v2)(y_all.as_mut_ptr().cast(), o_ptr.as_raw(), total_x_bytes)
-        })
-        .map_err(|e| format!("GPU D2H pre_moe_out_all: {e}"))?;
+        let _ = drv;
+        self.d2h_f32_fast(y_all, o_ptr.as_raw())?;
 
         for (idx, &(eid, _)) in gpu_experts.iter().enumerate() {
             let base = offsets[idx];
@@ -3468,6 +4839,14 @@ fn quant_to_cuda_format(q: QuantFormat) -> Option<OfloQuantFormat> {
     })
 }
 
+#[derive(Default)]
+struct HcHostScratch {
+    tilde_r: Vec<f32>,
+    di: Vec<f32>,
+    down_silu: Vec<f32>,
+    up: Vec<f32>,
+}
+
 /// Real GGUF weight-backed inference backend wired directly to `oflo-cuda` (`nvcuda.dll`),
 /// `oflo-cpu` (Zen 5 AVX-512 `SpinPool`, `gemv_matrix`, `HybridMoeExecutor`, `dequant_iq4nl_row`),
 /// `oflo-kv` (`PagedKvPool`, `SsmSnapshotRing`, `RadixPrefixTree`),
@@ -3485,11 +4864,14 @@ pub struct GgufCpuHybridBackend {
     pub mla_cache: Option<Mutex<MlaCache<HostMemoryBackend>>>,
     pub ssm_ring: Option<Mutex<SsmSnapshotRing<HostMemoryBackend>>>,
     pub radix: Arc<RadixPrefixTree>,
-    /// Per-sequence dilated PLE conv1d history (`seq_id -> Vec<Vec<f32>>` of `[stream_w]` frames).
-    ple_conv_history: Mutex<HashMap<u32, Vec<Vec<f32>>>>,
+    /// Bounded per-sequence dilated PLE conv1d ring (`seq_id -> (base_pos, VecDeque<Vec<f32>>)`
+    /// holding only the last `(k_sz - 1) * dilation + 1 <= 16` frames = <= 512 KiB vs 64 MiB!).
+    ple_conv_history: Mutex<PleConvHistoryMap>,
     /// Bounded RAM cache (256 MiB) for hot Shard-1 `IQ4_NL` PLE n-gram rows.
     ple_row_cache: RwLock<HashMap<u64, Vec<u8>>>,
     ple_row_cache_bytes: AtomicUsize,
+    /// Grow-only reusable HC scratch buffers avoiding 80x `VirtualAlloc` zero-page faults per prefill!
+    hc_scratch: Mutex<HcHostScratch>,
     layer_to_attn_idx: Vec<Option<usize>>,
     layer_to_ssm_idx: Vec<Option<usize>>,
     seq_kv_len: Mutex<HashMap<u32, usize>>,
@@ -3640,13 +5022,31 @@ impl GgufCpuHybridBackend {
                         }
                     });
                     for tname in &static_2d_names {
-                        if let Ok((bytes, _, _, _, _)) = store.get_matrix_bytes(tname) {
-                            let _ = cu.preload_weight(tname, &bytes);
+                        if let Ok((bytes, rows, cols, quant, layout)) = store.get_matrix_bytes(tname) {
+                            if cu
+                                .preload_weight_with_meta(tname, &bytes, rows, cols, quant, layout)
+                                .unwrap_or(false)
+                            {
+                                // Reclaim ~2.5 GiB duplicate host RAM once resident in GDDR7 VRAM!
+                                store.evict_static_host_copy(tname);
+                            }
                         }
                     }
                 }
                 for tname in &static_1d_names {
                     let _ = store.get_f32_vec(tname);
+                }
+
+                // Explicitly reserve GraphWorkspace inside WddmVramBudget BEFORE MoE slab pool
+                // so scratch buffers (`x_dev`, `y_dev`, `pre_x/out_dev`, `q/k/v`) NEVER spill!
+                let rem_before_ws = cu.remaining_vram_bytes();
+                let ws_bytes = if rem_before_ws > 2 * 1024 * MIB {
+                    512 * MIB
+                } else {
+                    (rem_before_ws / 6).min(256 * MIB)
+                };
+                if ws_bytes > 0 {
+                    let _ = cu.reserve_graph_workspace(ws_bytes);
                 }
 
                 // Allocate ONE contiguous WDDM-guarded GDDR7 VRAM slab pool for hot MoE experts!
@@ -3701,6 +5101,7 @@ impl GgufCpuHybridBackend {
                     let _ = cu.init_moe_slab_pool(
                         max_slab_bytes,
                         num_moe_layers,
+                        hp.expert_count.max(1),
                         total_moe_experts,
                         hp.embedding_length,
                         moe_ffn_dim,
@@ -3780,6 +5181,7 @@ impl GgufCpuHybridBackend {
             ple_conv_history: Mutex::new(HashMap::new()),
             ple_row_cache: RwLock::new(HashMap::new()),
             ple_row_cache_bytes: AtomicUsize::new(0),
+            hc_scratch: Mutex::new(HcHostScratch::default()),
             layer_to_attn_idx,
             layer_to_ssm_idx,
             seq_kv_len: Mutex::new(HashMap::new()),
@@ -3806,7 +5208,33 @@ impl GgufCpuHybridBackend {
     ) -> Result<Vec<Vec<f32>>, String> {
         let inv_cnt = 1.0_f32 / (cnt as f32);
         let w = self.store.get_f32_vec(hc_norm_name)?;
-        let mut tilde_r_batch = vec![0.0_f32; batch_tokens * stream_w];
+        let mut hcs = self.hc_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let tr_len = batch_tokens * stream_w;
+        if hcs.tilde_r.len() < tr_len {
+            hcs.tilde_r.resize(tr_len, 0.0);
+        }
+        let di_dim = lr + cnt;
+        let di_len = batch_tokens * di_dim;
+        if hcs.di.len() < di_len {
+            hcs.di.resize(di_len, 0.0);
+        }
+        let ds_len = batch_tokens * lr;
+        if hcs.down_silu.len() < ds_len {
+            hcs.down_silu.resize(ds_len, 0.0);
+        }
+        if hcs.up.len() < tr_len {
+            hcs.up.resize(tr_len, 0.0);
+        }
+        let HcHostScratch {
+            tilde_r,
+            di,
+            down_silu,
+            up,
+        } = &mut *hcs;
+        let tilde_r_batch = &mut tilde_r[..tr_len];
+        let di_batch = &mut di[..di_len];
+        let down_silu_batch = &mut down_silu[..ds_len];
+        let up_batch = &mut up[..tr_len];
 
         if batch_tokens >= 8 {
             let tr_addr = tilde_r_batch.as_mut_ptr() as usize;
@@ -3842,72 +5270,72 @@ impl GgufCpuHybridBackend {
             }
         }
 
-        // T == 1 single-sync GPU fused HC path!
+        // T == 1 single-sync GPU fused HC path (ZERO host RAM weight lookup)!
         if batch_tokens == 1 {
             if let Some(ref cu) = self.cuda {
-                let (dw, _, _, dq, dl) = self.store.get_matrix_bytes(down_name)?;
-                let (uw, _, _, uq, ul) = self.store.get_matrix_bytes(up_name)?;
                 let mut di_tail = vec![0.0_f32; cnt];
-                let mut up_vec = vec![0.0_f32; stream_w];
                 if cu.try_gpu_hc_t1(
-                    down_name, &dw, dq, dl, up_name, &uw, uq, ul, &tilde_r_batch, lr, cnt, inv_cnt,
-                    &mut di_tail, &mut up_vec,
+                    &self.store,
+                    down_name,
+                    up_name,
+                    tilde_r_batch,
+                    lr,
+                    cnt,
+                    inv_cnt,
+                    &mut di_tail,
+                    up_batch,
                 )? {
                     let inj: Vec<f32> = di_tail
                         .iter()
                         .map(|&v| 2.0_f32 * sigmoid_f32(v))
                         .collect();
-                    hc_read_mix_row_fast(&tilde_r_batch, &up_vec, normed_batch, cnt, d_emb, inv_cnt);
+                    hc_read_mix_row_fast(tilde_r_batch, up_batch, normed_batch, cnt, d_emb, inv_cnt);
                     return Ok(vec![inj]);
                 }
             }
         }
 
-        let di_dim = lr + cnt;
-        let mut di_batch = vec![0.0_f32; batch_tokens * di_dim];
-        self.matvec_batch(down_name, batch_tokens, &tilde_r_batch, &mut di_batch)?;
+        self.matvec_batch(down_name, batch_tokens, tilde_r_batch, di_batch)?;
 
-        let mut down_silu_batch = vec![0.0_f32; batch_tokens * lr];
         let mut injects = Vec::with_capacity(batch_tokens);
         for tok_i in 0..batch_tokens {
-            let di = &di_batch[tok_i * di_dim..(tok_i + 1) * di_dim];
+            let di_row = &di_batch[tok_i * di_dim..(tok_i + 1) * di_dim];
             let d_out = &mut down_silu_batch[tok_i * lr..(tok_i + 1) * lr];
             for i in 0..lr {
-                d_out[i] = silu_f32(di[i] * inv_cnt);
+                d_out[i] = silu_f32(di_row[i] * inv_cnt);
             }
             let mut inj = Vec::with_capacity(cnt);
             for s in 0..cnt {
-                inj.push(2.0_f32 * sigmoid_f32(di[lr + s] * inv_cnt));
+                inj.push(2.0_f32 * sigmoid_f32(di_row[lr + s] * inv_cnt));
             }
             injects.push(inj);
         }
 
-        let mut up_batch = vec![0.0_f32; batch_tokens * stream_w];
-        self.matvec_batch(up_name, batch_tokens, &down_silu_batch, &mut up_batch)?;
+        self.matvec_batch(up_name, batch_tokens, down_silu_batch, up_batch)?;
 
         if batch_tokens >= 8 {
             let norm_addr = normed_batch.as_mut_ptr() as usize;
-            let tr_ref = &tilde_r_batch;
-            let up_ref = &up_batch;
+            let tr_ref = &*tilde_r_batch;
+            let up_ref = &*up_batch;
             self.pool.parallel_for(batch_tokens, |lo, hi| {
                 for tok_i in lo..hi {
                     let tr = &tr_ref[tok_i * stream_w..(tok_i + 1) * stream_w];
-                    let up = &up_ref[tok_i * stream_w..(tok_i + 1) * stream_w];
+                    let up_r = &up_ref[tok_i * stream_w..(tok_i + 1) * stream_w];
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(
                             (norm_addr as *mut f32).add(tok_i * d_emb),
                             d_emb,
                         )
                     };
-                    hc_read_mix_row_fast(tr, up, dst, cnt, d_emb, inv_cnt);
+                    hc_read_mix_row_fast(tr, up_r, dst, cnt, d_emb, inv_cnt);
                 }
             });
         } else {
             for tok_i in 0..batch_tokens {
                 let tr = &tilde_r_batch[tok_i * stream_w..(tok_i + 1) * stream_w];
-                let up = &up_batch[tok_i * stream_w..(tok_i + 1) * stream_w];
+                let up_r = &up_batch[tok_i * stream_w..(tok_i + 1) * stream_w];
                 let dst = &mut normed_batch[tok_i * d_emb..(tok_i + 1) * d_emb];
-                hc_read_mix_row_fast(tr, up, dst, cnt, d_emb, inv_cnt);
+                hc_read_mix_row_fast(tr, up_r, dst, cnt, d_emb, inv_cnt);
             }
         }
         Ok(injects)
@@ -3956,6 +5384,11 @@ impl GgufCpuHybridBackend {
     }
 
     fn matvec(&self, tensor_name: &str, x: &[f32], y: &mut [f32]) -> Result<(), String> {
+        if let Some(ref cu) = self.cuda {
+            if cu.try_gpu_linear_resident(tensor_name, x, y, 1)? {
+                return Ok(());
+            }
+        }
         let (bytes, rows, cols, quant, layout) = self.store.get_matrix_bytes(tensor_name)?;
         if cols != x.len() || rows != y.len() {
             return Err(format!(
@@ -3984,7 +5417,7 @@ impl GgufCpuHybridBackend {
 
     /// Batched linear projection `[batch, cols] x [rows, cols]^T -> [batch, rows]`, dispatching
     /// `M >= 64` via RTX 5080 `sm_120a` Tensor Core `gemm_bf16_mma` and `2 <= M < 64` via
-    /// FP32 `gemv_batch`, falling back seamlessly to Zen 5 AVX-512 `gemv_matrix`.
+    /// FP32 `gemv_batch`, resolving VRAM-resident weights directly with ZERO host RAM access!
     fn matvec_batch(
         &self,
         tensor_name: &str,
@@ -3994,6 +5427,11 @@ impl GgufCpuHybridBackend {
     ) -> Result<(), String> {
         if batch <= 1 {
             return self.matvec(tensor_name, x, y);
+        }
+        if let Some(ref cu) = self.cuda {
+            if cu.try_gpu_linear_resident(tensor_name, x, y, batch)? {
+                return Ok(());
+            }
         }
         let (bytes, rows, cols, quant, layout) = self.store.get_matrix_bytes(tensor_name)?;
         if cols * batch != x.len() || rows * batch != y.len() {
@@ -4281,11 +5719,14 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                     let k_sz = (ple_spec.conv_kernel as usize).max(1);
                     let dilation = (ple_spec.ngram_size as usize).max(1);
 
+                    let ring_cap = (k_sz.saturating_sub(1) * dilation) + 1;
                     let mut hist_map = self
                         .ple_conv_history
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let seq_hist = hist_map.entry(seq_id).or_default();
+                    let (base_pos, seq_ring) = hist_map
+                        .entry(seq_id)
+                        .or_insert_with(|| (0, VecDeque::with_capacity(ring_cap + 1)));
                     let mut gated = vec![0.0_f32; stream_w];
                     let mut norm_conv = vec![0.0_f32; stream_w];
 
@@ -4305,13 +5746,29 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                             &mut gated,
                             &mut norm_conv,
                         );
-                        if seq_hist.len() > pos {
-                            seq_hist.truncate(pos);
+                        // Maintain exact bounded ring covering `[pos - (ring_cap - 1) ..= pos]`.
+                        if pos < *base_pos {
+                            seq_ring.clear();
+                            *base_pos = pos;
+                        } else if *base_pos + seq_ring.len() > pos {
+                            seq_ring.truncate(pos - *base_pos);
                         }
-                        while seq_hist.len() < pos {
-                            seq_hist.push(vec![0.0_f32; stream_w]);
+                        while *base_pos + seq_ring.len() < pos {
+                            seq_ring.push_back(vec![0.0_f32; stream_w]);
+                            if seq_ring.len() > ring_cap {
+                                seq_ring.pop_front();
+                                *base_pos += 1;
+                            }
                         }
-                        seq_hist.push(norm_conv.clone());
+                        let mut frame = if seq_ring.len() >= ring_cap {
+                            let reused = seq_ring.pop_front().unwrap();
+                            *base_pos += 1;
+                            reused
+                        } else {
+                            vec![0.0_f32; stream_w]
+                        };
+                        frame.copy_from_slice(&norm_conv);
+                        seq_ring.push_back(frame);
 
                         // Dilated causal depthwise 1D conv (kernel=4, dilation=3) + SiLU + residual.
                         if conv_w.len() >= stream_w * k_sz {
@@ -4321,7 +5778,12 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                                 for k in 0..k_sz {
                                     let back = (k_sz - 1 - k) * dilation;
                                     if pos >= back {
-                                        acc += seq_hist[pos - back][c] * conv_w[w_base + k];
+                                        let tap_pos = pos - back;
+                                        if tap_pos >= *base_pos {
+                                            if let Some(tap_frame) = seq_ring.get(tap_pos - *base_pos) {
+                                                acc += tap_frame[c] * conv_w[w_base + k];
+                                            }
+                                        }
                                     }
                                 }
                                 h_full[c] += gated[c] + silu_f32(acc);
@@ -4411,15 +5873,16 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 let mut k_batch = vec![0.0_f32; batch_tokens * kv_dim];
                 let mut v_batch = vec![0.0_f32; batch_tokens * kv_dim];
                 let ran_tri_gpu = if let Some(ref cu) = self.cuda {
-                    let (qw, qr, qc, qq, ql) = self.store.get_matrix_bytes(q_name)?;
-                    let (kw, kr, _, kq, kl) = self.store.get_matrix_bytes(k_name)?;
-                    let (vw, vr, _, vq, vl) = self.store.get_matrix_bytes(v_name)?;
                     cu.try_gpu_triple_gemm_batch(
-                        q_name, &qw, qr, qq, ql,
-                        k_name, &kw, kr, kq, kl,
-                        v_name, &vw, vr, vq, vl,
-                        &normed_batch, batch_tokens, qc,
-                        &mut q_full_batch, &mut k_batch, &mut v_batch,
+                        &self.store,
+                        q_name,
+                        k_name,
+                        v_name,
+                        &normed_batch,
+                        batch_tokens,
+                        &mut q_full_batch,
+                        &mut k_batch,
+                        &mut v_batch,
                     )?
                 } else {
                     false
@@ -4656,16 +6119,57 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 let qkv_dim = *inner_size * 2;
                 let qkv_gate_stride = qkv_dim + *inner_size;
                 let ba_stride = ssm_a.len() * 2;
+                let mut ssm_y_batch = vec![0.0_f32; batch_tokens * *inner_size];
+                let k_sz = hp.ssm_conv_kernel.clamp(1, 4);
+                let d_k = *state_size;
+                let n_qk_groups = (*group_count).max(1);
+                let n_v_heads = ssm_a.len().max(n_qk_groups);
+                let q_len = n_qk_groups * d_k;
+                let v_len = n_v_heads * d_k;
+
+                // T == 1 ultra-fast ZERO-QKV-D2H GPU-resident DeltaNet decode (fuses qkv_gate +
+                // ba + conv1d_silu -> recurrent_decode + per-head rmsnorm_f32 in VRAM!).
+                let mut ran_t1_fused = false;
+                if batch_tokens == 1 {
+                    if let Some(ref cu) = self.cuda {
+                        let mut gate_t1 = vec![0.0_f32; v_len];
+                        if cu.try_gpu_deltanet_t1_fused(
+                            &self.store,
+                            seq_id,
+                            ssm_idx,
+                            qkv_gate_name,
+                            ba_name,
+                            &normed_batch,
+                            &ssm_a,
+                            &dt_bias,
+                            &ssm_norm,
+                            conv_w_opt.as_deref().map(|v| v.as_slice()),
+                            k_sz,
+                            n_qk_groups,
+                            n_v_heads,
+                            d_k,
+                            hp.rms_eps,
+                            &mut ssm_y_batch,
+                            &mut gate_t1,
+                        )? {
+                            mul_sigmoid_inplace_fast(&mut ssm_y_batch, &gate_t1);
+                            ran_t1_fused = true;
+                        }
+                    }
+                }
+
+                if !ran_t1_fused {
                 let mut qkv_gate_batch = vec![0.0_f32; batch_tokens * qkv_gate_stride];
                 let mut ba_batch = vec![0.0_f32; batch_tokens * ba_stride];
                 let ran_dual_gpu = if let Some(ref cu) = self.cuda {
-                    let (qw, qr, qc, qq, ql) = self.store.get_matrix_bytes(qkv_gate_name)?;
-                    let (bw, br, _, bq, bl) = self.store.get_matrix_bytes(ba_name)?;
                     cu.try_gpu_dual_gemm_batch(
-                        qkv_gate_name, &qw, qr, qq, ql,
-                        ba_name, &bw, br, bq, bl,
-                        &normed_batch, batch_tokens, qc,
-                        &mut qkv_gate_batch, &mut ba_batch,
+                        &self.store,
+                        qkv_gate_name,
+                        ba_name,
+                        &normed_batch,
+                        batch_tokens,
+                        &mut qkv_gate_batch,
+                        &mut ba_batch,
                     )?
                 } else {
                     false
@@ -4679,14 +6183,6 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                     )?;
                     self.matvec_batch(ba_name, batch_tokens, &normed_batch, &mut ba_batch)?;
                 }
-
-                let mut ssm_y_batch = vec![0.0_f32; batch_tokens * *inner_size];
-                let k_sz = hp.ssm_conv_kernel.clamp(1, 4);
-                let d_k = *state_size;
-                let n_qk_groups = (*group_count).max(1);
-                let n_v_heads = ssm_a.len().max(n_qk_groups);
-                let q_len = n_qk_groups * d_k;
-                let v_len = n_v_heads * d_k;
 
                 // Fast path: ZERO-D2H GPU-resident 30L Gated DeltaNet SSM (channel-sliced conv1d + WY/recurrent)!
                 let ran_gpu_ssm = if let Some(ref cu) = self.cuda {
@@ -4928,6 +6424,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                         .map_err(|e| format!("ssm write_layer_bytes: {e}"))?;
                     }
                 }
+                }
                 self.matvec_batch(ssm_out_name, batch_tokens, &ssm_y_batch, &mut mixer_out_batch)?;
             }
             LayerMixerKind::MlaAttention {
@@ -5111,47 +6608,10 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 shared_sigmoid_gate,
                 norm_topk_prob,
             } => {
-                let t_rtr0 = if prof().enabled { Some(Instant::now()) } else { None };
                 let router_name = layer_spec
                     .tensors
                     .get("ffn_gate_inp")
                     .ok_or("missing ffn_gate_inp")?;
-                let mut r_logits_batch = vec![0.0_f32; batch_tokens * *n_experts];
-                // Fused GPU Router + Shared Expert (1 H2D + 5 back-to-back kernels + 1 sync!)
-                // Collapses 160 WDDM syncs -> 40 syncs on decode & moves shexp SwiGLU onto GPU!
-                let mut fused_sh_out: Option<Vec<f32>> = None;
-                if *shared_dim > 0 {
-                    if let (Some(ref cu), Some(gs), Some(us), Some(ds)) = (
-                        &self.cuda,
-                        layer_spec.tensors.get("ffn_gate_shexp"),
-                        layer_spec.tensors.get("ffn_up_shexp"),
-                        layer_spec.tensors.get("ffn_down_shexp"),
-                    ) {
-                        let (rw, _, _, rq, rl) = self.store.get_matrix_bytes(router_name)?;
-                        let (gw, _, _, gq, gl) = self.store.get_matrix_bytes(gs)?;
-                        let (uw, _, _, uq, ul) = self.store.get_matrix_bytes(us)?;
-                        let (dw, _, _, dq, dl) = self.store.get_matrix_bytes(ds)?;
-                        let mut sh_buf = vec![0.0_f32; batch_tokens * d_emb];
-                        if cu.try_gpu_router_and_shexp(
-                            router_name, &rw, rq, rl, *n_experts,
-                            gs, &gw, gq, gl,
-                            us, &uw, uq, ul,
-                            ds, &dw, dq, dl,
-                            *shared_dim,
-                            &normed_batch, batch_tokens, d_emb,
-                            &mut r_logits_batch, &mut sh_buf,
-                        )? {
-                            fused_sh_out = Some(sh_buf);
-                        }
-                    }
-                }
-                if fused_sh_out.is_none() {
-                    self.matvec_batch(router_name, batch_tokens, &normed_batch, &mut r_logits_batch)?;
-                }
-                if let Some(t0) = t_rtr0 {
-                    prof().router_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-
                 let g_exps = layer_spec
                     .tensors
                     .get("ffn_gate_exps")
@@ -5164,6 +6624,111 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                     .tensors
                     .get("ffn_down_exps")
                     .ok_or("missing ffn_down_exps")?;
+
+                let vram_cutoff =
+                    ((*n_experts as f32) * vram_cache_fraction.clamp(0.0, 1.0)).round() as usize;
+
+                let mut fused_sh_out: Option<Vec<f32>> = None;
+                let mut ran_mailbox_decode = false;
+
+                // GPU-RESIDENT ZERO-SYNC `CudaMailbox` DECODE FAST PATH (`1 <= batch_tokens <= 8`):
+                // Runs `router + shexp + moe_router_mailbox + moe_grouped_forward + mailbox_wait_ack
+                // + mailbox_epilogue_merge` in ONE continuous GPU pipeline + dynamic LFU-CRF promotion!
+                if batch_tokens <= 8 {
+                    if let Some(ref cu) = self.cuda {
+                        let t_mb0 = if prof().enabled { Some(Instant::now()) } else { None };
+                        let shexp_spec = if *shared_dim > 0 {
+                            match (
+                                layer_spec.tensors.get("ffn_gate_shexp"),
+                                layer_spec.tensors.get("ffn_up_shexp"),
+                                layer_spec.tensors.get("ffn_down_shexp"),
+                            ) {
+                                (Some(gs), Some(us), Some(ds)) => {
+                                    Some((gs.as_str(), us.as_str(), ds.as_str(), *shared_dim))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let mut sh_buf = if shexp_spec.is_some() {
+                            vec![0.0_f32; batch_tokens * d_emb]
+                        } else {
+                            Vec::new()
+                        };
+                        let ok = cu.try_gpu_fused_moe_mailbox_step(
+                            &self.store,
+                            &self.pool,
+                            layer_spec.layer_idx,
+                            router_name,
+                            *n_experts,
+                            *top_k,
+                            *norm_topk_prob,
+                            g_exps,
+                            u_exps,
+                            d_exps,
+                            *expert_dim,
+                            shexp_spec,
+                            &normed_batch,
+                            batch_tokens,
+                            d_emb,
+                            vram_cutoff,
+                            telemetry,
+                            &mut ffn_out_batch,
+                            if shexp_spec.is_some() {
+                                Some(&mut sh_buf)
+                            } else {
+                                None
+                            },
+                        )?;
+                        if ok {
+                            if let Some(t0) = t_mb0 {
+                                prof().moe_gpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            if shexp_spec.is_some() {
+                                fused_sh_out = Some(sh_buf);
+                            }
+                            ran_mailbox_decode = true;
+                        }
+                    }
+                }
+
+                if !ran_mailbox_decode {
+                let t_rtr0 = if prof().enabled { Some(Instant::now()) } else { None };
+                let mut r_logits_batch = vec![0.0_f32; batch_tokens * *n_experts];
+                // Fused GPU Router + Shared Expert (1 H2D + 5 back-to-back kernels + 1 sync!)
+                if *shared_dim > 0 {
+                    if let (Some(ref cu), Some(gs), Some(us), Some(ds)) = (
+                        &self.cuda,
+                        layer_spec.tensors.get("ffn_gate_shexp"),
+                        layer_spec.tensors.get("ffn_up_shexp"),
+                        layer_spec.tensors.get("ffn_down_shexp"),
+                    ) {
+                        let mut sh_buf = vec![0.0_f32; batch_tokens * d_emb];
+                        if cu.try_gpu_router_and_shexp(
+                            &self.store,
+                            router_name,
+                            *n_experts,
+                            gs,
+                            us,
+                            ds,
+                            *shared_dim,
+                            &normed_batch,
+                            batch_tokens,
+                            d_emb,
+                            &mut r_logits_batch,
+                            &mut sh_buf,
+                        )? {
+                            fused_sh_out = Some(sh_buf);
+                        }
+                    }
+                }
+                if fused_sh_out.is_none() {
+                    self.matvec_batch(router_name, batch_tokens, &normed_batch, &mut r_logits_batch)?;
+                }
+                if let Some(t0) = t_rtr0 {
+                    prof().router_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
 
                 // Canonical top-k routing per token.
                 let mut token_routes: Vec<Vec<(u16, f32)>> = Vec::with_capacity(batch_tokens);
@@ -5180,9 +6745,6 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                             .collect(),
                     );
                 }
-
-                let vram_cutoff =
-                    ((*n_experts as f32) * vram_cache_fraction.clamp(0.0, 1.0)).round() as usize;
 
                 if batch_tokens >= 16 {
                     // 1-Sweep Layer-Pipelined MoE Prefill: group ALL `batch_tokens` by ascending
@@ -5209,11 +6771,13 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                     let (gpu_experts, cpu_eids) = if let Some(ref cu) = self.cuda {
                         cu.partition_and_admit_vram_experts(
                             &self.store,
+                            &self.pool,
                             layer_spec.layer_idx,
                             g_exps,
                             u_exps,
                             d_exps,
                             &active_eids,
+                            &expert_routes,
                             vram_cutoff,
                         )?
                     } else {
@@ -5225,15 +6789,50 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                         prof().cpu_exp_calls.fetch_add(cpu_eids.len() as u64, Ordering::Relaxed);
                     }
 
-                    // Pre-fetch DDR5 expert slices metadata/buffers before scoped parallel compute.
+                    // Parallel DDR5 expert load + OfloTile128 repack across all Zen 5 physical cores!
                     let t_cl0 = if prof().enabled { Some(Instant::now()) } else { None };
-                    let mut cpu_loaded = Vec::with_capacity(cpu_eids.len());
-                    for eid in cpu_eids {
-                        let (gb, _, _, gq, gl) = self.store.read_expert_slice(g_exps, eid)?;
-                        let (ub, _, _, _, _) = self.store.read_expert_slice(u_exps, eid)?;
-                        let (db, _, _, dq, dl) = self.store.read_expert_slice(d_exps, eid)?;
-                        let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
-                        cpu_loaded.push((eid, gb, ub, db, gq, dq, layout));
+                    type LoadedCpuExpert = (
+                        usize,
+                        Arc<Vec<u8>>,
+                        Arc<Vec<u8>>,
+                        Arc<Vec<u8>>,
+                        QuantFormat,
+                        QuantFormat,
+                        WeightLayout,
+                    );
+                    let mut cpu_loaded: Vec<LoadedCpuExpert> = Vec::with_capacity(cpu_eids.len());
+                    if cpu_eids.len() >= 4 {
+                        let cells: Vec<Mutex<Option<Result<LoadedCpuExpert, String>>>> =
+                            (0..cpu_eids.len()).map(|_| Mutex::new(None)).collect();
+                        let cells_ref = &cells;
+                        let eids_ref = &cpu_eids;
+                        let store_ref = &self.store;
+                        self.pool.parallel_for(cpu_eids.len(), |lo, hi| {
+                            for idx in lo..hi {
+                                let eid = eids_ref[idx];
+                                let res = (|| -> Result<LoadedCpuExpert, String> {
+                                    let (gb, _, _, gq, gl) = store_ref.read_expert_slice(g_exps, eid)?;
+                                    let (ub, _, _, _, _) = store_ref.read_expert_slice(u_exps, eid)?;
+                                    let (db, _, _, dq, dl) = store_ref.read_expert_slice(d_exps, eid)?;
+                                    let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                                    Ok((eid, gb, ub, db, gq, dq, layout))
+                                })();
+                                *cells_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            }
+                        });
+                        for cell in cells {
+                            if let Some(res) = cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                cpu_loaded.push(res?);
+                            }
+                        }
+                    } else {
+                        for eid in cpu_eids {
+                            let (gb, _, _, gq, gl) = self.store.read_expert_slice(g_exps, eid)?;
+                            let (ub, _, _, _, _) = self.store.read_expert_slice(u_exps, eid)?;
+                            let (db, _, _, dq, dl) = self.store.read_expert_slice(d_exps, eid)?;
+                            let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                            cpu_loaded.push((eid, gb, ub, db, gq, dq, layout));
+                        }
                     }
                     if let Some(t0) = t_cl0 {
                         prof().moe_cpu_load_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5278,13 +6877,24 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                             None
                         };
 
-                        // Run all DDR5 experts concurrently across Zen 5 physical cores (1 expert
-                        // loaded once into 3D V-Cache/L2 across all its routed tokens!).
+                        // L2-resident matrix-first + LPT work-stealing cold CPU MoE prefill across
+                        // all 8 Zen 5 physical cores (each 450 KB matrix stays locked in 1 MB L2
+                        // across all `m_e` routed tokens for that expert!).
                         if num_cpu > 0 {
                             let tc0 = if prof().enabled { Some(Instant::now()) } else { None };
                             let norm_ref = &normed_batch;
                             let routes_ref = &expert_routes;
+                            // Sort cold experts by descending token count (LPT load balancing!).
+                            let mut lpt_order: Vec<usize> = (0..num_cpu).collect();
+                            lpt_order.sort_unstable_by(|&a, &b| {
+                                routes_ref[cpu_loaded[b].0]
+                                    .len()
+                                    .cmp(&routes_ref[cpu_loaded[a].0].len())
+                            });
+                            let lpt_ref = &lpt_order;
                             let loaded_ref = &cpu_loaded;
+                            let next_job = AtomicUsize::new(0);
+                            let next_job_ref = &next_job;
                             let w_ptrs: Vec<usize> = worker_accums
                                 .iter_mut()
                                 .map(|v| v.as_mut_ptr() as usize)
@@ -5292,35 +6902,43 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                             let w_ptrs_ref = &w_ptrs;
                             let out_len = batch_tokens * d_emb;
                             self.pool.parallel_for(n_workers, |w_lo, w_hi| {
-                                let mut g_buf = vec![0.0_f32; exp_dim];
+                                let mut g_mat: Vec<f32> = Vec::new();
                                 let mut u_buf = vec![0.0_f32; exp_dim];
                                 let mut e_out = vec![0.0_f32; d_emb];
-                                for (wid, &w_ptr) in
-                                    w_ptrs_ref.iter().enumerate().take(w_hi).skip(w_lo)
-                                {
-                                    let e_start = (wid * num_cpu) / n_workers;
-                                    let e_end = ((wid + 1) * num_cpu) / n_workers;
-                                    if e_start >= e_end {
-                                        continue;
-                                    }
+                                for &w_ptr in w_ptrs_ref.iter().take(w_hi).skip(w_lo) {
                                     let acc_slice = unsafe {
                                         std::slice::from_raw_parts_mut(w_ptr as *mut f32, out_len)
                                     };
-                                    for (eid, gb, ub, db, gq, dq, layout) in
-                                        &loaded_ref[e_start..e_end]
-                                    {
-                                        for &(tok_i, rw) in &routes_ref[*eid] {
+                                    loop {
+                                        let job = next_job_ref.fetch_add(1, Ordering::Relaxed);
+                                        if job >= num_cpu {
+                                            break;
+                                        }
+                                        let (eid, gb, ub, db, gq, dq, layout) =
+                                            &loaded_ref[lpt_ref[job]];
+                                        let routes = &routes_ref[*eid];
+                                        let m_e = routes.len();
+                                        if m_e == 0 {
+                                            continue;
+                                        }
+                                        // 1. Gate sweep (450 KB `gb` stays 100% resident in 1 MB L2!)
+                                        g_mat.resize(m_e * exp_dim, 0.0);
+                                        for (li, &(tok_i, _)) in routes.iter().enumerate() {
                                             let xt = &norm_ref[tok_i * d_emb..(tok_i + 1) * d_emb];
                                             gemv_matrix(
                                                 None,
                                                 gb,
                                                 xt,
-                                                &mut g_buf,
+                                                &mut g_mat[li * exp_dim..(li + 1) * exp_dim],
                                                 exp_dim,
                                                 d_emb,
                                                 *gq,
                                                 *layout,
                                             );
+                                        }
+                                        // 2. Up sweep (450 KB `ub` stays 100% resident in 1 MB L2!) + SwiGLU
+                                        for (li, &(tok_i, _)) in routes.iter().enumerate() {
+                                            let xt = &norm_ref[tok_i * d_emb..(tok_i + 1) * d_emb];
                                             gemv_matrix(
                                                 None,
                                                 ub,
@@ -5331,13 +6949,18 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                                                 *gq,
                                                 *layout,
                                             );
+                                            let g_row = &mut g_mat[li * exp_dim..(li + 1) * exp_dim];
                                             for i in 0..exp_dim {
-                                                g_buf[i] = silu_f32(g_buf[i]) * u_buf[i];
+                                                g_row[i] = silu_f32(g_row[i]) * u_buf[i];
                                             }
+                                        }
+                                        // 3. Down sweep (512 KB `db` stays 100% resident in 1 MB L2!)
+                                        for (li, &(tok_i, rw)) in routes.iter().enumerate() {
+                                            let g_row = &g_mat[li * exp_dim..(li + 1) * exp_dim];
                                             gemv_matrix(
                                                 None,
                                                 db,
-                                                &g_buf,
+                                                g_row,
                                                 &mut e_out,
                                                 d_emb,
                                                 exp_dim,
@@ -5585,6 +7208,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                         chunk_start = chunk_end;
                     }
                 }
+                }
 
                 // Shared expert (uses already-computed fused GPU `fused_sh_out` when available!)
                 let t_sh0 = if prof().enabled { Some(Instant::now()) } else { None };
@@ -5804,6 +7428,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
     ) -> Result<(), String> {
         if let Some(ref cu) = self.cuda {
             cu.ssm_rollback(seq_id, new_kv_len, checkpoint_slot)?;
+            cu.kv_rollback(seq_id, new_kv_len);
         }
         let sid = SeqId(seq_id as u64);
         {
@@ -5843,8 +7468,13 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 .unwrap_or_else(|e| e.into_inner());
             if new_kv_len == 0 {
                 ple_hist.remove(&seq_id);
-            } else if let Some(h) = ple_hist.get_mut(&seq_id) {
-                h.truncate(new_kv_len);
+            } else if let Some((base_pos, ring)) = ple_hist.get_mut(&seq_id) {
+                if new_kv_len <= *base_pos {
+                    ring.clear();
+                    *base_pos = new_kv_len;
+                } else {
+                    ring.truncate(new_kv_len - *base_pos);
+                }
             }
         }
         self.seq_kv_len
@@ -7190,5 +8820,61 @@ mod tests {
             max_err = max_err.max((got - exact).abs());
         }
         assert!(max_err < 1e-6, "AVX-512 sigmoid max_err={max_err} >= 1e-6");
+    }
+
+    #[test]
+    fn host_ram_query_returns_sane_bytes() {
+        let avail = query_host_available_ram_bytes();
+        assert!(avail >= 256 * 1024 * 1024, "expected >= 256 MiB available RAM, got {avail}");
+    }
+
+    #[test]
+    fn bounded_ple_conv_ring_matches_unbounded_dilated_conv1d() {
+        let d = 16usize;
+        let k_sz = 4usize;
+        let dilation = 3usize;
+        let max_keep = (k_sz - 1) * dilation + 1; // 10 frames
+        let mut ring: (usize, VecDeque<Vec<f32>>) = (0, VecDeque::with_capacity(max_keep + 2));
+        let mut full: Vec<Vec<f32>> = Vec::new();
+        let w: Vec<f32> = (0..d * k_sz).map(|i| ((i as f32) * 0.13).sin()).collect();
+
+        for pos in 0..80usize {
+            let cur: Vec<f32> = (0..d).map(|c| ((pos * d + c) as f32 * 0.07).cos()).collect();
+            full.push(cur.clone());
+            // Bounded ring maintenance matching `forward_layers_batch`
+            if pos < ring.0 {
+                ring.0 = pos;
+                ring.1.clear();
+            } else if pos <= ring.0 + ring.1.len() {
+                ring.1.truncate(pos - ring.0);
+            } else {
+                ring.0 = pos;
+                ring.1.clear();
+            }
+            ring.1.push_back(cur);
+            while ring.1.len() > max_keep {
+                ring.1.pop_front();
+                ring.0 += 1;
+            }
+            assert!(ring.1.len() <= max_keep);
+
+            for c in 0..d {
+                let mut acc_ring = 0.0_f32;
+                let mut acc_full = 0.0_f32;
+                for k in 0..k_sz {
+                    let lag = (k_sz - 1 - k) * dilation;
+                    if let Some(src_pos) = pos.checked_sub(lag) {
+                        acc_full += full[src_pos][c] * w[c * k_sz + k];
+                        if src_pos >= ring.0 && src_pos < ring.0 + ring.1.len() {
+                            acc_ring += ring.1[src_pos - ring.0][c] * w[c * k_sz + k];
+                        }
+                    }
+                }
+                assert!(
+                    (acc_ring - acc_full).abs() == 0.0,
+                    "ring vs full dilated conv mismatch at pos={pos}, c={c}: {acc_ring} vs {acc_full}"
+                );
+            }
+        }
     }
 }

@@ -53,7 +53,7 @@ impl Default for HardwareBudgetSpec {
             has_cuda: false,
             has_avx512: false,
             vram_cache_fraction: 1.0,
-            prefill_ubatch_tokens: 2048,
+            prefill_ubatch_tokens: 512,
             max_context_tokens: 32_768,
             kv_elem_bytes: 1, // FP8 E4M3 / Q8_0 paged KV default
         }

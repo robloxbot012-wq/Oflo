@@ -1,1 +1,12 @@
 wave	slice_id	agent_tier	owned_files	before_decode_tps	after_decode_tps	before_prefill_tps	after_prefill_tps	before_ttft_ms	after_ttft_ms	parity_l_inf	greedy_pass	wddm_spill_mib	verdict	commit_sha
+W1	W1-S01	Cloud	cuda/kernels/sm120/gemv_repack_sm120.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S02	Cloud	cuda/kernels/sm120/gemm_mma_sm120.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S03	Cloud	cuda/kernels/sm100/gemm_tcgen05_sm100.cu;cuda/kernels/sm100/flash_attn_sm100.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S04	Cloud	cuda/kernels/sm120/flash_attn_sm120.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S05	Cloud	cuda/kernels/common/deltanet_ssm.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S06	Cloud	cuda/kernels/common/norms_rope_hc.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S07	Cloud	rust/oflo-cuda/src/graph.rs	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S08	Cloud	rust/oflo-cuda/src/mailbox.rs;cuda/kernels/common/mailbox_epilogue.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S09	Cloud	cuda/kernels/sm8x/gemv_gemm_sm8x.cu;cuda/kernels/sm8x/flash_attn_sm8x.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-S10	Cloud	cuda/kernels/sm120/l2_persist_sm120.cu;rust/oflo-cuda/src/allocator.rs;cuda/kernels/sm120/dequant_iq_sm120.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W1	W1-ENG	Cloud	rust/oflo-engine/src/forward.rs;rust/oflo-engine/src/graph_compile.rs;rust/oflo-engine/src/bin/oflo_bench.rs	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
