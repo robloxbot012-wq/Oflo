@@ -1249,7 +1249,18 @@ fn find_exe_in_path_env(exe_names: &[&str]) -> Option<PathBuf> {
 }
 
 fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs_to_search = Vec::with_capacity(8);
+    let mut dirs_to_search = Vec::with_capacity(14);
+    // 0) Prefer staged Strata drop-ins (<engine_dir>/strata and <workspace>/engine/strata) first.
+    if !workspace_root.as_os_str().is_empty() {
+        let ws_strata = workspace_root.join("engine").join("strata");
+        dirs_to_search.push(ws_strata.clone());
+        dirs_to_search.push(ws_strata.join("bin"));
+    }
+    if !engine_dir.as_os_str().is_empty() {
+        let ed_strata = engine_dir.join("strata");
+        dirs_to_search.push(ed_strata.clone());
+        dirs_to_search.push(ed_strata.join("bin"));
+    }
     // 1) <workspace_root>/engine and <workspace_root>/engine/bin
     if !workspace_root.as_os_str().is_empty() {
         let ws_engine = workspace_root.join("engine");
@@ -1269,13 +1280,15 @@ fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<P
             dirs_to_search.push(repo_llama.join("bin"));
         }
     }
-    // 3) %USERPROFILE%/local-aide/engine and %USERPROFILE%/local-aide/llama-cpp
+    // 3) %USERPROFILE%/local-aide/engine/strata, %USERPROFILE%/local-aide/engine, and llama-cpp
     let user_profile = std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
     if let Some(home) = user_profile {
         let local_aide_engine = home.join("local-aide").join("engine");
+        dirs_to_search.push(local_aide_engine.join("strata"));
+        dirs_to_search.push(local_aide_engine.join("strata").join("bin"));
         dirs_to_search.push(local_aide_engine.clone());
         dirs_to_search.push(local_aide_engine.join("bin"));
         let local_aide_llama = home.join("local-aide").join("llama-cpp");
@@ -2122,7 +2135,7 @@ pub struct WorkerAgent {
 
 impl WorkerAgent {
     pub fn new(config: WorkerAgentConfig, wake_notify: Arc<Notify>) -> Self {
-        let drives = profiler::probe_fixed_storage_drives(false);
+        let drives = profiler::probe_fixed_storage_drives(true);
         let workspace_root = select_worker_workspace_root(&drives, 25, &config.state_dir);
         let free_bytes = drives
             .iter()
@@ -3536,7 +3549,7 @@ impl WorkerAgent {
                 restart_epoch,
             } => {
                 let mut strata_policy = crate::strata::StrataTrainingPolicy::default();
-                let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+                let drives = crate::cluster::profiler::probe_fixed_storage_drives(true);
                 strata_policy.strata_nvme_cache_dir =
                     crate::strata::resolve_fastest_strata_train_cache_dir(
                         &drives,
@@ -3797,7 +3810,7 @@ impl WorkerAgent {
         .unwrap_or_default();
         let slot_vram_mb = crate::cluster::profiler::probe_local_gpu_total_vram_mb().max(0) as u64;
         let (slot_ram_tot, slot_ram_free) = crate::cluster::profiler::probe_total_and_free_ram_mb();
-        let slot_drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+        let slot_drives = crate::cluster::profiler::probe_fixed_storage_drives(true);
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(8);

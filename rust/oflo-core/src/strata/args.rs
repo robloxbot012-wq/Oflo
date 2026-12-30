@@ -316,6 +316,10 @@ pub fn emit_llama_server_args(
                 }
             }
         }
+        if let Some(qd) = plan.dio_queue_depth.filter(|&q| q >= 4) {
+            args.push("--strata-dio-qd".to_string());
+            args.push(qd.min(32).to_string());
+        }
     }
 
     // Never emit `--kv-offload-dir` on Windows (Linux/macOS-only in llama.cpp b13642).
@@ -339,6 +343,29 @@ pub fn emit_llama_server_args(
         if let Some(n_max) = plan.spec_draft_n_max.filter(|&n| n > 0) {
             args.push("--spec-draft-n-max".to_string());
             args.push(n_max.to_string());
+        }
+        // Bound zero-VRAM ngram draft bursts on NVMe-spilling MoE tiers so a single miss never
+        // triggers a 48..64-token expert read wave while still matching 4-token code/JSON spans.
+        let is_nvme_moe_tier = matches!(
+            plan.fit_tier,
+            crate::strata::StrataFitTier::VramRamNvmeStream
+                | crate::strata::StrataFitTier::ClusterHaldaStrata
+        );
+        if is_nvme_moe_tier {
+            if plan.spec_type.contains("ngram-mod") {
+                args.push("--spec-ngram-mod-n-min".to_string());
+                args.push("4".to_string());
+                args.push("--spec-ngram-mod-n-max".to_string());
+                args.push("8".to_string());
+                args.push("--spec-ngram-mod-n-match".to_string());
+                args.push("12".to_string());
+            }
+            if plan.spec_type.contains("ngram-simple") {
+                args.push("--spec-ngram-simple-size-n".to_string());
+                args.push("4".to_string());
+                args.push("--spec-ngram-simple-size-m".to_string());
+                args.push("8".to_string());
+            }
         }
     }
 
@@ -375,6 +402,17 @@ pub fn emit_llama_server_env(plan: &StrataTopologyPlan) -> Vec<(&'static str, &'
     ) && plan.load_mode == crate::strata::StrataLoadMode::Mmap
     {
         env.push(("LLAMA_MOE_CACHE_DIRECT_IO", "1"));
+    }
+    if plan.strata_mode == StrataMode::Auto {
+        if let Some(qd) = plan.dio_queue_depth {
+            let qd_str = match qd {
+                0..=8 => "8",
+                9..=16 => "16",
+                17..=24 => "24",
+                _ => "32",
+            };
+            env.push(("LLAMA_STRATA_DIO_QD", qd_str));
+        }
     }
     env
 }
@@ -502,6 +540,26 @@ pub fn apply_plan_to_engine_config(
         "strataSummary".to_string(),
         serde_json::to_value(plan.summary()).unwrap_or(Value::Null),
     );
+    obj.insert(
+        "topologyFingerprint".to_string(),
+        json!(plan.topology_fingerprint),
+    );
+    obj.insert(
+        "isStrataAcceleratedBinary".to_string(),
+        json!(plan.is_strata_accelerated_binary),
+    );
+    obj.insert("oomBackoffStep".to_string(), json!(plan.oom_backoff_step));
+    if let Some(qd) = plan.dio_queue_depth {
+        obj.insert("dioQueueDepth".to_string(), json!(qd));
+    } else {
+        obj.remove("dioQueueDepth");
+    }
+    if plan.backend_binary.is_file() {
+        obj.insert(
+            "engineExe".to_string(),
+            json!(plan.backend_binary.to_string_lossy()),
+        );
+    }
     obj.insert(
         "loadMode".to_string(),
         json!(plan.load_mode.as_cli_value()),

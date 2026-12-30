@@ -248,6 +248,8 @@ fn evaluate_decode_at_skew(
     coord_layers: u32,
     embd_offloaded_to_rpc0: bool,
     zipf_s: f64,
+    calibrated_nvme_dio_gbps: Option<f64>,
+    calibrated_spec_alpha: Option<f64>,
 ) -> StepEval {
     let total_layers = geom.total_layers.max(1);
     let coord_l = coord_layers.min(total_layers);
@@ -264,7 +266,10 @@ fn evaluate_decode_at_skew(
     };
 
     let coord_gpu_bw = primary.gpu_eff_bw_gbps().max(1.0);
-    let nvme_dio_gbps = primary.effective_nvme_dio_gbps().max(0.1);
+    let nvme_dio_gbps = calibrated_nvme_dio_gbps
+        .filter(|v| v.is_finite() && *v > 0.1)
+        .unwrap_or_else(|| primary.effective_nvme_dio_gbps())
+        .max(0.1);
     let usable_ram_bytes = (primary.usable_ram_mb() as f64) * 1024.0 * 1024.0;
     let engram_ram_reserve = if geom.has_external_lookup_tables() {
         HOT_ENGRAM_RAM_WINDOW_BYTES.min(usable_ram_bytes * 0.25)
@@ -444,8 +449,11 @@ fn evaluate_decode_at_skew(
             let decode_tps = 1000.0 / t_1tok;
 
             let decode_mtp_tps = if geom.has_mtp_tensors {
+                let alpha = calibrated_spec_alpha
+                    .filter(|a| a.is_finite() && (0.10..=0.95).contains(a))
+                    .unwrap_or(MTP_DEFAULT_ALPHA);
                 let u_ratio = u_eff_ratio(geom, MTP_DEFAULT_K, DEFAULT_LOCALITY_ETA);
-                let e_tok = expected_tokens_per_step(MTP_DEFAULT_K, MTP_DEFAULT_ALPHA);
+                let e_tok = expected_tokens_per_step(MTP_DEFAULT_K, alpha);
                 let t_mtp = (t_vram_non_exp_ms
                     + t_vram_exp_ms * u_ratio
                     + t_ram_ms * u_ratio
@@ -459,7 +467,24 @@ fn evaluate_decode_at_skew(
                     .max(0.1);
                 (e_tok * 1000.0) / t_mtp
             } else {
-                decode_tps
+                // Zero-VRAM lossless ngram-mod/ngram-simple speculative amortization on MoE tiers.
+                let alpha = calibrated_spec_alpha
+                    .filter(|a| a.is_finite() && (0.05..=0.90).contains(a))
+                    .unwrap_or(0.42);
+                let ngram_k = 4usize;
+                let u_ratio = u_eff_ratio(geom, ngram_k, DEFAULT_LOCALITY_ETA);
+                let e_tok = expected_tokens_per_step(ngram_k, alpha);
+                let t_spec = (t_vram_non_exp_ms
+                    + t_vram_exp_ms * u_ratio
+                    + t_ram_ms * u_ratio
+                    + t_nvme_ms * u_ratio
+                    + t_overhead_ms
+                    + t_remote_non_exp_ms
+                    + t_remote_exp_ms * u_ratio
+                    + t_comm_ms
+                    + t_engram_ms)
+                    .max(0.1);
+                ((e_tok * 1000.0) / t_spec).max(decode_tps)
             };
 
             let t_vram_total = t_vram_non_exp_ms + t_vram_exp_ms;
@@ -577,8 +602,14 @@ pub fn forecast_strata_plan(
 ) -> StrataForecast {
     let zipf_s = calibration
         .and_then(|c| c.calibrated_zipf_s)
-        .filter(|s| s.is_finite() && (0.0..=1.5).contains(s))
+        .filter(|s| s.is_finite() && (0.0..=1.8).contains(s))
         .unwrap_or(DEFAULT_ZIPF_SKEW);
+    let cal_nvme_dio = calibration
+        .and_then(|c| c.measured_nvme_dio_gbps.or(c.measured_nvme_qd16_gbps))
+        .filter(|v| v.is_finite() && *v > 0.1);
+    let cal_spec_alpha = calibration
+        .and_then(|c| c.measured_spec_accept_rate)
+        .filter(|v| v.is_finite() && (0.05..=0.95).contains(v));
 
     let main_eval = evaluate_decode_at_skew(
         geom,
@@ -588,6 +619,8 @@ pub fn forecast_strata_plan(
         coord_layers,
         embd_offloaded_to_rpc0,
         zipf_s,
+        cal_nvme_dio,
+        cal_spec_alpha,
     );
     let floor_eval = evaluate_decode_at_skew(
         geom,
@@ -597,6 +630,8 @@ pub fn forecast_strata_plan(
         coord_layers,
         embd_offloaded_to_rpc0,
         0.0,
+        cal_nvme_dio,
+        cal_spec_alpha,
     );
 
     // 2K prefill (-ub 2048 1-sweep NVMe + RAM + VRAM/compute)

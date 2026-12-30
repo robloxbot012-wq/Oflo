@@ -61,9 +61,11 @@ jobs:
               throw "Missing expected Strata flag '$flag' in llama-server.exe --help"
             }
           }
-          $rpcHelp = & "$env:GITHUB_WORKSPACE\strata-dist\rpc-server.exe" --help 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "rpc-server.exe --help exited with $LASTEXITCODE" }
-          Write-Host "[strata-ci] Verified llama-server.exe and rpc-server.exe flags cleanly."
+          $rpcExe = Join-Path "$env:GITHUB_WORKSPACE\strata-dist" "ggml-rpc-server.exe"
+          if (-not (Test-Path $rpcExe)) { throw "Missing ggml-rpc-server.exe in strata-dist" }
+          $rpcHelp = & $rpcExe --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "ggml-rpc-server.exe --help exited with $LASTEXITCODE" }
+          Write-Host "[strata-ci] Verified llama-server.exe and ggml-rpc-server.exe flags cleanly."
       - name: Generate SHA-256 Checksums and Zip Drop-In
         shell: pwsh
         run: |

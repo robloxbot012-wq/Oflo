@@ -92,6 +92,10 @@ struct EngineConfig {
     #[serde(default)]
     spec_type: String,
     #[serde(default)]
+    moe_cache_cpu_share: f32,
+    #[serde(default)]
+    topology_fingerprint: String,
+    #[serde(default)]
     cluster: Option<ClusterRuntimeConfig>,
 }
 
@@ -141,6 +145,8 @@ impl Default for EngineConfig {
             load_mode: default_load_mode(),
             cache_ram_mib: 0,
             spec_type: String::new(),
+            moe_cache_cpu_share: 0.0,
+            topology_fingerprint: String::new(),
             cluster: None,
         }
     }
@@ -158,6 +164,8 @@ struct ParsedMtpCounters {
     prompt_seconds_total: f64,
     moe_cache_hits_total: u64,
     moe_cache_misses_total: u64,
+    moe_cache_bytes_uploaded_total: u64,
+    moe_cache_dio_bytes_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,8 +176,18 @@ struct StrataMetricsPrev {
     prompt_secs: f64,
     moe_cache_hits: u64,
     moe_cache_misses: u64,
+    moe_cache_dio_bytes: u64,
 }
 
+/// Internal calibration message sent from `/metrics` scraper to the async persistence task.
+#[derive(Debug, Clone, Copy)]
+struct StrataCalMsg {
+    sample: oflo_core::strata::StrataTelemetrySample,
+    nvme_dio_gbps: Option<f64>,
+    spec_accept_rate: Option<f64>,
+    cache_fraction: Option<f64>,
+    total_experts: Option<u32>,
+}
 #[derive(Debug, Clone)]
 struct MtpTelemetryCache {
     fetched_at: Instant,
@@ -213,6 +231,10 @@ fn parse_prometheus_mtp_metrics(raw: &str) -> ParsedMtpCounters {
             out.moe_cache_hits_total = val;
         } else if metric == "llamacpp:moe_cache_misses_total" {
             out.moe_cache_misses_total = val;
+        } else if metric == "llamacpp:moe_cache_bytes_uploaded_total" {
+            out.moe_cache_bytes_uploaded_total = val;
+        } else if metric == "llamacpp:moe_cache_dio_bytes_total" {
+            out.moe_cache_dio_bytes_total = val;
         }
     }
     out
@@ -608,7 +630,7 @@ struct AppState {
     active_model_cache: Mutex<Option<ActiveModelCache>>,
     mtp_cache: Mutex<Option<MtpTelemetryCache>>,
     strata_metrics_prev: Mutex<StrataMetricsPrev>,
-    strata_cal_tx: Option<tokio::sync::mpsc::Sender<oflo_core::strata::StrataTelemetrySample>>,
+    strata_cal_tx: Option<tokio::sync::mpsc::Sender<StrataCalMsg>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
 }
@@ -1663,6 +1685,8 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
     let mut prompt_seconds_total: f64 = 0.0;
     let mut moe_cache_hits_total: u64 = 0;
     let mut moe_cache_misses_total: u64 = 0;
+    let mut moe_cache_bytes_uploaded_total: u64 = 0;
+    let mut moe_cache_dio_bytes_total: u64 = 0;
     let mut backends_with_mtp: usize = 0;
     for (_, parsed_opt) in results {
         if let Some(c) = parsed_opt {
@@ -1679,9 +1703,47 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
             prompt_seconds_total += c.prompt_seconds_total;
             moe_cache_hits_total = moe_cache_hits_total.saturating_add(c.moe_cache_hits_total);
             moe_cache_misses_total = moe_cache_misses_total.saturating_add(c.moe_cache_misses_total);
+            moe_cache_bytes_uploaded_total =
+                moe_cache_bytes_uploaded_total.saturating_add(c.moe_cache_bytes_uploaded_total);
+            moe_cache_dio_bytes_total =
+                moe_cache_dio_bytes_total.saturating_add(c.moe_cache_dio_bytes_total);
         }
     }
-    let (delta_decode_tps, delta_prompt_tps, moe_hit_rate) = {
+    // Read live engine-config.json Strata fields (canonical topologyFingerprint & active moeCacheCpuShare).
+    let live_eng_cfg = fs::read_to_string(state.config_dir.join("engine-config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok());
+    let active_cpu_share = live_eng_cfg
+        .as_ref()
+        .and_then(|v| v.get("moeCacheCpuShare").and_then(Value::as_f64))
+        .map(|f| f as f32)
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or_else(|| {
+            if state.cfg.moe_cache_cpu_share > 0.0 {
+                state.cfg.moe_cache_cpu_share
+            } else {
+                0.35
+            }
+        });
+    let active_topo_fp = live_eng_cfg
+        .as_ref()
+        .and_then(|v| v.get("topologyFingerprint").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let s = state.cfg.topology_fingerprint.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        })
+        .unwrap_or_else(|| format!("backends={}:slots={}", total_backends, state.max_slots));
+    let live_spec_type = live_eng_cfg
+        .as_ref()
+        .and_then(|v| v.get("specType").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (delta_decode_tps, delta_prompt_tps, moe_hit_rate, delta_dio_gbps) = {
         let mut prev = state.strata_metrics_prev.lock().unwrap_or_else(|e| e.into_inner());
         let d_pred_toks = pred_tokens_total.saturating_sub(prev.tokens_predicted);
         let d_pred_secs = (pred_seconds_total - prev.tokens_predicted_secs).max(0.0);
@@ -1689,6 +1751,7 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
         let d_prompt_secs = (prompt_seconds_total - prev.prompt_secs).max(0.0);
         let d_hits = moe_cache_hits_total.saturating_sub(prev.moe_cache_hits);
         let d_misses = moe_cache_misses_total.saturating_sub(prev.moe_cache_misses);
+        let d_dio_bytes = moe_cache_dio_bytes_total.saturating_sub(prev.moe_cache_dio_bytes);
 
         let dec_tps = if d_pred_toks >= 16 && d_pred_secs > 0.01 {
             (d_pred_toks as f64) / d_pred_secs
@@ -1712,6 +1775,11 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
         } else {
             -1.0
         };
+        let dio_gbps = if d_dio_bytes > 0 && d_pred_secs > 0.05 {
+            Some((d_dio_bytes as f64) / 1e9 / d_pred_secs)
+        } else {
+            None
+        };
 
         if d_pred_toks >= 16 && d_pred_secs > 0.01 {
             if let Some(ref tx) = state.strata_cal_tx {
@@ -1721,10 +1789,9 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
                 } else {
                     meta.tag.as_str()
                 };
-                let topo_key = format!("backends={}:slots={}", total_backends, state.max_slots);
                 let sample = oflo_core::strata::StrataTelemetrySample {
                     model_fingerprint_hash: oflo_core::strata::calibration::fnv1a_hash_str(model_key),
-                    topology_fingerprint_hash: oflo_core::strata::calibration::fnv1a_hash_str(&topo_key),
+                    topology_fingerprint_hash: oflo_core::strata::calibration::fnv1a_hash_str(&active_topo_fp),
                     predicted_tokens: d_pred_toks.min(u32::MAX as u64) as u32,
                     decode_tok_per_sec: (d_pred_toks as f64) / d_pred_secs,
                     prompt_tok_per_sec: if d_prompt_toks >= 16 && d_prompt_secs > 0.005 {
@@ -1732,12 +1799,41 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
                     } else {
                         0.0
                     },
-                    cpu_share_used: 0.52,
+                    cpu_share_used: active_cpu_share,
                     moe_cache_hit_rate: hit_rate,
                     http_status: 200,
                     timed_out: false,
                 };
-                let _ = tx.try_send(sample);
+                let spec_accept_rate = if draft_tokens > 0 {
+                    Some((accepted_tokens as f64) / (draft_tokens as f64))
+                } else {
+                    None
+                };
+                let (cache_fraction, total_experts) = state
+                    .load_live_oflo_config()
+                    .and_then(|c| {
+                        let g = c.active_model.gguf?;
+                        let exp = g.expert_count.max(0) as u32;
+                        let routed_mb = g.routed_expert_bytes / (1024 * 1024);
+                        let cache_mb = live_eng_cfg
+                            .as_ref()
+                            .and_then(|v| v.get("moeCacheMiB").and_then(Value::as_u64))
+                            .unwrap_or(0);
+                        if exp > 1 && routed_mb > 0 && cache_mb > 0 {
+                            Some(((cache_mb as f64 / routed_mb as f64).clamp(0.01, 0.99), exp))
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|(f, e)| (Some(f), Some(e)))
+                    .unwrap_or((None, None));
+                let _ = tx.try_send(StrataCalMsg {
+                    sample,
+                    nvme_dio_gbps: dio_gbps,
+                    spec_accept_rate,
+                    cache_fraction,
+                    total_experts,
+                });
             }
             prev.tokens_predicted = pred_tokens_total;
             prev.tokens_predicted_secs = pred_seconds_total;
@@ -1745,6 +1841,7 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
             prev.prompt_secs = prompt_seconds_total;
             prev.moe_cache_hits = moe_cache_hits_total;
             prev.moe_cache_misses = moe_cache_misses_total;
+            prev.moe_cache_dio_bytes = moe_cache_dio_bytes_total;
         } else if pred_tokens_total < prev.tokens_predicted {
             // Engine restarted: reset delta baseline cleanly.
             *prev = StrataMetricsPrev {
@@ -1754,15 +1851,17 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
                 prompt_secs: prompt_seconds_total,
                 moe_cache_hits: moe_cache_hits_total,
                 moe_cache_misses: moe_cache_misses_total,
+                moe_cache_dio_bytes: moe_cache_dio_bytes_total,
             };
         }
         (
             (dec_tps * 100.0).round() / 100.0,
             (prm_tps * 100.0).round() / 100.0,
             if hit_rate >= 0.0 { Some((hit_rate * 1000.0).round() / 1000.0) } else { None },
+            dio_gbps.map(|v| (v * 100.0).round() / 100.0),
         )
     };
-    let configured_spec = state.cfg.spec_type.trim().to_string();
+    let configured_spec = live_spec_type.unwrap_or_else(|| state.cfg.spec_type.trim().to_string());
     let spec_type = if !configured_spec.is_empty() && configured_spec != "none" {
         configured_spec
     } else if draft_steps > 0
@@ -1804,6 +1903,13 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
         "strataDecodeTps": delta_decode_tps,
         "strataPromptTps": delta_prompt_tps,
         "strataMoeCacheHitRate": moe_hit_rate,
+        "moeCacheHitsTotal": moe_cache_hits_total,
+        "moeCacheMissesTotal": moe_cache_misses_total,
+        "moeCacheBytesUploadedTotal": moe_cache_bytes_uploaded_total,
+        "moeCacheDioBytesTotal": moe_cache_dio_bytes_total,
+        "strataDioThroughputGbps": delta_dio_gbps,
+        "activeCpuShare": active_cpu_share,
+        "topologyFingerprint": active_topo_fp,
     });
     let mut cache = state.mtp_cache.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(MtpTelemetryCache {
@@ -2963,13 +3069,25 @@ async fn main() {
     };
 
     let (strata_cal_tx, mut strata_cal_rx) =
-        tokio::sync::mpsc::channel::<oflo_core::strata::StrataTelemetrySample>(32);
+        tokio::sync::mpsc::channel::<StrataCalMsg>(32);
     let cal_state_dir = oflo_store.state_dir().to_path_buf();
     tokio::spawn(async move {
         let mut store = oflo_core::strata::StrataCalibrationStore::load(&cal_state_dir);
         let mut last_flush = Instant::now() - Duration::from_secs(10);
-        while let Some(sample) = strata_cal_rx.recv().await {
-            if store.record_sample(sample) && last_flush.elapsed() >= Duration::from_secs(5) {
+        while let Some(msg) = strata_cal_rx.recv().await {
+            let updated = store.record_sample(msg.sample);
+            if updated {
+                store.record_runtime_observations(
+                    msg.sample.model_fingerprint_hash,
+                    msg.sample.topology_fingerprint_hash,
+                    msg.nvme_dio_gbps,
+                    None,
+                    msg.spec_accept_rate,
+                    msg.cache_fraction,
+                    msg.total_experts,
+                );
+            }
+            if updated && last_flush.elapsed() >= Duration::from_secs(5) {
                 let _ = store.save(&cal_state_dir);
                 last_flush = Instant::now();
             }

@@ -390,13 +390,19 @@ pub fn build_engine_plan_with_options(
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
         .unwrap_or(DEFAULT_ROUTER_PORT as u64) as u16;
 
-    let engine_exe = eng_obj
-        .get("engineExe")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir));
+    // Always prefer `<engine_dir>/strata/llama-server.exe` when staged; fall back to configured/stock exe.
+    let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
+    let engine_exe = if resolved_strata_or_stock.is_file() {
+        resolved_strata_or_stock
+    } else {
+        eng_obj
+            .get("engineExe")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
+    };
     let state_dir_guess = engine_dir
         .parent()
         .map(|p| p.join("state"))
@@ -480,6 +486,7 @@ pub fn build_engine_plan_with_options(
             pcie_eff_gbps: 46.0,
             physical_cores: (logical_cores / 2).max(4),
             logical_cores,
+            drives: profiler::probe_fixed_storage_drives(true),
             ..Default::default()
         };
         let topology = crate::strata::ClusterTopology::solo(local_node);
@@ -500,11 +507,21 @@ pub fn build_engine_plan_with_options(
         } else {
             &resolved_tag
         });
-        let topo_hash = crate::strata::calibration::fnv1a_hash_str(&format!(
-            "{}:{}:{}",
-            gpu_vram_mb, ram_total, is_headless_server
-        ));
-        let cal_entry = cal_store.get(model_hash, topo_hash);
+        let model_prefix = format!("{model_hash:016x}:");
+        let cal_entry = eng_obj
+            .get("topologyFingerprint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|fp| {
+                cal_store.get(model_hash, crate::strata::calibration::fnv1a_hash_str(fp))
+            })
+            .or_else(|| {
+                cal_store
+                    .entries
+                    .values()
+                    .filter(|e| e.key.starts_with(&model_prefix))
+                    .max_by_key(|e| (e.oom_backoff_step > 0, e.last_updated_unix_sec, e.sample_count))
+            });
         Some(crate::strata::solve_topology_plan(
             &geom,
             &topology,
@@ -1828,6 +1845,13 @@ pub fn spawn_llama_server_configured(
     if uses_mmap_strata {
         ls_cmd.env("LLAMA_MOE_CACHE_DIRECT_IO", "1");
     }
+    if let Some(qd) = engine_cfg
+        .get("dioQueueDepth")
+        .and_then(Value::as_u64)
+        .filter(|&q| (4..=32).contains(&q))
+    {
+        ls_cmd.env("LLAMA_STRATA_DIO_QD", qd.to_string());
+    }
 
     if let Some(lib_dir) = engine_exe.parent() {
         let cuda13 = lib_dir.join("cuda_v13");
@@ -1841,10 +1865,15 @@ pub fn spawn_llama_server_configured(
         };
         if let Ok(cur_path) = env::var("PATH") {
             let sep = if cfg!(windows) { ";" } else { ":" };
+            let parent_fallback = lib_dir
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| format!("{}{sep}", p.display()))
+                .unwrap_or_default();
             ls_cmd.env(
                 "PATH",
                 format!(
-                    "{}{sep}{}{sep}{cur_path}",
+                    "{}{sep}{}{sep}{parent_fallback}{cur_path}",
                     use_dir.display(),
                     lib_dir.display()
                 ),
@@ -2468,15 +2497,15 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
 /// `llama.cpp` runtime (`llama-server.exe`, `ggml-rpc.dll`, `ggml-cpu*.dll`, `libomp.dll`,
 /// and the `b13642` `ggml-cuda.dll`).
 #[cfg(windows)]
-fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
-    let has_core = engine_dir.join("llama-server.exe").is_file()
-        && engine_dir.join("ggml-rpc.dll").is_file()
-        && engine_dir.join("libomp.dll").is_file()
-        && engine_dir.join("ggml-cuda.dll").is_file();
+fn is_complete_rpc_engine_dir(dir: &Path, require_libomp: bool) -> bool {
+    let has_core = dir.join("llama-server.exe").is_file()
+        && dir.join("ggml-rpc.dll").is_file()
+        && dir.join("ggml-cuda.dll").is_file()
+        && (!require_libomp || dir.join("libomp.dll").is_file());
     if !has_core {
         return false;
     }
-    let has_cpu_dll = fs::read_dir(engine_dir)
+    let has_cpu_dll = fs::read_dir(dir)
         .ok()
         .into_iter()
         .flatten()
@@ -2488,12 +2517,17 @@ fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
     if !has_cpu_dll {
         return false;
     }
-    // Check presence and sane non-stub size (>10 MiB) of ggml-cuda.dll instead of a brittle
-    // single-release exact byte count so valid Strata/CUDA+RPC builds never trigger surprise 300s downloads.
-    let cuda_len = fs::metadata(engine_dir.join("ggml-cuda.dll"))
+    let cuda_len = fs::metadata(dir.join("ggml-cuda.dll"))
         .map(|m| m.len())
         .unwrap_or(0);
     cuda_len >= 10 * 1024 * 1024
+}
+
+#[cfg(windows)]
+fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
+    is_complete_rpc_engine_dir(&engine_dir.join("strata"), false)
+        || is_complete_rpc_engine_dir(&engine_dir.join("strata").join("bin"), false)
+        || is_complete_rpc_engine_dir(engine_dir, true)
 }
 
 #[cfg(windows)]
@@ -2882,10 +2916,16 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
                 ensure_matched_b13642_rpc_engine_if_needed(&sd, &ed, has_rpc).await?;
-                let llama_exe = resolve_llama_server_exe(&ed);
-                if !llama_exe.is_file() {
-                    return Err(format!("llama-server not found at {}", llama_exe.display()));
-                }
+                let preferred_exe = crate::strata::resolve_strata_or_standard_exe(&ed);
+                let stock_exe = resolve_llama_server_exe(&ed);
+                let (mut llama_exe, mut effective_cfg) =
+                    if preferred_exe.is_file() && verify_rpc_engine_completeness(&preferred_exe, has_rpc).is_ok() {
+                        (preferred_exe, cfg_val.clone())
+                    } else if stock_exe.is_file() {
+                        (stock_exe.clone(), sanitize_cfg_for_stock_b13642(&cfg_val))
+                    } else {
+                        return Err(format!("llama-server not found at {}", preferred_exe.display()));
+                    };
                 verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
                 if !is_jstack_router_healthy(router_port).await {
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
@@ -2894,76 +2934,114 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 let _ = stop_verifyd_if_running(&sd, crate::cluster::models::DEFAULT_VERIFYD_PORT);
                 let _ = stop_llama_server_only_on_port(&sd, engine_port);
                 let log_path = sd.join("llama-server-prod.log");
-                let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-                let pid = spawn_llama_server_configured(
-                    &sd,
-                    &llama_exe,
-                    &cfg_val,
-                    &engine_host,
-                    engine_port,
-                    &model_path,
-                )?;
-                // Start jstack-router immediately alongside llama-server (with hold queue pre-armed)
-                // so :11434 responds in <200ms and queues requests while llama-server loads.
-                ensure_jstack_router_running_with_hold(
-                    &sd,
-                    &ed,
-                    &cfg_file,
-                    router_port,
-                    true,
-                    hold_timeout_ms,
-                )
-                .await;
                 let probe_host = if engine_host == "0.0.0.0" || engine_host == "::" {
                     "127.0.0.1"
                 } else {
                     engine_host.as_str()
                 };
-                match wait_for_health_or_exit(
-                    &format!("http://{probe_host}:{engine_port}/health"),
-                    Some(pid),
-                    load_timeout,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        let warmup_model = cfg_val
-                            .get("modelTag")
-                            .and_then(Value::as_str)
-                            .unwrap_or("default");
-                        let api_key = cfg_val.get("apiKey").and_then(Value::as_str);
-                        spawn_post_health_warmup(probe_host, engine_port, warmup_model, api_key);
-                        Ok(())
-                    }
-                    Ok(false) => {
-                        kill_pid_best_effort(pid);
-                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
-                        if tail.is_empty() {
-                            Err(format!(
-                                "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
-                                load_timeout.as_secs()
-                            ))
-                        } else {
-                            Err(format!(
+
+                // Allow 1 automatic stock b13642 fallback if engine/strata/ fails on startup (DLL/ABI).
+                for attempt in 0..2u8 {
+                    let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                    let spawn_res = spawn_llama_server_configured(
+                        &sd,
+                        &llama_exe,
+                        &effective_cfg,
+                        &engine_host,
+                        engine_port,
+                        &model_path,
+                    );
+                    let pid = match spawn_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let can_fallback = attempt == 0
+                                && llama_exe != stock_exe
+                                && stock_exe.is_file()
+                                && verify_rpc_engine_completeness(&stock_exe, has_rpc).is_ok();
+                            if can_fallback {
+                                llama_exe = stock_exe.clone();
+                                effective_cfg = sanitize_cfg_for_stock_b13642(&cfg_val);
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    ensure_jstack_router_running_with_hold(
+                        &sd,
+                        &ed,
+                        &cfg_file,
+                        router_port,
+                        true,
+                        hold_timeout_ms,
+                    )
+                    .await;
+                    match wait_for_health_or_exit(
+                        &format!("http://{probe_host}:{engine_port}/health"),
+                        Some(pid),
+                        load_timeout,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let warmup_model = effective_cfg
+                                .get("modelTag")
+                                .and_then(Value::as_str)
+                                .unwrap_or("default");
+                            let api_key = effective_cfg.get("apiKey").and_then(Value::as_str);
+                            spawn_post_health_warmup(probe_host, engine_port, warmup_model, api_key);
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            kill_pid_best_effort(pid);
+                            let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
+                            if is_cuda_oom_log_tail(&tail) {
+                                let step = persist_oom_backoff_from_cfg(&sd, &effective_cfg);
+                                return Err(format!(
+                                    "[OOM_BACKOFF_STEP={step}] llama-server (PID {pid}) hit CUDA OOM / timeout after {}s [log: {tail}]",
+                                    load_timeout.as_secs()
+                                ));
+                            }
+                            if tail.is_empty() {
+                                return Err(format!(
+                                    "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
+                                    load_timeout.as_secs()
+                                ));
+                            }
+                            return Err(format!(
                                 "llama-server (PID {pid}) timed out after {}s during RPC pool reconfigure [log: {tail}]",
                                 load_timeout.as_secs()
-                            ))
+                            ));
                         }
-                    }
-                    Err(e) => {
-                        kill_pid_best_effort(pid);
-                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
-                        if tail.is_empty() {
-                            Err(format!(
-                                "llama-server failed during RPC pool reconfigure (no new log output — possible mismatched CUDA/CPU DLL ABI or GPU OOM): {e}"
-                            ))
-                        } else {
-                            Err(format!(
+                        Err(e) => {
+                            kill_pid_best_effort(pid);
+                            let tail = read_new_log_tail_since(&log_path, log_start_offset, 20);
+                            if is_cuda_oom_log_tail(&tail) {
+                                let step = persist_oom_backoff_from_cfg(&sd, &effective_cfg);
+                                return Err(format!(
+                                    "[OOM_BACKOFF_STEP={step}] llama-server hit CUDA OOM during RPC pool reconfigure: {e} [log: {tail}]"
+                                ));
+                            }
+                            let can_fallback = attempt == 0
+                                && llama_exe != stock_exe
+                                && stock_exe.is_file()
+                                && verify_rpc_engine_completeness(&stock_exe, has_rpc).is_ok();
+                            if can_fallback {
+                                llama_exe = stock_exe.clone();
+                                effective_cfg = sanitize_cfg_for_stock_b13642(&cfg_val);
+                                continue;
+                            }
+                            if tail.is_empty() {
+                                return Err(format!(
+                                    "llama-server failed during RPC pool reconfigure (no new log output — possible mismatched CUDA/CPU DLL ABI or GPU OOM): {e}"
+                                ));
+                            }
+                            return Err(format!(
                                 "llama-server failed during RPC pool reconfigure: {e} [log: {tail}]"
-                            ))
+                            ));
                         }
                     }
                 }
+                Err("llama-server failed to start after stock fallback".to_string())
             }
         },
     )
@@ -3363,7 +3441,7 @@ pub fn run_doctor_with_options(
         })
         .filter(|p| p.is_file());
     let llama_exe = engine_cfg_exe.or_else(|| {
-        let p = resolve_llama_server_exe(&engine_dir);
+        let p = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
         p.is_file().then_some(p)
     });
     checks.push(match llama_exe {
@@ -3540,7 +3618,77 @@ pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
     PathBuf::from(exe_name)
 }
 
-/// Resolves pinned upstream `ggml-rpc-server` (or legacy `rpc-server`) executable for Backbone workers.
+/// Detects CUDA/VRAM out-of-memory signatures in `llama-server` startup logs.
+pub fn is_cuda_oom_log_tail(log_tail: &str) -> bool {
+    let lower = log_tail.to_ascii_lowercase();
+    lower.contains("cudamalloc failed")
+        || lower.contains("cuda error: out of memory")
+        || lower.contains("out of memory")
+        || lower.contains("failed to allocate") && lower.contains("cuda")
+        || lower.contains("not enough vram")
+}
+
+/// Strips Strata-only flags from an `engine-config.json` value so stock `llama-server b13642`
+/// launches cleanly during automatic fallback.
+pub fn sanitize_cfg_for_stock_b13642(cfg: &Value) -> Value {
+    let mut next = cfg.clone();
+    if let Some(obj) = next.as_object_mut() {
+        obj.insert("useCudaMailbox".to_string(), json!(false));
+        obj.insert("isStrataAcceleratedBinary".to_string(), json!(false));
+        obj.remove("perDeviceMoeCacheMiB");
+        obj.remove("dioQueueDepth");
+        if let Some(Value::Array(args)) = obj.get("resolvedLlamaServerArgs").cloned() {
+            let mut clean: Vec<Value> = Vec::with_capacity(args.len());
+            let mut i = 0usize;
+            while i < args.len() {
+                let s = args[i].as_str().unwrap_or("");
+                if s == "--strata-mailbox" {
+                    i += 1;
+                    continue;
+                }
+                if s == "--strata-dio-qd" {
+                    i += 2;
+                    continue;
+                }
+                if s == "--moe-cache-mib" && i + 1 < args.len() {
+                    let val = args[i + 1].as_str().unwrap_or("");
+                    let first = val.split(',').next().unwrap_or(val).trim();
+                    clean.push(Value::String("--moe-cache-mib".to_string()));
+                    clean.push(Value::String(first.to_string()));
+                    i += 2;
+                    continue;
+                }
+                clean.push(args[i].clone());
+                i += 1;
+            }
+            obj.insert("resolvedLlamaServerArgs".to_string(), Value::Array(clean));
+        }
+    }
+    next
+}
+
+fn persist_oom_backoff_from_cfg(state_dir: &Path, cfg: &Value) -> u32 {
+    let model_key = cfg
+        .get("modelDigest")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg.get("modelTag").and_then(Value::as_str))
+        .unwrap_or("unknown");
+    let topo_key = cfg
+        .get("topologyFingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    let mh = crate::strata::calibration::fnv1a_hash_str(model_key.trim());
+    let th = crate::strata::calibration::fnv1a_hash_str(topo_key.trim());
+    let mut store = crate::strata::StrataCalibrationStore::load(state_dir);
+    let step = store.record_oom_backoff(mh, th, None, None);
+    let _ = store.save(state_dir);
+    step
+}
+
+/// Resolves pinned upstream `ggml-rpc-server` (or `rpc-server`) executable for Backbone workers,
+/// preferring staged `<engine_dir>/strata/rpc-server` before standard `<engine_dir>`.
 pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
     if let Ok(env_exe) = env::var("OFLO_RPC_SERVER_EXE") {
         let p = PathBuf::from(env_exe.trim());
@@ -3553,8 +3701,15 @@ pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
     } else {
         ["ggml-rpc-server", "rpc-server"]
     };
-    for exe_name in names {
-        for c in [engine_dir.join("bin").join(exe_name), engine_dir.join(exe_name)] {
+    let search_dirs = [
+        engine_dir.join("strata"),
+        engine_dir.join("strata").join("bin"),
+        engine_dir.join("bin"),
+        engine_dir.to_path_buf(),
+    ];
+    for dir in &search_dirs {
+        for exe_name in names {
+            let c = dir.join(exe_name);
             if c.is_file() {
                 return c;
             }

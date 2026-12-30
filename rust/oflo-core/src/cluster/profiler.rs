@@ -352,8 +352,105 @@ struct Aligned4kPage([u8; 4096]);
 
 /// Runs a safe, self-cleaning unbuffered DirectIO sequential + random-4K read micro-probe inside
 /// `dir`, returning `(seq_read_mbps, rand4k_iops)`.
-/// Uses `FILE_FLAG_NO_BUFFERING` on Windows so results measure real NVMe media instead of DDR5
-/// page-cache memcpy, and lifts upper bounds to 32,000 MB/s + 4,000,000 IOPS for PCIe Gen 5+.
+/// Persisted 24-hour per-drive QD=16 DirectIO benchmark cache (`<state_dir>/drive-bench-cache.json`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DriveBenchDiskCache {
+    entries: std::collections::BTreeMap<String, DriveBenchDiskEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveBenchDiskEntry {
+    seq_read_mbps: f64,
+    rand4k_iops: f64,
+    measured_unix_sec: u64,
+}
+
+const DRIVE_BENCH_TTL_SECS: u64 = 24 * 3600;
+
+fn drive_bench_cache_path() -> std::path::PathBuf {
+    crate::config::OfloConfigStore::default_state_dir().join("drive-bench-cache.json")
+}
+
+fn drive_bench_mem_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, DriveBenchDiskEntry>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, DriveBenchDiskEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let path = drive_bench_cache_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(disk) = serde_json::from_str::<DriveBenchDiskCache>(&raw) {
+                for (k, v) in disk.entries {
+                    map.insert(k.to_ascii_uppercase(), v);
+                }
+            }
+        }
+        Mutex::new(map)
+    })
+}
+
+fn lookup_cached_drive_bench(drive_root: &str) -> Option<(f64, f64)> {
+    let key = drive_root.trim().to_ascii_uppercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let guard = drive_bench_mem_cache().lock().ok()?;
+    let entry = guard.get(&key)?;
+    if now.saturating_sub(entry.measured_unix_sec) < DRIVE_BENCH_TTL_SECS
+        && entry.seq_read_mbps.is_finite()
+        && entry.seq_read_mbps > 0.0
+    {
+        Some((entry.seq_read_mbps, entry.rand4k_iops))
+    } else {
+        None
+    }
+}
+
+fn store_cached_drive_bench(drive_root: &str, seq_read_mbps: f64, rand4k_iops: f64) {
+    let key = drive_root.trim().to_ascii_uppercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = DriveBenchDiskEntry {
+        seq_read_mbps,
+        rand4k_iops,
+        measured_unix_sec: now,
+    };
+    let snapshot = if let Ok(mut guard) = drive_bench_mem_cache().lock() {
+        guard.insert(key, entry);
+        let mut disk = DriveBenchDiskCache::default();
+        for (k, v) in guard.iter() {
+            disk.entries.insert(k.clone(), v.clone());
+        }
+        Some(disk)
+    } else {
+        None
+    };
+    if let Some(disk) = snapshot {
+        let path = drive_bench_cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&disk) {
+            let _ = crate::resilience::write_atomic_with_backup(
+                &path,
+                format!("{json}\n").as_bytes(),
+                crate::resilience::is_valid_json_bytes,
+            );
+        }
+    }
+}
+
+/// Benchmarks real unbuffered NVMe/SSD media throughput (`MB/s` and `4K IOPS`) in `dir`.
+///
+/// Uses `FILE_FLAG_NO_BUFFERING` on Windows with 16-way concurrent DirectIO reads (QD=16) so
+/// PCIe Gen 4 (~5–7 GB/s) and PCIe Gen 5 (~12–14.5 GB/s) NVMe drives are measured accurately
+/// instead of being throttled by single-threaded QD=1 latency or inflated by DDR5 page cache.
 pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64)> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
@@ -363,7 +460,7 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, vals)) = guard.get(dir) {
-            if ts.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(24 * 3600) {
+            if ts.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(DRIVE_BENCH_TTL_SECS) {
                 return Some(*vals);
             }
         }
@@ -381,15 +478,111 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     let _guard = CleanupGuard(file_path.clone());
 
     {
-        let mut f = File::create(&file_path).ok()?;
-        let chunk = vec![0xA5u8; 256 * 1024];
+        let mut f = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Write with FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH so probe pages
+                // never enter the Windows standby cache before we time unbuffered reads.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(0x2000_0000 | 0x8000_0000)
+                    .open(&file_path)
+                    .or_else(|_| File::create(&file_path))
+                    .ok()?
+            }
+            #[cfg(not(windows))]
+            {
+                File::create(&file_path).ok()?
+            }
+        };
+        let chunk = Box::new(Aligned4kChunk([0xA5u8; 256 * 1024]));
         let mut written = 0usize;
         while written < bytes_len {
-            let n = chunk.len().min(bytes_len - written);
-            f.write_all(&chunk[..n]).ok()?;
+            let n = chunk.0.len().min(bytes_len - written);
+            f.write_all(&chunk.0[..n]).ok()?;
             written += n;
         }
         f.sync_all().ok()?;
+    }
+
+    // Parallel QD=16 unbuffered sequential read pass (2 passes; take best media rate).
+    let chunk_size = 256 * 1024usize;
+    let total_chunks = (bytes_len / chunk_size).max(1);
+    let qd = total_chunks.min(16).max(1);
+    let mut best_seq_mbps = 0.0_f64;
+
+    for _pass in 0..2 {
+        let t_seq = Instant::now();
+        let total_read = std::sync::atomic::AtomicUsize::new(0);
+        let ok_flag = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|s| {
+            for tid in 0..qd {
+                let start_chunk = (tid * total_chunks) / qd;
+                let end_chunk = ((tid + 1) * total_chunks) / qd;
+                if start_chunk >= end_chunk {
+                    continue;
+                }
+                let path_ref = &file_path;
+                let total_ref = &total_read;
+                let ok_ref = &ok_flag;
+                s.spawn(move || {
+                    let opened = {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(0x0000_0001 | 0x0000_0002)
+                                .custom_flags(0x2000_0000)
+                                .open(path_ref)
+                                .or_else(|_| File::open(path_ref))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            File::open(path_ref)
+                        }
+                    };
+                    let Ok(mut tf) = opened else {
+                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    if tf.seek(SeekFrom::Start((start_chunk * chunk_size) as u64)).is_err() {
+                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    let mut buf = Box::new(Aligned4kChunk([0u8; 256 * 1024]));
+                    let mut local_read = 0usize;
+                    let want = (end_chunk - start_chunk) * chunk_size;
+                    while local_read < want {
+                        let step = buf.0.len().min(want - local_read);
+                        match tf.read(&mut buf.0[..step]) {
+                            Ok(0) => break,
+                            Ok(n) => local_read += n,
+                            Err(_) => {
+                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    total_ref.fetch_add(local_read, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+        let read_b = total_read.load(std::sync::atomic::Ordering::Relaxed);
+        if ok_flag.load(std::sync::atomic::Ordering::Relaxed) && read_b > 0 {
+            let seq_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
+            let mbps = ((read_b as f64) / (1024.0 * 1024.0)) / seq_secs;
+            if mbps > best_seq_mbps {
+                best_seq_mbps = mbps;
+            }
+        }
+    }
+
+    if best_seq_mbps <= 0.0 {
+        return None;
     }
 
     let mut f = {
@@ -409,19 +602,6 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
         }
     };
 
-    let mut chunk_buf = Box::new(Aligned4kChunk([0u8; 256 * 1024]));
-    let t_seq = Instant::now();
-    let mut total_read = 0usize;
-    loop {
-        let n = f.read(&mut chunk_buf.0).ok()?;
-        if n == 0 {
-            break;
-        }
-        total_read += n;
-    }
-    let seq_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
-    let seq_read_mbps = ((total_read as f64) / (1024.0 * 1024.0)) / seq_secs;
-
     let mut page = Box::new(Aligned4kPage([0u8; 4096]));
     let pages = (bytes_len / 4096).max(1);
     let ops = 64usize;
@@ -436,7 +616,7 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     let rand4k_iops = (ops as f64) / rand_secs;
 
     let measured = (
-        (seq_read_mbps.clamp(50.0, 32_000.0) * 10.0).round() / 10.0,
+        (best_seq_mbps.clamp(50.0, 32_000.0) * 10.0).round() / 10.0,
         (rand4k_iops.clamp(100.0, 4_000_000.0)).round(),
     );
     if let Ok(mut guard) = cache.lock() {
@@ -630,18 +810,35 @@ pub fn probe_fixed_storage_drives(run_io_probe: bool) -> Vec<StorageDriveProfile
         let mut rand4k_iops = default_iops;
         let mut provenance = "catalog".to_string();
 
-        if run_io_probe {
-            // Probe in a safe writable directory on the system drive or drive temp if available.
-            let probe_dir = std::env::temp_dir();
-            if probe_dir
+        if let Some((cached_seq, cached_iops)) = lookup_cached_drive_bench(&root) {
+            seq_read_mbps = cached_seq;
+            rand4k_iops = cached_iops;
+            provenance = "measured_dio_qd16".to_string();
+        } else if run_io_probe {
+            // Locate a writable directory on THIS drive (system temp for OS drive, or drive Temp/root for secondary Gen 5 NVMe drives).
+            let temp_dir = std::env::temp_dir();
+            let mut probe_candidates = Vec::new();
+            if temp_dir
                 .to_string_lossy()
                 .to_ascii_uppercase()
                 .starts_with(&root.to_ascii_uppercase())
             {
-                if let Some((seq, iops)) = micro_bench_directory_io(&probe_dir, 4) {
+                probe_candidates.push(temp_dir);
+            } else {
+                let root_path = std::path::PathBuf::from(&root);
+                let temp_sub = root_path.join("Temp");
+                if temp_sub.is_dir() {
+                    probe_candidates.push(temp_sub);
+                }
+                probe_candidates.push(root_path);
+            }
+            for probe_dir in probe_candidates {
+                if let Some((seq, iops)) = micro_bench_directory_io(&probe_dir, 8) {
                     seq_read_mbps = seq;
                     rand4k_iops = iops;
-                    provenance = "measured".to_string();
+                    provenance = "measured_dio_qd16".to_string();
+                    store_cached_drive_bench(&root, seq, iops);
+                    break;
                 }
             }
         }

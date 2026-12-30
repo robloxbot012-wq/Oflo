@@ -127,8 +127,14 @@ impl NvmeGen {
             return gen.effective_dio_gbps();
         }
         let seq_gbps = drive.seq_read_mbps / 1000.0;
+        let is_measured_dio = drive.provenance.eq_ignore_ascii_case("measured_dio_qd16")
+            || drive.provenance.eq_ignore_ascii_case("measured_dio");
+        if is_measured_dio {
+            // QD=16 DirectIO micro-bench already reflects unbuffered NVMe transfer; retain 95% net factor.
+            return (seq_gbps * 0.95).clamp(0.15, 28.0);
+        }
         match gen {
-            Self::Gen5 => (seq_gbps * (12.6 / 14.75)).clamp(8.0, 26.0),
+            Self::Gen5 => (seq_gbps * (12.6 / 14.75)).clamp(8.0, 28.0),
             Self::Gen4 => (seq_gbps * 0.80).clamp(3.0, 9.5),
             Self::Gen3 => (seq_gbps * 0.80).clamp(1.2, 4.2),
             Self::Sata => (seq_gbps * 0.82).clamp(0.25, 0.60),
@@ -193,6 +199,40 @@ pub fn safe_usable_vram_mb(total_vram_mb: u64, is_headless_server: bool) -> u64 
     total_vram_mb
         .saturating_sub(wddm_reserve)
         .saturating_sub(cuda_scratch)
+}
+
+/// Adaptive tight-pack usable VRAM (MiB) driven by persisted OOM backoff step (`0..=3`)
+/// and optional empirical per-device reserve floor:
+/// - `step == 0`: ~92–94% VRAM (`4.5% + 384 MiB` headless, `6.0% + 384 MiB` display workstation).
+/// - `step == 1`: tight reserve + `1024 MiB`.
+/// - `step == 2`: tight reserve + `2048 MiB`.
+/// - `step >= 3`: exact conservative `safe_usable_vram_mb` floor.
+pub fn calibrated_usable_vram_mb(
+    total_vram_mb: u64,
+    is_headless_server: bool,
+    oom_backoff_step: u32,
+    empirical_reserve_mb: Option<u64>,
+) -> u64 {
+    if total_vram_mb == 0 {
+        return 0;
+    }
+    let conservative_usable = safe_usable_vram_mb(total_vram_mb, is_headless_server);
+    let conservative_reserve = total_vram_mb.saturating_sub(conservative_usable);
+    let tight_pct = if is_headless_server { 0.045 } else { 0.06 };
+    let tight_scratch = if total_vram_mb >= 4096 {
+        384
+    } else {
+        (total_vram_mb / 10).min(256)
+    };
+    let tight_reserve = ((total_vram_mb as f64) * tight_pct).round() as u64 + tight_scratch;
+    let step_reserve = match oom_backoff_step {
+        0 => tight_reserve,
+        1 => tight_reserve.saturating_add(1024).min(conservative_reserve),
+        2 => tight_reserve.saturating_add(2048).min(conservative_reserve),
+        _ => conservative_reserve,
+    };
+    let final_reserve = step_reserve.max(empirical_reserve_mb.unwrap_or(0));
+    total_vram_mb.saturating_sub(final_reserve)
 }
 
 /// Canonical safe usable host RAM (MiB) available to Strata expert tiers and Engram windows.
@@ -351,10 +391,20 @@ impl TopologyNode {
     }
 
     pub fn usable_vram_mb(&self) -> u64 {
+        self.calibrated_usable_vram_mb(0, None)
+    }
+
+    pub fn calibrated_usable_vram_mb(
+        &self,
+        oom_backoff_step: u32,
+        empirical_reserve_mb: Option<u64>,
+    ) -> u64 {
         self.gpus.iter().fold(0u64, |acc, g| {
-            acc.saturating_add(safe_usable_vram_mb(
+            acc.saturating_add(calibrated_usable_vram_mb(
                 g.vram_total_mb,
                 self.is_headless_server,
+                oom_backoff_step,
+                empirical_reserve_mb,
             ))
         })
     }

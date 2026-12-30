@@ -2852,6 +2852,8 @@ pub struct InferencePoolOptions {
     pub transport_mode: crate::cluster::models::ClusterTransportMode,
     /// Optional local engine directory so `solve_topology_plan` probes the actual staged `llama-server.exe`.
     pub engine_dir: Option<std::path::PathBuf>,
+    /// Optional local state directory so `solve_topology_plan` loads persisted `strata-calibration.json`.
+    pub state_dir: Option<std::path::PathBuf>,
 }
 
 /// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
@@ -3196,12 +3198,35 @@ pub fn plan_inference_pool_with_options(
                 crate::strata::probe_binary_caps(&exe)
             })
             .unwrap_or_default();
+        let cal_state_dir = opts
+            .state_dir
+            .clone()
+            .or_else(|| {
+                opts.engine_dir
+                    .as_deref()
+                    .and_then(|ed| ed.parent().map(|p| p.join("state")))
+            })
+            .unwrap_or_else(crate::config::OfloConfigStore::default_state_dir);
+        let cal_store = crate::strata::StrataCalibrationStore::load(&cal_state_dir);
+        let model_key = if !model_digest.trim().is_empty() {
+            model_digest.trim()
+        } else {
+            model_tag.trim()
+        };
+        let model_hash = crate::strata::calibration::fnv1a_hash_str(model_key);
+        let model_prefix = format!("{model_hash:016x}:");
+        // Prefer the most recently updated calibration entry (including OOM backoff & Zipf s) for this model.
+        let cal_entry = cal_store
+            .entries
+            .values()
+            .filter(|e| e.key.starts_with(&model_prefix))
+            .max_by_key(|e| (e.oom_backoff_step > 0, e.last_updated_unix_sec, e.sample_count));
         Some(crate::strata::solve_topology_plan(
             &geom,
             &topo,
             &sp,
             &caps,
-            None,
+            cal_entry,
         ))
     };
 

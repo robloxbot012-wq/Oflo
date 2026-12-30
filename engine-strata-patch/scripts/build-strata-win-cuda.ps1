@@ -70,13 +70,18 @@ if ($CcclVersion) {
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
 $jobs = [Math]::Max(2, [Environment]::ProcessorCount - 1)
-& cmake --build $BuildDir --config Release --target llama-server rpc-server -j $jobs
+& cmake --build $BuildDir --config Release --target llama-server ggml-rpc-server -j $jobs
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $BinDir = Join-Path $BuildDir "bin"
-Get-ChildItem -Path $BinDir -Include "llama-server.exe", "rpc-server.exe", "*.dll" -Recurse | ForEach-Object {
+Get-ChildItem -Path $BinDir -Include "llama-server.exe", "ggml-rpc-server.exe", "rpc-server.exe", "*.dll" -Recurse | ForEach-Object {
     Copy-Item -Force $_.FullName (Join-Path $OutDir $_.Name)
+}
+$ggmlRpc = Join-Path $OutDir "ggml-rpc-server.exe"
+$legacyRpc = Join-Path $OutDir "rpc-server.exe"
+if ((Test-Path $ggmlRpc) -and -not (Test-Path $legacyRpc)) {
+    Copy-Item -Force $ggmlRpc $legacyRpc
 }
 if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH "bin"))) {
     $cudaBin = Join-Path $env:CUDA_PATH "bin"

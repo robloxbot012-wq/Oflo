@@ -44,7 +44,30 @@ pub struct StrataBinaryCaps {
     /// Strictly `false` on Windows (`llama.cpp` `--kv-offload-dir` is Linux/macOS-only).
     pub supports_kv_offload_dir: bool,
     pub supports_fit_flag: bool,
+    /// True when the binary exposes Patch `0003` `--strata-dio-qd N` pooled overlapped DirectIO.
+    #[serde(default)]
+    pub supports_async_dio_qd: bool,
+    /// Maximum supported DirectIO queue depth (`8` stock b13642, `32` with Patch `0003`).
+    #[serde(default = "default_stock_dio_max_qd")]
+    pub dio_max_qd: u32,
+    /// Speculative decoding engines advertised in `--spec-type` help text.
+    #[serde(default)]
+    pub supported_spec_types: Vec<String>,
     pub build_signature: String,
+}
+
+fn default_stock_dio_max_qd() -> u32 {
+    8
+}
+
+fn default_b13642_spec_types() -> Vec<String> {
+    vec![
+        "draft-mtp".to_string(),
+        "ngram-mod".to_string(),
+        "ngram-map-k4v".to_string(),
+        "ngram-map-k".to_string(),
+        "ngram-simple".to_string(),
+    ]
 }
 
 impl StrataBinaryCaps {
@@ -62,6 +85,9 @@ impl StrataBinaryCaps {
             supports_lazy_mode: true,
             supports_kv_offload_dir: false,
             supports_fit_flag: true,
+            supports_async_dio_qd: false,
+            dio_max_qd: 8,
+            supported_spec_types: default_b13642_spec_types(),
             build_signature: "stock-b13642".to_string(),
         }
     }
@@ -80,8 +106,17 @@ impl StrataBinaryCaps {
             supports_lazy_mode: true,
             supports_kv_offload_dir: false,
             supports_fit_flag: true,
+            supports_async_dio_qd: true,
+            dio_max_qd: 32,
+            supported_spec_types: default_b13642_spec_types(),
             build_signature: "strata-accelerated-b13642".to_string(),
         }
+    }
+
+    pub fn supports_spec_type(&self, kind: &str) -> bool {
+        self.supported_spec_types
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(kind))
     }
 }
 
@@ -124,9 +159,37 @@ pub fn resolve_strata_or_standard_exe(engine_dir: &Path) -> PathBuf {
     crate::engine::resolve_llama_server_exe(engine_dir)
 }
 
+/// Resolves the preferred `rpc-server` executable in strict priority order:
+/// 1. `OFLO_STRATA_RPC_SERVER_EXE` environment override (when pointing to an existing file)
+/// 2. `<engine_dir>/strata/rpc-server[.exe]` (or `<engine_dir>/strata/bin/rpc-server[.exe]`)
+/// 3. Standard `crate::engine::resolve_rpc_server_exe(engine_dir)`.
+pub fn resolve_strata_or_standard_rpc_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_exe) = env::var("OFLO_STRATA_RPC_SERVER_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let names: [&str; 2] = if cfg!(windows) {
+        ["ggml-rpc-server.exe", "rpc-server.exe"]
+    } else {
+        ["ggml-rpc-server", "rpc-server"]
+    };
+    let strata_dirs = [engine_dir.join("strata"), engine_dir.join("strata").join("bin")];
+    for dir in &strata_dirs {
+        for exe_name in names {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    crate::engine::resolve_rpc_server_exe(engine_dir)
+}
+
 /// Parses `llama-server --help` output into deterministic [`StrataBinaryCaps`].
 ///
-/// - When `--moe-cache-mib M0,M1` or `--moe-cache-per-device` is detected -> `PerDeviceList`.
+/// - When `--moe-cache-mib N[,M1,...]`, `M0,M1`, or `--moe-cache-per-device` is detected -> `PerDeviceList`.
 /// - When `--moe-cache-mib` is present without per-device list -> `CpuMoeDevicesOnly`
 ///   (empirically verified on shipped `b13642`).
 /// - `--kv-offload-dir` is strictly forced `false` when `os_is_windows == true`.
@@ -138,11 +201,16 @@ pub fn parse_help_text_into_caps(
     let lower = help_text.to_ascii_lowercase();
     let supports_moe_cache = lower.contains("--moe-cache-mib");
     let has_per_device_list = lower.contains("--moe-cache-per-device")
+        || lower.contains("--moe-cache-mib n[,m1")
         || lower.contains("--moe-cache-mib m0,m1")
+        || lower.contains("--moe-cache-mib m0[,m1")
         || lower.contains("--moe-cache-mib c0,c1")
         || lower.contains("--moe-cache-mib <m0,m1")
-        || lower.contains("--moe-cache-mib <c0,c1");
+        || lower.contains("--moe-cache-mib <c0,c1")
+        || lower.contains("per-device list m0,m1");
     let supports_cuda_mailbox = lower.contains("--strata-mailbox");
+    let supports_async_dio_qd = lower.contains("--strata-dio-qd");
+    let dio_max_qd = if supports_async_dio_qd { 32 } else { 8 };
     let supports_moe_cache_metrics =
         lower.contains("moe_cache_hits") || lower.contains("--strata-metrics") || supports_cuda_mailbox;
     let supports_ncffn = lower.contains("-ncffn") || lower.contains("--n-cpu-ffn");
@@ -150,6 +218,24 @@ pub fn parse_help_text_into_caps(
     let supports_lazy_mode = lower.contains("--lazy-mode");
     let supports_kv_offload_dir = !os_is_windows && lower.contains("--kv-offload-dir");
     let supports_fit_flag = lower.contains("--fit");
+
+    let mut supported_spec_types = Vec::new();
+    for spec_name in [
+        "draft-mtp",
+        "draft-simple",
+        "ngram-mod",
+        "ngram-map-k4v",
+        "ngram-map-k",
+        "ngram-simple",
+        "ngram-cache",
+    ] {
+        if lower.contains(spec_name) {
+            supported_spec_types.push(spec_name.to_string());
+        }
+    }
+    if supported_spec_types.is_empty() && lower.contains("--spec-type") {
+        supported_spec_types.push("ngram-simple".to_string());
+    }
 
     let moe_cache_split_behavior = if has_per_device_list {
         MoeCacheSplitBehavior::PerDeviceList
@@ -159,7 +245,8 @@ pub fn parse_help_text_into_caps(
         MoeCacheSplitBehavior::UnprobedConservative
     };
 
-    let is_strata_accelerated = supports_cuda_mailbox || has_per_device_list;
+    let is_strata_accelerated =
+        supports_cuda_mailbox || has_per_device_list || supports_async_dio_qd;
     let build_signature = extract_build_signature(help_text, is_strata_accelerated);
 
     StrataBinaryCaps {
@@ -174,6 +261,9 @@ pub fn parse_help_text_into_caps(
         supports_lazy_mode,
         supports_kv_offload_dir,
         supports_fit_flag,
+        supports_async_dio_qd,
+        dio_max_qd,
+        supported_spec_types,
         build_signature,
     }
 }
@@ -284,7 +374,7 @@ mod tests {
 
     #[test]
     fn strata_accelerated_help_detects_per_device_list_and_cuda_mailbox() {
-        let help = "usage: llama-server (strata)\n  --load-mode auto|none|mmap|dio\n  --lazy-mode auto|on|off\n  --moe-cache-mib M0,M1\n  --strata-mailbox\n  --fit on|off\n";
+        let help = "usage: llama-server (strata)\n  --load-mode auto|none|mmap|dio\n  --lazy-mode auto|on|off\n  --moe-cache-mib N[,M1,...]  per-device list M0,M1,...\n  --strata-mailbox\n  --strata-dio-qd N\n  --spec-type none,draft-mtp,ngram-simple,ngram-map-k4v,ngram-mod\n  --fit on|off\n";
         let caps = parse_help_text_into_caps(Path::new("strata/llama-server.exe"), help, true);
         assert!(caps.is_strata_accelerated);
         assert_eq!(
@@ -292,7 +382,12 @@ mod tests {
             MoeCacheSplitBehavior::PerDeviceList
         );
         assert!(caps.supports_cuda_mailbox);
+        assert!(caps.supports_async_dio_qd);
+        assert_eq!(caps.dio_max_qd, 32);
         assert!(caps.supports_moe_cache_metrics);
+        assert!(caps.supports_spec_type("ngram-mod"));
+        assert!(caps.supports_spec_type("ngram-map-k4v"));
+        assert!(caps.supports_spec_type("ngram-simple"));
         assert!(!caps.supports_kv_offload_dir);
     }
 }

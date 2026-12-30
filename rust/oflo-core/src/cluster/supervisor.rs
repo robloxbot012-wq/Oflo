@@ -2000,7 +2000,7 @@ impl ClusterSupervisorState {
         };
         let mut strata_policy = cfg.cluster.training.strata.clone();
         if strata_policy.strata_nvme_cache_dir.trim().is_empty() {
-            let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+            let drives = crate::cluster::profiler::probe_fixed_storage_drives(true);
             let resolved_nvme = crate::strata::resolve_fastest_strata_train_cache_dir(
                 &drives,
                 &strata_policy.strata_nvme_cache_dir,
@@ -4142,6 +4142,7 @@ impl ClusterSupervisorState {
             strata_mode: cfg.strata_mode,
             transport_mode: cfg.cluster.transport_mode,
             engine_dir: Some(self.config_store.resolve_engine_dir()),
+            state_dir: Some(self.config_store.state_dir().to_path_buf()),
         };
         let plan = plan_inference_pool_with_options(
             self.lease_registry.current_epoch(),
@@ -4411,6 +4412,7 @@ impl ClusterSupervisorState {
                         strata_mode: cfg.strata_mode,
                         transport_mode: cfg.cluster.transport_mode,
                         engine_dir: Some(engine_dir.clone()),
+                        state_dir: Some(st_collect.config_store.state_dir().to_path_buf()),
                     },
                     training_active: st_collect.is_cluster_training_active(),
                     router_base_url,

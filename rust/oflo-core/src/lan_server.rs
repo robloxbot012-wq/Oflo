@@ -1334,7 +1334,7 @@ fn build_live_strata_plan_response(st: &LanServerState, req: &StrataPlanRequest)
     } else {
         let vram_mb = st.effective_vram_total_mb(&cfg, true).max(0) as u64;
         let (ram_tot, ram_free) = profiler::probe_total_and_free_ram_mb();
-        let drives = profiler::probe_fixed_storage_drives(false);
+        let drives = profiler::probe_fixed_storage_drives(true);
         vec![strata::TopologyNode {
             node_id: "local".to_string(),
             host_name: cfg.machine_name.clone(),

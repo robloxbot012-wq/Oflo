@@ -24,17 +24,19 @@ pub use args::{
     apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env, emit_verifyd_args,
 };
 pub use binary_probe::{
-    probe_binary_caps, resolve_strata_or_standard_exe, MoeCacheSplitBehavior, StrataBinaryCaps,
+    probe_binary_caps, resolve_strata_or_standard_exe, resolve_strata_or_standard_rpc_exe,
+    MoeCacheSplitBehavior, StrataBinaryCaps,
 };
 pub use calibration::{
-    StrataCalibrationEntry, StrataCalibrationStore, StrataTelemetrySample,
-    CALIBRATION_SCHEMA_VERSION,
+    invert_zipf_s, StrataCalibrationEntry, StrataCalibrationStore, StrataTelemetrySample,
+    CALIBRATION_SCHEMA_VERSION, MAX_OOM_BACKOFF_STEP,
 };
 pub use envelope::{
-    hardware_preset_cluster_server24_host16, hardware_preset_host_5080_solo,
-    hardware_preset_server_blackwell_solo, lookup_gpu_bandwidth_gbps, rank_drives_fastest_first,
-    safe_usable_ram_mb, safe_usable_vram_mb, select_coordinator_drive,
-    select_primary_coordinator_index, ClusterTopology, NvmeGen, TopologyNode,
+    calibrated_usable_vram_mb, hardware_preset_cluster_server24_host16,
+    hardware_preset_host_5080_solo, hardware_preset_server_blackwell_solo,
+    lookup_gpu_bandwidth_gbps, rank_drives_fastest_first, safe_usable_ram_mb, safe_usable_vram_mb,
+    select_coordinator_drive, select_primary_coordinator_index, ClusterTopology, NvmeGen,
+    TopologyNode,
 };
 pub use geometry::{
     clamp_manual_context, estimate_worker_kv_cache_mb, find_moe_preset, from_gguf_header_and_bytes,
@@ -267,6 +269,18 @@ pub struct StrataPlanSummary {
     pub bottleneck_tier: String,
     pub selected_drive_root: Option<String>,
     pub provenance: String,
+    /// Active DirectIO queue depth emitted via `--strata-dio-qd` (when supported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dio_queue_depth: Option<u32>,
+    /// Active speculative decoding strategy (`draft-mtp`, `ngram-mod,ngram-simple`, or `none`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_type: Option<String>,
+    /// Persisted OOM backoff step (`0` = tight 92–94% pack, `3` = conservative floor).
+    #[serde(default)]
+    pub oom_backoff_step: u32,
+    /// Effective Coordinator NVMe DirectIO bandwidth (GB/s) used by the solver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_nvme_dio_gbps: Option<f64>,
 }
 
 /// Single authoritative placement plan consumed across Standalone, LAN, Cluster, `oflo-verifyd`,
@@ -307,6 +321,15 @@ pub struct StrataTopologyPlan {
     pub selected_drive: DriveSelectionResult,
     pub backend_binary: PathBuf,
     pub is_strata_accelerated_binary: bool,
+    /// Pooled DirectIO queue depth (`16` Gen 4 / `32` Gen 5) emitted when Patch `0003` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dio_queue_depth: Option<u32>,
+    /// Persisted OOM backoff step (`0..=3`) applied while sizing VRAM budgets.
+    #[serde(default)]
+    pub oom_backoff_step: u32,
+    /// Effective Coordinator NVMe DirectIO throughput (GB/s) used by the solver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_nvme_dio_gbps: Option<f64>,
     pub topology_fingerprint: String,
     pub forecast: StrataForecast,
     pub advisories: Vec<String>,
@@ -323,6 +346,10 @@ impl StrataTopologyPlan {
             } => (*effective_coord_cache_mib, *moe_cache_cpu_share),
             _ => (0, 0.0),
         };
+        let measured_nvme_dio_gbps = self
+            .effective_nvme_dio_gbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 100.0).round() / 100.0);
         StrataPlanSummary {
             mode: self.strata_mode,
             fit_tier: self.fit_tier,
@@ -346,6 +373,11 @@ impl StrataTopologyPlan {
             bottleneck_tier: self.forecast.bottleneck_tier.clone(),
             selected_drive_root: self.selected_drive.selected_drive_root.clone(),
             provenance: self.forecast.provenance.clone(),
+            dio_queue_depth: self.dio_queue_depth,
+            spec_type: (!self.spec_type.is_empty() && self.spec_type != "none")
+                .then(|| self.spec_type.clone()),
+            oom_backoff_step: self.oom_backoff_step,
+            measured_nvme_dio_gbps,
         }
     }
 }

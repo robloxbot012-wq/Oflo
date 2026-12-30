@@ -1638,26 +1638,63 @@ impl InferenceOrchestratorActor {
         };
         self.publish_snapshot();
 
-        let reconf_opts = RpcPoolReconfigureOptions {
-            device_order: plan.device_order.clone(),
-            rpc_endpoints: plan.rpc_endpoints.clone(),
-            tensor_split: if plan.tensor_split.is_empty() {
-                None
-            } else {
-                Some(plan.tensor_split.clone())
-            },
-            strata_plan: plan.strata_plan.clone(),
-            load_timeout,
-            hold_timeout_ms,
-            // Orchestrator already owns the router hold-queue bracket (true before drain,
-            // false strictly AFTER push_router_backends + push_router_bridge_config).
-            router_reconfiguring_url: None,
-        };
+        let mut active_plan = plan.clone();
+        let mut reload_res = Err("unattempted".to_string());
+        for oom_attempt in 0..=crate::strata::MAX_OOM_BACKOFF_STEP {
+            let reconf_opts = RpcPoolReconfigureOptions {
+                device_order: active_plan.device_order.clone(),
+                rpc_endpoints: active_plan.rpc_endpoints.clone(),
+                tensor_split: if active_plan.tensor_split.is_empty() {
+                    None
+                } else {
+                    Some(active_plan.tensor_split.clone())
+                },
+                strata_plan: active_plan.strata_plan.clone(),
+                load_timeout,
+                hold_timeout_ms,
+                // Orchestrator already owns the router hold-queue bracket (true before drain,
+                // false strictly AFTER push_router_backends + push_router_bridge_config).
+                router_reconfiguring_url: None,
+            };
+            reload_res = self
+                .hooks
+                .reload_llama_server(input.state_dir.clone(), input.engine_dir.clone(), reconf_opts)
+                .await;
 
-        let reload_res = self
-            .hooks
-            .reload_llama_server(input.state_dir.clone(), input.engine_dir.clone(), reconf_opts)
-            .await;
+            let hit_oom = match &reload_res {
+                Ok(outcome) if outcome.ok => false,
+                Ok(outcome) => {
+                    let msg = outcome
+                        .error_detail
+                        .as_deref()
+                        .unwrap_or(&outcome.message);
+                    msg.contains("[OOM_BACKOFF_STEP=") || crate::engine::is_cuda_oom_log_tail(msg)
+                }
+                Err(err) => {
+                    err.contains("[OOM_BACKOFF_STEP=") || crate::engine::is_cuda_oom_log_tail(err)
+                }
+            };
+            if hit_oom && oom_attempt < crate::strata::MAX_OOM_BACKOFF_STEP {
+                // Reload newly persisted oom_backoff_step from strata-calibration.json and re-solve.
+                active_plan = plan_inference_pool_with_options(
+                    input.cluster_epoch,
+                    &input.coordinator_ip,
+                    &input.auth_token,
+                    &input.primary_node,
+                    planning_workers,
+                    &input.model_tag,
+                    &input.model_digest,
+                    input.model_gguf_mb,
+                    input.kv_cache_mb,
+                    input.primary_max_slots,
+                    input.ctx_size,
+                    &opts,
+                );
+                continue;
+            }
+            break;
+        }
+        let plan = active_plan;
 
         match reload_res {
             Ok(outcome) if outcome.ok => {

@@ -37,7 +37,9 @@ const MIB_U64: u64 = 1024 * 1024;
 const MIB_F64: f64 = 1_048_576.0;
 const EXTRA_UB2048_SCRATCH_MB: u64 = 256;
 const LARGE_MOE_UB2048_SCRATCH_MB: u64 = 4096;
+const LARGE_MOE_UB2048_TIGHT_SCRATCH_MB: u64 = 2048;
 const RPC_TRAILING_COMPUTE_RESERVE_MB: u64 = 768;
+const RPC_TRAILING_COMPUTE_TIGHT_RESERVE_MB: u64 = 512;
 const RPC_TRAILING_OUTPUT_RESERVE_MAX_MB: u64 = 512;
 const ENGRAM_HOT_RAM_RESERVE_MB: u64 = 1536;
 
@@ -50,11 +52,15 @@ fn kv_budget_mb_for(geom: &StrataModelGeometry, kv_type: &str, total_tokens: i32
     (bytes / MIB_F64).ceil().max(64.0) as u64
 }
 
-fn compute_coord_scratch_mb(geom: &StrataModelGeometry, ubatch_size: u32) -> u64 {
+fn compute_coord_scratch_mb(geom: &StrataModelGeometry, ubatch_size: u32, oom_backoff_step: u32) -> u64 {
     let is_large_moe = geom.is_moe()
         && (geom.total_model_bytes >= 64 * 1024 * MIB_U64 || geom.embedding_length >= 4096);
     if is_large_moe && ubatch_size >= 2048 {
-        LARGE_MOE_UB2048_SCRATCH_MB
+        match oom_backoff_step {
+            0 => LARGE_MOE_UB2048_TIGHT_SCRATCH_MB,
+            1 => 3072,
+            _ => LARGE_MOE_UB2048_SCRATCH_MB,
+        }
     } else if is_large_moe {
         768
     } else {
@@ -62,10 +68,27 @@ fn compute_coord_scratch_mb(geom: &StrataModelGeometry, ubatch_size: u32) -> u64
     }
 }
 
-fn trailing_rpc_reserve_mb(geom: &StrataModelGeometry) -> u64 {
+fn trailing_rpc_reserve_mb(geom: &StrataModelGeometry, oom_backoff_step: u32) -> u64 {
     let output_est = (bytes_to_mib_ceil(geom.embd_and_output_bytes) / 2)
         .min(RPC_TRAILING_OUTPUT_RESERVE_MAX_MB);
-    RPC_TRAILING_COMPUTE_RESERVE_MB.saturating_add(output_est)
+    let compute_res = match oom_backoff_step {
+        0 => RPC_TRAILING_COMPUTE_TIGHT_RESERVE_MB,
+        1 => 640,
+        _ => RPC_TRAILING_COMPUTE_RESERVE_MB,
+    };
+    compute_res.saturating_add(output_est)
+}
+
+fn calibrated_device_vram_mb(
+    node: &TopologyNode,
+    dev_index: usize,
+    calibration: Option<&StrataCalibrationEntry>,
+) -> u64 {
+    let step = calibration.map(|c| c.oom_backoff_step).unwrap_or(0);
+    let emp = calibration
+        .and_then(|c| c.safe_vram_reserve_mb_per_dev.get(dev_index).copied())
+        .filter(|&v| v > 0);
+    node.calibrated_usable_vram_mb(step, emp)
 }
 
 fn resolve_threads_for_tier(primary: &TopologyNode, fit_tier: StrataFitTier) -> (u32, u32) {
@@ -407,8 +430,9 @@ fn evaluate_moe_candidate(
         .saturating_add(total_layers as u64 - 1))
         / (total_layers as u64);
 
-    let coord_vram_mb = primary.usable_vram_mb();
-    let scratch_req = compute_coord_scratch_mb(geom, 2048);
+    let oom_backoff_step = calibration.map(|c| c.oom_backoff_step).unwrap_or(0);
+    let coord_vram_mb = calibrated_device_vram_mb(primary, 0, calibration);
+    let scratch_req = compute_coord_scratch_mb(geom, 2048, oom_backoff_step);
     let extra_scratch =
         if coord_vram_mb > coord_non_exp_mb.saturating_add(coord_kv_mb).saturating_add(scratch_req) {
             scratch_req
@@ -440,10 +464,11 @@ fn evaluate_moe_candidate(
             used = used.saturating_add(embd_mb);
         }
         if Some(idx) == last_active_peer_idx {
-            used = used.saturating_add(trailing_rpc_reserve_mb(geom));
+            used = used.saturating_add(trailing_rpc_reserve_mb(geom, oom_backoff_step));
         }
         cursor = end;
-        let slack = peer.usable_vram_mb().saturating_sub(used);
+        let peer_vram = calibrated_device_vram_mb(peer, 1 + idx, calibration);
+        let slack = peer_vram.saturating_sub(used);
         let w_i = (count as f64) / (total_layers as f64);
         peer_slacks_and_weights.push((slack, w_i));
         active_peers.push((peer, count));
@@ -705,9 +730,14 @@ pub fn solve_topology_plan(
     };
 
     let total_layers = geom.total_layers.max(1);
-    let coord_vram_mb = primary.usable_vram_mb();
+    let oom_backoff_step = calibration.map(|c| c.oom_backoff_step).unwrap_or(0);
+    let coord_vram_mb = calibrated_device_vram_mb(primary, 0, calibration);
     let coord_ram_mb = primary.usable_ram_mb();
-    let total_rpc_vram_mb: u64 = rpc_peers.iter().map(|p| p.usable_vram_mb()).sum();
+    let total_rpc_vram_mb: u64 = rpc_peers
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| calibrated_device_vram_mb(p, 1 + idx, calibration))
+        .sum();
     let backbone_mb = bytes_to_mib_ceil(geom.backbone_bytes());
     let native_ctx = (geom.native_context_length as i32).clamp(4096, 131_072);
     let probe_ctx = match (policy.context_mode, policy.manual_context_tokens) {
@@ -1076,9 +1106,11 @@ pub fn solve_topology_plan(
         // Evaluate wired RPC Halda+Strata candidates (100% VRAM-resident remote tail layers).
         if !rpc_peers.is_empty() {
             let embd_mb = bytes_to_mib_ceil(geom.embd_and_output_bytes);
-            let consider_embd_relief = geom.embd_and_output_bytes > 0
-                && non_exp_mb.saturating_mul(100) >= coord_vram_mb.saturating_mul(35)
-                && embd_mb < rpc_peers[0].usable_vram_mb();
+            let rpc0_vram_mb = calibrated_device_vram_mb(rpc_peers[0], 1, calibration);
+            // Always evaluate token_embd offload onto RPC0 when it fits, letting Roofline pick
+            // whichever placement delivers strictly higher decode throughput.
+            let consider_embd_relief =
+                geom.embd_and_output_bytes > 0 && embd_mb < rpc0_vram_mb;
 
             let mut embd_modes = vec![false];
             if consider_embd_relief {
@@ -1094,12 +1126,13 @@ pub fn solve_topology_plan(
             for embd_to_rpc0 in embd_modes {
                 let mut end_cursor = total_layers;
                 let mut max_counts = vec![0u32; rpc_peers.len()];
-                let trailing_res = trailing_rpc_reserve_mb(geom);
+                let trailing_res = trailing_rpc_reserve_mb(geom, oom_backoff_step);
                 for idx in (0..rpc_peers.len()).rev() {
                     let embd_res = if idx == 0 && embd_to_rpc0 { embd_mb } else { 0 };
                     let trail_res = if idx + 1 == rpc_peers.len() { trailing_res } else { 0 };
                     let reserve = embd_res.saturating_add(trail_res);
-                    let budget = rpc_peers[idx].usable_vram_mb().saturating_sub(reserve);
+                    let peer_vram = calibrated_device_vram_mb(rpc_peers[idx], 1 + idx, calibration);
+                    let budget = peer_vram.saturating_sub(reserve);
                     let (cnt, _) = max_trailing_layers_for_budget(
                         geom,
                         end_cursor,
@@ -1282,15 +1315,47 @@ pub fn solve_topology_plan(
         });
     }
 
-    let (spec_type, spec_draft_n_max) = if geom.has_mtp_tensors {
-        ("draft-mtp".to_string(), Some(3))
-    } else if !matches!(
+    let is_nvme_moe_tier = matches!(
         fit_tier,
         StrataFitTier::VramRamNvmeStream | StrataFitTier::ClusterHaldaStrata
-    ) {
-        ("ngram-simple".to_string(), None)
+    );
+    let (spec_type, spec_draft_n_max) = if geom.has_mtp_tensors && caps.supports_spec_type("draft-mtp") {
+        ("draft-mtp".to_string(), Some(3))
+    } else if caps.supports_spec_type("ngram-mod") && caps.supports_spec_type("ngram-simple") {
+        (
+            "ngram-mod,ngram-simple".to_string(),
+            if is_nvme_moe_tier { Some(8) } else { None },
+        )
+    } else if caps.supports_spec_type("ngram-map-k4v") {
+        (
+            "ngram-map-k4v".to_string(),
+            if is_nvme_moe_tier { Some(8) } else { None },
+        )
+    } else if caps.supports_spec_type("ngram-simple") {
+        (
+            "ngram-simple".to_string(),
+            if is_nvme_moe_tier { Some(8) } else { None },
+        )
     } else {
         ("none".to_string(), None)
+    };
+
+    let effective_nvme_dio_gbps = calibration
+        .and_then(|c| c.measured_nvme_dio_gbps.or(c.measured_nvme_qd16_gbps))
+        .filter(|v| v.is_finite() && *v > 0.1)
+        .unwrap_or_else(|| primary.effective_nvme_dio_gbps());
+    let dio_queue_depth = if policy.strata_mode == StrataMode::Auto
+        && caps.supports_async_dio_qd
+        && is_nvme_moe_tier
+    {
+        let desired = if effective_nvme_dio_gbps >= 9.0 {
+            32u32
+        } else {
+            16u32
+        };
+        Some(desired.min(caps.dio_max_qd.max(8)))
+    } else {
+        None
     };
 
     // Build pipeline stages.
@@ -1513,6 +1578,9 @@ pub fn solve_topology_plan(
         selected_drive,
         backend_binary: caps.binary_path.clone(),
         is_strata_accelerated_binary: caps.is_strata_accelerated,
+        dio_queue_depth,
+        oom_backoff_step,
+        effective_nvme_dio_gbps: Some(effective_nvme_dio_gbps),
         topology_fingerprint,
         forecast,
         advisories,
@@ -2336,5 +2404,95 @@ mod tests {
             solve_topology_plan(&tiny_geom, &small_topo, &win_policy(), &stock_caps(), None);
         assert_eq!(tiny_plan.fit_tier, StrataFitTier::VramOnly);
         assert_eq!(tiny_plan.slot_plan.fit_status, VramFitStatus::FitsVram);
+    }
+
+    #[test]
+    fn nvme_moe_unlocks_lossless_spec_and_gen5_dio_qd32_and_oom_backoff_reduces_vram() {
+        let geom = preset_by_name("deepseek-v4.1-flash-1214:ud-iq1_s").unwrap();
+        let gen4_cluster =
+            hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen4);
+        let gen5_cluster =
+            hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen5);
+
+        let plan_gen4 =
+            solve_topology_plan(&geom, &gen4_cluster, &win_policy(), &strata_caps(), None);
+        let plan_gen5 =
+            solve_topology_plan(&geom, &gen5_cluster, &win_policy(), &strata_caps(), None);
+
+        // Lossless speculative decoding must be active even on NVMe-spilling MoE tiers.
+        assert_ne!(plan_gen4.spec_type, "none");
+        assert_eq!(plan_gen4.dio_queue_depth, Some(16));
+        assert_eq!(plan_gen5.dio_queue_depth, Some(32));
+        assert!(
+            plan_gen5.forecast.decode_tok_per_sec > plan_gen4.forecast.decode_tok_per_sec,
+            "Gen5 NVMe ({:.2}) must forecast strictly faster than Gen4 ({:.2})",
+            plan_gen5.forecast.decode_tok_per_sec,
+            plan_gen4.forecast.decode_tok_per_sec
+        );
+
+        let gen5_args = emit_llama_server_args(&plan_gen5, "127.0.0.1", 11436, "m.gguf", None);
+        assert!(gen5_args.windows(2).any(|w| w == ["--strata-dio-qd", "32"]));
+        assert!(gen5_args.iter().any(|a| a == "--spec-type"));
+        let gen5_env = emit_llama_server_env(&plan_gen5);
+        assert!(gen5_env.contains(&("LLAMA_STRATA_DIO_QD", "32")));
+
+        // OOM backoff step 3 must strictly reduce Coordinator MoE cache vs tight step 0.
+        let mut backed_off = crate::strata::StrataCalibrationEntry {
+            key: "k".to_string(),
+            sample_count: 1,
+            ewma_decode_tps: 0.0,
+            ewma_prompt_tps: 0.0,
+            ewma_vram_hit_rate: None,
+            calibrated_zipf_s: None,
+            last_cpu_share: 0.35,
+            best_cpu_share: 0.35,
+            best_decode_tps: 0.0,
+            next_cpu_share: 0.35,
+            hill_climb_direction: 1,
+            last_updated_unix_sec: 1,
+            safe_vram_reserve_mb_per_dev: Vec::new(),
+            oom_backoff_step: 3,
+            measured_nvme_dio_gbps: None,
+            measured_nvme_qd16_gbps: None,
+            measured_spec_accept_rate: None,
+        };
+        let plan_safe = solve_topology_plan(
+            &geom,
+            &gen4_cluster,
+            &win_policy(),
+            &strata_caps(),
+            Some(&backed_off),
+        );
+        let cache_tight = match plan_gen4.offload {
+            StrataOffloadDirective::MoeTiered {
+                effective_coord_cache_mib,
+                ..
+            } => effective_coord_cache_mib,
+            _ => 0,
+        };
+        let cache_safe = match plan_safe.offload {
+            StrataOffloadDirective::MoeTiered {
+                effective_coord_cache_mib,
+                ..
+            } => effective_coord_cache_mib,
+            _ => 0,
+        };
+        assert!(
+            cache_tight > cache_safe,
+            "tight step 0 cache ({cache_tight} MiB) must exceed OOM-backoff step 3 ({cache_safe} MiB)"
+        );
+
+        // Empirical per-device reserve floor must be respected as well.
+        backed_off.oom_backoff_step = 1;
+        backed_off.safe_vram_reserve_mb_per_dev = vec![4096, 3072];
+        let plan_emp = solve_topology_plan(
+            &geom,
+            &gen4_cluster,
+            &win_policy(),
+            &strata_caps(),
+            Some(&backed_off),
+        );
+        assert_eq!(plan_emp.oom_backoff_step, 1);
+        assert!(plan_emp.pipeline_stages[0].allocated_vram_mb <= 24_576 - 4096);
     }
 }

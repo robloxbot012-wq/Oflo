@@ -331,8 +331,10 @@ pub fn from_gguf_header_and_bytes(
         _ => 1.0,
     };
 
+    let stale_moe_header =
+        expert_count > 1 && hdr.routed_expert_bytes == 0 && total_file_bytes.unwrap_or(0) > 0;
     let (engram_bytes, ple_bytes, routed_expert_bytes, non_expert_total, dense_ffn_bytes, embd_out) =
-        if summed > 0 {
+        if summed > 0 && !stale_moe_header {
             let e_b = (hdr.engram_bytes as f64 * scale).round() as u64;
             let p_b = (hdr.ple_bytes as f64 * scale).round() as u64;
             let r_b = (hdr.routed_expert_bytes as f64 * scale).round() as u64;
