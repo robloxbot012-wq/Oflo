@@ -20,10 +20,13 @@ jobs:
       - name: Clone upstream llama.cpp b13642 and verify Strata patches apply cleanly
         run: |
           git clone --depth 1 --branch b13642 https://github.com/ggml-org/llama.cpp.git /tmp/llama-b13642
-          git -C /tmp/llama-b13642 apply --check "$GITHUB_WORKSPACE/engine-strata-patch/patches/0001-strata-per-device-moe-cache-and-metrics.patch"
-          git -C /tmp/llama-b13642 apply "$GITHUB_WORKSPACE/engine-strata-patch/patches/0001-strata-per-device-moe-cache-and-metrics.patch"
-          git -C /tmp/llama-b13642 apply --check "$GITHUB_WORKSPACE/engine-strata-patch/patches/0002-strata-cuda-mailbox-generic-moe.patch"
-          git -C /tmp/llama-b13642 apply "$GITHUB_WORKSPACE/engine-strata-patch/patches/0002-strata-cuda-mailbox-generic-moe.patch"
+          for p in \
+            0001-strata-per-device-moe-cache-and-metrics.patch \
+            0002-strata-cuda-mailbox-generic-moe.patch \
+            0003-strata-nvme-pooled-highqd-dio.patch; do
+            git -C /tmp/llama-b13642 apply --check "$GITHUB_WORKSPACE/engine-strata-patch/patches/$p"
+            git -C /tmp/llama-b13642 apply "$GITHUB_WORKSPACE/engine-strata-patch/patches/$p"
+          done
 
   build-win-cuda:
     needs: verify-patches
@@ -31,11 +34,12 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Setup CUDA 12.4 Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+      - name: Setup CUDA 12.8.1 Toolkit (Blackwell sm_120 + Ampere/Ada/Hopper)
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: "12.4.1"
-          sub-packages: '["nvcc", "cublas_dev", "cudart"]'
+          cuda: "12.8.1"
+          method: "network"
+          sub-packages: '["nvcc", "cublas", "cublas_dev", "cudart"]'
       - name: Setup Ninja
         uses: seanmiddleditch/gha-setup-ninja@v5
       - name: Configure VS Dev Environment and Build Strata Engine
@@ -47,6 +51,19 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File engine-strata-patch/scripts/build-strata-win-cuda.ps1 `
             -OutDir "$env:GITHUB_WORKSPACE\strata-dist" `
             -CudaArch "${{ inputs.cuda_architectures || '86;89;100;120' }}"
+      - name: Verify Built Strata Binaries and CLI Flags
+        shell: pwsh
+        run: |
+          $help = & "$env:GITHUB_WORKSPACE\strata-dist\llama-server.exe" --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "llama-server.exe --help exited with $LASTEXITCODE" }
+          foreach ($flag in @("--strata-mailbox", "--strata-dio-qd", "N[,M1,...]")) {
+            if (-not $help.Contains($flag)) {
+              throw "Missing expected Strata flag '$flag' in llama-server.exe --help"
+            }
+          }
+          $rpcHelp = & "$env:GITHUB_WORKSPACE\strata-dist\rpc-server.exe" --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "rpc-server.exe --help exited with $LASTEXITCODE" }
+          Write-Host "[strata-ci] Verified llama-server.exe and rpc-server.exe flags cleanly."
       - name: Generate SHA-256 Checksums and Zip Drop-In
         shell: pwsh
         run: |

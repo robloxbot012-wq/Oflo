@@ -84,10 +84,10 @@ index 3a6bb23..6f8ba93 100644
      bool sched_shareable() const;
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 112d061..93117a0 100644
+index 112d061..11de1bd 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -169,6 +169,17 @@ struct llama_test_moe_cache_borrow_info {
+@@ -169,6 +169,18 @@ struct llama_test_moe_cache_borrow_info {
  
  LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
  
@@ -98,6 +98,7 @@ index 112d061..93117a0 100644
 +    uint64_t cpu_misses     = 0;
 +    uint64_t evictions      = 0;
 +    uint64_t bytes_uploaded = 0;
++    uint64_t dio_bytes      = 0;
 +};
 +
 +LLAMA_API struct llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx);
@@ -106,7 +107,7 @@ index 112d061..93117a0 100644
  
  // the backend buffers that a state write of this memory would touch - empty caches report none
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 20d6ce0..3522cd0 100644
+index 20d6ce0..2cfa3ea 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -72,6 +72,7 @@ struct moe_cache_lru {
@@ -167,7 +168,7 @@ index 20d6ce0..3522cd0 100644
              const int32_t max_slots = g.layers.size()*n_expert;
              while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                  g.n_slots++;
-@@ -3322,6 +3352,18 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
+@@ -3322,6 +3352,19 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
      return res;
  }
  
@@ -177,6 +178,7 @@ index 20d6ce0..3522cd0 100644
 +    out.misses         = pimpl->stats_small.misses + pimpl->stats_large.misses + pimpl->stats_copy.misses;
 +    out.cpu_misses     = pimpl->stats_small.cpu + pimpl->stats_large.cpu + pimpl->stats_copy.cpu;
 +    out.bytes_uploaded = pimpl->stats_small.bytes + pimpl->stats_large.bytes + pimpl->stats_copy.bytes;
++    out.dio_bytes      = pimpl->reader ? pimpl->reader->bytes : 0;
 +    for (const auto & g : pimpl->groups) {
 +        out.evictions += g.lru.n_evictions;
 +    }
@@ -208,45 +210,49 @@ index 744245d..6e89ec7 100644
      struct impl;
      std::unique_ptr<impl> pimpl;
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index 791889c..3aa1e97 100644
+index 791889c..2a7e947 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -595,6 +595,12 @@ struct server_metrics {
+@@ -595,6 +595,14 @@ struct server_metrics {
      uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
      std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
  
 +    // Strata MoE cache telemetry counters
-+    uint64_t n_moe_cache_hits       = 0;
-+    uint64_t n_moe_cache_misses     = 0;
-+    uint64_t n_moe_cache_cpu_misses = 0;
-+    uint64_t n_moe_cache_evictions  = 0;
++    uint64_t n_moe_cache_hits           = 0;
++    uint64_t n_moe_cache_misses         = 0;
++    uint64_t n_moe_cache_cpu_misses     = 0;
++    uint64_t n_moe_cache_evictions      = 0;
++    uint64_t n_moe_cache_bytes_uploaded = 0;
++    uint64_t n_moe_cache_dio_bytes      = 0;
 +
      void init() {
          t_start = ggml_time_us();
      }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 3e250b3..55e9707 100644
+index 3e250b3..07d3c4f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -3469,6 +3469,13 @@ private:
+@@ -3469,6 +3469,15 @@ private:
                      res->n_processing_slots  = n_processing_slots;
                      res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                      res->metrics             = metrics;
 +                    if (ctx_tgt != nullptr) {
 +                        const llama_moe_cache_stats mcs = llama_get_moe_cache_stats(ctx_tgt);
-+                        res->metrics.n_moe_cache_hits       = mcs.hits;
-+                        res->metrics.n_moe_cache_misses     = mcs.misses;
-+                        res->metrics.n_moe_cache_cpu_misses = mcs.cpu_misses;
-+                        res->metrics.n_moe_cache_evictions  = mcs.evictions;
++                        res->metrics.n_moe_cache_hits           = mcs.hits;
++                        res->metrics.n_moe_cache_misses         = mcs.misses;
++                        res->metrics.n_moe_cache_cpu_misses     = mcs.cpu_misses;
++                        res->metrics.n_moe_cache_evictions      = mcs.evictions;
++                        res->metrics.n_moe_cache_bytes_uploaded = mcs.bytes_uploaded;
++                        res->metrics.n_moe_cache_dio_bytes      = mcs.dio_bytes;
 +                    }
  
                      if (prompt_cache && prompt_cache->disk) {
                          res->cache_disk = prompt_cache->disk->get_stats();
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index eb668d8..3660ba5 100644
+index eb668d8..b29fe07 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
-@@ -1721,6 +1721,22 @@ std::string server_task_result_metrics::to_metrics() {
+@@ -1721,6 +1721,30 @@ std::string server_task_result_metrics::to_metrics() {
              "spec_decode_num_drafts_total",
              "Speculative: Total speculative decoding verification steps",
              (double) metrics.n_draft_verif_steps
@@ -266,6 +272,14 @@ index eb668d8..3660ba5 100644
 +            "moe_cache_evictions_total",
 +            "Strata MoE cache: Total expert cache slot evictions",
 +            (double) metrics.n_moe_cache_evictions
++        }, {
++            "moe_cache_bytes_uploaded_total",
++            "Strata MoE cache: Total expert bytes uploaded to GPU cache",
++            (double) metrics.n_moe_cache_bytes_uploaded
++        }, {
++            "moe_cache_dio_bytes_total",
++            "Strata MoE cache: Total expert bytes read via DirectIO from NVMe",
++            (double) metrics.n_moe_cache_dio_bytes
          }, {
              "prompt_cache_disk_saves_total",
              "Disk prompt cache: Number of prompts saved",

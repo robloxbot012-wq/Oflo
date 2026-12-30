@@ -21,10 +21,10 @@ index adc56b8..1ec464d 100644
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index 01d8bc7..bcc8e21 100644
+index 01d8bc7..0961a08 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
-@@ -754,6 +754,109 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
+@@ -754,13 +754,141 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
      __threadfence_system();
  }
  
@@ -134,8 +134,10 @@ index 01d8bc7..bcc8e21 100644
  static void host_call_run(ggml_cuda_internal_async::host_request * req) {
      req->fn(req->user);
      req->n_served.fetch_add(1);
-@@ -761,6 +864,28 @@ static void host_call_run(ggml_cuda_internal_async::host_request * req) {
+ }
  
++static inline void host_call_relax();
++
  // call the function of the host call that waits for it, if any
  static void host_call_serve(ggml_cuda_internal_async & as) {
 +    if (as.strata_mailbox_host != nullptr && !as.strata_mailbox_queue.empty()) {
@@ -158,12 +160,13 @@ index 01d8bc7..bcc8e21 100644
 +                }
 +                return;
 +            }
++            host_call_relax();
 +        }
 +    }
      ggml_cuda_internal_async::host_request * req = as.pending.exchange(nullptr);
      if (req != nullptr) {
          host_call_run(req);
-@@ -871,6 +996,22 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -871,6 +999,22 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
      as.calls.push_back(dst);
      as.waits.emplace_back(req, n_served);
  
@@ -186,7 +189,7 @@ index 01d8bc7..bcc8e21 100644
      // a plain launch: the kernel must not start before the function of the call before it has returned
      host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
      CUDA_CHECK(cudaGetLastError());
-@@ -976,6 +1117,11 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+@@ -976,6 +1120,11 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
  #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  
  ggml_cuda_internal_async::~ggml_cuda_internal_async() {
@@ -223,7 +226,7 @@ index b706bec..342821b 100644
  };
  
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 3522cd0..2e3b9aa 100644
+index 2cfa3ea..ed2999d 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -53,9 +53,23 @@ namespace {

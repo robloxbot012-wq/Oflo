@@ -3,7 +3,8 @@ param(
     [string]$UpstreamCommit = "b580dc116e822c85138c7dfcfc396ec60645cb23",
     [string]$WorkDir = "",
     [string]$OutDir = "",
-    [string]$CudaArch = "89;100;120",
+    [string]$CudaArch = "86;89;100;120",
+    [string]$CcclVersion = "v3.4.3",
     [switch]$VerifyPatchesOnly
 )
 
@@ -15,7 +16,8 @@ if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "local-aide\engine\strata" }
 
 $patches = @(
     (Join-Path $PatchDir "0001-strata-per-device-moe-cache-and-metrics.patch"),
-    (Join-Path $PatchDir "0002-strata-cuda-mailbox-generic-moe.patch")
+    (Join-Path $PatchDir "0002-strata-cuda-mailbox-generic-moe.patch"),
+    (Join-Path $PatchDir "0003-strata-nvme-pooled-highqd-dio.patch")
 )
 foreach ($p in $patches) {
     if (-not (Test-Path $p)) { throw "Missing patch file: $p" }
@@ -46,23 +48,40 @@ foreach ($tool in @("cmake", "nvcc")) {
 }
 
 $BuildDir = Join-Path $WorkDir "build-strata-cuda"
-cmake -S $WorkDir -B $BuildDir -G "Ninja" `
-    -DCMAKE_BUILD_TYPE=Release `
-    -DGGML_CUDA=ON `
-    -DGGML_RPC=ON `
-    -DBUILD_SHARED_LIBS=ON `
-    -DLLAMA_BUILD_SERVER=ON `
-    -DLLAMA_BUILD_TESTS=OFF `
-    -DLLAMA_BUILD_EXAMPLES=OFF `
+$cmakeArgs = @(
+    "-S", $WorkDir,
+    "-B", $BuildDir,
+    "-G", "Ninja",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_CUDA=ON",
+    "-DGGML_RPC=ON",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DLLAMA_BUILD_SERVER=ON",
+    "-DLLAMA_BUILD_TESTS=OFF",
+    "-DLLAMA_BUILD_EXAMPLES=OFF",
     "-DCMAKE_CUDA_ARCHITECTURES=$CudaArch"
+)
+if ($CcclVersion) {
+    $cmakeArgs += "-DGGML_CUDA_CCCL_VERSION=$CcclVersion"
+}
+
+& cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
-cmake --build $BuildDir --config Release --target llama-server rpc-server -j
+$jobs = [Math]::Max(2, [Environment]::ProcessorCount - 1)
+& cmake --build $BuildDir --config Release --target llama-server rpc-server -j $jobs
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $BinDir = Join-Path $BuildDir "bin"
 Get-ChildItem -Path $BinDir -Include "llama-server.exe", "rpc-server.exe", "*.dll" -Recurse | ForEach-Object {
     Copy-Item -Force $_.FullName (Join-Path $OutDir $_.Name)
+}
+if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH "bin"))) {
+    $cudaBin = Join-Path $env:CUDA_PATH "bin"
+    Get-ChildItem -Path $cudaBin -Include "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll" -File | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $OutDir $_.Name)
+    }
 }
 Write-Host "[strata] Staged Strata-accelerated binaries into $OutDir"
