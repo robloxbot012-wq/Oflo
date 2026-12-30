@@ -39,7 +39,7 @@ jobs:
         with:
           cuda: "12.8.1"
           method: "network"
-          sub-packages: '["nvcc", "cublas", "cublas_dev", "cudart"]'
+          sub-packages: '["nvcc", "cublas", "cublas_dev", "cudart", "nvml_dev"]'
       - name: Setup Ninja
         uses: seanmiddleditch/gha-setup-ninja@v5
       - name: Configure VS Dev Environment and Build Strata Engine

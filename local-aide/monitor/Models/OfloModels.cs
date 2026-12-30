@@ -63,8 +63,23 @@ public sealed record StrataPlanSummary(
     [property: JsonPropertyName("moeCacheMib")] ulong MoeCacheMib = 0,
     [property: JsonPropertyName("remoteLayers")] uint RemoteLayers = 0,
     [property: JsonPropertyName("bottleneckTier")] string BottleneckTier = "vram",
-    [property: JsonPropertyName("provenance")] string Provenance = "modeled"
-);
+    [property: JsonPropertyName("provenance")] string Provenance = "modeled",
+    [property: JsonPropertyName("badge")] string? Badge = null,
+    [property: JsonPropertyName("streamingHost")] string? StreamingHost = null,
+    [property: JsonPropertyName("coordMoeCacheMib")] ulong? CoordMoeCacheMib = null,
+    [property: JsonPropertyName("remoteGpuLayers")] uint? RemoteGpuLayers = null,
+    [property: JsonPropertyName("expectedVramHitRate")] double? ExpectedVramHitRate = null,
+    [property: JsonPropertyName("dioQueueDepth")] uint? DioQueueDepth = null,
+    [property: JsonPropertyName("specType")] string? SpecType = null,
+    [property: JsonPropertyName("oomBackoffStep")] uint OomBackoffStep = 0,
+    [property: JsonPropertyName("measuredNvmeDioGbps")] double? MeasuredNvmeDioGbps = null)
+{
+    [JsonIgnore] public string EffectiveBadge => !string.IsNullOrWhiteSpace(Badge) ? Badge! : BadgeLabel;
+    [JsonIgnore] public string EffectivePrimaryHost => !string.IsNullOrWhiteSpace(StreamingHost) ? StreamingHost! : PrimaryHostName;
+    [JsonIgnore] public ulong EffectiveMoeCacheMib => CoordMoeCacheMib ?? MoeCacheMib;
+    [JsonIgnore] public uint EffectiveRemoteLayers => RemoteGpuLayers ?? RemoteLayers;
+    [JsonIgnore] public double EffectiveVramHitRate => ExpectedVramHitRate ?? VramHitRate;
+}
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TrainingMethod

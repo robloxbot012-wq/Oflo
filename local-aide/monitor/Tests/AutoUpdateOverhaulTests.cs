@@ -588,4 +588,71 @@ public sealed class AutoUpdateOverhaulTests
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void StrataPlanSummary_DeserializesCanonicalRustTelemetryFields()
+    {
+        string rustJson = @"{
+          ""fitTier"": ""clusterHaldaStrata"",
+          ""badge"": ""Cluster Strata"",
+          ""streamingHost"": ""SERVERPC"",
+          ""isServerPrimary"": true,
+          ""remoteGpuLayers"": 4,
+          ""coordMoeCacheMib"": 19200,
+          ""predictedDecodeTps"": 11.4,
+          ""predictedMtpTps"": 19.2,
+          ""expectedVramHitRate"": 0.56,
+          ""dioQueueDepth"": 32,
+          ""specType"": ""ngram-mod,ngram-simple"",
+          ""oomBackoffStep"": 1,
+          ""measuredNvmeDioGbps"": 12.6,
+          ""provenance"": ""calibrated""
+        }";
+        var summary = System.Text.Json.JsonSerializer.Deserialize<StrataPlanSummary>(rustJson);
+        Assert.NotNull(summary);
+        Assert.Equal("Cluster Strata", summary!.EffectiveBadge);
+        Assert.Equal("SERVERPC", summary.EffectivePrimaryHost);
+        Assert.Equal(4u, summary.EffectiveRemoteLayers);
+        Assert.Equal(19200ul, summary.EffectiveMoeCacheMib);
+        Assert.Equal(32u, summary.DioQueueDepth);
+        Assert.Equal("ngram-mod,ngram-simple", summary.SpecType);
+        Assert.Equal(1u, summary.OomBackoffStep);
+        Assert.Equal(12.6, summary.MeasuredNvmeDioGbps);
+    }
+
+    [Fact]
+    public void AutoUpdateService_StageStrataEngineDropInFromZip_VerifiesShaAndPreservesStockFallback()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"oflo-strata-stage-{Guid.NewGuid():N}");
+        string engineDir = Path.Combine(dir, "engine");
+        Directory.CreateDirectory(engineDir);
+        string stockExe = Path.Combine(engineDir, "llama-server.exe");
+        File.WriteAllText(stockExe, "stock-b13642");
+        string zipPath = Path.Combine(dir, "strata-win-cuda12.zip");
+        try
+        {
+            using (var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write))
+            using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var e1 = zip.CreateEntry("llama-server.exe");
+                using (var s = e1.Open()) { var b = Encoding.UTF8.GetBytes("strata-cuda12"); s.Write(b, 0, b.Length); }
+                var e2 = zip.CreateEntry("ggml-rpc-server.exe");
+                using (var s = e2.Open()) { var b = Encoding.UTF8.GetBytes("strata-rpc"); s.Write(b, 0, b.Length); }
+            }
+            string goodSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(zipPath))).ToLowerInvariant();
+            Assert.False(AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, "0000000000000000000000000000000000000000000000000000000000000000", engineDir));
+            Assert.False(Directory.Exists(Path.Combine(engineDir, "strata")));
+
+            Assert.True(AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, goodSha, engineDir));
+            Assert.True(File.Exists(Path.Combine(engineDir, "strata", "llama-server.exe")));
+            Assert.True(File.Exists(Path.Combine(engineDir, "strata", "ggml-rpc-server.exe")));
+            Assert.Equal("stock-b13642", File.ReadAllText(stockExe));
+            // Second call with matching SHA marker is an idempotent no-op.
+            Assert.True(AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, goodSha, engineDir));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

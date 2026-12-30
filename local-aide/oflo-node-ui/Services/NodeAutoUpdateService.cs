@@ -96,6 +96,7 @@ public sealed class NodeAutoUpdateService : IDisposable
 {
     public const string DefaultReleaseApiUrl = "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
     public const string DefaultAssetName = "oflo-node-win-x64.zip";
+    public const string DefaultStrataEngineAssetName = "strata-win-cuda12.zip";
     public const string DefaultChecksumsAssetName = "SHA256SUMS.txt";
     private static readonly Regex SemVerRegex = new(
         @"(?:^|[^0-9A-Za-z])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?",
@@ -164,7 +165,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "6.0.0-test.3";
+        return "6.0.0-test.4";
     }
 
     public static bool TryParseSemVerFull(string? raw, out NodeSemVer parsed, out string normalized)
@@ -322,6 +323,111 @@ public sealed class NodeAutoUpdateService : IDisposable
             }
         }
         return best;
+    }
+
+    /// <summary>
+    /// Verifies and atomically stages <c>strata-win-cuda12.zip</c> into <c>&lt;engineDir&gt;\strata</c>
+    /// on OfloNode appliances while keeping stock <c>&lt;engineDir&gt;</c> intact as fallback.
+    /// </summary>
+    public static bool StageStrataEngineDropInFromZip(string zipPath, string expectedSha256, string engineDir)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath) || string.IsNullOrWhiteSpace(engineDir))
+            return false;
+
+        string actualSha = ComputeFileSha256(zipPath);
+        if (!string.IsNullOrWhiteSpace(expectedSha256)
+            && !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string strataDir = Path.Combine(engineDir, "strata");
+        string markerPath = Path.Combine(strataDir, ".strata-sha256");
+        if (File.Exists(markerPath)
+            && File.Exists(Path.Combine(strataDir, "ggml-rpc-server.exe"))
+            && File.ReadAllText(markerPath).Trim().Equals(actualSha, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string stageDir = Path.Combine(engineDir, $".strata-staging-{Guid.NewGuid():N}");
+        string backupDir = Path.Combine(engineDir, $".strata-backup-{Guid.NewGuid():N}");
+        try
+        {
+            ExtractZipSafely(zipPath, stageDir);
+            string? stagedRpc = Directory.EnumerateFiles(stageDir, "ggml-rpc-server.exe", SearchOption.AllDirectories).FirstOrDefault()
+                ?? Directory.EnumerateFiles(stageDir, "rpc-server.exe", SearchOption.AllDirectories).FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(stagedRpc))
+                return false;
+            string payloadRoot = Path.GetDirectoryName(stagedRpc) ?? stageDir;
+            File.WriteAllText(Path.Combine(payloadRoot, ".strata-sha256"), actualSha + Environment.NewLine, Encoding.ASCII);
+
+            Directory.CreateDirectory(engineDir);
+            bool movedOld = false;
+            if (Directory.Exists(strataDir))
+            {
+                try { Directory.Move(strataDir, backupDir); movedOld = true; }
+                catch { return false; }
+            }
+            try { Directory.Move(payloadRoot, strataDir); }
+            catch
+            {
+                if (movedOld && Directory.Exists(backupDir) && !Directory.Exists(strataDir))
+                {
+                    try { Directory.Move(backupDir, strataDir); } catch { }
+                }
+                return false;
+            }
+            if (movedOld && Directory.Exists(backupDir))
+            {
+                try { Directory.Delete(backupDir, recursive: true); } catch { }
+            }
+            return true;
+        }
+        catch { return false; }
+        finally
+        {
+            if (Directory.Exists(stageDir))
+            {
+                try { Directory.Delete(stageDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private async Task TrySyncStrataEngineDropInAsync(string mainDownloadUrl, string checksumsBody, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(checksumsBody) || string.IsNullOrWhiteSpace(mainDownloadUrl)) return;
+        string expectedStrataSha = ParseSha256ForAsset(checksumsBody, DefaultStrataEngineAssetName);
+        if (string.IsNullOrWhiteSpace(expectedStrataSha)) return;
+
+        string engineDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "engine");
+        string markerPath = Path.Combine(engineDir, "strata", ".strata-sha256");
+        if (File.Exists(markerPath)
+            && File.Exists(Path.Combine(engineDir, "strata", "ggml-rpc-server.exe"))
+            && File.ReadAllText(markerPath).Trim().Equals(expectedStrataSha, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        int lastSlash = mainDownloadUrl.LastIndexOf('/');
+        if (lastSlash <= 0) return;
+        string strataUrl = mainDownloadUrl[..(lastSlash + 1)] + DefaultStrataEngineAssetName;
+        string tmpZip = Path.Combine(Path.GetTempPath(), $"oflonode-strata-{Guid.NewGuid():N}.zip");
+        try
+        {
+            using var dlReq = new HttpRequestMessage(HttpMethod.Get, strataUrl);
+            dlReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+            using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!dlResp.IsSuccessStatusCode) return;
+            await using (var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
+            }
+            StageStrataEngineDropInFromZip(tmpZip, expectedStrataSha, engineDir);
+        }
+        catch { }
+        finally
+        {
+            try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+        }
     }
 
     public static void ExtractZipSafely(string zipPath, string extractDir)
@@ -592,6 +698,7 @@ public sealed class NodeAutoUpdateService : IDisposable
         string downloadUrl = cand.DownloadUrl;
         string checksumsUrl = cand.ChecksumsUrl;
 
+        string checksumsBody = "";
         string expectedSha = "";
         if (!string.IsNullOrWhiteSpace(checksumsUrl))
         {
@@ -602,13 +709,14 @@ public sealed class NodeAutoUpdateService : IDisposable
                 using var shaResp = await _http.SendAsync(shaReq, ct).ConfigureAwait(false);
                 if (shaResp.IsSuccessStatusCode)
                 {
-                    expectedSha = ParseSha256ForAsset(
-                        await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false),
-                        DefaultAssetName);
+                    checksumsBody = await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    expectedSha = ParseSha256ForAsset(checksumsBody, DefaultAssetName);
                 }
             }
             catch { }
         }
+
+        await TrySyncStrataEngineDropInAsync(downloadUrl, checksumsBody, ct).ConfigureAwait(false);
 
         var prevState = LoadState();
         if (!ShouldApplyRelease(tag, _currentVersion, expectedSha, prevState, DateTimeOffset.UtcNow))

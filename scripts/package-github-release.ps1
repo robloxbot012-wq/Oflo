@@ -21,7 +21,8 @@ param(
     [string]$Version = "",
     [string]$OfloExePath = "",
     [string]$OfloNodeExePath = "",
-    [string]$OfloNodeDaemonExePath = ""
+    [string]$OfloNodeDaemonExePath = "",
+    [string]$StrataZipPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -239,7 +240,32 @@ Compress-Archive -Path (Join-Path $stageNode "*") -DestinationPath $zipNode -For
 [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") $standaloneDeps)
 
 $sumLines = New-Object 'System.Collections.Generic.List[string]'
-foreach ($asset in @($zipOflo, $zipNode, $standaloneDeps)) {
+$releaseAssets = New-Object 'System.Collections.Generic.List[string]'
+$releaseAssets.Add($zipOflo) | Out-Null
+$releaseAssets.Add($zipNode) | Out-Null
+$releaseAssets.Add($standaloneDeps) | Out-Null
+
+# Optional CI-built Strata C++/CUDA drop-in companion archive (`strata-win-cuda12.zip`)
+$resolvedStrataZip = $StrataZipPath
+if ([string]::IsNullOrWhiteSpace($resolvedStrataZip)) {
+    $candidates = @(
+        (Join-Path $RepoRoot "dist\strata-win-cuda12.zip"),
+        (Join-Path $RepoRoot "local-aide\engine\strata-win-cuda12.zip"),
+        (Join-Path $env:USERPROFILE "local-aide\engine\strata-win-cuda12.zip")
+    )
+    $resolvedStrataZip = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+$strataOutZip = Join-Path $OutputDir "strata-win-cuda12.zip"
+if (-not [string]::IsNullOrWhiteSpace($resolvedStrataZip) -and (Test-Path -LiteralPath $resolvedStrataZip)) {
+    [void](Copy-FileSafe $resolvedStrataZip $strataOutZip)
+    $releaseAssets.Add($strataOutZip) | Out-Null
+} elseif (Test-Path -LiteralPath (Join-Path $RepoRoot "local-aide\engine\strata\llama-server.exe")) {
+    Write-Host "[package] Compressing strata-win-cuda12.zip from local-aide\engine\strata..." -ForegroundColor Cyan
+    Compress-Archive -Path (Join-Path $RepoRoot "local-aide\engine\strata\*") -DestinationPath $strataOutZip -Force
+    $releaseAssets.Add($strataOutZip) | Out-Null
+}
+
+foreach ($asset in $releaseAssets) {
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumLines.Add("$hash  $(Split-Path -Leaf $asset)") | Out-Null
 }
@@ -251,4 +277,7 @@ Remove-Item -LiteralPath $stageOflo, $stageNode -Recurse -Force -ErrorAction Sil
 
 $ofloMb = [math]::Round((Get-Item -LiteralPath $zipOflo).Length / 1MB, 2)
 $nodeMb = [math]::Round((Get-Item -LiteralPath $zipNode).Length / 1MB, 2)
-Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB, oflo-node-win-x64.zip=${nodeMb}MB, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green
+$strataNote = if (Test-Path -LiteralPath $strataOutZip) {
+    ", strata-win-cuda12.zip=$([math]::Round((Get-Item -LiteralPath $strataOutZip).Length / 1MB, 2))MB"
+} else { "" }
+Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB, oflo-node-win-x64.zip=${nodeMb}MB$strataNote, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green

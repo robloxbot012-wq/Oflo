@@ -851,9 +851,7 @@ public partial class EngineSettingsPanel : UserControl
         string strataTag = _selectedStrataMode == "off"
             ? "Strata Off"
             : (computed.StrataSummary != null
-                ? (computed.StrataSummary.PredictedDecodeTps > 0
-                    ? $"{computed.StrataSummary.BadgeLabel} · ~{computed.StrataSummary.PredictedDecodeTps:0.1} t/s"
-                    : computed.StrataSummary.BadgeLabel)
+                ? FormatStrataTelemetryTag(computed.StrataSummary)
                 : "Strata Auto");
         ContextNativeLimitText.Text = _selectedContextMode == ContextWindowMode.Manual && _selectedManualContextTokens.HasValue
             ? $"Clamped to {computed.KvPerSlotTokens / 1024}K (model max {nativeMax / 1024}K)"
@@ -873,6 +871,27 @@ public partial class EngineSettingsPanel : UserControl
             _selectedKvType, computed.EffectiveKvCacheType, computed.FitStatus);
         SlotsTradeoffBanner.Content = OptionTradeoffCatalog.ForSlotAllocation(
             _selectedMode, _selectedManualSlots, computed.FitStatus);
+    }
+
+    private static string FormatStrataTelemetryTag(StrataPlanSummary s)
+    {
+        var parts = new List<string> { s.EffectiveBadge };
+        if (s.PredictedDecodeTps > 0)
+        {
+            string tps = s.PredictedMtpTps > s.PredictedDecodeTps + 0.2
+                ? $"~{s.PredictedDecodeTps:0.1}->{s.PredictedMtpTps:0.1} t/s"
+                : $"~{s.PredictedDecodeTps:0.1} t/s";
+            parts.Add(tps);
+        }
+        if (s.MeasuredNvmeDioGbps is > 0.1)
+            parts.Add($"DIO {s.MeasuredNvmeDioGbps.Value:0.1} GB/s");
+        if (s.DioQueueDepth is >= 4)
+            parts.Add($"QD{s.DioQueueDepth.Value}");
+        if (!string.IsNullOrWhiteSpace(s.SpecType) && !s.SpecType.Equals("none", StringComparison.OrdinalIgnoreCase))
+            parts.Add(s.SpecType);
+        if (s.OomBackoffStep > 0)
+            parts.Add($"OOM-floor S{s.OomBackoffStep}");
+        return string.Join(" · ", parts);
     }
 
     private void RefreshModels_Click(object sender, RoutedEventArgs e)

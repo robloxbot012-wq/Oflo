@@ -137,6 +137,7 @@ public sealed class AutoUpdateService : IDisposable
     public const string DefaultReleaseApiUrl = "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
     public const string DefaultAssetName = "offload-win-x64.zip";
     public const string DefaultNodeAssetName = "oflo-node-win-x64.zip";
+    public const string DefaultStrataEngineAssetName = "strata-win-cuda12.zip";
     public const string DefaultChecksumsAssetName = "SHA256SUMS.txt";
     public static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(8);
     public static readonly TimeSpan PollInterval = TimeSpan.FromMinutes(15);
@@ -261,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "6.0.0-test.3";
+        return "6.0.0-test.4";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -833,7 +834,7 @@ public sealed class AutoUpdateService : IDisposable
         return await TryResolveReleaseViaAtomFeedAsync(assetName, includePrereleases: false, ct).ConfigureAwait(false);
     }
 
-    private async Task<string> FetchExpectedAssetSha256Async(ReleaseAssetInfo asset, CancellationToken ct)
+    private async Task<string> FetchChecksumsBodyAsync(ReleaseAssetInfo asset, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(asset.ChecksumsUrl)) return "";
         try
@@ -844,12 +845,144 @@ public sealed class AutoUpdateService : IDisposable
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
             using var resp = await _http.SendAsync(req, shaCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return "";
-            string body = await resp.Content.ReadAsStringAsync(shaCts.Token).ConfigureAwait(false);
-            return ParseSha256ForAsset(body, asset.AssetName);
+            return await resp.Content.ReadAsStringAsync(shaCts.Token).ConfigureAwait(false);
         }
         catch
         {
             return "";
+        }
+    }
+
+    private async Task<string> FetchExpectedAssetSha256Async(ReleaseAssetInfo asset, CancellationToken ct)
+    {
+        string body = await FetchChecksumsBodyAsync(asset, ct).ConfigureAwait(false);
+        return ParseSha256ForAsset(body, asset.AssetName);
+    }
+
+    /// <summary>
+    /// Verifies and atomically stages a downloaded <c>strata-win-cuda12.zip</c> drop-in into
+    /// <c>&lt;engineDir&gt;\strata</c> (preserving stock <c>&lt;engineDir&gt;</c> untouched for automatic fallback).
+    /// Returns <c>true</c> when staged cleanly or already up to date.
+    /// </summary>
+    public static bool StageStrataEngineDropInFromZip(string zipPath, string expectedSha256, string engineDir)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath) || string.IsNullOrWhiteSpace(engineDir))
+            return false;
+
+        string actualSha = ComputeFileSha256Safe(zipPath);
+        if (!string.IsNullOrWhiteSpace(expectedSha256)
+            && !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string strataDir = Path.Combine(engineDir, "strata");
+        string markerPath = Path.Combine(strataDir, ".strata-sha256");
+        if (File.Exists(markerPath)
+            && File.Exists(Path.Combine(strataDir, "llama-server.exe"))
+            && File.ReadAllText(markerPath).Trim().Equals(actualSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string stageDir = Path.Combine(engineDir, $".strata-staging-{Guid.NewGuid():N}");
+        string backupDir = Path.Combine(engineDir, $".strata-backup-{Guid.NewGuid():N}");
+        try
+        {
+            ExtractZipSafely(zipPath, stageDir);
+            string? stagedLlama = Directory.EnumerateFiles(stageDir, "llama-server.exe", SearchOption.AllDirectories).FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(stagedLlama))
+                return false;
+            string payloadRoot = Path.GetDirectoryName(stagedLlama) ?? stageDir;
+            File.WriteAllText(Path.Combine(payloadRoot, ".strata-sha256"), actualSha + Environment.NewLine, Encoding.ASCII);
+
+            Directory.CreateDirectory(engineDir);
+            bool movedOld = false;
+            if (Directory.Exists(strataDir))
+            {
+                try
+                {
+                    Directory.Move(strataDir, backupDir);
+                    movedOld = true;
+                }
+                catch
+                {
+                    // Active strata binaries in use: leave existing directory intact until next restart.
+                    return false;
+                }
+            }
+
+            try
+            {
+                Directory.Move(payloadRoot, strataDir);
+            }
+            catch
+            {
+                if (movedOld && Directory.Exists(backupDir) && !Directory.Exists(strataDir))
+                {
+                    try { Directory.Move(backupDir, strataDir); } catch { }
+                }
+                return false;
+            }
+
+            if (movedOld && Directory.Exists(backupDir))
+            {
+                try { Directory.Delete(backupDir, recursive: true); } catch { }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (Directory.Exists(stageDir))
+            {
+                try { Directory.Delete(stageDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private async Task TrySyncStrataEngineDropInAsync(ReleaseAssetInfo mainAsset, string checksumsBody, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(checksumsBody)) return;
+        string expectedStrataSha = ParseSha256ForAsset(checksumsBody, DefaultStrataEngineAssetName);
+        if (string.IsNullOrWhiteSpace(expectedStrataSha)) return;
+
+        string engineDir = _configStore?.ResolveEngineDir()
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "engine");
+        string markerPath = Path.Combine(engineDir, "strata", ".strata-sha256");
+        if (File.Exists(markerPath)
+            && File.Exists(Path.Combine(engineDir, "strata", "llama-server.exe"))
+            && File.ReadAllText(markerPath).Trim().Equals(expectedStrataSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string baseUrl = mainAsset.DownloadUrl;
+        int lastSlash = baseUrl.LastIndexOf('/');
+        if (lastSlash <= 0) return;
+        string strataUrl = baseUrl[..(lastSlash + 1)] + DefaultStrataEngineAssetName;
+        string tmpZip = Path.Combine(Path.GetTempPath(), $"oflo-strata-{Guid.NewGuid():N}.zip");
+        try
+        {
+            using var dlReq = new HttpRequestMessage(HttpMethod.Get, strataUrl);
+            dlReq.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!dlResp.IsSuccessStatusCode) return;
+            await using (var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
+            }
+            StageStrataEngineDropInFromZip(tmpZip, expectedStrataSha, engineDir);
+        }
+        catch { }
+        finally
+        {
+            try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
         }
     }
 
@@ -965,7 +1098,9 @@ public sealed class AutoUpdateService : IDisposable
                 return new AutoUpdateApplyResult(true, false, upToDate, _currentVersion);
             }
 
-            string expectedSha = await FetchExpectedAssetSha256Async(check.Asset, ct).ConfigureAwait(false);
+            string checksumsBody = await FetchChecksumsBodyAsync(check.Asset, ct).ConfigureAwait(false);
+            string expectedSha = ParseSha256ForAsset(checksumsBody, check.Asset.AssetName);
+            await TrySyncStrataEngineDropInAsync(check.Asset, checksumsBody, ct).ConfigureAwait(false);
             // Strictly restrict same-version hotfix refresh to GitHub Releases so a LAN-pushed
             // build (whose dynamic zip hash never equals GitHub SHA256SUMS.txt) never ping-pongs.
             bool fromLanPush = string.Equals(prev.LastSource, "lan-push", StringComparison.OrdinalIgnoreCase);

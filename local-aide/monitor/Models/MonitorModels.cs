@@ -379,6 +379,14 @@ public sealed class RouterMtpTelemetry
     [JsonPropertyName("totalBackends")] public int TotalBackends { get; set; }
     [JsonPropertyName("strataDecodeTps")] public double StrataDecodeTps { get; set; }
     [JsonPropertyName("strataPromptTps")] public double StrataPromptTps { get; set; }
+    [JsonPropertyName("strataMoeCacheHitRate")] public double? StrataMoeCacheHitRate { get; set; }
+    [JsonPropertyName("moeCacheHitsTotal")] public long MoeCacheHitsTotal { get; set; }
+    [JsonPropertyName("moeCacheMissesTotal")] public long MoeCacheMissesTotal { get; set; }
+    [JsonPropertyName("moeCacheBytesUploadedTotal")] public long MoeCacheBytesUploadedTotal { get; set; }
+    [JsonPropertyName("moeCacheDioBytesTotal")] public long MoeCacheDioBytesTotal { get; set; }
+    [JsonPropertyName("strataDioThroughputGbps")] public double? StrataDioThroughputGbps { get; set; }
+    [JsonPropertyName("activeCpuShare")] public double ActiveCpuShare { get; set; }
+    [JsonPropertyName("topologyFingerprint")] public string TopologyFingerprint { get; set; } = "";
 }
 
 public sealed class RouterStatusSnapshot
