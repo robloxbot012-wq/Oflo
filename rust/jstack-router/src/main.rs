@@ -1709,20 +1709,29 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
                 moe_cache_dio_bytes_total.saturating_add(c.moe_cache_dio_bytes_total);
         }
     }
-    // Read live engine-config.json Strata fields (canonical topologyFingerprint & active moeCacheCpuShare).
+    // Read live engine-config.json Strata fields (canonical topologyFingerprint & active moeCacheCpuShare),
+    // checking both startup config_dir and Oflo's authoritative engine_dir.
     let live_eng_cfg = fs::read_to_string(state.config_dir.join("engine-config.json"))
+        .or_else(|_| {
+            fs::read_to_string(
+                state
+                    .oflo_store
+                    .resolve_engine_dir()
+                    .join("engine-config.json"),
+            )
+        })
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok());
     let active_cpu_share = live_eng_cfg
         .as_ref()
         .and_then(|v| v.get("moeCacheCpuShare").and_then(Value::as_f64))
         .map(|f| f as f32)
-        .filter(|f| f.is_finite() && *f > 0.0)
+        .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
         .unwrap_or_else(|| {
             if state.cfg.moe_cache_cpu_share > 0.0 {
                 state.cfg.moe_cache_cpu_share
             } else {
-                0.35
+                0.0
             }
         });
     let active_topo_fp = live_eng_cfg
@@ -1945,6 +1954,20 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_json = state.cluster_bridge.telemetry_json();
     let mtp_json = scrape_pool_mtp_telemetry(&state).await;
+    let live_load_mode = fs::read_to_string(state.config_dir.join("engine-config.json"))
+        .or_else(|_| {
+            fs::read_to_string(
+                state
+                    .oflo_store
+                    .resolve_engine_dir()
+                    .join("engine-config.json"),
+            )
+        })
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.get("loadMode").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.cfg.load_mode.clone());
     json_response(
         StatusCode::OK,
         json!({
@@ -1964,7 +1987,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "slotCtxCap": state.slot_ctx_cap,
             "queueDepth": queue_depth,
             "slots": slots_json,
-            "loadMode": state.cfg.load_mode,
+            "loadMode": live_load_mode,
             "cacheRamMiB": state.cfg.cache_ram_mib,
             "cacheHits": cache_hits,
             "cacheMisses": cache_misses,

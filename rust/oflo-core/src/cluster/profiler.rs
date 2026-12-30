@@ -508,73 +508,92 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
         f.sync_all().ok()?;
     }
 
-    // Parallel QD=16 unbuffered sequential read pass (2 passes; take best media rate).
+    // Parallel QD=16 unbuffered sequential read pass (2 passes; take best pure-media rate).
+    // Open file handles and spawn threads BEFORE the barrier so thread/open latency is excluded.
     let chunk_size = 256 * 1024usize;
     let total_chunks = (bytes_len / chunk_size).max(1);
     let qd = total_chunks.min(16).max(1);
     let mut best_seq_mbps = 0.0_f64;
 
     for _pass in 0..2 {
-        let t_seq = Instant::now();
         let total_read = std::sync::atomic::AtomicUsize::new(0);
         let ok_flag = std::sync::atomic::AtomicBool::new(true);
+        let start_barrier = std::sync::Barrier::new(qd + 1);
+        let end_barrier = std::sync::Barrier::new(qd + 1);
+        let mut elapsed_secs = 0.0_f64;
         std::thread::scope(|s| {
             for tid in 0..qd {
                 let start_chunk = (tid * total_chunks) / qd;
                 let end_chunk = ((tid + 1) * total_chunks) / qd;
-                if start_chunk >= end_chunk {
-                    continue;
-                }
                 let path_ref = &file_path;
                 let total_ref = &total_read;
                 let ok_ref = &ok_flag;
+                let sb = &start_barrier;
+                let eb = &end_barrier;
                 s.spawn(move || {
-                    let opened = {
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::fs::OpenOptionsExt;
-                            fs::OpenOptions::new()
-                                .read(true)
-                                .share_mode(0x0000_0001 | 0x0000_0002)
-                                .custom_flags(0x2000_0000)
-                                .open(path_ref)
-                                .or_else(|_| File::open(path_ref))
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            File::open(path_ref)
-                        }
-                    };
-                    let Ok(mut tf) = opened else {
-                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    };
-                    if tf.seek(SeekFrom::Start((start_chunk * chunk_size) as u64)).is_err() {
-                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    }
-                    let mut buf = Box::new(Aligned4kChunk([0u8; 256 * 1024]));
-                    let mut local_read = 0usize;
-                    let want = (end_chunk - start_chunk) * chunk_size;
-                    while local_read < want {
-                        let step = buf.0.len().min(want - local_read);
-                        match tf.read(&mut buf.0[..step]) {
-                            Ok(0) => break,
-                            Ok(n) => local_read += n,
+                    let mut tf_opt = if start_chunk < end_chunk {
+                        let opened = {
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::OpenOptionsExt;
+                                fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(0x0000_0001 | 0x0000_0002)
+                                    .custom_flags(0x2000_0000)
+                                    .open(path_ref)
+                                    .or_else(|_| File::open(path_ref))
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                File::open(path_ref)
+                            }
+                        };
+                        match opened {
+                            Ok(mut tf) => {
+                                if tf.seek(SeekFrom::Start((start_chunk * chunk_size) as u64)).is_ok() {
+                                    Some(tf)
+                                } else {
+                                    ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    None
+                                }
+                            }
                             Err(_) => {
                                 ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
-                                return;
+                                None
                             }
                         }
+                    } else {
+                        None
+                    };
+                    let mut buf = Box::new(Aligned4kChunk([0u8; 256 * 1024]));
+                    sb.wait();
+                    if let Some(ref mut tf) = tf_opt {
+                        let mut local_read = 0usize;
+                        let want = (end_chunk - start_chunk) * chunk_size;
+                        while local_read < want {
+                            let step = buf.0.len().min(want - local_read);
+                            match tf.read(&mut buf.0[..step]) {
+                                Ok(0) => break,
+                                Ok(n) => local_read += n,
+                                Err(_) => {
+                                    ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        total_ref.fetch_add(local_read, std::sync::atomic::Ordering::Relaxed);
                     }
-                    total_ref.fetch_add(local_read, std::sync::atomic::Ordering::Relaxed);
+                    eb.wait();
                 });
             }
+            start_barrier.wait();
+            let t_seq = Instant::now();
+            end_barrier.wait();
+            elapsed_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
         });
         let read_b = total_read.load(std::sync::atomic::Ordering::Relaxed);
-        if ok_flag.load(std::sync::atomic::Ordering::Relaxed) && read_b > 0 {
-            let seq_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
-            let mbps = ((read_b as f64) / (1024.0 * 1024.0)) / seq_secs;
+        if ok_flag.load(std::sync::atomic::Ordering::Relaxed) && read_b > 0 && elapsed_secs > 0.0 {
+            let mbps = ((read_b as f64) / (1024.0 * 1024.0)) / elapsed_secs;
             if mbps > best_seq_mbps {
                 best_seq_mbps = mbps;
             }
@@ -833,7 +852,7 @@ pub fn probe_fixed_storage_drives(run_io_probe: bool) -> Vec<StorageDriveProfile
                 probe_candidates.push(root_path);
             }
             for probe_dir in probe_candidates {
-                if let Some((seq, iops)) = micro_bench_directory_io(&probe_dir, 8) {
+                if let Some((seq, iops)) = micro_bench_directory_io(&probe_dir, 16) {
                     seq_read_mbps = seq;
                     rand4k_iops = iops;
                     provenance = "measured_dio_qd16".to_string();
@@ -963,7 +982,9 @@ pub fn probe_local_node_hardware(
 ) -> NodeHardwareProfile {
     let gpus = probe_gpus();
     let (ram_total_mb, ram_free_mb, ram_bw_gbps, bw_provenance) = probe_ram_profile(run_benchmarks);
-    let storage_drives = probe_fixed_storage_drives(run_benchmarks);
+    // Always use cached QD=16 DirectIO drive profiles (24h TTL on disk; <0.05ms after first 5ms bench)
+    // so SERVERPC and cluster nodes report real measured NVMe throughput instead of 5200 MB/s catalog defaults.
+    let storage_drives = probe_fixed_storage_drives(true);
     let selected_model_drive = storage_drives.first().map(|d| d.drive_root.clone());
 
     let ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic);

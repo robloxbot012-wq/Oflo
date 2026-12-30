@@ -358,11 +358,11 @@ pub fn emit_llama_server_args(
                 args.push("--spec-ngram-mod-n-max".to_string());
                 args.push("8".to_string());
                 args.push("--spec-ngram-mod-n-match".to_string());
-                args.push("12".to_string());
+                args.push("8".to_string());
             }
             if plan.spec_type.contains("ngram-simple") {
                 args.push("--spec-ngram-simple-size-n".to_string());
-                args.push("4".to_string());
+                args.push("3".to_string());
                 args.push("--spec-ngram-simple-size-m".to_string());
                 args.push("8".to_string());
             }

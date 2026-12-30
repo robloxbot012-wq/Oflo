@@ -37,7 +37,6 @@ const MIB_U64: u64 = 1024 * 1024;
 const MIB_F64: f64 = 1_048_576.0;
 const EXTRA_UB2048_SCRATCH_MB: u64 = 256;
 const LARGE_MOE_UB2048_SCRATCH_MB: u64 = 4096;
-const LARGE_MOE_UB2048_TIGHT_SCRATCH_MB: u64 = 2048;
 const RPC_TRAILING_COMPUTE_RESERVE_MB: u64 = 768;
 const RPC_TRAILING_COMPUTE_TIGHT_RESERVE_MB: u64 = 512;
 const RPC_TRAILING_OUTPUT_RESERVE_MAX_MB: u64 = 512;
@@ -57,9 +56,9 @@ fn compute_coord_scratch_mb(geom: &StrataModelGeometry, ubatch_size: u32, oom_ba
         && (geom.total_model_bytes >= 64 * 1024 * MIB_U64 || geom.embedding_length >= 4096);
     if is_large_moe && ubatch_size >= 2048 {
         match oom_backoff_step {
-            0 => LARGE_MOE_UB2048_TIGHT_SCRATCH_MB,
-            1 => 3072,
-            _ => LARGE_MOE_UB2048_SCRATCH_MB,
+            0 => LARGE_MOE_UB2048_SCRATCH_MB,
+            1 => 4608,
+            _ => 5120,
         }
     } else if is_large_moe {
         768
@@ -513,6 +512,21 @@ fn evaluate_moe_candidate(
     let use_cuda_mailbox =
         caps.supports_cuda_mailbox && caps.is_strata_accelerated && coord_layers > 0;
 
+    // On NVMe-spilling MoE models (`spill > host RAM`), llama.cpp computes CPU-share misses directly
+    // over unpinned mmap'd weights via synchronous 4 KB page faults (~0.3 GB/s), whereas GPU-fill misses
+    // stream via overlapped DirectIO (6–14 GB/s) and stay cached in VRAM. Force cpu_share=0.0 on
+    // NVMe-spilling tiers while keeping parallel DDR5 CPU GEMV active on RAM-resident MoE tiers.
+    let coord_ram_avail_mb = primary.usable_ram_mb().saturating_sub(
+        if geom.has_external_lookup_tables() {
+            ENGRAM_HOT_RAM_RESERVE_MB
+        } else {
+            0
+        },
+    );
+    let nvme_spilling_cand =
+        coord_routed_mb.saturating_sub(effective_coord_cache_mib) > coord_ram_avail_mb;
+    let effective_cpu_share = if nvme_spilling_cand { 0.0 } else { cpu_share };
+
     let offload = StrataOffloadDirective::MoeTiered {
         all_cpu_moe,
         n_cpu_moe_layers: if all_cpu_moe {
@@ -523,7 +537,7 @@ fn evaluate_moe_candidate(
         moe_cache_mib,
         per_device_cache_mib,
         effective_coord_cache_mib,
-        moe_cache_cpu_share: cpu_share,
+        moe_cache_cpu_share: effective_cpu_share,
         use_cuda_mailbox,
     };
 

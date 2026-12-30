@@ -405,7 +405,7 @@ fn evaluate_decode_at_skew(
             let b_ram_gb = p_ram_coord * coord_active_routed_gb;
             let b_nvme_gb = p_nvme_coord * coord_active_routed_gb;
 
-            let c_star = (*moe_cache_cpu_share as f64).clamp(0.15, 0.85);
+            let c_star = (*moe_cache_cpu_share as f64).clamp(0.0, 0.85);
             let t_vram_non_exp_ms = (b_vram_non_exp_gb / coord_gpu_bw) * 1000.0;
             let t_vram_exp_ms = (b_vram_exp_gb / coord_gpu_bw) * 1000.0;
             let t_ram_ms = ram_tier_time_ms(
@@ -415,8 +415,15 @@ fn evaluate_decode_at_skew(
                 primary.pcie_eff_gbps,
                 primary.ram_peak_gbps,
             );
+            // Patch 0003 pooled high-QD overlapped DirectIO avoids per-read Win32 CreateEventW/CloseHandle
+            // overhead and 8-thread head-of-line blocking present in stock b13642 (~15% better effective DIO BW).
+            let effective_dio = if *use_cuda_mailbox {
+                nvme_dio_gbps
+            } else {
+                nvme_dio_gbps * 0.87
+            };
             let t_nvme_ms = if b_nvme_gb > 0.0 {
-                (b_nvme_gb / nvme_dio_gbps) * 1000.0
+                (b_nvme_gb / effective_dio.max(0.1)) * 1000.0
             } else {
                 0.0
             };

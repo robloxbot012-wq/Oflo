@@ -54,18 +54,30 @@ jobs:
       - name: Verify Built Strata Binaries and CLI Flags
         shell: pwsh
         run: |
-          $help = & "$env:GITHUB_WORKSPACE\strata-dist\llama-server.exe" --help 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "llama-server.exe --help exited with $LASTEXITCODE" }
+          $dist = "$env:GITHUB_WORKSPACE\strata-dist"
+          Get-ChildItem $dist -File | Sort-Object Name | Format-Table Name, Length -AutoSize
+          $cudaDll = Join-Path $dist "ggml-cuda.dll"
+          if (-not (Test-Path $cudaDll) -or (Get-Item $cudaDll).Length -lt 5MB) {
+            throw "Missing or unexpectedly small ggml-cuda.dll in strata-dist"
+          }
+          $help = & "$dist\llama-server.exe" --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host $help
+            throw "llama-server.exe --help exited with $LASTEXITCODE"
+          }
           foreach ($flag in @("--strata-mailbox", "--strata-dio-qd", "N[,M1,...]")) {
             if (-not $help.Contains($flag)) {
               throw "Missing expected Strata flag '$flag' in llama-server.exe --help"
             }
           }
-          $rpcExe = Join-Path "$env:GITHUB_WORKSPACE\strata-dist" "ggml-rpc-server.exe"
+          $rpcExe = Join-Path $dist "ggml-rpc-server.exe"
           if (-not (Test-Path $rpcExe)) { throw "Missing ggml-rpc-server.exe in strata-dist" }
           $rpcHelp = & $rpcExe --help 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "ggml-rpc-server.exe --help exited with $LASTEXITCODE" }
-          Write-Host "[strata-ci] Verified llama-server.exe and ggml-rpc-server.exe flags cleanly."
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host $rpcHelp
+            throw "ggml-rpc-server.exe --help exited with $LASTEXITCODE"
+          }
+          Write-Host "[strata-ci] Verified llama-server.exe, ggml-rpc-server.exe, and ggml-cuda.dll cleanly."
       - name: Generate SHA-256 Checksums and Zip Drop-In
         shell: pwsh
         run: |

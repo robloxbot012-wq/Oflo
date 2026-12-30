@@ -54,9 +54,11 @@ $cmakeArgs = @(
     "-G", "Ninja",
     "-DCMAKE_BUILD_TYPE=Release",
     "-DGGML_NATIVE=OFF",
+    "-DGGML_BACKEND_DL=ON",
     "-DGGML_CUDA=ON",
     "-DGGML_RPC=ON",
     "-DBUILD_SHARED_LIBS=ON",
+    "-DLLAMA_OPENSSL=OFF",
     "-DLLAMA_BUILD_SERVER=ON",
     "-DLLAMA_BUILD_TESTS=OFF",
     "-DLLAMA_BUILD_EXAMPLES=OFF",
@@ -69,7 +71,7 @@ if ($CcclVersion) {
 & cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
-$jobs = [Math]::Max(2, [Environment]::ProcessorCount - 1)
+$jobs = [Math]::Max(2, [Environment]::ProcessorCount)
 & cmake --build $BuildDir --config Release --target llama-server ggml-rpc-server -j $jobs
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
@@ -89,4 +91,5 @@ if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH "bin"))) {
         Copy-Item -Force $_.FullName (Join-Path $OutDir $_.Name)
     }
 }
-Write-Host "[strata] Staged Strata-accelerated binaries into $OutDir"
+Write-Host "[strata] Staged Strata-accelerated binaries into $OutDir :"
+Get-ChildItem -Path $OutDir -File | Sort-Object Name | Format-Table Name, Length -AutoSize | Out-String | Write-Host

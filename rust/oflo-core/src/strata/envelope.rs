@@ -218,9 +218,11 @@ pub fn calibrated_usable_vram_mb(
     }
     let conservative_usable = safe_usable_vram_mb(total_vram_mb, is_headless_server);
     let conservative_reserve = total_vram_mb.saturating_sub(conservative_usable);
-    let tight_pct = if is_headless_server { 0.045 } else { 0.06 };
+    // Keep headless coordinator GPU at ~93.5% Dedicated VRAM (1.5 GiB clean WDDM margin; zero Shared Memory spill)
+    // and display workstation RPC GPUs at ~91.6% Dedicated VRAM (live-verified 4 full layers on RTX 5080).
+    let tight_pct = if is_headless_server { 0.08 } else { 0.06 };
     let tight_scratch = if total_vram_mb >= 4096 {
-        384
+        if is_headless_server { 512 } else { 384 }
     } else {
         (total_vram_mb / 10).min(256)
     };

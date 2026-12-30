@@ -27,7 +27,7 @@ public sealed partial class LanStatsServer : IDisposable
     public const int DefaultPort = 11435;
     internal const int MaxRequestBytes = 512 * 1024;
     internal const int MaxHeaderBytes = 32 * 1024;
-    internal const long MaxUpdatePushBytes = 350L * 1024 * 1024;
+    internal const long MaxUpdatePushBytes = 1024L * 1024 * 1024;
     internal const int MaxSampleBodyBytes = 64 * 1024;
     private static readonly UTF8Encoding Utf8NoBom = AtomicFileStore.Utf8NoBom;
     private static readonly JsonSerializerOptions IndentedJsonOpts = AtomicFileStore.IndentedJsonOptions;
@@ -5441,6 +5441,18 @@ public sealed partial class LanStatsServer : IDisposable
                     await HandleUpdatePushStreamAsync(client, stream, remoteIp, headerRead);
                     return;
                 }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                    && cleanPath.Equals("/oflo/engine/strata/stage", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleStrataStageStreamAsync(client, stream, remoteIp, headerRead);
+                    return;
+                }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                    && cleanPath.Equals("/oflo/engine/strata/toggle", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleStrataToggleAsync(stream, remoteIp, headerRead);
+                    return;
+                }
 
                 var req = await ReadRemainingRequestBodyAsync(stream, headerRead, _cts.Token);
                 if (req.Outcome == HttpReadOutcome.PayloadTooLarge)
@@ -6212,6 +6224,178 @@ public sealed partial class LanStatsServer : IDisposable
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
             await WriteResponseAsync(stream, "500 Internal Server Error",
                 JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: ex.Message, Error: "update_push_failed")));
+        }
+    }
+
+    private static void StopLocalLlamaProcessesForStrataSwap()
+    {
+        foreach (string pn in new[] { "llama-server", "ggml-rpc-server", "rpc-server" })
+        {
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(pn))
+                {
+                    try { p.Kill(entireProcessTree: true); p.WaitForExit(3000); } catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+        }
+    }
+
+    private async Task HandleStrataStageStreamAsync(
+        TcpClient client,
+        NetworkStream stream,
+        IPAddress? remoteIp,
+        HttpHeaderReadResult headerRead)
+    {
+        var (allowDirectCluster, onPhysicalWiredNicForCluster) = ResolveClusterDirectEthernetContext(remoteIp);
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster))
+        {
+            await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            return;
+        }
+        var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+            remoteIp,
+            headerRead.Headers,
+            ResolveExpectedHostToken(),
+            allowEthernetDirectLinkLocal: allowDirectCluster,
+            peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
+        if (!ofloAllowed)
+        {
+            await WriteResponseAsync(stream, errStatus, errJson);
+            return;
+        }
+        if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+        {
+            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+            return;
+        }
+
+        long contentLength = headerRead.ContentLength;
+        if (contentLength <= 0 || contentLength > MaxUpdatePushBytes)
+        {
+            await WriteResponseAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_strata_archive_size\"}");
+            return;
+        }
+        string expectedSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Sha256", out var shaRaw) ? shaRaw.Trim().ToLowerInvariant() : "";
+        string workDir = Path.Combine(Path.GetTempPath(), $"oflo-strata-push-{Guid.NewGuid():N}");
+        string zipPath = Path.Combine(workDir, AutoUpdateService.DefaultStrataEngineAssetName);
+        Directory.CreateDirectory(workDir);
+        try
+        {
+            client.ReceiveTimeout = 300_000;
+            client.SendTimeout = 15_000;
+            using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            transferCts.CancelAfter(TimeSpan.FromSeconds(300));
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long totalRead = 0;
+            await using (var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            {
+                if (headerRead.LeftoverBodyBytes.Length > 0)
+                {
+                    int take = (int)Math.Min(contentLength, headerRead.LeftoverBodyBytes.Length);
+                    await fs.WriteAsync(headerRead.LeftoverBodyBytes.AsMemory(0, take), transferCts.Token);
+                    hasher.AppendData(headerRead.LeftoverBodyBytes, 0, take);
+                    totalRead += take;
+                }
+                var buf = new byte[65536];
+                while (totalRead < contentLength)
+                {
+                    int toRead = (int)Math.Min(buf.Length, contentLength - totalRead);
+                    int n = await stream.ReadAsync(buf.AsMemory(0, toRead), transferCts.Token);
+                    if (n <= 0) break;
+                    await fs.WriteAsync(buf.AsMemory(0, n), transferCts.Token);
+                    hasher.AppendData(buf, 0, n);
+                    totalRead += n;
+                }
+                await fs.FlushAsync(transferCts.Token);
+            }
+            if (totalRead != contentLength)
+            {
+                await WriteResponseAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
+                return;
+            }
+            string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(expectedSha256)
+                && !string.Equals(actualSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteResponseAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"sha256_mismatch\"}");
+                return;
+            }
+            string engineDir = OfloConfigStore?.ResolveEngineDir()
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "engine");
+            StopLocalLlamaProcessesForStrataSwap();
+            bool staged = AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, actualSha, engineDir);
+            string strataDir = Path.Combine(engineDir, "strata");
+            string payload = JsonSerializer.Serialize(new { ok = staged, sha256 = actualSha, strataDir });
+            await WriteResponseAsync(stream, staged ? "200 OK" : "500 Internal Server Error", payload);
+        }
+        catch (Exception ex)
+        {
+            await WriteResponseAsync(stream, "500 Internal Server Error",
+                JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+        }
+        finally
+        {
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+        }
+    }
+
+    private async Task HandleStrataToggleAsync(
+        NetworkStream stream,
+        IPAddress? remoteIp,
+        HttpHeaderReadResult headerRead)
+    {
+        var (allowDirectCluster, onPhysicalWiredNicForCluster) = ResolveClusterDirectEthernetContext(remoteIp);
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster))
+        {
+            await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            return;
+        }
+        var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+            remoteIp,
+            headerRead.Headers,
+            ResolveExpectedHostToken(),
+            allowEthernetDirectLinkLocal: allowDirectCluster,
+            peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
+        if (!ofloAllowed)
+        {
+            await WriteResponseAsync(stream, errStatus, errJson);
+            return;
+        }
+        if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+        {
+            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+            return;
+        }
+
+        bool enable = !headerRead.Headers.TryGetValue("X-Oflo-Strata-Enabled", out var raw)
+            || (!raw.Equals("0", StringComparison.OrdinalIgnoreCase) && !raw.Equals("false", StringComparison.OrdinalIgnoreCase));
+        string engineDir = OfloConfigStore?.ResolveEngineDir()
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "engine");
+        string strataDir = Path.Combine(engineDir, "strata");
+        string disabledDir = Path.Combine(engineDir, "strata.disabled");
+        try
+        {
+            StopLocalLlamaProcessesForStrataSwap();
+            if (!enable && Directory.Exists(strataDir))
+            {
+                if (Directory.Exists(disabledDir)) Directory.Delete(disabledDir, recursive: true);
+                Directory.Move(strataDir, disabledDir);
+            }
+            else if (enable && Directory.Exists(disabledDir) && !Directory.Exists(strataDir))
+            {
+                Directory.Move(disabledDir, strataDir);
+            }
+            bool active = File.Exists(Path.Combine(strataDir, "llama-server.exe"));
+            await WriteResponseAsync(stream, "200 OK",
+                JsonSerializer.Serialize(new { ok = true, strataActive = active, strataDir }));
+        }
+        catch (Exception ex)
+        {
+            await WriteResponseAsync(stream, "500 Internal Server Error",
+                JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
         }
     }
 
