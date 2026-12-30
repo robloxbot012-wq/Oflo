@@ -1795,15 +1795,15 @@ pub async fn start_verifyd_for_speculative(
     }
 }
 
-/// Physics-based RPC model load timeout clamped into `30s..=240s` so multi-GB remote layer
-/// streaming over 1GbE, 2.5GbE, or Wi-Fi is never killed mid-transfer.
+/// Physics-based RPC model load timeout clamped into `90s..=240s` so multi-GB remote layer
+/// streaming over 1GbE, 2.5GbE, or Wi-Fi plus CUDA 12.8 Blackwell graph init is never killed mid-load.
 pub fn compute_rpc_load_timeout(remote_bytes: u64, link_bytes_per_sec: u64) -> Duration {
     if remote_bytes == 0 {
-        return Duration::from_secs(45);
+        return Duration::from_secs(60);
     }
     let bps = link_bytes_per_sec.max(5 * 1024 * 1024) as f64;
-    let est_secs = 20.0 + ((remote_bytes as f64) / bps) * 1.8;
-    Duration::from_secs(est_secs.round().clamp(30.0, 240.0) as u64)
+    let est_secs = 75.0 + ((remote_bytes as f64) / bps) * 2.5;
+    Duration::from_secs(est_secs.round().clamp(90.0, 240.0) as u64)
 }
 
 /// Spawns `llama-server` with consistent CUDA environment (`GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`,

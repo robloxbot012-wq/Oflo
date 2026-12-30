@@ -5453,6 +5453,12 @@ public sealed partial class LanStatsServer : IDisposable
                     await HandleStrataToggleAsync(stream, remoteIp, headerRead);
                     return;
                 }
+                if (method.Equals("GET", StringComparison.OrdinalIgnoreCase)
+                    && cleanPath.Equals("/oflo/engine/log", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleEngineLogTailAsync(stream, remoteIp, headerRead);
+                    return;
+                }
 
                 var req = await ReadRemainingRequestBodyAsync(stream, headerRead, _cts.Token);
                 if (req.Outcome == HttpReadOutcome.PayloadTooLarge)
@@ -6381,15 +6387,26 @@ public sealed partial class LanStatsServer : IDisposable
         string disabledDir = Path.Combine(engineDir, "strata.disabled");
         try
         {
-            StopLocalLlamaProcessesForStrataSwap();
-            if (!enable && Directory.Exists(strataDir))
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                if (Directory.Exists(disabledDir)) Directory.Delete(disabledDir, recursive: true);
-                Directory.Move(strataDir, disabledDir);
-            }
-            else if (enable && Directory.Exists(disabledDir) && !Directory.Exists(strataDir))
-            {
-                Directory.Move(disabledDir, strataDir);
+                StopLocalLlamaProcessesForStrataSwap();
+                try
+                {
+                    if (!enable && Directory.Exists(strataDir))
+                    {
+                        if (Directory.Exists(disabledDir)) Directory.Delete(disabledDir, recursive: true);
+                        Directory.Move(strataDir, disabledDir);
+                    }
+                    else if (enable && Directory.Exists(disabledDir) && !Directory.Exists(strataDir))
+                    {
+                        Directory.Move(disabledDir, strataDir);
+                    }
+                    break;
+                }
+                catch when (attempt < 3)
+                {
+                    await Task.Delay(250, _cts.Token);
+                }
             }
             bool active = File.Exists(Path.Combine(strataDir, "llama-server.exe"));
             await WriteResponseAsync(stream, "200 OK",
@@ -6400,6 +6417,55 @@ public sealed partial class LanStatsServer : IDisposable
             await WriteResponseAsync(stream, "500 Internal Server Error",
                 JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
         }
+    }
+
+    private async Task HandleEngineLogTailAsync(
+        NetworkStream stream,
+        IPAddress? remoteIp,
+        HttpHeaderReadResult headerRead)
+    {
+        var (allowDirectCluster, onPhysicalWiredNicForCluster) = ResolveClusterDirectEthernetContext(remoteIp);
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster))
+        {
+            await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            return;
+        }
+        var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+            remoteIp,
+            headerRead.Headers,
+            ResolveExpectedHostToken(),
+            allowEthernetDirectLinkLocal: allowDirectCluster,
+            peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
+        if (!ofloAllowed)
+        {
+            await WriteResponseAsync(stream, errStatus, errJson);
+            return;
+        }
+        if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+        {
+            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+            return;
+        }
+
+        string stateDir = OfloConfigStore?.StateDir
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state");
+        string logPath = Path.Combine(stateDir, "llama-server-prod.log");
+        string tail = "";
+        if (File.Exists(logPath))
+        {
+            try
+            {
+                using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                long readBytes = Math.Min(fs.Length, 32768);
+                fs.Seek(fs.Length - readBytes, SeekOrigin.Begin);
+                var buf = new byte[readBytes];
+                int n = await fs.ReadAsync(buf.AsMemory(0, (int)readBytes), _cts.Token);
+                tail = Encoding.UTF8.GetString(buf, 0, n);
+            }
+            catch (Exception ex) { tail = $"[read error: {ex.Message}]"; }
+        }
+        await WriteResponseAsync(stream, "200 OK",
+            JsonSerializer.Serialize(new { ok = true, logPath, tail }));
     }
 
     internal static async Task<HttpReadResult> ReadHttpRequestAsync(

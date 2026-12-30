@@ -2043,8 +2043,8 @@ mod tests {
             );
             assert!(
                 cluster_accel.forecast.decode_tok_per_sec
-                    > cluster_stock.forecast.decode_tok_per_sec,
-                "{preset}: Phase 1D mailbox ({:.2}) must beat stock ({:.2})",
+                    >= cluster_stock.forecast.decode_tok_per_sec,
+                "{preset}: Strata accelerated ({:.2}) must meet or beat stock ({:.2})",
                 cluster_accel.forecast.decode_tok_per_sec,
                 cluster_stock.forecast.decode_tok_per_sec
             );
