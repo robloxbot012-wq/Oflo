@@ -1330,8 +1330,43 @@ impl LiveInferenceDrainHooks {
     }
 }
 
-/// Drains local inference daemons (`ollama`, `llama-server`, `rpc-server`, `jstack-router`)
-/// and waits briefly for GPU VRAM reclamation.
+/// Complete list of local inference executable image names drained before container training
+/// preflight so VRAM is 100% reclaimed across both native Oflo v8 and legacy `llama.cpp` runs.
+pub const LOCAL_INFERENCE_DRAIN_IMAGES: &[&str] = &[
+    "oflo-engine.exe",
+    "oflo-rpc.exe",
+    "llama-server.exe",
+    "rpc-server.exe",
+    "ggml-rpc-server.exe",
+    "jstack-router.exe",
+    "ollama.exe",
+];
+
+fn stop_oflo_v8_inference_processes() -> Vec<String> {
+    let mut stopped = Vec::new();
+    #[cfg(windows)]
+    {
+        for image in ["oflo-engine.exe", "oflo-rpc.exe"] {
+            if let Some((true, _)) =
+                run_command_capture_bounded("taskkill.exe", &["/F", "/IM", image], 3000)
+            {
+                stopped.push(image.to_string());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for image in ["oflo-engine", "oflo-rpc"] {
+            if let Some((true, _)) = run_command_capture_bounded("pkill", &["-x", image], 3000) {
+                stopped.push(image.to_string());
+            }
+        }
+    }
+    stopped
+}
+
+/// Drains local inference daemons (`oflo-engine`, `oflo-rpc`, `ollama`, `llama-server`,
+/// `rpc-server`, `jstack-router`) and waits briefly for GPU VRAM reclamation.
 pub async fn drain_local_inference_processes(node_id: &str) -> InferenceDrainResult {
     // 1. Best-effort graceful Ollama model unload (`keep_alive: 0`) before stopping daemons.
     let client = shared_train_control_client();
@@ -1361,14 +1396,29 @@ pub async fn drain_local_inference_processes(node_id: &str) -> InferenceDrainRes
         }
     }
 
-    // 2. Stop local inference stack (llama-server, rpc-server, ggml-rpc-server, jstack-router, ollama).
-    let stop_res = tokio::task::spawn_blocking(crate::engine::stop_engine_stack)
-        .await
-        .unwrap_or_else(|e| crate::engine::EngineStopResult {
-            ok: false,
-            stopped_images: Vec::new(),
-            warnings: vec![format!("drain join error: {e}")],
-        });
+    // 2. Stop local inference stack (oflo-engine, oflo-rpc, llama-server, rpc-server,
+    //    ggml-rpc-server, jstack-router, ollama).
+    let (mut stop_res, v8_stopped) = tokio::task::spawn_blocking(|| {
+        let legacy = crate::engine::stop_engine_stack();
+        let v8 = stop_oflo_v8_inference_processes();
+        (legacy, v8)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            crate::engine::EngineStopResult {
+                ok: false,
+                stopped_images: Vec::new(),
+                warnings: vec![format!("drain join error: {e}")],
+            },
+            Vec::new(),
+        )
+    });
+    for img in v8_stopped {
+        if !stop_res.stopped_images.iter().any(|s| s.eq_ignore_ascii_case(&img)) {
+            stop_res.stopped_images.push(img);
+        }
+    }
 
     // 3. Give GPU driver up to 1.5s to reclaim freed VRAM pages before preflight probes memory.
     tokio::time::sleep(Duration::from_millis(400)).await;

@@ -59,6 +59,20 @@ pub struct EngineBundleManifest {
     pub built_utc: String,
 }
 
+impl EngineBundleManifest {
+    /// True when this engine bundle includes native Oflo v8 `oflo-engine.exe`.
+    pub fn has_oflo_v8_engine(&self) -> bool {
+        self.files.iter().any(|f| is_oflo_engine_exe_name(f))
+    }
+
+    /// True when this engine bundle includes native Oflo v8 `oflo-rpc.exe`.
+    pub fn has_oflo_v8_rpc(&self) -> bool {
+        self.files
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("oflo-rpc.exe") || f.eq_ignore_ascii_case("oflo-rpc"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeError {
     Malformed,
@@ -331,7 +345,8 @@ impl ModelRelayStore {
             .map_err(|e| format!("Failed scanning engine directory '{}': {e}", engine_dir.display()))?;
         let has_rpc_server = bundle_files.iter().any(|(name, _)| is_rpc_server_exe_name(name));
         let has_llama_server = bundle_files.iter().any(|(name, _)| is_llama_server_exe_name(name));
-        if !has_rpc_server && !has_llama_server {
+        let has_oflo_engine = bundle_files.iter().any(|(name, _)| is_oflo_engine_exe_name(name));
+        if !has_rpc_server && !has_llama_server && !has_oflo_engine {
             return Err("no_engine_binaries_found".to_string());
         }
 
@@ -547,15 +562,23 @@ fn collect_training_bundle_files(root: &Path, dir: &Path, out: &mut Vec<(String,
 const USTAR_MAX_FILE_SIZE: u64 = 0o77_777_777_777; // 8 GiB - 1 (11 octal digits)
 
 fn is_rpc_server_exe_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("rpc-server.exe") || name.eq_ignore_ascii_case("ggml-rpc-server.exe")
+    name.eq_ignore_ascii_case("oflo-rpc.exe")
+        || name.eq_ignore_ascii_case("rpc-server.exe")
+        || name.eq_ignore_ascii_case("ggml-rpc-server.exe")
 }
 
 fn is_llama_server_exe_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("llama-server.exe")
 }
 
+fn is_oflo_engine_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("oflo-engine.exe")
+}
+
 fn is_engine_executable_name(name: &str) -> bool {
-    is_rpc_server_exe_name(name) || is_llama_server_exe_name(name)
+    is_rpc_server_exe_name(name)
+        || is_llama_server_exe_name(name)
+        || is_oflo_engine_exe_name(name)
 }
 
 fn is_companion_dll_name(name: &str) -> bool {
@@ -1243,6 +1266,24 @@ mod tests {
         assert_eq!(
             alt_manifest.files,
             vec!["cudart64_12.DLL".to_string(), "ggml-rpc-server.exe".to_string()]
+        );
+
+        // Also recognizes native Oflo v8 oflo-engine.exe + oflo-rpc.exe (zero DLLs required)
+        let v8_root = tmp.path().join("v8-engine");
+        let v8_bin = v8_root.join("bin");
+        fs::create_dir_all(&v8_bin).unwrap();
+        fs::write(v8_bin.join("oflo-engine.exe"), b"oflo-v8-engine").unwrap();
+        fs::write(v8_bin.join("oflo-rpc.exe"), b"oflo-v8-rpc").unwrap();
+        let v8_manifest = store
+            .build_or_refresh_engine_bundle(&[v8_root])
+            .expect("should bundle oflo-engine.exe + oflo-rpc.exe");
+        assert!(v8_manifest.has_rpc_server);
+        assert!(!v8_manifest.has_llama_server);
+        assert!(v8_manifest.has_oflo_v8_engine());
+        assert!(v8_manifest.has_oflo_v8_rpc());
+        assert_eq!(
+            v8_manifest.files,
+            vec!["oflo-engine.exe".to_string(), "oflo-rpc.exe".to_string()]
         );
 
         // Verify 11-digit octal encoding/decoding cleanly handles >100 MB & multi-GB CUDA DLLs

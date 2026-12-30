@@ -134,9 +134,8 @@ pub(crate) fn check_training_lock_paths_cached(
     training_path: &Path,
     run_lock_path: &Path,
 ) -> LockState {
-    static LOCK_STAT_CACHE: OnceLock<
-        Mutex<Option<(PathBuf, PathBuf, LockFileStamp, Instant, LockState)>>,
-    > = OnceLock::new();
+    type LockStatCacheEntry = (PathBuf, PathBuf, LockFileStamp, Instant, LockState);
+    static LOCK_STAT_CACHE: OnceLock<Mutex<Option<LockStatCacheEntry>>> = OnceLock::new();
 
     let stamp: LockFileStamp = (stat_file_stamp(training_path), stat_file_stamp(run_lock_path));
     if stamp.0.is_none() && stamp.1.is_none() {

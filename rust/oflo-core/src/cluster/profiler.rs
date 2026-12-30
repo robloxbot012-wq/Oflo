@@ -512,7 +512,7 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     // Open file handles and spawn threads BEFORE the barrier so thread/open latency is excluded.
     let chunk_size = 256 * 1024usize;
     let total_chunks = (bytes_len / chunk_size).max(1);
-    let qd = total_chunks.min(16).max(1);
+    let qd = total_chunks.clamp(1, 16);
     let mut best_seq_mbps = 0.0_f64;
 
     for _pass in 0..2 {

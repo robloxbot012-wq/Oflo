@@ -28,10 +28,13 @@ pub const PINNED_CUDART_WIN_CUDA12_URL: &str = "https://github.com/ggml-org/llam
 pub const PINNED_CUDART_WIN_CUDA12_SHA256: &str =
     "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6";
 
-/// Accepted RPC server executable filenames across `llama.cpp` releases
-/// (modern rolling builds ship `ggml-rpc-server.exe`; legacy/custom builds ship `rpc-server.exe`).
-pub const RPC_SERVER_EXE_NAMES: &[&str] = &["ggml-rpc-server.exe", "rpc-server.exe"];
+/// Accepted RPC server executable filenames across native Oflo v8 (`oflo-rpc.exe`) and
+/// `llama.cpp` releases (`ggml-rpc-server.exe`, `rpc-server.exe`).
+pub const RPC_SERVER_EXE_NAMES: &[&str] =
+    &["oflo-rpc.exe", "ggml-rpc-server.exe", "rpc-server.exe"];
 pub const LLAMA_SERVER_EXE_NAME: &str = "llama-server.exe";
+pub const OFLO_ENGINE_EXE_NAME: &str = "oflo-engine.exe";
+pub const OFLO_RPC_EXE_NAME: &str = "oflo-rpc.exe";
 
 /// Returns `true` if `file_name` matches either `rpc-server.exe` or `ggml-rpc-server.exe`
 /// (case-insensitive).
@@ -133,6 +136,7 @@ fn discover_local_llama_engine_dirs_with_env(
                 continue;
             }
             let has_engine_exe = dir.join(LLAMA_SERVER_EXE_NAME).is_file()
+                || dir.join(OFLO_ENGINE_EXE_NAME).is_file()
                 || RPC_SERVER_EXE_NAMES
                     .iter()
                     .any(|exe| dir.join(exe).is_file());
@@ -822,5 +826,25 @@ mod tests {
         assert_eq!(pub_dirs.first(), Some(&configured));
         assert!(pub_dirs.contains(&PathBuf::from(r"C:\llama.cpp")));
         assert!(pub_dirs.contains(&PathBuf::from(r"A:\llama.cpp")));
+    }
+
+    #[test]
+    fn recognizes_oflo_v8_rpc_and_engine_executables() {
+        assert!(is_valid_rpc_server_exe("oflo-rpc.exe"));
+        assert!(is_valid_rpc_server_exe("OFLO-RPC.EXE"));
+        assert!(RPC_SERVER_EXE_NAMES.contains(&"oflo-rpc.exe"));
+
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("oflo-rpc.exe"), b"v8-rpc").unwrap();
+        assert_eq!(find_rpc_server_exe(tmp.path()), Some(bin.join("oflo-rpc.exe")));
+
+        let path_v8 = tmp.path().join("path-v8");
+        fs::create_dir_all(&path_v8).unwrap();
+        fs::write(path_v8.join("oflo-engine.exe"), b"v8-engine").unwrap();
+        let joined = std::env::join_paths([path_v8.as_path()]).unwrap();
+        let dirs = discover_local_llama_engine_dirs_with_env(None, None, None, Some(&joined));
+        assert!(dirs.contains(&path_v8));
     }
 }

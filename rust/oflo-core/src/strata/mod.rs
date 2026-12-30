@@ -21,11 +21,13 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use args::{
-    apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env, emit_verifyd_args,
+    apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env,
+    emit_oflo_v8_engine_args, emit_oflo_v8_engine_env, emit_oflo_v8_rpc_args, emit_verifyd_args,
 };
 pub use binary_probe::{
-    probe_binary_caps, resolve_strata_or_standard_exe, resolve_strata_or_standard_rpc_exe,
-    MoeCacheSplitBehavior, StrataBinaryCaps,
+    parse_oflo_v8_caps_json, probe_binary_caps, resolve_oflo_v8_or_strata_exe,
+    resolve_oflo_v8_or_strata_rpc_exe, resolve_strata_or_standard_exe,
+    resolve_strata_or_standard_rpc_exe, MoeCacheSplitBehavior, StrataBinaryCaps,
 };
 pub use calibration::{
     invert_zipf_s, StrataCalibrationEntry, StrataCalibrationStore, StrataTelemetrySample,
@@ -47,10 +49,10 @@ pub use geometry::{
 };
 pub use roofline::{
     engram_exposed_latency_ms, estimate_prespec_hit_rate, expected_tokens_per_step,
-    forecast_strata_plan, optimal_cpu_share, saguaro_fanout_budget, u_eff, u_eff_ratio, u_uniform,
-    zipf_harmonic, RooflineParams, DEFAULT_ACCEPTANCE_ALPHA, DEFAULT_DRAFT_MS_PER_TOK,
-    DEFAULT_LOCALITY_ETA, DEFAULT_ZIPF_SKEW, HELPER_TIMEOUT_MAX_MS, HELPER_TIMEOUT_MIN_MS,
-    HELPER_TIMEOUT_VERIFY_FRACTION,
+    forecast_oflo_v8_plan, forecast_strata_plan, optimal_cpu_share, saguaro_fanout_budget, u_eff,
+    u_eff_ratio, u_uniform, zipf_harmonic, RooflineEngineMode, RooflineParams,
+    DEFAULT_ACCEPTANCE_ALPHA, DEFAULT_DRAFT_MS_PER_TOK, DEFAULT_LOCALITY_ETA, DEFAULT_ZIPF_SKEW,
+    HELPER_TIMEOUT_MAX_MS, HELPER_TIMEOUT_MIN_MS, HELPER_TIMEOUT_VERIFY_FRACTION,
 };
 pub use solver::{
     calculate_slots, calculate_slots_with_context, rebalance_after_node_drop,

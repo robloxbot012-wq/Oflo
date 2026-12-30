@@ -1,0 +1,1 @@
+-D__CUDA_ARCH__=520 -D__CUDA_ARCH_LIST__=520 -D__NV_LEGACY_LAUNCH -nologo -c -TP  -DCUDA_DOUBLE_MATH_FUNCTIONS -EHsc "-IC:/Users/Jaydon/AppData/Local/oflo-toolchain/cuda-12.9.1/bin/../include"   "C:\Users\Jaydon\.gemini\antigravity\scratch\Offload\cuda\build\CMakeFiles\4.5.2\CompilerIdCUDA\tmp\CMakeCUDACompilerId.cudafe1.cpp" 

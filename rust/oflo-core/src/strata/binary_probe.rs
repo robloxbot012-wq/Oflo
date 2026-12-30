@@ -28,11 +28,14 @@ pub enum MoeCacheSplitBehavior {
     PerDeviceList,
 }
 
-/// Probed runtime capabilities of a concrete `llama-server` executable.
+/// Probed runtime capabilities of a concrete `llama-server` or native Oflo v8 executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrataBinaryCaps {
     pub binary_path: PathBuf,
+    /// True when the binary is native clean-slate `oflo-engine` / `oflo-rpc` v8 (zero llama.cpp).
+    #[serde(default)]
+    pub is_oflo_v8: bool,
     pub is_strata_accelerated: bool,
     pub supports_moe_cache: bool,
     pub moe_cache_split_behavior: MoeCacheSplitBehavior,
@@ -75,6 +78,7 @@ impl StrataBinaryCaps {
     pub fn stock_b13642(binary_path: PathBuf) -> Self {
         Self {
             binary_path,
+            is_oflo_v8: false,
             is_strata_accelerated: false,
             supports_moe_cache: true,
             moe_cache_split_behavior: MoeCacheSplitBehavior::CpuMoeDevicesOnly,
@@ -96,6 +100,7 @@ impl StrataBinaryCaps {
     pub fn strata_accelerated(binary_path: PathBuf) -> Self {
         Self {
             binary_path,
+            is_oflo_v8: false,
             is_strata_accelerated: true,
             supports_moe_cache: true,
             moe_cache_split_behavior: MoeCacheSplitBehavior::PerDeviceList,
@@ -110,6 +115,28 @@ impl StrataBinaryCaps {
             dio_max_qd: 32,
             supported_spec_types: default_b13642_spec_types(),
             build_signature: "strata-accelerated-b13642".to_string(),
+        }
+    }
+
+    /// Capability profile for native clean-slate Oflo v8 Blackwell `oflo-engine` / `oflo-rpc`.
+    pub fn oflo_v8_blackwell(binary_path: PathBuf) -> Self {
+        Self {
+            binary_path,
+            is_oflo_v8: true,
+            is_strata_accelerated: true,
+            supports_moe_cache: true,
+            moe_cache_split_behavior: MoeCacheSplitBehavior::PerDeviceList,
+            supports_cuda_mailbox: true,
+            supports_moe_cache_metrics: true,
+            supports_ncffn: true,
+            supports_dio: true,
+            supports_lazy_mode: true,
+            supports_kv_offload_dir: false,
+            supports_fit_flag: true,
+            supports_async_dio_qd: true,
+            dio_max_qd: 64,
+            supported_spec_types: default_b13642_spec_types(),
+            build_signature: "oflo-v8-blackwell".to_string(),
         }
     }
 
@@ -187,6 +214,98 @@ pub fn resolve_strata_or_standard_rpc_exe(engine_dir: &Path) -> PathBuf {
     crate::engine::resolve_rpc_server_exe(engine_dir)
 }
 
+/// Resolves the preferred inference executable with Oflo v8 preference and full Strata /
+/// `llama-server` fallback:
+/// 1. `OFLO_V8_ENGINE_EXE` environment override
+/// 2. `<engine_dir>/oflo-engine[.exe]`, `<engine_dir>/bin/oflo-engine[.exe]`, `<engine_dir>/v8/oflo-engine[.exe]`
+/// 3. Fallback to [`resolve_strata_or_standard_exe`].
+pub fn resolve_oflo_v8_or_strata_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_exe) = env::var("OFLO_V8_ENGINE_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "oflo-engine.exe"
+    } else {
+        "oflo-engine"
+    };
+    let candidates = [
+        engine_dir.join(exe_name),
+        engine_dir.join("bin").join(exe_name),
+        engine_dir.join("v8").join(exe_name),
+    ];
+    for cand in &candidates {
+        if cand.is_file() {
+            return cand.clone();
+        }
+    }
+    resolve_strata_or_standard_exe(engine_dir)
+}
+
+/// Resolves the preferred RPC worker executable with Oflo v8 `oflo-rpc` preference and full
+/// Strata / `ggml-rpc-server` / `rpc-server` fallback.
+pub fn resolve_oflo_v8_or_strata_rpc_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_exe) = env::var("OFLO_V8_RPC_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "oflo-rpc.exe"
+    } else {
+        "oflo-rpc"
+    };
+    let candidates = [
+        engine_dir.join(exe_name),
+        engine_dir.join("bin").join(exe_name),
+        engine_dir.join("v8").join(exe_name),
+    ];
+    for cand in &candidates {
+        if cand.is_file() {
+            return cand.clone();
+        }
+    }
+    resolve_strata_or_standard_rpc_exe(engine_dir)
+}
+
+/// Parses JSON output emitted by `oflo-engine --oflo-v8-caps` or `oflo-rpc --oflo-v8-caps`.
+pub fn parse_oflo_v8_caps_json(binary_path: &Path, json_text: &str) -> Option<StrataBinaryCaps> {
+    let val: serde_json::Value = serde_json::from_str(json_text.trim()).ok()?;
+    let engine = val.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+    let zero_llama = val
+        .get("zeroLlamaCpp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !zero_llama && engine != "oflo-engine" && engine != "oflo-rpc" {
+        return None;
+    }
+    let mut caps = StrataBinaryCaps::oflo_v8_blackwell(binary_path.to_path_buf());
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("8.0.0");
+    let tag = if engine.is_empty() {
+        "oflo-v8"
+    } else {
+        engine
+    };
+    caps.build_signature = format!("{tag}-{version}");
+    Some(caps)
+}
+
+fn is_oflo_v8_binary_name(binary_path: &Path) -> bool {
+    binary_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.starts_with("oflo-engine") || lower.starts_with("oflo-rpc")
+        })
+}
+
 /// Parses `llama-server --help` output into deterministic [`StrataBinaryCaps`].
 ///
 /// - When `--moe-cache-mib N[,M1,...]`, `M0,M1`, or `--moe-cache-per-device` is detected -> `PerDeviceList`.
@@ -251,6 +370,7 @@ pub fn parse_help_text_into_caps(
 
     StrataBinaryCaps {
         binary_path: binary_path.to_path_buf(),
+        is_oflo_v8: false,
         is_strata_accelerated,
         supports_moe_cache,
         moe_cache_split_behavior,
@@ -317,6 +437,24 @@ pub fn probe_binary_caps(binary_path: &Path) -> StrataBinaryCaps {
     if let Ok(guard) = probe_cache().lock() {
         if let Some(cached) = guard.get(&key) {
             return cached.clone();
+        }
+    }
+
+    // Native Oflo v8 binaries expose JSON capabilities via `--oflo-v8-caps`.
+    if is_oflo_v8_binary_name(binary_path) {
+        let mut v8_cmd = Command::new(binary_path);
+        v8_cmd.arg("--oflo-v8-caps");
+        suppress_window(&mut v8_cmd);
+        if let Ok(output) = v8_cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(v8_caps) = parse_oflo_v8_caps_json(binary_path, &text) {
+                    if let Ok(mut guard) = probe_cache().lock() {
+                        guard.insert(key, v8_caps.clone());
+                    }
+                    return v8_caps;
+                }
+            }
         }
     }
 
@@ -389,5 +527,27 @@ mod tests {
         assert!(caps.supports_spec_type("ngram-map-k4v"));
         assert!(caps.supports_spec_type("ngram-simple"));
         assert!(!caps.supports_kv_offload_dir);
+    }
+
+    #[test]
+    fn oflo_v8_blackwell_caps_and_json_probe_parsing() {
+        let caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        assert!(caps.is_oflo_v8);
+        assert!(caps.is_strata_accelerated);
+        assert_eq!(caps.dio_max_qd, 64);
+        assert_eq!(
+            caps.moe_cache_split_behavior,
+            MoeCacheSplitBehavior::PerDeviceList
+        );
+        assert!(!caps.supports_kv_offload_dir);
+
+        let sample_json = r#"{"engine":"oflo-engine","version":"8.0.0","zeroLlamaCpp":true,"zeroCudart":true,"hasCuda":true}"#;
+        let parsed = parse_oflo_v8_caps_json(Path::new("oflo-engine.exe"), sample_json)
+            .expect("should parse --oflo-v8-caps JSON");
+        assert!(parsed.is_oflo_v8);
+        assert_eq!(parsed.build_signature, "oflo-engine-8.0.0");
+        assert_eq!(parsed.dio_max_qd, 64);
+
+        assert!(parse_oflo_v8_caps_json(Path::new("llama-server.exe"), "not json").is_none());
     }
 }

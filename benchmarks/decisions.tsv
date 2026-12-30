@@ -1,0 +1,1 @@
+wave	slice_id	agent_tier	owned_files	before_decode_tps	after_decode_tps	before_prefill_tps	after_prefill_tps	before_ttft_ms	after_ttft_ms	parity_l_inf	greedy_pass	wddm_spill_mib	verdict	commit_sha

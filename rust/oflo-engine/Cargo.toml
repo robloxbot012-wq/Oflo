@@ -1,0 +1,37 @@
+[package]
+name = "oflo-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-slate Oflo v8 Blackwell inference runtime, OpenAI/Ollama/Prometheus HTTP server, and oflo-bench parity/throughput harness"
+
+[lib]
+name = "oflo_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oflo-engine"
+path = "src/bin/oflo_engine.rs"
+
+[[bin]]
+name = "oflo-bench"
+path = "src/bin/oflo_bench.rs"
+
+[dependencies]
+oflo-bw = { path = "../oflo-bw" }
+oflo-cpu = { path = "../oflo-cpu" }
+oflo-cuda = { path = "../oflo-cuda" }
+oflo-gguf = { path = "../oflo-gguf" }
+oflo-kv = { path = "../oflo-kv" }
+oflo-rpc = { path = "../oflo-rpc" }
+oflo-tensor = { path = "../oflo-tensor" }
+oflo-tier = { path = "../oflo-tier" }
+axum = "0.8"
+bytes = "1"
+futures-util = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }

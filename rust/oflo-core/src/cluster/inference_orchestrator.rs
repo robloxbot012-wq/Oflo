@@ -255,6 +255,42 @@ pub fn requires_llama_server_restart(prev: &ActiveTopology, next: &InferencePool
     false
 }
 
+/// Zero-downtime restart predicate aware of embedded in-process Oflo v8 mode (`in-process-v8`).
+///
+/// Under `in_process_v8 == true`, attaching or detaching Elastic Draft Helpers or switching
+/// between `Solo <-> SpeculativeDraft <-> ParallelSlots` flips `InProcessVerifyBackend` live
+/// inside `jstack-router` with ZERO model kill+reload; only remote `oflo-rpc` stage endpoint
+/// changes require re-binding stages.
+pub fn requires_engine_restart_for_mode(
+    prev: &ActiveTopology,
+    next: &InferencePoolPlan,
+    in_process_v8: bool,
+) -> bool {
+    if !in_process_v8 {
+        return requires_llama_server_restart(prev, next);
+    }
+    prev.rpc_endpoints != next.rpc_endpoints
+}
+
+/// Builds a `/router/cluster/config` live-toggle payload for zero-downtime `InProcessVerifyBackend`
+/// speculative mode flips inside `jstack-router`.
+pub fn build_in_process_speculative_toggle_payload(
+    cluster_epoch: u64,
+    active: bool,
+    helpers: &[serde_json::Value],
+    initial_k: Option<usize>,
+    max_k: Option<usize>,
+) -> serde_json::Value {
+    json!({
+        "active": active,
+        "clusterEpoch": cluster_epoch.max(1),
+        "useInProcessVerifyBackend": true,
+        "helpers": helpers,
+        "initialK": initial_k.unwrap_or(5),
+        "maxK": max_k.unwrap_or(10),
+    })
+}
+
 /// Estimates link throughput (bytes/sec) from `WireLinkClass` for physics-scaled RPC load timeouts.
 pub fn estimate_link_bytes_per_sec(link: WireLinkClass) -> u64 {
     match link {

@@ -286,7 +286,21 @@ pub fn lookup_gpu_bandwidth_gbps(gpu_name: &str) -> f64 {
         240.0
     } else if lower.contains("3060") {
         360.0
-    } else if lower.contains("a100") || lower.contains("h100") || lower.contains("b200") {
+    } else if lower.contains("b300")
+        || lower.contains("gb300")
+        || lower.contains("b200")
+        || lower.contains("gb200")
+    {
+        8000.0
+    } else if lower.contains("gb10") || lower.contains("sm_121") || lower.contains("dgx spark") {
+        273.0
+    } else if lower.contains("pro 6000") {
+        1792.0
+    } else if lower.contains("h200") {
+        4800.0
+    } else if lower.contains("h100") {
+        3350.0
+    } else if lower.contains("a100") {
         2000.0
     } else if lower.contains("7900 xtx") {
         960.0
@@ -1045,4 +1059,20 @@ pub fn hardware_preset_cluster_server24_host16() -> ClusterTopology {
 /// 32,768 MiB DDR5 RAM, and PCIe Gen 5 NVMe.
 pub fn hardware_preset_host_5080_solo() -> ClusterTopology {
     ClusterTopology::solo(host_5080_node("127.0.0.1", true, 0.0, 100_000.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_gpu_bandwidth_covers_blackwell_b200_b300_and_gb10_sm121() {
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA B200 192GB HBM3e") - 8000.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA GB200 NVL72") - 8000.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA B300 SXM") - 8000.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA GB10 Grace Blackwell") - 273.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("Blackwell sm_121 Spark") - 273.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA GeForce RTX 5080") - 960.0).abs() < 1e-6);
+        assert!((lookup_gpu_bandwidth_gbps("NVIDIA GeForce RTX 5090") - 1792.0).abs() < 1e-6);
+    }
 }

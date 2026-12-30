@@ -641,3 +641,120 @@ pub fn apply_plan_to_engine_config(
         json!(plan.topology_fingerprint),
     );
 }
+
+/// Emits native clean-slate Oflo v8 `oflo-engine` CLI arguments from a solved
+/// [`StrataTopologyPlan`], preserving full coexistence with [`emit_llama_server_args`].
+pub fn emit_oflo_v8_engine_args(
+    plan: &StrataTopologyPlan,
+    host: &str,
+    port: u16,
+    model_path: &str,
+) -> Vec<String> {
+    let ctx_total = plan.slot_plan.ctx_total_tokens.max(4096);
+    let ubatch = plan.ubatch_size.max(256);
+    let threads = plan.decode_threads.max(1);
+
+    let vram_cache_frac = match &plan.offload {
+        StrataOffloadDirective::FullGpu => 1.0f32,
+        StrataOffloadDirective::MoeTiered {
+            effective_coord_cache_mib,
+            ..
+        } => {
+            if *effective_coord_cache_mib == 0 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        StrataOffloadDirective::DenseFfnTiered { .. } => 0.60,
+    };
+
+    let mut args = vec![
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-m".to_string(),
+        model_path.to_string(),
+        "-c".to_string(),
+        ctx_total.to_string(),
+        "-ub".to_string(),
+        ubatch.to_string(),
+        "-t".to_string(),
+        threads.to_string(),
+        "--vram-cache-frac".to_string(),
+        format!("{vram_cache_frac:.2}"),
+        "--wire-dtype".to_string(),
+        "fp16".to_string(),
+    ];
+
+    if !plan.rpc_endpoints.is_empty() {
+        args.push("--rpc".to_string());
+        args.push(plan.rpc_endpoints.join(","));
+    }
+
+    args
+}
+
+/// Emits native clean-slate Oflo v8 `oflo-rpc` worker CLI arguments.
+pub fn emit_oflo_v8_rpc_args(host: &str, port: u16, device_id: u32) -> Vec<String> {
+    vec![
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--device".to_string(),
+        device_id.to_string(),
+    ]
+}
+
+/// Emits required process environment variables for native Oflo v8 `oflo-engine`.
+pub fn emit_oflo_v8_engine_env(plan: &StrataTopologyPlan) -> Vec<(&'static str, &'static str)> {
+    let mut env = vec![("OFLO_WDDM_ZERO_SPILL", "1")];
+    if matches!(
+        plan.fit_tier,
+        crate::strata::StrataFitTier::VramRamNvmeStream
+            | crate::strata::StrataFitTier::ClusterHaldaStrata
+    ) {
+        let qd = plan.dio_queue_depth.unwrap_or(32);
+        let qd_str = if qd >= 48 { "64" } else { "32" };
+        env.push(("OFLO_DIO_QD", qd_str));
+    }
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strata::binary_probe::StrataBinaryCaps;
+    use crate::strata::envelope::hardware_preset_cluster_server24_host16;
+    use crate::strata::geometry::preset_qwen3_30b_a3b_iq4_xs;
+    use crate::strata::solver::solve_topology_plan;
+    use crate::strata::StrataSolvePolicy;
+    use std::path::PathBuf;
+
+    #[test]
+    fn emits_native_oflo_v8_engine_and_rpc_args_cleanly() {
+        let geom = crate::strata::geometry::StrataModelGeometry::from_moe_model_profile(
+            &preset_qwen3_30b_a3b_iq4_xs(),
+        );
+        let topo = hardware_preset_cluster_server24_host16();
+        let caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let plan = solve_topology_plan(&geom, &topo, &StrataSolvePolicy::default(), &caps, None);
+
+        let args = emit_oflo_v8_engine_args(&plan, "127.0.0.1", 11436, "model.gguf");
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "11436"]));
+        assert!(args.windows(2).any(|w| w == ["-m", "model.gguf"]));
+        assert!(args.windows(2).any(|w| w == ["--wire-dtype", "fp16"]));
+
+        let rpc_args = emit_oflo_v8_rpc_args("0.0.0.0", 50052, 0);
+        assert_eq!(
+            rpc_args,
+            vec!["--host", "0.0.0.0", "--port", "50052", "--device", "0"]
+        );
+
+        let env = emit_oflo_v8_engine_env(&plan);
+        assert!(env.contains(&("OFLO_WDDM_ZERO_SPILL", "1")));
+    }
+}

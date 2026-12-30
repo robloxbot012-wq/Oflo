@@ -1,0 +1,12 @@
+[package]
+name = "oflo-kv"
+version = "0.1.0"
+edition = "2021"
+description = "Paged KV pool (FP16/BF16/FP8/Q8_0), DeepSeek MLA+CSA2 latent cache, lock-free Radix Prefix Tree, O(1) CoW Gated DeltaNet SSM snapshot ring, and dynamic KV-vs-MoE VRAM balancer"
+
+[lib]
+name = "oflo_kv"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }

@@ -1,0 +1,179 @@
+name: Build Oflo v8 Blackwell Engine (Windows & Linux CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: "NVIDIA CUDA Toolkit version (12.9.1 enables sm_103a/sm_121a; 12.8.1 enables sm_86/89/100a/120a)"
+        default: "12.9.1"
+        required: false
+  push:
+    branches:
+      - feat/v8-oflo-engine
+      - main
+    paths:
+      - "cuda/**"
+      - "rust/oflo-*/**"
+      - "rust/Cargo.toml"
+      - ".github/workflows/build-oflo-engine.yml"
+  pull_request:
+    paths:
+      - "cuda/**"
+      - "rust/oflo-*/**"
+      - "rust/Cargo.toml"
+      - ".github/workflows/build-oflo-engine.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-windows-cuda:
+    name: Windows x64 (CUDA AOT Fatbins + Rust Release + Zero-DLL Audit)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Stable + Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Setup NVIDIA CUDA Toolkit (Compiler + cuobjdump only, zero cublas)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ inputs.cuda_version || '12.9.1' }}
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+
+      - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File cuda/scripts/build-oflo-kernels.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy Gate (Zero Warnings)
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path rust/Cargo.toml -p oflo-tensor -p oflo-cuda -p oflo-cpu -p oflo-kv -p oflo-rpc -p oflo-engine --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Release Binaries (oflo-engine, oflo-rpc, oflo-bench)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml --bin oflo-engine --bin oflo-rpc --bin oflo-bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Zero-llama / Zero-ggml / Zero-cudart PE Import Audit
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          foreach ($bin in @("oflo-engine.exe", "oflo-rpc.exe", "oflo-bench.exe")) {
+            $exe = Join-Path "rust\target\release" $bin
+            if (-not (Test-Path $exe)) { throw "Missing release binary $exe" }
+            $deps = & $dumpbin /DEPENDENTS $exe 2>&1 | Out-String
+            Write-Host "=== PE DEPENDENTS: $bin ==="
+            Write-Host $deps
+            if ($deps -match "(?i)llama|ggml|cudart|cublas") {
+              throw "FORBIDDEN DLL IMPORT DETECTED in ${bin}: must have ZERO llama/ggml/cudart/cublas dependencies!"
+            }
+          }
+          Write-Host "[oflo-ci] PE Import Purity Audit PASSED for all 3 Windows release binaries."
+
+      - name: Package Windows Release Artifact + SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE "oflo-dist-win"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dist "fatbins") | Out-Null
+          Copy-Item "rust\target\release\oflo-engine.exe" $dist
+          Copy-Item "rust\target\release\oflo-rpc.exe"    $dist
+          Copy-Item "rust\target\release\oflo-bench.exe"  $dist
+          Copy-Item "cuda\build\fatbins\*" (Join-Path $dist "fatbins") -Recurse -Force
+
+          Get-ChildItem $dist -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($dist.Length + 1).Replace('\', '/')
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $rel"
+          } | Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+
+          Compress-Archive -Path "$dist\*" -DestinationPath "oflo-engine-win-x64-cuda12.zip" -Force
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oflo-engine-win-x64-cuda12
+          path: oflo-engine-win-x64-cuda12.zip
+
+  build-linux-cuda:
+    name: Linux x64 (CUDA AOT Fatbins + Rust Release + Zero-SO Audit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Stable + Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Ninja & CMake
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y cmake ninja-build binutils
+
+      - name: Setup NVIDIA CUDA Toolkit (Compiler + cuobjdump only, zero cublas)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ inputs.cuda_version || '12.9.1' }}
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+
+      - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
+        run: |
+          cmake -S cuda -B cuda/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build cuda/build --target oflo_kernels
+          for fb in cuda/build/fatbins/sm120/*.fatbin; do
+            if cuobjdump --dump-sass "$fb" | grep -Eiq "tcgen05|UTCMMA|TMEM"; then
+              echo "BLACKWELL PURITY VIOLATION in $fb" >&2
+              exit 1
+            fi
+          done
+          echo "[oflo-ci] Linux sm120 SASS Purity Audit PASSED (0 tcgen05/TMEM instructions)."
+
+      - name: Clippy Gate & Release Build
+        run: |
+          cargo clippy --manifest-path rust/Cargo.toml -p oflo-tensor -p oflo-cuda -p oflo-cpu -p oflo-kv -p oflo-rpc -p oflo-engine --all-targets -- -D warnings
+          cargo build --release --manifest-path rust/Cargo.toml --bin oflo-engine --bin oflo-rpc --bin oflo-bench
+
+      - name: Zero-llama / Zero-ggml / Zero-cudart ELF Dynamic Library Audit
+        run: |
+          for bin in oflo-engine oflo-rpc oflo-bench; do
+            exe="rust/target/release/$bin"
+            echo "=== ELF NEEDED: $bin ==="
+            readelf -d "$exe" | grep NEEDED || true
+            if readelf -d "$exe" | grep -Eiq "libllama|libggml|libcudart|libcublas"; then
+              echo "FORBIDDEN SHARED LIB DETECTED in $bin" >&2
+              exit 1
+            fi
+          done
+          echo "[oflo-ci] ELF Zero-DLL Purity Audit PASSED for all 3 Linux release binaries."
+
+      - name: Package Linux Release Artifact + SHA-256 Checksums
+        run: |
+          mkdir -p oflo-dist-linux/fatbins
+          cp rust/target/release/oflo-engine rust/target/release/oflo-rpc rust/target/release/oflo-bench oflo-dist-linux/
+          cp -r cuda/build/fatbins/* oflo-dist-linux/fatbins/
+          (cd oflo-dist-linux && find . -type f ! -name SHA256SUMS.txt | sort | sed 's|^\./||' | xargs sha256sum > SHA256SUMS.txt)
+          tar -czf oflo-engine-linux-x64-cuda12.tar.gz -C oflo-dist-linux .
+
+      - name: Upload Linux Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oflo-engine-linux-x64-cuda12
+          path: oflo-engine-linux-x64-cuda12.tar.gz

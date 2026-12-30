@@ -147,6 +147,8 @@ pub struct ClusterRuntimeConfig {
     #[serde(default)]
     pub cluster_epoch: u64,
     #[serde(default)]
+    pub use_in_process_verify_backend: bool,
+    #[serde(default)]
     pub verifyd_url: Option<String>,
     #[serde(default)]
     pub stock_llama_port: Option<u16>,
@@ -218,6 +220,7 @@ struct ActiveClusterRuntime {
 pub struct ClusterRouterBridge {
     active: AtomicBool,
     runtime: RwLock<Option<Arc<ActiveClusterRuntime>>>,
+    in_process_verify: RwLock<Option<(Arc<dyn VerifyBackend>, TokenDecoderFn)>>,
     telemetry: Mutex<NetcodeTelemetry>,
     session_seq: AtomicU64,
 }
@@ -227,8 +230,52 @@ impl ClusterRouterBridge {
         Arc::new(Self {
             active: AtomicBool::new(false),
             runtime: RwLock::new(None),
+            in_process_verify: RwLock::new(None),
             telemetry: Mutex::new(NetcodeTelemetry::default()),
             session_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Registers an embedded `InProcessVerifyBackend` so speculative mode flips happen live
+    /// with zero engine kill+reload and zero localhost HTTP hops.
+    pub fn attach_in_process_verify_backend(
+        &self,
+        backend: Arc<dyn VerifyBackend>,
+        token_decoder: TokenDecoderFn,
+    ) {
+        *self
+            .in_process_verify
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((backend, token_decoder));
+    }
+
+    pub fn has_in_process_verify_backend(&self) -> bool {
+        self.in_process_verify
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Zero-downtime live speculative mode flip using the attached `InProcessVerifyBackend`.
+    pub fn flip_speculative_mode_live(
+        &self,
+        active: bool,
+        helpers: Vec<ClusterHelperEndpoint>,
+        initial_k: Option<usize>,
+        max_k: Option<usize>,
+        cluster_epoch: u64,
+    ) -> Result<(), String> {
+        if active && !self.has_in_process_verify_backend() {
+            return Err("no InProcessVerifyBackend attached to ClusterRouterBridge".to_string());
+        }
+        self.apply_runtime_config(ClusterRuntimeConfig {
+            active,
+            cluster_epoch: cluster_epoch.max(1),
+            use_in_process_verify_backend: true,
+            helpers,
+            initial_k,
+            max_k,
+            ..ClusterRuntimeConfig::default()
         })
     }
 
@@ -292,6 +339,7 @@ impl ClusterRouterBridge {
         Arc::new(Self {
             active: AtomicBool::new(true),
             runtime: RwLock::new(Some(rt)),
+            in_process_verify: RwLock::new(None),
             telemetry: Mutex::new(init_tel),
             session_seq: AtomicU64::new(1),
         })
@@ -312,22 +360,51 @@ impl ClusterRouterBridge {
             return Ok(());
         }
 
-        let verify_backend: Arc<dyn VerifyBackend> = if let Some(ref url) = cfg.verifyd_url {
+        let attached_in_process = self
+            .in_process_verify
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let (verify_backend, token_decoder_override): (
+            Arc<dyn VerifyBackend>,
+            Option<TokenDecoderFn>,
+        ) = if let Some((in_proc, dec)) = attached_in_process
+            .filter(|_| {
+                cfg.use_in_process_verify_backend
+                    || cfg
+                        .verifyd_url
+                        .as_deref()
+                        .is_none_or(|u| u.trim().is_empty())
+            })
+        {
+            (in_proc, Some(dec))
+        } else if let Some(ref url) = cfg.verifyd_url {
             let trimmed = url.trim();
             if !trimmed.is_empty() {
-                Arc::new(
-                    HttpVerifydBackend::from_loopback_url(trimmed).map_err(|e| e.to_string())?,
+                (
+                    Arc::new(
+                        HttpVerifydBackend::from_loopback_url(trimmed)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None,
                 )
             } else {
-                Arc::new(
-                    StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
-                        .map_err(|e| e.to_string())?,
+                (
+                    Arc::new(
+                        StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None,
                 )
             }
         } else {
-            Arc::new(
-                StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
-                    .map_err(|e| e.to_string())?,
+            (
+                Arc::new(
+                    StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
+                        .map_err(|e| e.to_string())?,
+                ),
+                None,
             )
         };
 
@@ -406,7 +483,7 @@ impl ClusterRouterBridge {
             helpers,
             fallback_ngram,
             engram_hook,
-            token_decoder: default_token_decoder(),
+            token_decoder: token_decoder_override.unwrap_or_else(default_token_decoder),
             fallback_upstream_url: resolved_fallback,
             verifyd_base_url,
             detokenize_base_url,

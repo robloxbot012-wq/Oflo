@@ -1901,7 +1901,8 @@ pub fn spawn_llama_server_configured(
     Ok(pid)
 }
 
-/// Stops running `jstack-router`, `llama-server`, and `ollama` processes cleanly.
+/// Stops running `jstack-router`, `oflo-engine`, `oflo-rpc`, `llama-server`, `rpc-server`,
+/// `oflo-verifyd`, and `ollama` processes cleanly.
 pub fn stop_engine_stack() -> EngineStopResult {
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
@@ -1910,6 +1911,8 @@ pub fn stop_engine_stack() -> EngineStopResult {
     {
         for img in [
             "jstack-router.exe",
+            "oflo-engine.exe",
+            "oflo-rpc.exe",
             "llama-server.exe",
             "ggml-rpc-server.exe",
             "rpc-server.exe",
@@ -1934,6 +1937,8 @@ pub fn stop_engine_stack() -> EngineStopResult {
     {
         for img in [
             "jstack-router",
+            "oflo-engine",
+            "oflo-rpc",
             "llama-server",
             "ggml-rpc-server",
             "rpc-server",
@@ -3569,6 +3574,53 @@ pub fn run_doctor_with_options(
 // Binary & Path Resolution Helpers
 // ============================================================================
 
+/// Canonical engine mode identifiers for native Oflo v8 execution.
+pub const ENGINE_MODE_IN_PROCESS_V8: &str = "in-process-v8";
+pub const ENGINE_MODE_OFLO_V8_BINARY: &str = "oflo-engine-v8";
+
+/// Resolves native clean-slate `oflo-engine[.exe]` when staged in `engine_dir`, `v8/`, `bin/`,
+/// env override `OFLO_V8_ENGINE_EXE`, or `PATH`. Returns `None` when not yet staged so callers
+/// fall back cleanly to `llama-server`.
+pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_exe) = env::var("OFLO_V8_ENGINE_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "oflo-engine.exe"
+    } else {
+        "oflo-engine"
+    };
+    let mut candidates = vec![
+        engine_dir.join("v8").join(exe_name),
+        engine_dir.join(exe_name),
+        engine_dir.join("bin").join(exe_name),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("local-aide").join("engine").join("v8").join(exe_name));
+        candidates.push(home.join("local-aide").join("engine").join(exe_name));
+    }
+    for c in &candidates {
+        if c.is_file() {
+            return Some(c.clone());
+        }
+    }
+    find_in_path(exe_name)
+}
+
+/// Non-destructive backend resolver: returns `(oflo-engine.exe, true)` when `prefer_v8` is set
+/// and native `oflo-engine` is staged, otherwise falls back to `(resolve_llama_server_exe, false)`.
+pub fn resolve_preferred_engine_exe(engine_dir: &Path, prefer_v8: bool) -> (PathBuf, bool) {
+    if prefer_v8 {
+        if let Some(v8_exe) = resolve_oflo_engine_exe(engine_dir) {
+            return (v8_exe, true);
+        }
+    }
+    (resolve_llama_server_exe(engine_dir), false)
+}
+
 pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
     if let Ok(env_strata) = env::var("OFLO_STRATA_LLAMA_SERVER_EXE") {
         let p = PathBuf::from(env_strata.trim());
@@ -3687,8 +3739,8 @@ fn persist_oom_backoff_from_cfg(state_dir: &Path, cfg: &Value) -> u32 {
     step
 }
 
-/// Resolves pinned upstream `ggml-rpc-server` (or `rpc-server`) executable for Backbone workers,
-/// preferring staged `<engine_dir>/strata/rpc-server` before standard `<engine_dir>`.
+/// Resolves RPC worker executable (`oflo-rpc`, `ggml-rpc-server`, or `rpc-server`) for
+/// Backbone workers, preferring native `oflo-rpc` when staged before `strata/` and standard bins.
 pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
     if let Ok(env_exe) = env::var("OFLO_RPC_SERVER_EXE") {
         let p = PathBuf::from(env_exe.trim());
@@ -3696,12 +3748,13 @@ pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
             return p;
         }
     }
-    let names: [&str; 2] = if cfg!(windows) {
-        ["ggml-rpc-server.exe", "rpc-server.exe"]
+    let names: [&str; 3] = if cfg!(windows) {
+        ["oflo-rpc.exe", "ggml-rpc-server.exe", "rpc-server.exe"]
     } else {
-        ["ggml-rpc-server", "rpc-server"]
+        ["oflo-rpc", "ggml-rpc-server", "rpc-server"]
     };
     let search_dirs = [
+        engine_dir.join("v8"),
         engine_dir.join("strata"),
         engine_dir.join("strata").join("bin"),
         engine_dir.join("bin"),
@@ -3720,7 +3773,7 @@ pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
             return in_path;
         }
     }
-    PathBuf::from(names[0])
+    PathBuf::from(names[1])
 }
 
 /// Resolves first-class loopback `oflo-verifyd` sidecar executable.

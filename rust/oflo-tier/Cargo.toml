@@ -1,0 +1,21 @@
+[package]
+name = "oflo-tier"
+version = "0.1.0"
+edition = "2021"
+description = "3-Tier VRAM/Pinned-DDR5/NVMe residency manager, live Windows DXGI WDDM zero-spill guard, Entropy-Weighted LFU-CRF MoE cache, U_eff(m) batch coalescer, lossless shadow-router lookahead, and online c* DDR5+PCIe split controller"
+
+[lib]
+name = "oflo_tier"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }
+oflo-bw = { path = "../oflo-bw" }
+oflo-cuda = { path = "../oflo-cuda" }
+oflo-cpu = { path = "../oflo-cpu" }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

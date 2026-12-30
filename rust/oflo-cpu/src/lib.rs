@@ -1,0 +1,991 @@
+//! `oflo-cpu`: Zen 5 AVX-512 / AVX2 Single-Copy `OfloTile128` Hybrid Compute Engine.
+//!
+//! Reads the exact same 64-byte-aligned 32-row single-copy `OfloTile128` layout consumed
+//! by Blackwell CUDA kernels (`cuda/include/oflo_tile128.cuh` and `oflo-bw`), eliminating
+//! duplicate host weight mirrors while saturating dual-channel DDR5 bandwidth across
+//! physical Zen 5 cores via a futexless `_mm_pause()` spin-wait thread pool.
+
+pub mod avx2_fallback;
+pub mod avx512_lowbit;
+pub mod avx512_tile128;
+pub mod detect;
+pub mod hybrid_exec;
+pub mod ple_gather;
+pub mod pool;
+
+pub use detect::{detect_cpu_features, CpuFeatures, CpuVendor, SimdTier};
+pub use hybrid_exec::{
+    compute_dense_split, execute_dense_cpu_split, CpuExpertTask, DenseSplitPlan,
+    ExpertWeightsView, HybridMoeExecutor,
+};
+pub use ple_gather::{
+    dequant_iq4nl_row, gather_engram_ngram, gather_ple_iq4nl_16head_reduced,
+    gather_ple_iq4nl_heads, hash_ngram_head, EngramTableConfig, LookupQuant, PleTableConfig,
+    IQ4_NL_BLOCK_BYTES, QWEN4_PLE_HEADS, QWEN4_PLE_ROW_DIM,
+};
+pub use pool::{cpu_pause, PoolConfig, SpinPool};
+
+/// Output rows packed per single-copy `OfloTile128` SoA tile (exact match to `oflo_abi.h`).
+pub const OFLO_TILE_ROWS: usize = 32;
+
+/// Exact quantization format discriminants matching `oflo-tensor` and `cuda/include/oflo_abi.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum QuantFormat {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 8,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    IQ2XXS = 16,
+    IQ2XS = 17,
+    IQ3XXS = 18,
+    IQ1S = 19,
+    IQ4NL = 20,
+    IQ3S = 21,
+    IQ2S = 22,
+    IQ4XS = 23,
+    IQ1M = 29,
+    BF16 = 30,
+    MXFP4 = 39,
+    FP8E4M3 = 40,
+}
+
+impl QuantFormat {
+    /// All 15 target formats required by the Oflo v8 plan (plus IQ2_XS / IQ2_S / IQ3_XXS).
+    pub const ALL_SUPPORTED: &'static [QuantFormat] = &[
+        QuantFormat::F32,
+        QuantFormat::F16,
+        QuantFormat::BF16,
+        QuantFormat::FP8E4M3,
+        QuantFormat::Q8_0,
+        QuantFormat::Q4K,
+        QuantFormat::Q5K,
+        QuantFormat::Q6K,
+        QuantFormat::IQ4XS,
+        QuantFormat::IQ4NL,
+        QuantFormat::IQ3S,
+        QuantFormat::IQ3XXS,
+        QuantFormat::IQ2XXS,
+        QuantFormat::IQ2XS,
+        QuantFormat::IQ2S,
+        QuantFormat::IQ1S,
+        QuantFormat::IQ1M,
+        QuantFormat::MXFP4,
+    ];
+
+    /// Raw GGUF block element count (`1` for dense, `32` for Q8_0/IQ4_NL/MXFP4, `256` for K/IQ).
+    #[inline]
+    pub const fn block_elems(self) -> usize {
+        match self {
+            Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
+            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            _ => 256,
+        }
+    }
+
+    /// Raw GGUF block size in bytes (exact match to `cuda/include/oflo_tile128.cuh`).
+    #[inline]
+    pub const fn raw_block_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
+            Self::FP8E4M3 => 1,
+            Self::Q8_0 => 34,
+            Self::IQ4NL => 18,
+            Self::MXFP4 => 17,
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+            Self::IQ4XS => 136,
+            Self::IQ3S => 110,
+            Self::IQ3XXS => 98,
+            Self::IQ2XXS => 66,
+            Self::IQ2XS => 74,
+            Self::IQ2S => 82,
+            Self::IQ1S => 50,
+            Self::IQ1M => 56,
+        }
+    }
+
+    /// Columns per single-copy 32-row `OfloTile128` tile (`128` for 32-elem quants, `256` for 256-elem quants).
+    #[inline]
+    pub const fn tile128_k(self) -> usize {
+        match self {
+            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 128,
+            _ => 256,
+        }
+    }
+
+    /// Exact byte size of one 32-row `OfloTile128` tile (0.0% bloat vs GGUF, 64B-aligned sub-arrays).
+    #[inline]
+    pub const fn tile128_bytes(self) -> usize {
+        match self {
+            Self::Q4K => 4608,
+            Self::Q5K => 5632,
+            Self::Q6K => 6720,
+            Self::IQ4XS => 4352,
+            Self::IQ3S => 3520,
+            Self::IQ3XXS => 3136,
+            Self::IQ2XXS => 2112,
+            Self::IQ2XS => 2368,
+            Self::IQ2S => 2624,
+            Self::IQ1S => 1600,
+            Self::IQ1M => 1792,
+            Self::Q8_0 => 4352,
+            Self::IQ4NL => 2304,
+            Self::MXFP4 => 2176,
+            Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_dense(self) -> bool {
+        matches!(self, Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3)
+    }
+}
+
+/// Weight memory layout consumed by `oflo-cpu` microkernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WeightLayout {
+    RawGguf = 0,
+    Tile128SoA = 1,
+}
+
+impl From<oflo_tensor::RepackLayout> for WeightLayout {
+    #[inline]
+    fn from(layout: oflo_tensor::RepackLayout) -> Self {
+        match layout {
+            oflo_tensor::RepackLayout::RawGguf => Self::RawGguf,
+            _ => Self::Tile128SoA,
+        }
+    }
+}
+
+impl From<oflo_tensor::QuantFormat> for QuantFormat {
+    #[inline]
+    fn from(q: oflo_tensor::QuantFormat) -> Self {
+        match q {
+            oflo_tensor::QuantFormat::F32 => Self::F32,
+            oflo_tensor::QuantFormat::F16 => Self::F16,
+            oflo_tensor::QuantFormat::Q8_0 => Self::Q8_0,
+            oflo_tensor::QuantFormat::Q4K => Self::Q4K,
+            oflo_tensor::QuantFormat::Q5K => Self::Q5K,
+            oflo_tensor::QuantFormat::Q6K => Self::Q6K,
+            oflo_tensor::QuantFormat::IQ2XXS => Self::IQ2XXS,
+            oflo_tensor::QuantFormat::IQ2XS => Self::IQ2XS,
+            oflo_tensor::QuantFormat::IQ3XXS => Self::IQ3XXS,
+            oflo_tensor::QuantFormat::IQ1S => Self::IQ1S,
+            oflo_tensor::QuantFormat::IQ4NL => Self::IQ4NL,
+            oflo_tensor::QuantFormat::IQ3S => Self::IQ3S,
+            oflo_tensor::QuantFormat::IQ2S => Self::IQ2S,
+            oflo_tensor::QuantFormat::IQ4XS => Self::IQ4XS,
+            oflo_tensor::QuantFormat::IQ1M => Self::IQ1M,
+            oflo_tensor::QuantFormat::BF16 => Self::BF16,
+            oflo_tensor::QuantFormat::MXFP4 => Self::MXFP4,
+            oflo_tensor::QuantFormat::FP8E4M3 => Self::FP8E4M3,
+        }
+    }
+}
+
+impl From<QuantFormat> for oflo_tensor::QuantFormat {
+    #[inline]
+    fn from(q: QuantFormat) -> Self {
+        match q {
+            QuantFormat::F32 => Self::F32,
+            QuantFormat::F16 => Self::F16,
+            QuantFormat::Q8_0 => Self::Q8_0,
+            QuantFormat::Q4K => Self::Q4K,
+            QuantFormat::Q5K => Self::Q5K,
+            QuantFormat::Q6K => Self::Q6K,
+            QuantFormat::IQ2XXS => Self::IQ2XXS,
+            QuantFormat::IQ2XS => Self::IQ2XS,
+            QuantFormat::IQ3XXS => Self::IQ3XXS,
+            QuantFormat::IQ1S => Self::IQ1S,
+            QuantFormat::IQ4NL => Self::IQ4NL,
+            QuantFormat::IQ3S => Self::IQ3S,
+            QuantFormat::IQ2S => Self::IQ2S,
+            QuantFormat::IQ4XS => Self::IQ4XS,
+            QuantFormat::IQ1M => Self::IQ1M,
+            QuantFormat::BF16 => Self::BF16,
+            QuantFormat::MXFP4 => Self::MXFP4,
+            QuantFormat::FP8E4M3 => Self::FP8E4M3,
+        }
+    }
+}
+
+/// Exact GGUF `IQ4_NL` / `IQ4_XS` 16-entry signed codebook.
+pub const IQ4NL_KVALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Exact OCP `MXFP4` E2M1 doubled signed codebook (multiplied by `e8m0_to_f32_half`).
+pub const MXFP4_KVALUES: [i8; 16] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+];
+
+/// IEEE-754 binary16 -> binary32 exact decode.
+#[inline(always)]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let norm_mant = (mant << shift) & 0x03FF;
+            let new_exp = (127 - 14 - shift) << 23;
+            sign | new_exp | (norm_mant << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000 | (mant << 13)
+        }
+    } else {
+        let new_exp = (exp + (127 - 15)) << 23;
+        sign | new_exp | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+/// IEEE-754 binary32 -> binary16 round-to-nearest-even encode.
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let truncated = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round_up = rem > half || (rem == half && (truncated & 1) != 0);
+        return sign | (truncated + u32::from(round_up)) as u16;
+    }
+
+    let half_exp = ((unbiased + 15) as u16) << 10;
+    let truncated = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && (truncated & 1) != 0);
+    let rounded = (half_exp as u32) + truncated + u32::from(round_up);
+    if rounded >= 0x7C00 {
+        sign | 0x7C00
+    } else {
+        sign | (rounded as u16)
+    }
+}
+
+/// BF16 -> FP32 exact decode.
+#[inline(always)]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// FP32 -> BF16 round-to-nearest-even encode.
+#[inline]
+pub fn f32_to_bf16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+/// OCP E8M0 half-scaled exponent -> FP32 (`0.5 * 2^(e - 127)` for doubled `MXFP4_KVALUES`).
+#[inline(always)]
+pub fn e8m0_to_f32_half(e: u8) -> f32 {
+    let bits = if e < 2 {
+        0x0020_0000u32 << e
+    } else {
+        ((e - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// Precomputed 256-entry L1-resident OCP FP8 E4M3FN -> FP32 lookup table (1 KiB).
+pub const FP8_E4M3_TO_F32_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let code = i as u8;
+        let sign = ((code & 0x80) as u32) << 24;
+        let exp = ((code >> 3) & 0x0F) as u32;
+        let mant = (code & 0x07) as u32;
+        lut[i] = if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                // mant * 2^-9
+                let v = (mant as f32) / 512.0f32;
+                if sign != 0 { -v } else { v }
+            }
+        } else if exp == 15 && mant == 7 {
+            f32::from_bits(sign | 0x7FC0_0000)
+        } else {
+            f32::from_bits(sign | ((exp + 120) << 23) | (mant << 20))
+        };
+        i += 1;
+    }
+    lut
+};
+
+#[inline(always)]
+pub fn fp8_e4m3_to_f32(code: u8) -> f32 {
+    FP8_E4M3_TO_F32_LUT[code as usize]
+}
+
+/// Computes exact byte offset to `row_start` in a matrix `[rows, cols]`.
+#[inline]
+pub fn weight_row_range_byte_offset(
+    row_start: usize,
+    cols: usize,
+    quant: QuantFormat,
+    layout: WeightLayout,
+) -> usize {
+    if quant.is_dense() || layout == WeightLayout::RawGguf {
+        let blocks_per_row = cols / quant.block_elems();
+        row_start * blocks_per_row * quant.raw_block_bytes()
+    } else {
+        debug_assert_eq!(row_start % OFLO_TILE_ROWS, 0);
+        let tile_row = row_start / OFLO_TILE_ROWS;
+        let k_tiles = cols / quant.tile128_k();
+        tile_row * k_tiles * quant.tile128_bytes()
+    }
+}
+
+/// Exact bit-for-bit repacker from row-major raw GGUF blocks to single-copy 32-row
+/// 64B-aligned `OfloTile128` SoA layout (0.0% bloat, 0 ULP identity with `oflo_tile128.cuh`).
+pub fn repack_raw_gguf_to_tile128(
+    raw_gguf: &[u8],
+    rows: usize,
+    cols: usize,
+    quant: QuantFormat,
+) -> Vec<u8> {
+    if quant.is_dense() {
+        return raw_gguf.to_vec();
+    }
+    let tk = quant.tile128_k();
+    assert_eq!(cols % tk, 0, "cols ({cols}) must be a multiple of tile128_k ({tk})");
+    let row_tiles = rows.div_ceil(OFLO_TILE_ROWS);
+    let k_tiles = cols / tk;
+    let tbytes = quant.tile128_bytes();
+    let bbytes = quant.raw_block_bytes();
+    let blocks_per_row = cols / quant.block_elems();
+    let row_stride = blocks_per_row * bbytes;
+
+    let mut out = vec![0u8; row_tiles * k_tiles * tbytes];
+
+    for tr in 0..row_tiles {
+        for kt in 0..k_tiles {
+            let tile_base = (tr * k_tiles + kt) * tbytes;
+            let tile = &mut out[tile_base..tile_base + tbytes];
+
+            for lr in 0..OFLO_TILE_ROWS {
+                let row = tr * OFLO_TILE_ROWS + lr;
+                if row >= rows {
+                    break;
+                }
+                let rptr = &raw_gguf[row * row_stride..(row + 1) * row_stride];
+                match quant {
+                    QuantFormat::Q4K => {
+                        let b = &rptr[kt * 144..(kt + 1) * 144];
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 2..64 + lr * 2 + 2].copy_from_slice(&b[2..4]); // dmin
+                        tile[128 + lr * 12..128 + lr * 12 + 12].copy_from_slice(&b[4..16]); // scales
+                        tile[512 + lr * 128..512 + lr * 128 + 128].copy_from_slice(&b[16..144]); // qs
+                    }
+                    QuantFormat::Q5K => {
+                        let b = &rptr[kt * 176..(kt + 1) * 176];
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 2..64 + lr * 2 + 2].copy_from_slice(&b[2..4]); // dmin
+                        tile[128 + lr * 12..128 + lr * 12 + 12].copy_from_slice(&b[4..16]); // scales
+                        tile[512 + lr * 32..512 + lr * 32 + 32].copy_from_slice(&b[16..48]); // qh
+                        tile[1536 + lr * 128..1536 + lr * 128 + 128].copy_from_slice(&b[48..176]); // qs
+                    }
+                    QuantFormat::Q6K => {
+                        let b = &rptr[kt * 210..(kt + 1) * 210];
+                        // RawQ6K: ql[128], qh[64], scales[16], d[2]
+                        // Tile128Q6K: d[32](64B), scales[32][16](512B), qh[32][64](2048B), ql[32][128](4096B)
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[208..210]); // d
+                        tile[64 + lr * 16..64 + lr * 16 + 16].copy_from_slice(&b[192..208]); // scales
+                        tile[576 + lr * 64..576 + lr * 64 + 64].copy_from_slice(&b[128..192]); // qh
+                        tile[2624 + lr * 128..2624 + lr * 128 + 128].copy_from_slice(&b[0..128]); // ql
+                    }
+                    QuantFormat::IQ4XS => {
+                        let b = &rptr[kt * 136..(kt + 1) * 136];
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 2..64 + lr * 2 + 2].copy_from_slice(&b[2..4]); // scales_h
+                        tile[128 + lr * 4..128 + lr * 4 + 4].copy_from_slice(&b[4..8]); // scales_l
+                        tile[256 + lr * 128..256 + lr * 128 + 128].copy_from_slice(&b[8..136]); // qs
+                    }
+                    QuantFormat::IQ3S => {
+                        let b = &rptr[kt * 110..(kt + 1) * 110];
+                        // RawIQ3S: d[2], qs[64], qh[8], signs[32], scales[4]
+                        // Tile128IQ3S: d[32](64), scales[32][4](128), qh[32][8](256), signs[32][32](1024), qs[32][64](2048)
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 4..64 + lr * 4 + 4].copy_from_slice(&b[106..110]); // scales
+                        tile[192 + lr * 8..192 + lr * 8 + 8].copy_from_slice(&b[66..74]); // qh
+                        tile[448 + lr * 32..448 + lr * 32 + 32].copy_from_slice(&b[74..106]); // signs
+                        tile[1472 + lr * 64..1472 + lr * 64 + 64].copy_from_slice(&b[2..66]); // qs
+                    }
+                    QuantFormat::IQ3XXS => {
+                        let b = &rptr[kt * 98..(kt + 1) * 98];
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 96..64 + lr * 96 + 96].copy_from_slice(&b[2..98]); // qs
+                    }
+                    QuantFormat::IQ2XXS => {
+                        let b = &rptr[kt * 66..(kt + 1) * 66];
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 64..64 + lr * 64 + 64].copy_from_slice(&b[2..66]); // qs
+                    }
+                    QuantFormat::IQ2XS => {
+                        let b = &rptr[kt * 74..(kt + 1) * 74];
+                        // RawIQ2XS: d[2], qs[64], scales[8]
+                        // Tile128IQ2XS: d[32](64), scales[32][8](256), qs[32][64](2048)
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 8..64 + lr * 8 + 8].copy_from_slice(&b[66..74]); // scales
+                        tile[320 + lr * 64..320 + lr * 64 + 64].copy_from_slice(&b[2..66]); // qs
+                    }
+                    QuantFormat::IQ2S => {
+                        let b = &rptr[kt * 82..(kt + 1) * 82];
+                        // RawIQ2S: d[2], qs[64], qh[8], scales[8]
+                        // Tile128IQ2S: d[32](64), scales[32][8](256), qh[32][8](256), qs[32][64](2048)
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 8..64 + lr * 8 + 8].copy_from_slice(&b[74..82]); // scales
+                        tile[320 + lr * 8..320 + lr * 8 + 8].copy_from_slice(&b[66..74]); // qh
+                        tile[576 + lr * 64..576 + lr * 64 + 64].copy_from_slice(&b[2..66]); // qs
+                    }
+                    QuantFormat::IQ1S => {
+                        let b = &rptr[kt * 50..(kt + 1) * 50];
+                        // RawIQ1S: d[2], qs[32], qh[16]
+                        // Tile128IQ1S: d[32](64), qh[32][16](512), qs[32][32](1024)
+                        tile[lr * 2..lr * 2 + 2].copy_from_slice(&b[0..2]); // d
+                        tile[64 + lr * 16..64 + lr * 16 + 16].copy_from_slice(&b[34..50]); // qh
+                        tile[576 + lr * 32..576 + lr * 32 + 32].copy_from_slice(&b[2..34]); // qs
+                    }
+                    QuantFormat::IQ1M => {
+                        let b = &rptr[kt * 56..(kt + 1) * 56];
+                        // RawIQ1M: qs[32], qh[16], scales[8]
+                        // Tile128IQ1M: scales[32][8](256), qh[32][16](512), qs[32][32](1024)
+                        tile[lr * 8..lr * 8 + 8].copy_from_slice(&b[48..56]); // scales
+                        tile[256 + lr * 16..256 + lr * 16 + 16].copy_from_slice(&b[32..48]); // qh
+                        tile[768 + lr * 32..768 + lr * 32 + 32].copy_from_slice(&b[0..32]); // qs
+                    }
+                    QuantFormat::Q8_0 => {
+                        // 4 x RawQ8_0 (34B) -> Tile128Q8_0: d[32][4](256B), qs[32][128](4096B)
+                        for sub in 0..4 {
+                            let b = &rptr[(kt * 4 + sub) * 34..(kt * 4 + sub + 1) * 34];
+                            tile[(lr * 4 + sub) * 2..(lr * 4 + sub) * 2 + 2]
+                                .copy_from_slice(&b[0..2]);
+                            tile[256 + lr * 128 + sub * 32..256 + lr * 128 + (sub + 1) * 32]
+                                .copy_from_slice(&b[2..34]);
+                        }
+                    }
+                    QuantFormat::IQ4NL => {
+                        // 4 x RawIQ4NL (18B) -> Tile128IQ4NL: d[32][4](256B), qs[32][64](2048B)
+                        for sub in 0..4 {
+                            let b = &rptr[(kt * 4 + sub) * 18..(kt * 4 + sub + 1) * 18];
+                            tile[(lr * 4 + sub) * 2..(lr * 4 + sub) * 2 + 2]
+                                .copy_from_slice(&b[0..2]);
+                            tile[256 + lr * 64 + sub * 16..256 + lr * 64 + (sub + 1) * 16]
+                                .copy_from_slice(&b[2..18]);
+                        }
+                    }
+                    QuantFormat::MXFP4 => {
+                        // 4 x RawMxfp4 (17B) -> Tile128Mxfp4: e[32][4](128B), qs[32][64](2048B)
+                        for sub in 0..4 {
+                            let b = &rptr[(kt * 4 + sub) * 17..(kt * 4 + sub + 1) * 17];
+                            tile[lr * 4 + sub] = b[0];
+                            tile[128 + lr * 64 + sub * 16..128 + lr * 64 + (sub + 1) * 16]
+                                .copy_from_slice(&b[1..17]);
+                        }
+                    }
+                    QuantFormat::F32
+                    | QuantFormat::F16
+                    | QuantFormat::BF16
+                    | QuantFormat::FP8E4M3 => unreachable!(),
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Top-level runtime-dispatched GEMV `y = W * x` (`W` of shape `[rows, cols]`, `x` of len `cols`,
+/// `y` of len `rows`) selecting Zen 5 AVX-512, AVX2+FMA, or scalar automatically.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_matrix(
+    pool: Option<&SpinPool>,
+    weights: &[u8],
+    x: &[f32],
+    y: &mut [f32],
+    rows: usize,
+    cols: usize,
+    quant: QuantFormat,
+    layout: WeightLayout,
+) {
+    assert_eq!(x.len(), cols);
+    assert_eq!(y.len(), rows);
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    let tier = detect_cpu_features().tier;
+
+    // Partition along 32-row tile boundaries for OfloTile128, or per-row for RawGguf/dense
+    if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
+        let num_row_tiles = rows.div_ceil(OFLO_TILE_ROWS);
+        let k_tiles = cols / quant.tile128_k();
+        let tile_row_bytes = k_tiles * quant.tile128_bytes();
+
+        let run_tile_range = |t_start: usize, t_end: usize, y_ptr: usize| {
+            for tr in t_start..t_end {
+                let row0 = tr * OFLO_TILE_ROWS;
+                let valid_rows = (rows - row0).min(OFLO_TILE_ROWS);
+                let tile_slice = &weights[tr * tile_row_bytes..(tr + 1) * tile_row_bytes];
+                let y_out = unsafe {
+                    std::slice::from_raw_parts_mut((y_ptr as *mut f32).add(row0), valid_rows)
+                };
+                gemv_tile128_row_strip(tile_slice, x, y_out, cols, quant, tier);
+            }
+        };
+
+        let y_addr = y.as_mut_ptr() as usize;
+        if let Some(p) = pool {
+            if num_row_tiles >= 2 && p.num_threads() > 1 {
+                p.parallel_for(num_row_tiles, |s, e| run_tile_range(s, e, y_addr));
+                return;
+            }
+        }
+        run_tile_range(0, num_row_tiles, y_addr);
+    } else {
+        let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+        let run_row_range = |r_start: usize, r_end: usize, y_ptr: usize| {
+            let y_out = unsafe {
+                std::slice::from_raw_parts_mut((y_ptr as *mut f32).add(r_start), r_end - r_start)
+            };
+            #[cfg(target_arch = "x86_64")]
+            if quant == QuantFormat::F32 && tier >= SimdTier::Avx512 {
+                let w_slice = &weights[r_start * row_bytes..r_end * row_bytes];
+                unsafe {
+                    avx512_tile128::gemv_dense_f32_strip_avx512(w_slice, x, y_out, cols);
+                }
+                return;
+            }
+            for (local, row) in (r_start..r_end).enumerate() {
+                let rbytes = &weights[row * row_bytes..(row + 1) * row_bytes];
+                y_out[local] = dot_raw_row(rbytes, x, quant, tier);
+            }
+        };
+        let y_addr = y.as_mut_ptr() as usize;
+        if let Some(p) = pool {
+            if rows >= 32 && p.num_threads() > 1 {
+                p.parallel_for(rows, |s, e| run_row_range(s, e, y_addr));
+                return;
+            }
+        }
+        run_row_range(0, rows, y_addr);
+    }
+}
+
+/// Dispatches a single 32-row `OfloTile128` strip (`[valid_rows <= 32, cols]`) across
+/// Zen 5 AVX-512 (`avx512_tile128` + `avx512_lowbit`) or AVX2 / scalar fallback.
+#[inline]
+pub fn gemv_tile128_row_strip(
+    tile_strip: &[u8],
+    x: &[f32],
+    y_out: &mut [f32],
+    cols: usize,
+    quant: QuantFormat,
+    tier: SimdTier,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if tier >= SimdTier::Avx512 {
+            match quant {
+                QuantFormat::Q4K
+                | QuantFormat::Q5K
+                | QuantFormat::Q6K
+                | QuantFormat::IQ4XS
+                | QuantFormat::IQ4NL
+                | QuantFormat::Q8_0
+                | QuantFormat::MXFP4 => {
+                    unsafe {
+                        avx512_tile128::gemv_tile128_strip_avx512(tile_strip, x, y_out, cols, quant);
+                    }
+                    return;
+                }
+                QuantFormat::IQ3S
+                | QuantFormat::IQ3XXS
+                | QuantFormat::IQ2XXS
+                | QuantFormat::IQ2XS
+                | QuantFormat::IQ2S
+                | QuantFormat::IQ1S
+                | QuantFormat::IQ1M => {
+                    unsafe {
+                        avx512_lowbit::gemv_tile128_lowbit_avx512(tile_strip, x, y_out, cols, quant);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if tier >= SimdTier::Avx2Fma {
+            unsafe {
+                avx2_fallback::gemv_tile128_strip_avx2(tile_strip, x, y_out, cols, quant);
+            }
+            return;
+        }
+    }
+    avx2_fallback::gemv_tile128_strip_scalar(tile_strip, x, y_out, cols, quant);
+}
+
+/// Dispatches a single raw GGUF or dense row dot product `dot(row, x)`.
+#[inline]
+pub fn dot_raw_row(row_bytes: &[u8], x: &[f32], quant: QuantFormat, tier: SimdTier) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if tier >= SimdTier::Avx512 && quant.is_dense() {
+            return unsafe { avx512_tile128::dot_dense_avx512(row_bytes, x, quant) };
+        }
+        if tier >= SimdTier::Avx2Fma && quant.is_dense() {
+            return unsafe { avx2_fallback::dot_dense_avx2(row_bytes, x, quant) };
+        }
+    }
+    avx2_fallback::dot_raw_row_scalar(row_bytes, x, quant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Generates deterministic valid raw GGUF test weights for any `QuantFormat`
+    /// with finite non-degenerate scales so dot products stay well-conditioned in FP32.
+    fn generate_raw_gguf_matrix(rows: usize, cols: usize, quant: QuantFormat) -> Vec<u8> {
+        let blocks_per_row = cols / quant.block_elems();
+        let bbytes = quant.raw_block_bytes();
+        let mut out = vec![0u8; rows * blocks_per_row * bbytes];
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (quant as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut next_u8 = || -> u8 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+        };
+
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = (r * blocks_per_row + b) * bbytes;
+                let blk = &mut out[off..off + bbytes];
+                match quant {
+                    QuantFormat::F32 => {
+                        let v = ((next_u8() as f32) - 128.0) * 0.01;
+                        blk.copy_from_slice(&v.to_le_bytes());
+                    }
+                    QuantFormat::F16 => {
+                        let v = ((next_u8() as f32) - 128.0) * 0.01;
+                        blk.copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                    }
+                    QuantFormat::BF16 => {
+                        let v = ((next_u8() as f32) - 128.0) * 0.01;
+                        blk.copy_from_slice(&f32_to_bf16(v).to_le_bytes());
+                    }
+                    QuantFormat::FP8E4M3 => {
+                        // Well-conditioned OCP FP8 E4M3FN values in [-3.5, +3.5] (exp in 0..=8)
+                        let sign = next_u8() & 0x80;
+                        let exp = (next_u8() % 9) << 3;
+                        let mant = next_u8() & 0x07;
+                        blk[0] = sign | exp | mant;
+                    }
+                    QuantFormat::Q8_0 => {
+                        let d = f32_to_f16(0.005 + 0.001 * ((r + b) % 7) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        for byte in &mut blk[2..34] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::IQ4NL => {
+                        let d = f32_to_f16(0.004 + 0.0005 * ((r + b) % 5) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        for byte in &mut blk[2..18] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::MXFP4 => {
+                        // E8M0 exponent around 120..128 (scales ~2^-7..2^1)
+                        blk[0] = 120 + (next_u8() & 7);
+                        for byte in &mut blk[1..17] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::Q4K => {
+                        let d = f32_to_f16(0.0005 + 0.0001 * (r % 5) as f32);
+                        let dmin = f32_to_f16(0.0003 + 0.00005 * (b % 5) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+                        for byte in &mut blk[4..144] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::Q5K => {
+                        let d = f32_to_f16(0.0004 + 0.0001 * (r % 5) as f32);
+                        let dmin = f32_to_f16(0.0002 + 0.00005 * (b % 5) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+                        for byte in &mut blk[4..176] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::Q6K => {
+                        for byte in &mut blk[0..208] {
+                            *byte = next_u8();
+                        }
+                        let d = f32_to_f16(0.0002 + 0.00005 * ((r + b) % 5) as f32);
+                        blk[208..210].copy_from_slice(&d.to_le_bytes());
+                    }
+                    QuantFormat::IQ4XS => {
+                        let d = f32_to_f16(0.0003 + 0.00005 * ((r + b) % 5) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        for byte in &mut blk[2..136] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::IQ3S
+                    | QuantFormat::IQ3XXS
+                    | QuantFormat::IQ2XXS
+                    | QuantFormat::IQ2XS
+                    | QuantFormat::IQ2S
+                    | QuantFormat::IQ1S => {
+                        let d = f32_to_f16(0.0008 + 0.0001 * ((r + b) % 5) as f32);
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        for byte in &mut blk[2..bbytes] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::IQ1M => {
+                        for byte in &mut blk[0..48] {
+                            *byte = next_u8();
+                        }
+                        // Encode a valid finite f16 d into the top 4 bits of each u16 scale word
+                        let d_bits = f32_to_f16(0.002);
+                        let sc0 = ((d_bits & 0x000F) << 12) | ((next_u8() as u16) & 0x0FFF);
+                        let sc1 = ((d_bits & 0x00F0) << 8) | ((next_u8() as u16) & 0x0FFF);
+                        let sc2 = ((d_bits & 0x0F00) << 4) | ((next_u8() as u16) & 0x0FFF);
+                        let sc3 = (d_bits & 0xF000) | ((next_u8() as u16) & 0x0FFF);
+                        blk[48..50].copy_from_slice(&sc0.to_le_bytes());
+                        blk[50..52].copy_from_slice(&sc1.to_le_bytes());
+                        blk[52..54].copy_from_slice(&sc2.to_le_bytes());
+                        blk[54..56].copy_from_slice(&sc3.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn all_18_quants_match_fp32_reference_within_1e4_across_avx512_avx2_and_scalar() {
+        let feat = detect_cpu_features();
+        let rows = 37; // Deliberately non-multiple of 32 to test tail row handling!
+        let cols = 512; // Multiple of both 128 and 256
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+            .collect();
+
+        for &quant in QuantFormat::ALL_SUPPORTED {
+            let raw = generate_raw_gguf_matrix(rows, cols, quant);
+            let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+
+            // 1. Exact FP32 scalar reference directly over Raw GGUF blocks
+            let mut ref_y = vec![0.0f32; rows];
+            for r in 0..rows {
+                ref_y[r] = avx2_fallback::dot_raw_row_scalar(
+                    &raw[r * row_bytes..(r + 1) * row_bytes],
+                    &x,
+                    quant,
+                );
+                assert!(ref_y[r].is_finite(), "non-finite ref output for {quant:?}");
+            }
+
+            if quant.is_dense() {
+                let mut simd_y = vec![0.0f32; rows];
+                gemv_matrix(None, &raw, &x, &mut simd_y, rows, cols, quant, WeightLayout::RawGguf);
+                let max_err = ref_y
+                    .iter()
+                    .zip(simd_y.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err <= 1e-4,
+                    "{quant:?} dense SIMD drift {max_err} > 1e-4"
+                );
+                continue;
+            }
+
+            // 2. Repack to single-copy OfloTile128 (0.0% bloat) and verify Scalar, AVX2, AVX-512!
+            let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, quant);
+            let k_tiles = cols / quant.tile128_k();
+            let strip_bytes = k_tiles * quant.tile128_bytes();
+
+            let mut scalar_tile_y = vec![0.0f32; rows];
+            let mut avx2_tile_y = vec![0.0f32; rows];
+            let mut avx512_tile_y = vec![0.0f32; rows];
+
+            for tr in 0..rows.div_ceil(OFLO_TILE_ROWS) {
+                let r0 = tr * OFLO_TILE_ROWS;
+                let r1 = (r0 + OFLO_TILE_ROWS).min(rows);
+                let strip = &tiled[tr * strip_bytes..(tr + 1) * strip_bytes];
+
+                avx2_fallback::gemv_tile128_strip_scalar(
+                    strip,
+                    &x,
+                    &mut scalar_tile_y[r0..r1],
+                    cols,
+                    quant,
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx2_fma() {
+                    unsafe {
+                        avx2_fallback::gemv_tile128_strip_avx2(
+                            strip,
+                            &x,
+                            &mut avx2_tile_y[r0..r1],
+                            cols,
+                            quant,
+                        );
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx512_tile128() {
+                    gemv_tile128_row_strip(
+                        strip,
+                        &x,
+                        &mut avx512_tile_y[r0..r1],
+                        cols,
+                        quant,
+                        SimdTier::Avx512,
+                    );
+                }
+            }
+
+            let err_scalar = ref_y
+                .iter()
+                .zip(scalar_tile_y.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err_scalar <= 1e-4,
+                "{quant:?} Tile128 scalar vs raw GGUF error {err_scalar} > 1e-4"
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            if feat.has_avx2_fma() {
+                let err_avx2 = ref_y
+                    .iter()
+                    .zip(avx2_tile_y.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err_avx2 <= 1e-4,
+                    "{quant:?} Tile128 AVX2 vs FP32 ref error {err_avx2} > 1e-4"
+                );
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if feat.has_avx512_tile128() {
+                let err_avx512 = ref_y
+                    .iter()
+                    .zip(avx512_tile_y.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err_avx512 <= 1e-4,
+                    "{quant:?} Tile128 AVX-512 vs FP32 ref error {err_avx512} > 1e-4"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quant_discriminants_and_tile_bytes_match_oflo_tensor_exact() {
+        for &q in QuantFormat::ALL_SUPPORTED {
+            let tq: oflo_tensor::QuantFormat = q.into();
+            assert_eq!(tq as u16, q as u16);
+            assert_eq!(QuantFormat::from(tq), q);
+            assert_eq!(tq.block_elems() as usize, q.block_elems());
+            assert_eq!(tq.block_bytes() as usize, q.raw_block_bytes());
+            assert_eq!(tq.tile128_bytes() as usize, q.tile128_bytes());
+        }
+    }
+
+    #[test]
+    fn zen5_ddr5_bandwidth_smoke_benchmark() {
+        let pool = SpinPool::global();
+        // Compact 4.5 MiB smoke slab for fast debug `cargo test` while exercising SpinPool + AVX-512
+        let rows = 2048;
+        let cols = 4096;
+        let raw = generate_raw_gguf_matrix(rows, cols, QuantFormat::Q4K);
+        let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, QuantFormat::Q4K);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let mut y = vec![0.0f32; rows];
+
+        // Warmup
+        gemv_matrix(
+            Some(pool),
+            &tiled,
+            &x,
+            &mut y,
+            rows,
+            cols,
+            QuantFormat::Q4K,
+            WeightLayout::Tile128SoA,
+        );
+        let t0 = Instant::now();
+        let iters = 4;
+        for _ in 0..iters {
+            gemv_matrix(
+                Some(pool),
+                &tiled,
+                &x,
+                &mut y,
+                rows,
+                cols,
+                QuantFormat::Q4K,
+                WeightLayout::Tile128SoA,
+            );
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let gbps = ((tiled.len() * iters) as f64) / elapsed / 1e9;
+        assert!(y.iter().all(|v| v.is_finite()));
+        assert!(gbps > 0.1, "unexpectedly low throughput: {gbps:.2} GB/s");
+    }
+}

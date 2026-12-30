@@ -1,0 +1,16 @@
+[package]
+name = "oflo-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-slate CUDA Driver API (nvcuda.dll / libcuda.so.1) runtime, dual-track Blackwell AOT fatbin loader, CUDA Graph buckets, and cached zero-copy GPU<->CPU mailbox"
+
+[lib]
+name = "oflo_cuda"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }
+libloading = "0.8"
+parking_lot = "0.12"
+thiserror = "2"
+tracing = "0.1"

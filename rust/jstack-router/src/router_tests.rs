@@ -38,6 +38,7 @@ fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<Ap
         strata_cal_tx: None,
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge: ClusterRouterBridge::inactive(),
+        embedded_engine: None,
     })
 }
 
@@ -443,6 +444,7 @@ fn test_state_with_cluster(
         strata_cal_tx: None,
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
+        embedded_engine: None,
     })
 }
 

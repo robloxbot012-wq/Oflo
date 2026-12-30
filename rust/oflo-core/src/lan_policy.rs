@@ -903,9 +903,9 @@ fn enumerate_linux_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanI
     results
 }
 
-static NIC_SNAPSHOT_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(std::time::Instant, Vec<ClusterLanInterface>)>>,
-> = std::sync::OnceLock::new();
+type NicSnapshotEntry = (std::time::Instant, Vec<ClusterLanInterface>);
+static NIC_SNAPSHOT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<NicSnapshotEntry>>> =
+    std::sync::OnceLock::new();
 
 const NIC_SNAPSHOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 

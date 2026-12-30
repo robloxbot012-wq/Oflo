@@ -1,0 +1,28 @@
+[package]
+name = "oflo-rpc"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy OFRP stage activation RPC transport and standalone oflo-rpc worker binary for Oflo v8"
+
+[lib]
+name = "oflo_rpc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oflo-rpc"
+path = "src/bin/oflo_rpc.rs"
+
+[dependencies]
+oflo-kv = { path = "../oflo-kv" }
+oflo-tensor = { path = "../oflo-tensor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }

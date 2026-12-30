@@ -1307,7 +1307,7 @@ fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<P
     dirs_to_search
 }
 
-/// Resolves the llama.cpp RPC server executable (`rpc-server.exe` or `ggml-rpc-server.exe`)
+/// Resolves the RPC server executable (`oflo-rpc.exe`, `rpc-server.exe`, or `ggml-rpc-server.exe`)
 /// across workspace engine cache, configured engine dir, user local-aide dir, LocalAppData, and PATH.
 pub fn resolve_rpc_server_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
     if let Ok(env_exe) = std::env::var("OFLO_RPC_SERVER_EXE") {
@@ -1320,9 +1320,36 @@ pub fn resolve_rpc_server_exe(workspace_root: &Path, engine_dir: &Path) -> Optio
         }
     }
     let names: &[&str] = if cfg!(windows) {
-        &["rpc-server.exe", "ggml-rpc-server.exe"]
+        &["oflo-rpc.exe", "rpc-server.exe", "ggml-rpc-server.exe"]
     } else {
-        &["rpc-server", "ggml-rpc-server"]
+        &["oflo-rpc", "rpc-server", "ggml-rpc-server"]
+    };
+    for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    find_exe_in_path_env(names)
+}
+
+/// Resolves native Oflo v8 `oflo-engine.exe` across env override, engine search dirs, and PATH.
+pub fn resolve_oflo_engine_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_exe) = std::env::var("OFLO_V8_ENGINE_EXE") {
+        let trimmed = env_exe.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["oflo-engine.exe"]
+    } else {
+        &["oflo-engine"]
     };
     for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
         for name in names {
@@ -1371,7 +1398,8 @@ pub fn probe_worker_capabilities(
     bundle_source_dir: Option<&Path>,
 ) -> (bool, bool, bool, bool) {
     let (py, unsloth) = probe_worker_venv_with_extras(workspace_root, bundle_source_dir);
-    let llama_ready = resolve_llama_server_exe(workspace_root, engine_dir).is_some();
+    let llama_ready = resolve_llama_server_exe(workspace_root, engine_dir).is_some()
+        || resolve_oflo_engine_exe(workspace_root, engine_dir).is_some();
     let rpc_ready = resolve_rpc_server_exe(workspace_root, engine_dir).is_some();
     (py.is_some(), unsloth, llama_ready, rpc_ready)
 }
@@ -3644,7 +3672,9 @@ impl WorkerAgent {
         }
         let mut cmd = Command::new(&rpc_exe);
         cmd.args(&rpc_args)
+            .env("OFLO_CACHE", &rpc_cache_dir)
             .env("LLAMA_CACHE", &rpc_cache_dir)
+            .env("OFLO_WDDM_ZERO_SPILL", "1")
             .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
         if let Some(parent) = rpc_exe.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {

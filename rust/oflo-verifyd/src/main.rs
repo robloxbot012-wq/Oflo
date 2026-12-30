@@ -8,10 +8,12 @@
 //! process, and rolls back rejected KV cache positions in O(1).
 
 mod ffi;
+mod oflo_session;
 mod sampler;
 mod server;
 
 use crate::ffi::{LlamaLibrary, LlamaLoadConfig};
+use crate::oflo_session::OfloNativeSession;
 use crate::server::{
     format_capabilities_json, serve_loopback, validate_loopback_bind, ServerState, SimConfig,
     VerifyBackend, DEFAULT_VERIFYD_PORT,
@@ -24,6 +26,7 @@ use std::process::ExitCode;
 struct CliArgs {
     host: IpAddr,
     port: u16,
+    engine_v8: bool,
     sim_backend: bool,
     sim_vocab_size: usize,
     sim_eos_token: i32,
@@ -52,6 +55,7 @@ impl Default for CliArgs {
         Self {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: DEFAULT_VERIFYD_PORT,
+            engine_v8: false,
             sim_backend: false,
             sim_vocab_size: 64,
             sim_eos_token: 2,
@@ -85,6 +89,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => cfg.show_help = true,
+            "--engine-v8" | "--oflo-v8" => cfg.engine_v8 = true,
+            "--legacy-llama-ffi" => cfg.engine_v8 = false,
             "--sim-backend" => cfg.sim_backend = true,
             "--serve-unavailable" => cfg.serve_unavailable = true,
             "--check" => cfg.check_only = true,
@@ -225,6 +231,7 @@ fn print_usage() {
          OPTIONS:\n\
          \t--host <IP>                  Loopback bind IP (default: 127.0.0.1; non-loopback rejected)\n\
          \t--port <PORT>                HTTP port (default: 11441)\n\
+         \t--engine-v8                  Use in-process native Oflo v8 engine (zero llama.dll)\n\
          \t--sim-backend                Run deterministic in-memory simulator (no llama.dll/GPU needed)\n\
          \t--sim-vocab-size <N>         Simulator vocabulary size (default: 64)\n\
          \t--sim-eos-token <ID>         Simulator EOS token ID (default: 2)\n\
@@ -278,6 +285,63 @@ async fn main() -> ExitCode {
         }
         eprintln!(
             "oflo-verifyd listening on http://{}:{} [backend=sim, loopback-only]",
+            args.host, args.port
+        );
+        return match serve_loopback(args.host, args.port, state).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("oflo-verifyd fatal: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let prefer_v8 = args.engine_v8
+        || (args.llama_lib.is_none()
+            && args.llama_lib_dir.is_none()
+            && std::env::var("OFLO_VERIFYD_ENGINE")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("v8")));
+
+    if prefer_v8 {
+        let Some(model_path) = args.model_path.as_ref() else {
+            let report = serde_json::json!({
+                "service": "oflo-verifyd",
+                "available": true,
+                "backend": "oflo-native-v8",
+                "zeroLlamaDll": true,
+                "modelLoaded": false,
+                "kvRollbackApi": "oflo_kv_cow_ssm_rollback",
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+            return if args.check_only {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("oflo-verifyd: --model <path.gguf> is required with --engine-v8");
+                ExitCode::from(2)
+            };
+        };
+        let session = match OfloNativeSession::load_gguf(model_path, &args.rpc_endpoints) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("oflo-verifyd (--engine-v8) load failed: {msg}");
+                return ExitCode::from(2);
+            }
+        };
+        let state = ServerState::new_oflo_native(session);
+        if args.check_only {
+            let guard = state.backend.lock().await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&format_capabilities_json(&guard))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "oflo-verifyd listening on http://{}:{} [backend=oflo-native-v8, loopback-only]",
             args.host, args.port
         );
         return match serve_loopback(args.host, args.port, state).await {

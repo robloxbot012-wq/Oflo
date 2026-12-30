@@ -204,9 +204,9 @@ fn compute_slot_plan(
     let resolved_kv = if requested_kv != "auto" {
         resolve_concrete_kv_fallback(Some(requested_kv), None)
     } else if is_tiered_offload {
-        if kv_budget_mb_for(geom, "q8_0", desired_total_tokens.min(32_768)) <= kv_headroom_mb {
-            "q8_0"
-        } else if geom.is_mla() && kv_budget_mb_for(geom, "q8_0", 8_192) <= kv_headroom_mb {
+        if kv_budget_mb_for(geom, "q8_0", desired_total_tokens.min(32_768)) <= kv_headroom_mb
+            || (geom.is_mla() && kv_budget_mb_for(geom, "q8_0", 8_192) <= kv_headroom_mb)
+        {
             "q8_0"
         } else {
             "q4_0"

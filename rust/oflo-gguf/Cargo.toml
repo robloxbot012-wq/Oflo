@@ -1,0 +1,16 @@
+[package]
+name = "oflo-gguf"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy multi-shard GGUF v2/v3 parser, exact 18-quant reference dequantizer, fast BPE/SPM tokenizer with streaming UTF-8 detokenizer, and ChatML/Qwen/Llama/DeepSeek chat templates"
+
+[lib]
+name = "oflo_gguf"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"

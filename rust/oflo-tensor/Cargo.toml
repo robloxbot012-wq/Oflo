@@ -1,0 +1,13 @@
+[package]
+name = "oflo-tensor"
+version = "0.1.0"
+edition = "2021"
+description = "Core zero-dependency domain types for Oflo v8: ArchFamily, DeviceCaps, QuantFormat, OfloTile128 geometry, ABA-safe ExpertResidency, WddmVramBudget, and DirectIO TensorFileSpan"
+
+[lib]
+name = "oflo_tensor"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

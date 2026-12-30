@@ -1,0 +1,122 @@
+//! `oflo-rpc`: Zero-copy `OFRP` Stage Activation RPC transport & worker server for Oflo v8.
+//!
+//! Replaces `ggml-rpc-server.exe` with single-hop stage activation frames, `cluster_epoch`
+//! fencing, `TCP_NODELAY` + Windows `SIO_TCP_SET_ACK_FREQUENCY` disabled Delayed ACK, and
+//! `O(1)` remote `KvRollback` + CoW DeltaNet `CheckpointSsm`.
+
+pub mod client;
+pub mod protocol;
+pub mod server;
+
+pub use client::OfloRpcClient;
+pub use oflo_kv::{KvDtype, SeqId};
+pub use oflo_tensor::{ArchFamily, DeviceCaps};
+pub use protocol::{
+    configure_ofrp_socket, decode_activations, encode_activations, flags, CheckpointSsmPayload,
+    ErrorPayload, KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload,
+    ProtocolError, RpcErrorCode, RpcStageFrameHeader, WireDtype, OFRP_HEADER_BYTES, OFRP_MAGIC,
+    OFRP_PROTOCOL_VER,
+};
+pub use server::{
+    spawn_rpc_server, PassthroughStageExecutor, RpcServerConfig, RpcServerHandle, RpcServerMetrics,
+    StageExecutor,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn loopback_ofrp_ping_load_forward_rollback_and_epoch_fencing() {
+        let exec = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let cfg = RpcServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            min_cluster_epoch: 5,
+            ratchet_epoch: true,
+            device_label: "CUDA0".to_string(),
+            threads: 8,
+            cache_dir: None,
+        };
+        let handle = spawn_rpc_server(cfg, exec.clone()).await.expect("spawn server");
+
+        // 1. Stale epoch client must be fenced cleanly.
+        let mut stale_client = OfloRpcClient::connect(handle.local_addr, 3)
+            .await
+            .expect("connect stale");
+        let stale_err = stale_client.ping().await.expect_err("stale epoch must fail");
+        assert!(matches!(
+            stale_err,
+            ProtocolError::StaleEpoch {
+                got: 3,
+                expected_min: 5
+            }
+        ));
+
+        // 2. Valid epoch client succeeds on Ping, LoadPlan, ForwardStage, CheckpointSsm, KvRollback.
+        let mut client = OfloRpcClient::connect(handle.local_addr, 7)
+            .await
+            .expect("connect valid");
+        let pong = client.ping().await.expect("ping");
+        assert_eq!(pong.server_epoch, 7);
+        assert_eq!(pong.protocol_ver, OFRP_PROTOCOL_VER);
+        assert_eq!(pong.device, "CUDA0");
+
+        let plan_resp = client
+            .load_plan(&LoadPlanRequest {
+                model_path: "test.gguf".to_string(),
+                stage_id: 1,
+                layer_start: 20,
+                layer_end: 40,
+                max_context: 32768,
+                wire_dtype: WireDtype::Fp16,
+                device_hint: "CUDA0".to_string(),
+                vram_budget_mb: 14000,
+            })
+            .await
+            .expect("load_plan");
+        assert!(plan_resp.ready);
+        assert_eq!(plan_resp.layer_start, 20);
+        assert_eq!(plan_resp.layer_end, 40);
+
+        // Verify batched forward stage across Fp16, Bf16, Fp8E4M3, and F32.
+        let input: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.5).collect();
+        let mut out = Vec::new();
+        for dt in [WireDtype::F32, WireDtype::Fp16, WireDtype::Bf16, WireDtype::Fp8E4M3] {
+            let hdr = client
+                .forward_stage_f32(1, 99, 10, 2, 8, dt, flags::CAPTURE_SSM_CKPT, &input, &mut out)
+                .await
+                .expect("forward_stage");
+            assert_eq!(hdr.op_kind, OpKind::ResponseOk);
+            assert_eq!(hdr.batch_tokens, 2);
+            assert_eq!(hdr.hidden_dim, 8);
+            assert_eq!(out.len(), 16);
+            if dt == WireDtype::F32 {
+                assert_eq!(out, input);
+            }
+        }
+        assert_eq!(exec.kv_len(99), 12);
+
+        // Checkpoint & rollback.
+        let ckpt_slot = client.checkpoint_ssm(99, 3, false).await.expect("checkpoint");
+        assert_eq!(ckpt_slot, 3);
+        client.kv_rollback(99, 10, 3).await.expect("kv_rollback");
+        assert_eq!(exec.kv_len(99), 10);
+        assert_eq!(exec.active_ssm_slot(99), Some(3));
+
+        // Ratcheted epoch rejects earlier epoch=6.
+        let mut old_client = OfloRpcClient::connect(handle.local_addr, 6)
+            .await
+            .expect("connect old");
+        assert!(matches!(
+            old_client.ping().await,
+            Err(ProtocolError::StaleEpoch {
+                got: 6,
+                expected_min: 7
+            })
+        ));
+
+        handle.shutdown().await;
+    }
+}

@@ -1,9 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
+    "oflo-bw",
     "oflo-core",
+    "oflo-cpu",
+    "oflo-cuda",
+    "oflo-engine",
+    "oflo-gguf",
+    "oflo-kv",
     "oflo-mcp",
     "oflo-node",
+    "oflo-rpc",
+    "oflo-tensor",
+    "oflo-tier",
     "oflo-verifyd",
     "jstack-fast",
     "jstack-router",

@@ -1,0 +1,12 @@
+[package]
+name = "oflo-cpu"
+version = "0.1.0"
+edition = "2021"
+description = "Zen 5 AVX-512 / AVX2 single-copy OfloTile128 compute engine, physical-core futexless spin pool, Zero-PCIe-Bounce hybrid MoE & split-dense executors, and 16-head IQ4_NL PLE/Engram gather"
+
+[lib]
+name = "oflo_cpu"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }

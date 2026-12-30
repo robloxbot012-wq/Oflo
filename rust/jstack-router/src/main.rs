@@ -8,6 +8,7 @@
 //! - In-memory LRU response cache (512 entries, 128 MiB cap) keyed by activeModelDigest + prompt / X-Aide-Cache-Key
 
 mod cluster_proxy;
+mod embedded_engine;
 mod lock_state;
 mod multi_node_pool;
 mod ollama_compat;
@@ -15,6 +16,7 @@ mod ollama_compat;
 use crate::cluster_proxy::{
     ClusterEndpointKind, ClusterRouterBridge, ClusterRuntimeConfig,
 };
+use crate::embedded_engine::EmbeddedOfloEngine;
 use crate::lock_state::get_quiet_or_training_lock;
 #[cfg(test)]
 use crate::lock_state::{check_training_lock_paths, is_pid_alive};
@@ -96,6 +98,10 @@ struct EngineConfig {
     #[serde(default)]
     topology_fingerprint: String,
     #[serde(default)]
+    engine_mode: String,
+    #[serde(default)]
+    model_path: String,
+    #[serde(default)]
     cluster: Option<ClusterRuntimeConfig>,
 }
 
@@ -147,6 +153,8 @@ impl Default for EngineConfig {
             spec_type: String::new(),
             moe_cache_cpu_share: 0.0,
             topology_fingerprint: String::new(),
+            engine_mode: String::new(),
+            model_path: String::new(),
             cluster: None,
         }
     }
@@ -209,31 +217,52 @@ fn parse_prometheus_mtp_metrics(raw: &str) -> ParsedMtpCounters {
             continue;
         }
         let val = val_f.round() as u64;
-        if metric == "llamacpp:spec_decode_num_draft_tokens_total" {
+        if metric == "llamacpp:spec_decode_num_draft_tokens_total"
+            || metric == "oflo:spec_decode_num_draft_tokens_total"
+        {
             out.draft_tokens = val;
-        } else if metric == "llamacpp:spec_decode_num_accepted_tokens_total" {
+        } else if metric == "llamacpp:spec_decode_num_accepted_tokens_total"
+            || metric == "oflo:spec_decode_num_accepted_tokens_total"
+        {
             out.accepted_tokens = val;
-        } else if metric == "llamacpp:spec_decode_num_drafts_total" {
+        } else if metric == "llamacpp:spec_decode_num_drafts_total"
+            || metric == "oflo:spec_decode_num_drafts_total"
+        {
             out.draft_steps = val;
-        } else if metric.starts_with("llamacpp:spec_decode_num_accepted_tokens_per_pos_total")
+        } else if (metric.starts_with("llamacpp:spec_decode_num_accepted_tokens_per_pos_total")
+            || metric.starts_with("oflo:spec_decode_num_accepted_tokens_per_pos_total"))
             && metric.contains("position=\"0\"")
         {
             out.pos0_accepted = val;
-        } else if metric == "llamacpp:tokens_predicted_total" {
+        } else if metric == "llamacpp:tokens_predicted_total"
+            || metric == "oflo:tokens_predicted_total"
+        {
             out.tokens_predicted_total = val;
-        } else if metric == "llamacpp:tokens_predicted_seconds_total" {
+        } else if metric == "llamacpp:tokens_predicted_seconds_total"
+            || metric == "oflo:tokens_predicted_seconds_total"
+        {
             out.tokens_predicted_seconds_total = val_f;
-        } else if metric == "llamacpp:prompt_tokens_total" {
+        } else if metric == "llamacpp:prompt_tokens_total" || metric == "oflo:prompt_tokens_total" {
             out.prompt_tokens_total = val;
-        } else if metric == "llamacpp:prompt_seconds_total" {
+        } else if metric == "llamacpp:prompt_seconds_total"
+            || metric == "oflo:prompt_seconds_total"
+        {
             out.prompt_seconds_total = val_f;
-        } else if metric == "llamacpp:moe_cache_hits_total" {
+        } else if metric == "llamacpp:moe_cache_hits_total"
+            || metric == "oflo:moe_cache_hits_total"
+        {
             out.moe_cache_hits_total = val;
-        } else if metric == "llamacpp:moe_cache_misses_total" {
+        } else if metric == "llamacpp:moe_cache_misses_total"
+            || metric == "oflo:moe_cache_misses_total"
+        {
             out.moe_cache_misses_total = val;
-        } else if metric == "llamacpp:moe_cache_bytes_uploaded_total" {
+        } else if metric == "llamacpp:moe_cache_bytes_uploaded_total"
+            || metric == "oflo:moe_cache_bytes_uploaded_total"
+        {
             out.moe_cache_bytes_uploaded_total = val;
-        } else if metric == "llamacpp:moe_cache_dio_bytes_total" {
+        } else if metric == "llamacpp:moe_cache_dio_bytes_total"
+            || metric == "oflo:moe_cache_dio_bytes_total"
+        {
             out.moe_cache_dio_bytes_total = val;
         }
     }
@@ -633,6 +662,7 @@ struct AppState {
     strata_cal_tx: Option<tokio::sync::mpsc::Sender<StrataCalMsg>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
+    embedded_engine: Option<Arc<EmbeddedOfloEngine>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1722,18 +1752,17 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
         })
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok());
+    let fallback_cpu_share = if state.cfg.moe_cache_cpu_share > 0.0 {
+        state.cfg.moe_cache_cpu_share
+    } else {
+        0.0
+    };
     let active_cpu_share = live_eng_cfg
         .as_ref()
         .and_then(|v| v.get("moeCacheCpuShare").and_then(Value::as_f64))
         .map(|f| f as f32)
         .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
-        .unwrap_or_else(|| {
-            if state.cfg.moe_cache_cpu_share > 0.0 {
-                state.cfg.moe_cache_cpu_share
-            } else {
-                0.0
-            }
-        });
+        .unwrap_or(fallback_cpu_share);
     let active_topo_fp = live_eng_cfg
         .as_ref()
         .and_then(|v| v.get("topologyFingerprint").and_then(Value::as_str))
@@ -1968,10 +1997,19 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
         .and_then(|v| v.get("loadMode").and_then(Value::as_str).map(str::to_string))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.cfg.load_mode.clone());
+    let embedded_active = state.embedded_engine.is_some();
     json_response(
         StatusCode::OK,
         json!({
-            "engine": if cluster_active { "oflo-netcode-cluster" } else { "llama-server" },
+            "engine": if cluster_active {
+                "oflo-netcode-cluster"
+            } else if embedded_active {
+                "oflo-engine-in-process-v8"
+            } else {
+                "llama-server"
+            },
+            "engineMode": if embedded_active { "in-process-v8" } else { "external-http" },
+            "inProcessVerifyReady": state.cluster_bridge.has_in_process_verify_backend(),
             "router": "rust",
             "role": role,
             "routingMode": routing_mode.as_str(),
@@ -2154,7 +2192,22 @@ async fn handle_router_cluster_config(
         }
     };
     let daemon_url = cfg.cluster_daemon_url.clone();
-    if let Err(e) = state.cluster_bridge.apply_runtime_config(cfg) {
+    let res = if cfg.use_in_process_verify_backend
+        && state.cluster_bridge.has_in_process_verify_backend()
+        && cfg.verifyd_url.is_none()
+        && cfg.fallback_upstream_url.is_none()
+    {
+        state.cluster_bridge.flip_speculative_mode_live(
+            cfg.active,
+            cfg.helpers,
+            cfg.initial_k,
+            cfg.max_k,
+            cfg.cluster_epoch,
+        )
+    } else {
+        state.cluster_bridge.apply_runtime_config(cfg)
+    };
+    if let Err(e) = res {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": e }),
@@ -2232,6 +2285,18 @@ async fn handle_ollama_common_inner(
     if is_generate {
         let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         if prompt.is_empty() {
+            if state.embedded_engine.is_some() {
+                return json_response(
+                    StatusCode::OK,
+                    json!({
+                        "model": req_model,
+                        "created_at": iso_now(),
+                        "response": "",
+                        "done": true,
+                        "done_reason": "load"
+                    }),
+                );
+            }
             return match fetch_engine_json(&state, "/health", 3000).await {
                 Ok(_) => json_response(
                     StatusCode::OK,
@@ -2309,6 +2374,13 @@ async fn handle_ollama_common_inner(
                 &state.client,
                 cache_cb,
             )
+            .await;
+    }
+
+    if let Some(ref embedded) = state.embedded_engine {
+        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+        return embedded
+            .dispatch_ollama(&body, is_generate, want_stream, &req_model, max_tokens as usize)
             .await;
     }
 
@@ -2804,6 +2876,19 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
             .await;
     }
 
+    if let Some(ref embedded) = state.embedded_engine {
+        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+        let req_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&state.cfg.model_tag)
+            .to_string();
+        return embedded
+            .dispatch_openai(&body, true, want_stream, &req_model, max_tokens as usize)
+            .await;
+    }
+
     let has_sticky_prefix = prefix_hash.is_some();
     let slot_ctx_cap = state.slot_ctx_cap;
     let dispatch_res = state
@@ -2921,6 +3006,19 @@ async fn handle_openai_completions_inner(
             .await;
     }
 
+    if let Some(ref embedded) = state.embedded_engine {
+        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+        let req_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&state.cfg.model_tag)
+            .to_string();
+        return embedded
+            .dispatch_openai(&body, false, want_stream, &req_model, max_tokens as usize)
+            .await;
+    }
+
     let has_sticky_prefix = prefix_hash.is_some();
     let dispatch_res = state
         .multi_node_pool
@@ -2972,6 +3070,29 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         );
     if !allow_passthrough {
         return json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }));
+    }
+
+    if let Some(ref embedded) = state.embedded_engine {
+        if pathname == "/metrics" {
+            let body = embedded.render_prometheus_metrics();
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(body))
+                .unwrap();
+        }
+        if pathname == "/health" {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "status": "ok",
+                    "engine": "oflo-engine-in-process-v8",
+                    "model": embedded.model_tag(),
+                    "arch": embedded.engine().plan.hyper.raw_arch_name,
+                }),
+            );
+        }
     }
 
     let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path_and_query);
@@ -3117,6 +3238,34 @@ async fn main() {
         }
     });
 
+    let want_in_process_v8 = cfg.engine_mode.eq_ignore_ascii_case("in-process-v8")
+        || env::var("OFLO_ROUTER_IN_PROCESS_V8")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on"));
+    let embedded_engine = if want_in_process_v8 {
+        let model_path = env::var("OFLO_ROUTER_MODEL_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.model_path.clone());
+        if !model_path.trim().is_empty() && Path::new(&model_path).exists() {
+            match EmbeddedOfloEngine::load_from_gguf(Path::new(&model_path), cfg.model_tag.clone())
+            {
+                Ok(eng) => {
+                    cluster_bridge
+                        .attach_in_process_verify_backend(eng.verify_backend(), eng.token_decoder());
+                    Some(eng)
+                }
+                Err(e) => {
+                    eprintln!("[jstack-router] in-process-v8 load failed (falling back to external HTTP): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState {
         cfg,
         config_dir,
@@ -3136,6 +3285,7 @@ async fn main() {
         strata_cal_tx: Some(strata_cal_tx),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
+        embedded_engine,
     });
 
     let app = build_router_app(state);

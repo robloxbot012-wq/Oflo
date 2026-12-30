@@ -29,6 +29,22 @@ pub const OFLO_NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 120;
 pub const DEFAULT_MONITOR_PORT: u16 = 11435;
 
+/// Preferred RPC backend worker executable spawned behind `rpc_guard` (`:50052 -> :50053`),
+/// defaulting to native Oflo v8 `oflo-rpc` with automatic fallback to `ggml-rpc-server`/`rpc-server`.
+pub fn preferred_rpc_worker_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "oflo-rpc.exe"
+    } else {
+        "oflo-rpc"
+    }
+}
+
+/// Resolves the active RPC worker executable (`oflo-rpc.exe` first, then `rpc-server.exe` /
+/// `ggml-rpc-server.exe`) for `oflo-node` backbone workers behind `rpc_guard` (`50052 -> 50053`).
+pub fn resolve_node_rpc_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
+    oflo_core::cluster::worker_agent::resolve_rpc_server_exe(workspace_root, engine_dir)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeDaemonConfig {
     pub port: u16,
@@ -1695,5 +1711,28 @@ mod tests {
                 .unwrap_or_else(|e| panic!("expected --bind {allowed} to succeed, got: {e}"));
             assert_eq!(parsed.bind_ip, allowed.parse::<IpAddr>().unwrap());
         }
+    }
+
+    #[test]
+    fn resolve_node_rpc_exe_prefers_oflo_rpc_behind_rpc_guard_with_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let eng = tmp.path().join("engine");
+        let bin = eng.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // Legacy ggml-rpc-server fallback works when oflo-rpc is absent
+        let legacy_name = if cfg!(windows) {
+            "ggml-rpc-server.exe"
+        } else {
+            "ggml-rpc-server"
+        };
+        std::fs::write(bin.join(legacy_name), b"legacy").unwrap();
+        assert_eq!(resolve_node_rpc_exe(&ws, &eng), Some(bin.join(legacy_name)));
+
+        // Native Oflo v8 oflo-rpc takes priority once staged
+        let v8_name = preferred_rpc_worker_binary_name();
+        std::fs::write(bin.join(v8_name), b"oflo-v8-rpc").unwrap();
+        assert_eq!(resolve_node_rpc_exe(&ws, &eng), Some(bin.join(v8_name)));
     }
 }

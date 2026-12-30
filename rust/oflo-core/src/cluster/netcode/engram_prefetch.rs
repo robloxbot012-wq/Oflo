@@ -1,14 +1,54 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Non-blocking OS prefetch hook for DeepSeek-style O(1) Engram N-gram lookup tables
-/// pinned to Coordinator host RAM or NVMe (`-ot ".*engram.*=CPU"`).
+/// Non-blocking OS prefetch hook for DeepSeek-style O(1) Engram N-gram & Qwen4 PLE lookup tables
+/// pinned to Coordinator host RAM or NVMe (`-ot ".*engram.*=CPU"` or Oflo v8 verbatim `IoRing`).
 pub trait EngramPrefetchHook: Send + Sync {
     /// Schedules non-blocking OS prefetching for upcoming token IDs.
     /// Returns the number of distinct Engram buckets hinted.
     fn prefetch_for_tokens(&self, token_ids: &[u32]) -> usize;
 
+    /// Schedules pre-Layer-0 batched prompt prefetching over `prompt_tokens`, deduplicating
+    /// repeated token pairs before issuing OS / `IoRing` page hints.
+    fn prefetch_batch_pre_layer0(&self, prompt_tokens: &[u32]) -> usize {
+        if prompt_tokens.is_empty() {
+            return 0;
+        }
+        self.prefetch_for_tokens(prompt_tokens)
+    }
+
     /// Total cumulative prefetch calls executed.
     fn total_prefetches(&self) -> u64;
+}
+
+/// Coalesced pre-Layer-0 lookup prefetch plan passed to Oflo v8 `IoRing` / OS page prefetchers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreLayer0PrefetchPlan {
+    pub distinct_bucket_offsets: Vec<(usize, usize)>,
+    pub total_bytes: u64,
+}
+
+/// Computes deduplicated, sorted 4 KiB-aligned bucket `(offset, len)` windows for a prompt batch
+/// prior to Layer 0 so redundant N-gram lookups collapse to a single NVMe / virtual-memory read.
+pub fn plan_pre_layer0_buckets(
+    prompt_tokens: &[u32],
+    table_bytes: usize,
+    bucket_bytes: usize,
+) -> PreLayer0PrefetchPlan {
+    let mut windows = Vec::with_capacity(prompt_tokens.len());
+    let mut prev = 0u32;
+    for &tok in prompt_tokens {
+        if let Some(win) = compute_engram_bucket_offset(prev, tok, table_bytes, bucket_bytes) {
+            windows.push(win);
+        }
+        prev = tok;
+    }
+    windows.sort_unstable();
+    windows.dedup();
+    let total_bytes: u64 = windows.iter().map(|&(_, len)| len as u64).sum();
+    PreLayer0PrefetchPlan {
+        distinct_bucket_offsets: windows,
+        total_bytes,
+    }
 }
 
 /// Zero-overhead no-op implementation used for models without Engram tables.

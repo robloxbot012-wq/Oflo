@@ -1,0 +1,52 @@
+//! `oflo-gguf`: Zero-copy multi-shard GGUF v2/v3 ingest, exact 18-quant reference
+//! dequantization (`0 ULP` oracle for `oflo-bw` `OfloTile128` verification), fast BPE/SPM
+//! tokenizer with streaming UTF-8 detokenizer, and chat template formatting.
+//!
+//! Strictly acyclic: depends ONLY on `oflo-tensor`.
+
+pub mod chat_template;
+pub mod header;
+pub mod quant;
+pub mod ref_dequant;
+pub mod shards;
+pub mod tokenizer;
+
+pub use chat_template::{format_chat_prompt, ChatMessage, ChatTemplateKind};
+pub use header::{
+    GgufHeader, GgufModelMeta, GgufTensorInfo, GgufValue, GgufValueType, GGUF_DEFAULT_ALIGNMENT,
+    GGUF_MAGIC,
+};
+pub use quant::{
+    bf16_to_f32, calc_tensor_byte_len, e8m0_to_f32_half, f16_to_f32, f32_to_bf16, f32_to_f16,
+    f32_to_fp8_e4m3, fp8_e4m3_to_f32, ggml_type_to_quant, FP8_E4M3_TO_F32_LUT, IQ4NL_KVALUES,
+    MXFP4_KVALUES,
+};
+pub use ref_dequant::{dequant_matrix_raw_gguf, dequant_row_raw_gguf};
+pub use shards::{GgufModel, ShardFileInfo, ShardTensorEntry};
+pub use tokenizer::{GgufTokenizer, StreamingUtf8Detokenizer, TokenizerModelKind};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GgufError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid GGUF magic (expected 'GGUF', got {0:#010x})")]
+    InvalidMagic(u32),
+    #[error("unsupported GGUF version {0} (supported: 2, 3)")]
+    UnsupportedVersion(u32),
+    #[error("unknown GGUF value type tag {0}")]
+    UnknownValueType(u32),
+    #[error("invalid UTF-8 string in GGUF metadata or tensor name: {0}")]
+    InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("unsupported or unknown GGML quant type {0}")]
+    UnsupportedQuantType(u32),
+    #[error("tensor '{0}' not found in GGUF model")]
+    TensorNotFound(String),
+    #[error("no GGUF files found at path '{0}'")]
+    NoShardsFound(String),
+    #[error("invalid shape or buffer length: {0}")]
+    InvalidShape(String),
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+}

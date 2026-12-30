@@ -234,10 +234,8 @@ pub fn save_secrets_file(path: &Path, secrets: &OfloSecrets) -> io::Result<()> {
         .parent()
         .map(|p| p.join(&bak_tmp_name))
         .unwrap_or_else(|| std::path::PathBuf::from(&bak_tmp_name));
-    if fs::write(&bak_tmp, &encrypted).is_ok() {
-        if atomic_replace_file(&bak_tmp, &backup).is_err() {
-            let _ = fs::remove_file(&bak_tmp);
-        }
+    if fs::write(&bak_tmp, &encrypted).is_ok() && atomic_replace_file(&bak_tmp, &backup).is_err() {
+        let _ = fs::remove_file(&bak_tmp);
     }
     Ok(())
 }

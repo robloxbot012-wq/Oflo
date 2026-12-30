@@ -1,0 +1,20 @@
+[package]
+name = "oflo-bw"
+version = "0.1.0"
+edition = "2021"
+description = "Single-copy OfloTile128 repacker, atomic OFLOBW01 content-addressed cache, Windows 11 IoRing + OVERLAPPED DirectIO NVMe backend, and zero-repack PLE/Engram prefetcher"
+
+[lib]
+name = "oflo_bw"
+path = "src/lib.rs"
+
+[dependencies]
+oflo-tensor = { path = "../oflo-tensor" }
+oflo-gguf = { path = "../oflo-gguf" }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

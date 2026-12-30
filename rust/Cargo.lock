@@ -757,6 +757,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "oflo-core",
+ "oflo-engine",
+ "oflo-gguf",
  "reqwest",
  "serde",
  "serde_json",
@@ -769,6 +771,16 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "libredox"
@@ -862,6 +874,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oflo-bw"
+version = "0.1.0"
+dependencies = [
+ "oflo-gguf",
+ "oflo-tensor",
+ "rustc-hash",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "oflo-core"
 version = "2.0.0"
 dependencies = [
@@ -883,6 +908,66 @@ dependencies = [
  "toml_edit",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "oflo-cpu"
+version = "0.1.0"
+dependencies = [
+ "oflo-tensor",
+]
+
+[[package]]
+name = "oflo-cuda"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "oflo-tensor",
+ "parking_lot",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "oflo-engine"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "oflo-bw",
+ "oflo-cpu",
+ "oflo-cuda",
+ "oflo-gguf",
+ "oflo-kv",
+ "oflo-rpc",
+ "oflo-tensor",
+ "oflo-tier",
+ "rand 0.8.8",
+ "reqwest",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "oflo-gguf"
+version = "0.1.0"
+dependencies = [
+ "oflo-tensor",
+ "rustc-hash",
+ "serde",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "oflo-kv"
+version = "0.1.0"
+dependencies = [
+ "oflo-tensor",
 ]
 
 [[package]]
@@ -921,11 +1006,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "oflo-rpc"
+version = "0.1.0"
+dependencies = [
+ "oflo-kv",
+ "oflo-tensor",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "oflo-tensor"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "oflo-tier"
+version = "0.1.0"
+dependencies = [
+ "oflo-bw",
+ "oflo-cpu",
+ "oflo-cuda",
+ "oflo-tensor",
+ "rustc-hash",
+ "serde",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "oflo-verifyd"
 version = "0.1.0"
 dependencies = [
  "axum",
  "libc",
+ "oflo-engine",
+ "oflo-gguf",
+ "oflo-rpc",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -1707,7 +1830,19 @@ checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

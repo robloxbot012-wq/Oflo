@@ -438,9 +438,11 @@ impl LanDiscoveryService {
                                 iface.link_class,
                             ) {
                                 if payload.len() <= MAX_DATAGRAM_BYTES {
-                                    if !socket_cache.contains_key(&iface.address) {
+                                    if let std::collections::hash_map::Entry::Vacant(e) =
+                                        socket_cache.entry(iface.address)
+                                    {
                                         if let Ok(sock) = bind_broadcast_udp_socket(iface.address) {
-                                            socket_cache.insert(iface.address, sock);
+                                            e.insert(sock);
                                         }
                                     }
                                     if let Some(sock) = socket_cache.get(&iface.address) {
@@ -448,17 +450,15 @@ impl LanDiscoveryService {
                                         let mut send_err = sock.send_to(&payload, target).await.is_err();
                                         if iface.link_class == LinkClass::WiredEthernet
                                             && iface.broadcast != Ipv4Addr::BROADCAST
-                                        {
-                                            if sock
+                                            && sock
                                                 .send_to(
                                                     &payload,
                                                     SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
                                                 )
                                                 .await
                                                 .is_err()
-                                            {
-                                                send_err = true;
-                                            }
+                                        {
+                                            send_err = true;
                                         }
                                         if send_err {
                                             socket_cache.remove(&iface.address);

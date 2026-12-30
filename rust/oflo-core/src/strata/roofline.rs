@@ -755,3 +755,418 @@ pub fn forecast_strata_plan(
         provenance,
     }
 }
+
+/// Roofline execution model selector distinguishing legacy additive `llama.cpp` execution from
+/// Oflo v8's 3-tier overlap (`max(t_gpu, t_ram_cpu, t_nvme)`) + 1-hop `oflo-rpc` framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RooflineEngineMode {
+    #[default]
+    LegacyLlamaCpp,
+    OfloV8Blackwell,
+}
+
+const OFLO_V8_GRAPH_LAUNCH_MS_PER_LAYER: f64 = 0.015;
+const OFLO_V8_MAILBOX_WAKE_MS_PER_LAYER: f64 = 0.004;
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_oflo_v8_decode_at_skew(
+    geom: &StrataModelGeometry,
+    primary: &TopologyNode,
+    remote_peers: &[(&TopologyNode, u32)],
+    offload: &StrataOffloadDirective,
+    coord_layers: u32,
+    embd_offloaded_to_rpc0: bool,
+    zipf_s: f64,
+    calibrated_nvme_dio_gbps: Option<f64>,
+    calibrated_spec_alpha: Option<f64>,
+) -> StepEval {
+    let total_layers = geom.total_layers.max(1);
+    let coord_l = coord_layers.min(total_layers);
+    let (coord_attn_b, coord_routed_b, coord_ffn_b) = geom.layer_range_bytes(0, coord_l);
+    let coord_embd_b = if embd_offloaded_to_rpc0 && !remote_peers.is_empty() {
+        0
+    } else {
+        geom.embd_and_output_bytes
+    };
+    let remote_embd_b = if embd_offloaded_to_rpc0 && !remote_peers.is_empty() {
+        geom.embd_and_output_bytes
+    } else {
+        0
+    };
+
+    let coord_gpu_bw = primary.gpu_eff_bw_gbps().max(1.0);
+    let nvme_dio_gbps = calibrated_nvme_dio_gbps
+        .filter(|v| v.is_finite() && *v > 0.1)
+        .unwrap_or_else(|| primary.effective_nvme_dio_gbps())
+        .max(0.1);
+    let usable_ram_bytes = (primary.usable_ram_mb() as f64) * 1024.0 * 1024.0;
+    let engram_ram_reserve = if geom.has_external_lookup_tables() {
+        HOT_ENGRAM_RAM_WINDOW_BYTES.min(usable_ram_bytes * 0.25)
+    } else {
+        0.0
+    };
+    let ram_weight_budget_bytes = (usable_ram_bytes - engram_ram_reserve).max(0.0);
+
+    let expert_active_frac = if geom.is_moe() {
+        (geom.expert_used_count.min(geom.expert_count) as f64) / (geom.expert_count.max(1) as f64)
+    } else {
+        1.0
+    };
+
+    // 1-hop OFRP framing: single round-trip stage hop (`1.0 * rtt_ms`) + zero-copy FP16 payload
+    // instead of legacy ggml-rpc chatty multi-RPC round-trips (`2.0 * rtt_ms`).
+    let mut cursor = coord_l;
+    let mut t_remote_non_exp_ms = 0.0;
+    let mut t_remote_exp_ms = 0.0;
+    let mut t_comm_ms = 0.0;
+    let act_bytes = geom.activation_bytes_per_token() as f64;
+    for (idx, (peer, peer_layers)) in remote_peers.iter().enumerate() {
+        let l_start = cursor;
+        let l_end = (cursor + *peer_layers).min(total_layers);
+        cursor = l_end;
+        let (p_attn, p_routed, p_ffn) = geom.layer_range_bytes(l_start, l_end);
+        let p_embd = if idx == 0 { remote_embd_b } else { 0 };
+        let peer_bw = peer.gpu_eff_bw_gbps().max(1.0);
+        let non_exp_gb = (p_embd + p_attn + p_ffn) as f64 / 1e9;
+        let active_routed_gb = (p_routed as f64 * expert_active_frac) / 1e9;
+        t_remote_non_exp_ms += (non_exp_gb / peer_bw) * 1000.0
+            + (*peer_layers as f64) * OFLO_V8_GRAPH_LAUNCH_MS_PER_LAYER;
+        t_remote_exp_ms += (active_routed_gb / peer_bw) * 1000.0;
+
+        let link_bytes_per_ms = (peer.goodput_mbps.max(10.0) * 1e6 / 8.0) / 1000.0;
+        let wire_ms = (2.0 * act_bytes) / link_bytes_per_ms;
+        t_comm_ms += peer.rtt_ms.max(0.05) + wire_ms;
+    }
+
+    match offload {
+        StrataOffloadDirective::FullGpu => {
+            let coord_non_exp_gb = (coord_embd_b + coord_attn_b + coord_ffn_b) as f64 / 1e9;
+            let coord_exp_gb = (coord_routed_b as f64 * expert_active_frac) / 1e9;
+            let t_vram_non_exp_ms = (coord_non_exp_gb / coord_gpu_bw) * 1000.0;
+            let t_vram_exp_ms = (coord_exp_gb / coord_gpu_bw) * 1000.0;
+            let t_kernel_ms = (coord_l as f64) * OFLO_V8_GRAPH_LAUNCH_MS_PER_LAYER;
+            let t_engram_ms = engram_exposed_latency_ms(
+                geom,
+                1,
+                nvme_dio_gbps,
+                t_vram_non_exp_ms + t_vram_exp_ms + t_remote_non_exp_ms + t_remote_exp_ms,
+                true,
+            );
+            let t_1tok = (t_vram_non_exp_ms
+                + t_vram_exp_ms
+                + t_kernel_ms
+                + t_remote_non_exp_ms
+                + t_remote_exp_ms
+                + t_comm_ms
+                + t_engram_ms)
+                .max(0.1);
+            let decode_tps = 1000.0 / t_1tok;
+            let decode_mtp_tps = if geom.has_mtp_tensors {
+                let u_ratio = u_eff_ratio(geom, MTP_DEFAULT_K, DEFAULT_LOCALITY_ETA);
+                let e_tok = expected_tokens_per_step(MTP_DEFAULT_K, MTP_DEFAULT_ALPHA);
+                let t_mtp = (t_vram_non_exp_ms
+                    + t_vram_exp_ms * u_ratio
+                    + t_kernel_ms
+                    + t_remote_non_exp_ms
+                    + t_remote_exp_ms * u_ratio
+                    + t_comm_ms
+                    + t_engram_ms
+                    + MTP_DRAFT_HEAD_OVERHEAD_MS)
+                    .max(0.1);
+                (e_tok * 1000.0) / t_mtp
+            } else {
+                decode_tps
+            };
+            StepEval {
+                decode_tps,
+                decode_mtp_tps,
+                vram_hit: 1.0,
+                ram_hit: 0.0,
+                nvme_miss: 0.0,
+                nvme_mb_per_tok: 0.0,
+                ram_mb_per_tok: 0.0,
+                pcie_mb_per_tok: 0.0,
+                bottleneck: if t_comm_ms > (t_vram_non_exp_ms + t_vram_exp_ms) {
+                    "oflo-rpc-1hop"
+                } else {
+                    "vram-bandwidth"
+                },
+            }
+        }
+        StrataOffloadDirective::MoeTiered {
+            effective_coord_cache_mib,
+            moe_cache_cpu_share,
+            ..
+        } => {
+            let coord_cache_bytes = (*effective_coord_cache_mib as f64) * 1024.0 * 1024.0;
+            let frac_vram_coord = if coord_routed_b > 0 {
+                (coord_cache_bytes / (coord_routed_b as f64)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let frac_vram_ram_coord = if coord_routed_b > 0 {
+                ((coord_cache_bytes + ram_weight_budget_bytes) / (coord_routed_b as f64))
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            let e_total = geom.expert_count.max(1) as f64;
+            let h_total = zipf_harmonic(e_total, zipf_s).max(1e-9);
+            let p_vram_coord =
+                (zipf_harmonic(frac_vram_coord * e_total, zipf_s) / h_total).clamp(0.0, 1.0);
+            let p_cum_ram_coord = (zipf_harmonic(frac_vram_ram_coord * e_total, zipf_s) / h_total)
+                .clamp(p_vram_coord, 1.0);
+            let p_ram_coord = (p_cum_ram_coord - p_vram_coord).max(0.0);
+            let p_nvme_coord = (1.0 - p_cum_ram_coord).max(0.0);
+
+            let coord_weight = if geom.routed_expert_bytes > 0 {
+                (coord_routed_b as f64 / geom.routed_expert_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                coord_l as f64 / total_layers as f64
+            };
+            let remote_weight = (1.0 - coord_weight).max(0.0);
+            let eff_vram_hit = (remote_weight + coord_weight * p_vram_coord).clamp(0.0, 1.0);
+            let eff_ram_hit = (coord_weight * p_ram_coord).clamp(0.0, 1.0);
+            let eff_nvme_miss = (coord_weight * p_nvme_coord).clamp(0.0, 1.0);
+
+            let coord_active_routed_gb = (coord_routed_b as f64 * expert_active_frac) / 1e9;
+            let b_vram_non_exp_gb = (coord_embd_b + coord_attn_b + coord_ffn_b) as f64 / 1e9;
+            let b_vram_exp_gb = p_vram_coord * coord_active_routed_gb;
+            let b_ram_gb = p_ram_coord * coord_active_routed_gb;
+            let b_nvme_gb = p_nvme_coord * coord_active_routed_gb;
+
+            let c_star = (*moe_cache_cpu_share as f64).clamp(0.0, 0.85);
+            let t_vram_non_exp_ms = (b_vram_non_exp_gb / coord_gpu_bw) * 1000.0;
+            let t_gpu_ms = (b_vram_exp_gb / coord_gpu_bw) * 1000.0;
+            let t_ram_cpu_ms = ram_tier_time_ms(
+                b_ram_gb,
+                c_star,
+                primary.ram_gemv_gbps,
+                primary.pcie_eff_gbps,
+                primary.ram_peak_gbps,
+            );
+            let t_nvme_ms = if b_nvme_gb > 0.0 {
+                (b_nvme_gb / nvme_dio_gbps) * 1000.0
+            } else {
+                0.0
+            };
+
+            // Oflo v8 true 3-tier overlap: GPU hot experts, Zero-PCIe-Bounce Zen 5 DDR5 compute,
+            // and async Win11 IoRing NVMe lookahead execute concurrently (`max(t_gpu, t_ram_cpu, t_nvme)`).
+            let t_overlapped_moe_ms = t_gpu_ms.max(t_ram_cpu_ms).max(t_nvme_ms);
+            let has_cpu_misses = (p_ram_coord + p_nvme_coord) > 1e-6;
+            let t_overhead_ms = (coord_l as f64)
+                * (OFLO_V8_GRAPH_LAUNCH_MS_PER_LAYER
+                    + if has_cpu_misses {
+                        OFLO_V8_MAILBOX_WAKE_MS_PER_LAYER
+                    } else {
+                        0.0
+                    });
+            let t_engram_ms = engram_exposed_latency_ms(
+                geom,
+                1,
+                nvme_dio_gbps,
+                t_vram_non_exp_ms + t_overlapped_moe_ms,
+                true,
+            );
+
+            let t_1tok = (t_vram_non_exp_ms
+                + t_overlapped_moe_ms
+                + t_overhead_ms
+                + t_remote_non_exp_ms
+                + t_remote_exp_ms
+                + t_comm_ms
+                + t_engram_ms)
+                .max(0.1);
+            let decode_tps = 1000.0 / t_1tok;
+
+            let decode_mtp_tps = if geom.has_mtp_tensors {
+                let alpha = calibrated_spec_alpha
+                    .filter(|a| a.is_finite() && (0.10..=0.95).contains(a))
+                    .unwrap_or(MTP_DEFAULT_ALPHA);
+                let u_ratio = u_eff_ratio(geom, MTP_DEFAULT_K, DEFAULT_LOCALITY_ETA);
+                let e_tok = expected_tokens_per_step(MTP_DEFAULT_K, alpha);
+                let t_mtp = (t_vram_non_exp_ms
+                    + t_overlapped_moe_ms * u_ratio
+                    + t_overhead_ms
+                    + t_remote_non_exp_ms
+                    + t_remote_exp_ms * u_ratio
+                    + t_comm_ms
+                    + t_engram_ms
+                    + MTP_DRAFT_HEAD_OVERHEAD_MS)
+                    .max(0.1);
+                (e_tok * 1000.0) / t_mtp
+            } else {
+                let alpha = calibrated_spec_alpha
+                    .filter(|a| a.is_finite() && (0.05..=0.90).contains(a))
+                    .unwrap_or(0.42);
+                let ngram_k = 4usize;
+                let u_ratio = u_eff_ratio(geom, ngram_k, DEFAULT_LOCALITY_ETA);
+                let e_tok = expected_tokens_per_step(ngram_k, alpha);
+                let t_spec = (t_vram_non_exp_ms
+                    + t_overlapped_moe_ms * u_ratio
+                    + t_overhead_ms
+                    + t_remote_non_exp_ms
+                    + t_remote_exp_ms * u_ratio
+                    + t_comm_ms
+                    + t_engram_ms)
+                    .max(0.1);
+                ((e_tok * 1000.0) / t_spec).max(decode_tps)
+            };
+
+            let bottleneck = if t_nvme_ms >= t_ram_cpu_ms
+                && t_nvme_ms >= t_gpu_ms
+                && t_nvme_ms > 0.0
+            {
+                "nvme-ioring"
+            } else if t_ram_cpu_ms >= t_gpu_ms && t_ram_cpu_ms > 0.0 {
+                "ddr5-avx512-pcie"
+            } else if t_comm_ms > (t_vram_non_exp_ms + t_gpu_ms) {
+                "oflo-rpc-1hop"
+            } else {
+                "vram-bandwidth"
+            };
+
+            StepEval {
+                decode_tps,
+                decode_mtp_tps,
+                vram_hit: eff_vram_hit,
+                ram_hit: eff_ram_hit,
+                nvme_miss: eff_nvme_miss,
+                nvme_mb_per_tok: b_nvme_gb * 1000.0,
+                ram_mb_per_tok: b_ram_gb * 1000.0,
+                pcie_mb_per_tok: ((1.0 - c_star) * b_ram_gb + b_nvme_gb) * 1000.0,
+                bottleneck,
+            }
+        }
+        StrataOffloadDirective::DenseFfnTiered { .. } => evaluate_decode_at_skew(
+            geom,
+            primary,
+            remote_peers,
+            offload,
+            coord_layers,
+            embd_offloaded_to_rpc0,
+            zipf_s,
+            calibrated_nvme_dio_gbps,
+            calibrated_spec_alpha,
+        ),
+    }
+}
+
+/// Closed-form Oflo v8 Roofline predictor featuring 3-tier concurrent overlap
+/// (`max(t_gpu, t_ram_cpu, t_nvme)`), 4 us cached GPU<->CPU mailbox wake, and 1-hop `oflo-rpc`
+/// (`OFRP`) framing. Preserves [`forecast_strata_plan`] untouched for legacy `b13642` parity.
+pub fn forecast_oflo_v8_plan(
+    geom: &StrataModelGeometry,
+    primary: &TopologyNode,
+    remote_peers: &[(&TopologyNode, u32)],
+    offload: &StrataOffloadDirective,
+    coord_layers: u32,
+    embd_offloaded_to_rpc0: bool,
+    calibration: Option<&StrataCalibrationEntry>,
+) -> StrataForecast {
+    let legacy = forecast_strata_plan(
+        geom,
+        primary,
+        remote_peers,
+        offload,
+        coord_layers,
+        embd_offloaded_to_rpc0,
+        calibration,
+    );
+    let zipf_s = legacy.zipf_exponent_used;
+    let cal_nvme_dio = calibration
+        .and_then(|c| c.measured_nvme_dio_gbps.or(c.measured_nvme_qd16_gbps))
+        .filter(|v| v.is_finite() && *v > 0.1);
+    let cal_spec_alpha = calibration
+        .and_then(|c| c.measured_spec_accept_rate)
+        .filter(|v| v.is_finite() && (0.05..=0.95).contains(v));
+
+    let main_eval = evaluate_oflo_v8_decode_at_skew(
+        geom,
+        primary,
+        remote_peers,
+        offload,
+        coord_layers,
+        embd_offloaded_to_rpc0,
+        zipf_s,
+        cal_nvme_dio,
+        cal_spec_alpha,
+    );
+    let floor_eval = evaluate_oflo_v8_decode_at_skew(
+        geom,
+        primary,
+        remote_peers,
+        offload,
+        coord_layers,
+        embd_offloaded_to_rpc0,
+        0.0,
+        cal_nvme_dio,
+        cal_spec_alpha,
+    );
+
+    let (decode_tok_per_sec, provenance) = match calibration {
+        Some(cal) if cal.sample_count >= 3 && cal.ewma_decode_tps > 0.0 => {
+            (cal.ewma_decode_tps, "calibrated".to_string())
+        }
+        _ => (main_eval.decode_tps, "modeled-oflo-v8".to_string()),
+    };
+
+    StrataForecast {
+        decode_tok_per_sec,
+        decode_tok_per_sec_mtp: main_eval.decode_mtp_tps,
+        decode_tok_per_sec_uniform_floor: floor_eval.decode_tps,
+        prefill_tok_per_sec_2k: legacy.prefill_tok_per_sec_2k,
+        ttft_2k_ms: legacy.ttft_2k_ms,
+        expected_vram_hit_rate: main_eval.vram_hit,
+        expected_ram_hit_rate: main_eval.ram_hit,
+        expected_nvme_miss_rate: main_eval.nvme_miss,
+        nvme_mb_per_tok: main_eval.nvme_mb_per_tok,
+        ram_mb_per_tok: main_eval.ram_mb_per_tok,
+        pcie_mb_per_tok: main_eval.pcie_mb_per_tok,
+        bottleneck_tier: main_eval.bottleneck.to_string(),
+        zipf_exponent_used: zipf_s,
+        provenance,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strata::envelope::hardware_preset_cluster_server24_host16;
+    use crate::strata::geometry::preset_deepseek_v4_1_flash_ud_iq2_xxs;
+
+    #[test]
+    fn oflo_v8_roofline_3tier_overlap_and_1hop_rpc_beats_legacy_additive() {
+        let geom = StrataModelGeometry::from_moe_model_profile(
+            &preset_deepseek_v4_1_flash_ud_iq2_xxs(),
+        );
+        let topo = hardware_preset_cluster_server24_host16();
+        let primary = &topo.nodes[0];
+        let peer = &topo.nodes[1];
+        let offload = StrataOffloadDirective::MoeTiered {
+            all_cpu_moe: false,
+            n_cpu_moe_layers: 32,
+            moe_cache_mib: 12_288,
+            per_device_cache_mib: Some(vec![12_288, 0]),
+            effective_coord_cache_mib: 12_288,
+            moe_cache_cpu_share: 0.54,
+            use_cuda_mailbox: true,
+        };
+        let coord_layers = geom.total_layers.saturating_sub(8);
+        let remote = [(peer, 8u32)];
+
+        let legacy = forecast_strata_plan(&geom, primary, &remote, &offload, coord_layers, false, None);
+        let v8 = forecast_oflo_v8_plan(&geom, primary, &remote, &offload, coord_layers, false, None);
+
+        assert_eq!(v8.provenance, "modeled-oflo-v8");
+        assert!(
+            v8.decode_tok_per_sec > legacy.decode_tok_per_sec,
+            "v8 3-tier overlap ({:.2}) should exceed legacy additive ({:.2})",
+            v8.decode_tok_per_sec,
+            legacy.decode_tok_per_sec
+        );
+        assert!(v8.decode_tok_per_sec_uniform_floor > legacy.decode_tok_per_sec_uniform_floor);
+    }
+}
