@@ -39,6 +39,12 @@ fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<Ap
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge: ClusterRouterBridge::inactive(),
         embedded_engine: None,
+        radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
+            radix_affinity::RadixAffinityIndex::new(),
+        ))),
+        local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
+        prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
+        confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
     })
 }
 
@@ -445,6 +451,12 @@ fn test_state_with_cluster(
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
         embedded_engine: None,
+        radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
+            radix_affinity::RadixAffinityIndex::new(),
+        ))),
+        local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
+        prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
+        confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
     })
 }
 

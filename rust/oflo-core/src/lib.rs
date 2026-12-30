@@ -1,5 +1,6 @@
 pub mod auto_packs;
 pub mod cluster;
+pub mod confidence_escalation;
 pub mod config;
 pub mod connectors;
 pub mod control_client;

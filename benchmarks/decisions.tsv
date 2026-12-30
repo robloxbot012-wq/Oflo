@@ -30,3 +30,13 @@ W3	W3-S07	Cloud	cuda/kernels/sm100/moe_grouped_sm100.cu	46.93	45.96	1077.88	1738
 W3	W3-S08	Cloud	rust/oflo-tier/src/moe_lookahead.rs;rust/oflo-tier/src/ram_pcie_split.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
 W3	W3-S09	Cloud	rust/oflo-engine/src/arch/qwen4exp.rs;rust/oflo-engine/src/forward.rs;cuda/kernels/common/ple_engram_inject.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
 W3	W3-S10	Cloud	cuda/kernels/sm8x/moe_grouped_sm8x.cu;rust/oflo-cpu/src/ple_gather.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W4	W4-S01	Cloud	rust/oflo-engine/src/verify_adapter.rs;rust/oflo-verifyd/src/oflo_session.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S02	Cloud	rust/oflo-kv/src/ssm_snapshot.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S03	Cloud	cuda/kernels/sm120/mla_csa2_sm120.cu;cuda/build/fatbins/sm120/mla_csa2_sm120.fatbin;rust/oflo-kv/src/mla_cache.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S04	Cloud	rust/oflo-kv/src/paged_pool.rs;cuda/kernels/sm100/flash_attn_sm100.cu	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S05	Cloud	rust/oflo-kv/src/radix_cache.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S06	Cloud	rust/oflo-engine/src/scheduler.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S07	Cloud	rust/oflo-engine/src/spec_mtp.rs;rust/oflo-engine/src/spec_ngram.rs;rust/oflo-engine/src/forward.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S08	Cloud	rust/oflo-engine/src/sampler.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S09	Cloud	rust/oflo-kv/src/balancer.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20
+W4	W4-S10	Cloud	rust/oflo-engine/src/arch/deepseek.rs;rust/oflo-engine/src/arch/qwen3.rs;rust/oflo-engine/src/arch/llama.rs;rust/oflo-engine/src/arch/glm_mixtral.rs	45.96	73.20	1738.79	2073.87	1177.8	987.5	0.000031	true	0.0	KEEP	597ad20

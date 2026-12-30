@@ -12,6 +12,14 @@ mod embedded_engine;
 mod lock_state;
 mod multi_node_pool;
 mod ollama_compat;
+#[allow(dead_code)]
+mod prefix_prewarmer;
+#[allow(dead_code)]
+mod pressure_steering;
+#[allow(dead_code)]
+mod radix_affinity;
+#[allow(dead_code)]
+mod swarm_microbatch;
 
 use crate::cluster_proxy::{
     ClusterEndpointKind, ClusterRouterBridge, ClusterRuntimeConfig,
@@ -663,6 +671,10 @@ struct AppState {
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
     embedded_engine: Option<Arc<EmbeddedOfloEngine>>,
+    radix_affinity: Arc<radix_affinity::RadixAffinityRouter>,
+    local_pressure: Arc<pressure_steering::AtomicEnginePressure>,
+    prewarm_guard: Arc<prefix_prewarmer::ForegroundActivityGuard>,
+    confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -2035,7 +2047,15 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "poolMode": pool_stats.pool_mode,
             "poolBackends": pool_stats.backends,
             "mtp": mtp_json,
-            "cluster": cluster_json
+            "cluster": cluster_json,
+            "routingAccel": {
+                "radixIndexedSlots": state.radix_affinity.index().len(),
+                "pressure": state.local_pressure.load(),
+                "prewarmActiveForeground": state.prewarm_guard.active_foreground_requests(),
+                "prewarmIdle": state.prewarm_guard.is_idle(),
+                "confidenceEscalationEnabled": state.confidence_probe_cfg.enabled,
+                "confidenceEntropyBitsThreshold": state.confidence_probe_cfg.entropy_bits_threshold
+            }
         }),
     )
 }
@@ -3286,6 +3306,12 @@ async fn main() {
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
         embedded_engine,
+        radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
+            radix_affinity::RadixAffinityIndex::new(),
+        ))),
+        local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
+        prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
+        confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
     });
 
     let app = build_router_app(state);

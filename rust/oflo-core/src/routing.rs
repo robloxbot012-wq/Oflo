@@ -289,6 +289,51 @@ impl EscalationTracker {
         self.record_local_failure_at(chat_id, key, Utc::now())
     }
 
+    /// Records an early `< 50 ms` logit-confidence abort from `oflo-engine` so subsequent
+    /// retries of `(chat_id, key)` immediately bypass local inference and route to cloud.
+    pub fn record_low_confidence_escalation(
+        &self,
+        chat_id: &str,
+        key: &str,
+        entropy_bits: f32,
+    ) -> u32 {
+        self.record_low_confidence_escalation_at(chat_id, key, entropy_bits, Utc::now())
+    }
+
+    pub fn record_low_confidence_escalation_at(
+        &self,
+        chat_id: &str,
+        key: &str,
+        _entropy_bits: f32,
+        now: DateTime<Utc>,
+    ) -> u32 {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        with_file_lock(&self.lock_path, || {
+            let mut store = self.load_fresh_under_lock();
+            prune_entries(&mut store, now, self.oscillation_window_secs);
+
+            let composite = make_escalation_composite_key(chat_id, key);
+            let expires = now + Duration::seconds(self.ttl_secs);
+            let min_escalate = u32::from(self.max_local_retries).max(1);
+            let entry = store
+                .entries
+                .entry(composite)
+                .and_modify(|e| {
+                    e.failures = e.failures.saturating_add(1).max(min_escalate);
+                    e.last_failure_utc = now;
+                    e.expires_at_utc = expires;
+                })
+                .or_insert(EscalationEntry {
+                    failures: min_escalate,
+                    last_failure_utc: now,
+                    expires_at_utc: expires,
+                });
+            let count = entry.failures;
+            self.save_unlocked(&store);
+            count
+        })
+    }
+
     pub fn record_local_failure_at(&self, chat_id: &str, key: &str, now: DateTime<Utc>) -> u32 {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         with_file_lock(&self.lock_path, || {
