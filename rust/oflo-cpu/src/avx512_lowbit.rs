@@ -1,13 +1,253 @@
-//! Hand-tuned AMD Zen 5 AVX-512 low-bit `OfloTile128` microkernels (`IQ3_S`, `IQ3_XXS`,
-//! `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`) using single-instruction `__mmask16`
-//! sign-bit flipping (`_mm512_mask_xor_ps`), hardware F16C batch scale conversion, and
-//! bit-exact GGUF v3 codebooks matching `cuda/include/oflo_tile128.cuh` to 0 ULP.
+//! Hand-tuned AMD Zen 5 AVX-512 (`avx512f,avx512bw,avx512vl,avx512vbmi,f16c`) low-bit
+//! `OfloTile128` GEMV (`M=1`) and multi-token batched GEMM (`M=2..8`) microkernels for
+//! `IQ3_S`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, and `IQ1_M`.
+//!
+//! **Zen 5 Microarchitecture Highlights:**
+//! - **Pre-unpacked 64B-aligned L1D-resident LUTs** (`4–16 KiB` per format, well inside Zen 5's
+//!   `48 KiB` L1D cache): eliminates high-latency `vgather` instructions and integer-to-float
+//!   unpack chains while remaining 0-ULP bit-exact vs canonical GGUF v3 codebooks:
+//!   - `IQ3S_GRID_F32` (`8 KiB`), `IQ3XXS_GRID_F32` (`4 KiB`, pre-scaled `* 0.5`),
+//!   - `IQ2XXS_GRID_F32` (`8 KiB`, `* 0.25`), `IQ2XS_GRID_F32` (`16 KiB`, `* 0.25`),
+//!   - `IQ2S_GRID_F16` (`16 KiB`, 0-ULP exact FP16 `* 0.25` + hardware `vcvtph2ps`),
+//!   - `IQ1S_GRID_I8` (`16 KiB`, unpacked `{-1, 0, +1}` for both `IQ1_S` and `IQ1_M`).
+//! - **VBMI `VPERMT2B` (`_mm512_permutex2var_epi8`)** decodes 64 `KSIGNS_IQ2XS` sign-mask bytes
+//!   (= 2 full 256-element rows) in a single instruction for `IQ3_XXS`, `IQ2_XXS`, and `IQ2_XS`
+//!   (with runtime `detect_cpu_features().avx512vbmi` dispatch and non-VBMI fallback).
+//! - **Pre-shifted `u64`-packed index buffers + `VPERMPS` scale LUTs**: computes all 32–64 grid
+//!   offsets for a row in 1–2 ZMM ops, packs 4 `u16` offsets per `u64` (zero `vpextr`, zero
+//!   branches, minimal L1D loads), and decodes sub-block scales via single-cycle `vpermps`.
+//! - **4-row ZMM register blocking (`M=1`) + 2-row `R x M` batched GEMM (`M=2..8`)**: reads and
+//!   dequantizes every low-bit weight superblock ONCE per token batch over a 64B-aligned
+//!   `AlignedXPanel256<M>` activation panel, with algebraic delta factoring for `IQ1_S`/`IQ1_M`
+//!   and software `_mm_prefetch(_MM_HINT_T0)` lookahead.
 
 #[cfg(target_arch = "x86_64")]
 use crate::{QuantFormat, OFLO_TILE_ROWS};
 
 /// Constant ternary offset used by `IQ1_S` and `IQ1_M` (exact match to `kIq1sDelta`).
 pub(crate) const IQ1S_DELTA: f32 = 0.125f32;
+
+// ============================================================================
+// 64B-Aligned Compile-Time Unpacked L1D-Resident LUTs (0-ULP Exact vs GGUF v3)
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+struct Aligned64<T>(T);
+
+/// Exact 0-ULP conversion of `(v as f32) * 0.25` to IEEE-754 binary16 for all `v in 0..=255`.
+/// Since `v <= 255` has at most 8 significant bits and FP16 has 11 bits of precision (10 stored
+/// mantissa + implicit 1), every `v / 4.0` is an exact normal FP16 number (exponent `13..=20`).
+#[cfg(target_arch = "x86_64")]
+const fn u8_quarter_to_f16(v: u8) -> u16 {
+    if v == 0 {
+        return 0;
+    }
+    let m = v as u32;
+    let msb = 31 - m.leading_zeros();
+    let exp = msb + 13;
+    let mant = (m << (10 - msb)) & 0x03FF;
+    ((exp << 10) | mant) as u16
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq3s_grid_f32() -> [[f32; 4]; 512] {
+    let mut out = [[0.0f32; 4]; 512];
+    let mut i = 0usize;
+    while i < 512 {
+        let g = IQ3S_GRID[i];
+        out[i] = [
+            (g & 0xFF) as f32,
+            ((g >> 8) & 0xFF) as f32,
+            ((g >> 16) & 0xFF) as f32,
+            ((g >> 24) & 0xFF) as f32,
+        ];
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq3xxs_grid_f32() -> [[f32; 4]; 256] {
+    let mut out = [[0.0f32; 4]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let g = IQ3XXS_GRID[i];
+        out[i] = [
+            ((g & 0xFF) as f32) * 0.5f32,
+            (((g >> 8) & 0xFF) as f32) * 0.5f32,
+            (((g >> 16) & 0xFF) as f32) * 0.5f32,
+            (((g >> 24) & 0xFF) as f32) * 0.5f32,
+        ];
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq2xxs_grid_f32() -> [[f32; 8]; 256] {
+    let mut out = [[0.0f32; 8]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let g = IQ2XXS_GRID[i];
+        let mut j = 0usize;
+        while j < 8 {
+            out[i][j] = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq2xs_grid_f32() -> [[f32; 8]; 512] {
+    let mut out = [[0.0f32; 8]; 512];
+    let mut i = 0usize;
+    while i < 512 {
+        let g = IQ2XS_GRID[i];
+        let mut j = 0usize;
+        while j < 8 {
+            out[i][j] = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq2s_grid_f16() -> [[u16; 8]; 1024] {
+    let mut out = [[0u16; 8]; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        let g = IQ2S_GRID[i];
+        let mut j = 0usize;
+        while j < 8 {
+            out[i][j] = u8_quarter_to_f16(((g >> (j * 8)) & 0xFF) as u8);
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_iq1s_grid_i8() -> [[i8; 8]; 2048] {
+    let mut out = [[0i8; 8]; 2048];
+    let mut i = 0usize;
+    while i < 2048 {
+        let g = IQ1S_GRID_GPU[i];
+        out[i] = [
+            ((g & 0x0F) as i8) - 1,
+            (((g >> 8) & 0x0F) as i8) - 1,
+            (((g >> 16) & 0x0F) as i8) - 1,
+            (((g >> 24) & 0x0F) as i8) - 1,
+            (((g >> 4) & 0x0F) as i8) - 1,
+            (((g >> 12) & 0x0F) as i8) - 1,
+            (((g >> 20) & 0x0F) as i8) - 1,
+            (((g >> 28) & 0x0F) as i8) - 1,
+        ];
+        i += 1;
+    }
+    out
+}
+
+/// 8 KiB pre-unpacked FP32 LUT for `IQ3_S` (`512 x 4 x f32`).
+#[cfg(target_arch = "x86_64")]
+static IQ3S_GRID_F32: Aligned64<[[f32; 4]; 512]> = Aligned64(build_iq3s_grid_f32());
+
+/// 4 KiB pre-unpacked `* 0.5` FP32 LUT for `IQ3_XXS` (`256 x 4 x f32`).
+#[cfg(target_arch = "x86_64")]
+static IQ3XXS_GRID_F32: Aligned64<[[f32; 4]; 256]> = Aligned64(build_iq3xxs_grid_f32());
+
+/// 8 KiB pre-unpacked `* 0.25` FP32 LUT for `IQ2_XXS` (`256 x 8 x f32`).
+#[cfg(target_arch = "x86_64")]
+static IQ2XXS_GRID_F32: Aligned64<[[f32; 8]; 256]> = Aligned64(build_iq2xxs_grid_f32());
+
+/// 16 KiB pre-unpacked `* 0.25` FP32 LUT for `IQ2_XS` (`512 x 8 x f32`).
+#[cfg(target_arch = "x86_64")]
+static IQ2XS_GRID_F32: Aligned64<[[f32; 8]; 512]> = Aligned64(build_iq2xs_grid_f32());
+
+/// 16 KiB pre-unpacked `* 0.25` 0-ULP FP16 LUT for `IQ2_S` (`1024 x 8 x f16`).
+#[cfg(target_arch = "x86_64")]
+static IQ2S_GRID_F16: Aligned64<[[u16; 8]; 1024]> = Aligned64(build_iq2s_grid_f16());
+
+/// 16 KiB pre-unpacked `{-1, 0, +1}` `i8` LUT shared by `IQ1_S` and `IQ1_M` (`2048 x 8 x i8`).
+#[cfg(target_arch = "x86_64")]
+static IQ1S_GRID_I8: Aligned64<[[i8; 8]; 2048]> = Aligned64(build_iq1s_grid_i8());
+
+/// 64B-aligned copy of `KSIGNS_IQ2XS` (`2 x 64B` ZMM registers for 1-instruction `VPERMT2B`).
+#[cfg(target_arch = "x86_64")]
+static KSIGNS_ALIGNED: Aligned64<[u8; 128]> = Aligned64(KSIGNS_IQ2XS);
+
+/// `VPERMPS` scale table for `IQ3_S`: `1 + 2 * sc_nib` (`sc_nib in 0..16`).
+#[cfg(target_arch = "x86_64")]
+static IQ3S_SCALE_LUT: Aligned64<[f32; 16]> = Aligned64([
+    1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0, 25.0, 27.0, 29.0, 31.0,
+]);
+
+/// `VPERMPS` scale table for `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`: `0.5 + nib`.
+#[cfg(target_arch = "x86_64")]
+static IQ2_SCALE_LUT: Aligned64<[f32; 16]> = Aligned64([
+    0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5,
+]);
+
+/// `VPERMPS` scale table for `IQ1_S` / `IQ1_M`: `2 * ls + 1` (`ls in 0..8`, repeated).
+#[cfg(target_arch = "x86_64")]
+static IQ1_SCALE_LUT: Aligned64<[f32; 16]> = Aligned64([
+    1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0,
+]);
+
+/// `VPERMT2D` indices to extract even `u32` lanes (`aux0`) across two `IQ2_XXS` rows.
+#[cfg(target_arch = "x86_64")]
+static IQ2XXS_EVEN_IDX: Aligned64<[i32; 16]> =
+    Aligned64([0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]);
+
+/// `VPERMT2D` indices to extract odd `u32` lanes (`aux1`) across two `IQ2_XXS` rows.
+#[cfg(target_arch = "x86_64")]
+static IQ2XXS_ODD_IDX: Aligned64<[i32; 16]> =
+    Aligned64([1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]);
+
+/// `VPERMW` indices duplicating 8 `u16` values 4x each across 32 `u16` lanes.
+#[cfg(target_arch = "x86_64")]
+static DUP4_U16_LUT: Aligned64<[i16; 32]> = Aligned64([
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+]);
+
+/// `VPSRLVW` bit-shift counts for `IQ2_S` 2-bit `qh` extraction.
+#[cfg(target_arch = "x86_64")]
+static IQ2S_SHIFT_U16: Aligned64<[i16; 32]> = Aligned64([
+    0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
+]);
+
+/// `VPSRLVW` bit-shift counts for `IQ1_S` 3-bit `qh` extraction.
+#[cfg(target_arch = "x86_64")]
+static IQ1S_SHIFT_U16: Aligned64<[i16; 32]> = Aligned64([
+    0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9,
+]);
+
+/// `VPERMD` indices duplicating 4 `u32` scale words 4x each across 16 lanes for `IQ1_M`.
+#[cfg(target_arch = "x86_64")]
+static IQ1M_SC_DUP_IDX: Aligned64<[i32; 16]> =
+    Aligned64([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+
+/// `VPSRLVD` bit-shift counts extracting 4 x 3-bit scales from each `IQ1_M` `u16` word.
+#[cfg(target_arch = "x86_64")]
+static IQ1M_SC_SHIFT: Aligned64<[i32; 16]> =
+    Aligned64([0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9]);
+
+/// 64B-aligned L1D-resident activation panel for a 256-column tile across `M <= 8` tokens.
+/// Layout `data[k16][t]` eliminates 4K-aliasing on power-of-2 `cols` and collapses `M` pointers.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+struct AlignedXPanel256<const M: usize> {
+    data: [[[f32; 16]; M]; 16],
+}
+
+// ============================================================================
+// Pure `avx512f/bw/vl/f16c` Low-Level Helpers (Zero `avx512dq` Dependencies!)
+// ============================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -21,33 +261,60 @@ unsafe fn read_u32_ptr(p: *const u8) -> u32 {
     u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
 }
 
-/// Dispatches Zen 5 AVX-512 GEMV over one 32-row low-bit `OfloTile128` strip (`IQ3*`/`IQ2*`/`IQ1*`).
-///
-/// # Safety
-/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via [`crate::detect_cpu_features`].
+/// Pure `avx512f` high-256-bit FP32 extraction (`vextractf64x4`, avoids `avx512dq` `vextractf32x8`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
-pub unsafe fn gemv_tile128_lowbit_avx512(
-    tile_strip: &[u8],
-    x: &[f32],
-    y_out: &mut [f32],
-    cols: usize,
-    quant: QuantFormat,
-) {
-    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
-    let y = &mut y_out[..valid_rows];
-    match quant {
-        QuantFormat::IQ3S => gemv_iq3s_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ3XXS => gemv_iq3xxs_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ2XXS => gemv_iq2xxs_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ2XS => gemv_iq2xs_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ2S => gemv_iq2s_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ1S => gemv_iq1s_tile128_avx512(tile_strip, x, y, cols),
-        QuantFormat::IQ1M => gemv_iq1m_tile128_avx512(tile_strip, x, y, cols),
-        _ => unreachable!("non-lowbit quant {quant:?} passed to avx512_lowbit"),
-    }
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn extract_hi256_ps(v: std::arch::x86_64::__m512) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1))
 }
 
+/// Pure `avx512f` concatenation of two `__m256` -> `__m512` (`vinsertf64x4`, avoids `avx512dq`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn concat_f32x8(
+    lo: std::arch::x86_64::__m256,
+    hi: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    _mm512_castpd_ps(_mm512_insertf64x4(
+        _mm512_castps_pd(_mm512_castps256_ps512(lo)),
+        _mm256_castps_pd(hi),
+        1,
+    ))
+}
+
+/// Pure `avx512f` concatenation of four `__m128` -> `__m512`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn concat_f32x4x4(
+    a: std::arch::x86_64::__m128,
+    b: std::arch::x86_64::__m128,
+    c: std::arch::x86_64::__m128,
+    d: std::arch::x86_64::__m128,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_insertf128_ps(_mm256_castps128_ps256(a), b, 1);
+    let hi = _mm256_insertf128_ps(_mm256_castps128_ps256(c), d, 1);
+    concat_f32x8(lo, hi)
+}
+
+/// Pure `avx512f` concatenation of two `__m256i` -> `__m512i` (`vinserti64x4`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn concat_i64x4(
+    lo: std::arch::x86_64::__m256i,
+    hi: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+}
+
+/// Hardware F16C batch conversion of 32 `u16` FP16 scales into `[f32; 32]` in 2 ZMM ops.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,f16c")]
 #[inline]
@@ -65,53 +332,985 @@ unsafe fn load_f16x32_lowbit(ptr: *const u16) -> [f32; 32] {
     out
 }
 
-/// Core 16-element helper: pure `avx512f` 1-cycle `vpxord` masked sign flip + FMA.
+/// Branchless horizontal sum of one 256-bit FP32 YMM register -> `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum1_ymm_ps(y: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let x = _mm_add_ps(_mm256_castps256_ps128(y), _mm256_extractf128_ps(y, 1));
+    let s1 = _mm_add_ps(x, _mm_movehdup_ps(x));
+    let s2 = _mm_add_ss(s1, _mm_movehl_ps(s1, s1));
+    _mm_cvtss_f32(s2)
+}
+
+/// Branchless pure-`avx512f` horizontal sum of one 512-bit FP32 ZMM register -> `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum1_zmm_ps(v: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
+    let y = _mm256_add_ps(_mm512_castps512_ps256(v), extract_hi256_ps(v));
+    hsum1_ymm_ps(y)
+}
+
+/// Branchless 4-way horizontal sum of four 256-bit FP32 YMM registers -> `__m128`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum4_ymm_ps(
+    y0: std::arch::x86_64::__m256,
+    y1: std::arch::x86_64::__m256,
+    y2: std::arch::x86_64::__m256,
+    y3: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let x0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps(y0, 1));
+    let x1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps(y1, 1));
+    let x2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1));
+    let x3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps(y3, 1));
+    let t0 = _mm_unpacklo_ps(x0, x1);
+    let t1 = _mm_unpacklo_ps(x2, x3);
+    let t2 = _mm_unpackhi_ps(x0, x1);
+    let t3 = _mm_unpackhi_ps(x2, x3);
+    let s0 = _mm_add_ps(t0, t2);
+    let s1 = _mm_add_ps(t1, t3);
+    _mm_add_ps(_mm_movelh_ps(s0, s1), _mm_movehl_ps(s1, s0))
+}
+
+/// Branchless pure-`avx512f` 4-way horizontal sum of four ZMM registers -> `__m128`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum4_zmm_ps(
+    a0: std::arch::x86_64::__m512,
+    a1: std::arch::x86_64::__m512,
+    a2: std::arch::x86_64::__m512,
+    a3: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let y0 = _mm256_add_ps(_mm512_castps512_ps256(a0), extract_hi256_ps(a0));
+    let y1 = _mm256_add_ps(_mm512_castps512_ps256(a1), extract_hi256_ps(a1));
+    let y2 = _mm256_add_ps(_mm512_castps512_ps256(a2), extract_hi256_ps(a2));
+    let y3 = _mm256_add_ps(_mm512_castps512_ps256(a3), extract_hi256_ps(a3));
+    hsum4_ymm_ps(y0, y1, y2, y3)
+}
+
+/// Reduces four ZMM accumulators and adds `[sum0, sum1, sum2, sum3]` into `y_ptr[0..4]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum4_add_to_y(
+    a0: std::arch::x86_64::__m512,
+    a1: std::arch::x86_64::__m512,
+    a2: std::arch::x86_64::__m512,
+    a3: std::arch::x86_64::__m512,
+    y_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let s = hsum4_zmm_ps(a0, a1, a2, a3);
+    _mm_storeu_ps(y_ptr, _mm_add_ps(_mm_loadu_ps(y_ptr), s));
+}
+
+/// Reduces `M` ZMM accumulators (`M <= 8`) for one row and adds into `y_acc[t][row]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn reduce_and_accum_m<const M: usize>(
+    acc: &[std::arch::x86_64::__m512; M],
+    y_acc: &mut [[f32; 32]; M],
+    row: usize,
+) {
+    use std::arch::x86_64::*;
+    if M >= 4 {
+        let mut s0 = [0.0f32; 4];
+        _mm_storeu_ps(s0.as_mut_ptr(), hsum4_zmm_ps(acc[0], acc[1], acc[2], acc[3]));
+        y_acc[0][row] += s0[0];
+        y_acc[1][row] += s0[1];
+        y_acc[2][row] += s0[2];
+        y_acc[3][row] += s0[3];
+        if M == 8 {
+            let mut s1 = [0.0f32; 4];
+            _mm_storeu_ps(s1.as_mut_ptr(), hsum4_zmm_ps(acc[4], acc[5], acc[6], acc[7]));
+            y_acc[4][row] += s1[0];
+            y_acc[5][row] += s1[1];
+            y_acc[6][row] += s1[2];
+            y_acc[7][row] += s1[3];
+        } else {
+            let mut t = 4;
+            while t < M {
+                y_acc[t][row] += hsum1_zmm_ps(acc[t]);
+                t += 1;
+            }
+        }
+    } else {
+        let mut t = 0;
+        while t < M {
+            y_acc[t][row] += hsum1_zmm_ps(acc[t]);
+            t += 1;
+        }
+    }
+}
+
+/// Applies 1-cycle masked FP32 sign flip (`vpxord`) using a 16-bit `__mmask16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn apply_sign_mask16(
+    mag: std::arch::x86_64::__m512,
+    sign_mask: u16,
+    sign_bit_i32: std::arch::x86_64::__m512i,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let bits = _mm512_castps_si512(mag);
+    _mm512_castsi512_ps(_mm512_mask_xor_epi32(bits, sign_mask, bits, sign_bit_i32))
+}
+
+/// Loads 16 `f32` magnitudes from a 4-float-entry LUT (`IQ3_S` / `IQ3_XXS`) using 4 pre-shifted
+/// `u16` byte-offsets (`idx << 4`) packed inside one `u64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn load_f32x4x4_packed64(lut_base: *const u8, packed: u64) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let a = _mm_load_ps(lut_base.add((packed & 0xFFFF) as usize) as *const f32);
+    let b = _mm_load_ps(lut_base.add(((packed >> 16) & 0xFFFF) as usize) as *const f32);
+    let c = _mm_load_ps(lut_base.add(((packed >> 32) & 0xFFFF) as usize) as *const f32);
+    let d = _mm_load_ps(lut_base.add((packed >> 48) as usize) as *const f32);
+    concat_f32x4x4(a, b, c, d)
+}
+
+/// Loads 16 `f32` magnitudes from an 8-float-entry LUT (`IQ2_XXS` / `IQ2_XS`) using two
+/// pre-shifted `u16` byte-offsets (`idx << 5`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn load_f32x8x2_off(
+    lut_base: *const u8,
+    off0: usize,
+    off1: usize,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_load_ps(lut_base.add(off0) as *const f32);
+    let hi = _mm256_load_ps(lut_base.add(off1) as *const f32);
+    concat_f32x8(lo, hi)
+}
+
+/// Loads 16 `f32` magnitudes from the 16 KiB `IQ2S_GRID_F16` LUT (`1024 x 8 x f16`) using two
+/// pre-shifted `u16` byte-offsets (`idx << 4`) and hardware `vcvtph2ps`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+#[inline]
+unsafe fn load_iq2s_f16x8x2_off(
+    lut_base: *const u8,
+    off0: usize,
+    off1: usize,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let lo = _mm_load_si128(lut_base.add(off0) as *const __m128i);
+    let hi = _mm_load_si128(lut_base.add(off1) as *const __m128i);
+    let h16 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    _mm512_cvtph_ps(h16)
+}
+
+/// Loads 16 ternary `{-1.0, 0.0, +1.0}` FP32 weights from `IQ1S_GRID_I8` (`2048 x 8 x i8`)
+/// using two `0..2047` indices (hardware `*8` SIB scaling).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn load_iq1_i8x8x2(
+    lut_u64: *const u64,
+    idx0: usize,
+    idx1: usize,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let w0 = *lut_u64.add(idx0) as i64;
+    let w1 = *lut_u64.add(idx1) as i64;
+    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_set_epi64x(w1, w0)))
+}
+
+/// Unpacks 16 `aux32` words (two 256-element rows) into 64 7-bit `KSIGNS_IQ2XS` indices in one ZMM.
+/// Bit layout per `aux32`: `[6:0] -> byte 0`, `[13:7] -> byte 1`, `[20:14] -> byte 2`, `[27:21] -> byte 3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn unpack_aux32x16_to_ksign_idx(
+    aux16: std::arch::x86_64::__m512i,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let p0 = _mm512_and_si512(aux16, _mm512_set1_epi32(0x0000_007F));
+    let p1 = _mm512_and_si512(_mm512_slli_epi32(aux16, 1), _mm512_set1_epi32(0x0000_7F00));
+    let p2 = _mm512_and_si512(_mm512_slli_epi32(aux16, 2), _mm512_set1_epi32(0x007F_0000));
+    let p3 = _mm512_and_si512(_mm512_slli_epi32(aux16, 3), _mm512_set1_epi32(0x7F00_0000));
+    let p012 = _mm512_ternarylogic_epi32(p0, p1, p2, 0xFE);
+    _mm512_or_si512(p012, p3)
+}
+
+/// Single-instruction VBMI (`vpermt2b`) lookup of 64 `KSIGNS_IQ2XS` sign-mask bytes -> 32 `u16` masks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline]
+unsafe fn ksigns_lookup64_vbmi(
+    idx64: std::arch::x86_64::__m512i,
+    ks_lo: std::arch::x86_64::__m512i,
+    ks_hi: std::arch::x86_64::__m512i,
+) -> [u16; 32] {
+    use std::arch::x86_64::*;
+    let masks = _mm512_permutex2var_epi8(ks_lo, idx64, ks_hi);
+    let mut out = [0u16; 32];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, masks);
+    out
+}
+
+/// Non-VBMI fallback lookup of 64 `KSIGNS_IQ2XS` sign-mask bytes -> 32 `u16` masks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn ksigns_lookup64_scalar(idx64: std::arch::x86_64::__m512i) -> [u16; 32] {
+    use std::arch::x86_64::*;
+    let mut idx = [0u8; 64];
+    _mm512_storeu_si512(idx.as_mut_ptr() as *mut __m512i, idx64);
+    let ks = KSIGNS_ALIGNED.0.as_ptr();
+    let mut out = [0u16; 32];
+    for i in 0..32 {
+        let s0 = *ks.add((idx[i * 2] & 0x7F) as usize) as u16;
+        let s1 = *ks.add((idx[i * 2 + 1] & 0x7F) as usize) as u16;
+        out[i] = s0 | (s1 << 8);
+    }
+    out
+}
+
+/// Packs 256 activations for `M` tokens into `AlignedXPanel256<M>`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn pack_x256<const M: usize>(
+    x_ptrs: &[*const f32; M],
+    k_off: usize,
+    panel: &mut AlignedXPanel256<M>,
+) {
+    use std::arch::x86_64::*;
+    for (t, &xp_base) in x_ptrs.iter().enumerate() {
+        let xp = xp_base.add(k_off);
+        for k16 in 0..16usize {
+            let v = _mm512_loadu_ps(xp.add(k16 * 16));
+            _mm512_store_ps(panel.data[k16][t].as_mut_ptr(), v);
+        }
+    }
+}
+
+/// Computes `IQ1S_DELTA * sum(x[sub*32 .. sub*32+32])` for all 8 sub-blocks (`M=1`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn compute_x_sum32_delta(x_ptr: *const f32) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let s0 = _mm512_add_ps(_mm512_loadu_ps(x_ptr), _mm512_loadu_ps(x_ptr.add(16)));
+    let s1 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(32)), _mm512_loadu_ps(x_ptr.add(48)));
+    let s2 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(64)), _mm512_loadu_ps(x_ptr.add(80)));
+    let s3 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(96)), _mm512_loadu_ps(x_ptr.add(112)));
+    let s4 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(128)), _mm512_loadu_ps(x_ptr.add(144)));
+    let s5 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(160)), _mm512_loadu_ps(x_ptr.add(176)));
+    let s6 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(192)), _mm512_loadu_ps(x_ptr.add(208)));
+    let s7 = _mm512_add_ps(_mm512_loadu_ps(x_ptr.add(224)), _mm512_loadu_ps(x_ptr.add(240)));
+    let lo = hsum4_zmm_ps(s0, s1, s2, s3);
+    let hi = hsum4_zmm_ps(s4, s5, s6, s7);
+    let v = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+    _mm256_mul_ps(v, _mm256_set1_ps(IQ1S_DELTA))
+}
+
+/// Fuses `pack_x256` with `compute_x_sum32_delta` across `M` tokens (`IQ1_S` batched).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn pack_x256_and_sum32_delta<const M: usize>(
+    x_ptrs: &[*const f32; M],
+    k_off: usize,
+    panel: &mut AlignedXPanel256<M>,
+) -> [std::arch::x86_64::__m256; M] {
+    use std::arch::x86_64::*;
+    let delta_v = _mm256_set1_ps(IQ1S_DELTA);
+    let mut out = [_mm256_setzero_ps(); M];
+    for t in 0..M {
+        let xp = x_ptrs[t].add(k_off);
+        let mut s = [_mm512_setzero_ps(); 8];
+        for (sub, slot) in s.iter_mut().enumerate() {
+            let v0 = _mm512_loadu_ps(xp.add(sub * 32));
+            let v1 = _mm512_loadu_ps(xp.add(sub * 32 + 16));
+            _mm512_store_ps(panel.data[sub * 2][t].as_mut_ptr(), v0);
+            _mm512_store_ps(panel.data[sub * 2 + 1][t].as_mut_ptr(), v1);
+            *slot = _mm512_add_ps(v0, v1);
+        }
+        let lo = hsum4_zmm_ps(s[0], s[1], s[2], s[3]);
+        let hi = hsum4_zmm_ps(s[4], s[5], s[6], s[7]);
+        let full = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+        out[t] = _mm256_mul_ps(full, delta_v);
+    }
+    out
+}
+
+/// Computes split `(xd_even, xd_odd)` where `xd_even[k] = 0.125 * sum(x[k*16..k*16+8])` and
+/// `xd_odd[k] = 0.125 * sum(x[k*16+8..k*16+16])` for `k in 0..16` (`IQ1_M` `M=1`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn compute_x_sum8_delta_split(
+    x_ptr: *const f32,
+) -> (std::arch::x86_64::__m512, std::arch::x86_64::__m512) {
+    use std::arch::x86_64::*;
+    let delta_v = _mm512_set1_ps(IQ1S_DELTA);
+    let mut eq = [_mm_setzero_ps(); 4];
+    let mut oq = [_mm_setzero_ps(); 4];
+    for blk in 0..4usize {
+        let base = blk * 64;
+        eq[blk] = hsum4_ymm_ps(
+            _mm256_loadu_ps(x_ptr.add(base)),
+            _mm256_loadu_ps(x_ptr.add(base + 16)),
+            _mm256_loadu_ps(x_ptr.add(base + 32)),
+            _mm256_loadu_ps(x_ptr.add(base + 48)),
+        );
+        oq[blk] = hsum4_ymm_ps(
+            _mm256_loadu_ps(x_ptr.add(base + 8)),
+            _mm256_loadu_ps(x_ptr.add(base + 24)),
+            _mm256_loadu_ps(x_ptr.add(base + 40)),
+            _mm256_loadu_ps(x_ptr.add(base + 56)),
+        );
+    }
+    let xd_even = _mm512_mul_ps(concat_f32x4x4(eq[0], eq[1], eq[2], eq[3]), delta_v);
+    let xd_odd = _mm512_mul_ps(concat_f32x4x4(oq[0], oq[1], oq[2], oq[3]), delta_v);
+    (xd_even, xd_odd)
+}
+
+/// Fuses `pack_x256` with `compute_x_sum8_delta_split` across `M` tokens (`IQ1_M` batched).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn pack_x256_and_sum8_delta<const M: usize>(
+    x_ptrs: &[*const f32; M],
+    k_off: usize,
+    panel: &mut AlignedXPanel256<M>,
+) -> ([std::arch::x86_64::__m512; M], [std::arch::x86_64::__m512; M]) {
+    use std::arch::x86_64::*;
+    let delta_v = _mm512_set1_ps(IQ1S_DELTA);
+    let mut evens = [_mm512_setzero_ps(); M];
+    let mut odds = [_mm512_setzero_ps(); M];
+    for t in 0..M {
+        let xp = x_ptrs[t].add(k_off);
+        let mut eq = [_mm_setzero_ps(); 4];
+        let mut oq = [_mm_setzero_ps(); 4];
+        for blk in 0..4usize {
+            let k0 = blk * 4;
+            let v0 = _mm512_loadu_ps(xp.add(k0 * 16));
+            let v1 = _mm512_loadu_ps(xp.add((k0 + 1) * 16));
+            let v2 = _mm512_loadu_ps(xp.add((k0 + 2) * 16));
+            let v3 = _mm512_loadu_ps(xp.add((k0 + 3) * 16));
+            _mm512_store_ps(panel.data[k0][t].as_mut_ptr(), v0);
+            _mm512_store_ps(panel.data[k0 + 1][t].as_mut_ptr(), v1);
+            _mm512_store_ps(panel.data[k0 + 2][t].as_mut_ptr(), v2);
+            _mm512_store_ps(panel.data[k0 + 3][t].as_mut_ptr(), v3);
+            eq[blk] = hsum4_ymm_ps(
+                _mm512_castps512_ps256(v0),
+                _mm512_castps512_ps256(v1),
+                _mm512_castps512_ps256(v2),
+                _mm512_castps512_ps256(v3),
+            );
+            oq[blk] = hsum4_ymm_ps(
+                extract_hi256_ps(v0),
+                extract_hi256_ps(v1),
+                extract_hi256_ps(v2),
+                extract_hi256_ps(v3),
+            );
+        }
+        evens[t] = _mm512_mul_ps(concat_f32x4x4(eq[0], eq[1], eq[2], eq[3]), delta_v);
+        odds[t] = _mm512_mul_ps(concat_f32x4x4(oq[0], oq[1], oq[2], oq[3]), delta_v);
+    }
+    (evens, odds)
+}
+
+/// Unpacks 8 scale bytes (`16 x 4-bit` nibbles) into 16 scaled FP32 values via 1-cycle `vpermps`
+/// for `IQ2_XS` and `IQ2_S`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-unsafe fn fma_u8x16_masked_sign(
-    bytes16: std::arch::x86_64::__m128i,
-    sign_mask: u16,
-    sign_bit_i32: std::arch::x86_64::__m512i,
-    xv: std::arch::x86_64::__m512,
-    acc: std::arch::x86_64::__m512,
-) -> std::arch::x86_64::__m512 {
+unsafe fn unpack_iq2_16scales(
+    sc_row: *const u8,
+    d: f32,
+    scale_lut: std::arch::x86_64::__m512,
+) -> [f32; 16] {
     use std::arch::x86_64::*;
-    let mag_f32 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(bytes16));
-    let mag_bits = _mm512_castps_si512(mag_f32);
-    let signed_w = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
-        mag_bits,
-        sign_mask,
-        mag_bits,
-        sign_bit_i32,
-    ));
-    _mm512_fmadd_ps(signed_w, xv, acc)
+    let raw = _mm_loadl_epi64(sc_row as *const __m128i);
+    let mask_f = _mm_set1_epi8(0x0F);
+    let lo = _mm_and_si128(raw, mask_f);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_f);
+    let nib16 = _mm_unpacklo_epi8(lo, hi);
+    let sv = _mm512_mul_ps(
+        _mm512_set1_ps(d),
+        _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nib16), scale_lut),
+    );
+    let mut out = [0.0f32; 16];
+    _mm512_storeu_ps(out.as_mut_ptr(), sv);
+    out
 }
+
+/// Unpacks 4 rows of `IQ3_S` scales (16 contiguous bytes -> 32 nibbles) via 1 `vmovdqu` + 2 `vpermps`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn unpack_iq3s_4row_scales(
+    sc_quad: *const u8,
+    d: &[f32; 32],
+    lr: usize,
+    scale_lut: std::arch::x86_64::__m512,
+) -> ([f32; 16], [f32; 16]) {
+    use std::arch::x86_64::*;
+    let raw = _mm_loadu_si128(sc_quad as *const __m128i);
+    let mask_f = _mm_set1_epi8(0x0F);
+    let lo = _mm_and_si128(raw, mask_f);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_f);
+    let nib01 = _mm_unpacklo_epi8(lo, hi);
+    let nib23 = _mm_unpackhi_epi8(lo, hi);
+    let dv01 = concat_f32x8(
+        _mm256_set1_ps(*d.get_unchecked(lr)),
+        _mm256_set1_ps(*d.get_unchecked(lr + 1)),
+    );
+    let dv23 = concat_f32x8(
+        _mm256_set1_ps(*d.get_unchecked(lr + 2)),
+        _mm256_set1_ps(*d.get_unchecked(lr + 3)),
+    );
+    let sv01 = _mm512_mul_ps(
+        dv01,
+        _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nib01), scale_lut),
+    );
+    let sv23 = _mm512_mul_ps(
+        dv23,
+        _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nib23), scale_lut),
+    );
+    let mut s01 = [0.0f32; 16];
+    let mut s23 = [0.0f32; 16];
+    _mm512_storeu_ps(s01.as_mut_ptr(), sv01);
+    _mm512_storeu_ps(s23.as_mut_ptr(), sv23);
+    (s01, s23)
+}
+
+/// Unpacks 2 rows of `IQ3_S` scales (8 bytes -> 16 nibbles = 8 scales/row) via one `vpermps`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn unpack_iq3s_2row_scales(
+    sc_pair: *const u8,
+    d0: f32,
+    d1: f32,
+    scale_lut: std::arch::x86_64::__m512,
+) -> ([f32; 8], [f32; 8]) {
+    use std::arch::x86_64::*;
+    let raw = _mm_loadl_epi64(sc_pair as *const __m128i);
+    let mask_f = _mm_set1_epi8(0x0F);
+    let lo = _mm_and_si128(raw, mask_f);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_f);
+    let nib16 = _mm_unpacklo_epi8(lo, hi);
+    let dv = concat_f32x8(_mm256_set1_ps(d0), _mm256_set1_ps(d1));
+    let sv = _mm512_mul_ps(
+        dv,
+        _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nib16), scale_lut),
+    );
+    let mut s0 = [0.0f32; 8];
+    let mut s1 = [0.0f32; 8];
+    _mm256_storeu_ps(s0.as_mut_ptr(), _mm512_castps512_ps256(sv));
+    _mm256_storeu_ps(s1.as_mut_ptr(), extract_hi256_ps(sv));
+    (s0, s1)
+}
+
+/// Unpacks 1 row of `IQ3_S` scales (4 bytes -> 8 nibbles) via `vpermps`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn unpack_iq3s_1row_scales(
+    sc_row: *const u8,
+    d: f32,
+    scale_lut: std::arch::x86_64::__m512,
+) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let raw = _mm_cvtsi32_si128(read_u32_ptr(sc_row) as i32);
+    let mask_f = _mm_set1_epi8(0x0F);
+    let lo = _mm_and_si128(raw, mask_f);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_f);
+    let nib8 = _mm_unpacklo_epi8(lo, hi);
+    let sv = _mm512_mul_ps(
+        _mm512_set1_ps(d),
+        _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nib8), scale_lut),
+    );
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), _mm512_castps512_ps256(sv));
+    out
+}
+
+/// Precomputes all 64 shifted `IQ3_S` LUT byte-offsets (`(q | (h << 8)) << 4`) packed into `[u64; 16]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn precompute_iq3s_offs(qs_row: *const u8, qh_row: *const u8) -> [u64; 16] {
+    use std::arch::x86_64::*;
+    let v4096 = _mm512_set1_epi16(4096);
+    let qh_lo = read_u32_ptr(qh_row);
+    let qh_hi = read_u32_ptr(qh_row.add(4));
+    let q_lo = _mm512_slli_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row as *const __m256i)),
+        4,
+    );
+    let q_hi = _mm512_slli_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row.add(32) as *const __m256i)),
+        4,
+    );
+    let o_lo = _mm512_mask_add_epi16(q_lo, qh_lo, q_lo, v4096);
+    let o_hi = _mm512_mask_add_epi16(q_hi, qh_hi, q_hi, v4096);
+    let mut out = [0u64; 16];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, o_lo);
+    _mm512_storeu_si512(out.as_mut_ptr().add(8) as *mut __m512i, o_hi);
+    out
+}
+
+/// Precomputes all 64 shifted `IQ3_XXS` LUT byte-offsets (`q << 4`) packed into `[u64; 16]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn precompute_iq3xxs_offs(qs_row: *const u8) -> [u64; 16] {
+    use std::arch::x86_64::*;
+    let o_lo = _mm512_slli_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row as *const __m256i)),
+        4,
+    );
+    let o_hi = _mm512_slli_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row.add(32) as *const __m256i)),
+        4,
+    );
+    let mut out = [0u64; 16];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, o_lo);
+    _mm512_storeu_si512(out.as_mut_ptr().add(8) as *mut __m512i, o_hi);
+    out
+}
+
+/// Precomputes all 32 shifted `IQ2_S` LUT byte-offsets (`(q | (h2 << 8)) << 4`) into `[u64; 8]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn precompute_iq2s_offs(
+    qs_row: *const u8,
+    qh_row: *const u8,
+    dup4: std::arch::x86_64::__m512i,
+    shifts: std::arch::x86_64::__m512i,
+) -> [u64; 8] {
+    use std::arch::x86_64::*;
+    let qh8 = _mm512_cvtepu8_epi16(_mm256_castsi128_si256(_mm_loadl_epi64(
+        qh_row as *const __m128i,
+    )));
+    let h_dup = _mm512_permutexvar_epi16(dup4, qh8);
+    let h_hi = _mm512_slli_epi16(
+        _mm512_and_si512(_mm512_srlv_epi16(h_dup, shifts), _mm512_set1_epi16(3)),
+        12,
+    );
+    let q_lo = _mm512_slli_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row as *const __m256i)),
+        4,
+    );
+    let mut out = [0u64; 8];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, _mm512_or_si512(q_lo, h_hi));
+    out
+}
+
+/// Precomputes all 32 `IQ1_S` LUT indices (`0..2047`) packed into `[u64; 8]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn precompute_iq1s_idxs(
+    qs_row: *const u8,
+    qh8: std::arch::x86_64::__m128i,
+    dup4: std::arch::x86_64::__m512i,
+    shifts: std::arch::x86_64::__m512i,
+) -> [u64; 8] {
+    use std::arch::x86_64::*;
+    let h_dup = _mm512_permutexvar_epi16(dup4, _mm512_castsi128_si512(qh8));
+    let h_hi = _mm512_slli_epi16(
+        _mm512_and_si512(_mm512_srlv_epi16(h_dup, shifts), _mm512_set1_epi16(7)),
+        8,
+    );
+    let q_lo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row as *const __m256i));
+    let mut out = [0u64; 8];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, _mm512_or_si512(q_lo, h_hi));
+    out
+}
+
+/// Precomputes all 32 `IQ1_M` LUT indices (`0..2047`) packed into `[u64; 8]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn precompute_iq1m_idxs(qs_row: *const u8, qh16: std::arch::x86_64::__m128i) -> [u64; 8] {
+    use std::arch::x86_64::*;
+    let mask7 = _mm_set1_epi8(0x07);
+    let lo_n = _mm_and_si128(qh16, mask7);
+    let hi_n = _mm_and_si128(_mm_srli_epi16(qh16, 4), mask7);
+    let h_lo = _mm_unpacklo_epi8(lo_n, hi_n);
+    let h_hi = _mm_unpackhi_epi8(lo_n, hi_n);
+    let h32 = _mm256_inserti128_si256(_mm256_castsi128_si256(h_lo), h_hi, 1);
+    let h_u16 = _mm512_slli_epi16(_mm512_cvtepu8_epi16(h32), 8);
+    let q_u16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(qs_row as *const __m256i));
+    let mut out = [0u64; 8];
+    _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, _mm512_or_si512(q_u16, h_u16));
+    out
+}
+
+/// Unpacks 1 row of `IQ1_M` scales (4 `u16` words -> 16 `f32` scales) as one `__m512` + `[f32; 16]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn unpack_iq1m_16scales(
+    sc_row: *const u8,
+    d: f32,
+    dup_idx: std::arch::x86_64::__m512i,
+    shift_v: std::arch::x86_64::__m512i,
+    scale_lut: std::arch::x86_64::__m512,
+) -> (std::arch::x86_64::__m512, [f32; 16]) {
+    use std::arch::x86_64::*;
+    let sc4 = _mm_cvtepu16_epi32(_mm_loadl_epi64(sc_row as *const __m128i));
+    let sc16 = _mm512_permutexvar_epi32(dup_idx, _mm512_castsi128_si512(sc4));
+    let ls = _mm512_and_si512(_mm512_srlv_epi32(sc16, shift_v), _mm512_set1_epi32(7));
+    let dl_v = _mm512_mul_ps(_mm512_set1_ps(d), _mm512_permutexvar_ps(ls, scale_lut));
+    let mut arr = [0.0f32; 16];
+    _mm512_storeu_ps(arr.as_mut_ptr(), dl_v);
+    (dl_v, arr)
+}
+
+/// Extracts the FP16 `d` scale bits from an `IQ1_M` row's 4 `u16` scale words.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn iq1m_row_d_bits(sc_row: *const u8) -> u16 {
+    let sc0 = read_u16_ptr(sc_row);
+    let sc1 = read_u16_ptr(sc_row.add(2));
+    let sc2 = read_u16_ptr(sc_row.add(4));
+    let sc3 = read_u16_ptr(sc_row.add(6));
+    (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000)
+}
+
+// ============================================================================
+// Public Entry Points: GEMV (`M=1`) & Batched Multi-Token GEMM (`M >= 1`)
+// ============================================================================
+
+/// Dispatches Zen 5 AVX-512 GEMV (`M=1`) over one 32-row low-bit `OfloTile128` strip
+/// (`IQ3_S`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via [`crate::detect_cpu_features`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+pub unsafe fn gemv_tile128_lowbit_avx512(
+    tile_strip: &[u8],
+    x: &[f32],
+    y_out: &mut [f32],
+    cols: usize,
+    quant: QuantFormat,
+) {
+    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+    let y = &mut y_out[..valid_rows];
+    if valid_rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        y.fill(0.0);
+        return;
+    }
+    let use_vbmi = crate::detect_cpu_features().avx512vbmi;
+    match quant {
+        QuantFormat::IQ3S => gemv_iq3s_tile128_avx512(tile_strip, x, y, cols),
+        QuantFormat::IQ3XXS => {
+            if use_vbmi {
+                gemv_iq3xxs_tile128_vbmi(tile_strip, x, y, cols);
+            } else {
+                gemv_iq3xxs_tile128_novbmi(tile_strip, x, y, cols);
+            }
+        }
+        QuantFormat::IQ2XXS => {
+            if use_vbmi {
+                gemv_iq2xxs_tile128_vbmi(tile_strip, x, y, cols);
+            } else {
+                gemv_iq2xxs_tile128_novbmi(tile_strip, x, y, cols);
+            }
+        }
+        QuantFormat::IQ2XS => {
+            if use_vbmi {
+                gemv_iq2xs_tile128_vbmi(tile_strip, x, y, cols);
+            } else {
+                gemv_iq2xs_tile128_novbmi(tile_strip, x, y, cols);
+            }
+        }
+        QuantFormat::IQ2S => gemv_iq2s_tile128_avx512(tile_strip, x, y, cols),
+        QuantFormat::IQ1S => gemv_iq1s_tile128_avx512(tile_strip, x, y, cols),
+        QuantFormat::IQ1M => gemv_iq1m_tile128_avx512(tile_strip, x, y, cols),
+        _ => unreachable!("non-lowbit quant {quant:?} passed to avx512_lowbit"),
+    }
+}
+
+/// Dispatches Zen 5 AVX-512 multi-token batched GEMM (`M >= 1`, register-specialized for `M=2..8`)
+/// over one 32-row low-bit `OfloTile128` strip, reading and dequantizing every compressed
+/// superblock ONCE from DDR5 across all `M` tokens simultaneously.
+///
+/// Mirrors [`crate::avx512_tile128::gemm_tile128_strip_avx512`]: each `x_batch[t]` must have
+/// length `>= cols`, and each `y_batch[t]` must have equal length `valid_rows <= 32`
+/// (`y_batch.len() == x_batch.len()`).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via [`crate::detect_cpu_features`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+pub unsafe fn gemm_tile128_lowbit_avx512(
+    tile_strip: &[u8],
+    x_batch: &[&[f32]],
+    y_batch: &mut [&mut [f32]],
+    cols: usize,
+    quant: QuantFormat,
+) {
+    let m = x_batch.len();
+    debug_assert_eq!(m, y_batch.len());
+    if m == 0 {
+        return;
+    }
+    if m == 1 {
+        gemv_tile128_lowbit_avx512(tile_strip, x_batch[0], y_batch[0], cols, quant);
+        return;
+    }
+    let valid_rows = y_batch[0].len().min(OFLO_TILE_ROWS);
+    if valid_rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        for yb in y_batch.iter_mut() {
+            yb[..valid_rows].fill(0.0);
+        }
+        return;
+    }
+
+    let use_vbmi = crate::detect_cpu_features().avx512vbmi;
+    let mut off = 0usize;
+    while off < m {
+        let chunk = (m - off).min(8);
+        if chunk == 1 {
+            gemv_tile128_lowbit_avx512(tile_strip, x_batch[off], y_batch[off], cols, quant);
+            off += 1;
+            continue;
+        }
+        let mut xp = [std::ptr::null::<f32>(); 8];
+        let mut yp = [std::ptr::null_mut::<f32>(); 8];
+        for t in 0..chunk {
+            debug_assert!(x_batch[off + t].len() >= cols);
+            debug_assert!(y_batch[off + t].len() >= valid_rows);
+            xp[t] = x_batch[off + t].as_ptr();
+            yp[t] = y_batch[off + t].as_mut_ptr();
+        }
+        dispatch_gemm_chunk(
+            tile_strip,
+            &xp,
+            &yp,
+            chunk,
+            valid_rows,
+            cols,
+            quant,
+            use_vbmi,
+        );
+        off += chunk;
+    }
+}
+
+/// Flat strided convenience wrapper for multi-token batched low-bit GEMM (`x_batch: [M, cols]`,
+/// `y_batch: [M, y_stride]`, writing `valid_rows <= 32` outputs per token).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via [`crate::detect_cpu_features`],
+/// and ensure `x_batch.len() >= m_tokens * cols` and `y_batch.len() >= m_tokens * y_stride` with
+/// `valid_rows <= y_stride`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_tile128_lowbit_batch_avx512(
+    tile_strip: &[u8],
+    x_batch: &[f32],
+    y_batch: &mut [f32],
+    m_tokens: usize,
+    valid_rows: usize,
+    cols: usize,
+    y_stride: usize,
+    quant: QuantFormat,
+) {
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    if m_tokens == 0 || valid_rows == 0 {
+        return;
+    }
+    if m_tokens == 1 {
+        gemv_tile128_lowbit_avx512(
+            tile_strip,
+            &x_batch[..cols],
+            &mut y_batch[..valid_rows],
+            cols,
+            quant,
+        );
+        return;
+    }
+    if cols == 0 {
+        for t in 0..m_tokens {
+            let base = t * y_stride;
+            y_batch[base..base + valid_rows].fill(0.0);
+        }
+        return;
+    }
+
+    let use_vbmi = crate::detect_cpu_features().avx512vbmi;
+    let mut off = 0usize;
+    while off < m_tokens {
+        let chunk = (m_tokens - off).min(8);
+        if chunk == 1 {
+            let xb = &x_batch[off * cols..(off + 1) * cols];
+            let yb = &mut y_batch[off * y_stride..off * y_stride + valid_rows];
+            gemv_tile128_lowbit_avx512(tile_strip, xb, yb, cols, quant);
+            off += 1;
+            continue;
+        }
+        let mut xp = [std::ptr::null::<f32>(); 8];
+        let mut yp = [std::ptr::null_mut::<f32>(); 8];
+        for t in 0..chunk {
+            xp[t] = x_batch.as_ptr().add((off + t) * cols);
+            yp[t] = y_batch.as_mut_ptr().add((off + t) * y_stride);
+        }
+        dispatch_gemm_chunk(
+            tile_strip,
+            &xp,
+            &yp,
+            chunk,
+            valid_rows,
+            cols,
+            quant,
+            use_vbmi,
+        );
+        off += chunk;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_gemm_chunk(
+    tile_strip: &[u8],
+    xp: &[*const f32; 8],
+    yp: &[*mut f32; 8],
+    chunk: usize,
+    valid_rows: usize,
+    cols: usize,
+    quant: QuantFormat,
+    use_vbmi: bool,
+) {
+    macro_rules! run_m {
+        ($m:literal) => {{
+            let mut x_arr = [std::ptr::null::<f32>(); $m];
+            let mut y_arr = [std::ptr::null_mut::<f32>(); $m];
+            let mut i = 0;
+            while i < $m {
+                x_arr[i] = xp[i];
+                y_arr[i] = yp[i];
+                i += 1;
+            }
+            dispatch_gemm_m::<$m>(tile_strip, &x_arr, &y_arr, valid_rows, cols, quant, use_vbmi);
+        }};
+    }
+    match chunk {
+        2 => run_m!(2),
+        3 => run_m!(3),
+        4 => run_m!(4),
+        5 => run_m!(5),
+        6 => run_m!(6),
+        7 => run_m!(7),
+        8 => run_m!(8),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+unsafe fn dispatch_gemm_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+    quant: QuantFormat,
+    use_vbmi: bool,
+) {
+    match quant {
+        QuantFormat::IQ3S => gemm_iq3s_tile128_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
+        QuantFormat::IQ3XXS => {
+            if use_vbmi {
+                gemm_iq3xxs_tile128_m_vbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            } else {
+                gemm_iq3xxs_tile128_m_novbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            }
+        }
+        QuantFormat::IQ2XXS => {
+            if use_vbmi {
+                gemm_iq2xxs_tile128_m_vbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            } else {
+                gemm_iq2xxs_tile128_m_novbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            }
+        }
+        QuantFormat::IQ2XS => {
+            if use_vbmi {
+                gemm_iq2xs_tile128_m_vbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            } else {
+                gemm_iq2xs_tile128_m_novbmi::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols);
+            }
+        }
+        QuantFormat::IQ2S => gemm_iq2s_tile128_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
+        QuantFormat::IQ1S => gemm_iq1s_tile128_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
+        QuantFormat::IQ1M => gemm_iq1m_tile128_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
+        _ => unreachable!("non-lowbit quant {quant:?} passed to avx512_lowbit"),
+    }
+}
+
+/// Copies accumulated `y_acc[0..M][0..valid_rows]` into destination row pointers `y_ptrs`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn store_y_acc<const M: usize>(
+    y_acc: &[[f32; 32]; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+) {
+    for t in 0..M {
+        std::ptr::copy_nonoverlapping(y_acc[t].as_ptr(), y_ptrs[t], valid_rows);
+    }
+}
+
+// ============================================================================
+// 1. IQ3_S — 8 KiB FP32 LUT + Pre-Shifted u64-Packed Offsets + 4-Row Blocking
+// ============================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
 unsafe fn gemv_iq3s_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
     use std::arch::x86_64::*;
 
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
+    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+    y_out[..valid_rows].fill(0.0);
     let k_tiles = cols / 256;
     let tbytes = 3520usize;
     let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
-    let v256 = _mm256_set1_epi32(256);
-    let grid_ptr = IQ3S_GRID.as_ptr() as *const i32;
+    let lut_base = IQ3S_GRID_F32.0.as_ptr() as *const u8;
+    let scale_lut = _mm512_load_ps(IQ3S_SCALE_LUT.0.as_ptr());
+    let main_rows = valid_rows & !3;
 
     for kt in 0..k_tiles {
         let tile = tile_strip.as_ptr().add(kt * tbytes);
         let x_ptr = x.as_ptr().add(kt * 256);
 
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
-        }
         if kt + 1 < k_tiles {
-            _mm_prefetch(tile.add(tbytes) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(tile.add(tbytes + 1472) as *const i8, _MM_HINT_T0);
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(448) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(1472) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(1728) as *const i8, _MM_HINT_T0);
         }
 
         let d_arr = load_f16x32_lowbit(tile as *const u16);
@@ -120,245 +1319,1693 @@ unsafe fn gemv_iq3s_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f3
         let signs_base = tile.add(448);
         let qs_base = tile.add(1472);
 
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let sc_row = sc_base.add(lr * 4);
-            let qh_row = qh_base.add(lr * 8);
-            let sgn_row = signs_base.add(lr * 32);
-            let qs_row = qs_base.add(lr * 64);
+        let mut lr = 0usize;
+        while lr < main_rows {
+            if lr + 4 < valid_rows {
+                _mm_prefetch(signs_base.add((lr + 4) * 32) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(qs_base.add((lr + 4) * 64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(qs_base.add((lr + 4) * 64 + 128) as *const i8, _MM_HINT_T0);
+            }
 
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
+            let (sc01, sc23) =
+                unpack_iq3s_4row_scales(sc_base.add(lr * 4), &d_arr, lr, scale_lut);
+            let off0 = precompute_iq3s_offs(qs_base.add(lr * 64), qh_base.add(lr * 8));
+            let off1 = precompute_iq3s_offs(qs_base.add((lr + 1) * 64), qh_base.add((lr + 1) * 8));
+            let off2 = precompute_iq3s_offs(qs_base.add((lr + 2) * 64), qh_base.add((lr + 2) * 8));
+            let off3 = precompute_iq3s_offs(qs_base.add((lr + 3) * 64), qh_base.add((lr + 3) * 8));
 
-            for sub in 0..8 {
-                let sc_byte = *sc_row.add(sub >> 1);
-                let sc_nib = if (sub & 1) != 0 {
-                    sc_byte >> 4
-                } else {
-                    sc_byte & 0x0F
-                };
-                let db = _mm512_set1_ps(d * (1 + 2 * sc_nib as u32) as f32);
-                let hbyte = *qh_row.add(sub);
-                let qp = qs_row.add(sub * 8);
-                let sp = sgn_row.add(sub * 4);
+            let sp0 = signs_base.add(lr * 32);
+            let sp1 = signs_base.add((lr + 1) * 32);
+            let sp2 = signs_base.add((lr + 2) * 32);
+            let sp3 = signs_base.add((lr + 3) * 32);
 
-                // 3-instruction AVX-512VL SIMD gather of all 32 IQ3_S weights (zero GPR->XMM transfers!)
-                let q8_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qp as *const __m128i));
-                let idx8 = _mm256_mask_add_epi32(q8_lo, hbyte, q8_lo, v256);
-                let g32_bytes = _mm256_i32gather_epi32(grid_ptr, idx8, 4);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
 
-                let b_lo = _mm256_castsi256_si128(g32_bytes);
-                let b_hi = _mm256_extracti128_si256(g32_bytes, 1);
-                let mask_lo = read_u16_ptr(sp);
-                let mask_hi = read_u16_ptr(sp.add(2));
+            for sub in 0..8usize {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let oi = sub * 2;
+                let si = sub * 4;
 
-                let p0 = fma_u8x16_masked_sign(b_lo, mask_lo, sign_bit_i32, xv[sub * 2], _mm512_setzero_ps());
-                let p1 = fma_u8x16_masked_sign(b_hi, mask_hi, sign_bit_i32, xv[sub * 2 + 1], p0);
+                let w00 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off0[oi]),
+                    read_u16_ptr(sp0.add(si)),
+                    sign_bit_i32,
+                );
+                let w01 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off0[oi + 1]),
+                    read_u16_ptr(sp0.add(si + 2)),
+                    sign_bit_i32,
+                );
+                let p0 = _mm512_fmadd_ps(w01, xv1, _mm512_mul_ps(w00, xv0));
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[sub]), p0, a0);
+
+                let w10 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off1[oi]),
+                    read_u16_ptr(sp1.add(si)),
+                    sign_bit_i32,
+                );
+                let w11 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off1[oi + 1]),
+                    read_u16_ptr(sp1.add(si + 2)),
+                    sign_bit_i32,
+                );
+                let p1 = _mm512_fmadd_ps(w11, xv1, _mm512_mul_ps(w10, xv0));
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[8 + sub]), p1, a1);
+
+                let w20 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off2[oi]),
+                    read_u16_ptr(sp2.add(si)),
+                    sign_bit_i32,
+                );
+                let w21 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off2[oi + 1]),
+                    read_u16_ptr(sp2.add(si + 2)),
+                    sign_bit_i32,
+                );
+                let p2 = _mm512_fmadd_ps(w21, xv1, _mm512_mul_ps(w20, xv0));
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[sub]), p2, a2);
+
+                let w30 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off3[oi]),
+                    read_u16_ptr(sp3.add(si)),
+                    sign_bit_i32,
+                );
+                let w31 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off3[oi + 1]),
+                    read_u16_ptr(sp3.add(si + 2)),
+                    sign_bit_i32,
+                );
+                let p3 = _mm512_fmadd_ps(w31, xv1, _mm512_mul_ps(w30, xv0));
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[8 + sub]), p3, a3);
+            }
+
+            hsum4_add_to_y(a0, a1, a2, a3, y_out.as_mut_ptr().add(lr));
+            lr += 4;
+        }
+
+        for lr in main_rows..valid_rows {
+            let sc = unpack_iq3s_1row_scales(sc_base.add(lr * 4), d_arr[lr], scale_lut);
+            let off = precompute_iq3s_offs(qs_base.add(lr * 64), qh_base.add(lr * 8));
+            let sp = signs_base.add(lr * 32);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            for sub in 0..8usize {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let w0 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off[sub * 2]),
+                    read_u16_ptr(sp.add(sub * 4)),
+                    sign_bit_i32,
+                );
+                let w1 = apply_sign_mask16(
+                    load_f32x4x4_packed64(lut_base, off[sub * 2 + 1]),
+                    read_u16_ptr(sp.add(sub * 4 + 2)),
+                    sign_bit_i32,
+                );
+                let p = _mm512_fmadd_ps(w1, xv1, _mm512_mul_ps(w0, xv0));
+                let db = _mm512_set1_ps(sc[sub]);
                 if (sub & 1) == 0 {
-                    acc0 = _mm512_fmadd_ps(db, p1, acc0);
+                    a0 = _mm512_fmadd_ps(db, p, a0);
                 } else {
-                    acc1 = _mm512_fmadd_ps(db, p1, acc1);
+                    a1 = _mm512_fmadd_ps(db, p, a1);
                 }
             }
-
-            y_out[lr] += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1));
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
-unsafe fn gemv_iq3xxs_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
+unsafe fn gemm_iq3s_tile128_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+) {
     use std::arch::x86_64::*;
 
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
     let k_tiles = cols / 256;
-    let tbytes = 3136usize;
+    let tbytes = 3520usize;
     let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
-    let grid_ptr = IQ3XXS_GRID.as_ptr() as *const i32;
-    let ksigns_ptr = KSIGNS_IQ2XS.as_ptr();
+    let lut_base = IQ3S_GRID_F32.0.as_ptr() as *const u8;
+    let scale_lut = _mm512_load_ps(IQ3S_SCALE_LUT.0.as_ptr());
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+    let mut y_acc = [[0.0f32; 32]; M];
+    let mut panel = AlignedXPanel256::<M> {
+        data: [[[0.0f32; 16]; M]; 16],
+    };
 
     for kt in 0..k_tiles {
         let tile = tile_strip.as_ptr().add(kt * tbytes);
-        let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
-        }
-
-        let d_arr = load_f16x32_lowbit(tile as *const u16);
-        let qs_base = tile.add(64);
-
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let qs_row = qs_base.add(lr * 96);
-            let mut acc_v = _mm512_setzero_ps();
-
-            for sub in 0..8 {
-                let qp = qs_row.add(sub * 8);
-                let aux32 = read_u32_ptr(qs_row.add(64 + sub * 4));
-                let db = _mm512_set1_ps(d * (0.5f32 + (aux32 >> 28) as f32) * 0.5f32);
-
-                let s0 = *ksigns_ptr.add((aux32 & 127) as usize) as u16;
-                let s1 = *ksigns_ptr.add(((aux32 >> 7) & 127) as usize) as u16;
-                let s2 = *ksigns_ptr.add(((aux32 >> 14) & 127) as usize) as u16;
-                let s3 = *ksigns_ptr.add(((aux32 >> 21) & 127) as usize) as u16;
-
-                let idx8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qp as *const __m128i));
-                let g32_bytes = _mm256_i32gather_epi32(grid_ptr, idx8, 4);
-                let b_lo = _mm256_castsi256_si128(g32_bytes);
-                let b_hi = _mm256_extracti128_si256(g32_bytes, 1);
-
-                let p0 = fma_u8x16_masked_sign(b_lo, s0 | (s1 << 8), sign_bit_i32, xv[sub * 2], _mm512_setzero_ps());
-                let p1 = fma_u8x16_masked_sign(b_hi, s2 | (s3 << 8), sign_bit_i32, xv[sub * 2 + 1], p0);
-                acc_v = _mm512_fmadd_ps(db, p1, acc_v);
-            }
-
-            y_out[lr] += _mm512_reduce_add_ps(acc_v);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
-unsafe fn gemv_iq2xxs_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
-    use std::arch::x86_64::*;
-
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
-    let k_tiles = cols / 256;
-    let tbytes = 2112usize;
-    let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
-    let grid_ptr = IQ2XXS_GRID.as_ptr() as *const i64;
-    let ksigns_ptr = KSIGNS_IQ2XS.as_ptr();
-
-    for kt in 0..k_tiles {
-        let tile = tile_strip.as_ptr().add(kt * tbytes);
-        let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
-        }
-
-        let d_arr = load_f16x32_lowbit(tile as *const u16);
-        let qs_base = tile.add(64);
-
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let qs_row = qs_base.add(lr * 64);
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
-
-            for sub in 0..8 {
-                let aux0 = read_u32_ptr(qs_row.add(sub * 8));
-                let aux1 = read_u32_ptr(qs_row.add(sub * 8 + 4));
-                let db = _mm512_set1_ps(d * (0.5f32 + (aux1 >> 28) as f32) * 0.25f32);
-
-                // Single AVX2 64-bit gather loads all 32 IQ2_XXS weights in 1 instruction!
-                let idx4 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(aux0 as i32));
-                let g32_bytes = _mm256_i32gather_epi64(grid_ptr, idx4, 8);
-                let b_lo = _mm256_castsi256_si128(g32_bytes);
-                let b_hi = _mm256_extracti128_si256(g32_bytes, 1);
-
-                let s0 = *ksigns_ptr.add((aux1 & 127) as usize) as u16;
-                let s1 = *ksigns_ptr.add(((aux1 >> 7) & 127) as usize) as u16;
-                let s2 = *ksigns_ptr.add(((aux1 >> 14) & 127) as usize) as u16;
-                let s3 = *ksigns_ptr.add(((aux1 >> 21) & 127) as usize) as u16;
-
-                let p0 = fma_u8x16_masked_sign(b_lo, s0 | (s1 << 8), sign_bit_i32, xv[sub * 2], _mm512_setzero_ps());
-                let p1 = fma_u8x16_masked_sign(b_hi, s2 | (s3 << 8), sign_bit_i32, xv[sub * 2 + 1], p0);
-                if (sub & 1) == 0 {
-                    acc0 = _mm512_fmadd_ps(db, p1, acc0);
-                } else {
-                    acc1 = _mm512_fmadd_ps(db, p1, acc1);
-                }
-            }
-
-            y_out[lr] += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
-unsafe fn gemv_iq2xs_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
-    use std::arch::x86_64::*;
-
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
-    let k_tiles = cols / 256;
-    let tbytes = 2368usize;
-    let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
-    let grid_ptr = IQ2XS_GRID.as_ptr() as *const i64;
-    let ksigns_ptr = KSIGNS_IQ2XS.as_ptr();
-    let mask_511 = _mm_set1_epi32(511);
-
-    for kt in 0..k_tiles {
-        let tile = tile_strip.as_ptr().add(kt * tbytes);
-        let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
+        pack_x256(x_ptrs, kt * 256, &mut panel);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(448) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(1472) as *const i8, _MM_HINT_T0);
         }
 
         let d_arr = load_f16x32_lowbit(tile as *const u16);
         let sc_base = tile.add(64);
-        let qs_base = tile.add(320);
+        let qh_base = tile.add(192);
+        let signs_base = tile.add(448);
+        let qs_base = tile.add(1472);
 
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let sc_row = sc_base.add(lr * 8);
-            let qs_row = qs_base.add(lr * 64);
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
+        let mut lr = 0usize;
+        while lr < main_rows {
+            let (sc0, sc1) =
+                unpack_iq3s_2row_scales(sc_base.add(lr * 4), d_arr[lr], d_arr[lr + 1], scale_lut);
+            let off0 = precompute_iq3s_offs(qs_base.add(lr * 64), qh_base.add(lr * 8));
+            let off1 = precompute_iq3s_offs(qs_base.add((lr + 1) * 64), qh_base.add((lr + 1) * 8));
+            let sp0 = signs_base.add(lr * 32);
+            let sp1 = signs_base.add((lr + 1) * 32);
 
-            for sub in 0..8 {
-                let sb = *sc_row.add(sub);
-                let db0 = _mm512_set1_ps(d * (0.5f32 + (sb & 0x0F) as f32) * 0.25f32);
-                let db1 = _mm512_set1_ps(d * (0.5f32 + (sb >> 4) as f32) * 0.25f32);
+            let mut acc0 = [_mm512_setzero_ps(); M];
+            let mut acc1 = [_mm512_setzero_ps(); M];
 
-                let q_ptr = qs_row.add(sub * 8);
-                let q4_u16 = _mm_loadl_epi64(q_ptr as *const __m128i);
-                let idx4 = _mm_and_si128(_mm_cvtepu16_epi32(q4_u16), mask_511);
-                let g32_bytes = _mm256_i32gather_epi64(grid_ptr, idx4, 8);
-                let b_lo = _mm256_castsi256_si128(g32_bytes);
-                let b_hi = _mm256_extracti128_si256(g32_bytes, 1);
+            for sub in 0..8usize {
+                let db0 = _mm512_set1_ps(sc0[sub]);
+                let db1 = _mm512_set1_ps(sc1[sub]);
+                let oi = sub * 2;
+                let si = sub * 4;
 
-                let s0 = *ksigns_ptr.add((read_u16_ptr(q_ptr) >> 9) as usize) as u16;
-                let s1 = *ksigns_ptr.add((read_u16_ptr(q_ptr.add(2)) >> 9) as usize) as u16;
-                let s2 = *ksigns_ptr.add((read_u16_ptr(q_ptr.add(4)) >> 9) as usize) as u16;
-                let s3 = *ksigns_ptr.add((read_u16_ptr(q_ptr.add(6)) >> 9) as usize) as u16;
+                let w00 = _mm512_mul_ps(
+                    db0,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off0[oi]),
+                        read_u16_ptr(sp0.add(si)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w10 = _mm512_mul_ps(
+                    db1,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off1[oi]),
+                        read_u16_ptr(sp1.add(si)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice0 = &panel.data[oi];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                }
 
-                let p0 = fma_u8x16_masked_sign(b_lo, s0 | (s1 << 8), sign_bit_i32, xv[sub * 2], _mm512_setzero_ps());
-                let p1 = fma_u8x16_masked_sign(b_hi, s2 | (s3 << 8), sign_bit_i32, xv[sub * 2 + 1], _mm512_setzero_ps());
-                acc0 = _mm512_fmadd_ps(db0, p0, acc0);
-                acc1 = _mm512_fmadd_ps(db1, p1, acc1);
+                let w01 = _mm512_mul_ps(
+                    db0,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off0[oi + 1]),
+                        read_u16_ptr(sp0.add(si + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w11 = _mm512_mul_ps(
+                    db1,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off1[oi + 1]),
+                        read_u16_ptr(sp1.add(si + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice1 = &panel.data[oi + 1];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                }
             }
 
-            y_out[lr] += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            reduce_and_accum_m(&acc0, &mut y_acc, lr);
+            reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+            lr += 2;
+        }
+
+        if main_rows < valid_rows {
+            let lr = main_rows;
+            let sc = unpack_iq3s_1row_scales(sc_base.add(lr * 4), d_arr[lr], scale_lut);
+            let off = precompute_iq3s_offs(qs_base.add(lr * 64), qh_base.add(lr * 8));
+            let sp = signs_base.add(lr * 32);
+            let mut acc = [_mm512_setzero_ps(); M];
+            for sub in 0..8usize {
+                let db = _mm512_set1_ps(sc[sub]);
+                let w0 = _mm512_mul_ps(
+                    db,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off[sub * 2]),
+                        read_u16_ptr(sp.add(sub * 4)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w1 = _mm512_mul_ps(
+                    db,
+                    apply_sign_mask16(
+                        load_f32x4x4_packed64(lut_base, off[sub * 2 + 1]),
+                        read_u16_ptr(sp.add(sub * 4 + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice0 = &panel.data[sub * 2];
+                let x_slice1 = &panel.data[sub * 2 + 1];
+                for t in 0..M {
+                    let xv0 = _mm512_load_ps(x_slice0[t].as_ptr());
+                    let xv1 = _mm512_load_ps(x_slice1[t].as_ptr());
+                    acc[t] = _mm512_fmadd_ps(w0, xv0, acc[t]);
+                    acc[t] = _mm512_fmadd_ps(w1, xv1, acc[t]);
+                }
+            }
+            reduce_and_accum_m(&acc, &mut y_acc, lr);
         }
     }
+    store_y_acc(&y_acc, y_ptrs, valid_rows);
 }
+
+// ============================================================================
+// 2. IQ3_XXS — 4 KiB FP32 LUT + VBMI VPERMT2B KSIGNS + u64-Packed Offsets
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! define_iq3xxs_kernels {
+    ($gemv_name:ident, $gemm_name:ident, $feat:literal, $use_vbmi:expr) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemv_name(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
+            use std::arch::x86_64::*;
+
+            let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+            y_out[..valid_rows].fill(0.0);
+            let k_tiles = cols / 256;
+            let tbytes = 3136usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let lut_base = IQ3XXS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let main_rows = valid_rows & !3;
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                let x_ptr = x.as_ptr().add(kt * 256);
+
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(320) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let qs_base = tile.add(64);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    if lr + 4 < valid_rows {
+                        let pf = qs_base.add((lr + 4) * 96);
+                        _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(256) as *const i8, _MM_HINT_T0);
+                    }
+
+                    let r0 = qs_base.add(lr * 96);
+                    let r1 = qs_base.add((lr + 1) * 96);
+                    let r2 = qs_base.add((lr + 2) * 96);
+                    let r3 = qs_base.add((lr + 3) * 96);
+
+                    let aux01 = concat_i64x4(
+                        _mm256_loadu_si256(r0.add(64) as *const __m256i),
+                        _mm256_loadu_si256(r1.add(64) as *const __m256i),
+                    );
+                    let aux23 = concat_i64x4(
+                        _mm256_loadu_si256(r2.add(64) as *const __m256i),
+                        _mm256_loadu_si256(r3.add(64) as *const __m256i),
+                    );
+
+                    let sv01 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr]), _mm256_set1_ps(d_arr[lr + 1])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux01, 28), scale_lut),
+                    );
+                    let sv23 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr + 2]), _mm256_set1_ps(d_arr[lr + 3])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux23, 28), scale_lut),
+                    );
+                    let mut sc01 = [0.0f32; 16];
+                    let mut sc23 = [0.0f32; 16];
+                    _mm512_storeu_ps(sc01.as_mut_ptr(), sv01);
+                    _mm512_storeu_ps(sc23.as_mut_ptr(), sv23);
+
+                    let idx01 = unpack_aux32x16_to_ksign_idx(aux01);
+                    let idx23 = unpack_aux32x16_to_ksign_idx(aux23);
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+                    let sm23 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx23, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx23)
+                    };
+
+                    let off0 = precompute_iq3xxs_offs(r0);
+                    let off1 = precompute_iq3xxs_offs(r1);
+                    let off2 = precompute_iq3xxs_offs(r2);
+                    let off3 = precompute_iq3xxs_offs(r3);
+
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    let mut a2 = _mm512_setzero_ps();
+                    let mut a3 = _mm512_setzero_ps();
+
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let oi = sub * 2;
+
+                        let w00 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off0[oi]),
+                            sm01[oi],
+                            sign_bit_i32,
+                        );
+                        let w01 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off0[oi + 1]),
+                            sm01[oi + 1],
+                            sign_bit_i32,
+                        );
+                        let p0 = _mm512_fmadd_ps(w01, xv1, _mm512_mul_ps(w00, xv0));
+                        a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[sub]), p0, a0);
+
+                        let w10 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off1[oi]),
+                            sm01[16 + oi],
+                            sign_bit_i32,
+                        );
+                        let w11 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off1[oi + 1]),
+                            sm01[16 + oi + 1],
+                            sign_bit_i32,
+                        );
+                        let p1 = _mm512_fmadd_ps(w11, xv1, _mm512_mul_ps(w10, xv0));
+                        a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[8 + sub]), p1, a1);
+
+                        let w20 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off2[oi]),
+                            sm23[oi],
+                            sign_bit_i32,
+                        );
+                        let w21 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off2[oi + 1]),
+                            sm23[oi + 1],
+                            sign_bit_i32,
+                        );
+                        let p2 = _mm512_fmadd_ps(w21, xv1, _mm512_mul_ps(w20, xv0));
+                        a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[sub]), p2, a2);
+
+                        let w30 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off3[oi]),
+                            sm23[16 + oi],
+                            sign_bit_i32,
+                        );
+                        let w31 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off3[oi + 1]),
+                            sm23[16 + oi + 1],
+                            sign_bit_i32,
+                        );
+                        let p3 = _mm512_fmadd_ps(w31, xv1, _mm512_mul_ps(w30, xv0));
+                        a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[8 + sub]), p3, a3);
+                    }
+
+                    hsum4_add_to_y(a0, a1, a2, a3, y_out.as_mut_ptr().add(lr));
+                    lr += 4;
+                }
+
+                for lr in main_rows..valid_rows {
+                    let r = qs_base.add(lr * 96);
+                    let aux_y = _mm256_loadu_si256(r.add(64) as *const __m256i);
+                    let aux16 = _mm512_castsi256_si512(aux_y);
+                    let sv = _mm512_mul_ps(
+                        _mm512_set1_ps(d_arr[lr]),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux16, 28), scale_lut),
+                    );
+                    let mut sc = [0.0f32; 8];
+                    _mm256_storeu_ps(sc.as_mut_ptr(), _mm512_castps512_ps256(sv));
+
+                    let idx64 = unpack_aux32x16_to_ksign_idx(aux16);
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let off = precompute_iq3xxs_offs(r);
+
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let oi = sub * 2;
+                        let w0 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off[oi]),
+                            sm[oi],
+                            sign_bit_i32,
+                        );
+                        let w1 = apply_sign_mask16(
+                            load_f32x4x4_packed64(lut_base, off[oi + 1]),
+                            sm[oi + 1],
+                            sign_bit_i32,
+                        );
+                        let p = _mm512_fmadd_ps(w1, xv1, _mm512_mul_ps(w0, xv0));
+                        let db = _mm512_set1_ps(sc[sub]);
+                        if (sub & 1) == 0 {
+                            a0 = _mm512_fmadd_ps(db, p, a0);
+                        } else {
+                            a1 = _mm512_fmadd_ps(db, p, a1);
+                        }
+                    }
+                    y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1));
+                }
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemm_name<const M: usize>(
+            tile_strip: &[u8],
+            x_ptrs: &[*const f32; M],
+            y_ptrs: &[*mut f32; M],
+            valid_rows: usize,
+            cols: usize,
+        ) {
+            use std::arch::x86_64::*;
+
+            let k_tiles = cols / 256;
+            let tbytes = 3136usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let lut_base = IQ3XXS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+            let mut y_acc = [[0.0f32; 32]; M];
+            let mut panel = AlignedXPanel256::<M> {
+                data: [[[0.0f32; 16]; M]; 16],
+            };
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                pack_x256(x_ptrs, kt * 256, &mut panel);
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let qs_base = tile.add(64);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    let r0 = qs_base.add(lr * 96);
+                    let r1 = qs_base.add((lr + 1) * 96);
+                    let aux01 = concat_i64x4(
+                        _mm256_loadu_si256(r0.add(64) as *const __m256i),
+                        _mm256_loadu_si256(r1.add(64) as *const __m256i),
+                    );
+                    let sv01 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr]), _mm256_set1_ps(d_arr[lr + 1])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux01, 28), scale_lut),
+                    );
+                    let mut sc01 = [0.0f32; 16];
+                    _mm512_storeu_ps(sc01.as_mut_ptr(), sv01);
+
+                    let idx01 = unpack_aux32x16_to_ksign_idx(aux01);
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+                    let off0 = precompute_iq3xxs_offs(r0);
+                    let off1 = precompute_iq3xxs_offs(r1);
+
+                    let mut acc0 = [_mm512_setzero_ps(); M];
+                    let mut acc1 = [_mm512_setzero_ps(); M];
+
+                    for sub in 0..8usize {
+                        let db0 = _mm512_set1_ps(sc01[sub]);
+                        let db1 = _mm512_set1_ps(sc01[8 + sub]);
+                        let oi = sub * 2;
+
+                        let w00 = _mm512_mul_ps(
+                            db0,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off0[oi]),
+                                sm01[oi],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w10 = _mm512_mul_ps(
+                            db1,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off1[oi]),
+                                sm01[16 + oi],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[oi];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                        }
+
+                        let w01 = _mm512_mul_ps(
+                            db0,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off0[oi + 1]),
+                                sm01[oi + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w11 = _mm512_mul_ps(
+                            db1,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off1[oi + 1]),
+                                sm01[16 + oi + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice1 = &panel.data[oi + 1];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                        }
+                    }
+
+                    reduce_and_accum_m(&acc0, &mut y_acc, lr);
+                    reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+                    lr += 2;
+                }
+
+                if main_rows < valid_rows {
+                    let lr = main_rows;
+                    let r = qs_base.add(lr * 96);
+                    let aux16 = _mm512_castsi256_si512(_mm256_loadu_si256(
+                        r.add(64) as *const __m256i
+                    ));
+                    let sv = _mm512_mul_ps(
+                        _mm512_set1_ps(d_arr[lr]),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux16, 28), scale_lut),
+                    );
+                    let mut sc = [0.0f32; 8];
+                    _mm256_storeu_ps(sc.as_mut_ptr(), _mm512_castps512_ps256(sv));
+                    let idx64 = unpack_aux32x16_to_ksign_idx(aux16);
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let off = precompute_iq3xxs_offs(r);
+                    let mut acc = [_mm512_setzero_ps(); M];
+                    for sub in 0..8usize {
+                        let db = _mm512_set1_ps(sc[sub]);
+                        let oi = sub * 2;
+                        let w0 = _mm512_mul_ps(
+                            db,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off[oi]),
+                                sm[oi],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w1 = _mm512_mul_ps(
+                            db,
+                            apply_sign_mask16(
+                                load_f32x4x4_packed64(lut_base, off[oi + 1]),
+                                sm[oi + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[oi];
+                        let x_slice1 = &panel.data[oi + 1];
+                        for t in 0..M {
+                            acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                            acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                        }
+                    }
+                    reduce_and_accum_m(&acc, &mut y_acc, lr);
+                }
+            }
+            store_y_acc(&y_acc, y_ptrs, valid_rows);
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+define_iq3xxs_kernels!(
+    gemv_iq3xxs_tile128_vbmi,
+    gemm_iq3xxs_tile128_m_vbmi,
+    "avx512f,avx512bw,avx512vl,avx512vbmi,f16c",
+    true
+);
+#[cfg(target_arch = "x86_64")]
+define_iq3xxs_kernels!(
+    gemv_iq3xxs_tile128_novbmi,
+    gemm_iq3xxs_tile128_m_novbmi,
+    "avx512f,avx512bw,avx512vl,f16c",
+    false
+);
+
+// ============================================================================
+// 3. IQ2_XXS — 8 KiB FP32 LUT + VPERMT2D Deinterleave + VBMI VPERMT2B KSIGNS
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! define_iq2xxs_kernels {
+    ($gemv_name:ident, $gemm_name:ident, $feat:literal, $use_vbmi:expr) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemv_name(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
+            use std::arch::x86_64::*;
+
+            let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+            y_out[..valid_rows].fill(0.0);
+            let k_tiles = cols / 256;
+            let tbytes = 2112usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let lut_base = IQ2XXS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let even_idx = _mm512_load_si512(IQ2XXS_EVEN_IDX.0.as_ptr() as *const __m512i);
+            let odd_idx = _mm512_load_si512(IQ2XXS_ODD_IDX.0.as_ptr() as *const __m512i);
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let main_rows = valid_rows & !3;
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                let x_ptr = x.as_ptr().add(kt * 256);
+
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(320) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let qs_base = tile.add(64);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    if lr + 4 < valid_rows {
+                        let pf = qs_base.add((lr + 4) * 64);
+                        _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    }
+
+                    let r0 = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let r1 = _mm512_loadu_si512(qs_base.add((lr + 1) * 64) as *const __m512i);
+                    let r2 = _mm512_loadu_si512(qs_base.add((lr + 2) * 64) as *const __m512i);
+                    let r3 = _mm512_loadu_si512(qs_base.add((lr + 3) * 64) as *const __m512i);
+
+                    let aux0_01 = _mm512_permutex2var_epi32(r0, even_idx, r1);
+                    let aux1_01 = _mm512_permutex2var_epi32(r0, odd_idx, r1);
+                    let aux0_23 = _mm512_permutex2var_epi32(r2, even_idx, r3);
+                    let aux1_23 = _mm512_permutex2var_epi32(r2, odd_idx, r3);
+
+                    let sv01 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr]), _mm256_set1_ps(d_arr[lr + 1])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux1_01, 28), scale_lut),
+                    );
+                    let sv23 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr + 2]), _mm256_set1_ps(d_arr[lr + 3])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux1_23, 28), scale_lut),
+                    );
+                    let mut sc01 = [0.0f32; 16];
+                    let mut sc23 = [0.0f32; 16];
+                    _mm512_storeu_ps(sc01.as_mut_ptr(), sv01);
+                    _mm512_storeu_ps(sc23.as_mut_ptr(), sv23);
+
+                    let idx01 = unpack_aux32x16_to_ksign_idx(aux1_01);
+                    let idx23 = unpack_aux32x16_to_ksign_idx(aux1_23);
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+                    let sm23 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx23, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx23)
+                    };
+
+                    // Pre-shift 8-bit grid indices << 5 (32 B/entry) into packed u64 arrays.
+                    let mut off0 = [0u64; 8];
+                    let mut off1 = [0u64; 8];
+                    let mut off2 = [0u64; 8];
+                    let mut off3 = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off0.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(aux0_01)), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off1.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(
+                            _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(aux0_01, 1)),
+                            5,
+                        ),
+                    );
+                    _mm512_storeu_si512(
+                        off2.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(aux0_23)), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off3.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(
+                            _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(aux0_23, 1)),
+                            5,
+                        ),
+                    );
+
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    let mut a2 = _mm512_setzero_ps();
+                    let mut a3 = _mm512_setzero_ps();
+
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let si = sub * 2;
+
+                        let o0 = off0[sub];
+                        let w00 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o0 & 0xFFFF) as usize,
+                                ((o0 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm01[si],
+                            sign_bit_i32,
+                        );
+                        let w01 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o0 >> 32) & 0xFFFF) as usize,
+                                (o0 >> 48) as usize,
+                            ),
+                            sm01[si + 1],
+                            sign_bit_i32,
+                        );
+                        let p0 = _mm512_fmadd_ps(w01, xv1, _mm512_mul_ps(w00, xv0));
+                        a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[sub]), p0, a0);
+
+                        let o1 = off1[sub];
+                        let w10 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o1 & 0xFFFF) as usize,
+                                ((o1 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm01[16 + si],
+                            sign_bit_i32,
+                        );
+                        let w11 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o1 >> 32) & 0xFFFF) as usize,
+                                (o1 >> 48) as usize,
+                            ),
+                            sm01[16 + si + 1],
+                            sign_bit_i32,
+                        );
+                        let p1 = _mm512_fmadd_ps(w11, xv1, _mm512_mul_ps(w10, xv0));
+                        a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc01[8 + sub]), p1, a1);
+
+                        let o2 = off2[sub];
+                        let w20 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o2 & 0xFFFF) as usize,
+                                ((o2 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm23[si],
+                            sign_bit_i32,
+                        );
+                        let w21 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o2 >> 32) & 0xFFFF) as usize,
+                                (o2 >> 48) as usize,
+                            ),
+                            sm23[si + 1],
+                            sign_bit_i32,
+                        );
+                        let p2 = _mm512_fmadd_ps(w21, xv1, _mm512_mul_ps(w20, xv0));
+                        a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[sub]), p2, a2);
+
+                        let o3 = off3[sub];
+                        let w30 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o3 & 0xFFFF) as usize,
+                                ((o3 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm23[16 + si],
+                            sign_bit_i32,
+                        );
+                        let w31 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o3 >> 32) & 0xFFFF) as usize,
+                                (o3 >> 48) as usize,
+                            ),
+                            sm23[16 + si + 1],
+                            sign_bit_i32,
+                        );
+                        let p3 = _mm512_fmadd_ps(w31, xv1, _mm512_mul_ps(w30, xv0));
+                        a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc23[8 + sub]), p3, a3);
+                    }
+
+                    hsum4_add_to_y(a0, a1, a2, a3, y_out.as_mut_ptr().add(lr));
+                    lr += 4;
+                }
+
+                for lr in main_rows..valid_rows {
+                    let r = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let aux0 = _mm512_permutex2var_epi32(r, even_idx, r);
+                    let aux1 = _mm512_permutex2var_epi32(r, odd_idx, r);
+                    let sv = _mm512_mul_ps(
+                        _mm512_set1_ps(d_arr[lr]),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux1, 28), scale_lut),
+                    );
+                    let mut sc = [0.0f32; 8];
+                    _mm256_storeu_ps(sc.as_mut_ptr(), _mm512_castps512_ps256(sv));
+
+                    let idx64 = unpack_aux32x16_to_ksign_idx(aux1);
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let mut off = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(aux0)), 5),
+                    );
+
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let o = off[sub];
+                        let w0 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o & 0xFFFF) as usize,
+                                ((o >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm[sub * 2],
+                            sign_bit_i32,
+                        );
+                        let w1 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o >> 32) & 0xFFFF) as usize,
+                                (o >> 48) as usize,
+                            ),
+                            sm[sub * 2 + 1],
+                            sign_bit_i32,
+                        );
+                        let p = _mm512_fmadd_ps(w1, xv1, _mm512_mul_ps(w0, xv0));
+                        let db = _mm512_set1_ps(sc[sub]);
+                        if (sub & 1) == 0 {
+                            a0 = _mm512_fmadd_ps(db, p, a0);
+                        } else {
+                            a1 = _mm512_fmadd_ps(db, p, a1);
+                        }
+                    }
+                    y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1));
+                }
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemm_name<const M: usize>(
+            tile_strip: &[u8],
+            x_ptrs: &[*const f32; M],
+            y_ptrs: &[*mut f32; M],
+            valid_rows: usize,
+            cols: usize,
+        ) {
+            use std::arch::x86_64::*;
+
+            let k_tiles = cols / 256;
+            let tbytes = 2112usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let lut_base = IQ2XXS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let even_idx = _mm512_load_si512(IQ2XXS_EVEN_IDX.0.as_ptr() as *const __m512i);
+            let odd_idx = _mm512_load_si512(IQ2XXS_ODD_IDX.0.as_ptr() as *const __m512i);
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+            let mut y_acc = [[0.0f32; 32]; M];
+            let mut panel = AlignedXPanel256::<M> {
+                data: [[[0.0f32; 16]; M]; 16],
+            };
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                pack_x256(x_ptrs, kt * 256, &mut panel);
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let qs_base = tile.add(64);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    let r0 = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let r1 = _mm512_loadu_si512(qs_base.add((lr + 1) * 64) as *const __m512i);
+                    let aux0_01 = _mm512_permutex2var_epi32(r0, even_idx, r1);
+                    let aux1_01 = _mm512_permutex2var_epi32(r0, odd_idx, r1);
+
+                    let sv01 = _mm512_mul_ps(
+                        concat_f32x8(_mm256_set1_ps(d_arr[lr]), _mm256_set1_ps(d_arr[lr + 1])),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux1_01, 28), scale_lut),
+                    );
+                    let mut sc01 = [0.0f32; 16];
+                    _mm512_storeu_ps(sc01.as_mut_ptr(), sv01);
+
+                    let idx01 = unpack_aux32x16_to_ksign_idx(aux1_01);
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+                    let mut off0 = [0u64; 8];
+                    let mut off1 = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off0.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(aux0_01)), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off1.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(
+                            _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(aux0_01, 1)),
+                            5,
+                        ),
+                    );
+
+                    let mut acc0 = [_mm512_setzero_ps(); M];
+                    let mut acc1 = [_mm512_setzero_ps(); M];
+
+                    for sub in 0..8usize {
+                        let db0 = _mm512_set1_ps(sc01[sub]);
+                        let db1 = _mm512_set1_ps(sc01[8 + sub]);
+                        let o0 = off0[sub];
+                        let o1 = off1[sub];
+                        let si = sub * 2;
+
+                        let w00 = _mm512_mul_ps(
+                            db0,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o0 & 0xFFFF) as usize,
+                                    ((o0 >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm01[si],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w10 = _mm512_mul_ps(
+                            db1,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o1 & 0xFFFF) as usize,
+                                    ((o1 >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm01[16 + si],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[si];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                        }
+
+                        let w01 = _mm512_mul_ps(
+                            db0,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o0 >> 32) & 0xFFFF) as usize,
+                                    (o0 >> 48) as usize,
+                                ),
+                                sm01[si + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w11 = _mm512_mul_ps(
+                            db1,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o1 >> 32) & 0xFFFF) as usize,
+                                    (o1 >> 48) as usize,
+                                ),
+                                sm01[16 + si + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice1 = &panel.data[si + 1];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                        }
+                    }
+
+                    reduce_and_accum_m(&acc0, &mut y_acc, lr);
+                    reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+                    lr += 2;
+                }
+
+                if main_rows < valid_rows {
+                    let lr = main_rows;
+                    let r = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let aux0 = _mm512_permutex2var_epi32(r, even_idx, r);
+                    let aux1 = _mm512_permutex2var_epi32(r, odd_idx, r);
+                    let sv = _mm512_mul_ps(
+                        _mm512_set1_ps(d_arr[lr]),
+                        _mm512_permutexvar_ps(_mm512_srli_epi32(aux1, 28), scale_lut),
+                    );
+                    let mut sc = [0.0f32; 8];
+                    _mm256_storeu_ps(sc.as_mut_ptr(), _mm512_castps512_ps256(sv));
+                    let idx64 = unpack_aux32x16_to_ksign_idx(aux1);
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let mut off = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(aux0)), 5),
+                    );
+                    let mut acc = [_mm512_setzero_ps(); M];
+                    for sub in 0..8usize {
+                        let db = _mm512_set1_ps(sc[sub]);
+                        let o = off[sub];
+                        let w0 = _mm512_mul_ps(
+                            db,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o & 0xFFFF) as usize,
+                                    ((o >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm[sub * 2],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w1 = _mm512_mul_ps(
+                            db,
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o >> 32) & 0xFFFF) as usize,
+                                    (o >> 48) as usize,
+                                ),
+                                sm[sub * 2 + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[sub * 2];
+                        let x_slice1 = &panel.data[sub * 2 + 1];
+                        for t in 0..M {
+                            acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                            acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                        }
+                    }
+                    reduce_and_accum_m(&acc, &mut y_acc, lr);
+                }
+            }
+            store_y_acc(&y_acc, y_ptrs, valid_rows);
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+define_iq2xxs_kernels!(
+    gemv_iq2xxs_tile128_vbmi,
+    gemm_iq2xxs_tile128_m_vbmi,
+    "avx512f,avx512bw,avx512vl,avx512vbmi,f16c",
+    true
+);
+#[cfg(target_arch = "x86_64")]
+define_iq2xxs_kernels!(
+    gemv_iq2xxs_tile128_novbmi,
+    gemm_iq2xxs_tile128_m_novbmi,
+    "avx512f,avx512bw,avx512vl,f16c",
+    false
+);
+
+// ============================================================================
+// 4. IQ2_XS — 16 KiB FP32 LUT + 1-ZMM Row Unpack + VBMI VPERMT2B KSIGNS
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! define_iq2xs_kernels {
+    ($gemv_name:ident, $gemm_name:ident, $feat:literal, $use_vbmi:expr) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemv_name(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
+            use std::arch::x86_64::*;
+
+            let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+            y_out[..valid_rows].fill(0.0);
+            let k_tiles = cols / 256;
+            let tbytes = 2368usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let mask511 = _mm512_set1_epi16(511);
+            let lut_base = IQ2XS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let main_rows = valid_rows & !3;
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                let x_ptr = x.as_ptr().add(kt * 256);
+
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(320) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(576) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let sc_base = tile.add(64);
+                let qs_base = tile.add(320);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    if lr + 4 < valid_rows {
+                        let pf = qs_base.add((lr + 4) * 64);
+                        _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    }
+
+                    let sc0 = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+                    let sc1 =
+                        unpack_iq2_16scales(sc_base.add((lr + 1) * 8), d_arr[lr + 1], scale_lut);
+                    let sc2 =
+                        unpack_iq2_16scales(sc_base.add((lr + 2) * 8), d_arr[lr + 2], scale_lut);
+                    let sc3 =
+                        unpack_iq2_16scales(sc_base.add((lr + 3) * 8), d_arr[lr + 3], scale_lut);
+
+                    let q0 = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let q1 = _mm512_loadu_si512(qs_base.add((lr + 1) * 64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(qs_base.add((lr + 2) * 64) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(qs_base.add((lr + 3) * 64) as *const __m512i);
+
+                    let mut off0 = [0u64; 8];
+                    let mut off1 = [0u64; 8];
+                    let mut off2 = [0u64; 8];
+                    let mut off3 = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off0.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q0, mask511), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off1.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q1, mask511), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off2.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q2, mask511), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off3.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q3, mask511), 5),
+                    );
+
+                    let idx01 = concat_i64x4(
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q0, 9)),
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q1, 9)),
+                    );
+                    let idx23 = concat_i64x4(
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q2, 9)),
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q3, 9)),
+                    );
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+                    let sm23 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx23, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx23)
+                    };
+
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    let mut a2 = _mm512_setzero_ps();
+                    let mut a3 = _mm512_setzero_ps();
+
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let si = sub * 2;
+
+                        let o0 = off0[sub];
+                        let w00 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o0 & 0xFFFF) as usize,
+                                ((o0 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm01[si],
+                            sign_bit_i32,
+                        );
+                        let w01 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o0 >> 32) & 0xFFFF) as usize,
+                                (o0 >> 48) as usize,
+                            ),
+                            sm01[si + 1],
+                            sign_bit_i32,
+                        );
+                        a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc0[si]), _mm512_mul_ps(w00, xv0), a0);
+                        a0 = _mm512_fmadd_ps(
+                            _mm512_set1_ps(sc0[si + 1]),
+                            _mm512_mul_ps(w01, xv1),
+                            a0,
+                        );
+
+                        let o1 = off1[sub];
+                        let w10 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o1 & 0xFFFF) as usize,
+                                ((o1 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm01[16 + si],
+                            sign_bit_i32,
+                        );
+                        let w11 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o1 >> 32) & 0xFFFF) as usize,
+                                (o1 >> 48) as usize,
+                            ),
+                            sm01[16 + si + 1],
+                            sign_bit_i32,
+                        );
+                        a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc1[si]), _mm512_mul_ps(w10, xv0), a1);
+                        a1 = _mm512_fmadd_ps(
+                            _mm512_set1_ps(sc1[si + 1]),
+                            _mm512_mul_ps(w11, xv1),
+                            a1,
+                        );
+
+                        let o2 = off2[sub];
+                        let w20 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o2 & 0xFFFF) as usize,
+                                ((o2 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm23[si],
+                            sign_bit_i32,
+                        );
+                        let w21 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o2 >> 32) & 0xFFFF) as usize,
+                                (o2 >> 48) as usize,
+                            ),
+                            sm23[si + 1],
+                            sign_bit_i32,
+                        );
+                        a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc2[si]), _mm512_mul_ps(w20, xv0), a2);
+                        a2 = _mm512_fmadd_ps(
+                            _mm512_set1_ps(sc2[si + 1]),
+                            _mm512_mul_ps(w21, xv1),
+                            a2,
+                        );
+
+                        let o3 = off3[sub];
+                        let w30 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o3 & 0xFFFF) as usize,
+                                ((o3 >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm23[16 + si],
+                            sign_bit_i32,
+                        );
+                        let w31 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o3 >> 32) & 0xFFFF) as usize,
+                                (o3 >> 48) as usize,
+                            ),
+                            sm23[16 + si + 1],
+                            sign_bit_i32,
+                        );
+                        a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc3[si]), _mm512_mul_ps(w30, xv0), a3);
+                        a3 = _mm512_fmadd_ps(
+                            _mm512_set1_ps(sc3[si + 1]),
+                            _mm512_mul_ps(w31, xv1),
+                            a3,
+                        );
+                    }
+
+                    hsum4_add_to_y(a0, a1, a2, a3, y_out.as_mut_ptr().add(lr));
+                    lr += 4;
+                }
+
+                for lr in main_rows..valid_rows {
+                    let sc = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+                    let q = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let mut off = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q, mask511), 5),
+                    );
+                    let idx64 =
+                        _mm512_castsi256_si512(_mm512_cvtepi16_epi8(_mm512_srli_epi16(q, 9)));
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    for sub in 0..8usize {
+                        let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                        let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                        let o = off[sub];
+                        let si = sub * 2;
+                        let w0 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                (o & 0xFFFF) as usize,
+                                ((o >> 16) & 0xFFFF) as usize,
+                            ),
+                            sm[si],
+                            sign_bit_i32,
+                        );
+                        let w1 = apply_sign_mask16(
+                            load_f32x8x2_off(
+                                lut_base,
+                                ((o >> 32) & 0xFFFF) as usize,
+                                (o >> 48) as usize,
+                            ),
+                            sm[si + 1],
+                            sign_bit_i32,
+                        );
+                        a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc[si]), _mm512_mul_ps(w0, xv0), a0);
+                        a1 = _mm512_fmadd_ps(
+                            _mm512_set1_ps(sc[si + 1]),
+                            _mm512_mul_ps(w1, xv1),
+                            a1,
+                        );
+                    }
+                    y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1));
+                }
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        unsafe fn $gemm_name<const M: usize>(
+            tile_strip: &[u8],
+            x_ptrs: &[*const f32; M],
+            y_ptrs: &[*mut f32; M],
+            valid_rows: usize,
+            cols: usize,
+        ) {
+            use std::arch::x86_64::*;
+
+            let k_tiles = cols / 256;
+            let tbytes = 2368usize;
+            let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+            let mask511 = _mm512_set1_epi16(511);
+            let lut_base = IQ2XS_GRID_F32.0.as_ptr() as *const u8;
+            let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+            let ks_lo = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr() as *const __m512i);
+            let ks_hi = _mm512_load_si512(KSIGNS_ALIGNED.0.as_ptr().add(64) as *const __m512i);
+            let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+            let mut y_acc = [[0.0f32; 32]; M];
+            let mut panel = AlignedXPanel256::<M> {
+                data: [[[0.0f32; 16]; M]; 16],
+            };
+
+            for kt in 0..k_tiles {
+                let tile = tile_strip.as_ptr().add(kt * tbytes);
+                pack_x256(x_ptrs, kt * 256, &mut panel);
+                if kt + 1 < k_tiles {
+                    let next = tile.add(tbytes);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(320) as *const i8, _MM_HINT_T0);
+                }
+
+                let d_arr = load_f16x32_lowbit(tile as *const u16);
+                let sc_base = tile.add(64);
+                let qs_base = tile.add(320);
+
+                let mut lr = 0usize;
+                while lr < main_rows {
+                    let sc0 = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+                    let sc1 =
+                        unpack_iq2_16scales(sc_base.add((lr + 1) * 8), d_arr[lr + 1], scale_lut);
+                    let q0 = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let q1 = _mm512_loadu_si512(qs_base.add((lr + 1) * 64) as *const __m512i);
+
+                    let mut off0 = [0u64; 8];
+                    let mut off1 = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off0.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q0, mask511), 5),
+                    );
+                    _mm512_storeu_si512(
+                        off1.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q1, mask511), 5),
+                    );
+
+                    let idx01 = concat_i64x4(
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q0, 9)),
+                        _mm512_cvtepi16_epi8(_mm512_srli_epi16(q1, 9)),
+                    );
+                    let sm01 = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx01, ks_lo, ks_hi)
+                    } else {
+                        let _ = (ks_lo, ks_hi);
+                        ksigns_lookup64_scalar(idx01)
+                    };
+
+                    let mut acc0 = [_mm512_setzero_ps(); M];
+                    let mut acc1 = [_mm512_setzero_ps(); M];
+
+                    for sub in 0..8usize {
+                        let o0 = off0[sub];
+                        let o1 = off1[sub];
+                        let si = sub * 2;
+
+                        let w00 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc0[si]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o0 & 0xFFFF) as usize,
+                                    ((o0 >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm01[si],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w10 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc1[si]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o1 & 0xFFFF) as usize,
+                                    ((o1 >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm01[16 + si],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[si];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                        }
+
+                        let w01 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc0[si + 1]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o0 >> 32) & 0xFFFF) as usize,
+                                    (o0 >> 48) as usize,
+                                ),
+                                sm01[si + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w11 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc1[si + 1]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o1 >> 32) & 0xFFFF) as usize,
+                                    (o1 >> 48) as usize,
+                                ),
+                                sm01[16 + si + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice1 = &panel.data[si + 1];
+                        for t in 0..M {
+                            let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                            acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                            acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                        }
+                    }
+
+                    reduce_and_accum_m(&acc0, &mut y_acc, lr);
+                    reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+                    lr += 2;
+                }
+
+                if main_rows < valid_rows {
+                    let lr = main_rows;
+                    let sc = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+                    let q = _mm512_loadu_si512(qs_base.add(lr * 64) as *const __m512i);
+                    let mut off = [0u64; 8];
+                    _mm512_storeu_si512(
+                        off.as_mut_ptr() as *mut __m512i,
+                        _mm512_slli_epi16(_mm512_and_si512(q, mask511), 5),
+                    );
+                    let idx64 =
+                        _mm512_castsi256_si512(_mm512_cvtepi16_epi8(_mm512_srli_epi16(q, 9)));
+                    let sm = if $use_vbmi {
+                        ksigns_lookup64_vbmi(idx64, ks_lo, ks_hi)
+                    } else {
+                        ksigns_lookup64_scalar(idx64)
+                    };
+                    let mut acc = [_mm512_setzero_ps(); M];
+                    for sub in 0..8usize {
+                        let o = off[sub];
+                        let si = sub * 2;
+                        let w0 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc[si]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    (o & 0xFFFF) as usize,
+                                    ((o >> 16) & 0xFFFF) as usize,
+                                ),
+                                sm[si],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let w1 = _mm512_mul_ps(
+                            _mm512_set1_ps(sc[si + 1]),
+                            apply_sign_mask16(
+                                load_f32x8x2_off(
+                                    lut_base,
+                                    ((o >> 32) & 0xFFFF) as usize,
+                                    (o >> 48) as usize,
+                                ),
+                                sm[si + 1],
+                                sign_bit_i32,
+                            ),
+                        );
+                        let x_slice0 = &panel.data[si];
+                        let x_slice1 = &panel.data[si + 1];
+                        for t in 0..M {
+                            acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                            acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                        }
+                    }
+                    reduce_and_accum_m(&acc, &mut y_acc, lr);
+                }
+            }
+            store_y_acc(&y_acc, y_ptrs, valid_rows);
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+define_iq2xs_kernels!(
+    gemv_iq2xs_tile128_vbmi,
+    gemm_iq2xs_tile128_m_vbmi,
+    "avx512f,avx512bw,avx512vl,avx512vbmi,f16c",
+    true
+);
+#[cfg(target_arch = "x86_64")]
+define_iq2xs_kernels!(
+    gemv_iq2xs_tile128_novbmi,
+    gemm_iq2xs_tile128_m_novbmi,
+    "avx512f,avx512bw,avx512vl,f16c",
+    false
+);
+
+// ============================================================================
+// 5. IQ2_S — 16 KiB 0-ULP FP16 LUT (`vcvtph2ps`) + Pre-Shifted u64 Offsets
+// ============================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
 unsafe fn gemv_iq2s_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
     use std::arch::x86_64::*;
 
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
+    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+    y_out[..valid_rows].fill(0.0);
     let k_tiles = cols / 256;
     let tbytes = 2624usize;
     let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
-    let grid_ptr = IQ2S_GRID.as_ptr() as *const i64;
+    let lut_base = IQ2S_GRID_F16.0.as_ptr() as *const u8;
+    let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+    let dup4 = _mm512_load_si512(DUP4_U16_LUT.0.as_ptr() as *const __m512i);
+    let shifts = _mm512_load_si512(IQ2S_SHIFT_U16.0.as_ptr() as *const __m512i);
+    let main_rows = valid_rows & !3;
 
     for kt in 0..k_tiles {
         let tile = tile_strip.as_ptr().add(kt * tbytes);
         let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
+
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(576) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(832) as *const i8, _MM_HINT_T0);
         }
 
         let d_arr = load_f16x32_lowbit(tile as *const u16);
@@ -366,209 +3013,1148 @@ unsafe fn gemv_iq2s_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f3
         let qh_base = tile.add(320);
         let qs_base = tile.add(576);
 
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let sc_row = sc_base.add(lr * 8);
-            let qh_row = qh_base.add(lr * 8);
-            let qs_row = qs_base.add(lr * 64);
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
-
-            for sub in 0..8 {
-                let sb = *sc_row.add(sub);
-                let db0 = _mm512_set1_ps(d * (0.5f32 + (sb & 0x0F) as f32) * 0.25f32);
-                let db1 = _mm512_set1_ps(d * (0.5f32 + (sb >> 4) as f32) * 0.25f32);
-                let h = *qh_row.add(sub) as i32;
-                let qp = qs_row.add(sub * 4);
-                let sp = qs_row.add(32 + sub * 4);
-
-                let idx4 = _mm_set_epi32(
-                    (*qp.add(3) as i32) | ((h << 2) & 0x300),
-                    (*qp.add(2) as i32) | ((h << 4) & 0x300),
-                    (*qp.add(1) as i32) | ((h << 6) & 0x300),
-                    (*qp as i32) | ((h << 8) & 0x300),
-                );
-                let g32_bytes = _mm256_i32gather_epi64(grid_ptr, idx4, 8);
-                let b_lo = _mm256_castsi256_si128(g32_bytes);
-                let b_hi = _mm256_extracti128_si256(g32_bytes, 1);
-
-                let m0 = read_u16_ptr(sp);
-                let m1 = read_u16_ptr(sp.add(2));
-
-                let p0 = fma_u8x16_masked_sign(b_lo, m0, sign_bit_i32, xv[sub * 2], _mm512_setzero_ps());
-                let p1 = fma_u8x16_masked_sign(b_hi, m1, sign_bit_i32, xv[sub * 2 + 1], _mm512_setzero_ps());
-                acc0 = _mm512_fmadd_ps(db0, p0, acc0);
-                acc1 = _mm512_fmadd_ps(db1, p1, acc1);
+        let mut lr = 0usize;
+        while lr < main_rows {
+            if lr + 4 < valid_rows {
+                let pf = qs_base.add((lr + 4) * 64);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
             }
 
-            y_out[lr] += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            let sc0 = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+            let sc1 = unpack_iq2_16scales(sc_base.add((lr + 1) * 8), d_arr[lr + 1], scale_lut);
+            let sc2 = unpack_iq2_16scales(sc_base.add((lr + 2) * 8), d_arr[lr + 2], scale_lut);
+            let sc3 = unpack_iq2_16scales(sc_base.add((lr + 3) * 8), d_arr[lr + 3], scale_lut);
+
+            let r0 = qs_base.add(lr * 64);
+            let r1 = qs_base.add((lr + 1) * 64);
+            let r2 = qs_base.add((lr + 2) * 64);
+            let r3 = qs_base.add((lr + 3) * 64);
+
+            let off0 = precompute_iq2s_offs(r0, qh_base.add(lr * 8), dup4, shifts);
+            let off1 = precompute_iq2s_offs(r1, qh_base.add((lr + 1) * 8), dup4, shifts);
+            let off2 = precompute_iq2s_offs(r2, qh_base.add((lr + 2) * 8), dup4, shifts);
+            let off3 = precompute_iq2s_offs(r3, qh_base.add((lr + 3) * 8), dup4, shifts);
+
+            let sp0 = r0.add(32);
+            let sp1 = r1.add(32);
+            let sp2 = r2.add(32);
+            let sp3 = r3.add(32);
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+
+            for sub in 0..8usize {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let si = sub * 2;
+                let sbi = sub * 4;
+
+                let o0 = off0[sub];
+                let w00 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        (o0 & 0xFFFF) as usize,
+                        ((o0 >> 16) & 0xFFFF) as usize,
+                    ),
+                    read_u16_ptr(sp0.add(sbi)),
+                    sign_bit_i32,
+                );
+                let w01 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        ((o0 >> 32) & 0xFFFF) as usize,
+                        (o0 >> 48) as usize,
+                    ),
+                    read_u16_ptr(sp0.add(sbi + 2)),
+                    sign_bit_i32,
+                );
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc0[si]), _mm512_mul_ps(w00, xv0), a0);
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc0[si + 1]), _mm512_mul_ps(w01, xv1), a0);
+
+                let o1 = off1[sub];
+                let w10 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        (o1 & 0xFFFF) as usize,
+                        ((o1 >> 16) & 0xFFFF) as usize,
+                    ),
+                    read_u16_ptr(sp1.add(sbi)),
+                    sign_bit_i32,
+                );
+                let w11 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        ((o1 >> 32) & 0xFFFF) as usize,
+                        (o1 >> 48) as usize,
+                    ),
+                    read_u16_ptr(sp1.add(sbi + 2)),
+                    sign_bit_i32,
+                );
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc1[si]), _mm512_mul_ps(w10, xv0), a1);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc1[si + 1]), _mm512_mul_ps(w11, xv1), a1);
+
+                let o2 = off2[sub];
+                let w20 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        (o2 & 0xFFFF) as usize,
+                        ((o2 >> 16) & 0xFFFF) as usize,
+                    ),
+                    read_u16_ptr(sp2.add(sbi)),
+                    sign_bit_i32,
+                );
+                let w21 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        ((o2 >> 32) & 0xFFFF) as usize,
+                        (o2 >> 48) as usize,
+                    ),
+                    read_u16_ptr(sp2.add(sbi + 2)),
+                    sign_bit_i32,
+                );
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc2[si]), _mm512_mul_ps(w20, xv0), a2);
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(sc2[si + 1]), _mm512_mul_ps(w21, xv1), a2);
+
+                let o3 = off3[sub];
+                let w30 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        (o3 & 0xFFFF) as usize,
+                        ((o3 >> 16) & 0xFFFF) as usize,
+                    ),
+                    read_u16_ptr(sp3.add(sbi)),
+                    sign_bit_i32,
+                );
+                let w31 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        ((o3 >> 32) & 0xFFFF) as usize,
+                        (o3 >> 48) as usize,
+                    ),
+                    read_u16_ptr(sp3.add(sbi + 2)),
+                    sign_bit_i32,
+                );
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc3[si]), _mm512_mul_ps(w30, xv0), a3);
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(sc3[si + 1]), _mm512_mul_ps(w31, xv1), a3);
+            }
+
+            hsum4_add_to_y(a0, a1, a2, a3, y_out.as_mut_ptr().add(lr));
+            lr += 4;
+        }
+
+        for lr in main_rows..valid_rows {
+            let sc = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+            let r = qs_base.add(lr * 64);
+            let off = precompute_iq2s_offs(r, qh_base.add(lr * 8), dup4, shifts);
+            let sp = r.add(32);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            for (sub, &o) in off.iter().enumerate() {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let si = sub * 2;
+                let w0 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        (o & 0xFFFF) as usize,
+                        ((o >> 16) & 0xFFFF) as usize,
+                    ),
+                    read_u16_ptr(sp.add(sub * 4)),
+                    sign_bit_i32,
+                );
+                let w1 = apply_sign_mask16(
+                    load_iq2s_f16x8x2_off(
+                        lut_base,
+                        ((o >> 32) & 0xFFFF) as usize,
+                        (o >> 48) as usize,
+                    ),
+                    read_u16_ptr(sp.add(sub * 4 + 2)),
+                    sign_bit_i32,
+                );
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(sc[si]), _mm512_mul_ps(w0, xv0), a0);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(sc[si + 1]), _mm512_mul_ps(w1, xv1), a1);
+            }
+            y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1));
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+unsafe fn gemm_iq2s_tile128_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let k_tiles = cols / 256;
+    let tbytes = 2624usize;
+    let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+    let lut_base = IQ2S_GRID_F16.0.as_ptr() as *const u8;
+    let scale_lut = _mm512_load_ps(IQ2_SCALE_LUT.0.as_ptr());
+    let dup4 = _mm512_load_si512(DUP4_U16_LUT.0.as_ptr() as *const __m512i);
+    let shifts = _mm512_load_si512(IQ2S_SHIFT_U16.0.as_ptr() as *const __m512i);
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+    let mut y_acc = [[0.0f32; 32]; M];
+    let mut panel = AlignedXPanel256::<M> {
+        data: [[[0.0f32; 16]; M]; 16],
+    };
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * tbytes);
+        pack_x256(x_ptrs, kt * 256, &mut panel);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(576) as *const i8, _MM_HINT_T0);
+        }
+
+        let d_arr = load_f16x32_lowbit(tile as *const u16);
+        let sc_base = tile.add(64);
+        let qh_base = tile.add(320);
+        let qs_base = tile.add(576);
+
+        let mut lr = 0usize;
+        while lr < main_rows {
+            let sc0 = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+            let sc1 = unpack_iq2_16scales(sc_base.add((lr + 1) * 8), d_arr[lr + 1], scale_lut);
+            let r0 = qs_base.add(lr * 64);
+            let r1 = qs_base.add((lr + 1) * 64);
+            let off0 = precompute_iq2s_offs(r0, qh_base.add(lr * 8), dup4, shifts);
+            let off1 = precompute_iq2s_offs(r1, qh_base.add((lr + 1) * 8), dup4, shifts);
+            let sp0 = r0.add(32);
+            let sp1 = r1.add(32);
+
+            let mut acc0 = [_mm512_setzero_ps(); M];
+            let mut acc1 = [_mm512_setzero_ps(); M];
+
+            for sub in 0..8usize {
+                let o0 = off0[sub];
+                let o1 = off1[sub];
+                let si = sub * 2;
+                let sbi = sub * 4;
+
+                let w00 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc0[si]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            (o0 & 0xFFFF) as usize,
+                            ((o0 >> 16) & 0xFFFF) as usize,
+                        ),
+                        read_u16_ptr(sp0.add(sbi)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w10 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc1[si]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            (o1 & 0xFFFF) as usize,
+                            ((o1 >> 16) & 0xFFFF) as usize,
+                        ),
+                        read_u16_ptr(sp1.add(sbi)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice0 = &panel.data[si];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                }
+
+                let w01 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc0[si + 1]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            ((o0 >> 32) & 0xFFFF) as usize,
+                            (o0 >> 48) as usize,
+                        ),
+                        read_u16_ptr(sp0.add(sbi + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w11 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc1[si + 1]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            ((o1 >> 32) & 0xFFFF) as usize,
+                            (o1 >> 48) as usize,
+                        ),
+                        read_u16_ptr(sp1.add(sbi + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice1 = &panel.data[si + 1];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                }
+            }
+
+            reduce_and_accum_m(&acc0, &mut y_acc, lr);
+            reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+            lr += 2;
+        }
+
+        if main_rows < valid_rows {
+            let lr = main_rows;
+            let sc = unpack_iq2_16scales(sc_base.add(lr * 8), d_arr[lr], scale_lut);
+            let r = qs_base.add(lr * 64);
+            let off = precompute_iq2s_offs(r, qh_base.add(lr * 8), dup4, shifts);
+            let sp = r.add(32);
+            let mut acc = [_mm512_setzero_ps(); M];
+            for (sub, &o) in off.iter().enumerate() {
+                let si = sub * 2;
+                let w0 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc[si]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            (o & 0xFFFF) as usize,
+                            ((o >> 16) & 0xFFFF) as usize,
+                        ),
+                        read_u16_ptr(sp.add(sub * 4)),
+                        sign_bit_i32,
+                    ),
+                );
+                let w1 = _mm512_mul_ps(
+                    _mm512_set1_ps(sc[si + 1]),
+                    apply_sign_mask16(
+                        load_iq2s_f16x8x2_off(
+                            lut_base,
+                            ((o >> 32) & 0xFFFF) as usize,
+                            (o >> 48) as usize,
+                        ),
+                        read_u16_ptr(sp.add(sub * 4 + 2)),
+                        sign_bit_i32,
+                    ),
+                );
+                let x_slice0 = &panel.data[si];
+                let x_slice1 = &panel.data[si + 1];
+                for t in 0..M {
+                    acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                    acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                }
+            }
+            reduce_and_accum_m(&acc, &mut y_acc, lr);
+        }
+    }
+    store_y_acc(&y_acc, y_ptrs, valid_rows);
+}
+
+// ============================================================================
+// 6. IQ1_S — 16 KiB Ternary `i8` LUT + Factored `x_sum32` Delta + 4-Row Blocking
+// ============================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
 unsafe fn gemv_iq1s_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
     use std::arch::x86_64::*;
 
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
+    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+    y_out[..valid_rows].fill(0.0);
     let k_tiles = cols / 256;
     let tbytes = 1600usize;
-    let grid_ptr = IQ1S_GRID_GPU.as_ptr() as *const i32;
-    let mask_lo = _mm_set1_epi8(0x0F);
-    let ones = _mm_set1_epi8(1);
+    let sign_bit_256 = _mm256_set1_epi32(i32::MIN);
+    let lut_u64 = IQ1S_GRID_I8.0.as_ptr() as *const u64;
+    let scale_lut_256 = _mm256_load_ps(IQ1_SCALE_LUT.0.as_ptr());
+    let dup4 = _mm512_load_si512(DUP4_U16_LUT.0.as_ptr() as *const __m512i);
+    let shifts = _mm512_load_si512(IQ1S_SHIFT_U16.0.as_ptr() as *const __m512i);
+    let main_rows = valid_rows & !3;
 
     for kt in 0..k_tiles {
         let tile = tile_strip.as_ptr().add(kt * tbytes);
         let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
+
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(576) as *const i8, _MM_HINT_T0);
         }
+
+        let x_sum32_delta = compute_x_sum32_delta(x_ptr);
+        let x_sum32_bits = _mm256_castps_si256(x_sum32_delta);
 
         let d_arr = load_f16x32_lowbit(tile as *const u16);
         let qh_base = tile.add(64);
         let qs_base = tile.add(576);
 
-        for lr in 0..valid_rows {
-            let d = d_arr[lr];
-            let qh_row = qh_base.add(lr * 16);
-            let qs_row = qs_base.add(lr * 32);
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
-
-            for sub in 0..8 {
-                let h = read_u16_ptr(qh_row.add(sub * 2));
-                let dl = _mm512_set1_ps(d * (2 * ((h >> 12) & 7) as u32 + 1) as f32);
-                let delta = _mm512_set1_ps(if (h & 0x8000) != 0 {
-                    -IQ1S_DELTA
-                } else {
-                    IQ1S_DELTA
-                });
-                let qp = qs_row.add(sub * 4);
-
-                let q4 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(read_u32_ptr(qp) as i32));
-                let h4 = _mm_set_epi32(
-                    (((h >> 9) & 7) as i32) << 8,
-                    (((h >> 6) & 7) as i32) << 8,
-                    (((h >> 3) & 7) as i32) << 8,
-                    ((h & 7) as i32) << 8,
-                );
-                // Gather all 4 u32 ternary entries (= 32 weights) in 1 SIMD gather!
-                let g4 = _mm_i32gather_epi32(grid_ptr, _mm_or_si128(q4, h4), 4);
-                let w_lo = _mm_sub_epi8(_mm_and_si128(g4, mask_lo), ones);
-                let w_hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(g4, 4), mask_lo), ones);
-
-                let pair0 = _mm_unpacklo_epi32(w_lo, w_hi);
-                let pair1 = _mm_unpackhi_epi32(w_lo, w_hi);
-
-                let v_lo = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(pair0)), delta);
-                let v_hi = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(pair1)), delta);
-
-                let p = _mm512_fmadd_ps(v_lo, xv[sub * 2], _mm512_mul_ps(v_hi, xv[sub * 2 + 1]));
-                if (sub & 1) == 0 {
-                    acc0 = _mm512_fmadd_ps(dl, p, acc0);
-                } else {
-                    acc1 = _mm512_fmadd_ps(dl, p, acc1);
-                }
+        let mut lr = 0usize;
+        while lr < main_rows {
+            if lr + 4 < valid_rows {
+                _mm_prefetch(qh_base.add((lr + 4) * 16) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(qs_base.add((lr + 4) * 32) as *const i8, _MM_HINT_T0);
             }
 
-            y_out[lr] += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            let mut dl_rows = [[0.0f32; 8]; 4];
+            let mut delta_corr = [0.0f32; 4];
+            let mut idx_rows = [[0u64; 8]; 4];
+
+            for r in 0..4usize {
+                let row = lr + r;
+                let qh8 = _mm_loadu_si128(qh_base.add(row * 16) as *const __m128i);
+                let ls = _mm256_and_si256(
+                    _mm256_srli_epi32(_mm256_cvtepu16_epi32(qh8), 12),
+                    _mm256_set1_epi32(7),
+                );
+                let dl_v = _mm256_mul_ps(
+                    _mm256_set1_ps(d_arr[row]),
+                    _mm256_permutexvar_ps(ls, scale_lut_256),
+                );
+                _mm256_storeu_ps(dl_rows[r].as_mut_ptr(), dl_v);
+
+                let neg_mask8 = _mm_movepi16_mask(qh8);
+                let xd = _mm256_castsi256_ps(_mm256_mask_xor_epi32(
+                    x_sum32_bits,
+                    neg_mask8,
+                    x_sum32_bits,
+                    sign_bit_256,
+                ));
+                delta_corr[r] = hsum1_ymm_ps(_mm256_mul_ps(dl_v, xd));
+                idx_rows[r] = precompute_iq1s_idxs(qs_base.add(row * 32), qh8, dup4, shifts);
+            }
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+
+            for sub in 0..8usize {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+
+                let i0 = idx_rows[0][sub];
+                let w00 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i0 & 0xFFFF) as usize,
+                    ((i0 >> 16) & 0xFFFF) as usize,
+                );
+                let w01 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i0 >> 32) & 0xFFFF) as usize,
+                    (i0 >> 48) as usize,
+                );
+                let p0 = _mm512_fmadd_ps(w01, xv1, _mm512_mul_ps(w00, xv0));
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[0][sub]), p0, a0);
+
+                let i1 = idx_rows[1][sub];
+                let w10 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i1 & 0xFFFF) as usize,
+                    ((i1 >> 16) & 0xFFFF) as usize,
+                );
+                let w11 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i1 >> 32) & 0xFFFF) as usize,
+                    (i1 >> 48) as usize,
+                );
+                let p1 = _mm512_fmadd_ps(w11, xv1, _mm512_mul_ps(w10, xv0));
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[1][sub]), p1, a1);
+
+                let i2 = idx_rows[2][sub];
+                let w20 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i2 & 0xFFFF) as usize,
+                    ((i2 >> 16) & 0xFFFF) as usize,
+                );
+                let w21 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i2 >> 32) & 0xFFFF) as usize,
+                    (i2 >> 48) as usize,
+                );
+                let p2 = _mm512_fmadd_ps(w21, xv1, _mm512_mul_ps(w20, xv0));
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[2][sub]), p2, a2);
+
+                let i3 = idx_rows[3][sub];
+                let w30 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i3 & 0xFFFF) as usize,
+                    ((i3 >> 16) & 0xFFFF) as usize,
+                );
+                let w31 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i3 >> 32) & 0xFFFF) as usize,
+                    (i3 >> 48) as usize,
+                );
+                let p3 = _mm512_fmadd_ps(w31, xv1, _mm512_mul_ps(w30, xv0));
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[3][sub]), p3, a3);
+            }
+
+            let y_ptr = y_out.as_mut_ptr().add(lr);
+            let sum4 = _mm_add_ps(hsum4_zmm_ps(a0, a1, a2, a3), _mm_loadu_ps(delta_corr.as_ptr()));
+            _mm_storeu_ps(y_ptr, _mm_add_ps(_mm_loadu_ps(y_ptr), sum4));
+            lr += 4;
+        }
+
+        for lr in main_rows..valid_rows {
+            let qh8 = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let ls = _mm256_and_si256(
+                _mm256_srli_epi32(_mm256_cvtepu16_epi32(qh8), 12),
+                _mm256_set1_epi32(7),
+            );
+            let dl_v = _mm256_mul_ps(
+                _mm256_set1_ps(d_arr[lr]),
+                _mm256_permutexvar_ps(ls, scale_lut_256),
+            );
+            let mut dl = [0.0f32; 8];
+            _mm256_storeu_ps(dl.as_mut_ptr(), dl_v);
+            let neg_mask8 = _mm_movepi16_mask(qh8);
+            let xd = _mm256_castsi256_ps(_mm256_mask_xor_epi32(
+                x_sum32_bits,
+                neg_mask8,
+                x_sum32_bits,
+                sign_bit_256,
+            ));
+            let corr = hsum1_ymm_ps(_mm256_mul_ps(dl_v, xd));
+            let idxs = precompute_iq1s_idxs(qs_base.add(lr * 32), qh8, dup4, shifts);
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            for sub in 0..8usize {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let iw = idxs[sub];
+                let w0 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (iw & 0xFFFF) as usize,
+                    ((iw >> 16) & 0xFFFF) as usize,
+                );
+                let w1 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((iw >> 32) & 0xFFFF) as usize,
+                    (iw >> 48) as usize,
+                );
+                let p = _mm512_fmadd_ps(w1, xv1, _mm512_mul_ps(w0, xv0));
+                let db = _mm512_set1_ps(dl[sub]);
+                if (sub & 1) == 0 {
+                    a0 = _mm512_fmadd_ps(db, p, a0);
+                } else {
+                    a1 = _mm512_fmadd_ps(db, p, a1);
+                }
+            }
+            y_out[lr] += hsum1_zmm_ps(_mm512_add_ps(a0, a1)) + corr;
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+unsafe fn gemm_iq1s_tile128_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let k_tiles = cols / 256;
+    let tbytes = 1600usize;
+    let sign_bit_256 = _mm256_set1_epi32(i32::MIN);
+    let lut_u64 = IQ1S_GRID_I8.0.as_ptr() as *const u64;
+    let scale_lut_256 = _mm256_load_ps(IQ1_SCALE_LUT.0.as_ptr());
+    let dup4 = _mm512_load_si512(DUP4_U16_LUT.0.as_ptr() as *const __m512i);
+    let shifts = _mm512_load_si512(IQ1S_SHIFT_U16.0.as_ptr() as *const __m512i);
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+    let mut y_acc = [[0.0f32; 32]; M];
+    let mut panel = AlignedXPanel256::<M> {
+        data: [[[0.0f32; 16]; M]; 16],
+    };
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * tbytes);
+        let x_sum32_delta = pack_x256_and_sum32_delta(x_ptrs, kt * 256, &mut panel);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(576) as *const i8, _MM_HINT_T0);
+        }
+
+        let d_arr = load_f16x32_lowbit(tile as *const u16);
+        let qh_base = tile.add(64);
+        let qs_base = tile.add(576);
+
+        let mut lr = 0usize;
+        while lr < main_rows {
+            let qh0 = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let qh1 = _mm_loadu_si128(qh_base.add((lr + 1) * 16) as *const __m128i);
+            let ls0 = _mm256_and_si256(
+                _mm256_srli_epi32(_mm256_cvtepu16_epi32(qh0), 12),
+                _mm256_set1_epi32(7),
+            );
+            let ls1 = _mm256_and_si256(
+                _mm256_srli_epi32(_mm256_cvtepu16_epi32(qh1), 12),
+                _mm256_set1_epi32(7),
+            );
+            let dl0_v = _mm256_mul_ps(
+                _mm256_set1_ps(d_arr[lr]),
+                _mm256_permutexvar_ps(ls0, scale_lut_256),
+            );
+            let dl1_v = _mm256_mul_ps(
+                _mm256_set1_ps(d_arr[lr + 1]),
+                _mm256_permutexvar_ps(ls1, scale_lut_256),
+            );
+            let mut dl0 = [0.0f32; 8];
+            let mut dl1 = [0.0f32; 8];
+            _mm256_storeu_ps(dl0.as_mut_ptr(), dl0_v);
+            _mm256_storeu_ps(dl1.as_mut_ptr(), dl1_v);
+
+            let neg0 = _mm_movepi16_mask(qh0);
+            let neg1 = _mm_movepi16_mask(qh1);
+            for t in 0..M {
+                let xb = _mm256_castps_si256(x_sum32_delta[t]);
+                let xd0 = _mm256_castsi256_ps(_mm256_mask_xor_epi32(xb, neg0, xb, sign_bit_256));
+                let xd1 = _mm256_castsi256_ps(_mm256_mask_xor_epi32(xb, neg1, xb, sign_bit_256));
+                y_acc[t][lr] += hsum1_ymm_ps(_mm256_mul_ps(dl0_v, xd0));
+                y_acc[t][lr + 1] += hsum1_ymm_ps(_mm256_mul_ps(dl1_v, xd1));
+            }
+
+            let idx0 = precompute_iq1s_idxs(qs_base.add(lr * 32), qh0, dup4, shifts);
+            let idx1 = precompute_iq1s_idxs(qs_base.add((lr + 1) * 32), qh1, dup4, shifts);
+
+            let mut acc0 = [_mm512_setzero_ps(); M];
+            let mut acc1 = [_mm512_setzero_ps(); M];
+
+            for sub in 0..8usize {
+                let db0 = _mm512_set1_ps(dl0[sub]);
+                let db1 = _mm512_set1_ps(dl1[sub]);
+                let i0 = idx0[sub];
+                let i1 = idx1[sub];
+
+                let w00 = _mm512_mul_ps(
+                    db0,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (i0 & 0xFFFF) as usize,
+                        ((i0 >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let w10 = _mm512_mul_ps(
+                    db1,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (i1 & 0xFFFF) as usize,
+                        ((i1 >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let x_slice0 = &panel.data[sub * 2];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                }
+
+                let w01 = _mm512_mul_ps(
+                    db0,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((i0 >> 32) & 0xFFFF) as usize,
+                        (i0 >> 48) as usize,
+                    ),
+                );
+                let w11 = _mm512_mul_ps(
+                    db1,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((i1 >> 32) & 0xFFFF) as usize,
+                        (i1 >> 48) as usize,
+                    ),
+                );
+                let x_slice1 = &panel.data[sub * 2 + 1];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                }
+            }
+
+            reduce_and_accum_m(&acc0, &mut y_acc, lr);
+            reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+            lr += 2;
+        }
+
+        if main_rows < valid_rows {
+            let lr = main_rows;
+            let qh = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let ls = _mm256_and_si256(
+                _mm256_srli_epi32(_mm256_cvtepu16_epi32(qh), 12),
+                _mm256_set1_epi32(7),
+            );
+            let dl_v = _mm256_mul_ps(
+                _mm256_set1_ps(d_arr[lr]),
+                _mm256_permutexvar_ps(ls, scale_lut_256),
+            );
+            let mut dl = [0.0f32; 8];
+            _mm256_storeu_ps(dl.as_mut_ptr(), dl_v);
+            let neg = _mm_movepi16_mask(qh);
+            for t in 0..M {
+                let xb = _mm256_castps_si256(x_sum32_delta[t]);
+                let xd = _mm256_castsi256_ps(_mm256_mask_xor_epi32(xb, neg, xb, sign_bit_256));
+                y_acc[t][lr] += hsum1_ymm_ps(_mm256_mul_ps(dl_v, xd));
+            }
+            let idxs = precompute_iq1s_idxs(qs_base.add(lr * 32), qh, dup4, shifts);
+            let mut acc = [_mm512_setzero_ps(); M];
+            for sub in 0..8usize {
+                let db = _mm512_set1_ps(dl[sub]);
+                let iw = idxs[sub];
+                let w0 = _mm512_mul_ps(
+                    db,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (iw & 0xFFFF) as usize,
+                        ((iw >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let w1 = _mm512_mul_ps(
+                    db,
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((iw >> 32) & 0xFFFF) as usize,
+                        (iw >> 48) as usize,
+                    ),
+                );
+                let x_slice0 = &panel.data[sub * 2];
+                let x_slice1 = &panel.data[sub * 2 + 1];
+                for t in 0..M {
+                    acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                    acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                }
+            }
+            reduce_and_accum_m(&acc, &mut y_acc, lr);
+        }
+    }
+    store_y_acc(&y_acc, y_ptrs, valid_rows);
+}
+
+// ============================================================================
+// 7. IQ1_M — 16 KiB Ternary `i8` LUT + Split 32-Delta Factoring + 4-Row Blocking
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
 unsafe fn gemv_iq1m_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
     use std::arch::x86_64::*;
 
-    let valid_rows = y_out.len();
-    y_out.fill(0.0);
+    let valid_rows = y_out.len().min(OFLO_TILE_ROWS);
+    y_out[..valid_rows].fill(0.0);
     let k_tiles = cols / 256;
     let tbytes = 1792usize;
-    let grid_ptr = IQ1S_GRID_GPU.as_ptr() as *const i32;
-    let mask_lo = _mm_set1_epi8(0x0F);
-    let ones = _mm_set1_epi8(1);
+    let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+    let lut_u64 = IQ1S_GRID_I8.0.as_ptr() as *const u64;
+    let scale_lut = _mm512_load_ps(IQ1_SCALE_LUT.0.as_ptr());
+    let sc_dup_idx = _mm512_load_si512(IQ1M_SC_DUP_IDX.0.as_ptr() as *const __m512i);
+    let sc_shift = _mm512_load_si512(IQ1M_SC_SHIFT.0.as_ptr() as *const __m512i);
+    let main_rows = valid_rows & !3;
 
     for kt in 0..k_tiles {
         let tile = tile_strip.as_ptr().add(kt * tbytes);
         let x_ptr = x.as_ptr().add(kt * 256);
-        let mut xv = [_mm512_setzero_ps(); 16];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            *slot = _mm512_loadu_ps(x_ptr.add(i * 16));
+
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(768) as *const i8, _MM_HINT_T0);
+        }
+
+        let (xd_even, xd_odd) = compute_x_sum8_delta_split(x_ptr);
+        let xd_even_bits = _mm512_castps_si512(xd_even);
+        let xd_odd_bits = _mm512_castps_si512(xd_odd);
+
+        let sc_base = tile;
+        let qh_base = tile.add(256);
+        let qs_base = tile.add(768);
+
+        let mut lr = 0usize;
+        while lr < main_rows {
+            if lr + 4 < valid_rows {
+                _mm_prefetch(qh_base.add((lr + 4) * 16) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(qs_base.add((lr + 4) * 32) as *const i8, _MM_HINT_T0);
+            }
+
+            // Batch F16C conversion of 4 rows' `d` scales in 1 instruction.
+            let db4 = (iq1m_row_d_bits(sc_base.add(lr * 8)) as u64)
+                | ((iq1m_row_d_bits(sc_base.add((lr + 1) * 8)) as u64) << 16)
+                | ((iq1m_row_d_bits(sc_base.add((lr + 2) * 8)) as u64) << 32)
+                | ((iq1m_row_d_bits(sc_base.add((lr + 3) * 8)) as u64) << 48);
+            let mut d4 = [0.0f32; 4];
+            _mm_storeu_ps(d4.as_mut_ptr(), _mm_cvtph_ps(_mm_cvtsi64_si128(db4 as i64)));
+
+            let mut dl_rows = [[0.0f32; 16]; 4];
+            let mut delta_corr = [0.0f32; 4];
+            let mut idx_rows = [[0u64; 8]; 4];
+
+            for r in 0..4usize {
+                let row = lr + r;
+                let (dl_v, dl_arr) = unpack_iq1m_16scales(
+                    sc_base.add(row * 8),
+                    d4[r],
+                    sc_dup_idx,
+                    sc_shift,
+                    scale_lut,
+                );
+                dl_rows[r] = dl_arr;
+
+                let qh16 = _mm_loadu_si128(qh_base.add(row * 16) as *const __m128i);
+                let mask_odd = _mm_movepi8_mask(qh16);
+                let mask_even = _mm_movepi8_mask(_mm_slli_epi16(qh16, 4));
+                let se = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+                    xd_even_bits,
+                    mask_even,
+                    xd_even_bits,
+                    sign_bit_i32,
+                ));
+                let so = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+                    xd_odd_bits,
+                    mask_odd,
+                    xd_odd_bits,
+                    sign_bit_i32,
+                ));
+                delta_corr[r] = hsum1_zmm_ps(_mm512_mul_ps(dl_v, _mm512_add_ps(se, so)));
+                idx_rows[r] = precompute_iq1m_idxs(qs_base.add(row * 32), qh16);
+            }
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+
+            let mut sub = 0usize;
+            while sub < 8 {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let si = sub * 2;
+
+                let i0 = idx_rows[0][sub];
+                let w00 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i0 & 0xFFFF) as usize,
+                    ((i0 >> 16) & 0xFFFF) as usize,
+                );
+                let w01 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i0 >> 32) & 0xFFFF) as usize,
+                    (i0 >> 48) as usize,
+                );
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[0][si]), _mm512_mul_ps(w00, xv0), a0);
+                a0 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(dl_rows[0][si + 1]),
+                    _mm512_mul_ps(w01, xv1),
+                    a0,
+                );
+
+                let i1 = idx_rows[1][sub];
+                let w10 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i1 & 0xFFFF) as usize,
+                    ((i1 >> 16) & 0xFFFF) as usize,
+                );
+                let w11 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i1 >> 32) & 0xFFFF) as usize,
+                    (i1 >> 48) as usize,
+                );
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[1][si]), _mm512_mul_ps(w10, xv0), a1);
+                a1 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(dl_rows[1][si + 1]),
+                    _mm512_mul_ps(w11, xv1),
+                    a1,
+                );
+
+                let i2 = idx_rows[2][sub];
+                let w20 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i2 & 0xFFFF) as usize,
+                    ((i2 >> 16) & 0xFFFF) as usize,
+                );
+                let w21 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i2 >> 32) & 0xFFFF) as usize,
+                    (i2 >> 48) as usize,
+                );
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[2][si]), _mm512_mul_ps(w20, xv0), a2);
+                a2 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(dl_rows[2][si + 1]),
+                    _mm512_mul_ps(w21, xv1),
+                    a2,
+                );
+
+                let i3 = idx_rows[3][sub];
+                let w30 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (i3 & 0xFFFF) as usize,
+                    ((i3 >> 16) & 0xFFFF) as usize,
+                );
+                let w31 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((i3 >> 32) & 0xFFFF) as usize,
+                    (i3 >> 48) as usize,
+                );
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(dl_rows[3][si]), _mm512_mul_ps(w30, xv0), a3);
+                a3 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(dl_rows[3][si + 1]),
+                    _mm512_mul_ps(w31, xv1),
+                    a3,
+                );
+                sub += 1;
+            }
+
+            let y_ptr = y_out.as_mut_ptr().add(lr);
+            let sum4 = _mm_add_ps(hsum4_zmm_ps(a0, a1, a2, a3), _mm_loadu_ps(delta_corr.as_ptr()));
+            _mm_storeu_ps(y_ptr, _mm_add_ps(_mm_loadu_ps(y_ptr), sum4));
+            lr += 4;
+        }
+
+        for (lr, y_slot) in y_out.iter_mut().enumerate().take(valid_rows).skip(main_rows) {
+            let d_bits = iq1m_row_d_bits(sc_base.add(lr * 8));
+            let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
+            let (dl_v, dl) =
+                unpack_iq1m_16scales(sc_base.add(lr * 8), d, sc_dup_idx, sc_shift, scale_lut);
+            let qh16 = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let mask_odd = _mm_movepi8_mask(qh16);
+            let mask_even = _mm_movepi8_mask(_mm_slli_epi16(qh16, 4));
+            let se = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+                xd_even_bits,
+                mask_even,
+                xd_even_bits,
+                sign_bit_i32,
+            ));
+            let so = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+                xd_odd_bits,
+                mask_odd,
+                xd_odd_bits,
+                sign_bit_i32,
+            ));
+            let corr = hsum1_zmm_ps(_mm512_mul_ps(dl_v, _mm512_add_ps(se, so)));
+            let idxs = precompute_iq1m_idxs(qs_base.add(lr * 32), qh16);
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            for (sub, &iw) in idxs.iter().enumerate() {
+                let xv0 = _mm512_loadu_ps(x_ptr.add(sub * 32));
+                let xv1 = _mm512_loadu_ps(x_ptr.add(sub * 32 + 16));
+                let si = sub * 2;
+                let w0 = load_iq1_i8x8x2(
+                    lut_u64,
+                    (iw & 0xFFFF) as usize,
+                    ((iw >> 16) & 0xFFFF) as usize,
+                );
+                let w1 = load_iq1_i8x8x2(
+                    lut_u64,
+                    ((iw >> 32) & 0xFFFF) as usize,
+                    (iw >> 48) as usize,
+                );
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(dl[si]), _mm512_mul_ps(w0, xv0), a0);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(dl[si + 1]), _mm512_mul_ps(w1, xv1), a1);
+            }
+            *y_slot += hsum1_zmm_ps(_mm512_add_ps(a0, a1)) + corr;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+unsafe fn gemm_iq1m_tile128_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_ptrs: &[*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let k_tiles = cols / 256;
+    let tbytes = 1792usize;
+    let sign_bit_i32 = _mm512_set1_epi32(i32::MIN);
+    let lut_u64 = IQ1S_GRID_I8.0.as_ptr() as *const u64;
+    let scale_lut = _mm512_load_ps(IQ1_SCALE_LUT.0.as_ptr());
+    let sc_dup_idx = _mm512_load_si512(IQ1M_SC_DUP_IDX.0.as_ptr() as *const __m512i);
+    let sc_shift = _mm512_load_si512(IQ1M_SC_SHIFT.0.as_ptr() as *const __m512i);
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let main_rows = valid_rows & !1;
+    let mut y_acc = [[0.0f32; 32]; M];
+    let mut panel = AlignedXPanel256::<M> {
+        data: [[[0.0f32; 16]; M]; 16],
+    };
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * tbytes);
+        let (xd_evens, xd_odds) = pack_x256_and_sum8_delta(x_ptrs, kt * 256, &mut panel);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(768) as *const i8, _MM_HINT_T0);
         }
 
         let sc_base = tile;
         let qh_base = tile.add(256);
         let qs_base = tile.add(768);
 
-        for (lr, y_slot) in y_out.iter_mut().enumerate().take(valid_rows) {
-            let sc_row = sc_base.add(lr * 8);
-            let qh_row = qh_base.add(lr * 16);
-            let qs_row = qs_base.add(lr * 32);
+        let mut lr = 0usize;
+        while lr < main_rows {
+            let db2 = (iq1m_row_d_bits(sc_base.add(lr * 8)) as u32)
+                | ((iq1m_row_d_bits(sc_base.add((lr + 1) * 8)) as u32) << 16);
+            let mut d2 = [0.0f32; 4];
+            _mm_storeu_ps(d2.as_mut_ptr(), _mm_cvtph_ps(_mm_cvtsi32_si128(db2 as i32)));
 
-            let sc0 = read_u16_ptr(sc_row);
-            let sc1 = read_u16_ptr(sc_row.add(2));
-            let sc2 = read_u16_ptr(sc_row.add(4));
-            let sc3 = read_u16_ptr(sc_row.add(6));
-            let d_bits =
-                (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
-            let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
-            let sc_pairs = [sc0, sc1, sc2, sc3];
+            let (dl0_v, dl0) = unpack_iq1m_16scales(
+                sc_base.add(lr * 8),
+                d2[0],
+                sc_dup_idx,
+                sc_shift,
+                scale_lut,
+            );
+            let (dl1_v, dl1) = unpack_iq1m_16scales(
+                sc_base.add((lr + 1) * 8),
+                d2[1],
+                sc_dup_idx,
+                sc_shift,
+                scale_lut,
+            );
 
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
+            let qh0 = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let qh1 = _mm_loadu_si128(qh_base.add((lr + 1) * 16) as *const __m128i);
+            let mo0 = _mm_movepi8_mask(qh0);
+            let me0 = _mm_movepi8_mask(_mm_slli_epi16(qh0, 4));
+            let mo1 = _mm_movepi8_mask(qh1);
+            let me1 = _mm_movepi8_mask(_mm_slli_epi16(qh1, 4));
 
-            for sub in 0..8 {
-                let sc_pair = sc_pairs[sub >> 1];
-                let shift = 6 * (sub & 1);
-                let dl1 = _mm512_set1_ps(d * (2 * ((sc_pair >> shift) & 7) as u32 + 1) as f32);
-                let dl2 =
-                    _mm512_set1_ps(d * (2 * ((sc_pair >> (shift + 3)) & 7) as u32 + 1) as f32);
-
-                let qp = qs_row.add(sub * 4);
-                let hp = qh_row.add(sub * 2);
-                let h0 = *hp as i32;
-                let h1 = *hp.add(1) as i32;
-
-                let q4 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(read_u32_ptr(qp) as i32));
-                let h4 = _mm_set_epi32(
-                    (h1 << 4) & 0x700,
-                    (h1 << 8) & 0x700,
-                    (h0 << 4) & 0x700,
-                    (h0 << 8) & 0x700,
-                );
-                let g4 = _mm_i32gather_epi32(grid_ptr, _mm_or_si128(q4, h4), 4);
-                let w_lo = _mm_sub_epi8(_mm_and_si128(g4, mask_lo), ones);
-                let w_hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(g4, 4), mask_lo), ones);
-
-                let pair0 = _mm_unpacklo_epi32(w_lo, w_hi);
-                let pair1 = _mm_unpackhi_epi32(w_lo, w_hi);
-
-                let d0 = if (h0 & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
-                let d1 = if (h0 & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
-                let d2 = if (h1 & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
-                let d3 = if (h1 & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
-
-                let delta_lo = _mm512_set_ps(
-                    d1, d1, d1, d1, d1, d1, d1, d1, d0, d0, d0, d0, d0, d0, d0, d0,
-                );
-                let delta_hi = _mm512_set_ps(
-                    d3, d3, d3, d3, d3, d3, d3, d3, d2, d2, d2, d2, d2, d2, d2, d2,
-                );
-
-                let v_lo = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(pair0)), delta_lo);
-                let v_hi = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(pair1)), delta_hi);
-
-                acc0 = _mm512_fmadd_ps(_mm512_mul_ps(dl1, v_lo), xv[sub * 2], acc0);
-                acc1 = _mm512_fmadd_ps(_mm512_mul_ps(dl2, v_hi), xv[sub * 2 + 1], acc1);
+            for t in 0..M {
+                let eb = _mm512_castps_si512(xd_evens[t]);
+                let ob = _mm512_castps_si512(xd_odds[t]);
+                let se0 = _mm512_castsi512_ps(_mm512_mask_xor_epi32(eb, me0, eb, sign_bit_i32));
+                let so0 = _mm512_castsi512_ps(_mm512_mask_xor_epi32(ob, mo0, ob, sign_bit_i32));
+                let se1 = _mm512_castsi512_ps(_mm512_mask_xor_epi32(eb, me1, eb, sign_bit_i32));
+                let so1 = _mm512_castsi512_ps(_mm512_mask_xor_epi32(ob, mo1, ob, sign_bit_i32));
+                y_acc[t][lr] += hsum1_zmm_ps(_mm512_mul_ps(dl0_v, _mm512_add_ps(se0, so0)));
+                y_acc[t][lr + 1] += hsum1_zmm_ps(_mm512_mul_ps(dl1_v, _mm512_add_ps(se1, so1)));
             }
 
-            *y_slot += _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            let idx0 = precompute_iq1m_idxs(qs_base.add(lr * 32), qh0);
+            let idx1 = precompute_iq1m_idxs(qs_base.add((lr + 1) * 32), qh1);
+
+            let mut acc0 = [_mm512_setzero_ps(); M];
+            let mut acc1 = [_mm512_setzero_ps(); M];
+
+            for sub in 0..8usize {
+                let i0 = idx0[sub];
+                let i1 = idx1[sub];
+                let si = sub * 2;
+
+                let w00 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl0[si]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (i0 & 0xFFFF) as usize,
+                        ((i0 >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let w10 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl1[si]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (i1 & 0xFFFF) as usize,
+                        ((i1 >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let x_slice0 = &panel.data[si];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice0[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w00, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w10, xv, acc1[t]);
+                }
+
+                let w01 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl0[si + 1]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((i0 >> 32) & 0xFFFF) as usize,
+                        (i0 >> 48) as usize,
+                    ),
+                );
+                let w11 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl1[si + 1]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((i1 >> 32) & 0xFFFF) as usize,
+                        (i1 >> 48) as usize,
+                    ),
+                );
+                let x_slice1 = &panel.data[si + 1];
+                for t in 0..M {
+                    let xv = _mm512_load_ps(x_slice1[t].as_ptr());
+                    acc0[t] = _mm512_fmadd_ps(w01, xv, acc0[t]);
+                    acc1[t] = _mm512_fmadd_ps(w11, xv, acc1[t]);
+                }
+            }
+
+            reduce_and_accum_m(&acc0, &mut y_acc, lr);
+            reduce_and_accum_m(&acc1, &mut y_acc, lr + 1);
+            lr += 2;
+        }
+
+        if main_rows < valid_rows {
+            let lr = main_rows;
+            let d_bits = iq1m_row_d_bits(sc_base.add(lr * 8));
+            let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
+            let (dl_v, dl) =
+                unpack_iq1m_16scales(sc_base.add(lr * 8), d, sc_dup_idx, sc_shift, scale_lut);
+            let qh = _mm_loadu_si128(qh_base.add(lr * 16) as *const __m128i);
+            let mo = _mm_movepi8_mask(qh);
+            let me = _mm_movepi8_mask(_mm_slli_epi16(qh, 4));
+            for t in 0..M {
+                let eb = _mm512_castps_si512(xd_evens[t]);
+                let ob = _mm512_castps_si512(xd_odds[t]);
+                let se = _mm512_castsi512_ps(_mm512_mask_xor_epi32(eb, me, eb, sign_bit_i32));
+                let so = _mm512_castsi512_ps(_mm512_mask_xor_epi32(ob, mo, ob, sign_bit_i32));
+                y_acc[t][lr] += hsum1_zmm_ps(_mm512_mul_ps(dl_v, _mm512_add_ps(se, so)));
+            }
+            let idxs = precompute_iq1m_idxs(qs_base.add(lr * 32), qh);
+            let mut acc = [_mm512_setzero_ps(); M];
+            for (sub, &iw) in idxs.iter().enumerate() {
+                let si = sub * 2;
+                let w0 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl[si]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        (iw & 0xFFFF) as usize,
+                        ((iw >> 16) & 0xFFFF) as usize,
+                    ),
+                );
+                let w1 = _mm512_mul_ps(
+                    _mm512_set1_ps(dl[si + 1]),
+                    load_iq1_i8x8x2(
+                        lut_u64,
+                        ((iw >> 32) & 0xFFFF) as usize,
+                        (iw >> 48) as usize,
+                    ),
+                );
+                let x_slice0 = &panel.data[si];
+                let x_slice1 = &panel.data[si + 1];
+                for t in 0..M {
+                    acc[t] = _mm512_fmadd_ps(w0, _mm512_load_ps(x_slice0[t].as_ptr()), acc[t]);
+                    acc[t] = _mm512_fmadd_ps(w1, _mm512_load_ps(x_slice1[t].as_ptr()), acc[t]);
+                }
+            }
+            reduce_and_accum_m(&acc, &mut y_acc, lr);
         }
     }
+    store_y_acc(&y_acc, y_ptrs, valid_rows);
 }
 
 // ============================================================================
@@ -1405,3 +4991,392 @@ pub(crate) const IQ1S_GRID_GPU: [u32; 2048] = [
 
 
 
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::{avx2_fallback, detect_cpu_features, repack_raw_gguf_to_tile128};
+
+    const LOWBIT_QUANTS: [QuantFormat; 7] = [
+        QuantFormat::IQ3S,
+        QuantFormat::IQ3XXS,
+        QuantFormat::IQ2XXS,
+        QuantFormat::IQ2XS,
+        QuantFormat::IQ2S,
+        QuantFormat::IQ1S,
+        QuantFormat::IQ1M,
+    ];
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn f32_to_f16_bits(val: f32) -> u16 {
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = bits & 0x007F_FFFF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+        }
+    }
+
+    fn make_raw_lowbit_matrix(rows: usize, cols: usize, quant: QuantFormat, seed: u64) -> Vec<u8> {
+        let bbytes = quant.raw_block_bytes();
+        let nblocks = cols / 256;
+        let mut raw = vec![0u8; rows * nblocks * bbytes];
+        let mut st = seed ^ ((quant as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+        for r in 0..rows {
+            for b in 0..nblocks {
+                let off = (r * nblocks + b) * bbytes;
+                let blk = &mut raw[off..off + bbytes];
+                for byte in blk.iter_mut() {
+                    *byte = (xorshift64(&mut st) & 0xFF) as u8;
+                }
+                // Write valid finite normal FP16 super-scale so tests exercise full numeric range
+                // without NaNs/Infs/subnormals.
+                let s = (((xorshift64(&mut st) & 0xFF) as f32) / 255.0 - 0.5) * 0.04;
+                let d_val = if s.abs() < 0.002 { 0.005 } else { s };
+                let d16 = f32_to_f16_bits(d_val);
+                match quant {
+                    QuantFormat::IQ1M => {
+                        // IQ1_M packs d across top nibbles of scales[0..8] (4 u16s at bytes 48..56)
+                        for i in 0..4usize {
+                            let lo = u16::from_le_bytes([blk[48 + i * 2], blk[48 + i * 2 + 1]]) & 0x0FFF;
+                            let nib = (d16 >> (i * 4)) & 0x000F;
+                            let w = lo | (nib << 12);
+                            let le = w.to_le_bytes();
+                            blk[48 + i * 2] = le[0];
+                            blk[48 + i * 2 + 1] = le[1];
+                        }
+                    }
+                    _ => {
+                        let le = d16.to_le_bytes();
+                        blk[0] = le[0];
+                        blk[1] = le[1];
+                    }
+                }
+            }
+        }
+        raw
+    }
+
+    fn make_x_vec(cols: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed;
+        (0..cols)
+            .map(|_| {
+                let v = (xorshift64(&mut st) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                v * 0.75
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lowbit_lut_exactness_0_ulp() {
+        let feat = detect_cpu_features();
+        // Verify u8_quarter_to_f16 is 0-ULP exact for all 0..=255 via F16C when available.
+        if feat.has_avx512_tile128() {
+            unsafe {
+                use std::arch::x86_64::*;
+                for v in 0u16..=255 {
+                    let h = u8_quarter_to_f16(v as u8);
+                    let f = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+                    assert_eq!(f.to_bits(), ((v as f32) * 0.25f32).to_bits());
+                }
+                for (i, &g) in IQ2S_GRID.iter().enumerate() {
+                    let mut got = [0.0f32; 8];
+                    let v = _mm256_cvtph_ps(_mm_load_si128(
+                        IQ2S_GRID_F16.0[i].as_ptr() as *const __m128i
+                    ));
+                    _mm256_storeu_ps(got.as_mut_ptr(), v);
+                    for (j, &val) in got.iter().enumerate() {
+                        let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
+                        assert_eq!(val.to_bits(), exp.to_bits(), "IQ2S_GRID_F16 mismatch at [{i}][{j}]");
+                    }
+                }
+            }
+        }
+        // Verify FP32 & i8 unpacked LUTs are 0-ULP exact vs canonical GGUF v3 tables.
+        for (i, &g) in IQ3S_GRID.iter().enumerate() {
+            for j in 0..4 {
+                assert_eq!(IQ3S_GRID_F32.0[i][j].to_bits(), (((g >> (j * 8)) & 0xFF) as f32).to_bits());
+            }
+        }
+        for (i, &g) in IQ3XXS_GRID.iter().enumerate() {
+            for j in 0..4 {
+                let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.5f32;
+                assert_eq!(IQ3XXS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+            }
+        }
+        for (i, &g) in IQ2XXS_GRID.iter().enumerate() {
+            for j in 0..8 {
+                let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
+                assert_eq!(IQ2XXS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+            }
+        }
+        for (i, &g) in IQ2XS_GRID.iter().enumerate() {
+            for j in 0..8 {
+                let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
+                assert_eq!(IQ2XS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+            }
+        }
+        for (i, &g) in IQ1S_GRID_GPU.iter().enumerate() {
+            for j in 0..4 {
+                assert_eq!(IQ1S_GRID_I8.0[i][j], (((g >> (j * 8)) & 0x0F) as i8) - 1);
+                assert_eq!(IQ1S_GRID_I8.0[i][4 + j], (((g >> (j * 8 + 4)) & 0x0F) as i8) - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn lowbit_gemv_parity_all_7_quants_and_odd_rows() {
+        let feat = detect_cpu_features();
+        if !feat.has_avx512_tile128() {
+            return;
+        }
+        for &cols in &[256usize, 512, 1024] {
+            let x = make_x_vec(cols, 0xCAFE_BABE_1234_5678 ^ cols as u64);
+            for &quant in &LOWBIT_QUANTS {
+                let raw_full = make_raw_lowbit_matrix(32, cols, quant, 0xDEAD_BEEF_0001 ^ cols as u64);
+                let row_bytes = (cols / 256) * quant.raw_block_bytes();
+                let mut ref_y = [0.0f32; 32];
+                for r in 0..32 {
+                    ref_y[r] = avx2_fallback::dot_raw_row_scalar(
+                        &raw_full[r * row_bytes..(r + 1) * row_bytes],
+                        &x,
+                        quant,
+                    );
+                    assert!(ref_y[r].is_finite());
+                }
+                let strip = repack_raw_gguf_to_tile128(&raw_full, 32, cols, quant);
+
+                for &valid_rows in &[1usize, 2, 3, 4, 5, 7, 13, 31, 32] {
+                    let mut got = vec![1234.5f32; valid_rows];
+                    unsafe {
+                        gemv_tile128_lowbit_avx512(&strip, &x, &mut got, cols, quant);
+                    }
+                    let max_err = got
+                        .iter()
+                        .zip(ref_y[..valid_rows].iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_err <= 1e-4,
+                        "{quant:?} M=1 cols={cols} valid_rows={valid_rows} max_err={max_err} > 1e-4"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lowbit_vbmi_vs_novbmi_bit_parity() {
+        let feat = detect_cpu_features();
+        if !feat.has_avx512_tile128() || !feat.avx512vbmi {
+            return;
+        }
+        let cols = 512usize;
+        let x0 = make_x_vec(cols, 0x1111_2222_3333_4444);
+        let x1 = make_x_vec(cols, 0x2222_3333_4444_5555);
+        let x2 = make_x_vec(cols, 0x3333_4444_5555_6666);
+        let x3 = make_x_vec(cols, 0x4444_5555_6666_7777);
+        let x_ptrs4 = [x0.as_ptr(), x1.as_ptr(), x2.as_ptr(), x3.as_ptr()];
+
+        for &quant in &[QuantFormat::IQ3XXS, QuantFormat::IQ2XXS, QuantFormat::IQ2XS] {
+            let raw = make_raw_lowbit_matrix(32, cols, quant, 0x7777_8888_9999_AAAA);
+            let strip = repack_raw_gguf_to_tile128(&raw, 32, cols, quant);
+
+            for &rows in &[1usize, 3, 5, 31, 32] {
+                let mut y_vbmi = vec![0.0f32; rows];
+                let mut y_novbmi = vec![0.0f32; rows];
+                unsafe {
+                    match quant {
+                        QuantFormat::IQ3XXS => {
+                            gemv_iq3xxs_tile128_vbmi(&strip, &x0, &mut y_vbmi, cols);
+                            gemv_iq3xxs_tile128_novbmi(&strip, &x0, &mut y_novbmi, cols);
+                        }
+                        QuantFormat::IQ2XXS => {
+                            gemv_iq2xxs_tile128_vbmi(&strip, &x0, &mut y_vbmi, cols);
+                            gemv_iq2xxs_tile128_novbmi(&strip, &x0, &mut y_novbmi, cols);
+                        }
+                        QuantFormat::IQ2XS => {
+                            gemv_iq2xs_tile128_vbmi(&strip, &x0, &mut y_vbmi, cols);
+                            gemv_iq2xs_tile128_novbmi(&strip, &x0, &mut y_novbmi, cols);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(y_vbmi, y_novbmi, "{quant:?} M=1 rows={rows} VBMI vs non-VBMI mismatch");
+
+                let mut bv = vec![vec![0.0f32; rows]; 4];
+                let mut bn = vec![vec![0.0f32; rows]; 4];
+                let yp_v = [
+                    bv[0].as_mut_ptr(),
+                    bv[1].as_mut_ptr(),
+                    bv[2].as_mut_ptr(),
+                    bv[3].as_mut_ptr(),
+                ];
+                let yp_n = [
+                    bn[0].as_mut_ptr(),
+                    bn[1].as_mut_ptr(),
+                    bn[2].as_mut_ptr(),
+                    bn[3].as_mut_ptr(),
+                ];
+                unsafe {
+                    match quant {
+                        QuantFormat::IQ3XXS => {
+                            gemm_iq3xxs_tile128_m_vbmi::<4>(&strip, &x_ptrs4, &yp_v, rows, cols);
+                            gemm_iq3xxs_tile128_m_novbmi::<4>(&strip, &x_ptrs4, &yp_n, rows, cols);
+                        }
+                        QuantFormat::IQ2XXS => {
+                            gemm_iq2xxs_tile128_m_vbmi::<4>(&strip, &x_ptrs4, &yp_v, rows, cols);
+                            gemm_iq2xxs_tile128_m_novbmi::<4>(&strip, &x_ptrs4, &yp_n, rows, cols);
+                        }
+                        QuantFormat::IQ2XS => {
+                            gemm_iq2xs_tile128_m_vbmi::<4>(&strip, &x_ptrs4, &yp_v, rows, cols);
+                            gemm_iq2xs_tile128_m_novbmi::<4>(&strip, &x_ptrs4, &yp_n, rows, cols);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(bv, bn, "{quant:?} M=4 rows={rows} VBMI vs non-VBMI mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn lowbit_gemm_batched_m1_to_m11_parity() {
+        let feat = detect_cpu_features();
+        if !feat.has_avx512_tile128() {
+            return;
+        }
+        let cols = 512usize;
+        let max_m = 11usize;
+        let xs: Vec<Vec<f32>> = (0..max_m)
+            .map(|t| make_x_vec(cols, 0xABCD_0001_0000_0000 + (t as u64) * 9973))
+            .collect();
+
+        for &quant in &LOWBIT_QUANTS {
+            let raw = make_raw_lowbit_matrix(32, cols, quant, 0x55AA_1234_5678_9ABC);
+            let row_bytes = (cols / 256) * quant.raw_block_bytes();
+            let strip = repack_raw_gguf_to_tile128(&raw, 32, cols, quant);
+
+            let mut ref_all = vec![[0.0f32; 32]; max_m];
+            for t in 0..max_m {
+                for r in 0..32 {
+                    ref_all[t][r] = avx2_fallback::dot_raw_row_scalar(
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &xs[t],
+                        quant,
+                    );
+                }
+            }
+
+            for &m in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+                for &valid_rows in &[1usize, 7, 31, 32] {
+                    // 1. Slice-of-slices API (`gemm_tile128_lowbit_avx512`)
+                    let x_refs: Vec<&[f32]> = xs[..m].iter().map(|v| v.as_slice()).collect();
+                    let mut y_vecs: Vec<Vec<f32>> = vec![vec![-99.0f32; valid_rows]; m];
+                    let mut y_refs: Vec<&mut [f32]> =
+                        y_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    unsafe {
+                        gemm_tile128_lowbit_avx512(&strip, &x_refs, &mut y_refs, cols, quant);
+                    }
+                    for t in 0..m {
+                        let max_err = y_vecs[t]
+                            .iter()
+                            .zip(ref_all[t][..valid_rows].iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_err <= 1e-4,
+                            "{quant:?} gemm slice M={m} t={t} rows={valid_rows} max_err={max_err} > 1e-4"
+                        );
+                    }
+
+                    // 2. Flat strided API (`gemm_tile128_lowbit_batch_avx512`) with non-unit stride
+                    let y_stride = 40usize;
+                    let mut x_flat = Vec::with_capacity(m * cols);
+                    for x_tok in xs.iter().take(m) {
+                        x_flat.extend_from_slice(x_tok);
+                    }
+                    let mut y_flat = vec![-77.0f32; m * y_stride];
+                    unsafe {
+                        gemm_tile128_lowbit_batch_avx512(
+                            &strip,
+                            &x_flat,
+                            &mut y_flat,
+                            m,
+                            valid_rows,
+                            cols,
+                            y_stride,
+                            quant,
+                        );
+                    }
+                    for t in 0..m {
+                        let got = &y_flat[t * y_stride..t * y_stride + valid_rows];
+                        let max_err = got
+                            .iter()
+                            .zip(ref_all[t][..valid_rows].iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_err <= 1e-4,
+                            "{quant:?} gemm flat M={m} t={t} rows={valid_rows} max_err={max_err} > 1e-4"
+                        );
+                        // Ensure padding beyond valid_rows was not clobbered.
+                        for pad in &y_flat[t * y_stride + valid_rows..(t + 1) * y_stride] {
+                            assert_eq!(*pad, -77.0f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lowbit_edge_cases_zero_cols_and_empty() {
+        let feat = detect_cpu_features();
+        if !feat.has_avx512_tile128() {
+            return;
+        }
+        for &quant in &LOWBIT_QUANTS {
+            let mut y = vec![42.0f32; 7];
+            unsafe {
+                gemv_tile128_lowbit_avx512(&[], &[], &mut y, 0, quant);
+            }
+            assert_eq!(y, vec![0.0f32; 7]);
+
+            let mut empty_y: Vec<f32> = Vec::new();
+            unsafe {
+                gemv_tile128_lowbit_avx512(&[], &[], &mut empty_y, 256, quant);
+            }
+
+            let x_empty: [&[f32]; 0] = [];
+            let mut y_empty: [&mut [f32]; 0] = [];
+            unsafe {
+                gemm_tile128_lowbit_avx512(&[], &x_empty, &mut y_empty, 256, quant);
+            }
+
+            let mut y0 = vec![11.0f32; 5];
+            let mut y1 = vec![22.0f32; 5];
+            let x2: [&[f32]; 2] = [&[], &[]];
+            let mut y2: [&mut [f32]; 2] = [&mut y0, &mut y1];
+            unsafe {
+                gemm_tile128_lowbit_avx512(&[], &x2, &mut y2, 0, quant);
+            }
+            assert_eq!(y0, vec![0.0f32; 5]);
+            assert_eq!(y1, vec![0.0f32; 5]);
+        }
+    }
+}

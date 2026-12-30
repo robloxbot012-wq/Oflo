@@ -10,3 +10,13 @@ W1	W1-S08	Cloud	rust/oflo-cuda/src/mailbox.rs;cuda/kernels/common/mailbox_epilog
 W1	W1-S09	Cloud	cuda/kernels/sm8x/gemv_gemm_sm8x.cu;cuda/kernels/sm8x/flash_attn_sm8x.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
 W1	W1-S10	Cloud	cuda/kernels/sm120/l2_persist_sm120.cu;rust/oflo-cuda/src/allocator.rs;cuda/kernels/sm120/dequant_iq_sm120.cu	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
 W1	W1-ENG	Cloud	rust/oflo-engine/src/forward.rs;rust/oflo-engine/src/graph_compile.rs;rust/oflo-engine/src/bin/oflo_bench.rs	3.74	17.56	8.30	124.29	246601.8	16477.7	0.000040	true	0.0	KEEP	a10c9df
+W2	W2-S01	Cloud	rust/oflo-bw/src/nvme_ioring.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S02	Cloud	rust/oflo-tier/src/pinned_pool.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S03	Cloud	rust/oflo-cuda/src/streams.rs;rust/oflo-engine/src/forward.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S04	Cloud	rust/oflo-bw/src/repack_tile128.rs;rust/oflo-bw/src/format.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S05	Cloud	rust/oflo-cpu/src/avx512_tile128.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S06	Cloud	rust/oflo-cpu/src/avx512_lowbit.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S07	Cloud	rust/oflo-cpu/src/pool.rs;rust/oflo-cpu/src/hybrid_exec.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S08	Cloud	rust/oflo-tier/src/wddm_budget.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S09	Cloud	rust/oflo-bw/src/engram_ple.rs;rust/oflo-tier/src/prefetch.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W2	W2-S10	Cloud	rust/oflo-bw/src/cache.rs;rust/oflo-bw/src/nvme_overlapped.rs;rust/oflo-cpu/src/avx2_fallback.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f

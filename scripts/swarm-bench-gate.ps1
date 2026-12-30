@@ -214,7 +214,7 @@ function Test-RepackGate {
     $prevFlags = $env:RUSTFLAGS
     try {
         $env:RUSTFLAGS = '-D warnings'
-        & cargo test --manifest-path rust\Cargo.toml -p oflo-bw | Out-Host
+        & cargo test --manifest-path rust\Cargo.toml -p oflo-bw -- --test-threads=1 | Out-Host
         if ($LASTEXITCODE -ne 0) {
             $msg = "oflo-bw 0-ULP repack test failed rc=$LASTEXITCODE"
             Write-Host "[REPACK] FAIL: $msg"

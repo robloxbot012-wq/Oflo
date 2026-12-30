@@ -3,13 +3,26 @@
 //! and verbatim PLE / Engram lookup spans.
 
 use crate::BwError;
-use oflo_tensor::{ExpertSlabLayout, QuantFormat, RepackLayout, TensorFileSpan, SECTOR_SIZE_4K};
+use oflo_tensor::{
+    align_up_4k, DirectIoSpan, ExpertSlabLayout, QuantFormat, RepackLayout, TensorFileSpan,
+    SECTOR_SIZE_4K,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const OFLO_BW_MAGIC: [u8; 8] = *b"OFLOBW01";
 pub const OFLO_BW_VERSION: u32 = 1;
 pub const OFLO_BW_HEADER_SECTOR_BYTES: u64 = SECTOR_SIZE_4K;
+
+/// Zen 5 AVX-512 ZMM register alignment (64 bytes).
+pub const OFLO_ZMM_ALIGN_BYTES: u64 = 64;
+/// Blackwell / Hopper warp `LDG.E.128` cache-sector alignment (128 bytes; strictly implies 64B ZMM).
+pub const OFLO_WARP128_ALIGN_BYTES: u64 = 128;
+
+#[inline]
+pub const fn align_up_128(val: u64) -> u64 {
+    (val + (OFLO_WARP128_ALIGN_BYTES - 1)) & !(OFLO_WARP128_ALIGN_BYTES - 1)
+}
 
 /// Layout flags bitmask recorded in the `OFLOBW01` file header.
 pub const OFLO_BW_FLAG_TILE128_SOA: u32 = 1 << 0;
@@ -157,6 +170,223 @@ pub struct OfloBwExpertSlice {
     pub slab: ExpertSlabLayout,
     pub crc32c: u32,
 }
+
+impl OfloBwExpertSlice {
+    /// Exact logical byte length of a single matrix under this slice's `RepackLayout`.
+    #[inline]
+    const fn matrix_bytes(quant: QuantFormat, layout: RepackLayout, rows: u32, cols: u32) -> usize {
+        let bytes = match layout {
+            RepackLayout::RawGguf => quant.raw_matrix_bytes(rows as u64, cols as u64),
+            _ => quant.tile128_matrix_bytes(rows as u64, cols as u64),
+        };
+        bytes as usize
+    }
+
+    /// Exact logical byte length of the `gate` projection (`[ffn_dim, hidden_dim]`).
+    #[inline]
+    pub const fn gate_bytes(&self) -> usize {
+        Self::matrix_bytes(self.gate_up_quant, self.layout, self.ffn_dim, self.hidden_dim)
+    }
+
+    /// Exact logical byte length of the `up` projection (`[ffn_dim, hidden_dim]`).
+    #[inline]
+    pub const fn up_bytes(&self) -> usize {
+        Self::matrix_bytes(self.gate_up_quant, self.layout, self.ffn_dim, self.hidden_dim)
+    }
+
+    /// Exact logical byte length of the `down` projection (`[hidden_dim, ffn_dim]`).
+    #[inline]
+    pub const fn down_bytes(&self) -> usize {
+        Self::matrix_bytes(self.down_quant, self.layout, self.hidden_dim, self.ffn_dim)
+    }
+
+    /// Exact combined unpadded byte length of `[gate, up, down]`.
+    #[inline]
+    pub const fn payload_bytes(&self) -> usize {
+        self.gate_bytes() + self.up_bytes() + self.down_bytes()
+    }
+
+    /// Computes a contiguous 4 KiB-aligned `[gate, up, down]` slab layout where every projection
+    /// starts on an exact 128-byte Blackwell warp boundary (which also guarantees 64-byte Zen 5
+    /// ZMM alignment). For all standard multi-tile LLM shapes (`ffn_dim >= 64` or `hidden_dim >= 512`,
+    /// and all 128B-tile formats at any 32-row multiple), this achieves `0.0%` internal byte bloat.
+    #[inline]
+    pub const fn compute_slab_layout(
+        ffn_dim: u32,
+        hidden_dim: u32,
+        gate_up_quant: QuantFormat,
+        down_quant: QuantFormat,
+        layout: RepackLayout,
+    ) -> ExpertSlabLayout {
+        let gate_bytes = Self::matrix_bytes(gate_up_quant, layout, ffn_dim, hidden_dim) as u64;
+        let up_bytes = gate_bytes;
+        let down_bytes = Self::matrix_bytes(down_quant, layout, hidden_dim, ffn_dim) as u64;
+        let gate_offset = 0u64;
+        let up_offset = align_up_128(gate_bytes);
+        let down_offset = align_up_128(up_offset + up_bytes);
+        let exact = down_offset + down_bytes;
+        let aligned_4k = align_up_4k(exact);
+        ExpertSlabLayout {
+            gate_offset,
+            up_offset,
+            down_offset,
+            exact_bytes: exact as u32,
+            aligned_4k_bytes: aligned_4k as u32,
+        }
+    }
+
+    /// Single 4 KiB-aligned disk extent covering the full `[gate, up, down]` slab
+    /// (1 NVMe I/O operation instead of 3 separate reads — cutting NVMe IOPS 3x).
+    #[inline]
+    pub const fn disk_extent_span(&self, file_id: u16) -> TensorFileSpan {
+        TensorFileSpan::new(file_id, self.file_offset_4k, self.slab.aligned_4k_bytes as u64)
+    }
+
+    /// Exact zero-lead-pad 4 KiB `DirectIoSpan` for single-shot `IoRing` / `OVERLAPPED` reads.
+    #[inline]
+    pub const fn direct_io_span(&self, file_id: u16) -> DirectIoSpan {
+        self.disk_extent_span(file_id).to_direct_io_span()
+    }
+
+    /// Returns true iff disk offset/length are strictly 4 KiB-aligned and `gate`/`up`/`down`
+    /// offsets all satisfy both 64-byte Zen 5 ZMM and 128-byte Blackwell warp alignment.
+    #[inline]
+    pub const fn is_aligned_zmm_and_warp128(&self) -> bool {
+        self.file_offset_4k.is_multiple_of(SECTOR_SIZE_4K)
+            && (self.slab.aligned_4k_bytes as u64).is_multiple_of(SECTOR_SIZE_4K)
+            && self.slab.gate_offset.is_multiple_of(OFLO_WARP128_ALIGN_BYTES)
+            && self.slab.up_offset.is_multiple_of(OFLO_WARP128_ALIGN_BYTES)
+            && self.slab.down_offset.is_multiple_of(OFLO_WARP128_ALIGN_BYTES)
+            && self.slab.gate_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+            && self.slab.up_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+            && self.slab.down_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+    }
+
+    /// Returns true iff `[gate, up, down]` pack with `0.0%` internal padding bloat
+    /// (`slab.exact_bytes == gate_bytes + up_bytes + down_bytes`).
+    #[inline]
+    pub const fn has_zero_internal_bloat(&self) -> bool {
+        (self.slab.exact_bytes as usize) == self.payload_bytes()
+    }
+
+    /// Validates all slab offsets, non-overlap invariants, and 4 KiB / 64B ZMM alignment.
+    pub fn validate_layout(&self) -> Result<(), BwError> {
+        if !self.file_offset_4k.is_multiple_of(SECTOR_SIZE_4K)
+            || !(self.slab.aligned_4k_bytes as u64).is_multiple_of(SECTOR_SIZE_4K)
+        {
+            return Err(BwError::InvalidShape(format!(
+                "expert L{} E{} disk extent not 4 KiB aligned: off={} len={}",
+                self.layer_idx, self.expert_idx, self.file_offset_4k, self.slab.aligned_4k_bytes
+            )));
+        }
+        if !self.slab.gate_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+            || !self.slab.up_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+            || !self.slab.down_offset.is_multiple_of(OFLO_ZMM_ALIGN_BYTES)
+        {
+            return Err(BwError::InvalidShape(format!(
+                "expert L{} E{} sub-slab offsets not 64B ZMM aligned: gate={} up={} down={}",
+                self.layer_idx,
+                self.expert_idx,
+                self.slab.gate_offset,
+                self.slab.up_offset,
+                self.slab.down_offset
+            )));
+        }
+        let g_end = (self.slab.gate_offset as usize)
+            .checked_add(self.gate_bytes())
+            .ok_or_else(|| BwError::InvalidShape("gate slice overflow".into()))?;
+        let u_start = self.slab.up_offset as usize;
+        let u_end = u_start
+            .checked_add(self.up_bytes())
+            .ok_or_else(|| BwError::InvalidShape("up slice overflow".into()))?;
+        let d_start = self.slab.down_offset as usize;
+        let d_end = d_start
+            .checked_add(self.down_bytes())
+            .ok_or_else(|| BwError::InvalidShape("down slice overflow".into()))?;
+        let exact = self.slab.exact_bytes as usize;
+        let aligned = self.slab.aligned_4k_bytes as usize;
+        if g_end > u_start || u_end > d_start || d_end > exact || exact > aligned {
+            return Err(BwError::InvalidShape(format!(
+                "expert L{} E{} invalid slab layout: gate=[{}..{}] up=[{}..{}] down=[{}..{}] exact={} aligned={}",
+                self.layer_idx,
+                self.expert_idx,
+                self.slab.gate_offset,
+                g_end,
+                u_start,
+                u_end,
+                d_start,
+                d_end,
+                exact,
+                aligned
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sub_slice<'a>(
+        &self,
+        slab_bytes: &'a [u8],
+        start: u64,
+        len: usize,
+        limit: usize,
+        part: &'static str,
+    ) -> Result<&'a [u8], BwError> {
+        let s = start as usize;
+        let e = s
+            .checked_add(len)
+            .ok_or_else(|| BwError::InvalidShape(format!("{part} slice offset overflow")))?;
+        if e > limit || e > slab_bytes.len() {
+            return Err(BwError::InvalidShape(format!(
+                "expert L{} E{} {part}_slice [{}..{}] out of bounds (limit={}, buf_len={})",
+                self.layer_idx,
+                self.expert_idx,
+                s,
+                e,
+                limit,
+                slab_bytes.len()
+            )));
+        }
+        Ok(&slab_bytes[s..e])
+    }
+
+    /// Zero-copy slice view of the `gate` projection inside a loaded expert slab buffer.
+    #[inline]
+    pub fn gate_slice<'a>(&self, slab_bytes: &'a [u8]) -> Result<&'a [u8], BwError> {
+        let limit = (self.slab.up_offset as usize).min(self.slab.exact_bytes as usize);
+        self.sub_slice(slab_bytes, self.slab.gate_offset, self.gate_bytes(), limit, "gate")
+    }
+
+    /// Zero-copy slice view of the `up` projection inside a loaded expert slab buffer.
+    #[inline]
+    pub fn up_slice<'a>(&self, slab_bytes: &'a [u8]) -> Result<&'a [u8], BwError> {
+        let limit = (self.slab.down_offset as usize).min(self.slab.exact_bytes as usize);
+        self.sub_slice(slab_bytes, self.slab.up_offset, self.up_bytes(), limit, "up")
+    }
+
+    /// Zero-copy slice view of the `down` projection inside a loaded expert slab buffer.
+    #[inline]
+    pub fn down_slice<'a>(&self, slab_bytes: &'a [u8]) -> Result<&'a [u8], BwError> {
+        let limit = self.slab.exact_bytes as usize;
+        self.sub_slice(slab_bytes, self.slab.down_offset, self.down_bytes(), limit, "down")
+    }
+
+    /// Zero-copy triple accessor returning `(gate, up, down)` slices from a single loaded slab.
+    #[inline]
+    pub fn part_slices<'a>(
+        &self,
+        slab_bytes: &'a [u8],
+    ) -> Result<ExpertPartSlices<'a>, BwError> {
+        Ok((
+            self.gate_slice(slab_bytes)?,
+            self.up_slice(slab_bytes)?,
+            self.down_slice(slab_bytes)?,
+        ))
+    }
+}
+
+/// Zero-copy `(gate, up, down)` slice triple borrowed from a single 4 KiB-aligned expert slab.
+pub type ExpertPartSlices<'a> = (&'a [u8], &'a [u8], &'a [u8]);
 
 /// Verbatim lookup table reference (e.g., 11.52 GB `per_layer_token_embd.weight` PLE or
 /// 110 GB DeepSeek Engram) kept untouched in its original GGUF shard with zero repacking.
@@ -436,13 +666,61 @@ const CRC32C_TABLE: [u32; 256] = {
 };
 
 #[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
+fn crc32c_scalar(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
     !crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64, _mm_crc32_u8};
+    let mut crc = !0u64;
+    let mut ptr = data.as_ptr();
+    let mut rem = data.len();
+
+    while rem >= 32 {
+        crc = _mm_crc32_u64(crc, (ptr as *const u64).read_unaligned());
+        crc = _mm_crc32_u64(crc, (ptr.add(8) as *const u64).read_unaligned());
+        crc = _mm_crc32_u64(crc, (ptr.add(16) as *const u64).read_unaligned());
+        crc = _mm_crc32_u64(crc, (ptr.add(24) as *const u64).read_unaligned());
+        ptr = ptr.add(32);
+        rem -= 32;
+    }
+    while rem >= 8 {
+        crc = _mm_crc32_u64(crc, (ptr as *const u64).read_unaligned());
+        ptr = ptr.add(8);
+        rem -= 8;
+    }
+    let mut crc32 = crc as u32;
+    if rem >= 4 {
+        crc32 = _mm_crc32_u32(crc32, (ptr as *const u32).read_unaligned());
+        ptr = ptr.add(4);
+        rem -= 4;
+    }
+    while rem > 0 {
+        crc32 = _mm_crc32_u8(crc32, *ptr);
+        ptr = ptr.add(1);
+        rem -= 1;
+    }
+    !crc32
+}
+
+/// Hardware-accelerated Castagnoli CRC32C (`0x82F63B78`) using x86_64 SSE4.2 `_mm_crc32_u64`
+/// when available, with exact table-driven scalar fallback.
+#[inline]
+pub fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            return unsafe { crc32c_sse42(data) };
+        }
+    }
+    crc32c_scalar(data)
 }
 
 #[cfg(test)]
@@ -453,6 +731,98 @@ mod tests {
     fn test_crc32c_standard_check_vector() {
         // RFC 3720 / Castagnoli canonical test vector for b"123456789"
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_scalar(b"123456789"), 0xE306_9283);
+
+        // Verify hardware SSE4.2 matches scalar table bit-for-bit across all tail lengths & sizes
+        let mut buf = vec![0u8; 65_537];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 5).wrapping_mul(17)) & 0xFF) as u8;
+        }
+        for len in 0..=257usize {
+            assert_eq!(
+                crc32c(&buf[..len]),
+                crc32c_scalar(&buf[..len]),
+                "CRC32C mismatch at len={len}"
+            );
+        }
+        assert_eq!(crc32c(&buf), crc32c_scalar(&buf));
+    }
+
+    #[test]
+    fn test_expert_slice_zero_copy_accessors_and_alignment() {
+        // Real Qwen4-35B-A3B geometry: ffn_dim=512, hidden_dim=2048, gate/up=IQ3S, down=Q4K
+        let slab_layout = OfloBwExpertSlice::compute_slab_layout(
+            512,
+            2048,
+            QuantFormat::IQ3S,
+            QuantFormat::Q4K,
+            RepackLayout::Tile128Soa,
+        );
+        let slice = OfloBwExpertSlice {
+            layer_idx: 3,
+            expert_idx: 17,
+            gate_up_quant: QuantFormat::IQ3S,
+            down_quant: QuantFormat::Q4K,
+            layout: RepackLayout::Tile128Soa,
+            hidden_dim: 2048,
+            ffn_dim: 512,
+            file_offset_4k: 4096 * 512,
+            slab: slab_layout,
+            crc32c: 0,
+        };
+
+        assert!(slice.is_aligned_zmm_and_warp128());
+        assert!(slice.has_zero_internal_bloat());
+        slice.validate_layout().expect("validate_layout");
+        assert_eq!(slice.gate_bytes(), 450_560);
+        assert_eq!(slice.up_bytes(), 450_560);
+        assert_eq!(slice.down_bytes(), 589_824);
+        assert_eq!(slice.slab.exact_bytes as usize, 1_490_944);
+        assert_eq!(slice.slab.aligned_4k_bytes as usize, 1_490_944);
+
+        let dio = slice.direct_io_span(0);
+        assert_eq!(dio.lead_pad, 0);
+        assert_eq!(dio.sector_offset_4k, slice.file_offset_4k);
+        assert_eq!(dio.aligned_len, slice.slab.aligned_4k_bytes as u64);
+
+        let mut slab_buf = vec![0u8; slice.slab.aligned_4k_bytes as usize];
+        slab_buf[slice.slab.gate_offset as usize] = 0x11;
+        slab_buf[slice.slab.up_offset as usize] = 0x22;
+        slab_buf[slice.slab.down_offset as usize] = 0x33;
+
+        let (g, u, d) = slice.part_slices(&slab_buf).expect("part_slices");
+        assert_eq!(g.len(), slice.gate_bytes());
+        assert_eq!(u.len(), slice.up_bytes());
+        assert_eq!(d.len(), slice.down_bytes());
+        assert_eq!(g[0], 0x11);
+        assert_eq!(u[0], 0x22);
+        assert_eq!(d[0], 0x33);
+        // Prove true zero-copy pointer identity into slab_buf
+        assert_eq!(g.as_ptr(), unsafe {
+            slab_buf.as_ptr().add(slice.slab.gate_offset as usize)
+        });
+        assert_eq!(u.as_ptr(), unsafe {
+            slab_buf.as_ptr().add(slice.slab.up_offset as usize)
+        });
+        assert_eq!(d.as_ptr(), unsafe {
+            slab_buf.as_ptr().add(slice.slab.down_offset as usize)
+        });
+
+        // Tiny odd-tile geometry (32x256 IQ3S -> 3520B, 64 mod 128) still enforces 128B warp align
+        let odd_layout = OfloBwExpertSlice::compute_slab_layout(
+            32,
+            256,
+            QuantFormat::IQ3S,
+            QuantFormat::Q6K,
+            RepackLayout::Tile128Soa,
+        );
+        assert_eq!(odd_layout.gate_offset % 128, 0);
+        assert_eq!(odd_layout.up_offset % 128, 0);
+        assert_eq!(odd_layout.down_offset % 128, 0);
+        assert_eq!(odd_layout.aligned_4k_bytes % 4096, 0);
+
+        // Truncated buffer must return Err cleanly without panicking
+        assert!(slice.down_slice(&slab_buf[..1024]).is_err());
     }
 
     #[test]
