@@ -60,6 +60,11 @@ jobs:
           if (-not (Test-Path $cudaDll) -or (Get-Item $cudaDll).Length -lt 5MB) {
             throw "Missing or unexpectedly small ggml-cuda.dll in strata-dist"
           }
+          foreach ($rtPat in @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")) {
+            if (-not (Get-ChildItem -Path (Join-Path $dist "*") -Include $rtPat -File)) {
+              throw "Missing required CUDA runtime DLL matching '$rtPat' in strata-dist"
+            }
+          }
           $help = & "$dist\llama-server.exe" --help 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) {
             Write-Host $help

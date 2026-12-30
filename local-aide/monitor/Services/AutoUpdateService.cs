@@ -864,7 +864,11 @@ public sealed class AutoUpdateService : IDisposable
     /// <c>&lt;engineDir&gt;\strata</c> (preserving stock <c>&lt;engineDir&gt;</c> untouched for automatic fallback).
     /// Returns <c>true</c> when staged cleanly or already up to date.
     /// </summary>
-    public static bool StageStrataEngineDropInFromZip(string zipPath, string expectedSha256, string engineDir)
+    public static bool StageStrataEngineDropInFromZip(
+        string zipPath,
+        string expectedSha256,
+        string engineDir,
+        Action? beforeSwap = null)
     {
         if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath) || string.IsNullOrWhiteSpace(engineDir))
             return false;
@@ -897,6 +901,7 @@ public sealed class AutoUpdateService : IDisposable
             File.WriteAllText(Path.Combine(payloadRoot, ".strata-sha256"), actualSha + Environment.NewLine, Encoding.ASCII);
 
             Directory.CreateDirectory(engineDir);
+            beforeSwap?.Invoke();
             bool movedOld = false;
             if (Directory.Exists(strataDir))
             {

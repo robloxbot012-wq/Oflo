@@ -87,7 +87,7 @@ if ((Test-Path $ggmlRpc) -and -not (Test-Path $legacyRpc)) {
 }
 if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH "bin"))) {
     $cudaBin = Join-Path $env:CUDA_PATH "bin"
-    Get-ChildItem -Path $cudaBin -Include "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll" -File | ForEach-Object {
+    Get-ChildItem -Path (Join-Path $cudaBin "*") -Include "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll" -File | ForEach-Object {
         Copy-Item -Force $_.FullName (Join-Path $OutDir $_.Name)
     }
 }

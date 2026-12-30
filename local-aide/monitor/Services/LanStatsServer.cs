@@ -6325,8 +6325,11 @@ public sealed partial class LanStatsServer : IDisposable
             }
             string engineDir = OfloConfigStore?.ResolveEngineDir()
                 ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "engine");
-            StopLocalLlamaProcessesForStrataSwap();
-            bool staged = AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, actualSha, engineDir);
+            bool staged = AutoUpdateService.StageStrataEngineDropInFromZip(
+                zipPath,
+                actualSha,
+                engineDir,
+                beforeSwap: StopLocalLlamaProcessesForStrataSwap);
             string strataDir = Path.Combine(engineDir, "strata");
             string payload = JsonSerializer.Serialize(new { ok = staged, sha256 = actualSha, strataDir });
             await WriteResponseAsync(stream, staged ? "200 OK" : "500 Internal Server Error", payload);
