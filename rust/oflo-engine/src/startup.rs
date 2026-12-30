@@ -1,16 +1,45 @@
-//! Parallel GGUF shard discovery, header metadata extraction, and startup phase management.
+//! Parallel mmap GGUF shard discovery, fast `< 5 ms` warm `.oflo-bw` cache validation,
+//! parallel static-weight prefetch, lazy cold-tier binding, optional async CUDA Graph
+//! pre-warm, and startup phase management.
 //!
 //! Handles both standard `.gguf` split shards (`model-00001-of-00002.gguf`) and Ollama-style
 //! content-addressed shard directories (`sha256-*` files with `split.no` / `split.count` KV
 //! entries, such as local 32.03 GB `Qwen4-35B-A3B`).
 
 use crate::arch::{EngramSpec, HyperConnSpec, ModelArchKind, ModelHyperParams, PleSpec};
-use oflo_gguf::{ChatTemplateKind, GgufHeader, GgufTokenizer};
+use oflo_bw::cache::CacheValidationReport;
+use oflo_bw::{NvmeDirectReader, OfloBwCache, OfloBwCacheConfig, OfloBwFile, TargetSmTrack};
+use oflo_cuda::{
+    CudaContext, CudaDeviceBuffer, CudaGraphBucketCache, CudaStream, GraphBucketKey,
+    KernelDispatcher, KernelLibrary,
+};
+use oflo_gguf::shards::{
+    compute_fast_shard_fingerprint, FastShardFingerprint, GgufModel, ReadOnlyMmapWindow,
+    HEADER_MMAP_WINDOW_BYTES,
+};
+use oflo_gguf::{
+    calc_tensor_byte_len, ChatTemplateKind, GgufHeader, GgufTokenizer, GgufValue,
+    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC,
+};
+use oflo_tensor::{ExpertKey, QuantFormat, RepackLayout, TensorFileSpan};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Large-tensor threshold (64 MiB): static tensors at or above this size are scheduled FIRST
+/// in the parallel work-stealing queue so big matrices like `output.weight` never become tail
+/// stragglers.
+const LARGE_STATIC_TENSOR_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum contiguous byte span mapped per `MmapPageWarm` batch window (256 MiB).
+const MMAP_WARM_WINDOW_BYTES: usize = 256 * 1024 * 1024;
+/// Page stride used to fault static weight pages into physical RAM (4 KiB).
+const PAGE_TOUCH_STRIDE: usize = 4096;
 
 /// Observable engine load phase backing `GET /health` HTTP 503 -> 200 readiness transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,16 +72,21 @@ impl LoadPhase {
     }
 }
 
-/// Atomic startup state tracker shared with HTTP `/health` handlers.
+/// Atomic startup state tracker shared with HTTP `/health` handlers, with per-phase microsecond
+/// telemetry.
 #[derive(Debug, Default)]
 pub struct StartupProgress {
     phase: AtomicU8,
+    phase_elapsed_us: [AtomicU64; 7],
+    total_startup_us: AtomicU64,
 }
 
 impl StartupProgress {
     pub fn new() -> Self {
         Self {
             phase: AtomicU8::new(LoadPhase::DiscoveringShards as u8),
+            phase_elapsed_us: Default::default(),
+            total_startup_us: AtomicU64::new(0),
         }
     }
 
@@ -66,6 +100,28 @@ impl StartupProgress {
 
     pub fn is_ready(&self) -> bool {
         self.get().is_ready()
+    }
+
+    /// Records the measured duration in microseconds for a startup phase.
+    pub fn record_phase_us(&self, phase: LoadPhase, elapsed_us: u64) {
+        let idx = (phase as usize).min(6);
+        self.phase_elapsed_us[idx].store(elapsed_us, Ordering::Relaxed);
+    }
+
+    /// Returns the last recorded duration in microseconds for `phase`.
+    pub fn phase_us(&self, phase: LoadPhase) -> u64 {
+        let idx = (phase as usize).min(6);
+        self.phase_elapsed_us[idx].load(Ordering::Relaxed)
+    }
+
+    /// Records total end-to-end startup duration in microseconds.
+    pub fn set_total_startup_us(&self, elapsed_us: u64) {
+        self.total_startup_us.store(elapsed_us, Ordering::Relaxed);
+    }
+
+    /// Returns total recorded end-to-end startup duration in microseconds.
+    pub fn total_startup_us(&self) -> u64 {
+        self.total_startup_us.load(Ordering::Relaxed)
     }
 }
 
@@ -104,6 +160,10 @@ pub struct DiscoveredGgufModel {
     pub eos_token_id: u32,
     pub total_bytes: u64,
 }
+
+// ============================================================================
+// Single-Pass Zero-Copy Mmap GGUF Shard Header Parser
+// ============================================================================
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -157,152 +217,389 @@ impl GgufVal {
     }
 }
 
-fn read_u8<R: Read>(r: &mut R) -> Result<u8, String> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(b[0])
-}
-
-fn read_u16<R: Read>(r: &mut R) -> Result<u16, String> {
-    let mut b = [0u8; 2];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u16::from_le_bytes(b))
-}
-
-fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_u64<R: Read>(r: &mut R) -> Result<u64, String> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_gguf_string<R: Read>(r: &mut R) -> Result<String, String> {
-    let len = read_u64(r)? as usize;
-    if len > 64 * 1024 * 1024 {
-        return Err(format!("GGUF string length {len} exceeds 64 MiB safety cap"));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_strings: bool) -> Result<GgufVal, String> {
+#[inline]
+const fn gguf_fixed_elem_size(vtype: u32) -> Option<u64> {
     match vtype {
-        0 => Ok(GgufVal::U8(read_u8(r)?)),
-        1 => Ok(GgufVal::I8(read_u8(r)? as i8)),
-        2 => Ok(GgufVal::U16(read_u16(r)?)),
-        3 => Ok(GgufVal::I16(read_u16(r)? as i16)),
-        4 => Ok(GgufVal::U32(read_u32(r)?)),
-        5 => Ok(GgufVal::I32(read_u32(r)? as i32)),
-        6 => Ok(GgufVal::F32(f32::from_bits(read_u32(r)?))),
-        7 => Ok(GgufVal::Bool(read_u8(r)? != 0)),
-        8 => Ok(GgufVal::Str(read_gguf_string(r)?)),
-        10 => Ok(GgufVal::U64(read_u64(r)?)),
-        11 => Ok(GgufVal::I64(read_u64(r)? as i64)),
-        12 => Ok(GgufVal::F64(f64::from_bits(read_u64(r)?))),
-        9 => {
-            let elem_type = read_u32(r)?;
-            let count = read_u64(r)? as usize;
-            match elem_type {
-                4 => {
-                    let mut v = Vec::with_capacity(count.min(4096));
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
+}
+
+/// Returns `true` only for hyperparameter array KV keys actually inspected by `startup.rs`.
+/// All other huge arrays (e.g. 248k `tokenizer.ggml.token_type` / `scores` / `merges` when
+/// `!load_vocab`) are skipped in O(1) without allocating a single byte!
+#[inline]
+fn is_hyper_array_key(key: &str) -> bool {
+    key.ends_with(".attention.recurrent_layers")
+        || key.ends_with(".attention.compress_ratios")
+        || key.ends_with(".rope.dimension_sections")
+        || key.ends_with(".ple.layers")
+        || key.ends_with(".ple.layer_multipliers")
+        || key.ends_with(".ple.head_offsets")
+        || key.ends_with(".ple.head_vocab_sizes")
+        || key.ends_with(".engram.layers")
+}
+
+#[inline]
+fn is_tokenizer_header_key(key: &str) -> bool {
+    key.starts_with("tokenizer.") || key == "general.architecture"
+}
+
+struct SliceHeaderParser<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceHeaderParser<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn eof() -> String {
+        "unexpected EOF parsing GGUF header".to_string()
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).ok_or_else(Self::eof)?;
+        if end > self.buf.len() {
+            return Err(Self::eof());
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    #[inline]
+    fn skip(&mut self, n: u64) -> Result<(), String> {
+        let n_usize = usize::try_from(n).map_err(|_| Self::eof())?;
+        let end = self.pos.checked_add(n_usize).ok_or_else(Self::eof)?;
+        if end > self.buf.len() {
+            return Err(Self::eof());
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    #[inline]
+    fn read_str_borrowed(&mut self) -> Result<&'a str, String> {
+        let len = usize::try_from(self.read_u64()?).map_err(|_| Self::eof())?;
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("GGUF string length {len} exceeds 64 MiB safety cap"));
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in GGUF key/string: {e}"))
+    }
+
+    #[inline]
+    fn read_string_lossy(&mut self) -> Result<String, String> {
+        let len = usize::try_from(self.read_u64()?).map_err(|_| Self::eof())?;
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("GGUF string length {len} exceeds 64 MiB safety cap"));
+        }
+        let bytes = self.take(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn skip_value(&mut self, vtype: u32) -> Result<(), String> {
+        if let Some(sz) = gguf_fixed_elem_size(vtype) {
+            return self.skip(sz);
+        }
+        match vtype {
+            8 => {
+                let len = self.read_u64()?;
+                self.skip(len)
+            }
+            9 => {
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()?;
+                if let Some(sz) = gguf_fixed_elem_size(elem_type) {
+                    let bytes = count.checked_mul(sz).ok_or_else(Self::eof)?;
+                    self.skip(bytes)
+                } else if elem_type == 8 {
+                    let buf = self.buf;
+                    let buf_len = buf.len();
+                    let mut p = self.pos;
                     for _ in 0..count {
-                        v.push(read_u32(r)?);
+                        if p + 8 > buf_len {
+                            return Err(Self::eof());
+                        }
+                        let slen = u64::from_le_bytes([
+                            buf[p],
+                            buf[p + 1],
+                            buf[p + 2],
+                            buf[p + 3],
+                            buf[p + 4],
+                            buf[p + 5],
+                            buf[p + 6],
+                            buf[p + 7],
+                        ]);
+                        let slen_usize = usize::try_from(slen).map_err(|_| Self::eof())?;
+                        p += 8;
+                        if slen_usize > buf_len - p {
+                            return Err(Self::eof());
+                        }
+                        p += slen_usize;
                     }
-                    Ok(GgufVal::ArrU32(v))
-                }
-                5 => {
-                    let mut v = Vec::with_capacity(count.min(4096));
+                    self.pos = p;
+                    Ok(())
+                } else {
                     for _ in 0..count {
-                        v.push(read_u32(r)? as i32);
+                        self.skip_value(elem_type)?;
                     }
-                    Ok(GgufVal::ArrI32(v))
-                }
-                7 => {
-                    let mut v = Vec::with_capacity(count.min(4096));
-                    for _ in 0..count {
-                        v.push(read_u8(r)? != 0);
-                    }
-                    Ok(GgufVal::ArrBool(v))
-                }
-                10 => {
-                    let mut v = Vec::with_capacity(count.min(4096));
-                    for _ in 0..count {
-                        v.push(read_u64(r)?);
-                    }
-                    Ok(GgufVal::ArrU64(v))
-                }
-                8 if keep_strings => {
-                    let mut v = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        v.push(read_gguf_string(r)?);
-                    }
-                    Ok(GgufVal::ArrStr(v))
-                }
-                other => {
-                    for _ in 0..count {
-                        let _ = read_gguf_value(r, other, false)?;
-                    }
-                    Ok(GgufVal::ArrOther)
+                    Ok(())
                 }
             }
+            other => Err(format!("unknown GGUF KV value type {other}")),
         }
-        other => Err(format!("unknown GGUF KV value type {other}")),
+    }
+
+    fn read_gguf_value_full(&mut self, vtype: u32) -> Result<GgufValue, String> {
+        match vtype {
+            0 => Ok(GgufValue::Uint8(self.read_u8()?)),
+            1 => Ok(GgufValue::Int8(self.read_u8()? as i8)),
+            2 => Ok(GgufValue::Uint16(self.read_u16()?)),
+            3 => Ok(GgufValue::Int16(self.read_u16()? as i16)),
+            4 => Ok(GgufValue::Uint32(self.read_u32()?)),
+            5 => Ok(GgufValue::Int32(self.read_u32()? as i32)),
+            6 => Ok(GgufValue::Float32(f32::from_bits(self.read_u32()?))),
+            7 => Ok(GgufValue::Bool(self.read_u8()? != 0)),
+            8 => Ok(GgufValue::String(self.read_string_lossy()?)),
+            10 => Ok(GgufValue::Uint64(self.read_u64()?)),
+            11 => Ok(GgufValue::Int64(self.read_u64()? as i64)),
+            12 => Ok(GgufValue::Float64(f64::from_bits(self.read_u64()?))),
+            9 => {
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()? as usize;
+                let mut elems = Vec::with_capacity(count);
+                for _ in 0..count {
+                    elems.push(self.read_gguf_value_full(elem_type)?);
+                }
+                Ok(GgufValue::Array(elems))
+            }
+            other => Err(format!("unknown GGUF KV value type {other}")),
+        }
+    }
+
+    fn read_hyper_value(&mut self, vtype: u32, keep_array: bool) -> Result<GgufVal, String> {
+        match vtype {
+            0 => Ok(GgufVal::U8(self.read_u8()?)),
+            1 => Ok(GgufVal::I8(self.read_u8()? as i8)),
+            2 => Ok(GgufVal::U16(self.read_u16()?)),
+            3 => Ok(GgufVal::I16(self.read_u16()? as i16)),
+            4 => Ok(GgufVal::U32(self.read_u32()?)),
+            5 => Ok(GgufVal::I32(self.read_u32()? as i32)),
+            6 => Ok(GgufVal::F32(f32::from_bits(self.read_u32()?))),
+            7 => Ok(GgufVal::Bool(self.read_u8()? != 0)),
+            8 => Ok(GgufVal::Str(self.read_string_lossy()?)),
+            10 => Ok(GgufVal::U64(self.read_u64()?)),
+            11 => Ok(GgufVal::I64(self.read_u64()? as i64)),
+            12 => Ok(GgufVal::F64(f64::from_bits(self.read_u64()?))),
+            9 => {
+                if !keep_array {
+                    // Rewind 0 bytes: handle array skip directly!
+                    let elem_type = self.read_u32()?;
+                    let count = self.read_u64()?;
+                    if let Some(sz) = gguf_fixed_elem_size(elem_type) {
+                        let bytes = count.checked_mul(sz).ok_or_else(Self::eof)?;
+                        self.skip(bytes)?;
+                    } else if elem_type == 8 {
+                        let buf = self.buf;
+                        let buf_len = buf.len();
+                        let mut p = self.pos;
+                        for _ in 0..count {
+                            if p + 8 > buf_len {
+                                return Err(Self::eof());
+                            }
+                            let slen = u64::from_le_bytes([
+                                buf[p],
+                                buf[p + 1],
+                                buf[p + 2],
+                                buf[p + 3],
+                                buf[p + 4],
+                                buf[p + 5],
+                                buf[p + 6],
+                                buf[p + 7],
+                            ]);
+                            let slen_usize = usize::try_from(slen).map_err(|_| Self::eof())?;
+                            p += 8;
+                            if slen_usize > buf_len - p {
+                                return Err(Self::eof());
+                            }
+                            p += slen_usize;
+                        }
+                        self.pos = p;
+                    } else {
+                        for _ in 0..count {
+                            self.skip_value(elem_type)?;
+                        }
+                    }
+                    return Ok(GgufVal::ArrOther);
+                }
+
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()? as usize;
+                match elem_type {
+                    4 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(self.read_u32()?);
+                        }
+                        Ok(GgufVal::ArrU32(v))
+                    }
+                    5 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(self.read_u32()? as i32);
+                        }
+                        Ok(GgufVal::ArrI32(v))
+                    }
+                    7 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(self.read_u8()? != 0);
+                        }
+                        Ok(GgufVal::ArrBool(v))
+                    }
+                    10 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(self.read_u64()?);
+                        }
+                        Ok(GgufVal::ArrU64(v))
+                    }
+                    8 => {
+                        let mut v = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            v.push(self.read_string_lossy()?);
+                        }
+                        Ok(GgufVal::ArrStr(v))
+                    }
+                    other => {
+                        for _ in 0..count {
+                            self.skip_value(other)?;
+                        }
+                        Ok(GgufVal::ArrOther)
+                    }
+                }
+            }
+            other => Err(format!("unknown GGUF KV value type {other}")),
+        }
     }
 }
 
-fn is_gguf_file(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+fn gguf_value_to_val_scalar(v: &GgufValue) -> Option<GgufVal> {
+    match v {
+        GgufValue::Uint8(x) => Some(GgufVal::U8(*x)),
+        GgufValue::Int8(x) => Some(GgufVal::I8(*x)),
+        GgufValue::Uint16(x) => Some(GgufVal::U16(*x)),
+        GgufValue::Int16(x) => Some(GgufVal::I16(*x)),
+        GgufValue::Uint32(x) => Some(GgufVal::U32(*x)),
+        GgufValue::Int32(x) => Some(GgufVal::I32(*x)),
+        GgufValue::Float32(x) => Some(GgufVal::F32(*x)),
+        GgufValue::Bool(x) => Some(GgufVal::Bool(*x)),
+        GgufValue::String(s) => Some(GgufVal::Str(s.clone())),
+        GgufValue::Uint64(x) => Some(GgufVal::U64(*x)),
+        GgufValue::Int64(x) => Some(GgufVal::I64(*x)),
+        GgufValue::Float64(x) => Some(GgufVal::F64(*x)),
+        GgufValue::Array(_) => None,
+    }
 }
 
-fn parse_single_shard(
-    path: &Path,
-    load_vocab: bool,
-) -> Result<(DiscoveredShard, HashMap<String, GgufVal>), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut r = BufReader::with_capacity(256 * 1024, file);
+struct ParsedShardBundle {
+    shard: DiscoveredShard,
+    kvs: HashMap<String, GgufVal>,
+    tokenizer_header: Option<GgufHeader>,
+}
 
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if &magic != b"GGUF" {
+fn parse_shard_from_slice(
+    path: &Path,
+    file_len: u64,
+    slice: &[u8],
+    load_vocab: bool,
+) -> Result<ParsedShardBundle, String> {
+    let mut p = SliceHeaderParser::new(slice);
+    let magic = p.read_u32()?;
+    if magic != GGUF_MAGIC {
         return Err(format!("{} is not a GGUF file", path.display()));
     }
-    let ver = read_u32(&mut r)?;
+    let ver = p.read_u32()?;
     if !(2..=3).contains(&ver) {
         return Err(format!("unsupported GGUF version {ver} in {}", path.display()));
     }
-    let tensor_count = read_u64(&mut r)?;
-    let kv_count = read_u64(&mut r)?;
+    let tensor_count = p.read_u64()?;
+    let kv_count = p.read_u64()?;
 
-    let mut kvs = HashMap::with_capacity(kv_count as usize);
+    let mut kvs = HashMap::with_capacity((kv_count as usize).min(256));
+    let mut tok_meta: FxHashMap<String, GgufValue> = FxHashMap::default();
+    let mut has_tok_tokens = false;
+
     for _ in 0..kv_count {
-        let key = read_gguf_string(&mut r)?;
-        let vtype = read_u32(&mut r)?;
-        let keep_str_arr = load_vocab && key == "tokenizer.ggml.tokens";
-        let val = read_gguf_value(&mut r, vtype, keep_str_arr)?;
-        kvs.insert(key, val);
+        let key_str = p.read_str_borrowed()?;
+        let vtype = p.read_u32()?;
+
+        if load_vocab && is_tokenizer_header_key(key_str) {
+            let full_val = p.read_gguf_value_full(vtype)?;
+            if key_str == "tokenizer.ggml.tokens" {
+                has_tok_tokens = true;
+            }
+            if let Some(scalar) = gguf_value_to_val_scalar(&full_val) {
+                kvs.insert(key_str.to_string(), scalar);
+            }
+            tok_meta.insert(key_str.to_string(), full_val);
+            continue;
+        }
+
+        if vtype == 9 && !is_hyper_array_key(key_str) {
+            let _ = p.read_hyper_value(9, false)?;
+            continue;
+        }
+
+        let key_owned = key_str.to_string();
+        let val = p.read_hyper_value(vtype, true)?;
+        kvs.insert(key_owned, val);
     }
 
     let mut tensors = Vec::with_capacity(tensor_count as usize);
     for _ in 0..tensor_count {
-        let name = read_gguf_string(&mut r)?;
-        let n_dims = read_u32(&mut r)? as usize;
+        let name = p.read_string_lossy()?;
+        let n_dims = p.read_u32()? as usize;
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
-            dims.push(read_u64(&mut r)?);
+            dims.push(p.read_u64()?);
         }
-        let ggml_type = read_u32(&mut r)?;
-        let rel_offset = read_u64(&mut r)?;
+        let ggml_type = p.read_u32()?;
+        let rel_offset = p.read_u64()?;
         tensors.push(GgufTensorMeta {
             name,
             dims,
@@ -315,9 +612,271 @@ fn parse_single_shard(
     let alignment = kvs
         .get("general.alignment")
         .and_then(GgufVal::as_u64)
-        .unwrap_or(32)
+        .unwrap_or(GGUF_DEFAULT_ALIGNMENT)
         .max(1);
-    let pos = std::io::Seek::stream_position(&mut r).map_err(|e| e.to_string())?;
+    let data_offset = (p.pos as u64).div_ceil(alignment) * alignment;
+
+    let split_no = kvs
+        .get("split.no")
+        .and_then(GgufVal::as_u64)
+        .unwrap_or(0) as u32;
+    let split_count = kvs
+        .get("split.count")
+        .and_then(GgufVal::as_u64)
+        .unwrap_or(1) as u32;
+
+    let tokenizer_header = if load_vocab && has_tok_tokens {
+        Some(GgufHeader {
+            version: ver,
+            alignment,
+            data_offset,
+            metadata: tok_meta,
+            tensors: Vec::new(),
+        })
+    } else {
+        None
+    };
+
+    Ok(ParsedShardBundle {
+        shard: DiscoveredShard {
+            path: path.to_path_buf(),
+            byte_len: file_len,
+            split_no,
+            split_count,
+            tensor_count,
+            data_offset,
+            tensors,
+        },
+        kvs,
+        tokenizer_header,
+    })
+}
+
+fn read_u8_stream<R: Read>(r: &mut R) -> Result<u8, String> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(b[0])
+}
+
+fn read_u16_stream<R: Read>(r: &mut R) -> Result<u16, String> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u32_stream<R: Read>(r: &mut R) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_stream<R: Read>(r: &mut R) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_gguf_string_stream<R: Read>(r: &mut R) -> Result<String, String> {
+    let len = read_u64_stream(r)? as usize;
+    if len > 64 * 1024 * 1024 {
+        return Err(format!("GGUF string length {len} exceeds 64 MiB safety cap"));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn skip_gguf_value_stream<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<(), String> {
+    if let Some(sz) = gguf_fixed_elem_size(vtype) {
+        r.seek(SeekFrom::Current(sz as i64))
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    match vtype {
+        8 => {
+            let len = read_u64_stream(r)?;
+            r.seek(SeekFrom::Current(len as i64))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        9 => {
+            let elem_type = read_u32_stream(r)?;
+            let count = read_u64_stream(r)?;
+            if let Some(sz) = gguf_fixed_elem_size(elem_type) {
+                let bytes = count
+                    .checked_mul(sz)
+                    .ok_or_else(|| "GGUF array skip overflow".to_string())?;
+                r.seek(SeekFrom::Current(bytes as i64))
+                    .map_err(|e| e.to_string())?;
+            } else if elem_type == 8 {
+                for _ in 0..count {
+                    let len = read_u64_stream(r)?;
+                    r.seek(SeekFrom::Current(len as i64))
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                for _ in 0..count {
+                    skip_gguf_value_stream(r, elem_type)?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown GGUF KV value type {other}")),
+    }
+}
+
+fn read_gguf_value_stream<R: Read + Seek>(
+    r: &mut R,
+    vtype: u32,
+    keep_array: bool,
+) -> Result<GgufVal, String> {
+    match vtype {
+        0 => Ok(GgufVal::U8(read_u8_stream(r)?)),
+        1 => Ok(GgufVal::I8(read_u8_stream(r)? as i8)),
+        2 => Ok(GgufVal::U16(read_u16_stream(r)?)),
+        3 => Ok(GgufVal::I16(read_u16_stream(r)? as i16)),
+        4 => Ok(GgufVal::U32(read_u32_stream(r)?)),
+        5 => Ok(GgufVal::I32(read_u32_stream(r)? as i32)),
+        6 => Ok(GgufVal::F32(f32::from_bits(read_u32_stream(r)?))),
+        7 => Ok(GgufVal::Bool(read_u8_stream(r)? != 0)),
+        8 => Ok(GgufVal::Str(read_gguf_string_stream(r)?)),
+        10 => Ok(GgufVal::U64(read_u64_stream(r)?)),
+        11 => Ok(GgufVal::I64(read_u64_stream(r)? as i64)),
+        12 => Ok(GgufVal::F64(f64::from_bits(read_u64_stream(r)?))),
+        9 => {
+            if !keep_array {
+                let elem_type = read_u32_stream(r)?;
+                let count = read_u64_stream(r)?;
+                if let Some(sz) = gguf_fixed_elem_size(elem_type) {
+                    let bytes = count
+                        .checked_mul(sz)
+                        .ok_or_else(|| "GGUF array skip overflow".to_string())?;
+                    r.seek(SeekFrom::Current(bytes as i64))
+                        .map_err(|e| e.to_string())?;
+                } else if elem_type == 8 {
+                    for _ in 0..count {
+                        let len = read_u64_stream(r)?;
+                        r.seek(SeekFrom::Current(len as i64))
+                            .map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    for _ in 0..count {
+                        skip_gguf_value_stream(r, elem_type)?;
+                    }
+                }
+                return Ok(GgufVal::ArrOther);
+            }
+            let elem_type = read_u32_stream(r)?;
+            let count = read_u64_stream(r)? as usize;
+            match elem_type {
+                4 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(read_u32_stream(r)?);
+                    }
+                    Ok(GgufVal::ArrU32(v))
+                }
+                5 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(read_u32_stream(r)? as i32);
+                    }
+                    Ok(GgufVal::ArrI32(v))
+                }
+                7 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(read_u8_stream(r)? != 0);
+                    }
+                    Ok(GgufVal::ArrBool(v))
+                }
+                10 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(read_u64_stream(r)?);
+                    }
+                    Ok(GgufVal::ArrU64(v))
+                }
+                8 => {
+                    let mut v = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        v.push(read_gguf_string_stream(r)?);
+                    }
+                    Ok(GgufVal::ArrStr(v))
+                }
+                other => {
+                    for _ in 0..count {
+                        skip_gguf_value_stream(r, other)?;
+                    }
+                    Ok(GgufVal::ArrOther)
+                }
+            }
+        }
+        other => Err(format!("unknown GGUF KV value type {other}")),
+    }
+}
+
+fn parse_single_shard_streaming(
+    path: &Path,
+    file_len: u64,
+    load_vocab: bool,
+) -> Result<ParsedShardBundle, String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut r = BufReader::with_capacity(256 * 1024, file);
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != b"GGUF" {
+        return Err(format!("{} is not a GGUF file", path.display()));
+    }
+    let ver = read_u32_stream(&mut r)?;
+    if !(2..=3).contains(&ver) {
+        return Err(format!("unsupported GGUF version {ver} in {}", path.display()));
+    }
+    let tensor_count = read_u64_stream(&mut r)?;
+    let kv_count = read_u64_stream(&mut r)?;
+
+    let mut kvs = HashMap::with_capacity((kv_count as usize).min(256));
+    let mut has_tok_tokens = false;
+    for _ in 0..kv_count {
+        let key = read_gguf_string_stream(&mut r)?;
+        let vtype = read_u32_stream(&mut r)?;
+        if key == "tokenizer.ggml.tokens" {
+            has_tok_tokens = true;
+        }
+        let keep_arr =
+            is_hyper_array_key(&key) || (load_vocab && key == "tokenizer.ggml.tokens");
+        let val = read_gguf_value_stream(&mut r, vtype, keep_arr)?;
+        if keep_arr || vtype != 9 {
+            kvs.insert(key, val);
+        }
+    }
+
+    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = read_gguf_string_stream(&mut r)?;
+        let n_dims = read_u32_stream(&mut r)? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(read_u64_stream(&mut r)?);
+        }
+        let ggml_type = read_u32_stream(&mut r)?;
+        let rel_offset = read_u64_stream(&mut r)?;
+        tensors.push(GgufTensorMeta {
+            name,
+            dims,
+            ggml_type,
+            rel_offset,
+            shard_idx: 0,
+        });
+    }
+
+    let alignment = kvs
+        .get("general.alignment")
+        .and_then(GgufVal::as_u64)
+        .unwrap_or(GGUF_DEFAULT_ALIGNMENT)
+        .max(1);
+    let pos = r.stream_position().map_err(|e| e.to_string())?;
     let data_offset = pos.div_ceil(alignment) * alignment;
 
     let split_no = kvs
@@ -329,10 +888,16 @@ fn parse_single_shard(
         .and_then(GgufVal::as_u64)
         .unwrap_or(1) as u32;
 
-    Ok((
-        DiscoveredShard {
+    let tokenizer_header = if load_vocab && has_tok_tokens {
+        GgufHeader::from_file(path).ok()
+    } else {
+        None
+    };
+
+    Ok(ParsedShardBundle {
+        shard: DiscoveredShard {
             path: path.to_path_buf(),
-            byte_len: meta.len(),
+            byte_len: file_len,
             split_no,
             split_count,
             tensor_count,
@@ -340,16 +905,49 @@ fn parse_single_shard(
             tensors,
         },
         kvs,
-    ))
+        tokenizer_header,
+    })
 }
 
-/// Discovers and validates all GGUF shards from a single file or a multi-shard directory
-/// (including Ollama `sha256-*` blob directories) and extracts [`ModelHyperParams`].
+fn parse_single_shard(path: &Path, load_vocab: bool) -> Result<ParsedShardBundle, String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    if file_len > 0 {
+        let win_len = (file_len as usize).min(HEADER_MMAP_WINDOW_BYTES);
+        if let Ok(win) = ReadOnlyMmapWindow::map_range(&file, file_len, 0, win_len) {
+            match parse_shard_from_slice(path, file_len, win.as_slice(), load_vocab) {
+                Ok(parsed) => return Ok(parsed),
+                Err(_) if file_len > HEADER_MMAP_WINDOW_BYTES as u64 => {
+                    // Header exceeded the 32 MiB initial mmap window; fall back to streaming.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    parse_single_shard_streaming(path, file_len, load_vocab)
+}
+
+fn is_gguf_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Discovers and validates all GGUF shards in parallel over read-only memory-mapped header
+/// windows (supporting single files, `-00001-of-0000N.gguf` splits, and Ollama `sha256-*` blob
+/// directories) and extracts [`ModelHyperParams`] + optional [`GgufTokenizer`] in a single pass.
 pub fn discover_and_parse_gguf(
     input_path: &Path,
     load_vocab: bool,
 ) -> Result<DiscoveredGgufModel, String> {
     let mut candidate_paths = Vec::new();
+    let mut pre_parsed_first: Option<ParsedShardBundle> = None;
+
     if input_path.is_dir() {
         let entries = fs::read_dir(input_path)
             .map_err(|e| format!("read_dir {}: {e}", input_path.display()))?;
@@ -360,60 +958,124 @@ pub fn discover_and_parse_gguf(
             }
         }
     } else if input_path.is_file() {
-        candidate_paths.push(input_path.to_path_buf());
-        // Check sibling shards if this file is part of a split GGUF set.
-        if let Some(parent) = input_path.parent() {
-            if let Ok((first, _)) = parse_single_shard(input_path, false) {
-                if first.split_count > 1 {
-                    if let Ok(entries) = fs::read_dir(parent) {
-                        for entry in entries.flatten() {
-                            let p = entry.path();
-                            if p != input_path && p.is_file() && is_gguf_file(&p) {
-                                candidate_paths.push(p);
-                            }
+        // Parse the requested shard ONCE and reuse its result instead of re-parsing!
+        let first = parse_single_shard(input_path, load_vocab)?;
+        if first.shard.split_count > 1 {
+            if let Some(parent) = input_path.parent() {
+                if let Ok(entries) = fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p != input_path && p.is_file() && is_gguf_file(&p) {
+                            candidate_paths.push(p);
                         }
                     }
                 }
             }
         }
+        pre_parsed_first = Some(first);
     } else {
         return Err(format!("model path does not exist: {}", input_path.display()));
     }
 
-    if candidate_paths.is_empty() {
+    if candidate_paths.is_empty() && pre_parsed_first.is_none() {
         return Err(format!(
             "no valid GGUF files found under {}",
             input_path.display()
         ));
     }
 
-    let mut parsed: Vec<(DiscoveredShard, HashMap<String, GgufVal>)> = Vec::new();
-    for p in &candidate_paths {
-        parsed.push(parse_single_shard(p, load_vocab)?);
-    }
-    parsed.sort_by_key(|(s, _)| s.split_no);
+    // Parse remaining shards in parallel across threads!
+    let mut parsed: Vec<ParsedShardBundle> = if candidate_paths.len() <= 1 {
+        let mut out = Vec::with_capacity(candidate_paths.len() + usize::from(pre_parsed_first.is_some()));
+        if let Some(first) = pre_parsed_first {
+            out.push(first);
+        }
+        for p in &candidate_paths {
+            out.push(parse_single_shard(p, load_vocab)?);
+        }
+        out
+    } else {
+        let results: Vec<Result<ParsedShardBundle, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(candidate_paths.len());
+            for p in &candidate_paths {
+                handles.push(scope.spawn(move || parse_single_shard(p, load_vocab)));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("shard parser thread panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(results.len() + usize::from(pre_parsed_first.is_some()));
+        if let Some(first) = pre_parsed_first {
+            out.push(first);
+        }
+        for res in results {
+            out.push(res?);
+        }
+        out
+    };
 
-    let mut merged_kvs: HashMap<String, GgufVal> = HashMap::new();
+    parsed.sort_by_key(|b| b.shard.split_no);
+
+    let total_tensors: usize = parsed.iter().map(|b| b.shard.tensors.len()).sum();
+    let mut merged_kvs: HashMap<String, GgufVal> = HashMap::with_capacity(128);
     let mut shards = Vec::with_capacity(parsed.len());
-    let mut tensor_index = HashMap::new();
+    let mut tensor_index = HashMap::with_capacity(total_tensors);
     let mut total_bytes = 0u64;
+    let mut tok_header_opt: Option<GgufHeader> = None;
 
-    for (shard_idx, (mut shard, kvs)) in parsed.into_iter().enumerate() {
-        total_bytes += shard.byte_len;
-        for (k, v) in kvs {
+    for (shard_idx, mut bundle) in parsed.into_iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(bundle.shard.byte_len);
+        for (k, v) in bundle.kvs {
             merged_kvs.entry(k).or_insert(v);
         }
-        for t in &mut shard.tensors {
+        if tok_header_opt.is_none() && bundle.tokenizer_header.is_some() {
+            tok_header_opt = bundle.tokenizer_header;
+        }
+        for t in &mut bundle.shard.tensors {
             t.shard_idx = shard_idx;
             tensor_index.insert(t.name.clone(), t.clone());
         }
-        shards.push(shard);
+        shards.push(bundle.shard);
     }
 
-    let vocab_tokens = match merged_kvs.remove("tokenizer.ggml.tokens") {
-        Some(GgufVal::ArrStr(v)) => v,
-        _ => Vec::new(),
+    // Build tokenizer & chat template directly from the single-pass `tok_header_opt` (ZERO second
+    // file open, ZERO duplicate 11 MiB GGUF header re-parse, ZERO 248k-String vocab clone!).
+    let (tokenizer, chat_template, mut vocab_tokens) = if load_vocab {
+        if let Some(mut hdr) = tok_header_opt {
+            let tmpl = ChatTemplateKind::detect_from_header(&hdr);
+            let tok = GgufTokenizer::from_gguf_header(&hdr).ok();
+            let vocab = if let Some(GgufValue::Array(arr)) =
+                hdr.metadata.remove("tokenizer.ggml.tokens")
+            {
+                arr.into_iter()
+                    .map(|v| match v {
+                        GgufValue::String(s) => s,
+                        _ => String::new(),
+                    })
+                    .collect()
+            } else if let Some(ref t) = tok {
+                t.vocab.clone()
+            } else {
+                Vec::new()
+            };
+            (tok, tmpl, vocab)
+        } else {
+            (None, ChatTemplateKind::ChatMl, Vec::new())
+        }
+    } else {
+        (None, ChatTemplateKind::ChatMl, Vec::new())
     };
+
+    if vocab_tokens.is_empty() {
+        if let Some(GgufVal::ArrStr(v)) = merged_kvs.remove("tokenizer.ggml.tokens") {
+            vocab_tokens = v;
+        }
+    }
+
     let raw_arch = merged_kvs
         .get("general.architecture")
         .and_then(GgufVal::as_str)
@@ -588,23 +1250,6 @@ pub fn discover_and_parse_gguf(
         engram,
     };
 
-    let (tokenizer, chat_template) = if load_vocab {
-        if let Some(primary) = shards.first() {
-            match GgufHeader::from_file(&primary.path) {
-                Ok(hdr) => {
-                    let tmpl = ChatTemplateKind::detect_from_header(&hdr);
-                    let tok = GgufTokenizer::from_gguf_header(&hdr).ok();
-                    (tok, tmpl)
-                }
-                Err(_) => (None, ChatTemplateKind::ChatMl),
-            }
-        } else {
-            (None, ChatTemplateKind::ChatMl)
-        }
-    } else {
-        (None, ChatTemplateKind::ChatMl)
-    };
-
     Ok(DiscoveredGgufModel {
         shards,
         hyper,
@@ -616,6 +1261,1667 @@ pub fn discover_and_parse_gguf(
         eos_token_id,
         total_bytes,
     })
+}
+
+// ============================================================================
+// Warm Startup Acceleration Architecture:
+//   1. Tensor Tier Classification (StaticHot vs LazyColdExpert vs LazyVerbatimLookup)
+//   2. Parallel Static-Weight Prefetch (MmapPageWarm & HeapCopy with work-stealing)
+//   3. Lazy Cold-Tier Binding (< 1 ms manifest, 0 startup I/O on MoE experts & PLE)
+//   4. Optional Async CUDA Graph Pre-Warm (non-blocking background bucket capture)
+// ============================================================================
+
+/// Startup placement tier determining whether a tensor is prefetched eagerly at startup or
+/// bound lazily for on-demand Tier-2/Tier-3 execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupTensorTier {
+    /// Static backbone weights (attention, DeltaNet SSM, HC, routers, shared experts, norms,
+    /// `output.weight`) prefetched in parallel during startup.
+    StaticHot,
+    /// Routed MoE expert weight packs (`ffn_*_exps.weight` or per-expert slices): bound lazily
+    /// in `< 1 ms` with 0 startup disk I/O.
+    LazyColdExpert,
+    /// Huge verbatim row-lookup tables (`per_layer_token_embd.weight` 11.52 GB PLE Shard 1,
+    /// `token_embd.weight`, `engram*`): bound lazily via DirectIO / positioned row reads.
+    LazyVerbatimLookup,
+    /// Optional Multi-Token Prediction (`blk.{>=backbone_blocks}.*`) tensors deferred when MTP
+    /// preloading is disabled.
+    LazyDeferredMtp,
+}
+
+fn parse_blk_layer_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let (num, _) = rest.split_once('.')?;
+    num.parse::<usize>().ok()
+}
+
+fn is_routed_expert_tensor_name(name: &str) -> bool {
+    if name.ends_with("ffn_gate_exps.weight")
+        || name.ends_with("ffn_up_exps.weight")
+        || name.ends_with("ffn_down_exps.weight")
+    {
+        return true;
+    }
+    // Also recognize unfused per-expert naming `blk.{l}.ffn_{gate,up,down}.{e}.weight`.
+    for pat in [".ffn_gate.", ".ffn_up.", ".ffn_down."] {
+        if let Some(pos) = name.find(pat) {
+            let tail = &name[pos + pat.len()..];
+            if let Some(id_str) = tail.strip_suffix(".weight") {
+                if !id_str.is_empty() && id_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Classifies a GGUF / `.oflo-bw` tensor into eager static prefetch vs lazy cold-tier binding.
+pub fn classify_tensor_tier(
+    name: &str,
+    backbone_blocks: usize,
+    preload_mtp: bool,
+) -> StartupTensorTier {
+    if oflo_bw::is_verbatim_lookup_tensor(name) || name == "token_embd.weight" {
+        return StartupTensorTier::LazyVerbatimLookup;
+    }
+    if !preload_mtp {
+        if let Some(layer_idx) = parse_blk_layer_index(name) {
+            if layer_idx >= backbone_blocks {
+                return StartupTensorTier::LazyDeferredMtp;
+            }
+        }
+    }
+    if is_routed_expert_tensor_name(name) {
+        return StartupTensorTier::LazyColdExpert;
+    }
+    StartupTensorTier::StaticHot
+}
+
+/// Strategy used by [`WarmStartupLoader`] to prefetch `StaticHot` backbone tensors in parallel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticPrefetchMode {
+    /// Zero-copy OS page-cache prefetch (`PrefetchVirtualMemory` + parallel 4 KiB page-stride
+    /// touch over read-only mmap windows): warms all static backbone pages into physical RAM
+    /// with zero duplicate heap allocation.
+    MmapPageWarm,
+    /// Parallel work-stealing copy of all `StaticHot` tensors into owned `Arc<Vec<u8>>` host
+    /// buffers (ready for immediate GPU H2D DMA / CPU GEMV).
+    HeapCopy,
+}
+
+/// One eagerly prefetched static weight tensor (populated in [`StaticPrefetchMode::HeapCopy`]).
+#[derive(Debug, Clone)]
+pub struct PrefetchedTensorEntry {
+    pub name: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub quant: Option<QuantFormat>,
+    pub layout: RepackLayout,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Output of the parallel static-weight prefetch stage.
+#[derive(Debug, Clone)]
+pub struct PrefetchedStaticWeights {
+    pub mode: StaticPrefetchMode,
+    pub from_oflo_bw: bool,
+    pub tensor_count: usize,
+    pub bytes_prefetched: u64,
+    pub pages_warmed: u64,
+    pub crc_verified_tensors: usize,
+    pub elapsed_us: u64,
+    pub buffers: HashMap<String, PrefetchedTensorEntry>,
+}
+
+impl PrefetchedStaticWeights {
+    /// Effective aggregate prefetch bandwidth in GB/s.
+    pub fn throughput_gb_s(&self) -> f64 {
+        if self.elapsed_us == 0 {
+            return 0.0;
+        }
+        (self.bytes_prefetched as f64) / ((self.elapsed_us as f64) * 1e-6) / 1e9
+    }
+}
+
+/// Lazy binding descriptor for one routed MoE expert `(layer_idx, expert_idx)`.
+#[derive(Debug)]
+pub struct LazyExpertBinding {
+    pub layer_idx: u16,
+    pub expert_idx: u16,
+    pub is_oflo_bw_slab: bool,
+    pub gate_span: TensorFileSpan,
+    pub up_span: Option<TensorFileSpan>,
+    pub down_span: Option<TensorFileSpan>,
+    pub total_bytes: u64,
+    pub gate_quant: Option<QuantFormat>,
+    pub down_quant: Option<QuantFormat>,
+    pub materialized_hits: AtomicU64,
+}
+
+/// Lazy binding descriptor for a verbatim row-lookup table (`per_layer_token_embd.weight`,
+/// `token_embd.weight`, `engram*`).
+pub struct LazyLookupBinding {
+    pub name: String,
+    pub shard_path: PathBuf,
+    pub span: TensorFileSpan,
+    pub rows: u64,
+    pub cols: u64,
+    pub row_bytes: u64,
+    pub quant: Option<QuantFormat>,
+    direct_reader: OnceLock<Option<Arc<NvmeDirectReader>>>,
+    materialized_rows: AtomicU64,
+}
+
+impl LazyLookupBinding {
+    /// Number of rows materialized on demand from this lookup table since startup.
+    pub fn materialized_rows(&self) -> u64 {
+        self.materialized_rows.load(Ordering::Relaxed)
+    }
+}
+
+/// Lightweight cold-tier binding manifest built in `< 1 ms` with ZERO startup disk reads on
+/// routed MoE experts or verbatim PLE/Engram lookup tables.
+pub struct LazyColdTierManifest {
+    bw_file: Option<Arc<OfloBwFile>>,
+    shard_files: Vec<Arc<File>>,
+    pub experts: Vec<LazyExpertBinding>,
+    expert_index: FxHashMap<(u16, u16), usize>,
+    pub lookups: HashMap<String, LazyLookupBinding>,
+    pub deferred_expert_bytes: u64,
+    pub deferred_lookup_bytes: u64,
+    pub deferred_mtp_bytes: u64,
+    pub bind_elapsed_us: u64,
+    materialized_expert_ops: AtomicU64,
+    materialized_bytes: AtomicU64,
+}
+
+impl LazyColdTierManifest {
+    /// Total cold-tier bytes lazily bound without being read at startup.
+    #[inline]
+    pub fn total_deferred_bytes(&self) -> u64 {
+        self.deferred_expert_bytes
+            .saturating_add(self.deferred_lookup_bytes)
+            .saturating_add(self.deferred_mtp_bytes)
+    }
+
+    #[inline]
+    pub fn expert_binding(&self, layer_idx: u16, expert_idx: u16) -> Option<&LazyExpertBinding> {
+        let &idx = self.expert_index.get(&(layer_idx, expert_idx))?;
+        self.experts.get(idx)
+    }
+
+    #[inline]
+    pub fn materialized_expert_ops(&self) -> u64 {
+        self.materialized_expert_ops.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn materialized_bytes(&self) -> u64 {
+        self.materialized_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Materializes a single routed expert `(layer_idx, expert_idx)` on demand from either the
+    /// cached `.oflo-bw` 4 KiB slab or the underlying GGUF shard spans.
+    pub fn read_expert_slab(
+        &self,
+        layer_idx: u16,
+        expert_idx: u16,
+        verify_crc: bool,
+    ) -> Result<Vec<u8>, String> {
+        let binding = self
+            .expert_binding(layer_idx, expert_idx)
+            .ok_or_else(|| format!("lazy expert L{layer_idx} E{expert_idx} not bound"))?;
+        let out = if binding.is_oflo_bw_slab {
+            let bw = self
+                .bw_file
+                .as_ref()
+                .ok_or_else(|| "missing OfloBwFile handle for lazy slab".to_string())?;
+            bw.read_expert_slab(ExpertKey::new(layer_idx, expert_idx), verify_crc)
+                .map_err(|e| format!("read .oflo-bw slab L{layer_idx} E{expert_idx}: {e}"))?
+        } else {
+            let mut buf = vec![0u8; binding.total_bytes as usize];
+            let mut off = 0usize;
+            for sp in [Some(binding.gate_span), binding.up_span, binding.down_span]
+                .into_iter()
+                .flatten()
+            {
+                let file = self
+                    .shard_files
+                    .get(sp.file_id as usize)
+                    .ok_or_else(|| format!("invalid shard file_id {}", sp.file_id))?;
+                let len = sp.byte_len as usize;
+                read_exact_at_file(file, sp.byte_offset, &mut buf[off..off + len])?;
+                off += len;
+            }
+            buf
+        };
+        binding.materialized_hits.fetch_add(1, Ordering::Relaxed);
+        self.materialized_expert_ops.fetch_add(1, Ordering::Relaxed);
+        self.materialized_bytes
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    /// Lazily reads one raw quantized row from a bound verbatim lookup table
+    /// (e.g. `per_layer_token_embd.weight` on Qwen4 Shard 1).
+    pub fn read_lookup_row(&self, tensor_name: &str, row_idx: u64) -> Result<Vec<u8>, String> {
+        let binding = self
+            .lookups
+            .get(tensor_name)
+            .ok_or_else(|| format!("lazy lookup table '{tensor_name}' not bound"))?;
+        if row_idx >= binding.rows {
+            return Err(format!(
+                "row_idx {row_idx} >= rows {} for '{tensor_name}'",
+                binding.rows
+            ));
+        }
+        let byte_off = binding
+            .span
+            .byte_offset
+            .saturating_add(row_idx.saturating_mul(binding.row_bytes));
+        let row_len = binding.row_bytes as usize;
+
+        // Lazily initialize Win11 IoRing / OVERLAPPED DirectIO reader on first lookup for large
+        // shard tables (>= 1 MiB); fall back cleanly to positioned File read for tiny fixtures.
+        let bytes = if binding.span.byte_len >= 1024 * 1024 {
+            let reader_opt = binding
+                .direct_reader
+                .get_or_init(|| NvmeDirectReader::open(&binding.shard_path, 32).ok().map(Arc::new));
+            if let Some(reader) = reader_opt {
+                reader
+                    .read_logical_span(TensorFileSpan::new(
+                        binding.span.file_id,
+                        byte_off,
+                        binding.row_bytes,
+                    ))
+                    .map_err(|e| format!("DirectIO read '{tensor_name}' row {row_idx}: {e}"))?
+            } else {
+                let file = self
+                    .shard_files
+                    .get(binding.span.file_id as usize)
+                    .ok_or_else(|| format!("invalid shard file_id {}", binding.span.file_id))?;
+                let mut buf = vec![0u8; row_len];
+                read_exact_at_file(file, byte_off, &mut buf)?;
+                buf
+            }
+        } else {
+            let file = self
+                .shard_files
+                .get(binding.span.file_id as usize)
+                .ok_or_else(|| format!("invalid shard file_id {}", binding.span.file_id))?;
+            let mut buf = vec![0u8; row_len];
+            read_exact_at_file(file, byte_off, &mut buf)?;
+            buf
+        };
+
+        binding.materialized_rows.fetch_add(1, Ordering::Relaxed);
+        self.materialized_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
+
+// ============================================================================
+// Optional Async CUDA Graph Pre-Warm (`oflo-cuda` Driver API)
+// ============================================================================
+
+/// Configuration for optional async CUDA Graph & kernel library pre-warming during startup.
+#[derive(Debug, Clone)]
+pub struct GraphPrewarmConfig {
+    pub enabled: bool,
+    /// When `true` (default), executes CUDA fatbin loading & bucket graph capture on a
+    /// non-blocking background thread so `/health` reaches `LoadPhase::Ready` immediately.
+    pub async_background: bool,
+    /// Decode / speculative batch buckets to warm (default `[1, 2, 4, 8]`).
+    pub batch_buckets: Vec<u32>,
+    /// Target CUDA device ordinal (default `0`).
+    pub device_index: i32,
+    /// Optional bounded foreground wait (ms) when `async_background == true` (`0` = non-blocking).
+    pub foreground_wait_ms: u64,
+}
+
+impl Default for GraphPrewarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            async_background: true,
+            batch_buckets: vec![1, 2, 4, 8],
+            device_index: 0,
+            foreground_wait_ms: 0,
+        }
+    }
+}
+
+/// Atomic lifecycle state of [`GraphPrewarmHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GraphPrewarmState {
+    Pending = 0,
+    Warming = 1,
+    Completed = 2,
+    Skipped = 3,
+    Failed = 4,
+}
+
+impl GraphPrewarmState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Pending,
+            1 => Self::Warming,
+            2 => Self::Completed,
+            3 => Self::Skipped,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Summary produced when an async or synchronous CUDA Graph pre-warm finishes.
+#[derive(Debug, Clone)]
+pub struct GraphPrewarmReport {
+    pub state: GraphPrewarmState,
+    pub cuda_available: bool,
+    pub buckets_warmed: Vec<u32>,
+    pub nodes_captured: usize,
+    pub elapsed_us: u64,
+    pub detail: String,
+}
+
+struct GraphPrewarmShared {
+    state: AtomicU8,
+    done: AtomicBool,
+    warmed_bucket_mask: AtomicU32,
+    elapsed_us: AtomicU64,
+}
+
+/// Non-blocking handle to an in-flight (or completed) CUDA Graph pre-warm task.
+pub struct GraphPrewarmHandle {
+    shared: Arc<GraphPrewarmShared>,
+    join_handle: Option<JoinHandle<GraphPrewarmReport>>,
+    completed_report: Option<GraphPrewarmReport>,
+}
+
+impl GraphPrewarmHandle {
+    #[inline]
+    pub fn state(&self) -> GraphPrewarmState {
+        GraphPrewarmState::from_u8(self.shared.state.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.shared.done.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn warmed_bucket_mask(&self) -> u32 {
+        self.shared.warmed_bucket_mask.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn elapsed_us(&self) -> u64 {
+        self.shared.elapsed_us.load(Ordering::Acquire)
+    }
+
+    /// Waits for the background CUDA Graph pre-warm to finish and returns its report.
+    pub fn wait(mut self) -> GraphPrewarmReport {
+        if let Some(report) = self.completed_report.take() {
+            return report;
+        }
+        if let Some(handle) = self.join_handle.take() {
+            return handle.join().unwrap_or_else(|_| GraphPrewarmReport {
+                state: GraphPrewarmState::Failed,
+                cuda_available: false,
+                buckets_warmed: Vec::new(),
+                nodes_captured: 0,
+                elapsed_us: self.elapsed_us(),
+                detail: "CUDA Graph pre-warm thread panicked".to_string(),
+            });
+        }
+        GraphPrewarmReport {
+            state: self.state(),
+            cuda_available: false,
+            buckets_warmed: Vec::new(),
+            nodes_captured: 0,
+            elapsed_us: self.elapsed_us(),
+            detail: "pre-warm handle already consumed".to_string(),
+        }
+    }
+}
+
+/// Runs real `oflo-cuda` Driver API kernel-library load + bucketed CUDA Graph capture/instantiation
+/// (`m in {1, 2, 4, 8}`) on tiny scratch buffers (`<= 16 KiB` VRAM, 0 WDDM spill) so driver
+/// fatbin JIT/load & graph allocator pools are hot before the first decode token arrives.
+fn execute_cuda_graph_prewarm(
+    cfg: &GraphPrewarmConfig,
+    shared: &GraphPrewarmShared,
+) -> GraphPrewarmReport {
+    let t0 = Instant::now();
+    shared
+        .state
+        .store(GraphPrewarmState::Warming as u8, Ordering::Release);
+
+    let ctx = match CudaContext::new(cfg.device_index) {
+        Ok(c) => c,
+        Err(e) => {
+            let us = t0.elapsed().as_micros() as u64;
+            shared.elapsed_us.store(us, Ordering::Release);
+            shared
+                .state
+                .store(GraphPrewarmState::Skipped as u8, Ordering::Release);
+            shared.done.store(true, Ordering::Release);
+            return GraphPrewarmReport {
+                state: GraphPrewarmState::Skipped,
+                cuda_available: false,
+                buckets_warmed: Vec::new(),
+                nodes_captured: 0,
+                elapsed_us: us,
+                detail: format!("CUDA unavailable ({e}); skipped graph pre-warm"),
+            };
+        }
+    };
+
+    let lib = match KernelLibrary::load_default(Arc::clone(&ctx)) {
+        Ok(l) => l,
+        Err(e) => {
+            let us = t0.elapsed().as_micros() as u64;
+            shared.elapsed_us.store(us, Ordering::Release);
+            shared
+                .state
+                .store(GraphPrewarmState::Skipped as u8, Ordering::Release);
+            shared.done.store(true, Ordering::Release);
+            return GraphPrewarmReport {
+                state: GraphPrewarmState::Skipped,
+                cuda_available: true,
+                buckets_warmed: Vec::new(),
+                nodes_captured: 0,
+                elapsed_us: us,
+                detail: format!("CUDA fatbins unavailable ({e}); context warmed"),
+            };
+        }
+    };
+
+    let disp = KernelDispatcher::new(Arc::clone(&ctx), lib);
+    let stream = match CudaStream::new(Arc::clone(&ctx)) {
+        Ok(s) => s,
+        Err(e) => {
+            let us = t0.elapsed().as_micros() as u64;
+            shared.elapsed_us.store(us, Ordering::Release);
+            shared
+                .state
+                .store(GraphPrewarmState::Failed as u8, Ordering::Release);
+            shared.done.store(true, Ordering::Release);
+            return GraphPrewarmReport {
+                state: GraphPrewarmState::Failed,
+                cuda_available: true,
+                buckets_warmed: Vec::new(),
+                nodes_captured: 0,
+                elapsed_us: us,
+                detail: format!("CudaStream::new failed: {e}"),
+            };
+        }
+    };
+
+    // Tiny 4 KiB scratch buffers (1024 f32s) -> negligible VRAM, 0 MiB WDDM spill.
+    let n_elems = 1024usize;
+    let zeros = vec![0.0_f32; n_elems];
+    let (Ok(d_a), Ok(d_b), Ok(d_out)) = (
+        CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &zeros),
+        CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &zeros),
+        CudaDeviceBuffer::alloc(Arc::clone(&ctx), n_elems * 4),
+    ) else {
+        let us = t0.elapsed().as_micros() as u64;
+        shared.elapsed_us.store(us, Ordering::Release);
+        shared
+            .state
+            .store(GraphPrewarmState::Failed as u8, Ordering::Release);
+        shared.done.store(true, Ordering::Release);
+        return GraphPrewarmReport {
+            state: GraphPrewarmState::Failed,
+            cuda_available: true,
+            buckets_warmed: Vec::new(),
+            nodes_captured: 0,
+            elapsed_us: us,
+            detail: "failed allocating 4 KiB graph pre-warm scratch".to_string(),
+        };
+    };
+
+    let cache = CudaGraphBucketCache::new();
+    let mut warmed = Vec::with_capacity(cfg.batch_buckets.len());
+    let mut total_nodes = 0usize;
+    let mut mask = 0u32;
+
+    for (idx, &bucket_m) in cfg.batch_buckets.iter().enumerate() {
+        let m = bucket_m.max(1);
+        let elem_count = (m as usize * 128).min(n_elems) as u32;
+        let key = GraphBucketKey {
+            plan_id: 0x0F10_57A7,
+            batch_m: m,
+        };
+        match cache.get_or_capture(key, &stream, || {
+            // SAFETY: `d_a`, `d_b`, `d_out` are valid device buffers of `n_elems >= elem_count` f32s.
+            unsafe {
+                disp.smoke_vector_add(
+                    stream.raw(),
+                    d_a.dev_ptr(),
+                    d_b.dev_ptr(),
+                    d_out.dev_ptr(),
+                    elem_count,
+                )
+            }
+        }) {
+            Ok(graph) => {
+                total_nodes += graph.node_count();
+                let _ = graph.launch(&stream);
+                warmed.push(m);
+                if idx < 32 {
+                    mask |= 1u32 << idx;
+                    shared.warmed_bucket_mask.store(mask, Ordering::Release);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.synchronize();
+
+    let us = t0.elapsed().as_micros() as u64;
+    shared.elapsed_us.store(us, Ordering::Release);
+    let final_state = if !warmed.is_empty() || cfg.batch_buckets.is_empty() {
+        GraphPrewarmState::Completed
+    } else {
+        GraphPrewarmState::Failed
+    };
+    shared.state.store(final_state as u8, Ordering::Release);
+    shared.done.store(true, Ordering::Release);
+
+    GraphPrewarmReport {
+        state: final_state,
+        cuda_available: true,
+        buckets_warmed: warmed,
+        nodes_captured: total_nodes,
+        elapsed_us: us,
+        detail: format!("pre-warmed {} CUDA Graph bucket(s)", cfg.batch_buckets.len()),
+    }
+}
+
+/// Launches optional synchronous or asynchronous CUDA Graph pre-warming.
+pub fn spawn_cuda_graph_prewarm(cfg: GraphPrewarmConfig) -> Option<GraphPrewarmHandle> {
+    if !cfg.enabled {
+        return None;
+    }
+    let shared = Arc::new(GraphPrewarmShared {
+        state: AtomicU8::new(GraphPrewarmState::Pending as u8),
+        done: AtomicBool::new(false),
+        warmed_bucket_mask: AtomicU32::new(0),
+        elapsed_us: AtomicU64::new(0),
+    });
+
+    if !cfg.async_background {
+        let report = execute_cuda_graph_prewarm(&cfg, &shared);
+        return Some(GraphPrewarmHandle {
+            shared,
+            join_handle: None,
+            completed_report: Some(report),
+        });
+    }
+
+    let wait_ms = cfg.foreground_wait_ms;
+    let shared_bg = Arc::clone(&shared);
+    let join_handle = std::thread::Builder::new()
+        .name("oflo-graph-prewarm".to_string())
+        .spawn(move || execute_cuda_graph_prewarm(&cfg, &shared_bg))
+        .ok();
+
+    if wait_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while !shared.done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    Some(GraphPrewarmHandle {
+        shared,
+        join_handle,
+        completed_report: None,
+    })
+}
+
+// ============================================================================
+// End-to-End Warm Startup Loader (`WarmStartupLoader`)
+// ============================================================================
+
+/// Configuration for [`WarmStartupLoader::load`].
+#[derive(Debug, Clone)]
+pub struct WarmStartupConfig {
+    /// Directory storing content-addressed `.oflo-bw` warm cache artifacts (if any).
+    pub bw_cache_dir: Option<PathBuf>,
+    /// Target Blackwell / Ampere SM track for `.oflo-bw` cache selection.
+    pub target_track: TargetSmTrack,
+    /// Number of payload spot-checks during `< 5 ms` `.oflo-bw` warm validation (`0` = header +
+    /// full directory SSE4.2 CRC32C only; `2` = directory CRC + 2 sampled payloads).
+    pub bw_spot_check_count: usize,
+    /// When `true` and no valid `.oflo-bw` exists, atomically builds one before continuing.
+    /// Defaults to `false` so startup falls back immediately to parallel GGUF mmap loading.
+    pub build_bw_cache_on_miss: bool,
+    /// When `true`, also runs optional full-file cryptographic SHA-256 verification over all
+    /// shards (disabled on the `< 5 ms` warm path).
+    pub verify_full_sha256: bool,
+    /// Whether to parse & build the full BPE/SPM tokenizer during discovery.
+    pub load_vocab: bool,
+    /// Whether to include `blk.{>=backbone}` MTP weights in static prefetch.
+    pub preload_mtp: bool,
+    /// Static weight prefetch strategy (`MmapPageWarm` or `HeapCopy`).
+    pub static_prefetch_mode: StaticPrefetchMode,
+    /// Verify per-tensor CRC32C during `.oflo-bw` static `HeapCopy` prefetch.
+    pub verify_static_crc: bool,
+    /// Maximum host RAM budget for `HeapCopy` static prefetch (default `4 GiB`).
+    pub max_static_heap_bytes: u64,
+    /// Worker thread count for parallel shard parsing & static prefetch.
+    pub num_threads: usize,
+    /// Optional async CUDA Graph pre-warm configuration.
+    pub graph_prewarm: GraphPrewarmConfig,
+}
+
+impl Default for WarmStartupConfig {
+    fn default() -> Self {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 16))
+            .unwrap_or(8);
+        Self {
+            bw_cache_dir: None,
+            target_track: TargetSmTrack::Sm120GeForce,
+            bw_spot_check_count: 2,
+            build_bw_cache_on_miss: false,
+            verify_full_sha256: false,
+            load_vocab: true,
+            preload_mtp: false,
+            static_prefetch_mode: StaticPrefetchMode::MmapPageWarm,
+            verify_static_crc: false,
+            max_static_heap_bytes: 4 * 1024 * 1024 * 1024,
+            num_threads,
+            graph_prewarm: GraphPrewarmConfig::default(),
+        }
+    }
+}
+
+/// Complete microsecond-resolution breakdown of a warm or cold startup execution.
+#[derive(Debug, Clone)]
+pub struct WarmStartupTimings {
+    pub fingerprint_us: u64,
+    pub discover_parse_us: u64,
+    pub bw_validate_us: u64,
+    pub bw_build_us: u64,
+    pub static_prefetch_us: u64,
+    pub lazy_bind_us: u64,
+    pub graph_prewarm_launch_us: u64,
+    pub total_startup_us: u64,
+    pub bw_cache_hit: bool,
+    pub static_bytes_prefetched: u64,
+    pub cold_bytes_deferred: u64,
+}
+
+impl WarmStartupTimings {
+    #[inline]
+    pub fn total_ms(&self) -> f64 {
+        (self.total_startup_us as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn fingerprint_ms(&self) -> f64 {
+        (self.fingerprint_us as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn bw_validate_ms(&self) -> f64 {
+        (self.bw_validate_us as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn static_prefetch_ms(&self) -> f64 {
+        (self.static_prefetch_us as f64) / 1000.0
+    }
+}
+
+/// Complete warm-startup bundle returned by [`WarmStartupLoader::load`].
+pub struct WarmStartupResult {
+    pub discovered: DiscoveredGgufModel,
+    pub fingerprint: FastShardFingerprint,
+    pub bw_file: Option<Arc<OfloBwFile>>,
+    pub bw_validation: Option<CacheValidationReport>,
+    pub static_weights: PrefetchedStaticWeights,
+    pub cold_tier: LazyColdTierManifest,
+    pub graph_prewarm: Option<GraphPrewarmHandle>,
+    pub timings: WarmStartupTimings,
+}
+
+/// High-throughput warm startup orchestrator uniting:
+/// 1. `< 5 ms` parallel shard boundary-block fingerprinting (`oflo-gguf`)
+/// 2. `< 5 ms` `.oflo-bw` directory SSE4.2 CRC32C warm validation (`oflo-bw`)
+/// 3. Parallel static-weight prefetch (work-stealing `HeapCopy` or zero-copy `MmapPageWarm`)
+/// 4. `< 1 ms` lazy cold-tier binding (`0` startup I/O on routed MoE experts & PLE/Engram)
+/// 5. Optional non-blocking async CUDA Graph pre-warm (`oflo-cuda`)
+pub struct WarmStartupLoader;
+
+impl WarmStartupLoader {
+    pub fn load(
+        model_path: &Path,
+        cfg: &WarmStartupConfig,
+        progress: &StartupProgress,
+    ) -> Result<WarmStartupResult, String> {
+        let total_t0 = Instant::now();
+        progress.set(LoadPhase::DiscoveringShards);
+
+        // Stage 1: Overlap `< 5 ms` fast shard fingerprinting with parallel mmap GGUF discovery!
+        let (fp_res, disc_res) = std::thread::scope(|scope| {
+            let fp_handle = scope.spawn(|| {
+                let t0 = Instant::now();
+                let res = compute_fast_shard_fingerprint(model_path)
+                    .map_err(|e| format!("fast shard fingerprint {}: {e}", model_path.display()));
+                (res, t0.elapsed().as_micros() as u64)
+            });
+            let t_disc = Instant::now();
+            let disc = discover_and_parse_gguf(model_path, cfg.load_vocab);
+            let disc_us = t_disc.elapsed().as_micros() as u64;
+            let fp_out = fp_handle
+                .join()
+                .unwrap_or_else(|_| (Err("fingerprint thread panicked".to_string()), 0));
+            (fp_out, (disc, disc_us))
+        });
+
+        let (fingerprint, fingerprint_us) = match fp_res {
+            (Ok(fp), us) => (fp, us),
+            (Err(e), _) => {
+                progress.set(LoadPhase::Failed);
+                return Err(e);
+            }
+        };
+        let (discovered, discover_parse_us) = match disc_res {
+            (Ok(d), us) => (d, us),
+            (Err(e), _) => {
+                progress.set(LoadPhase::Failed);
+                return Err(e);
+            }
+        };
+        progress.record_phase_us(LoadPhase::DiscoveringShards, discover_parse_us);
+
+        // Stage 2: Fast `< 5 ms` `.oflo-bw` warm-cache validation (+ optional full SHA-256).
+        progress.set(LoadPhase::ValidatingGguf);
+        let t_val = Instant::now();
+
+        if cfg.verify_full_sha256 {
+            let gguf_model = GgufModel::open(model_path)
+                .map_err(|e| format!("open GgufModel for full SHA-256: {e}"))?;
+            let _ = gguf_model
+                .verify_full_sha256(None)
+                .map_err(|e| format!("full SHA-256 verification failed: {e}"))?;
+        }
+
+        let mut bw_file: Option<Arc<OfloBwFile>> = None;
+        let mut bw_validation: Option<CacheValidationReport> = None;
+        let mut bw_cache_hit = false;
+        let mut bw_validate_us = 0u64;
+        let mut bw_build_us = 0u64;
+
+        if let Some(ref cache_dir) = cfg.bw_cache_dir {
+            let mut bw_cfg = OfloBwCacheConfig::new(cache_dir, cfg.target_track);
+            bw_cfg.num_threads = cfg.num_threads.max(1);
+            let candidate = OfloBwCache::cache_path(&bw_cfg, &fingerprint.gguf_sha256);
+            if candidate.is_file() {
+                let tv = Instant::now();
+                if let Ok(report) = OfloBwCache::validate_warm_hit(
+                    &candidate,
+                    &fingerprint.gguf_sha256,
+                    cfg.target_track,
+                    cfg.bw_spot_check_count,
+                ) {
+                    if let Ok(opened) = OfloBwFile::open(&candidate) {
+                        bw_validate_us = tv.elapsed().as_micros() as u64;
+                        bw_validation = Some(report);
+                        bw_file = Some(Arc::new(opened));
+                        bw_cache_hit = true;
+                    }
+                }
+            }
+
+            if !bw_cache_hit && cfg.build_bw_cache_on_miss {
+                progress.set(LoadPhase::BuildingOfloBwCache);
+                let tb = Instant::now();
+                let gguf_model = GgufModel::open(model_path)
+                    .map_err(|e| format!("open GgufModel for .oflo-bw build: {e}"))?;
+                let built = OfloBwCache::open_or_build(&gguf_model, &bw_cfg)
+                    .map_err(|e| format!("build .oflo-bw cache: {e}"))?;
+                bw_build_us = tb.elapsed().as_micros() as u64;
+                progress.record_phase_us(LoadPhase::BuildingOfloBwCache, bw_build_us);
+                bw_file = Some(Arc::new(built));
+            }
+        }
+        progress.record_phase_us(
+            LoadPhase::ValidatingGguf,
+            t_val.elapsed().as_micros() as u64,
+        );
+
+        // Stage 3: Parallel static-weight prefetch + `< 1 ms` lazy cold-tier binding.
+        progress.set(LoadPhase::AllocatingVram);
+        let shard_files: Vec<Arc<File>> = discovered
+            .shards
+            .iter()
+            .map(|s| {
+                File::open(&s.path)
+                    .map(Arc::new)
+                    .map_err(|e| format!("open shard {}: {e}", s.path.display()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let (static_weights, cold_tier) = std::thread::scope(|scope| {
+            let cold_handle = scope.spawn(|| {
+                build_lazy_cold_tier_manifest(
+                    &discovered,
+                    &shard_files,
+                    bw_file.as_ref(),
+                    cfg.preload_mtp,
+                )
+            });
+
+            let static_res = if let Some(ref bw) = bw_file {
+                prefetch_static_from_oflo_bw(bw, &discovered, cfg)
+            } else {
+                prefetch_static_from_gguf(&discovered, &shard_files, cfg)
+            };
+
+            let cold_res = cold_handle
+                .join()
+                .unwrap_or_else(|_| Err("lazy cold-tier binder panicked".to_string()));
+            (static_res, cold_res)
+        });
+
+        let static_weights = match static_weights {
+            Ok(w) => w,
+            Err(e) => {
+                progress.set(LoadPhase::Failed);
+                return Err(e);
+            }
+        };
+        let cold_tier = match cold_tier {
+            Ok(c) => c,
+            Err(e) => {
+                progress.set(LoadPhase::Failed);
+                return Err(e);
+            }
+        };
+        progress.record_phase_us(
+            LoadPhase::AllocatingVram,
+            static_weights.elapsed_us.max(cold_tier.bind_elapsed_us),
+        );
+
+        // Stage 4: Optional async CUDA Graph pre-warm (non-blocking background thread by default!).
+        progress.set(LoadPhase::WarmingGraphs);
+        let t_graph = Instant::now();
+        let graph_prewarm = spawn_cuda_graph_prewarm(cfg.graph_prewarm.clone());
+        let graph_prewarm_launch_us = t_graph.elapsed().as_micros() as u64;
+        progress.record_phase_us(LoadPhase::WarmingGraphs, graph_prewarm_launch_us);
+
+        let total_startup_us = total_t0.elapsed().as_micros() as u64;
+        progress.set_total_startup_us(total_startup_us);
+        progress.set(LoadPhase::Ready);
+
+        let timings = WarmStartupTimings {
+            fingerprint_us,
+            discover_parse_us,
+            bw_validate_us,
+            bw_build_us,
+            static_prefetch_us: static_weights.elapsed_us,
+            lazy_bind_us: cold_tier.bind_elapsed_us,
+            graph_prewarm_launch_us,
+            total_startup_us,
+            bw_cache_hit,
+            static_bytes_prefetched: static_weights.bytes_prefetched,
+            cold_bytes_deferred: cold_tier.total_deferred_bytes(),
+        };
+
+        Ok(WarmStartupResult {
+            discovered,
+            fingerprint,
+            bw_file,
+            bw_validation,
+            static_weights,
+            cold_tier,
+            graph_prewarm,
+            timings,
+        })
+    }
+}
+
+// ============================================================================
+// Parallel Static-Weight Prefetchers (`.oflo-bw` & Direct GGUF Mmap)
+// ============================================================================
+
+struct PrefetchJob {
+    name: String,
+    file_idx: usize,
+    offset: u64,
+    byte_len: u64,
+    rows: usize,
+    cols: usize,
+    quant: Option<QuantFormat>,
+    layout: RepackLayout,
+}
+
+fn schedule_prefetch_jobs(jobs: &mut [PrefetchJob]) {
+    // Schedule large static tensors (>= 64 MiB, e.g. `output.weight`) FIRST so worker 0 starts
+    // them immediately with zero tail straggler, and order remaining tensors by `(file_idx, offset)`
+    // ascending for sequential NVMe read-ahead!
+    jobs.sort_by(|a, b| {
+        let big_a = a.byte_len >= LARGE_STATIC_TENSOR_BYTES;
+        let big_b = b.byte_len >= LARGE_STATIC_TENSOR_BYTES;
+        big_b
+            .cmp(&big_a)
+            .then_with(|| {
+                if big_a && big_b {
+                    b.byte_len.cmp(&a.byte_len)
+                } else {
+                    a.file_idx.cmp(&b.file_idx).then_with(|| a.offset.cmp(&b.offset))
+                }
+            })
+    });
+}
+
+fn prefetch_static_from_oflo_bw(
+    bw: &Arc<OfloBwFile>,
+    discovered: &DiscoveredGgufModel,
+    cfg: &WarmStartupConfig,
+) -> Result<PrefetchedStaticWeights, String> {
+    let t0 = Instant::now();
+    let backbone = discovered.hyper.backbone_blocks;
+    let mut jobs = Vec::with_capacity(bw.directory().tensors.len());
+
+    for entry in &bw.directory().tensors {
+        if classify_tensor_tier(&entry.name, backbone, cfg.preload_mtp)
+            != StartupTensorTier::StaticHot
+        {
+            continue;
+        }
+        jobs.push(PrefetchJob {
+            name: entry.name.clone(),
+            file_idx: 0,
+            offset: entry.file_offset_4k,
+            byte_len: entry.byte_len,
+            rows: entry.rows as usize,
+            cols: entry.cols as usize,
+            quant: Some(entry.quant),
+            layout: entry.layout,
+        });
+    }
+    schedule_prefetch_jobs(&mut jobs);
+
+    match cfg.static_prefetch_mode {
+        StaticPrefetchMode::MmapPageWarm => {
+            let file = File::open(bw.path())
+                .map_err(|e| format!("open .oflo-bw {}: {e}", bw.path().display()))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| format!("stat .oflo-bw {}: {e}", bw.path().display()))?
+                .len();
+            let (bytes_warmed, pages_warmed) = warm_spans_mmap_parallel(
+                &[Arc::new(file)],
+                &[file_len],
+                &jobs,
+                cfg.num_threads.max(1),
+            )?;
+            Ok(PrefetchedStaticWeights {
+                mode: StaticPrefetchMode::MmapPageWarm,
+                from_oflo_bw: true,
+                tensor_count: jobs.len(),
+                bytes_prefetched: bytes_warmed,
+                pages_warmed,
+                crc_verified_tensors: 0,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                buffers: HashMap::new(),
+            })
+        }
+        StaticPrefetchMode::HeapCopy => {
+            let mut capped_jobs = Vec::with_capacity(jobs.len());
+            let mut budget = 0u64;
+            for j in jobs {
+                if budget.saturating_add(j.byte_len) <= cfg.max_static_heap_bytes {
+                    budget = budget.saturating_add(j.byte_len);
+                    capped_jobs.push(j);
+                }
+            }
+
+            let next_idx = AtomicUsize::new(0);
+            let n_workers = cfg.num_threads.clamp(1, 16).min(capped_jobs.len().max(1));
+            let verify_crc = cfg.verify_static_crc;
+            let jobs_ref = &capped_jobs;
+
+            let worker_results: Vec<Result<Vec<PrefetchedTensorEntry>, String>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= jobs_ref.len() {
+                                    break;
+                                }
+                                let j = &jobs_ref[i];
+                                let data = bw
+                                    .read_tensor_bytes(&j.name, verify_crc)
+                                    .map_err(|e| format!("read .oflo-bw tensor '{}': {e}", j.name))?;
+                                local.push(PrefetchedTensorEntry {
+                                    name: j.name.clone(),
+                                    rows: j.rows,
+                                    cols: j.cols,
+                                    quant: j.quant,
+                                    layout: j.layout,
+                                    bytes: Arc::new(data),
+                                });
+                            }
+                            Ok(local)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("oflo-bw prefetch worker panicked".into()))
+                        })
+                        .collect()
+                });
+
+            let mut buffers = HashMap::with_capacity(capped_jobs.len());
+            let mut total_bytes = 0u64;
+            for batch in worker_results {
+                for entry in batch? {
+                    total_bytes = total_bytes.saturating_add(entry.bytes.len() as u64);
+                    buffers.insert(entry.name.clone(), entry);
+                }
+            }
+            let tensor_count = buffers.len();
+            Ok(PrefetchedStaticWeights {
+                mode: StaticPrefetchMode::HeapCopy,
+                from_oflo_bw: true,
+                tensor_count,
+                bytes_prefetched: total_bytes,
+                pages_warmed: total_bytes.div_ceil(PAGE_TOUCH_STRIDE as u64),
+                crc_verified_tensors: if verify_crc { tensor_count } else { 0 },
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                buffers,
+            })
+        }
+    }
+}
+
+fn prefetch_static_from_gguf(
+    discovered: &DiscoveredGgufModel,
+    shard_files: &[Arc<File>],
+    cfg: &WarmStartupConfig,
+) -> Result<PrefetchedStaticWeights, String> {
+    let t0 = Instant::now();
+    let backbone = discovered.hyper.backbone_blocks;
+    let shard_lens: Vec<u64> = discovered.shards.iter().map(|s| s.byte_len).collect();
+    let mut jobs = Vec::with_capacity(discovered.tensor_index.len());
+
+    for (name, meta) in &discovered.tensor_index {
+        if classify_tensor_tier(name, backbone, cfg.preload_mtp) != StartupTensorTier::StaticHot {
+            continue;
+        }
+        let Some(shard) = discovered.shards.get(meta.shard_idx) else {
+            continue;
+        };
+        let Ok(byte_len) = calc_tensor_byte_len(&meta.dims, meta.ggml_type) else {
+            continue;
+        };
+        let abs_off = shard.data_offset.saturating_add(meta.rel_offset);
+        if abs_off.saturating_add(byte_len) > shard.byte_len {
+            // Synthetic header-only test GGUF without payload bytes: skip cleanly.
+            continue;
+        }
+        let cols = meta.dims.first().copied().unwrap_or(1) as usize;
+        let rows = meta
+            .dims
+            .iter()
+            .skip(1)
+            .copied()
+            .product::<u64>()
+            .max(1) as usize;
+        jobs.push(PrefetchJob {
+            name: name.clone(),
+            file_idx: meta.shard_idx,
+            offset: abs_off,
+            byte_len,
+            rows,
+            cols,
+            quant: QuantFormat::from_ggml_type(meta.ggml_type),
+            layout: RepackLayout::RawGguf,
+        });
+    }
+    schedule_prefetch_jobs(&mut jobs);
+
+    match cfg.static_prefetch_mode {
+        StaticPrefetchMode::MmapPageWarm => {
+            let (bytes_warmed, pages_warmed) =
+                warm_spans_mmap_parallel(shard_files, &shard_lens, &jobs, cfg.num_threads.max(1))?;
+            Ok(PrefetchedStaticWeights {
+                mode: StaticPrefetchMode::MmapPageWarm,
+                from_oflo_bw: false,
+                tensor_count: jobs.len(),
+                bytes_prefetched: bytes_warmed,
+                pages_warmed,
+                crc_verified_tensors: 0,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                buffers: HashMap::new(),
+            })
+        }
+        StaticPrefetchMode::HeapCopy => {
+            let mut capped_jobs = Vec::with_capacity(jobs.len());
+            let mut budget = 0u64;
+            for j in jobs {
+                if budget.saturating_add(j.byte_len) <= cfg.max_static_heap_bytes {
+                    budget = budget.saturating_add(j.byte_len);
+                    capped_jobs.push(j);
+                }
+            }
+
+            let next_idx = AtomicUsize::new(0);
+            let n_workers = cfg.num_threads.clamp(1, 16).min(capped_jobs.len().max(1));
+            let jobs_ref = &capped_jobs;
+
+            let worker_results: Vec<Result<Vec<PrefetchedTensorEntry>, String>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= jobs_ref.len() {
+                                    break;
+                                }
+                                let j = &jobs_ref[i];
+                                let mut data = vec![0u8; j.byte_len as usize];
+                                read_exact_at_file(&shard_files[j.file_idx], j.offset, &mut data)?;
+                                local.push(PrefetchedTensorEntry {
+                                    name: j.name.clone(),
+                                    rows: j.rows,
+                                    cols: j.cols,
+                                    quant: j.quant,
+                                    layout: j.layout,
+                                    bytes: Arc::new(data),
+                                });
+                            }
+                            Ok(local)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("gguf prefetch worker panicked".into()))
+                        })
+                        .collect()
+                });
+
+            let mut buffers = HashMap::with_capacity(capped_jobs.len());
+            let mut total_bytes = 0u64;
+            for batch in worker_results {
+                for entry in batch? {
+                    total_bytes = total_bytes.saturating_add(entry.bytes.len() as u64);
+                    buffers.insert(entry.name.clone(), entry);
+                }
+            }
+            let tensor_count = buffers.len();
+            Ok(PrefetchedStaticWeights {
+                mode: StaticPrefetchMode::HeapCopy,
+                from_oflo_bw: false,
+                tensor_count,
+                bytes_prefetched: total_bytes,
+                pages_warmed: total_bytes.div_ceil(PAGE_TOUCH_STRIDE as u64),
+                crc_verified_tensors: 0,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                buffers,
+            })
+        }
+    }
+}
+
+/// Coalesces static-tensor byte ranges into bounded read-only mmap windows (`<= 256 MiB` each),
+/// submits batched Win32 `PrefetchVirtualMemory` hints, and touches 1 byte per 4 KiB page in
+/// parallel across worker threads so every static weight page sits hot in OS page cache with
+/// zero heap duplication.
+fn warm_spans_mmap_parallel(
+    files: &[Arc<File>],
+    file_lens: &[u64],
+    jobs: &[PrefetchJob],
+    num_threads: usize,
+) -> Result<(u64, u64), String> {
+    if jobs.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // Group and sort static spans by (file_idx, offset), coalescing gaps <= 64 KiB.
+    let mut by_file: Vec<Vec<(u64, u64)>> = vec![Vec::new(); files.len()];
+    let mut total_static_bytes = 0u64;
+    for j in jobs {
+        if j.byte_len == 0 || j.file_idx >= files.len() {
+            continue;
+        }
+        by_file[j.file_idx].push((j.offset, j.offset.saturating_add(j.byte_len)));
+        total_static_bytes = total_static_bytes.saturating_add(j.byte_len);
+    }
+
+    struct WarmChunk {
+        file_idx: usize,
+        win_start: u64,
+        win_len: usize,
+        sub_ranges: Vec<(usize, usize)>,
+    }
+
+    let mut chunks: Vec<WarmChunk> = Vec::new();
+    for (file_idx, spans) in by_file.iter_mut().enumerate() {
+        if spans.is_empty() {
+            continue;
+        }
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for &(s, e) in spans.iter() {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(64 * 1024) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        // Pack merged spans into <= 256 MiB windows so we never map 20+ GB contiguously just for
+        // scattered static tensors separated by 18 GB of cold MoE experts!
+        let mut i = 0usize;
+        while i < merged.len() {
+            let mut cur_s = merged[i].0;
+            let cur_e = merged[i].1;
+            if cur_e - cur_s > MMAP_WARM_WINDOW_BYTES as u64 {
+                while cur_s < cur_e {
+                    let seg = ((cur_e - cur_s) as usize).min(MMAP_WARM_WINDOW_BYTES);
+                    chunks.push(WarmChunk {
+                        file_idx,
+                        win_start: cur_s,
+                        win_len: seg,
+                        sub_ranges: vec![(0, seg)],
+                    });
+                    cur_s += seg as u64;
+                }
+                i += 1;
+                continue;
+            }
+
+            let win_start = cur_s;
+            let mut win_end = cur_e;
+            let mut sub_ranges = vec![(0usize, (cur_e - cur_s) as usize)];
+            i += 1;
+            while i < merged.len() {
+                let (ns, ne) = merged[i];
+                let gap = ns.saturating_sub(win_end);
+                let new_span = ne.saturating_sub(win_start);
+                // Keep cold MoE expert gaps (> 2 MiB) out of our mapped window!
+                if gap <= 2 * 1024 * 1024 && new_span <= MMAP_WARM_WINDOW_BYTES as u64 {
+                    sub_ranges.push(((ns - win_start) as usize, (ne - ns) as usize));
+                    win_end = ne;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            chunks.push(WarmChunk {
+                file_idx,
+                win_start,
+                win_len: (win_end - win_start) as usize,
+                sub_ranges,
+            });
+        }
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let pages_touched = AtomicU64::new(0);
+    let checksum_sink = AtomicU64::new(0);
+    let n_workers = num_threads.clamp(1, 16).min(chunks.len().max(1));
+    let chunks_ref = &chunks;
+
+    let res: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            handles.push(scope.spawn(|| {
+                let mut local_pages = 0u64;
+                let mut local_xor = 0u64;
+                loop {
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunks_ref.len() {
+                        break;
+                    }
+                    let ch = &chunks_ref[idx];
+                    let win = ReadOnlyMmapWindow::map_range(
+                        &files[ch.file_idx],
+                        file_lens[ch.file_idx],
+                        ch.win_start,
+                        ch.win_len,
+                    )
+                    .map_err(|e| format!("mmap static warm window: {e}"))?;
+                    win.prefetch_ranges(&ch.sub_ranges);
+                    let data = win.as_slice();
+                    for &(rel_off, len) in &ch.sub_ranges {
+                        let end = rel_off.saturating_add(len).min(data.len());
+                        let mut pos = rel_off;
+                        while pos < end {
+                            local_xor ^= data[pos] as u64;
+                            local_pages += 1;
+                            pos += PAGE_TOUCH_STRIDE;
+                        }
+                    }
+                }
+                pages_touched.fetch_add(local_pages, Ordering::Relaxed);
+                checksum_sink.fetch_xor(local_xor, Ordering::Relaxed);
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("mmap warm worker panicked".to_string()))
+            })
+            .collect()
+    });
+    for r in res {
+        r?;
+    }
+    std::hint::black_box(checksum_sink.load(Ordering::Relaxed));
+    Ok((total_static_bytes, pages_touched.load(Ordering::Relaxed)))
+}
+
+// ============================================================================
+// `< 1 ms` Lazy Cold-Tier Manifest Builder
+// ============================================================================
+
+fn build_lazy_cold_tier_manifest(
+    discovered: &DiscoveredGgufModel,
+    shard_files: &[Arc<File>],
+    bw_file: Option<&Arc<OfloBwFile>>,
+    preload_mtp: bool,
+) -> Result<LazyColdTierManifest, String> {
+    let t0 = Instant::now();
+    let backbone = discovered.hyper.backbone_blocks;
+    let mut experts = Vec::new();
+    let mut expert_index: FxHashMap<(u16, u16), usize> = FxHashMap::default();
+    let mut lookups = HashMap::new();
+    let mut deferred_expert_bytes = 0u64;
+    let mut deferred_lookup_bytes = 0u64;
+    let mut deferred_mtp_bytes = 0u64;
+
+    if let Some(bw) = bw_file {
+        let dir = bw.directory();
+        experts.reserve(dir.experts.len());
+        expert_index.reserve(dir.experts.len());
+        for e in &dir.experts {
+            let idx = experts.len();
+            let slab_bytes = e.slab.aligned_4k_bytes as u64;
+            deferred_expert_bytes = deferred_expert_bytes.saturating_add(slab_bytes);
+            experts.push(LazyExpertBinding {
+                layer_idx: e.layer_idx,
+                expert_idx: e.expert_idx,
+                is_oflo_bw_slab: true,
+                gate_span: TensorFileSpan::new(0, e.file_offset_4k, slab_bytes),
+                up_span: None,
+                down_span: None,
+                total_bytes: slab_bytes,
+                gate_quant: Some(e.gate_up_quant),
+                down_quant: Some(e.down_quant),
+                materialized_hits: AtomicU64::new(0),
+            });
+            expert_index.insert((e.layer_idx, e.expert_idx), idx);
+        }
+        for lk in &dir.lookups {
+            if let Some(shard) = discovered.shards.get(lk.source_span.file_id as usize) {
+                let row_bytes = lk.quant.raw_row_bytes(lk.cols);
+                deferred_lookup_bytes =
+                    deferred_lookup_bytes.saturating_add(lk.source_span.byte_len);
+                lookups.insert(
+                    lk.name.clone(),
+                    LazyLookupBinding {
+                        name: lk.name.clone(),
+                        shard_path: shard.path.clone(),
+                        span: lk.source_span,
+                        rows: lk.rows,
+                        cols: lk.cols,
+                        row_bytes,
+                        quant: Some(lk.quant),
+                        direct_reader: OnceLock::new(),
+                        materialized_rows: AtomicU64::new(0),
+                    },
+                );
+            }
+        }
+    } else {
+        // Group stacked 3D expert tensors `(gate, up, down)` per layer without reading a single byte.
+        type LayerTriple<'a> = (
+            Option<&'a GgufTensorMeta>,
+            Option<&'a GgufTensorMeta>,
+            Option<&'a GgufTensorMeta>,
+        );
+        let mut by_layer: HashMap<u16, LayerTriple<'_>> = HashMap::new();
+
+        for (name, meta) in &discovered.tensor_index {
+            match classify_tensor_tier(name, backbone, preload_mtp) {
+                StartupTensorTier::LazyVerbatimLookup => {
+                    let Some(shard) = discovered.shards.get(meta.shard_idx) else {
+                        continue;
+                    };
+                    let Ok(byte_len) = calc_tensor_byte_len(&meta.dims, meta.ggml_type) else {
+                        continue;
+                    };
+                    let cols = meta.dims.first().copied().unwrap_or(1);
+                    let rows = meta.dims.iter().skip(1).copied().product::<u64>().max(1);
+                    let quant = QuantFormat::from_ggml_type(meta.ggml_type);
+                    let row_bytes = quant
+                        .map(|q| q.raw_row_bytes(cols))
+                        .unwrap_or_else(|| byte_len / rows.max(1));
+                    let span = TensorFileSpan::new(
+                        meta.shard_idx as u16,
+                        shard.data_offset.saturating_add(meta.rel_offset),
+                        byte_len,
+                    );
+                    deferred_lookup_bytes = deferred_lookup_bytes.saturating_add(byte_len);
+                    lookups.insert(
+                        name.clone(),
+                        LazyLookupBinding {
+                            name: name.clone(),
+                            shard_path: shard.path.clone(),
+                            span,
+                            rows,
+                            cols,
+                            row_bytes,
+                            quant,
+                            direct_reader: OnceLock::new(),
+                            materialized_rows: AtomicU64::new(0),
+                        },
+                    );
+                }
+                StartupTensorTier::LazyDeferredMtp => {
+                    if let Ok(byte_len) = calc_tensor_byte_len(&meta.dims, meta.ggml_type) {
+                        deferred_mtp_bytes = deferred_mtp_bytes.saturating_add(byte_len);
+                    }
+                }
+                StartupTensorTier::LazyColdExpert => {
+                    if let Some(layer_idx) = parse_blk_layer_index(name) {
+                        let slot = by_layer.entry(layer_idx as u16).or_insert((None, None, None));
+                        if name.ends_with("ffn_gate_exps.weight") {
+                            slot.0 = Some(meta);
+                        } else if name.ends_with("ffn_up_exps.weight") {
+                            slot.1 = Some(meta);
+                        } else if name.ends_with("ffn_down_exps.weight") {
+                            slot.2 = Some(meta);
+                        }
+                    }
+                }
+                StartupTensorTier::StaticHot => {}
+            }
+        }
+
+        let mut layer_keys: Vec<u16> = by_layer.keys().copied().collect();
+        layer_keys.sort_unstable();
+        for layer_idx in layer_keys {
+            let (Some(gm), Some(um), Some(dm)) = by_layer[&layer_idx] else {
+                continue;
+            };
+            let n_experts = gm.dims.get(2).copied().unwrap_or(1) as usize;
+            let (Ok(g_tot), Ok(u_tot), Ok(d_tot)) = (
+                calc_tensor_byte_len(&gm.dims, gm.ggml_type),
+                calc_tensor_byte_len(&um.dims, um.ggml_type),
+                calc_tensor_byte_len(&dm.dims, dm.ggml_type),
+            ) else {
+                continue;
+            };
+            let (Some(gs), Some(us), Some(ds)) = (
+                discovered.shards.get(gm.shard_idx),
+                discovered.shards.get(um.shard_idx),
+                discovered.shards.get(dm.shard_idx),
+            ) else {
+                continue;
+            };
+            let g_slice = g_tot / (n_experts as u64).max(1);
+            let u_slice = u_tot / (n_experts as u64).max(1);
+            let d_slice = d_tot / (n_experts as u64).max(1);
+            let g_base = gs.data_offset.saturating_add(gm.rel_offset);
+            let u_base = us.data_offset.saturating_add(um.rel_offset);
+            let d_base = ds.data_offset.saturating_add(dm.rel_offset);
+            let g_q = QuantFormat::from_ggml_type(gm.ggml_type);
+            let d_q = QuantFormat::from_ggml_type(dm.ggml_type);
+
+            experts.reserve(n_experts);
+            expert_index.reserve(n_experts);
+            for eid in 0..n_experts {
+                let e_u64 = eid as u64;
+                let total = g_slice + u_slice + d_slice;
+                deferred_expert_bytes = deferred_expert_bytes.saturating_add(total);
+                let idx = experts.len();
+                experts.push(LazyExpertBinding {
+                    layer_idx,
+                    expert_idx: eid as u16,
+                    is_oflo_bw_slab: false,
+                    gate_span: TensorFileSpan::new(
+                        gm.shard_idx as u16,
+                        g_base + e_u64 * g_slice,
+                        g_slice,
+                    ),
+                    up_span: Some(TensorFileSpan::new(
+                        um.shard_idx as u16,
+                        u_base + e_u64 * u_slice,
+                        u_slice,
+                    )),
+                    down_span: Some(TensorFileSpan::new(
+                        dm.shard_idx as u16,
+                        d_base + e_u64 * d_slice,
+                        d_slice,
+                    )),
+                    total_bytes: total,
+                    gate_quant: g_q,
+                    down_quant: d_q,
+                    materialized_hits: AtomicU64::new(0),
+                });
+                expert_index.insert((layer_idx, eid as u16), idx);
+            }
+        }
+    }
+
+    // Ensure `token_embd.weight` is always lazily bound even on `.oflo-bw` hits (since
+    // `OfloBwDirectory::lookups` tracks PLE/Engram while `token_embd` can be row-fetched).
+    if !lookups.contains_key("token_embd.weight") {
+        if let Some(meta) = discovered.tensor_index.get("token_embd.weight") {
+            if let (Some(shard), Ok(byte_len)) = (
+                discovered.shards.get(meta.shard_idx),
+                calc_tensor_byte_len(&meta.dims, meta.ggml_type),
+            ) {
+                let cols = meta.dims.first().copied().unwrap_or(1);
+                let rows = meta.dims.iter().skip(1).copied().product::<u64>().max(1);
+                let quant = QuantFormat::from_ggml_type(meta.ggml_type);
+                let row_bytes = quant
+                    .map(|q| q.raw_row_bytes(cols))
+                    .unwrap_or_else(|| byte_len / rows.max(1));
+                deferred_lookup_bytes = deferred_lookup_bytes.saturating_add(byte_len);
+                lookups.insert(
+                    "token_embd.weight".to_string(),
+                    LazyLookupBinding {
+                        name: "token_embd.weight".to_string(),
+                        shard_path: shard.path.clone(),
+                        span: TensorFileSpan::new(
+                            meta.shard_idx as u16,
+                            shard.data_offset.saturating_add(meta.rel_offset),
+                            byte_len,
+                        ),
+                        rows,
+                        cols,
+                        row_bytes,
+                        quant,
+                        direct_reader: OnceLock::new(),
+                        materialized_rows: AtomicU64::new(0),
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(LazyColdTierManifest {
+        bw_file: bw_file.cloned(),
+        shard_files: shard_files.to_vec(),
+        experts,
+        expert_index,
+        lookups,
+        deferred_expert_bytes,
+        deferred_lookup_bytes,
+        deferred_mtp_bytes,
+        bind_elapsed_us: t0.elapsed().as_micros() as u64,
+        materialized_expert_ops: AtomicU64::new(0),
+        materialized_bytes: AtomicU64::new(0),
+    })
+}
+
+#[cfg(windows)]
+fn read_exact_at_file(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .seek_read(buf, offset)
+            .map_err(|e| format!("seek_read at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF during seek_read at {offset}"));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .read_at(buf, offset)
+            .map_err(|e| format!("read_at at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF during read_at at {offset}"));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+    let mut cloned = file.try_clone().map_err(|e| e.to_string())?;
+    cloned
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    cloned.read_exact(buf).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -683,6 +2989,128 @@ mod tests {
         buf
     }
 
+    fn build_full_moe_gguf_shard_with_payloads(
+        split_no: u32,
+        split_count: u32,
+        include_ple: bool,
+    ) -> Vec<u8> {
+        // Real Q8_0 quantized tensors (block_elems=32, block_bytes=34, tile128_k=128) so
+        // `OfloBwCache::open_or_build` builds real Tile128 static tensors + 4K expert slabs + PLE!
+        let cols: u64 = 128;
+        let rows: u64 = 32;
+        let n_experts: u64 = 4;
+        let q8_type: u32 = 8; // Q8_0
+        let iq4nl_type: u32 = 20; // IQ4_NL
+
+        let static_bytes = calc_tensor_byte_len(&[cols, rows], q8_type).unwrap();
+        let exp_bytes = calc_tensor_byte_len(&[cols, rows, n_experts], q8_type).unwrap();
+        let ple_bytes = calc_tensor_byte_len(&[128, 64], iq4nl_type).unwrap();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+
+        if !include_ple {
+            // Shard 0: 2 static Q8_0 matrices + 3 stacked MoE expert packs (4 experts)
+            buf.extend_from_slice(&5u64.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+
+            write_gguf_str(&mut buf, "split.no");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&split_no.to_le_bytes());
+
+            write_gguf_str(&mut buf, "split.count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&split_count.to_le_bytes());
+
+            write_gguf_str(&mut buf, "general.architecture");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_gguf_str(&mut buf, "qwen3moe");
+
+            write_gguf_str(&mut buf, "general.name");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_gguf_str(&mut buf, "Qwen3-MoE-WarmTest");
+
+            write_gguf_str(&mut buf, "qwen3moe.block_count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+
+            write_gguf_str(&mut buf, "qwen3moe.embedding_length");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&128u32.to_le_bytes());
+
+            write_gguf_str(&mut buf, "qwen3moe.expert_count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&(n_experts as u32).to_le_bytes());
+
+            write_gguf_str(&mut buf, "qwen3moe.expert_used_count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&2u32.to_le_bytes());
+
+            let mut rel = 0u64;
+            for name in ["blk.0.attn_q.weight", "output.weight"] {
+                write_gguf_str(&mut buf, name);
+                buf.extend_from_slice(&2u32.to_le_bytes());
+                buf.extend_from_slice(&cols.to_le_bytes());
+                buf.extend_from_slice(&rows.to_le_bytes());
+                buf.extend_from_slice(&q8_type.to_le_bytes());
+                buf.extend_from_slice(&rel.to_le_bytes());
+                rel = (rel + static_bytes).div_ceil(32) * 32;
+            }
+            for name in [
+                "blk.0.ffn_gate_exps.weight",
+                "blk.0.ffn_up_exps.weight",
+                "blk.0.ffn_down_exps.weight",
+            ] {
+                write_gguf_str(&mut buf, name);
+                buf.extend_from_slice(&3u32.to_le_bytes());
+                buf.extend_from_slice(&cols.to_le_bytes());
+                buf.extend_from_slice(&rows.to_le_bytes());
+                buf.extend_from_slice(&n_experts.to_le_bytes());
+                buf.extend_from_slice(&q8_type.to_le_bytes());
+                buf.extend_from_slice(&rel.to_le_bytes());
+                rel = (rel + exp_bytes).div_ceil(32) * 32;
+            }
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            let payload_len = rel as usize;
+            let start = buf.len();
+            buf.resize(start + payload_len, 0);
+            for (i, b) in buf[start..].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8;
+            }
+        } else {
+            // Shard 1: verbatim PLE lookup table `per_layer_token_embd.weight`
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+
+            write_gguf_str(&mut buf, "split.no");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&split_no.to_le_bytes());
+
+            write_gguf_str(&mut buf, "split.count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&split_count.to_le_bytes());
+
+            write_gguf_str(&mut buf, "per_layer_token_embd.weight");
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&128u64.to_le_bytes());
+            buf.extend_from_slice(&64u64.to_le_bytes());
+            buf.extend_from_slice(&iq4nl_type.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            let start = buf.len();
+            buf.resize(start + ple_bytes as usize, 0);
+            for (i, b) in buf[start..].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(19) + 7) & 0xFF) as u8;
+            }
+        }
+        buf
+    }
+
     #[test]
     fn discovers_and_merges_multi_shard_ollama_style_blobs() {
         let dir = std::env::temp_dir().join(format!(
@@ -715,6 +3143,115 @@ mod tests {
     }
 
     #[test]
+    fn warm_startup_cached_oflo_bw_prefetch_lazy_cold_tier_and_tamper_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "oflo-engine-warm-startup-test-{}",
+            std::process::id()
+        ));
+        let model_dir = base.join("model");
+        let cache_dir = base.join("bw-cache");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let s0_path = model_dir.join("sha256-shard0");
+        let s1_path = model_dir.join("sha256-shard1");
+        fs::write(&s0_path, build_full_moe_gguf_shard_with_payloads(0, 2, false)).unwrap();
+        fs::write(&s1_path, build_full_moe_gguf_shard_with_payloads(1, 2, true)).unwrap();
+
+        // Cold build populates the `.oflo-bw` cache atomically
+        let cold_cfg = WarmStartupConfig {
+            bw_cache_dir: Some(cache_dir.clone()),
+            build_bw_cache_on_miss: true,
+            load_vocab: false,
+            static_prefetch_mode: StaticPrefetchMode::HeapCopy,
+            verify_static_crc: true,
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: false,
+                ..GraphPrewarmConfig::default()
+            },
+            ..WarmStartupConfig::default()
+        };
+        let p_cold = StartupProgress::new();
+        let cold = WarmStartupLoader::load(&model_dir, &cold_cfg, &p_cold).expect("cold load");
+        assert!(p_cold.is_ready());
+        assert!(!cold.timings.bw_cache_hit);
+        assert!(cold.bw_file.is_some());
+        assert_eq!(cold.static_weights.tensor_count, 2); // blk.0.attn_q + output.weight
+        assert_eq!(cold.static_weights.crc_verified_tensors, 2);
+        assert_eq!(cold.cold_tier.experts.len(), 4);
+        assert!(cold.cold_tier.lookups.contains_key("per_layer_token_embd.weight"));
+        assert_eq!(cold.cold_tier.materialized_expert_ops(), 0);
+
+        // Warm restart hits `.oflo-bw` cache with `< 5 ms` validation + parallel static prefetch +
+        // lazy cold-tier binding + optional async CUDA Graph pre-warm!
+        let warm_cfg = WarmStartupConfig {
+            bw_cache_dir: Some(cache_dir.clone()),
+            build_bw_cache_on_miss: false,
+            load_vocab: false,
+            static_prefetch_mode: StaticPrefetchMode::HeapCopy,
+            verify_static_crc: true,
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: true,
+                async_background: true,
+                batch_buckets: vec![1, 2],
+                device_index: 0,
+                foreground_wait_ms: 0,
+            },
+            ..WarmStartupConfig::default()
+        };
+        let p_warm = StartupProgress::new();
+        let warm = WarmStartupLoader::load(&model_dir, &warm_cfg, &p_warm).expect("warm load");
+        assert!(p_warm.is_ready());
+        assert!(warm.timings.bw_cache_hit, "expected warm .oflo-bw hit");
+        assert!(warm.bw_validation.is_some());
+        assert_eq!(warm.static_weights.tensor_count, 2);
+        assert!(warm.static_weights.buffers.contains_key("output.weight"));
+        assert_eq!(warm.cold_tier.experts.len(), 4);
+        assert_eq!(warm.cold_tier.materialized_expert_ops(), 0);
+
+        // Verify lazy on-demand materialization of Expert 2 and PLE Row 3!
+        let slab = warm.cold_tier.read_expert_slab(0, 2, true).expect("lazy slab read");
+        assert!(!slab.is_empty());
+        assert_eq!(warm.cold_tier.materialized_expert_ops(), 1);
+        let ple_row = warm
+            .cold_tier
+            .read_lookup_row("per_layer_token_embd.weight", 3)
+            .expect("lazy PLE row read");
+        assert_eq!(ple_row.len(), 72); // IQ4_NL cols=128 -> 72 bytes/row
+
+        // Wait cleanly for optional async CUDA Graph pre-warm (Completed on GPU, Skipped on CPU-only)
+        if let Some(handle) = warm.graph_prewarm {
+            let report = handle.wait();
+            assert!(
+                matches!(
+                    report.state,
+                    GraphPrewarmState::Completed | GraphPrewarmState::Skipped
+                ),
+                "unexpected prewarm state: {report:?}"
+            );
+        }
+
+        // Tamper 1 bit in Shard 0 tail -> fast fingerprint MUST change and reject stale `.oflo-bw`!
+        drop(cold);
+        {
+            let mut bytes = fs::read(&s0_path).unwrap();
+            let idx = bytes.len() - 9;
+            bytes[idx] ^= 0x80;
+            fs::write(&s0_path, &bytes).unwrap();
+        }
+        let p_tamper = StartupProgress::new();
+        let tampered = WarmStartupLoader::load(&model_dir, &warm_cfg, &p_tamper).expect("fallback");
+        assert!(
+            !tampered.timings.bw_cache_hit,
+            "tampered shard MUST NOT hit stale .oflo-bw cache"
+        );
+        assert_ne!(tampered.fingerprint.gguf_sha256, warm.fingerprint.gguf_sha256);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn parses_real_on_disk_qwen4_35b_a3b_when_present() {
         let qwen4_dir = Path::new(
             r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
@@ -735,8 +3272,14 @@ mod tests {
         assert_eq!(discovered.hyper.vocab_size, 248_320);
         assert_eq!(discovered.hyper.expert_count, 256);
         assert_eq!(discovered.hyper.expert_used_count, 8);
-        assert!(discovered.hyper.ple.as_ref().is_some_and(|p| p.head_offsets.len() == 16));
-        assert!(discovered.tensor_index.contains_key("per_layer_token_embd.weight"));
+        assert!(discovered
+            .hyper
+            .ple
+            .as_ref()
+            .is_some_and(|p| p.head_offsets.len() == 16));
+        assert!(discovered
+            .tensor_index
+            .contains_key("per_layer_token_embd.weight"));
 
         // Verify RTX 5080 16,303 MiB budget compiles with 0 MiB WDDM spill and p_nvme == 0.
         let rtx5080 = crate::graph_compile::HardwareBudgetSpec {
@@ -755,5 +3298,87 @@ mod tests {
         assert_eq!(plan.memory.experts_per_layer_on_nvme, 0);
         assert!(plan.pre_layer0_ple_prefetch);
         assert!(plan.mtp_enabled);
+    }
+
+    #[test]
+    fn live_qwen4_35b_a3b_warm_startup_under_budget_with_lazy_cold_tier() {
+        let qwen4_dir = Path::new(
+            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
+        );
+        if !qwen4_dir.is_dir() {
+            return;
+        }
+
+        // Prime OS metadata once, then measure warm startup end-to-end on real 32.03 GB Qwen4-35B-A3B!
+        let cfg = WarmStartupConfig {
+            bw_cache_dir: None,
+            load_vocab: true,
+            preload_mtp: false,
+            static_prefetch_mode: StaticPrefetchMode::MmapPageWarm,
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: true,
+                async_background: true,
+                batch_buckets: vec![1, 2, 4, 8],
+                device_index: 0,
+                foreground_wait_ms: 0,
+            },
+            ..WarmStartupConfig::default()
+        };
+        let p_warm = StartupProgress::new();
+        let res = WarmStartupLoader::load(qwen4_dir, &cfg, &p_warm).expect("live Qwen4 warm load");
+
+        assert!(p_warm.is_ready());
+        assert_eq!(res.discovered.tensor_index.len(), 912);
+        assert!(res.discovered.tokenizer.is_some());
+        assert_eq!(res.cold_tier.experts.len(), 40 * 256);
+        assert!(res.cold_tier.lookups.contains_key("per_layer_token_embd.weight"));
+        assert!(res.cold_tier.lookups.contains_key("token_embd.weight"));
+        assert!(
+            res.cold_tier.total_deferred_bytes() > 27 * 1024 * 1024 * 1024,
+            "expected > 27 GiB (> 90% of 32.03 GB Qwen4) deferred lazily, got {} bytes",
+            res.cold_tier.total_deferred_bytes()
+        );
+        assert!(
+            res.static_weights.bytes_prefetched > 512 * 1024 * 1024,
+            "expected > 512 MiB static weights warmed, got {} bytes",
+            res.static_weights.bytes_prefetched
+        );
+        assert!(
+            res.timings.total_ms() <= 2500.0,
+            "live 32.03 GB Qwen4 warm startup took {:.2} ms (target <= 2500 ms)",
+            res.timings.total_ms()
+        );
+
+        // Exercise real on-demand lazy materialization on Qwen4 blk.0 E0 + PLE Shard 1 row 0!
+        let exp0 = res
+            .cold_tier
+            .read_expert_slab(0, 0, false)
+            .expect("lazy read Qwen4 blk.0 E0");
+        assert!(exp0.len() > 256 * 1024);
+        let ple0 = res
+            .cold_tier
+            .read_lookup_row("per_layer_token_embd.weight", 0)
+            .expect("lazy DirectIO read Qwen4 PLE row 0");
+        assert_eq!(ple0.len(), 72);
+
+        let graph_report = res.graph_prewarm.map(GraphPrewarmHandle::wait);
+        println!(
+            "[oflo-engine::startup] Live 32.03 GB Qwen4-35B-A3B warm startup: total={:.1} ms \
+             (fp={:.2} ms, discover+tok={:.1} ms, static_prefetch={:.1} ms [{:.2} GiB @ {:.2} GB/s], \
+             lazy_bind={:.2} ms [{:.2} GiB deferred, {} experts], graph_launch={:.2} ms, graph_bg={:?})",
+            res.timings.total_ms(),
+            res.timings.fingerprint_ms(),
+            res.timings.discover_parse_us as f64 / 1000.0,
+            res.timings.static_prefetch_ms(),
+            res.static_weights.bytes_prefetched as f64 / (1024.0 * 1024.0 * 1024.0),
+            res.static_weights.throughput_gb_s(),
+            res.timings.lazy_bind_us as f64 / 1000.0,
+            res.cold_tier.total_deferred_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            res.cold_tier.experts.len(),
+            res.timings.graph_prewarm_launch_us as f64 / 1000.0,
+            graph_report
+                .as_ref()
+                .map(|r| (r.state, r.buckets_warmed.len(), r.elapsed_us / 1000)),
+        );
     }
 }

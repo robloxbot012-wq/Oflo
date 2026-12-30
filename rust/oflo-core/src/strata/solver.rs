@@ -24,7 +24,8 @@ use crate::strata::geometry::{
 };
 use crate::strata::roofline::{
     engram_exposed_latency_ms, estimate_prespec_hit_rate, expected_tokens_per_step,
-    forecast_strata_plan, optimal_cpu_share, saguaro_fanout_budget, u_eff_ratio, RooflineParams,
+    forecast_oflo_v8_plan, forecast_strata_plan, optimal_cpu_share, saguaro_fanout_budget,
+    u_eff_ratio, v8_nvme_ioring_gbps, v8_optimal_cpu_share, RooflineParams,
 };
 use crate::strata::{
     StrataFitTier, StrataForecast, StrataLazyMode, StrataLoadMode, StrataMode,
@@ -389,6 +390,40 @@ fn max_trailing_layers_for_budget(
     (best_count, best_mb)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn forecast_plan_for_caps(
+    geom: &StrataModelGeometry,
+    primary: &TopologyNode,
+    remote_peers: &[(&TopologyNode, u32)],
+    offload: &StrataOffloadDirective,
+    coord_layers: u32,
+    embd_offloaded_to_rpc0: bool,
+    caps: &StrataBinaryCaps,
+    calibration: Option<&StrataCalibrationEntry>,
+) -> StrataForecast {
+    if caps.is_oflo_v8 {
+        forecast_oflo_v8_plan(
+            geom,
+            primary,
+            remote_peers,
+            offload,
+            coord_layers,
+            embd_offloaded_to_rpc0,
+            calibration,
+        )
+    } else {
+        forecast_strata_plan(
+            geom,
+            primary,
+            remote_peers,
+            offload,
+            coord_layers,
+            embd_offloaded_to_rpc0,
+            calibration,
+        )
+    }
+}
+
 struct MoeCandidate {
     remote_counts: Vec<u32>,
     remote_vram_used_mb: Vec<u64>,
@@ -512,10 +547,11 @@ fn evaluate_moe_candidate(
     let use_cuda_mailbox =
         caps.supports_cuda_mailbox && caps.is_strata_accelerated && coord_layers > 0;
 
-    // On NVMe-spilling MoE models (`spill > host RAM`), llama.cpp computes CPU-share misses directly
-    // over unpinned mmap'd weights via synchronous 4 KB page faults (~0.3 GB/s), whereas GPU-fill misses
-    // stream via overlapped DirectIO (6–14 GB/s) and stay cached in VRAM. Force cpu_share=0.0 on
-    // NVMe-spilling tiers while keeping parallel DDR5 CPU GEMV active on RAM-resident MoE tiers.
+    // On NVMe-spilling MoE models (`spill > host RAM`), legacy llama.cpp computes CPU-share misses
+    // directly over unpinned mmap'd weights via synchronous 4 KB page faults (~0.3 GB/s), whereas
+    // GPU-fill misses stream via overlapped DirectIO (6–14 GB/s) and stay cached in VRAM. Force
+    // cpu_share=0.0 on legacy NVMe-spilling tiers while keeping parallel Zen 5 AVX-512 + PCIe Gen 5
+    // H2D active on RAM-resident MoE tiers AND on Oflo v8's explicit PinnedRam + IoRing tiers.
     let coord_ram_avail_mb = primary.usable_ram_mb().saturating_sub(
         if geom.has_external_lookup_tables() {
             ENGRAM_HOT_RAM_RESERVE_MB
@@ -525,7 +561,11 @@ fn evaluate_moe_candidate(
     );
     let nvme_spilling_cand =
         coord_routed_mb.saturating_sub(effective_coord_cache_mib) > coord_ram_avail_mb;
-    let effective_cpu_share = if nvme_spilling_cand { 0.0 } else { cpu_share };
+    let effective_cpu_share = if nvme_spilling_cand && !caps.is_oflo_v8 {
+        0.0
+    } else {
+        cpu_share
+    };
 
     let offload = StrataOffloadDirective::MoeTiered {
         all_cpu_moe,
@@ -541,13 +581,14 @@ fn evaluate_moe_candidate(
         use_cuda_mailbox,
     };
 
-    let forecast = forecast_strata_plan(
+    let forecast = forecast_plan_for_caps(
         geom,
         primary,
         &active_peers,
         &offload,
         coord_layers,
         embd_to_rpc0 && !active_peers.is_empty(),
+        caps,
         calibration,
     );
 
@@ -663,6 +704,7 @@ fn compute_topology_fingerprint(
     slot_plan: &SlotConfig,
     overrides: &[TensorOverrideRule],
     is_strata_accelerated: bool,
+    is_oflo_v8: bool,
 ) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, geom.model_id.as_bytes());
@@ -689,6 +731,9 @@ fn compute_topology_fingerprint(
         fnv1a_update(&mut h, ov.to_cli_value().as_bytes());
     }
     fnv1a_update(&mut h, &[u8::from(is_strata_accelerated)]);
+    if is_oflo_v8 {
+        fnv1a_update(&mut h, b"oflo-v8");
+    }
     format!("{h:016x}")
 }
 
@@ -859,13 +904,14 @@ pub fn solve_topology_plan(
 
         let peer_slice: Vec<(&TopologyNode, u32)> =
             active_remote.iter().map(|(p, l, _)| (*p, *l)).collect();
-        forecast = forecast_strata_plan(
+        forecast = forecast_plan_for_caps(
             geom,
             primary,
             &peer_slice,
             &offload,
             coord_layers,
             false,
+            caps,
             calibration,
         );
     } else if coord_vram_mb > 0 && backbone_mb.saturating_add(min_kv_mb) <= coord_vram_mb {
@@ -883,7 +929,16 @@ pub fn solve_topology_plan(
         let (lm, lzm) = select_io_modes(geom, fit_tier, coord_vram_mb, coord_ram_mb, 0, false, caps);
         load_mode = lm;
         lazy_mode = lzm;
-        forecast = forecast_strata_plan(geom, primary, &[], &offload, coord_layers, false, calibration);
+        forecast = forecast_plan_for_caps(
+            geom,
+            primary,
+            &[],
+            &offload,
+            coord_layers,
+            false,
+            caps,
+            calibration,
+        );
     } else if !rpc_peers.is_empty()
         && backbone_mb.saturating_add(min_kv_mb) <= coord_vram_mb.saturating_add(total_rpc_vram_mb)
     {
@@ -941,13 +996,14 @@ pub fn solve_topology_plan(
         lazy_mode = lzm;
         let peer_slice: Vec<(&TopologyNode, u32)> =
             active_remote.iter().map(|(p, l, _)| (*p, *l)).collect();
-        forecast = forecast_strata_plan(
+        forecast = forecast_plan_for_caps(
             geom,
             primary,
             &peer_slice,
             &offload,
             coord_layers,
             false,
+            caps,
             calibration,
         );
     } else if geom.is_dense_only() {
@@ -1065,13 +1121,14 @@ pub fn solve_topology_plan(
         lazy_mode = lzm;
         let peer_slice: Vec<(&TopologyNode, u32)> =
             active_remote.iter().map(|(p, l, _)| (*p, *l)).collect();
-        forecast = forecast_strata_plan(
+        forecast = forecast_plan_for_caps(
             geom,
             primary,
             &peer_slice,
             &offload,
             coord_layers,
             false,
+            caps,
             calibration,
         );
     } else {
@@ -1080,8 +1137,15 @@ pub fn solve_topology_plan(
         let raw_cpu_share = calibration
             .filter(|c| c.sample_count > 0 && c.next_cpu_share.is_finite())
             .map(|c| c.next_cpu_share.clamp(0.15, 0.85))
-            .unwrap_or_else(|| optimal_cpu_share(primary.ram_gemv_gbps, primary.pcie_eff_gbps));
-        let base_cpu_share = if primary.total_ram_mb <= 34_000
+            .unwrap_or_else(|| {
+                if caps.is_oflo_v8 {
+                    v8_optimal_cpu_share(geom, primary)
+                } else {
+                    optimal_cpu_share(primary.ram_gemv_gbps, primary.pcie_eff_gbps)
+                }
+            });
+        let base_cpu_share = if !caps.is_oflo_v8
+            && primary.total_ram_mb <= 34_000
             && geom.total_model_bytes >= 100 * 1024 * MIB_U64
         {
             raw_cpu_share.min(0.35)
@@ -1131,11 +1195,12 @@ pub fn solve_topology_plan(
                 embd_modes.push(true);
             }
 
-            let needs_slack_search = matches!(
-                caps.moe_cache_split_behavior,
-                MoeCacheSplitBehavior::ProportionalAllGpus
-                    | MoeCacheSplitBehavior::UnprobedConservative
-            );
+            let needs_slack_search = caps.is_oflo_v8
+                || matches!(
+                    caps.moe_cache_split_behavior,
+                    MoeCacheSplitBehavior::ProportionalAllGpus
+                        | MoeCacheSplitBehavior::UnprobedConservative
+                );
 
             for embd_to_rpc0 in embd_modes {
                 let mut end_cursor = total_layers;
@@ -1265,7 +1330,14 @@ pub fn solve_topology_plan(
     let remote_layers: u32 = active_remote.iter().map(|(_, l, _)| *l).sum();
     let (batch_size, ubatch_size) = match fit_tier {
         StrataFitTier::VramRamNvmeStream | StrataFitTier::ClusterHaldaStrata => (2048u32, 2048u32),
-        StrataFitTier::VramRamHybrid | StrataFitTier::ClusterPooledVram => (4096u32, 2048u32),
+        StrataFitTier::VramRamHybrid => {
+            if caps.is_oflo_v8 {
+                (2048u32, 512u32)
+            } else {
+                (4096u32, 2048u32)
+            }
+        }
+        StrataFitTier::ClusterPooledVram => (4096u32, 2048u32),
         StrataFitTier::VramOnly => {
             if slot_plan.resolved_count <= 1 {
                 (4096u32, 2048u32)
@@ -1354,15 +1426,25 @@ pub fn solve_topology_plan(
         ("none".to_string(), None)
     };
 
-    let effective_nvme_dio_gbps = calibration
+    let cal_nvme_dio = calibration
         .and_then(|c| c.measured_nvme_dio_gbps.or(c.measured_nvme_qd16_gbps))
-        .filter(|v| v.is_finite() && *v > 0.1)
-        .unwrap_or_else(|| primary.effective_nvme_dio_gbps());
+        .filter(|v| v.is_finite() && *v > 0.1);
+    let effective_nvme_dio_gbps = if caps.is_oflo_v8 {
+        v8_nvme_ioring_gbps(primary, cal_nvme_dio)
+    } else {
+        cal_nvme_dio.unwrap_or_else(|| primary.effective_nvme_dio_gbps())
+    };
     let dio_queue_depth = if policy.strata_mode == StrataMode::Auto
         && caps.supports_async_dio_qd
         && is_nvme_moe_tier
     {
-        let desired = if effective_nvme_dio_gbps >= 9.0 {
+        let desired = if caps.is_oflo_v8 {
+            if effective_nvme_dio_gbps >= 9.0 {
+                64u32
+            } else {
+                32u32
+            }
+        } else if effective_nvme_dio_gbps >= 9.0 {
             32u32
         } else {
             16u32
@@ -1556,6 +1638,7 @@ pub fn solve_topology_plan(
         &slot_plan,
         &tensor_overrides,
         caps.is_strata_accelerated,
+        caps.is_oflo_v8,
     );
 
     let mut plan = StrataTopologyPlan {
@@ -2508,5 +2591,168 @@ mod tests {
         );
         assert_eq!(plan_emp.oom_backoff_step, 1);
         assert!(plan_emp.pipeline_stages[0].allocated_vram_mb <= 24_576 - 4096);
+    }
+
+    fn qwen4_35b_a3b_test_geometry() -> StrataModelGeometry {
+        StrataModelGeometry {
+            model_id: "qwen4-35b-a3b:iq4xs".to_string(),
+            architecture: "qwen4exp".to_string(),
+            quantization: "IQ4_XS".to_string(),
+            total_params_b: 35.0,
+            active_params_b: 3.3,
+            total_layers: 40,
+            moe_layer_count: 40,
+            kv_layer_count: 10,
+            native_context_length: 1_048_576,
+            embedding_length: 2048,
+            head_count: 16,
+            head_count_kv: 2,
+            head_dim_k: 256,
+            head_dim_v: 256,
+            expert_count: 256,
+            expert_used_count: 8,
+            expert_shared_count: 1,
+            has_recurrent_ssm: true,
+            has_sparse_attn: true,
+            has_mtp_tensors: true,
+            has_engram: false,
+            has_ple: true,
+            has_chat_template: true,
+            total_model_bytes: 32_034_705_728,
+            embd_and_output_bytes: 767_000_000,
+            dense_attn_shared_bytes: 1_970_000_000,
+            dense_ffn_bytes: 0,
+            routed_expert_bytes: 18_203_000_000,
+            engram_bytes: 0,
+            ple_bytes: 11_520_258_240,
+            engram_lookup_bytes_per_token: 65_536,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn oflo_v8_solve_topology_plan_qwen4_rtx5080_matches_wave4_within_12pct_mae() {
+        use crate::strata::roofline::estimate_oflo_v8_warm_ttft_ms;
+
+        const MEASURED_TG128_TPS: f64 = 73.2;
+        const MEASURED_PP2048_TPS: f64 = 2_074.0;
+        const MEASURED_WARM_PP2048_MS: f64 = 31.5;
+
+        let geom = qwen4_35b_a3b_test_geometry();
+        let topo = hardware_preset_host_5080_solo().with_nvme_override(NvmeGen::Gen4);
+        let v8_caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let v7_caps = strata_caps();
+
+        let plan = solve_topology_plan(&geom, &topo, &win_policy(), &v8_caps, None);
+        let v7_plan = solve_topology_plan(&geom, &topo, &win_policy(), &v7_caps, None);
+
+        assert_eq!(plan.fit_tier, StrataFitTier::VramRamHybrid);
+        assert_eq!(plan.forecast.provenance, "modeled-oflo-v8");
+        assert_eq!(plan.ubatch_size, 512);
+        assert!((plan.effective_nvme_dio_gbps.unwrap_or(0.0) - 7.35).abs() < 1e-6);
+        assert_ne!(
+            plan.topology_fingerprint, v7_plan.topology_fingerprint,
+            "Oflo v8 calibration fingerprint must stay isolated from legacy v7 strata"
+        );
+
+        let decode_err =
+            (plan.forecast.decode_tok_per_sec - MEASURED_TG128_TPS).abs() / MEASURED_TG128_TPS;
+        let prefill_err = (plan.forecast.prefill_tok_per_sec_2k - MEASURED_PP2048_TPS).abs()
+            / MEASURED_PP2048_TPS;
+        let warm_ms = estimate_oflo_v8_warm_ttft_ms(&plan.forecast);
+        let warm_err = (warm_ms - MEASURED_WARM_PP2048_MS).abs() / MEASURED_WARM_PP2048_MS;
+
+        assert!(
+            decode_err <= 0.12,
+            "v8 solver Qwen4 decode {:.2} tok/s vs measured {MEASURED_TG128_TPS:.1} tok/s exceeded 12% MAE ({:.2}%)",
+            plan.forecast.decode_tok_per_sec,
+            decode_err * 100.0
+        );
+        assert!(
+            prefill_err <= 0.12,
+            "v8 solver Qwen4 pp2048 {:.1} tok/s vs measured {MEASURED_PP2048_TPS:.0} tok/s exceeded 12% MAE ({:.2}%)",
+            plan.forecast.prefill_tok_per_sec_2k,
+            prefill_err * 100.0
+        );
+        assert!(
+            warm_err <= 0.12,
+            "v8 solver Qwen4 warm_pp2048 {:.2} ms vs measured {MEASURED_WARM_PP2048_MS:.1} ms exceeded 12% MAE ({:.2}%)",
+            warm_ms,
+            warm_err * 100.0
+        );
+        assert!(
+            plan.pipeline_stages[0].allocated_vram_mb <= topo.nodes[0].usable_vram_mb(),
+            "Coordinator VRAM allocation must stay within WDDM usable budget"
+        );
+    }
+
+    #[test]
+    fn oflo_v8_cluster_halda_strata_1hop_ofrp_and_ioring_qd64_beats_solo_and_legacy() {
+        let geom = preset_by_name("deepseek-v4.1-flash-1214:ud-iq2_xxs").unwrap();
+        let solo_gen5 = hardware_preset_server_blackwell_solo().with_nvme_override(NvmeGen::Gen5);
+        let cluster_gen5 =
+            hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen5);
+        let cluster_gen4 =
+            hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen4);
+        let v8_caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let v7_caps = strata_caps();
+
+        let v8_solo = solve_topology_plan(&geom, &solo_gen5, &win_policy(), &v8_caps, None);
+        let v8_clust_gen5 = solve_topology_plan(&geom, &cluster_gen5, &win_policy(), &v8_caps, None);
+        let v8_clust_gen4 = solve_topology_plan(&geom, &cluster_gen4, &win_policy(), &v8_caps, None);
+        let v7_clust_gen5 = solve_topology_plan(&geom, &cluster_gen5, &win_policy(), &v7_caps, None);
+
+        assert_eq!(v8_clust_gen5.fit_tier, StrataFitTier::ClusterHaldaStrata);
+        assert_eq!(v8_clust_gen5.forecast.provenance, "modeled-oflo-v8");
+        assert_eq!(v8_clust_gen5.dio_queue_depth, Some(64));
+        assert_eq!(v8_clust_gen4.dio_queue_depth, Some(32));
+        assert!((v8_clust_gen4.effective_nvme_dio_gbps.unwrap_or(0.0) - 7.35).abs() < 1e-6);
+
+        // Oflo v8 keeps Tier-2 PinnedRam CPU share active even on NVMe-spilling MoE models.
+        match v8_clust_gen5.offload {
+            StrataOffloadDirective::MoeTiered {
+                moe_cache_cpu_share,
+                ..
+            } => assert!(
+                moe_cache_cpu_share >= 0.45,
+                "v8 Tier-2 PinnedRam c* should stay active, got {moe_cache_cpu_share}"
+            ),
+            ref other => panic!("expected MoeTiered, got {other:?}"),
+        }
+
+        assert!(
+            v8_clust_gen5.forecast.decode_tok_per_sec > v8_solo.forecast.decode_tok_per_sec,
+            "v8 cluster ({:.2}) must beat v8 solo ({:.2})",
+            v8_clust_gen5.forecast.decode_tok_per_sec,
+            v8_solo.forecast.decode_tok_per_sec
+        );
+        assert!(
+            v8_clust_gen5.forecast.decode_tok_per_sec > v8_clust_gen4.forecast.decode_tok_per_sec,
+            "v8 Gen5 IoRing ({:.2}) must beat v8 Gen4 IoRing ({:.2})",
+            v8_clust_gen5.forecast.decode_tok_per_sec,
+            v8_clust_gen4.forecast.decode_tok_per_sec
+        );
+        assert!(
+            v8_clust_gen5.forecast.decode_tok_per_sec > v7_clust_gen5.forecast.decode_tok_per_sec,
+            "v8 cluster ({:.2}) must beat legacy v7 strata ({:.2})",
+            v8_clust_gen5.forecast.decode_tok_per_sec,
+            v7_clust_gen5.forecast.decode_tok_per_sec
+        );
+
+        // Non-OOM bounds on every GPU stage
+        for stage in &v8_clust_gen5.pipeline_stages {
+            let node = cluster_gen5
+                .nodes
+                .iter()
+                .find(|n| n.node_id == stage.node_id)
+                .unwrap();
+            assert!(
+                stage.allocated_vram_mb <= node.usable_vram_mb(),
+                "stage {} exceeded usable VRAM ({} > {})",
+                stage.device_label,
+                stage.allocated_vram_mb,
+                node.usable_vram_mb()
+            );
+        }
     }
 }

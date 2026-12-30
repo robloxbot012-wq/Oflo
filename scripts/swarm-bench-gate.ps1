@@ -4,7 +4,7 @@
     Oflo v8 (oflo-engine) benchmark-gated verification harness for Phase 0-4 and 50-subagent optimization waves.
     Enforces:
       1. Disjoint file ownership (optional -AllowedPrefixes)
-      2. Zero-llama.cpp & zero-cudart/cublas PE import + clean-PATH purity gate
+      2. Zero-llama.cpp & zero-cudart/cublas/mtmd PE import + clean-PATH purity gate (all 5 binaries: oflo-engine, oflo-rpc, oflo-bench, oflo-verifyd, jstack-router)
       3. 0 ULP OfloTile128 repack identity gate (cargo test -p oflo-bw)
       4. Deterministic lossless parity gate (oflo-bench --mode parity: 0 greedy div, L_inf <= 1e-2, cos >= 0.9999)
       5. Hybrid split determinism (100%/60%/20% <= 1e-4) + CoW DeltaNet SSM rollback + 2-stage RPC parity
@@ -54,6 +54,8 @@ $binDir = Join-Path $RepoRoot ("rust\target\$Profile")
 $ofloEngineExe = Join-Path $binDir 'oflo-engine.exe'
 $ofloRpcExe = Join-Path $binDir 'oflo-rpc.exe'
 $ofloBenchExe = Join-Path $binDir 'oflo-bench.exe'
+$ofloVerifydExe = Join-Path $binDir 'oflo-verifyd.exe'
+$jstackRouterExe = Join-Path $binDir 'jstack-router.exe'
 
 $gateFailures = New-Object 'System.Collections.Generic.List[string]'
 $metrics = [ordered]@{
@@ -143,7 +145,12 @@ function Test-OwnershipGate {
 }
 
 function Test-SingleBinaryPurity {
-    param([string]$ExePath, [string]$DumpbinExe)
+    param(
+        [string]$ExePath,
+        [string]$DumpbinExe,
+        [ValidateSet('help', 'daemon')]
+        [string]$SmokeMode = 'help'
+    )
     if (-not (Test-Path $ExePath)) {
         $msg = "Purity binary missing: $ExePath"
         Write-Host "[PURITY] FAIL: $msg"
@@ -161,16 +168,26 @@ function Test-SingleBinaryPurity {
     $inSection = $false
     foreach ($line in $out) {
         $t = "$line".Trim()
-        if ($t -eq 'Image has the following dependencies:') { $inSection = $true; continue }
+        if ($t -eq 'Image has the following dependencies:' -or $t -like 'Image has the following delay load*') {
+            $inSection = $true
+            continue
+        }
         if ($inSection) {
-            if ($t -eq 'Summary' -or $t -like 'Image has the following delay load*') { $inSection = $false; continue }
+            if ($t -eq 'Summary') { $inSection = $false; continue }
             if ($t -match '\.dll$') { $deps += $t }
         }
     }
-    $forbidden = @($deps | Where-Object { $_ -match '^(llama|ggml|cudart|cublas|mtmd).*\.dll$' })
-    Write-Host "[PURITY] $(Split-Path -Leaf $ExePath) imports ($($deps.Count)): $($deps -join ', ')"
+    $leaf = Split-Path -Leaf $ExePath
+    Write-Host "[PURITY] $leaf imports ($($deps.Count)): $($deps -join ', ')"
+    if ($deps.Count -eq 0) {
+        $msg = "Failed to parse PE DLL dependencies for $leaf"
+        Write-Host "[PURITY] FAIL: $msg"
+        $gateFailures.Add($msg)
+        return $false
+    }
+    $forbidden = @($deps | Where-Object { $_ -match '(?i)(llama|ggml|cudart|cublas|mtmd).*\.dll$' })
     if ($forbidden.Count -gt 0) {
-        $msg = "Forbidden DLL imports in $(Split-Path -Leaf $ExePath): $($forbidden -join ', ')"
+        $msg = "Forbidden DLL imports in ${leaf}: $($forbidden -join ', ')"
         Write-Host "[PURITY] FAIL: $msg"
         $gateFailures.Add($msg)
         return $false
@@ -178,21 +195,69 @@ function Test-SingleBinaryPurity {
     $origPath = $env:PATH
     $tmpOut = Join-Path $env:TEMP ("oflo_purity_out_" + [guid]::NewGuid().ToString('N') + '.txt')
     $tmpErr = Join-Path $env:TEMP ("oflo_purity_err_" + [guid]::NewGuid().ToString('N') + '.txt')
-    try {
-        $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-        $proc = Start-Process -FilePath $ExePath -ArgumentList '--help' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
-        if ($proc.ExitCode -ne 0) {
-            $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) } else { '' }
-            $msg = "Clean-PATH execution failed for $(Split-Path -Leaf $ExePath) rc=$($proc.ExitCode) err=$errText"
-            Write-Host "[PURITY] FAIL: $msg"
-            $gateFailures.Add($msg)
-            return $false
+    if ($SmokeMode -eq 'help') {
+        try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $proc = Start-Process -FilePath $ExePath -ArgumentList '--help' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            if ($proc.ExitCode -ne 0) {
+                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) } else { '' }
+                $msg = "Clean-PATH execution failed for $leaf rc=$($proc.ExitCode) err=$errText"
+                Write-Host "[PURITY] FAIL: $msg"
+                $gateFailures.Add($msg)
+                return $false
+            }
+        } finally {
+            $env:PATH = $origPath
+            Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
         }
-    } finally {
-        $env:PATH = $origPath
-        Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+    } else {
+        $prevRouterHost = $env:LOCAL_AIDE_ROUTER_HOST
+        $prevRouterPort = $env:LOCAL_AIDE_ROUTER_PORT
+        $prevInProc = $env:OFLO_ROUTER_IN_PROCESS_V8
+        $prevModelPath = $env:OFLO_ROUTER_MODEL_PATH
+        $proc = $null
+        try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $env:LOCAL_AIDE_ROUTER_HOST = '127.0.0.1'
+            $env:LOCAL_AIDE_ROUTER_PORT = '0'
+            $env:OFLO_ROUTER_IN_PROCESS_V8 = '0'
+            $env:OFLO_ROUTER_MODEL_PATH = '__oflo_purity_probe_nonexistent__.gguf'
+            $proc = Start-Process -FilePath $ExePath -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            $ready = $false
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            while ([DateTime]::UtcNow -lt $deadline) {
+                if ($proc.HasExited) { break }
+                if (Test-Path $tmpOut) {
+                    $outText = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
+                    if ($outText -and $outText -match 'listening on http://127\.0\.0\.1:') {
+                        $ready = $true
+                        break
+                    }
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if (-not $ready) {
+                $rcStr = if ($proc.HasExited) { "$($proc.ExitCode)" } else { 'timeout' }
+                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) } else { '' }
+                $msg = "Clean-PATH daemon startup failed for $leaf rc=$rcStr err=$errText"
+                Write-Host "[PURITY] FAIL: $msg"
+                $gateFailures.Add($msg)
+                return $false
+            }
+        } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+                try { $proc.Kill() } catch {}
+                try { [void]$proc.WaitForExit(3000) } catch {}
+            }
+            $env:PATH = $origPath
+            if ($null -eq $prevRouterHost) { Remove-Item Env:LOCAL_AIDE_ROUTER_HOST -ErrorAction SilentlyContinue } else { $env:LOCAL_AIDE_ROUTER_HOST = $prevRouterHost }
+            if ($null -eq $prevRouterPort) { Remove-Item Env:LOCAL_AIDE_ROUTER_PORT -ErrorAction SilentlyContinue } else { $env:LOCAL_AIDE_ROUTER_PORT = $prevRouterPort }
+            if ($null -eq $prevInProc) { Remove-Item Env:OFLO_ROUTER_IN_PROCESS_V8 -ErrorAction SilentlyContinue } else { $env:OFLO_ROUTER_IN_PROCESS_V8 = $prevInProc }
+            if ($null -eq $prevModelPath) { Remove-Item Env:OFLO_ROUTER_MODEL_PATH -ErrorAction SilentlyContinue } else { $env:OFLO_ROUTER_MODEL_PATH = $prevModelPath }
+            Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+        }
     }
-    Write-Host "[PURITY] PASS: $(Split-Path -Leaf $ExePath)"
+    Write-Host "[PURITY] PASS: $leaf"
     return $true
 }
 
@@ -204,9 +269,12 @@ function Test-PurityGate {
         $gateFailures.Add($msg)
         return $false
     }
-    $okEngine = Test-SingleBinaryPurity -ExePath $ofloEngineExe -DumpbinExe $dumpbin
-    $okRpc = Test-SingleBinaryPurity -ExePath $ofloRpcExe -DumpbinExe $dumpbin
-    return ($okEngine -and $okRpc)
+    $okEngine  = Test-SingleBinaryPurity -ExePath $ofloEngineExe  -DumpbinExe $dumpbin -SmokeMode 'help'
+    $okRpc     = Test-SingleBinaryPurity -ExePath $ofloRpcExe     -DumpbinExe $dumpbin -SmokeMode 'help'
+    $okBench   = Test-SingleBinaryPurity -ExePath $ofloBenchExe   -DumpbinExe $dumpbin -SmokeMode 'help'
+    $okVerifyd = Test-SingleBinaryPurity -ExePath $ofloVerifydExe -DumpbinExe $dumpbin -SmokeMode 'help'
+    $okRouter  = Test-SingleBinaryPurity -ExePath $jstackRouterExe -DumpbinExe $dumpbin -SmokeMode 'daemon'
+    return ($okEngine -and $okRpc -and $okBench -and $okVerifyd -and $okRouter)
 }
 
 function Test-RepackGate {

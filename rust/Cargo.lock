@@ -1045,7 +1045,6 @@ name = "oflo-verifyd"
 version = "0.1.0"
 dependencies = [
  "axum",
- "libc",
  "oflo-engine",
  "oflo-gguf",
  "oflo-rpc",
@@ -1055,7 +1054,6 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -1,8 +1,7 @@
 //! Loopback-only (`127.0.0.1:11441`) Axum HTTP server for `oflo-verifyd`,
-//! supporting both runtime-loaded `llama.dll` / `libllama.so` execution and
-//! deterministic `--sim-backend` CI/integration mode.
+//! running purely on compiled-in `oflo-engine` (`VerifyBackend::OfloNative`),
+//! deterministic `--sim-backend` CI/integration mode, and structured `Unavailable` guard.
 
-use crate::ffi::{sha256_bytes, FfiError, LlamaSession, UnavailableInfo};
 use crate::oflo_session::OfloNativeSession;
 use crate::sampler::{
     sample_single_token_with_scratch, verify_speculative_batch_with_scratch, ActiveSamplerState,
@@ -16,8 +15,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(test)]
@@ -25,6 +26,77 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 pub const DEFAULT_VERIFYD_PORT: u16 = 11441;
+
+/// Structured diagnostics returned with HTTP 503 when no native Oflo v8 model session is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnavailableInfo {
+    pub code: String,
+    pub reason: String,
+    pub missing_model: Option<String>,
+    pub searched_paths: Vec<String>,
+    pub expected_engine_rev: Option<String>,
+    pub actual_engine_rev: Option<String>,
+}
+
+impl UnavailableInfo {
+    pub fn model_not_configured() -> Self {
+        Self {
+            code: "model_not_configured".to_string(),
+            reason: "oflo-verifyd requires --model <path.gguf> (or --sim-backend for CI)"
+                .to_string(),
+            missing_model: None,
+            searched_paths: Vec::new(),
+            expected_engine_rev: Some("oflo-v8-native".to_string()),
+            actual_engine_rev: Some("oflo-v8-native".to_string()),
+        }
+    }
+
+    pub fn model_load_failed(model_path: &Path, reason: impl Into<String>) -> Self {
+        let display = model_path.display().to_string();
+        Self {
+            code: "model_load_failed".to_string(),
+            reason: reason.into(),
+            missing_model: Some(display.clone()),
+            searched_paths: vec![display],
+            expected_engine_rev: Some("oflo-v8-native".to_string()),
+            actual_engine_rev: Some("oflo-v8-native".to_string()),
+        }
+    }
+}
+
+/// Computes lowercase hex SHA-256 over arbitrary bytes (used for deterministic tokenizer fingerprints).
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut s = String::with_capacity(digest.len() * 2);
+    for &b in &digest {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Minimal ChatML fallback template used by `--sim-backend` when no GGUF chat template is loaded.
+pub fn format_chatml_fallback(
+    messages: &[(String, String)],
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::new();
+    for (role, content) in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(content);
+        out.push_str("<|im_end|>\n");
+    }
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+    }
+    out
+}
 
 /// Validates that a bind address is strictly loopback (`127.0.0.1` or `::1`).
 pub fn validate_loopback_bind(ip: IpAddr) -> Result<(), String> {
@@ -335,7 +407,6 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 pub enum VerifyBackend {
     OfloNative(Box<OfloNativeSession>),
-    Llama(Box<LlamaSession>),
     Sim(SimVerifyEngine),
     Unavailable(UnavailableInfo),
 }
@@ -368,8 +439,7 @@ impl ServerState {
             kv_rollback_api: "oflo_kv_cow_ssm_rollback".to_string(),
             rpc_plugin_loaded: !session.rpc_endpoints_registered().is_empty(),
             rpc_endpoints_registered: session.rpc_endpoints_registered().to_vec(),
-            llama_build_rev: Some("oflo-v8-native".to_string()),
-            library_sha256: None,
+            engine_build_rev: Some("oflo-v8-native".to_string()),
             vocab_size,
             eos_token: session.eos_token(),
             tokenizer_sha256: Some(session.tokenizer_sha256().to_string()),
@@ -380,42 +450,6 @@ impl ServerState {
             sampler_scratch: Arc::new(std::sync::Mutex::new(SamplerScratch::new(vocab_size))),
             capabilities,
             backend_name: "oflo-native-v8",
-            available: AtomicBool::new(true),
-            unavailable: None,
-            decode_calls: AtomicU64::new(decode_calls),
-            rollbacks_executed: AtomicU64::new(rollbacks_executed),
-        })
-    }
-
-    pub fn new_llama(session: LlamaSession) -> Arc<Self> {
-        let meta = session.metadata();
-        let vocab_size = session.vocab_size();
-        let decode_calls = session.decode_calls();
-        let rollbacks_executed = session.rollbacks_executed();
-        let capabilities = CapabilitiesResponse {
-            service: "oflo-verifyd".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            available: true,
-            backend: "llama-ffi".to_string(),
-            loopback_only: true,
-            full_vocab_in_process: true,
-            prompt_logprobs: true,
-            zero_top_m_truncation: true,
-            kv_rollback_api: meta.kv_rollback_api.to_string(),
-            rpc_plugin_loaded: meta.rpc_plugin_loaded,
-            rpc_endpoints_registered: meta.rpc_endpoints_registered.clone(),
-            llama_build_rev: Some(meta.llama_build_rev.clone()),
-            library_sha256: Some(meta.library_sha256.clone()),
-            vocab_size,
-            eos_token: session.eos_token(),
-            tokenizer_sha256: Some(session.tokenizer_sha256().to_string()),
-            unavailable: None,
-        };
-        Arc::new(Self {
-            backend: Arc::new(Mutex::new(VerifyBackend::Llama(Box::new(session)))),
-            sampler_scratch: Arc::new(std::sync::Mutex::new(SamplerScratch::new(vocab_size))),
-            capabilities,
-            backend_name: "llama-ffi",
             available: AtomicBool::new(true),
             unavailable: None,
             decode_calls: AtomicU64::new(decode_calls),
@@ -440,8 +474,7 @@ impl ServerState {
             kv_rollback_api: "sim_kv_seq_rm".to_string(),
             rpc_plugin_loaded: false,
             rpc_endpoints_registered: Vec::new(),
-            llama_build_rev: Some("sim-deterministic-v1".to_string()),
-            library_sha256: None,
+            engine_build_rev: Some("sim-deterministic-v1".to_string()),
             vocab_size,
             eos_token: sim.eos_token(),
             tokenizer_sha256: Some(sim.tokenizer_sha256().to_string()),
@@ -472,8 +505,7 @@ impl ServerState {
             kv_rollback_api: "none".to_string(),
             rpc_plugin_loaded: false,
             rpc_endpoints_registered: Vec::new(),
-            llama_build_rev: info.actual_build_rev.clone(),
-            library_sha256: None,
+            engine_build_rev: info.actual_engine_rev.clone(),
             vocab_size: 0,
             eos_token: -1,
             tokenizer_sha256: None,
@@ -494,12 +526,6 @@ impl ServerState {
     fn sync_counters(&self, backend: &VerifyBackend) {
         match backend {
             VerifyBackend::OfloNative(session) => {
-                self.decode_calls
-                    .store(session.decode_calls(), Ordering::Relaxed);
-                self.rollbacks_executed
-                    .store(session.rollbacks_executed(), Ordering::Relaxed);
-            }
-            VerifyBackend::Llama(session) => {
                 self.decode_calls
                     .store(session.decode_calls(), Ordering::Relaxed);
                 self.rollbacks_executed
@@ -546,8 +572,7 @@ pub struct CapabilitiesResponse {
     pub kv_rollback_api: String,
     pub rpc_plugin_loaded: bool,
     pub rpc_endpoints_registered: Vec<String>,
-    pub llama_build_rev: Option<String>,
-    pub library_sha256: Option<String>,
+    pub engine_build_rev: Option<String>,
     pub vocab_size: usize,
     pub eos_token: i32,
     pub tokenizer_sha256: Option<String>,
@@ -560,6 +585,8 @@ pub struct TokenizeRequest {
     pub text: String,
     #[serde(default, alias = "add_special")]
     pub add_special: bool,
+    /// Wire-compatibility field accepted from legacy clients (native Oflo v8 parses special tokens).
+    #[allow(dead_code)]
     #[serde(default, alias = "parse_special")]
     pub parse_special: bool,
 }
@@ -800,14 +827,6 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         .into_response()
 }
 
-fn ffi_err_response(err: FfiError) -> Response {
-    match &err {
-        FfiError::Unavailable(info) => unavailable_response(info),
-        FfiError::InvalidArgument(msg) => error_response(StatusCode::BAD_REQUEST, "invalid_argument", msg),
-        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "llama_runtime_error", err.to_string()),
-    }
-}
-
 async fn handle_health(State(state): State<Arc<ServerState>>) -> Response {
     let available = state.available.load(Ordering::Acquire);
     let decode_calls = state.decode_calls.load(Ordering::Relaxed);
@@ -864,20 +883,6 @@ async fn handle_tokenize(
                 }),
             )
                 .into_response()
-        }
-        VerifyBackend::Llama(session) => {
-            match session.tokenize(&req.text, req.add_special, req.parse_special) {
-                Ok(tokens) => (
-                    StatusCode::OK,
-                    Json(TokenizeResponse {
-                        count: tokens.len(),
-                        tokens,
-                        tokenizer_sha256: session.tokenizer_sha256().to_string(),
-                    }),
-                )
-                    .into_response(),
-                Err(err) => ffi_err_response(err),
-            }
         }
         VerifyBackend::Sim(sim) => {
             let tokens = sim.tokenize(&req.text, req.add_special);
@@ -958,63 +963,6 @@ async fn handle_prefill(
                     session.is_eog(anchor_token),
                     session.token_to_piece(anchor_token),
                 );
-                (
-                    StatusCode::OK,
-                    Json(PrefillResponse {
-                        slot_id: req.slot_id,
-                        kv_len: session.kv_len(req.slot_id),
-                        anchor_token,
-                        eog_hit,
-                        stop_reason,
-                    }),
-                )
-                    .into_response()
-            }
-            VerifyBackend::Llama(session) => {
-                if req.reset_slot {
-                    if let Err(err) = session.clear_slot(req.slot_id) {
-                        return ffi_err_response(err);
-                    }
-                }
-                let start_pos = session.kv_len(req.slot_id);
-                let mut history = if req.reset_slot {
-                    req.tokens.clone()
-                } else {
-                    let mut h = session.slot_history(req.slot_id);
-                    h.extend_from_slice(&req.tokens);
-                    h
-                };
-                let sampler_state =
-                    ActiveSamplerState::new(req.sampler_cfg.repeat_last_n, &history);
-                let sample_res = session.decode_batch_with_logits(
-                    req.slot_id,
-                    start_pos,
-                    &req.tokens,
-                    false,
-                    |session_ref, slices| {
-                        let anchor_token = sample_single_token_with_scratch(
-                            slices[0],
-                            &sampler_state,
-                            &req.sampler_cfg,
-                            req.seed,
-                            &mut scratch,
-                        );
-                        let (eog_hit, stop_reason) = check_single_stop(
-                            anchor_token,
-                            &req.sampler_cfg,
-                            session_ref.is_eog(anchor_token),
-                            session_ref.token_to_piece(anchor_token),
-                        );
-                        (anchor_token, eog_hit, stop_reason)
-                    },
-                );
-                let (anchor_token, eog_hit, stop_reason) = match sample_res {
-                    Ok(v) => v,
-                    Err(err) => return ffi_err_response(err),
-                };
-                history.push(anchor_token);
-                session.set_slot_history(req.slot_id, history);
-
                 (
                     StatusCode::OK,
                     Json(PrefillResponse {
@@ -1227,116 +1175,6 @@ async fn handle_spec_verify(
                 )
                     .into_response()
             }
-            VerifyBackend::Llama(session) => {
-                let current_kv = session.kv_len(req.slot_id);
-                if current_kv != req.kv_pos {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({
-                            "code": "kv_cursor_mismatch",
-                            "error": format!("slot {} KV cursor is {}, request sent kvPos={}", req.slot_id, current_kv, req.kv_pos),
-                            "expectedKvPos": current_kv,
-                            "receivedKvPos": req.kv_pos,
-                        })),
-                    )
-                        .into_response();
-                }
-
-                let history = req
-                    .history_tokens
-                    .clone()
-                    .unwrap_or_else(|| session.slot_history(req.slot_id));
-
-                // Snapshot KV + recurrent SSM state into GPU shadow slot before batched decode
-                // so hybrid DeltaNet/Mamba models roll back losslessly on any rejected draft token.
-                let has_shadow = session.snapshot_slot_to_shadow(req.slot_id);
-
-                // 1-pass batched llama_decode over [anchor_token, d_1..d_k] with borrowed logits
-                // slices (zero multi-MB `slice.to_vec()` copies) and reusable `SamplerScratch`.
-                let verify_res = session.decode_batch_with_logits(
-                    req.slot_id,
-                    req.kv_pos,
-                    &batch_tokens,
-                    true,
-                    |session_ref, batch_slices| {
-                        verify_speculative_batch_with_scratch(
-                            req.kv_pos,
-                            batch_slices,
-                            &req.draft_tokens,
-                            &req.draft_probs,
-                            &history,
-                            &req.sampler_cfg,
-                            req.seed,
-                            prior_tail,
-                            |tok| session_ref.is_eog(tok),
-                            |tok| session_ref.token_to_piece(tok),
-                            &mut scratch,
-                        )
-                    },
-                );
-
-                let outcome = match verify_res {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(msg)) => {
-                        // Roll back the speculative batch cleanly before reporting client error.
-                        let _ = session.rollback_speculative_batch(
-                            req.slot_id,
-                            req.kv_pos,
-                            req.kv_pos,
-                            &[],
-                            has_shadow,
-                        );
-                        state_bg.sync_counters(&guard);
-                        return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
-                    }
-                    Err(err) => {
-                        if has_shadow {
-                            session.clear_shadow_slot(req.slot_id);
-                        }
-                        state_bg.sync_counters(&guard);
-                        return ffi_err_response(err);
-                    }
-                };
-
-                // O(1) KV rollback on pure Transformers OR GPU shadow restore + accepted replay on hybrid SSM.
-                if outcome.rolled_back > 0 {
-                    let accepted_prefix = &batch_tokens[..=outcome.accepted_len];
-                    if let Err(err) = session.rollback_speculative_batch(
-                        req.slot_id,
-                        req.kv_pos,
-                        outcome.new_kv_len,
-                        accepted_prefix,
-                        has_shadow,
-                    ) {
-                        state_bg.sync_counters(&guard);
-                        return ffi_err_response(err);
-                    }
-                } else if has_shadow {
-                    session.clear_shadow_slot(req.slot_id);
-                }
-
-                if let Some(mut custom_hist) = req.history_tokens {
-                    custom_hist.extend_from_slice(&outcome.emitted_tokens);
-                    session.set_slot_history(req.slot_id, custom_hist);
-                } else {
-                    session.append_slot_history(req.slot_id, &outcome.emitted_tokens);
-                }
-
-                (
-                    StatusCode::OK,
-                    Json(SpecVerifyResponse {
-                        slot_id: req.slot_id,
-                        accepted_len: outcome.accepted_len,
-                        bonus_token: outcome.bonus_token,
-                        emitted_tokens: outcome.emitted_tokens,
-                        new_kv_len: outcome.new_kv_len,
-                        rolled_back: outcome.rolled_back,
-                        eog_hit: outcome.eog_hit,
-                        stop_reason: outcome.stop_reason,
-                    }),
-                )
-                    .into_response()
-            }
             VerifyBackend::Sim(sim) => {
                 let current_kv = sim.kv_len(req.slot_id);
                 if current_kv != req.kv_pos {
@@ -1447,10 +1285,6 @@ async fn handle_detokenize(
             let content = session.detokenize_tokens(&req.tokens);
             (StatusCode::OK, Json(DetokenizeResponse { content })).into_response()
         }
-        VerifyBackend::Llama(session) => {
-            let content = session.detokenize_tokens(&req.tokens);
-            (StatusCode::OK, Json(DetokenizeResponse { content })).into_response()
-        }
         VerifyBackend::Sim(sim) => {
             let mut content = String::new();
             for &tok in &req.tokens {
@@ -1479,12 +1313,8 @@ async fn handle_format_chat(
             let prompt = session.format_chat(&pairs, req.add_generation_prompt);
             (StatusCode::OK, Json(FormatChatResponse { prompt })).into_response()
         }
-        VerifyBackend::Llama(session) => {
-            let prompt = session.format_chat(&pairs, req.add_generation_prompt);
-            (StatusCode::OK, Json(FormatChatResponse { prompt })).into_response()
-        }
         VerifyBackend::Sim(_) => {
-            let prompt = crate::ffi::format_chatml_fallback(&pairs, req.add_generation_prompt);
+            let prompt = format_chatml_fallback(&pairs, req.add_generation_prompt);
             (StatusCode::OK, Json(FormatChatResponse { prompt })).into_response()
         }
         VerifyBackend::Unavailable(info) => unavailable_response(info),
@@ -1509,19 +1339,6 @@ async fn handle_kv_rollback(
             )
                 .into_response(),
             Err(msg) => error_response(StatusCode::BAD_REQUEST, "invalid_rollback_target", msg),
-        },
-        VerifyBackend::Llama(session) => match session.kv_rollback(req.slot_id, req.keep_len) {
-            Ok(prev) => (
-                StatusCode::OK,
-                Json(KvRollbackResponse {
-                    slot_id: req.slot_id,
-                    previous_kv_len: prev,
-                    new_kv_len: req.keep_len,
-                    removed_tokens: prev - req.keep_len,
-                }),
-            )
-                .into_response(),
-            Err(err) => ffi_err_response(err),
         },
         VerifyBackend::Sim(sim) => match sim.kv_rollback(req.slot_id, req.keep_len) {
             Ok(prev) => (
@@ -1556,23 +1373,6 @@ pub fn format_capabilities_json(state: &VerifyBackend) -> Value {
             "eosToken": session.eos_token(),
             "tokenizerSha256": session.tokenizer_sha256(),
         }),
-        VerifyBackend::Llama(session) => {
-            let meta = session.metadata();
-            json!({
-                "service": "oflo-verifyd",
-                "available": true,
-                "backend": "llama-ffi",
-                "kvRollbackApi": meta.kv_rollback_api,
-                "vocabApi": meta.vocab_api,
-                "llamaBuildRev": meta.llama_build_rev,
-                "librarySha256": meta.library_sha256,
-                "rpcPluginLoaded": meta.rpc_plugin_loaded,
-                "rpcEndpointsRegistered": meta.rpc_endpoints_registered,
-                "vocabSize": session.vocab_size(),
-                "eosToken": session.eos_token(),
-                "tokenizerSha256": session.tokenizer_sha256(),
-            })
-        }
         VerifyBackend::Sim(sim) => json!({
             "service": "oflo-verifyd",
             "available": true,
@@ -1594,7 +1394,6 @@ pub fn format_capabilities_json(state: &VerifyBackend) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::{expected_llama_library_name, LlamaLibrary, LlamaLoadConfig};
     use crate::sampler::greedy_argmax;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
@@ -2038,22 +1837,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_http_graceful_unavailable_reporting_when_llama_dll_absent() {
-        let missing_dir = std::env::temp_dir().join(format!(
-            "oflo-verifyd-http-missing-{}",
+    async fn live_http_graceful_unavailable_reporting_when_model_missing() {
+        let missing_model = std::env::temp_dir().join(format!(
+            "oflo-verifyd-missing-model-{}.gguf",
             std::process::id()
         ));
-        let _ = std::fs::create_dir_all(&missing_dir);
-        let err = LlamaLibrary::load(&LlamaLoadConfig {
-            lib_dir: Some(missing_dir.clone()),
-            expected_build_rev: Some("b5400".to_string()),
-            ..Default::default()
-        })
-        .err()
-        .expect("llama.dll absent");
-        let _ = std::fs::remove_dir_all(&missing_dir);
-
-        let state = ServerState::new_unavailable(err.to_unavailable_info());
+        let info = UnavailableInfo::model_load_failed(&missing_model, "GGUF model file not found");
+        let state = ServerState::new_unavailable(info);
         let addr = spawn_live_server(state).await;
 
         let (h_status, h_body) = live_http_json(addr, "GET", "/health", None).await;
@@ -2061,8 +1851,8 @@ mod tests {
         assert_eq!(h_body["status"], "unavailable");
         assert_eq!(h_body["available"], false);
         assert_eq!(
-            h_body["unavailable"]["missingLibrary"],
-            expected_llama_library_name()
+            h_body["unavailable"]["missingModel"],
+            missing_model.display().to_string()
         );
 
         let (c_status, c_body) = live_http_json(addr, "GET", "/v1/capabilities", None).await;
@@ -2070,7 +1860,7 @@ mod tests {
         assert_eq!(c_body["available"], false);
         assert_eq!(c_body["backend"], "unavailable");
         assert_eq!(c_body["loopbackOnly"], true);
-        assert_eq!(c_body["unavailable"]["code"], "llama_library_not_staged");
+        assert_eq!(c_body["unavailable"]["code"], "model_load_failed");
 
         let (v_status, v_body) = live_http_json(
             addr,
@@ -2088,7 +1878,7 @@ mod tests {
         .await;
         assert_eq!(v_status, 503);
         assert_eq!(v_body["available"], false);
-        assert_eq!(v_body["code"], "llama_library_not_staged");
+        assert_eq!(v_body["code"], "model_load_failed");
     }
 
     #[tokio::test]

@@ -1,46 +1,309 @@
-//! Persistent low-latency `OFRP` TCP client with reusable scratch buffers and `cluster_epoch`
-//! fencing for pipeline-parallel stage hops.
+//! Persistent low-latency `OFRP` TCP client with double-buffered aligned frame buffers,
+//! pipelined micro-batch framing, `TCP_NODELAY` + Windows `SIO_TCP_SET_ACK_FREQUENCY`, and
+//! `cluster_epoch` fencing for 1GbE / 2.5GbE / 10GbE / `EthernetDirect` clusters.
 
 use crate::protocol::{
-    configure_ofrp_socket, decode_activations, encode_activations, CheckpointSsmPayload,
-    ErrorPayload, KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload,
-    ProtocolError, RpcStageFrameHeader, WireDtype, OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
+    configure_ofrp_pre_connect_socket, configure_ofrp_socket_with_profile, decode_activations,
+    decode_activations_into, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload,
+    KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload,
+    ProtocolError, RpcErrorCode, RpcStageFrameHeader, SocketTuningReport, WireDtype,
+    OFRP_DEFAULT_FRAME_CAPACITY, OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
 };
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::{mpsc, Semaphore};
+
+/// Maximum TX payload size coalesced into a single aligned TX frame buffer (4 MiB).
+/// Larger diagnostic/prefill frames fall back to header + slice streaming to bound RAM.
+const MAX_COALESCED_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Configuration for [`OfloRpcClient::connect_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfloRpcClientConfig {
+    pub cluster_epoch: u64,
+    pub link_profile: LanLinkProfile,
+    /// Double-buffered micro-batch pipeline depth (`1..=16`; default `2` for `EthernetDirect`).
+    pub pipeline_depth: usize,
+    /// Initial 4 KiB page-aligned TX/RX frame buffer capacity in bytes.
+    pub initial_frame_capacity: usize,
+    /// Attempts OS physical page pinning (`VirtualLock` on Windows) for TX/RX frame buffers.
+    pub pin_frame_buffers: bool,
+    /// When `true`, also rejects `ResponseOk` frames whose `cluster_epoch < client.cluster_epoch`.
+    pub strict_epoch_fence: bool,
+}
+
+impl OfloRpcClientConfig {
+    pub fn for_epoch(cluster_epoch: u64) -> Self {
+        Self {
+            cluster_epoch,
+            link_profile: LanLinkProfile::EthernetDirect,
+            pipeline_depth: LanLinkProfile::EthernetDirect.default_pipeline_depth(),
+            initial_frame_capacity: OFRP_DEFAULT_FRAME_CAPACITY,
+            pin_frame_buffers: true,
+            strict_epoch_fence: false,
+        }
+    }
+
+    pub fn with_link_profile(mut self, profile: LanLinkProfile) -> Self {
+        self.link_profile = profile;
+        self.pipeline_depth = profile.default_pipeline_depth();
+        self
+    }
+
+    pub fn with_pipeline_depth(mut self, depth: usize) -> Self {
+        self.pipeline_depth = depth.clamp(1, 16);
+        self
+    }
+
+    pub fn with_strict_epoch_fence(mut self, strict: bool) -> Self {
+        self.strict_epoch_fence = strict;
+        self
+    }
+}
+
+/// One micro-batch stage execution descriptor submitted to [`OfloRpcClient::forward_microbatch_pipelined`].
+#[derive(Debug, Clone, Copy)]
+pub struct MicroBatchStageReq<'a> {
+    pub stage_id: u16,
+    pub seq_id: u32,
+    pub start_pos: u32,
+    pub batch_tokens: u16,
+    pub hidden_dim: u16,
+    pub wire_dtype: WireDtype,
+    pub frame_flags: u8,
+    pub input_f32: &'a [f32],
+}
+
+/// Live client telemetry snapshot for SLA verification (`< 10 us` framing, `<= 0.85 ms` hop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfloRpcClientStats {
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub last_rtt_us: u64,
+    pub last_framing_ns: u64,
+    pub max_framing_ns: u64,
+    pub epoch_rejections: u64,
+    pub hop_budget_us: u64,
+    pub hop_budget_breaches: u64,
+    pub tx_buffer_allocs: u64,
+    pub rx_buffer_allocs: u64,
+    pub tx_buffers_aligned_64: bool,
+    pub rx_buffer_aligned_64: bool,
+    pub tx_buffers_page_aligned: bool,
+    pub rx_buffer_page_aligned: bool,
+    pub tx_buffers_pinned: bool,
+    pub rx_buffer_pinned: bool,
+    pub socket_tuning: SocketTuningReport,
+}
+
+/// Single-syscall buffered reader backed by a reusable 4 KiB page-aligned [`AlignedFrameBuffer`].
+///
+/// Pulls header + payload (and any pipelined follow-on responses already queued in the kernel
+/// socket buffer) in a single `read()` syscall without redundant zero-fills or heap allocations.
+struct AlignedRxStream {
+    buf: AlignedFrameBuffer,
+    read_pos: usize,
+    write_pos: usize,
+    last_payload_start: usize,
+    last_payload_end: usize,
+}
+
+impl AlignedRxStream {
+    fn new(initial_cap: usize, pin: bool) -> Self {
+        let cap = initial_cap.max(OFRP_DEFAULT_FRAME_CAPACITY);
+        let buf = if pin {
+            AlignedFrameBuffer::with_capacity_pinned(cap)
+        } else {
+            AlignedFrameBuffer::with_capacity(cap)
+        };
+        Self {
+            buf,
+            read_pos: 0,
+            write_pos: 0,
+            last_payload_start: 0,
+            last_payload_end: 0,
+        }
+    }
+
+    #[inline]
+    fn last_payload(&self) -> &[u8] {
+        &self.buf.as_capacity_slice()[self.last_payload_start..self.last_payload_end]
+    }
+
+    #[inline]
+    fn compact_if_needed(&mut self, needed_total: usize) {
+        if self.read_pos == self.write_pos {
+            self.read_pos = 0;
+            self.write_pos = 0;
+            return;
+        }
+        let available_tail = self.buf.capacity().saturating_sub(self.read_pos);
+        if self.read_pos > 0 && available_tail < needed_total {
+            let unread = self.write_pos - self.read_pos;
+            self.buf
+                .as_capacity_mut()
+                .copy_within(self.read_pos..self.write_pos, 0);
+            self.read_pos = 0;
+            self.write_pos = unread;
+        }
+    }
+
+    async fn read_next_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(RpcStageFrameHeader, usize), ProtocolError> {
+        if self.read_pos == self.write_pos {
+            self.read_pos = 0;
+            self.write_pos = 0;
+        }
+
+        // 1. Ensure at least OFRP_HEADER_BYTES are buffered (usually satisfied in 1 read syscall).
+        while self.write_pos - self.read_pos < OFRP_HEADER_BYTES {
+            self.compact_if_needed(OFRP_HEADER_BYTES);
+            if self.buf.capacity() < self.read_pos + OFRP_HEADER_BYTES {
+                self.buf.reserve(self.read_pos + OFRP_HEADER_BYTES);
+            }
+            let cap = self.buf.capacity();
+            let dst = &mut self.buf.as_capacity_mut()[self.write_pos..cap];
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed OFRP stream while reading frame header",
+                )));
+            }
+            self.write_pos += n;
+        }
+
+        let header = RpcStageFrameHeader::decode_slice(
+            &self.buf.as_capacity_slice()[self.read_pos..self.read_pos + OFRP_HEADER_BYTES],
+        )?;
+        let plen = header.payload_bytes as usize;
+        let total = OFRP_HEADER_BYTES
+            .checked_add(plen)
+            .ok_or_else(|| ProtocolError::InvalidPayload("RX frame size overflow".into()))?;
+
+        // 2. Ensure capacity and read remaining payload bytes (0 syscalls if already buffered!).
+        self.compact_if_needed(total);
+        if self.buf.capacity() < self.read_pos + total {
+            // Preserve buffered bytes across growth by setting logical len temporarily.
+            self.buf.set_len(self.write_pos);
+            self.buf.reserve(self.read_pos + total);
+        }
+        while self.write_pos - self.read_pos < total {
+            let cap = self.buf.capacity();
+            let dst = &mut self.buf.as_capacity_mut()[self.write_pos..cap];
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed OFRP stream while reading frame payload",
+                )));
+            }
+            self.write_pos += n;
+        }
+
+        self.last_payload_start = self.read_pos + OFRP_HEADER_BYTES;
+        self.last_payload_end = self.read_pos + total;
+        self.read_pos += total;
+        Ok((header, total))
+    }
+}
 
 /// Client connection to a remote or loopback `oflo-rpc` stage worker.
 pub struct OfloRpcClient {
     addr: SocketAddr,
     stream: TcpStream,
     cluster_epoch: u64,
-    tx_scratch: Vec<u8>,
-    rx_scratch: Vec<u8>,
+    min_observed_server_epoch: u64,
+    strict_epoch_fence: bool,
+    link_profile: LanLinkProfile,
+    pipeline_depth: usize,
+    socket_tuning: SocketTuningReport,
+    /// Double-buffered 4 KiB page-aligned / 64B cache-line-aligned TX frame slots.
+    tx_slots: [AlignedFrameBuffer; 2],
+    tx_active: usize,
+    /// Single-syscall aligned RX frame stream.
+    rx_stream: AlignedRxStream,
     last_rtt_us: u64,
+    last_framing_ns: u64,
+    max_framing_ns: u64,
     frames_sent: u64,
+    frames_received: u64,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    epoch_rejections: u64,
+    hop_budget_breaches: u64,
 }
 
 impl OfloRpcClient {
-    /// Connects to `addr` with `TCP_NODELAY`, Windows Delayed-ACK disabled, and 4 MiB buffers.
+    /// Connects to `addr` with `TCP_NODELAY`, Windows Delayed-ACK disabled, and 4 MiB buffers
+    /// tuned for `EthernetDirect` (`<= 0.85 ms` hop budget).
     pub async fn connect(addr: SocketAddr, cluster_epoch: u64) -> Result<Self, ProtocolError> {
+        let mut cfg = OfloRpcClientConfig::for_epoch(cluster_epoch);
+        if addr.ip().is_loopback() {
+            cfg.link_profile = LanLinkProfile::Loopback;
+            cfg.pipeline_depth = LanLinkProfile::Loopback.default_pipeline_depth();
+        }
+        Self::connect_with_config(addr, cfg).await
+    }
+
+    /// Connects to `addr` with explicit [`OfloRpcClientConfig`] (link profile, pipeline depth,
+    /// buffer pinning, and strict epoch fencing).
+    pub async fn connect_with_config(
+        addr: SocketAddr,
+        config: OfloRpcClientConfig,
+    ) -> Result<Self, ProtocolError> {
         let sock = if addr.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
-        let _ = sock.set_nodelay(true);
+        // Set TCP_NODELAY and SO_SNDBUF/SO_RCVBUF BEFORE connect() so TCP SYN window scaling
+        // negotiates the full 2–8 MiB window immediately.
+        configure_ofrp_pre_connect_socket(&sock, config.link_profile);
         let stream = sock.connect(addr).await?;
-        configure_ofrp_socket(&stream)?;
+        let socket_tuning = configure_ofrp_socket_with_profile(&stream, config.link_profile)?;
+
+        let make_tx = || {
+            if config.pin_frame_buffers {
+                AlignedFrameBuffer::with_capacity_pinned(config.initial_frame_capacity)
+            } else {
+                AlignedFrameBuffer::with_capacity(config.initial_frame_capacity)
+            }
+        };
+
         Ok(Self {
             addr,
             stream,
-            cluster_epoch,
-            tx_scratch: Vec::with_capacity(64 * 1024),
-            rx_scratch: Vec::with_capacity(64 * 1024),
+            cluster_epoch: config.cluster_epoch,
+            min_observed_server_epoch: 0,
+            strict_epoch_fence: config.strict_epoch_fence,
+            link_profile: config.link_profile,
+            pipeline_depth: config.pipeline_depth.clamp(1, 16),
+            socket_tuning,
+            tx_slots: [make_tx(), make_tx()],
+            tx_active: 0,
+            rx_stream: AlignedRxStream::new(
+                config.initial_frame_capacity,
+                config.pin_frame_buffers,
+            ),
             last_rtt_us: 0,
+            last_framing_ns: 0,
+            max_framing_ns: 0,
             frames_sent: 0,
+            frames_received: 0,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            epoch_rejections: 0,
+            hop_budget_breaches: 0,
         })
     }
 
@@ -64,47 +327,178 @@ impl OfloRpcClient {
         self.frames_sent
     }
 
-    async fn roundtrip(
-        &mut self,
-        header: &RpcStageFrameHeader,
+    pub fn link_profile(&self) -> LanLinkProfile {
+        self.link_profile
+    }
+
+    pub fn hop_budget_us(&self) -> u64 {
+        self.link_profile.hop_budget_us()
+    }
+
+    pub fn pipeline_depth(&self) -> usize {
+        self.pipeline_depth
+    }
+
+    pub fn set_pipeline_depth(&mut self, depth: usize) {
+        self.pipeline_depth = depth.clamp(1, 16);
+    }
+
+    pub fn stats(&self) -> OfloRpcClientStats {
+        OfloRpcClientStats {
+            frames_sent: self.frames_sent,
+            frames_received: self.frames_received,
+            bytes_tx: self.bytes_tx,
+            bytes_rx: self.bytes_rx,
+            last_rtt_us: self.last_rtt_us,
+            last_framing_ns: self.last_framing_ns,
+            max_framing_ns: self.max_framing_ns,
+            epoch_rejections: self.epoch_rejections,
+            hop_budget_us: self.link_profile.hop_budget_us(),
+            hop_budget_breaches: self.hop_budget_breaches,
+            tx_buffer_allocs: self.tx_slots[0].alloc_count() + self.tx_slots[1].alloc_count(),
+            rx_buffer_allocs: self.rx_stream.buf.alloc_count(),
+            tx_buffers_aligned_64: self.tx_slots[0].is_aligned_64()
+                && self.tx_slots[1].is_aligned_64(),
+            rx_buffer_aligned_64: self.rx_stream.buf.is_aligned_64(),
+            tx_buffers_page_aligned: self.tx_slots[0].is_page_aligned()
+                && self.tx_slots[1].is_page_aligned(),
+            rx_buffer_page_aligned: self.rx_stream.buf.is_page_aligned(),
+            tx_buffers_pinned: self.tx_slots[0].is_pinned() && self.tx_slots[1].is_pinned(),
+            rx_buffer_pinned: self.rx_stream.buf.is_pinned(),
+            socket_tuning: self.socket_tuning,
+        }
+    }
+
+    #[inline]
+    fn record_framing_ns(&mut self, ns: u64) {
+        self.last_framing_ns = ns;
+        if ns > self.max_framing_ns {
+            self.max_framing_ns = ns;
+        }
+    }
+
+    #[inline]
+    fn record_hop_rtt_us(&mut self, rtt_us: u64) {
+        self.last_rtt_us = rtt_us;
+        if rtt_us > self.link_profile.hop_budget_us() {
+            self.hop_budget_breaches += 1;
+        }
+    }
+
+    /// Interprets response header + payload and enforces `cluster_epoch` fencing cleanly.
+    fn inspect_response(
+        client_epoch: u64,
+        strict_epoch_fence: bool,
+        min_observed_server_epoch: &mut u64,
+        epoch_rejections: &mut u64,
+        resp_hdr: RpcStageFrameHeader,
         payload: &[u8],
     ) -> Result<RpcStageFrameHeader, ProtocolError> {
-        let t0 = Instant::now();
-        let encoded = header.encode();
-        self.stream.write_all(&encoded).await?;
-        if !payload.is_empty() {
-            self.stream.write_all(payload).await?;
-        }
-        self.stream.flush().await?;
-        self.frames_sent += 1;
-
-        let mut resp_hdr_buf = [0u8; OFRP_HEADER_BYTES];
-        self.stream.read_exact(&mut resp_hdr_buf).await?;
-        let resp_hdr = RpcStageFrameHeader::decode(&resp_hdr_buf)?;
-        let plen = resp_hdr.payload_bytes as usize;
-        self.rx_scratch.resize(plen, 0);
-        if plen > 0 {
-            self.stream.read_exact(&mut self.rx_scratch).await?;
-        }
-        self.last_rtt_us = t0.elapsed().as_micros() as u64;
-
         if resp_hdr.op_kind == OpKind::ResponseErr {
-            let err_payload = serde_json::from_slice::<ErrorPayload>(&self.rx_scratch)
-                .unwrap_or_else(|_| ErrorPayload {
-                    code: crate::protocol::RpcErrorCode::ExecutionFailed,
+            let err_payload = serde_json::from_slice::<ErrorPayload>(payload).unwrap_or_else(|_| {
+                ErrorPayload {
+                    code: RpcErrorCode::ExecutionFailed,
                     server_epoch: resp_hdr.cluster_epoch,
-                    message: String::from_utf8_lossy(&self.rx_scratch).into_owned(),
-                });
-            if err_payload.code == crate::protocol::RpcErrorCode::StaleClusterEpoch {
+                    message: String::from_utf8_lossy(payload).into_owned(),
+                }
+            });
+            if err_payload.code == RpcErrorCode::StaleClusterEpoch {
+                *epoch_rejections += 1;
+                *min_observed_server_epoch =
+                    (*min_observed_server_epoch).max(err_payload.server_epoch);
                 return Err(ProtocolError::StaleEpoch {
-                    got: self.cluster_epoch,
+                    got: client_epoch,
                     expected_min: err_payload.server_epoch,
                 });
             }
             return Err(ProtocolError::RemoteError(err_payload));
         }
 
+        // Guard against split-brain / downgraded server epoch regression on an established session.
+        if resp_hdr.cluster_epoch < *min_observed_server_epoch {
+            *epoch_rejections += 1;
+            return Err(ProtocolError::StaleEpoch {
+                got: resp_hdr.cluster_epoch,
+                expected_min: *min_observed_server_epoch,
+            });
+        }
+        if strict_epoch_fence && resp_hdr.cluster_epoch < client_epoch {
+            *epoch_rejections += 1;
+            return Err(ProtocolError::StaleEpoch {
+                got: resp_hdr.cluster_epoch,
+                expected_min: client_epoch,
+            });
+        }
+        *min_observed_server_epoch = (*min_observed_server_epoch).max(resp_hdr.cluster_epoch);
         Ok(resp_hdr)
+    }
+
+    /// Sends a pre-encoded contiguous frame stored in `self.tx_slots[slot]` in ONE write syscall,
+    /// reads the response in ONE buffered read syscall, and validates epoch fencing.
+    async fn roundtrip_prepared_slot(
+        &mut self,
+        slot: usize,
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        let t0 = Instant::now();
+        let tx_len = self.tx_slots[slot].len();
+        self.stream.write_all(self.tx_slots[slot].as_slice()).await?;
+        self.frames_sent += 1;
+        self.bytes_tx += tx_len as u64;
+
+        let (resp_hdr, rx_wire_bytes) = self.rx_stream.read_next_frame(&mut self.stream).await?;
+        self.frames_received += 1;
+        self.bytes_rx += rx_wire_bytes as u64;
+        self.record_hop_rtt_us(t0.elapsed().as_micros() as u64);
+
+        let payload = self.rx_stream.last_payload();
+        Self::inspect_response(
+            self.cluster_epoch,
+            self.strict_epoch_fence,
+            &mut self.min_observed_server_epoch,
+            &mut self.epoch_rejections,
+            resp_hdr,
+            payload,
+        )
+    }
+
+    async fn roundtrip_raw(
+        &mut self,
+        header: &RpcStageFrameHeader,
+        payload: &[u8],
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        if payload.len() <= MAX_COALESCED_RAW_TX_BYTES {
+            let slot = self.tx_active;
+            self.tx_active ^= 1;
+            let tf0 = Instant::now();
+            self.tx_slots[slot].write_frame_raw(header, payload)?;
+            self.record_framing_ns(tf0.elapsed().as_nanos() as u64);
+            return self.roundtrip_prepared_slot(slot).await;
+        }
+
+        // Streaming fallback only for > 4 MiB raw payloads so TX buffer RAM stays bounded.
+        let t0 = Instant::now();
+        let encoded = header.encode();
+        self.stream.write_all(&encoded).await?;
+        if !payload.is_empty() {
+            self.stream.write_all(payload).await?;
+        }
+        self.frames_sent += 1;
+        self.bytes_tx += (OFRP_HEADER_BYTES + payload.len()) as u64;
+
+        let (resp_hdr, rx_wire_bytes) = self.rx_stream.read_next_frame(&mut self.stream).await?;
+        self.frames_received += 1;
+        self.bytes_rx += rx_wire_bytes as u64;
+        self.record_hop_rtt_us(t0.elapsed().as_micros() as u64);
+
+        let rx_payload = self.rx_stream.last_payload();
+        Self::inspect_response(
+            self.cluster_epoch,
+            self.strict_epoch_fence,
+            &mut self.min_observed_server_epoch,
+            &mut self.epoch_rejections,
+            resp_hdr,
+            rx_payload,
+        )
     }
 
     /// Probes server readiness, RTT, device identity, and active `cluster_epoch`.
@@ -125,8 +519,8 @@ impl OfloRpcClient {
             .map_err(|e| ProtocolError::InvalidPayload(format!("serialize Ping: {e}")))?;
         let mut hdr = RpcStageFrameHeader::new(OpKind::Ping, self.cluster_epoch);
         hdr.payload_bytes = payload.len() as u32;
-        self.roundtrip(&hdr, &payload).await?;
-        serde_json::from_slice::<PingPayload>(&self.rx_scratch)
+        self.roundtrip_raw(&hdr, &payload).await?;
+        serde_json::from_slice::<PingPayload>(self.rx_stream.last_payload())
             .map_err(|e| ProtocolError::InvalidPayload(format!("parse Ping response: {e}")))
     }
 
@@ -141,13 +535,13 @@ impl OfloRpcClient {
         hdr.stage_id = plan.stage_id;
         hdr.wire_dtype = plan.wire_dtype;
         hdr.payload_bytes = payload.len() as u32;
-        self.roundtrip(&hdr, &payload).await?;
-        serde_json::from_slice::<LoadPlanResponse>(&self.rx_scratch)
+        self.roundtrip_raw(&hdr, &payload).await?;
+        serde_json::from_slice::<LoadPlanResponse>(self.rx_stream.last_payload())
             .map_err(|e| ProtocolError::InvalidPayload(format!("parse LoadPlan response: {e}")))
     }
 
     /// Sends raw pre-encoded wire activation bytes (`[batch_tokens, hidden_dim]` in `wire_dtype`)
-    /// and returns a slice into the client's reusable receive buffer alongside the response header.
+    /// and returns a zero-copy slice into the client's aligned receive buffer alongside the header.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward_stage_raw(
         &mut self,
@@ -169,12 +563,12 @@ impl OfloRpcClient {
         hdr.wire_dtype = wire_dtype;
         hdr.flags = frame_flags;
         hdr.payload_bytes = raw_input.len() as u32;
-        let resp = self.roundtrip(&hdr, raw_input).await?;
-        Ok((resp, &self.rx_scratch))
+        let resp = self.roundtrip_raw(&hdr, raw_input).await?;
+        Ok((resp, self.rx_stream.last_payload()))
     }
 
-    /// Encodes `f32` activations into `wire_dtype`, executes one `ForwardStage` hop, and decodes
-    /// the returned tensor into `out_f32` without extra allocations.
+    /// Encodes `f32` activations directly into a 4 KiB page-aligned TX frame slot (zero staging
+    /// `Vec`), executes one contiguous `ForwardStage` hop, and decodes directly into `out_f32`.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward_stage_f32(
         &mut self,
@@ -188,36 +582,275 @@ impl OfloRpcClient {
         input_f32: &[f32],
         out_f32: &mut Vec<f32>,
     ) -> Result<RpcStageFrameHeader, ProtocolError> {
-        let expected_elems = (batch_tokens as usize).saturating_mul(hidden_dim as usize);
-        if input_f32.len() != expected_elems {
+        let slot = self.tx_active;
+        self.tx_active ^= 1;
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, self.cluster_epoch);
+        hdr.stage_id = stage_id;
+        hdr.seq_id = seq_id;
+        hdr.start_pos = start_pos;
+        hdr.batch_tokens = batch_tokens;
+        hdr.hidden_dim = hidden_dim;
+        hdr.wire_dtype = wire_dtype;
+        hdr.flags = frame_flags;
+
+        let tf_enc = Instant::now();
+        self.tx_slots[slot].encode_forward_stage_f32(&hdr, input_f32)?;
+        let enc_ns = tf_enc.elapsed().as_nanos() as u64;
+
+        let resp_hdr = self.roundtrip_prepared_slot(slot).await?;
+
+        let tf_dec = Instant::now();
+        decode_activations(self.rx_stream.last_payload(), resp_hdr.wire_dtype, out_f32)?;
+        let dec_ns = tf_dec.elapsed().as_nanos() as u64;
+        self.record_framing_ns(enc_ns.saturating_add(dec_ns));
+        Ok(resp_hdr)
+    }
+
+    /// Zero-allocation slice-to-slice `ForwardStage` hop decoding directly into a pre-sized
+    /// caller `out_f32: &mut [f32]` buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_stage_into_slice(
+        &mut self,
+        stage_id: u16,
+        seq_id: u32,
+        start_pos: u32,
+        batch_tokens: u16,
+        hidden_dim: u16,
+        wire_dtype: WireDtype,
+        frame_flags: u8,
+        input_f32: &[f32],
+        out_f32: &mut [f32],
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        let slot = self.tx_active;
+        self.tx_active ^= 1;
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, self.cluster_epoch);
+        hdr.stage_id = stage_id;
+        hdr.seq_id = seq_id;
+        hdr.start_pos = start_pos;
+        hdr.batch_tokens = batch_tokens;
+        hdr.hidden_dim = hidden_dim;
+        hdr.wire_dtype = wire_dtype;
+        hdr.flags = frame_flags;
+
+        let tf_enc = Instant::now();
+        self.tx_slots[slot].encode_forward_stage_f32(&hdr, input_f32)?;
+        let enc_ns = tf_enc.elapsed().as_nanos() as u64;
+
+        let resp_hdr = self.roundtrip_prepared_slot(slot).await?;
+
+        let tf_dec = Instant::now();
+        decode_activations_into(self.rx_stream.last_payload(), resp_hdr.wire_dtype, out_f32)?;
+        let dec_ns = tf_dec.elapsed().as_nanos() as u64;
+        self.record_framing_ns(enc_ns.saturating_add(dec_ns));
+        Ok(resp_hdr)
+    }
+
+    /// Executes a sequence of micro-batch `ForwardStage` hops using **pipelined double-buffered
+    /// framing** over the persistent TCP connection.
+    ///
+    /// Concurrently drives:
+    /// - **TX pipeline**: alternates aligned double-buffered TX slots (`tx_slots[0]` / `tx_slots[1]`),
+    ///   keeping up to `self.pipeline_depth` frames in flight so encoding and wire transmission
+    ///   of micro-batch `i + 1` overlap with remote execution and RTT of micro-batch `i`.
+    /// - **RX pipeline**: reads responses via [`AlignedRxStream`] (extracting back-to-back
+    ///   pipelined frames with zero extra syscalls) and decodes directly into `outputs[i]`.
+    /// - **Clean epoch-mismatch recovery**: if any in-flight frame is rejected with
+    ///   `StaleClusterEpoch` (or any `ResponseErr`), TX stops immediately and RX drains all
+    ///   remaining already-transmitted frames so the TCP stream stays 100% synchronized!
+    pub async fn forward_microbatch_pipelined(
+        &mut self,
+        requests: &[MicroBatchStageReq<'_>],
+        outputs: &mut [Vec<f32>],
+    ) -> Result<Vec<RpcStageFrameHeader>, ProtocolError> {
+        if requests.len() != outputs.len() {
             return Err(ProtocolError::InvalidPayload(format!(
-                "input_f32 len {} != batch_tokens ({}) * hidden_dim ({})",
-                input_f32.len(),
-                batch_tokens,
-                hidden_dim
+                "forward_microbatch_pipelined requests len {} != outputs len {}",
+                requests.len(),
+                outputs.len()
             )));
         }
-        let mut tx = std::mem::take(&mut self.tx_scratch);
-        encode_activations(input_f32, wire_dtype, &mut tx);
-        let decoded_res = match self
-            .forward_stage_raw(
-                stage_id,
-                seq_id,
-                start_pos,
-                batch_tokens,
-                hidden_dim,
-                wire_dtype,
-                frame_flags,
-                &tx,
-            )
-            .await
-        {
-            Ok((resp_hdr, raw_out)) => decode_activations(raw_out, resp_hdr.wire_dtype, out_f32)
-                .map(|()| resp_hdr),
-            Err(e) => Err(e),
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-validate dimensions before writing any frame onto the wire.
+        for (idx, req) in requests.iter().enumerate() {
+            let expected = (req.batch_tokens as usize)
+                .checked_mul(req.hidden_dim as usize)
+                .ok_or_else(|| {
+                    ProtocolError::InvalidPayload(format!("microbatch[{idx}] shape overflow"))
+                })?;
+            if req.input_f32.len() != expected {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "microbatch[{idx}] input_f32 len {} != {}x{}",
+                    req.input_f32.len(),
+                    req.batch_tokens,
+                    req.hidden_dim
+                )));
+            }
+        }
+
+        let depth = self.pipeline_depth.clamp(1, 16);
+        let client_epoch = self.cluster_epoch;
+        let strict_fence = self.strict_epoch_fence;
+        let hop_budget_us = self.link_profile.hop_budget_us();
+        let abort_tx = Arc::new(AtomicBool::new(false));
+        let in_flight_credits = Arc::new(Semaphore::new(depth));
+        let (inflight_tx, mut inflight_rx) = mpsc::channel::<(usize, Instant, u64)>(depth + 1);
+
+        let (mut rx_half, mut tx_half) = self.stream.split();
+        let tx_slots = &mut self.tx_slots;
+        let rx_stream = &mut self.rx_stream;
+        let min_observed_epoch = &mut self.min_observed_server_epoch;
+        let epoch_rejections = &mut self.epoch_rejections;
+
+        let abort_tx_writer = Arc::clone(&abort_tx);
+        let credits_writer = Arc::clone(&in_flight_credits);
+        let tx_fut = async move {
+            let mut tx_frames: u64 = 0;
+            let mut tx_bytes: u64 = 0;
+            for (idx, req) in requests.iter().enumerate() {
+                let permit = credits_writer
+                    .acquire()
+                    .await
+                    .map_err(|_| ProtocolError::InvalidPayload("pipeline credit closed".into()))?;
+                if abort_tx_writer.load(Ordering::Acquire) {
+                    drop(permit);
+                    break;
+                }
+                let slot = idx & 1;
+                let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, client_epoch);
+                hdr.stage_id = req.stage_id;
+                hdr.seq_id = req.seq_id;
+                hdr.start_pos = req.start_pos;
+                hdr.batch_tokens = req.batch_tokens;
+                hdr.hidden_dim = req.hidden_dim;
+                hdr.wire_dtype = req.wire_dtype;
+                hdr.flags = req.frame_flags;
+
+                let tf_enc = Instant::now();
+                tx_slots[slot].encode_forward_stage_f32(&hdr, req.input_f32)?;
+                let enc_ns = tf_enc.elapsed().as_nanos() as u64;
+
+                let t_send = Instant::now();
+                let frame_slice = tx_slots[slot].as_slice();
+                tx_half.write_all(frame_slice).await?;
+                tx_frames += 1;
+                tx_bytes += frame_slice.len() as u64;
+
+                // Hand off credit ownership to RX before forgetting permit so credit is released
+                // only after the matching response is completely read from the socket.
+                if inflight_tx.send((idx, t_send, enc_ns)).await.is_err() {
+                    drop(permit);
+                    break;
+                }
+                permit.forget();
+            }
+            drop(inflight_tx);
+            Ok::<(u64, u64), ProtocolError>((tx_frames, tx_bytes))
         };
-        self.tx_scratch = tx;
-        decoded_res
+
+        let abort_tx_reader = Arc::clone(&abort_tx);
+        let credits_reader = Arc::clone(&in_flight_credits);
+        let rx_fut = async move {
+            let mut resp_headers = Vec::with_capacity(requests.len());
+            let mut rx_frames: u64 = 0;
+            let mut rx_bytes: u64 = 0;
+            let mut last_rtt_us: u64 = 0;
+            let mut last_framing_ns: u64 = 0;
+            let mut max_framing_ns: u64 = 0;
+            let mut breaches: u64 = 0;
+            let mut first_err: Option<ProtocolError> = None;
+
+            while let Some((idx, send_ts, enc_ns)) = inflight_rx.recv().await {
+                let read_res = rx_stream.read_next_frame(&mut rx_half).await;
+                credits_reader.add_permits(1);
+                let (resp_hdr, wire_len) = match read_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        abort_tx_reader.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                };
+                rx_frames += 1;
+                rx_bytes += wire_len as u64;
+                last_rtt_us = send_ts.elapsed().as_micros() as u64;
+                if last_rtt_us > hop_budget_us {
+                    breaches += 1;
+                }
+
+                if first_err.is_some() {
+                    // Drain remaining already-transmitted frames to keep TCP framing synchronized.
+                    continue;
+                }
+
+                let payload = rx_stream.last_payload();
+                match Self::inspect_response(
+                    client_epoch,
+                    strict_fence,
+                    min_observed_epoch,
+                    epoch_rejections,
+                    resp_hdr,
+                    payload,
+                ) {
+                    Ok(valid_hdr) => {
+                        let tf_dec = Instant::now();
+                        if let Err(e) =
+                            decode_activations(payload, valid_hdr.wire_dtype, &mut outputs[idx])
+                        {
+                            abort_tx_reader.store(true, Ordering::Release);
+                            first_err = Some(e);
+                            continue;
+                        }
+                        let total_frame_ns = enc_ns.saturating_add(tf_dec.elapsed().as_nanos() as u64);
+                        last_framing_ns = total_frame_ns;
+                        if total_frame_ns > max_framing_ns {
+                            max_framing_ns = total_frame_ns;
+                        }
+                        resp_headers.push(valid_hdr);
+                    }
+                    Err(e) => {
+                        abort_tx_reader.store(true, Ordering::Release);
+                        first_err = Some(e);
+                    }
+                }
+            }
+
+            Ok::<_, ProtocolError>((
+                resp_headers,
+                rx_frames,
+                rx_bytes,
+                last_rtt_us,
+                last_framing_ns,
+                max_framing_ns,
+                breaches,
+                first_err,
+            ))
+        };
+
+        let ((tx_frames, tx_bytes), (headers, rx_frames, rx_bytes, last_rtt, last_fr, max_fr, breaches, first_err)) =
+            tokio::try_join!(tx_fut, rx_fut)?;
+
+        self.frames_sent += tx_frames;
+        self.bytes_tx += tx_bytes;
+        self.frames_received += rx_frames;
+        self.bytes_rx += rx_bytes;
+        self.last_rtt_us = last_rtt;
+        self.hop_budget_breaches += breaches;
+        if max_fr > 0 {
+            self.last_framing_ns = last_fr;
+            if max_fr > self.max_framing_ns {
+                self.max_framing_ns = max_fr;
+            }
+        }
+        self.tx_active = (self.tx_active + tx_frames as usize) & 1;
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(headers)
     }
 
     /// Performs an `O(1)` remote KV + CoW DeltaNet SSM rollback on `seq_id`.
@@ -237,7 +870,7 @@ impl OfloRpcClient {
         hdr.seq_id = seq_id;
         hdr.start_pos = new_kv_len;
         hdr.payload_bytes = body.len() as u32;
-        self.roundtrip(&hdr, &body).await?;
+        self.roundtrip_raw(&hdr, &body).await?;
         Ok(())
     }
 
@@ -257,8 +890,324 @@ impl OfloRpcClient {
         let mut hdr = RpcStageFrameHeader::new(OpKind::CheckpointSsm, self.cluster_epoch);
         hdr.seq_id = seq_id;
         hdr.payload_bytes = body.len() as u32;
-        self.roundtrip(&hdr, &body).await?;
-        let resp = CheckpointSsmPayload::decode(&self.rx_scratch)?;
+        self.roundtrip_raw(&hdr, &body).await?;
+        let resp = CheckpointSsmPayload::decode(self.rx_stream.last_payload())?;
         Ok(resp.snapshot_slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{flags, OFRP_ETHERNET_DIRECT_HOP_BUDGET_US};
+    use crate::server::{spawn_rpc_server, PassthroughStageExecutor, RpcServerConfig};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    async fn spawn_test_server(
+        min_epoch: u64,
+        ratchet: bool,
+    ) -> (crate::server::RpcServerHandle, Arc<PassthroughStageExecutor>) {
+        let exec = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let cfg = RpcServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            min_cluster_epoch: min_epoch,
+            ratchet_epoch: ratchet,
+            device_label: "CUDA0".to_string(),
+            threads: 4,
+            cache_dir: None,
+        };
+        let handle = spawn_rpc_server(cfg, exec.clone())
+            .await
+            .expect("spawn test rpc server");
+        (handle, exec)
+    }
+
+    #[tokio::test]
+    async fn client_enforces_tcp_nodelay_windows_ack_freq_and_aligned_buffers() {
+        let (handle, _exec) = spawn_test_server(1, true).await;
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_link_profile(LanLinkProfile::EthernetDirect)
+            .with_pipeline_depth(2);
+        let client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        let stats = client.stats();
+        assert!(stats.socket_tuning.nodelay, "TCP_NODELAY must be enforced");
+        assert_eq!(
+            stats.hop_budget_us, OFRP_ETHERNET_DIRECT_HOP_BUDGET_US,
+            "EthernetDirect hop budget must be 850 us (0.85 ms)"
+        );
+        assert!(stats.tx_buffers_aligned_64);
+        assert!(stats.rx_buffer_aligned_64);
+        assert!(stats.tx_buffers_page_aligned);
+        assert!(stats.rx_buffer_page_aligned);
+        assert_eq!(client.pipeline_depth(), 2);
+        #[cfg(windows)]
+        assert!(
+            stats.socket_tuning.windows_ack_frequency_applied,
+            "Windows SIO_TCP_SET_ACK_FREQUENCY=1 must succeed on active TCP stream"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_zero_steady_state_allocs_and_slice_roundtrip() {
+        let (handle, _exec) = spawn_test_server(10, true).await;
+        let cfg = OfloRpcClientConfig::for_epoch(10)
+            .with_link_profile(LanLinkProfile::EthernetDirect);
+        let mut client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        const BATCH: u16 = 1;
+        const HIDDEN: u16 = 2048;
+        let input: Vec<f32> = (0..(BATCH as usize * HIDDEN as usize))
+            .map(|i| ((i % 64) as f32 - 32.0) * 0.125)
+            .collect();
+        let mut out_vec = Vec::with_capacity(input.len());
+        let mut out_slice = vec![0.0_f32; input.len()];
+
+        // Warmup hop
+        let _ = client
+            .forward_stage_f32(
+                1,
+                7,
+                0,
+                BATCH,
+                HIDDEN,
+                WireDtype::Fp16,
+                flags::CAPTURE_SSM_CKPT,
+                &input,
+                &mut out_vec,
+            )
+            .await
+            .expect("warmup hop");
+        let allocs_tx_before = client.stats().tx_buffer_allocs;
+        let allocs_rx_before = client.stats().rx_buffer_allocs;
+
+        let t0 = Instant::now();
+        const HOPS: usize = 64;
+        for step in 0..HOPS {
+            let hdr = client
+                .forward_stage_into_slice(
+                    1,
+                    7,
+                    step as u32,
+                    BATCH,
+                    HIDDEN,
+                    WireDtype::Fp16,
+                    0,
+                    &input,
+                    &mut out_slice,
+                )
+                .await
+                .expect("steady-state hop");
+            assert_eq!(hdr.op_kind, OpKind::ResponseOk);
+            assert_eq!(out_slice, input);
+        }
+        let avg_hop_us = (t0.elapsed().as_secs_f64() * 1e6) / (HOPS as f64);
+        let stats = client.stats();
+        assert_eq!(
+            stats.tx_buffer_allocs, allocs_tx_before,
+            "zero TX buffer reallocations during steady-state hops"
+        );
+        assert_eq!(
+            stats.rx_buffer_allocs, allocs_rx_before,
+            "zero RX buffer reallocations during steady-state hops"
+        );
+        eprintln!(
+            "[OFRP client sync] {HOPS} hops m={BATCH} hidden={HIDDEN} Fp16: avg={avg_hop_us:.1} us/hop, last_framing={:.2} us, pinned=(tx:{}, rx:{})",
+            stats.last_framing_ns as f64 / 1000.0,
+            stats.tx_buffers_pinned,
+            stats.rx_buffer_pinned
+        );
+        let max_allowed_us = if cfg!(debug_assertions) {
+            5_000.0
+        } else {
+            OFRP_ETHERNET_DIRECT_HOP_BUDGET_US as f64
+        };
+        assert!(
+            avg_hop_us <= max_allowed_us,
+            "avg hop {avg_hop_us:.1} us exceeded <= {max_allowed_us} us budget"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_pipelined_double_buffered_microbatch_parity_and_budget() {
+        let (handle, exec) = spawn_test_server(3, true).await;
+        let cfg = OfloRpcClientConfig::for_epoch(3)
+            .with_link_profile(LanLinkProfile::EthernetDirect)
+            .with_pipeline_depth(4);
+        let mut client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        const MICROBATCHES: usize = 16;
+        const BATCH: u16 = 2;
+        const HIDDEN: u16 = 2048;
+        let inputs: Vec<Vec<f32>> = (0..MICROBATCHES)
+            .map(|mb| {
+                (0..(BATCH as usize * HIDDEN as usize))
+                    .map(|i| (((i + mb * 13) % 61) as f32 - 30.0) * 0.25)
+                    .collect()
+            })
+            .collect();
+
+        for dt in [
+            WireDtype::F32,
+            WireDtype::Fp16,
+            WireDtype::Bf16,
+            WireDtype::Fp8E4M3,
+        ] {
+            let reqs: Vec<MicroBatchStageReq<'_>> = inputs
+                .iter()
+                .enumerate()
+                .map(|(mb, inp)| MicroBatchStageReq {
+                    stage_id: 1,
+                    seq_id: 100 + mb as u32,
+                    start_pos: (mb as u32) * (BATCH as u32),
+                    batch_tokens: BATCH,
+                    hidden_dim: HIDDEN,
+                    wire_dtype: dt,
+                    frame_flags: flags::CAPTURE_SSM_CKPT,
+                    input_f32: inp,
+                })
+                .collect();
+            let mut outputs: Vec<Vec<f32>> = (0..MICROBATCHES)
+                .map(|_| Vec::with_capacity(BATCH as usize * HIDDEN as usize))
+                .collect();
+
+            let t0 = Instant::now();
+            let headers = client
+                .forward_microbatch_pipelined(&reqs, &mut outputs)
+                .await
+                .expect("pipelined microbatch");
+            let avg_us = (t0.elapsed().as_secs_f64() * 1e6) / (MICROBATCHES as f64);
+
+            assert_eq!(headers.len(), MICROBATCHES);
+            for (mb, (hdr, out)) in headers.iter().zip(outputs.iter()).enumerate() {
+                assert_eq!(hdr.op_kind, OpKind::ResponseOk);
+                assert_eq!(hdr.seq_id, 100 + mb as u32);
+                assert_eq!(hdr.batch_tokens, BATCH);
+                assert_eq!(hdr.hidden_dim, HIDDEN);
+                assert_eq!(out.len(), inputs[mb].len());
+                if matches!(dt, WireDtype::F32 | WireDtype::Fp16) {
+                    assert_eq!(out, &inputs[mb], "exact parity mismatch mb={mb} dt={dt:?}");
+                }
+                assert_eq!(
+                    exec.kv_len(100 + mb as u32),
+                    (mb as u32 + 1) * (BATCH as u32)
+                );
+            }
+            eprintln!(
+                "[OFRP client pipelined] {MICROBATCHES}x(m={BATCH},h={HIDDEN}) {dt:?}: {avg_us:.1} us/microbatch (framing {:.2} us)",
+                client.stats().last_framing_ns as f64 / 1000.0
+            );
+            let max_allowed_us = if cfg!(debug_assertions) {
+                5_000.0
+            } else {
+                OFRP_ETHERNET_DIRECT_HOP_BUDGET_US as f64
+            };
+            assert!(
+                avg_us <= max_allowed_us,
+                "pipelined microbatch {avg_us:.1} us exceeded <= {max_allowed_us} us budget for {dt:?}"
+            );
+        }
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_epoch_mismatch_rejection_and_mid_pipeline_stream_recovery() {
+        let (handle, _exec) = spawn_test_server(5, true).await;
+        let cfg = OfloRpcClientConfig::for_epoch(5)
+            .with_link_profile(LanLinkProfile::EthernetDirect)
+            .with_pipeline_depth(4);
+        let mut client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        // Initial ping succeeds at epoch 5.
+        let pong = client.ping().await.expect("initial ping");
+        assert_eq!(pong.server_epoch, 5);
+
+        // Advance server epoch floor to 9 (simulating lease renewal / coordinator failover).
+        handle.advance_cluster_epoch(9);
+
+        // Submit an 8-frame pipelined micro-batch while client still holds stale epoch 5.
+        let input = vec![1.0_f32; 256];
+        let reqs: Vec<MicroBatchStageReq<'_>> = (0..8)
+            .map(|i| MicroBatchStageReq {
+                stage_id: 1,
+                seq_id: 50 + i,
+                start_pos: i * 2,
+                batch_tokens: 2,
+                hidden_dim: 128,
+                wire_dtype: WireDtype::Fp16,
+                frame_flags: 0,
+                input_f32: &input,
+            })
+            .collect();
+        let mut outs: Vec<Vec<f32>> = (0..8).map(|_| Vec::new()).collect();
+
+        let err = client
+            .forward_microbatch_pipelined(&reqs, &mut outs)
+            .await
+            .expect_err("stale epoch must be rejected cleanly");
+        assert!(matches!(
+            err,
+            ProtocolError::StaleEpoch {
+                got: 5,
+                expected_min: 9
+            }
+        ));
+        assert!(client.stats().epoch_rejections >= 1);
+
+        // Crucially, all in-flight rejected responses were drained so the SAME TCP connection
+        // remains 100% framed and recovers immediately once cluster_epoch advances to 9!
+        client.set_cluster_epoch(9);
+        let recovered_pong = client.ping().await.expect("stream must remain synchronized");
+        assert_eq!(recovered_pong.server_epoch, 9);
+
+        let ok_hdrs = client
+            .forward_microbatch_pipelined(&reqs[..4], &mut outs[..4])
+            .await
+            .expect("pipelined microbatch succeeds after epoch update");
+        assert_eq!(ok_hdrs.len(), 4);
+        for out in &outs[..4] {
+            assert_eq!(out, &input);
+        }
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_strict_epoch_fence_rejects_lower_server_epoch() {
+        // Server has ratchet_epoch = false and fixed floor 2.
+        let (handle, _exec) = spawn_test_server(2, false).await;
+        let cfg = OfloRpcClientConfig::for_epoch(10).with_strict_epoch_fence(true);
+        let mut client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        let err = client
+            .ping()
+            .await
+            .expect_err("strict fence must reject server epoch 2 < client epoch 10");
+        assert!(matches!(
+            err,
+            ProtocolError::StaleEpoch {
+                got: 2,
+                expected_min: 10
+            }
+        ));
+        assert_eq!(client.stats().epoch_rejections, 1);
+
+        handle.shutdown().await;
     }
 }

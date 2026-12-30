@@ -1,22 +1,28 @@
 //! In-process `oflo-netcode` cluster routing bridge for `jstack-router` (`:11434`).
 //!
 //! - Zero-overhead atomic fast-path bypass when cluster mode is inactive.
-//! - When active, routes `/v1/chat/completions`, `/v1/completions`, `/api/chat`, and
-//!   `/api/generate` through `oflo_core::cluster::netcode::NetcodeCoordinator` with true
-//!   progressive OpenAI SSE and Ollama NDJSON streaming.
+//! - Hardened zero-downtime `flip_speculative_mode_live` Elastic Helper attach/detach with
+//!   atomic pre-validation, monotonic `cluster_epoch` fencing, stop-token cache reuse, and
+//!   preserved cumulative telemetry while in-flight requests drain cleanly.
+//! - Wait-free lock-free atomic telemetry reads (`AtomicNetcodeTelemetry`) feeding status,
+//!   health, and dual Prometheus / `StrataCalibrationStore` pipelines.
+//! - Zero-DOM `BytesMut` slab streaming (`StreamFrameEncoder`) with immediate Poll #1
+//!   first-token SSE/NDJSON flush across `/v1/chat/completions`, `/v1/completions`,
+//!   `/api/chat`, and `/api/generate`.
 //! - Pre-first-token Backbone drop fails open transparently to a healthy fallback upstream
 //!   (`X-Oflo-Cluster-Failover: fallback-local`, HTTP 200) or returns structured HTTP 503
 //!   `cluster_backbone_degraded` (`X-Oflo-Cluster-Failover: backbone-lost`).
-//! - Mid-stream Elastic Helper disconnects survive transparently inside `NetcodeCoordinator`
-//!   with zero HTTP errors and exact lossless token output.
 
+use crate::embedded_engine::{
+    encode_non_stream_bytes, extract_message_content, extract_prompt_field, StreamFrameEncoder,
+    StreamWireKind,
+};
 use axum::{
     body::Body,
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
 use bytes::Bytes;
-use chrono::Utc;
 use oflo_core::cluster::models::{LinkClass, NetcodeTelemetry, SessionPhase};
 use oflo_core::cluster::netcode::{
     engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher},
@@ -33,13 +39,20 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
 pub const HEADER_CLUSTER_FAILOVER: &str = "x-oflo-cluster-failover";
+
+const BACKEND_TAG_EMPTY: u8 = 0;
+const BACKEND_TAG_IN_PROCESS: u8 = 1;
+const BACKEND_TAG_VERIFYD: u8 = 2;
+const BACKEND_TAG_STOCK_LLAMA: u8 = 3;
+const BACKEND_TAG_SIM_VERIFYD: u8 = 4;
+const BACKEND_TAG_CUSTOM: u8 = 255;
 
 /// Strictly validates a loopback-only HTTP base URL using `reqwest::Url::parse`.
 /// Enforces `scheme == "http"`, empty credentials (`username`/`password`), no path/query/fragment
@@ -57,7 +70,10 @@ pub(crate) fn validate_loopback_http_url(raw: &str, label: &str) -> Result<Strin
     if !url.username().is_empty() || url.password().is_some() {
         return Err(format!("{label} URL must not contain credentials"));
     }
-    if url.query().is_some() || url.fragment().is_some() || (url.path() != "/" && !url.path().is_empty()) {
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
         return Err(format!(
             "{label} URL must be a bare origin without path, query, or fragment"
         ));
@@ -97,7 +113,10 @@ pub(crate) fn validate_fallback_upstream_url(raw: &str) -> Result<String, String
     if !url.username().is_empty() || url.password().is_some() {
         return Err("fallbackUpstreamUrl must not contain credentials".to_string());
     }
-    if url.query().is_some() || url.fragment().is_some() || (url.path() != "/" && !url.path().is_empty()) {
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
         return Err(
             "fallbackUpstreamUrl must be a bare origin without path, query, or fragment"
                 .to_string(),
@@ -198,9 +217,382 @@ impl ClusterEndpointKind {
             ClusterEndpointKind::OpenAiChat | ClusterEndpointKind::OpenAiCompletions
         )
     }
+
+    #[inline]
+    fn wire_kind(self) -> StreamWireKind {
+        match self {
+            ClusterEndpointKind::OpenAiChat => StreamWireKind::OpenAiChat,
+            ClusterEndpointKind::OpenAiCompletions => StreamWireKind::OpenAiCompletions,
+            ClusterEndpointKind::OllamaChat => StreamWireKind::OllamaChat,
+            ClusterEndpointKind::OllamaGenerate => StreamWireKind::OllamaGenerate,
+        }
+    }
 }
 
 pub type TokenDecoderFn = Arc<dyn Fn(u32) -> String + Send + Sync>;
+
+// ============================================================================
+// Lock-Free Atomic Netcode Telemetry Store (Zero Mutexes on Hot Reads)
+// ============================================================================
+
+#[inline]
+fn encode_phase(p: SessionPhase) -> u8 {
+    match p {
+        SessionPhase::Idle => 0,
+        SessionPhase::Prefill => 1,
+        SessionPhase::Speculating => 2,
+        SessionPhase::Verifying => 3,
+        SessionPhase::Rollback => 4,
+        SessionPhase::DegradedFallback => 5,
+        SessionPhase::Complete => 6,
+    }
+}
+
+#[inline]
+fn decode_phase(tag: u8) -> SessionPhase {
+    match tag {
+        1 => SessionPhase::Prefill,
+        2 => SessionPhase::Speculating,
+        3 => SessionPhase::Verifying,
+        4 => SessionPhase::Rollback,
+        5 => SessionPhase::DegradedFallback,
+        6 => SessionPhase::Complete,
+        _ => SessionPhase::Idle,
+    }
+}
+
+#[inline]
+fn encode_known_backend(name: &str) -> Option<u8> {
+    match name {
+        "" => Some(BACKEND_TAG_EMPTY),
+        "oflo-engine-inprocess-v8" => Some(BACKEND_TAG_IN_PROCESS),
+        "oflo-verifyd" => Some(BACKEND_TAG_VERIFYD),
+        "stock-llama-fallback" => Some(BACKEND_TAG_STOCK_LLAMA),
+        "sim-verifyd" => Some(BACKEND_TAG_SIM_VERIFYD),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_known_backend(tag: u8) -> Option<&'static str> {
+    match tag {
+        BACKEND_TAG_EMPTY => Some(""),
+        BACKEND_TAG_IN_PROCESS => Some("oflo-engine-inprocess-v8"),
+        BACKEND_TAG_VERIFYD => Some("oflo-verifyd"),
+        BACKEND_TAG_STOCK_LLAMA => Some("stock-llama-fallback"),
+        BACKEND_TAG_SIM_VERIFYD => Some("sim-verifyd"),
+        _ => None,
+    }
+}
+
+/// Wait-free atomic telemetry backing `ClusterRouterBridge::telemetry_snapshot()` and
+/// `telemetry_json()`. All numeric counters & known backend names are read with zero locks.
+struct AtomicNetcodeTelemetry {
+    cluster_epoch: AtomicU64,
+    phase: AtomicU8,
+    verify_backend_tag: AtomicU8,
+    custom_verify_backend: RwLock<Arc<str>>,
+    active_backbone_nodes: AtomicUsize,
+    active_helper_nodes: AtomicUsize,
+    current_k: AtomicUsize,
+    ema_acceptance_alpha_bits: AtomicU64,
+    ema_verify_ms_bits: AtomicU64,
+    helper_timeout_ms: AtomicU64,
+    prespec_hits: AtomicU64,
+    prespec_misses: AtomicU64,
+    prespec_hit_rate_bits: AtomicU64,
+    committed_tokens: AtomicU64,
+    accepted_draft_tokens: AtomicU64,
+    rejected_draft_tokens: AtomicU64,
+    rollbacks: AtomicU64,
+    helper_timeouts: AtomicU64,
+    helper_failovers: AtomicU64,
+    engram_prefetches: AtomicU64,
+    live_tps_bits: AtomicU64,
+    predicted_tps_bits: AtomicU64,
+    has_degraded_reason: AtomicBool,
+    degraded_reason: RwLock<Option<Arc<str>>>,
+    live_flips_total: AtomicU64,
+    in_flight_requests: AtomicU64,
+    last_ttft_us: AtomicU64,
+}
+
+impl Default for AtomicNetcodeTelemetry {
+    fn default() -> Self {
+        let def = NetcodeTelemetry::default();
+        Self {
+            cluster_epoch: AtomicU64::new(def.cluster_epoch),
+            phase: AtomicU8::new(encode_phase(def.phase)),
+            verify_backend_tag: AtomicU8::new(BACKEND_TAG_EMPTY),
+            custom_verify_backend: RwLock::new(Arc::from("")),
+            active_backbone_nodes: AtomicUsize::new(def.active_backbone_nodes),
+            active_helper_nodes: AtomicUsize::new(def.active_helper_nodes),
+            current_k: AtomicUsize::new(def.current_k),
+            ema_acceptance_alpha_bits: AtomicU64::new(def.ema_acceptance_alpha.to_bits()),
+            ema_verify_ms_bits: AtomicU64::new(def.ema_verify_ms.to_bits()),
+            helper_timeout_ms: AtomicU64::new(def.helper_timeout_ms),
+            prespec_hits: AtomicU64::new(def.prespec_hits),
+            prespec_misses: AtomicU64::new(def.prespec_misses),
+            prespec_hit_rate_bits: AtomicU64::new(def.prespec_hit_rate.to_bits()),
+            committed_tokens: AtomicU64::new(def.committed_tokens),
+            accepted_draft_tokens: AtomicU64::new(def.accepted_draft_tokens),
+            rejected_draft_tokens: AtomicU64::new(def.rejected_draft_tokens),
+            rollbacks: AtomicU64::new(def.rollbacks),
+            helper_timeouts: AtomicU64::new(def.helper_timeouts),
+            helper_failovers: AtomicU64::new(def.helper_failovers),
+            engram_prefetches: AtomicU64::new(def.engram_prefetches),
+            live_tps_bits: AtomicU64::new(def.live_tps.to_bits()),
+            predicted_tps_bits: AtomicU64::new(def.predicted_tps.to_bits()),
+            has_degraded_reason: AtomicBool::new(false),
+            degraded_reason: RwLock::new(None),
+            live_flips_total: AtomicU64::new(0),
+            in_flight_requests: AtomicU64::new(0),
+            last_ttft_us: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicNetcodeTelemetry {
+    #[inline]
+    fn set_verify_backend(&self, name: &str) {
+        if let Some(tag) = encode_known_backend(name) {
+            self.verify_backend_tag.store(tag, Ordering::Release);
+        } else {
+            *self
+                .custom_verify_backend
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Arc::from(name);
+            self.verify_backend_tag
+                .store(BACKEND_TAG_CUSTOM, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn load_verify_backend(&self) -> String {
+        let tag = self.verify_backend_tag.load(Ordering::Acquire);
+        if let Some(known) = decode_known_backend(tag) {
+            known.to_string()
+        } else {
+            self.custom_verify_backend
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .to_string()
+        }
+    }
+
+    #[inline]
+    fn set_degraded_reason(&self, reason: Option<String>) {
+        match reason {
+            None => {
+                if self.has_degraded_reason.swap(false, Ordering::AcqRel) {
+                    *self
+                        .degraded_reason
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            Some(msg) => {
+                *self
+                    .degraded_reason
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(msg));
+                self.has_degraded_reason.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn load_degraded_reason(&self) -> Option<String> {
+        if !self.has_degraded_reason.load(Ordering::Acquire) {
+            return None;
+        }
+        self.degraded_reason
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .map(ToOwned::to_owned)
+    }
+
+    fn store_full(&self, tel: &NetcodeTelemetry) {
+        self.cluster_epoch
+            .store(tel.cluster_epoch, Ordering::Relaxed);
+        self.phase
+            .store(encode_phase(tel.phase), Ordering::Relaxed);
+        self.set_verify_backend(&tel.verify_backend);
+        self.active_backbone_nodes
+            .store(tel.active_backbone_nodes, Ordering::Relaxed);
+        self.active_helper_nodes
+            .store(tel.active_helper_nodes, Ordering::Relaxed);
+        self.current_k.store(tel.current_k, Ordering::Relaxed);
+        self.ema_acceptance_alpha_bits
+            .store(tel.ema_acceptance_alpha.to_bits(), Ordering::Relaxed);
+        self.ema_verify_ms_bits
+            .store(tel.ema_verify_ms.to_bits(), Ordering::Relaxed);
+        self.helper_timeout_ms
+            .store(tel.helper_timeout_ms, Ordering::Relaxed);
+        self.prespec_hits.store(tel.prespec_hits, Ordering::Relaxed);
+        self.prespec_misses
+            .store(tel.prespec_misses, Ordering::Relaxed);
+        self.prespec_hit_rate_bits
+            .store(tel.prespec_hit_rate.to_bits(), Ordering::Relaxed);
+        self.committed_tokens
+            .store(tel.committed_tokens, Ordering::Relaxed);
+        self.accepted_draft_tokens
+            .store(tel.accepted_draft_tokens, Ordering::Relaxed);
+        self.rejected_draft_tokens
+            .store(tel.rejected_draft_tokens, Ordering::Relaxed);
+        self.rollbacks.store(tel.rollbacks, Ordering::Relaxed);
+        self.helper_timeouts
+            .store(tel.helper_timeouts, Ordering::Relaxed);
+        self.helper_failovers
+            .store(tel.helper_failovers, Ordering::Relaxed);
+        self.engram_prefetches
+            .store(tel.engram_prefetches, Ordering::Relaxed);
+        self.live_tps_bits
+            .store(tel.live_tps.to_bits(), Ordering::Relaxed);
+        self.predicted_tps_bits
+            .store(tel.predicted_tps.to_bits(), Ordering::Relaxed);
+        self.set_degraded_reason(tel.degraded_reason.clone());
+    }
+
+    /// Updates only topology/window fields during a zero-downtime live helper attach/detach,
+    /// preserving all cumulative token/rollback/failover/prespec counters monotonically!
+    #[allow(clippy::too_many_arguments)]
+    fn update_topology_preserving_cumulative(
+        &self,
+        cluster_epoch: u64,
+        verify_backend: &str,
+        active_backbone_nodes: usize,
+        active_helper_nodes: usize,
+        current_k: usize,
+        predicted_tps: f64,
+    ) {
+        self.cluster_epoch.store(cluster_epoch, Ordering::Relaxed);
+        self.phase
+            .store(encode_phase(SessionPhase::Idle), Ordering::Relaxed);
+        self.set_verify_backend(verify_backend);
+        self.active_backbone_nodes
+            .store(active_backbone_nodes, Ordering::Relaxed);
+        self.active_helper_nodes
+            .store(active_helper_nodes, Ordering::Relaxed);
+        self.current_k.store(current_k, Ordering::Relaxed);
+        if predicted_tps > 0.0 && predicted_tps.is_finite() {
+            self.predicted_tps_bits
+                .store(predicted_tps.to_bits(), Ordering::Relaxed);
+        }
+        self.set_degraded_reason(None);
+    }
+
+    fn reset_inactive(&self) {
+        self.store_full(&NetcodeTelemetry::default());
+    }
+
+    fn record_generation_delta(&self, next: NetcodeTelemetry, active_backbone_nodes: usize) {
+        let cum_rollbacks = self.rollbacks.fetch_add(next.rollbacks, Ordering::Relaxed)
+            .saturating_add(next.rollbacks);
+        let _ = cum_rollbacks;
+        self.helper_failovers
+            .fetch_add(next.helper_failovers, Ordering::Relaxed);
+        self.engram_prefetches
+            .fetch_max(next.engram_prefetches, Ordering::Relaxed);
+        self.committed_tokens
+            .fetch_add(next.committed_tokens, Ordering::Relaxed);
+        self.accepted_draft_tokens
+            .fetch_add(next.accepted_draft_tokens, Ordering::Relaxed);
+        self.rejected_draft_tokens
+            .fetch_add(next.rejected_draft_tokens, Ordering::Relaxed);
+        let cum_hits = self
+            .prespec_hits
+            .fetch_add(next.prespec_hits, Ordering::Relaxed)
+            .saturating_add(next.prespec_hits);
+        let cum_misses = self
+            .prespec_misses
+            .fetch_add(next.prespec_misses, Ordering::Relaxed)
+            .saturating_add(next.prespec_misses);
+        let hit_rate = if cum_hits + cum_misses > 0 {
+            cum_hits as f64 / (cum_hits + cum_misses) as f64
+        } else {
+            next.prespec_hit_rate
+        };
+        self.prespec_hit_rate_bits
+            .store(hit_rate.to_bits(), Ordering::Relaxed);
+        self.cluster_epoch
+            .store(next.cluster_epoch, Ordering::Relaxed);
+        self.phase
+            .store(encode_phase(next.phase), Ordering::Relaxed);
+        self.set_verify_backend(&next.verify_backend);
+        self.active_backbone_nodes
+            .store(active_backbone_nodes, Ordering::Relaxed);
+        self.active_helper_nodes
+            .store(next.active_helper_nodes, Ordering::Relaxed);
+        self.current_k.store(next.current_k, Ordering::Relaxed);
+        self.ema_acceptance_alpha_bits
+            .store(next.ema_acceptance_alpha.to_bits(), Ordering::Relaxed);
+        self.ema_verify_ms_bits
+            .store(next.ema_verify_ms.to_bits(), Ordering::Relaxed);
+        self.helper_timeout_ms
+            .store(next.helper_timeout_ms, Ordering::Relaxed);
+        self.helper_timeouts
+            .store(next.helper_timeouts, Ordering::Relaxed);
+        self.live_tps_bits
+            .store(next.live_tps.to_bits(), Ordering::Relaxed);
+        self.predicted_tps_bits
+            .store(next.predicted_tps.to_bits(), Ordering::Relaxed);
+        self.set_degraded_reason(next.degraded_reason);
+    }
+
+    fn snapshot(&self, active: bool) -> NetcodeTelemetry {
+        NetcodeTelemetry {
+            active,
+            cluster_epoch: self.cluster_epoch.load(Ordering::Relaxed),
+            phase: decode_phase(self.phase.load(Ordering::Relaxed)),
+            verify_backend: self.load_verify_backend(),
+            active_backbone_nodes: self.active_backbone_nodes.load(Ordering::Relaxed),
+            active_helper_nodes: self.active_helper_nodes.load(Ordering::Relaxed),
+            current_k: self.current_k.load(Ordering::Relaxed),
+            ema_acceptance_alpha: f64::from_bits(
+                self.ema_acceptance_alpha_bits.load(Ordering::Relaxed),
+            ),
+            ema_verify_ms: f64::from_bits(self.ema_verify_ms_bits.load(Ordering::Relaxed)),
+            helper_timeout_ms: self.helper_timeout_ms.load(Ordering::Relaxed),
+            prespec_hits: self.prespec_hits.load(Ordering::Relaxed),
+            prespec_misses: self.prespec_misses.load(Ordering::Relaxed),
+            prespec_hit_rate: f64::from_bits(self.prespec_hit_rate_bits.load(Ordering::Relaxed)),
+            committed_tokens: self.committed_tokens.load(Ordering::Relaxed),
+            accepted_draft_tokens: self.accepted_draft_tokens.load(Ordering::Relaxed),
+            rejected_draft_tokens: self.rejected_draft_tokens.load(Ordering::Relaxed),
+            rollbacks: self.rollbacks.load(Ordering::Relaxed),
+            helper_timeouts: self.helper_timeouts.load(Ordering::Relaxed),
+            helper_failovers: self.helper_failovers.load(Ordering::Relaxed),
+            engram_prefetches: self.engram_prefetches.load(Ordering::Relaxed),
+            live_tps: f64::from_bits(self.live_tps_bits.load(Ordering::Relaxed)),
+            predicted_tps: f64::from_bits(self.predicted_tps_bits.load(Ordering::Relaxed)),
+            degraded_reason: self.load_degraded_reason(),
+        }
+    }
+}
+
+struct InFlightGuard(Arc<ClusterRouterBridge>);
+
+impl InFlightGuard {
+    #[inline]
+    fn enter(bridge: &Arc<ClusterRouterBridge>) -> Self {
+        bridge
+            .telemetry
+            .in_flight_requests
+            .fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(bridge))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0
+            .telemetry
+            .in_flight_requests
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct ActiveClusterRuntime {
     verify_backend: Arc<dyn VerifyBackend>,
@@ -213,15 +605,65 @@ struct ActiveClusterRuntime {
     detokenize_base_url: Option<String>,
     coordinator_cfg: NetcodeCoordinatorConfig,
     active_backbone_nodes: usize,
-    stop_token_cache: Mutex<HashMap<String, Vec<u32>>>,
+    stop_token_cache: Arc<Mutex<HashMap<String, Vec<u32>>>>,
+}
+
+/// Validates and constructs all Elastic Helper backends atomically BEFORE mutating live state.
+/// Deduplicates by trimmed `helper_id` (latest entry wins), rejecting empty IDs, port `0`,
+/// invalid IP strings, and untrusted non-LAN IPs.
+fn validate_and_build_helpers(
+    endpoints: &[ClusterHelperEndpoint],
+) -> Result<Vec<Arc<dyn DraftBackend>>, String> {
+    let mut dedup_order: Vec<String> = Vec::with_capacity(endpoints.len());
+    let mut by_id: HashMap<String, &ClusterHelperEndpoint> = HashMap::with_capacity(endpoints.len());
+    for h in endpoints {
+        let id = h.helper_id.trim();
+        if id.is_empty() {
+            return Err("elastic helper_id cannot be empty".to_string());
+        }
+        if h.port == 0 {
+            return Err(format!("elastic helper '{id}' port must be > 0"));
+        }
+        let id_owned = id.to_string();
+        if !by_id.contains_key(&id_owned) {
+            dedup_order.push(id_owned.clone());
+        }
+        by_id.insert(id_owned, h);
+    }
+
+    let mut helpers: Vec<Arc<dyn DraftBackend>> = Vec::with_capacity(dedup_order.len());
+    for id in dedup_order {
+        let h = by_id[&id];
+        let ip: IpAddr = h
+            .ip
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid helper IP '{}' for '{id}': {e}", h.ip))?;
+        let link_class = if matches!(h.link_class, LinkClass::Unknown) {
+            if ip.is_loopback() {
+                LinkClass::Loopback
+            } else {
+                LinkClass::Wifi
+            }
+        } else {
+            h.link_class
+        };
+        let backend = HttpDraftHelperBackend::new(id, ip, h.port, link_class, h.api_key.clone())
+            .map_err(|e| e.to_string())?;
+        helpers.push(Arc::new(backend));
+    }
+    Ok(helpers)
 }
 
 /// Live in-process cluster routing bridge attached to `jstack-router`'s `AppState`.
 pub struct ClusterRouterBridge {
     active: AtomicBool,
+    in_process_verify_ready: AtomicBool,
+    live_epoch: AtomicU64,
+    config_write_lock: Mutex<()>,
     runtime: RwLock<Option<Arc<ActiveClusterRuntime>>>,
     in_process_verify: RwLock<Option<(Arc<dyn VerifyBackend>, TokenDecoderFn)>>,
-    telemetry: Mutex<NetcodeTelemetry>,
+    telemetry: AtomicNetcodeTelemetry,
     session_seq: AtomicU64,
 }
 
@@ -229,9 +671,12 @@ impl ClusterRouterBridge {
     pub fn inactive() -> Arc<Self> {
         Arc::new(Self {
             active: AtomicBool::new(false),
+            in_process_verify_ready: AtomicBool::new(false),
+            live_epoch: AtomicU64::new(0),
+            config_write_lock: Mutex::new(()),
             runtime: RwLock::new(None),
             in_process_verify: RwLock::new(None),
-            telemetry: Mutex::new(NetcodeTelemetry::default()),
+            telemetry: AtomicNetcodeTelemetry::default(),
             session_seq: AtomicU64::new(1),
         })
     }
@@ -247,16 +692,22 @@ impl ClusterRouterBridge {
             .in_process_verify
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some((backend, token_decoder));
+        self.in_process_verify_ready.store(true, Ordering::Release);
     }
 
+    /// Wait-free atomic check indicating whether an in-process `OfloEngine` verify backend is attached.
+    #[inline]
     pub fn has_in_process_verify_backend(&self) -> bool {
-        self.in_process_verify
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.in_process_verify_ready.load(Ordering::Acquire)
     }
 
-    /// Zero-downtime live speculative mode flip using the attached `InProcessVerifyBackend`.
+    /// Hardened zero-downtime live speculative mode flip & Elastic Helper attach/detach using the
+    /// attached `InProcessVerifyBackend`:
+    /// - Enforces monotonic `cluster_epoch` fencing (rejecting stale out-of-order flips; `0` auto-bumps).
+    /// - Pre-validates all helper endpoints atomically before mutating live state (failed attach
+    ///   leaves the currently running cluster & helpers 100% untouched).
+    /// - Preserves cumulative telemetry and `stop_token_cache` across hot helper attach/detach while
+    ///   in-flight requests drain cleanly on their held `Arc<ActiveClusterRuntime>`.
     pub fn flip_speculative_mode_live(
         &self,
         active: bool,
@@ -265,18 +716,44 @@ impl ClusterRouterBridge {
         max_k: Option<usize>,
         cluster_epoch: u64,
     ) -> Result<(), String> {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let cur_epoch = self.live_epoch.load(Ordering::Acquire);
+        if cluster_epoch > 0 && cluster_epoch < cur_epoch {
+            return Err(format!(
+                "stale cluster_epoch {cluster_epoch} < active epoch {cur_epoch}"
+            ));
+        }
+        let effective_epoch = if cluster_epoch == 0 {
+            cur_epoch.saturating_add(1).max(1)
+        } else {
+            cluster_epoch
+        };
+
         if active && !self.has_in_process_verify_backend() {
             return Err("no InProcessVerifyBackend attached to ClusterRouterBridge".to_string());
         }
-        self.apply_runtime_config(ClusterRuntimeConfig {
-            active,
-            cluster_epoch: cluster_epoch.max(1),
-            use_in_process_verify_backend: true,
-            helpers,
-            initial_k,
-            max_k,
-            ..ClusterRuntimeConfig::default()
-        })
+
+        self.apply_runtime_config_locked(
+            ClusterRuntimeConfig {
+                active,
+                cluster_epoch: effective_epoch,
+                use_in_process_verify_backend: true,
+                helpers,
+                initial_k,
+                max_k,
+                ..ClusterRuntimeConfig::default()
+            },
+            true,
+        )?;
+        self.live_epoch.store(effective_epoch, Ordering::Release);
+        self.telemetry
+            .live_flips_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn from_runtime_config(cfg: &ClusterRuntimeConfig) -> Result<Arc<Self>, String> {
@@ -322,6 +799,7 @@ impl ClusterRouterBridge {
         };
 
         let detokenize_base_url = fallback_upstream_url.clone();
+        let epoch = coordinator_cfg.cluster_epoch;
         let rt = Arc::new(ActiveClusterRuntime {
             verify_backend,
             helpers,
@@ -333,14 +811,20 @@ impl ClusterRouterBridge {
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: active_backbone_nodes.max(1),
-            stop_token_cache: Mutex::new(HashMap::new()),
+            stop_token_cache: Arc::new(Mutex::new(HashMap::new())),
         });
+
+        let atomic_tel = AtomicNetcodeTelemetry::default();
+        atomic_tel.store_full(&init_tel);
 
         Arc::new(Self {
             active: AtomicBool::new(true),
+            in_process_verify_ready: AtomicBool::new(false),
+            live_epoch: AtomicU64::new(epoch),
+            config_write_lock: Mutex::new(()),
             runtime: RwLock::new(Some(rt)),
             in_process_verify: RwLock::new(None),
-            telemetry: Mutex::new(init_tel),
+            telemetry: atomic_tel,
             session_seq: AtomicU64::new(1),
         })
     }
@@ -352,13 +836,46 @@ impl ClusterRouterBridge {
     }
 
     pub fn apply_runtime_config(&self, cfg: ClusterRuntimeConfig) -> Result<(), String> {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = cfg.cluster_epoch;
+        self.apply_runtime_config_locked(cfg, false)?;
+        if epoch > 0 {
+            self.live_epoch.fetch_max(epoch, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn apply_runtime_config_locked(
+        &self,
+        cfg: ClusterRuntimeConfig,
+        preserve_cumulative_on_hot_swap: bool,
+    ) -> Result<(), String> {
         if !cfg.active {
+            // Flip `active` false FIRST so new requests immediately bypass to zero-hop local mode
+            // while any in-flight streams drain cleanly on their cloned `Arc<ActiveClusterRuntime>`.
             self.active.store(false, Ordering::Release);
             *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = None;
-            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            *tel = NetcodeTelemetry::default();
+            self.telemetry.reset_inactive();
             return Ok(());
         }
+
+        // 1. Validate ALL URLs and helper endpoints BEFORE mutating any live state.
+        let resolved_fallback = match cfg.fallback_upstream_url {
+            Some(ref s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(validate_fallback_upstream_url(trimmed)?)
+                }
+            }
+            None => cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")),
+        };
+
+        let helpers = validate_and_build_helpers(&cfg.helpers)?;
 
         let attached_in_process = self
             .in_process_verify
@@ -369,15 +886,13 @@ impl ClusterRouterBridge {
         let (verify_backend, token_decoder_override): (
             Arc<dyn VerifyBackend>,
             Option<TokenDecoderFn>,
-        ) = if let Some((in_proc, dec)) = attached_in_process
-            .filter(|_| {
-                cfg.use_in_process_verify_backend
-                    || cfg
-                        .verifyd_url
-                        .as_deref()
-                        .is_none_or(|u| u.trim().is_empty())
-            })
-        {
+        ) = if let Some((in_proc, dec)) = attached_in_process.filter(|_| {
+            cfg.use_in_process_verify_backend
+                || cfg
+                    .verifyd_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+        }) {
             (in_proc, Some(dec))
         } else if let Some(ref url) = cfg.verifyd_url {
             let trimmed = url.trim();
@@ -408,28 +923,6 @@ impl ClusterRouterBridge {
             )
         };
 
-        let mut helpers: Vec<Arc<dyn DraftBackend>> = Vec::new();
-        for h in &cfg.helpers {
-            let ip: IpAddr = h
-                .ip
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid helper IP '{}': {e}", h.ip))?;
-            let link_class = if matches!(h.link_class, LinkClass::Unknown) {
-                if ip.is_loopback() {
-                    LinkClass::Loopback
-                } else {
-                    LinkClass::Wifi
-                }
-            } else {
-                h.link_class
-            };
-            let backend =
-                HttpDraftHelperBackend::new(h.helper_id.clone(), ip, h.port, link_class, h.api_key.clone())
-                    .map_err(|e| e.to_string())?;
-            helpers.push(Arc::new(backend));
-        }
-
         let vocab_size = cfg.vocab_size.unwrap_or(32_000).max(64);
         let fallback_ngram: Arc<dyn DraftBackend> =
             Arc::new(LocalNgramDraftBackend::new(vocab_size, "cluster-runtime"));
@@ -439,11 +932,16 @@ impl ClusterRouterBridge {
             Arc::new(NoopEngramPrefetcher)
         };
 
+        let max_k = cfg.max_k.unwrap_or(10).clamp(1, 32);
+        let initial_k = cfg.initial_k.unwrap_or(5).clamp(1, max_k);
+        let manual_k_override = cfg.manual_k_override.map(|k| k.min(max_k));
+        let epoch = cfg.cluster_epoch.max(1);
+
         let coordinator_cfg = NetcodeCoordinatorConfig {
-            cluster_epoch: cfg.cluster_epoch.max(1),
-            initial_k: cfg.initial_k.unwrap_or(5),
-            max_k: cfg.max_k.unwrap_or(10),
-            manual_k_override: cfg.manual_k_override,
+            cluster_epoch: epoch,
+            initial_k,
+            max_k,
+            manual_k_override,
             predicted_tps: cfg.predicted_tps,
             ..NetcodeCoordinatorConfig::default()
         };
@@ -454,18 +952,6 @@ impl ClusterRouterBridge {
         let init_k = coordinator_cfg
             .manual_k_override
             .unwrap_or(coordinator_cfg.initial_k);
-
-        let resolved_fallback = match cfg.fallback_upstream_url {
-            Some(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(validate_fallback_upstream_url(trimmed)?)
-                }
-            }
-            None => cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")),
-        };
 
         let verifyd_base_url = cfg
             .verifyd_url
@@ -478,6 +964,16 @@ impl ClusterRouterBridge {
             .or_else(|| resolved_fallback.clone())
             .or_else(|| cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")));
 
+        // Reuse the warm stop-token cache when hot-swapping helpers on the same live backend.
+        let (was_active, reused_stop_cache) = {
+            let cur = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+            let prev_cache = cur
+                .as_ref()
+                .filter(|prev| prev.verify_backend.backend_name() == verify_name)
+                .map(|prev| Arc::clone(&prev.stop_token_cache));
+            (self.is_active(), prev_cache)
+        };
+
         let rt = Arc::new(ActiveClusterRuntime {
             verify_backend,
             helpers,
@@ -489,15 +985,25 @@ impl ClusterRouterBridge {
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: backbone_nodes,
-            stop_token_cache: Mutex::new(HashMap::new()),
+            stop_token_cache: reused_stop_cache
+                .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
         });
 
+        // 2. Atomic commit: swap runtime pointer, update lock-free telemetry, flip `active` true.
         *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt);
-        {
-            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            *tel = NetcodeTelemetry {
+        if preserve_cumulative_on_hot_swap && was_active {
+            self.telemetry.update_topology_preserving_cumulative(
+                epoch,
+                &verify_name,
+                backbone_nodes,
+                helper_count,
+                init_k,
+                cfg.predicted_tps,
+            );
+        } else {
+            self.telemetry.store_full(&NetcodeTelemetry {
                 active: true,
-                cluster_epoch: cfg.cluster_epoch.max(1),
+                cluster_epoch: epoch,
                 phase: SessionPhase::Idle,
                 verify_backend: verify_name,
                 active_backbone_nodes: backbone_nodes,
@@ -505,7 +1011,7 @@ impl ClusterRouterBridge {
                 current_k: init_k,
                 predicted_tps: cfg.predicted_tps,
                 ..NetcodeTelemetry::default()
-            };
+            });
         }
         self.active.store(true, Ordering::Release);
         Ok(())
@@ -537,23 +1043,23 @@ impl ClusterRouterBridge {
         }
         if let Some(tel_val) = val.get("telemetry") {
             if let Ok(parsed) = serde_json::from_value::<NetcodeTelemetry>(tel_val.clone()) {
-                let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = parsed;
+                self.telemetry.store_full(&parsed);
             }
         }
         Ok(true)
     }
 
+    /// Wait-free lock-free telemetry snapshot (zero mutexes acquired).
+    #[inline]
     pub fn telemetry_snapshot(&self) -> NetcodeTelemetry {
-        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        tel.active = self.is_active();
-        tel
+        self.telemetry.snapshot(self.is_active())
     }
 
     /// Emits unified telemetry JSON exposing BOTH the canonical `NetcodeTelemetry` fields AND
     /// the router/WPF status surface keys (`clusterActive`, `verifyMode`, `liveTokPerSec`,
     /// `predictedTokPerSec`, `acceptanceRate`, `prespecHitRate`, `dynamicK`, `rollbacksTotal`,
-    /// `helperFailoversTotal`, `engramPrefetchHits`, `degradedReason`).
+    /// `helperFailoversTotal`, `engramPrefetchHits`, `degradedReason`, plus lock-free live flip
+    /// and TTFT diagnostics).
     pub fn telemetry_json(&self) -> Value {
         let t = self.telemetry_snapshot();
         let verify_mode = if !t.active {
@@ -563,6 +1069,9 @@ impl ClusterRouterBridge {
         } else {
             t.verify_backend.clone()
         };
+        let live_flips = self.telemetry.live_flips_total.load(Ordering::Relaxed);
+        let in_flight = self.telemetry.in_flight_requests.load(Ordering::Relaxed);
+        let last_ttft_us = self.telemetry.last_ttft_us.load(Ordering::Relaxed);
         json!({
             // Required router status/health surface keys
             "clusterActive": t.active,
@@ -576,6 +1085,10 @@ impl ClusterRouterBridge {
             "helperFailoversTotal": t.helper_failovers,
             "engramPrefetchHits": t.engram_prefetches,
             "degradedReason": t.degraded_reason,
+            // Lock-free router bridge diagnostics
+            "liveFlipsTotal": live_flips,
+            "inFlightRequests": in_flight,
+            "lastTtftUs": last_ttft_us,
             // Canonical oflo-core NetcodeTelemetry fields (zero key collisions)
             "active": t.active,
             "clusterEpoch": t.cluster_epoch,
@@ -602,52 +1115,24 @@ impl ClusterRouterBridge {
     }
 
     fn record_telemetry_update(&self, next: NetcodeTelemetry, active_backbone_nodes: usize) {
-        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let cum_rollbacks = tel.rollbacks.saturating_add(next.rollbacks);
-        let cum_failovers = tel.helper_failovers.saturating_add(next.helper_failovers);
-        let cum_engram = tel.engram_prefetches.max(next.engram_prefetches);
-        let cum_committed = tel.committed_tokens.saturating_add(next.committed_tokens);
-        let cum_accepted = tel
-            .accepted_draft_tokens
-            .saturating_add(next.accepted_draft_tokens);
-        let cum_rejected = tel
-            .rejected_draft_tokens
-            .saturating_add(next.rejected_draft_tokens);
-        let cum_hits = tel.prespec_hits.saturating_add(next.prespec_hits);
-        let cum_misses = tel.prespec_misses.saturating_add(next.prespec_misses);
-        let hit_rate = if cum_hits + cum_misses > 0 {
-            cum_hits as f64 / (cum_hits + cum_misses) as f64
-        } else {
-            next.prespec_hit_rate
-        };
-        *tel = NetcodeTelemetry {
-            active: self.is_active(),
-            active_backbone_nodes,
-            rollbacks: cum_rollbacks,
-            helper_failovers: cum_failovers,
-            engram_prefetches: cum_engram,
-            committed_tokens: cum_committed,
-            accepted_draft_tokens: cum_accepted,
-            rejected_draft_tokens: cum_rejected,
-            prespec_hits: cum_hits,
-            prespec_misses: cum_misses,
-            prespec_hit_rate: hit_rate,
-            ..next
-        };
+        self.telemetry
+            .record_generation_delta(next, active_backbone_nodes);
     }
 
     fn record_backbone_degraded(&self, reason: String) {
-        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        tel.phase = SessionPhase::DegradedFallback;
-        tel.degraded_reason = Some(reason);
+        self.telemetry
+            .phase
+            .store(encode_phase(SessionPhase::DegradedFallback), Ordering::Relaxed);
+        self.telemetry.set_degraded_reason(Some(reason));
     }
 
     /// Executes an OpenAI or Ollama inference request through `NetcodeCoordinator` with:
-    /// - True progressive token streaming (SSE / NDJSON)
+    /// - True progressive token streaming (zero-DOM `BytesMut` slab SSE / NDJSON) with
+    ///   immediate Poll #1 first-token flush
     /// - Pre-first-token Backbone failure detection -> transparent 1-fail `fallback-local`
     ///   proxy OR structured 503 `cluster_backbone_degraded` (`backbone-lost`)
-    /// - SlotGuard held for exact stream lifetime
-    /// - Optional cache callback invoked on clean EOF
+    /// - `SlotGuard` & `InFlightGuard` held for exact stream lifetime
+    /// - Optional cache callback invoked on clean EOF (zero cache copying when uncached)
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_cluster_inference<G, FC>(
         self: &Arc<Self>,
@@ -675,6 +1160,7 @@ impl ClusterRouterBridge {
         let Some(rt) = rt_opt else {
             return backbone_degraded_response(kind, "cluster runtime not initialized");
         };
+        let in_flight_guard = InFlightGuard::enter(self);
 
         let prompt_text =
             format_prompt_for_request(http_client, rt.verifyd_base_url.as_deref(), body).await;
@@ -689,6 +1175,7 @@ impl ClusterRouterBridge {
             Err(err) => {
                 let msg = format!("backbone tokenize failed: {err}");
                 self.record_backbone_degraded(msg.clone());
+                drop(in_flight_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -712,7 +1199,7 @@ impl ClusterRouterBridge {
         let prompt_token_count = prompt_tokens.len() as u64;
 
         // Resolve OpenAI `stop` and Ollama `options.stop` strings into exact token stop sequences,
-        // using the per-runtime stop-token cache to eliminate repeat HTTP `/tokenize` RTTs.
+        // using the per-runtime stop-token cache (shared across live helper hot-swaps).
         for stop_str in extract_stop_strings(body) {
             let cached = rt
                 .stop_token_cache
@@ -751,8 +1238,9 @@ impl ClusterRouterBridge {
 
         let (first_tx, first_rx) = oneshot::channel::<Result<u32, NetcodeError>>();
         let (delta_tx, mut delta_rx) = mpsc::channel::<Vec<u32>>(64);
-        let (done_tx, done_rx) =
-            oneshot::channel::<Result<oflo_core::cluster::netcode::NetcodeGenerationResult, NetcodeError>>();
+        let (done_tx, done_rx) = oneshot::channel::<
+            Result<oflo_core::cluster::netcode::NetcodeGenerationResult, NetcodeError>,
+        >();
 
         let tapped_verify: Arc<dyn VerifyBackend> = Arc::new(StreamingVerifyTap::new(
             Arc::clone(&rt.verify_backend),
@@ -762,9 +1250,9 @@ impl ClusterRouterBridge {
         let helpers = rt.helpers.clone();
         let fallback_ngram = Arc::clone(&rt.fallback_ngram);
         let engram_hook = Arc::clone(&rt.engram_hook);
-        let prompt_clone = prompt_tokens.clone();
-        let sampler_clone = sampler_cfg.clone();
-        let session_clone = session_id.clone();
+        let prompt_clone = prompt_tokens;
+        let sampler_clone = sampler_cfg;
+        let session_clone = session_id;
 
         struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
         impl AbortOnDrop {
@@ -809,6 +1297,7 @@ impl ClusterRouterBridge {
                 gen_handle.abort();
                 let msg = format!("backbone prefill failed before first token: {err}");
                 self.record_backbone_degraded(msg.clone());
+                drop(in_flight_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -832,6 +1321,7 @@ impl ClusterRouterBridge {
                 };
                 gen_handle.abort();
                 self.record_backbone_degraded(err_detail.clone());
+                drop(in_flight_guard);
                 return self
                     .fail_open_before_first_token(
                         kind,
@@ -850,6 +1340,11 @@ impl ClusterRouterBridge {
             }
         };
 
+        let ttft_us = t0.elapsed().as_micros() as u64;
+        self.telemetry
+            .last_ttft_us
+            .store(ttft_us, Ordering::Relaxed);
+
         let decoder = Arc::clone(&rt.token_decoder);
         let detok_base = rt.detokenize_base_url.clone();
         let detok_client = http_client.clone();
@@ -860,8 +1355,9 @@ impl ClusterRouterBridge {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let wire_kind = kind.wire_kind();
 
-        // 3. Non-streaming path: wait for full lossless result and return JSON response.
+        // 3. Non-streaming path: wait for full lossless result and encode zero-DOM JSON response.
         if !want_stream {
             drop(delta_rx);
             let res = match done_rx.await {
@@ -873,16 +1369,19 @@ impl ClusterRouterBridge {
                     gen_handle.disarm();
                     self.record_backbone_degraded(e.to_string());
                     drop(slot_guard);
+                    drop(in_flight_guard);
                     return backbone_degraded_response(kind, &e.to_string());
                 }
                 Err(_) => {
                     gen_handle.disarm();
                     self.record_backbone_degraded("cluster coordinator dropped".into());
                     drop(slot_guard);
+                    drop(in_flight_guard);
                     return backbone_degraded_response(kind, "cluster coordinator dropped");
                 }
             };
             drop(slot_guard);
+            drop(in_flight_guard);
 
             let full_text = detokenize_tokens(
                 &detok_client,
@@ -894,10 +1393,11 @@ impl ClusterRouterBridge {
             let eval_count = res.generated_tokens.len() as u64;
             let finish_reason = if res.eog_hit { "stop" } else { "length" };
             let total_ns = t0.elapsed().as_nanos() as u64;
+            let total_ms = (total_ns as f64) / 1_000_000.0;
             bridge.record_telemetry_update(res.telemetry, backbone_nodes);
 
-            let out_val = format_non_stream_json(
-                kind,
+            let body_bytes = encode_non_stream_bytes(
+                wire_kind,
                 &completion_id,
                 created_unix,
                 &model_name,
@@ -905,9 +1405,10 @@ impl ClusterRouterBridge {
                 finish_reason,
                 prompt_token_count,
                 eval_count,
+                ttft_us as f64 / 1000.0,
+                total_ms,
                 total_ns,
             );
-            let body_bytes = Bytes::from(serde_json::to_vec(&out_val).unwrap_or_default());
             if let Some(cache_cb) = on_cache_complete {
                 cache_cb(
                     "application/json; charset=utf-8".to_string(),
@@ -920,53 +1421,49 @@ impl ClusterRouterBridge {
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header("X-Aide-Cache", "MISS")
                 .header("X-Oflo-Cluster-Active", "1")
+                .header("x-oflo-ttft-us", ttft_us.to_string())
                 .body(Body::from(body_bytes))
                 .unwrap();
         }
 
-        // 4. Streaming path: emit first_token immediately and stream each verified batch live!
-        let content_type = if kind.is_openai() {
-            "text/event-stream; charset=utf-8"
+        // 4. Streaming path: encode token 0 into our zero-copy slab NOW so Poll #1 flushes
+        // immediately without waiting for a spawned task schedule round-trip!
+        let content_type = wire_kind.stream_content_type();
+        let mut encoder = StreamFrameEncoder::new(wire_kind, &completion_id, created_unix, &model_name);
+        let want_cache = on_cache_complete.is_some();
+        let mut cache_buf: Vec<u8> = if want_cache {
+            Vec::with_capacity(4096)
         } else {
-            "application/x-ndjson; charset=utf-8"
+            Vec::new()
         };
+        let mut emitted_count: usize = 0;
+        let first_frame_opt: Option<Bytes> = if emitted_count < requested_max {
+            emitted_count += 1;
+            let piece = detokenize_tokens(
+                &detok_client,
+                detok_base.as_deref(),
+                &decoder,
+                &[first_token],
+            )
+            .await;
+            let frame = encoder.encode_chunk(&piece, true);
+            if want_cache && cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
+                cache_buf.extend_from_slice(&frame);
+            }
+            Some(frame)
+        } else {
+            None
+        };
+
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
         let ct_for_cache = content_type.to_string();
 
         tokio::spawn(async move {
             let _guard = slot_guard;
-            let mut cache_buf: Vec<u8> = Vec::new();
-            let mut emitted_count: usize = 0;
-
-            // Emit first token immediately
-            if emitted_count < requested_max {
-                emitted_count += 1;
-                let piece = detokenize_tokens(
-                    &detok_client,
-                    detok_base.as_deref(),
-                    &decoder,
-                    &[first_token],
-                )
-                .await;
-                let frame = format_stream_chunk(
-                    kind,
-                    &completion_id,
-                    created_unix,
-                    &model_name,
-                    &piece,
-                    true,
-                );
-                if cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
-                    cache_buf.extend_from_slice(frame.as_bytes());
-                }
-                if tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                    gen_handle.abort();
-                    return;
-                }
-            }
+            let _in_flight = in_flight_guard;
 
             // Stream each verified speculative delta batch live (coalescing queued batches
-            // into a single /detokenize HTTP call whenever the consumer lags behind)
+            // into a single detokenize call whenever the consumer lags behind).
             while let Some(mut batch) = delta_rx.recv().await {
                 while let Ok(more) = delta_rx.try_recv() {
                     batch.extend(more);
@@ -985,18 +1482,11 @@ impl ClusterRouterBridge {
                     slice,
                 )
                 .await;
-                let frame = format_stream_chunk(
-                    kind,
-                    &completion_id,
-                    created_unix,
-                    &model_name,
-                    &piece,
-                    false,
-                );
-                if cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
-                    cache_buf.extend_from_slice(frame.as_bytes());
+                let frame = encoder.encode_chunk(&piece, false);
+                if want_cache && cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
+                    cache_buf.extend_from_slice(&frame);
                 }
-                if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                if tx.send(Ok(frame)).await.is_err() {
                     gen_handle.abort();
                     return;
                 }
@@ -1022,33 +1512,40 @@ impl ClusterRouterBridge {
             };
 
             let total_ns = t0.elapsed().as_nanos() as u64;
-            let final_frame = format_stream_done(
-                kind,
-                &completion_id,
-                created_unix,
-                &model_name,
+            let total_ms = (total_ns as f64) / 1_000_000.0;
+            let final_frame = encoder.encode_done(
                 finish_reason,
                 prompt_token_count,
                 emitted_count as u64,
+                ttft_us as f64 / 1000.0,
+                total_ms,
                 total_ns,
             );
-            if clean_eof && cache_buf.len() + final_frame.len() <= 4 * 1024 * 1024 {
-                cache_buf.extend_from_slice(final_frame.as_bytes());
+            if clean_eof && want_cache && cache_buf.len() + final_frame.len() <= 4 * 1024 * 1024 {
+                cache_buf.extend_from_slice(&final_frame);
                 if let Some(cache_cb) = on_cache_complete {
                     cache_cb(ct_for_cache, Bytes::from(cache_buf));
                 }
             }
-            let _ = tx.send(Ok(Bytes::from(final_frame))).await;
+            let _ = tx.send(Ok(final_frame)).await;
         });
 
-        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let mut first_opt = first_frame_opt;
+        let stream = futures_util::stream::poll_fn(move |cx| {
+            if let Some(first) = first_opt.take() {
+                return std::task::Poll::Ready(Some(Ok(first)));
+            }
+            rx.poll_recv(cx)
+        });
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header("X-Aide-Cache", "MISS")
             .header("X-Oflo-Cluster-Active", "1")
+            .header("x-oflo-ttft-us", ttft_us.to_string())
             .body(Body::from_stream(stream))
             .unwrap()
     }
@@ -1090,11 +1587,12 @@ impl ClusterRouterBridge {
             }
         }
 
-        let forward_body = if kind.is_openai() {
+        let forward_body: Bytes = if kind.is_openai() {
             if raw_request_body.is_empty() {
-                serde_json::to_vec(body).unwrap_or_default()
+                Bytes::from(serde_json::to_vec(body).unwrap_or_default())
             } else {
-                raw_request_body.to_vec()
+                // Zero-copy O(1) refcount bump instead of copying the raw prompt buffer!
+                raw_request_body
             }
         } else {
             // Convert Ollama request into OpenAI chat payload for local llama-server fallback.
@@ -1111,7 +1609,7 @@ impl ClusterRouterBridge {
                 {
                     v.push(json!({ "role": "system", "content": sys }));
                 }
-                let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+                let prompt = extract_prompt_field(body);
                 v.push(json!({ "role": "user", "content": prompt }));
                 Value::Array(v)
             };
@@ -1151,7 +1649,7 @@ impl ClusterRouterBridge {
             if want_stream {
                 m.insert("stream_options".to_string(), json!({ "include_usage": true }));
             }
-            serde_json::to_vec(&Value::Object(m)).unwrap_or_default()
+            Bytes::from(serde_json::to_vec(&Value::Object(m)).unwrap_or_default())
         };
 
         let up_res = match req_builder
@@ -1214,11 +1712,10 @@ impl ClusterRouterBridge {
                 Ok(v) => v,
                 Err(_) => return backbone_degraded_response(kind, reason),
             };
-            // Pass through if upstream already emitted native Ollama JSON
-            let out_val = if up_val.get("done").is_some()
+            let body_bytes = if up_val.get("done").is_some()
                 && (up_val.get("message").is_some() || up_val.get("response").is_some())
             {
-                up_val
+                Bytes::from(serde_json::to_vec(&up_val).unwrap_or_default())
             } else {
                 let choice = up_val
                     .get("choices")
@@ -1246,8 +1743,9 @@ impl ClusterRouterBridge {
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let total_ns = t0.elapsed().as_nanos() as u64;
-                format_non_stream_json(
-                    kind,
+                let total_ms = (total_ns as f64) / 1_000_000.0;
+                encode_non_stream_bytes(
+                    kind.wire_kind(),
                     "ollama-fallback",
                     0,
                     &model_owned,
@@ -1255,6 +1753,8 @@ impl ClusterRouterBridge {
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
+                    0.0,
+                    total_ms,
                     total_ns,
                 )
             };
@@ -1266,7 +1766,7 @@ impl ClusterRouterBridge {
                     HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
                     HeaderValue::from_static("fallback-local"),
                 )
-                .body(Body::from(serde_json::to_vec(&out_val).unwrap_or_default()))
+                .body(Body::from(body_bytes))
                 .unwrap();
         }
 
@@ -1331,7 +1831,14 @@ async fn detokenize_tokens(
             }
         }
     }
-    tokens.iter().map(|&t| (fallback_decoder)(t)).collect()
+    if tokens.len() == 1 {
+        return (fallback_decoder)(tokens[0]);
+    }
+    let mut out = String::with_capacity(tokens.len() * 4);
+    for &t in tokens {
+        out.push_str(&(fallback_decoder)(t));
+    }
+    out
 }
 
 /// Transparent pass-through wrapper over any `VerifyBackend` that notifies the HTTP streaming
@@ -1396,7 +1903,12 @@ impl VerifyBackend for StreamingVerifyTap {
             let res = self.inner.spec_verify(req).await;
             if let Ok(ref verdict) = res {
                 if !verdict.committed_delta.is_empty() {
-                    let _ = self.delta_tx.send(verdict.committed_delta.clone()).await;
+                    let delta = verdict.committed_delta.clone();
+                    if let Err(mpsc::error::TrySendError::Full(unsent)) =
+                        self.delta_tx.try_send(delta)
+                    {
+                        let _ = self.delta_tx.send(unsent).await;
+                    }
                 }
             }
             res
@@ -1470,7 +1982,8 @@ async fn format_prompt_for_request(
         let mut wire_msgs = Vec::with_capacity(msgs.len());
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let mut content = String::new();
+            extract_message_content(m.get("content"), &mut content);
             wire_msgs.push(json!({ "role": role, "content": content }));
         }
         let url = format!("{base}/v1/format-chat");
@@ -1498,11 +2011,10 @@ async fn format_prompt_for_request(
         let mut out = String::new();
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
             out.push_str("<|im_start|>");
             out.push_str(role);
             out.push('\n');
-            out.push_str(content);
+            extract_message_content(m.get("content"), &mut out);
             out.push_str("<|im_end|>\n");
         }
         out.push_str("<|im_start|>assistant\n");
@@ -1516,18 +2028,17 @@ fn extract_prompt_text(body: &Value) -> String {
         let mut out = String::new();
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(role);
             out.push_str(": ");
-            out.push_str(content);
+            extract_message_content(m.get("content"), &mut out);
         }
         return out;
     }
     let sys = body.get("system").and_then(Value::as_str).unwrap_or("");
-    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let prompt = extract_prompt_field(body);
     if sys.is_empty() {
         prompt.to_string()
     } else {
@@ -1636,266 +2147,12 @@ fn parse_sampler_config(body: &Value) -> SamplerConfig {
     }
 }
 
-fn iso_now_utc() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-fn format_stream_chunk(
-    kind: ClusterEndpointKind,
-    completion_id: &str,
-    created: u64,
-    model: &str,
-    piece: &str,
-    is_first: bool,
-) -> String {
-    match kind {
-        ClusterEndpointKind::OpenAiChat => {
-            let mut delta = Map::new();
-            if is_first {
-                delta.insert("role".to_string(), json!("assistant"));
-            }
-            delta.insert("content".to_string(), json!(piece));
-            let evt = json!({
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": Value::Object(delta),
-                    "finish_reason": Value::Null
-                }]
-            });
-            format!("data: {}\n\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-        ClusterEndpointKind::OpenAiCompletions => {
-            let evt = json!({
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "text": piece,
-                    "finish_reason": Value::Null
-                }]
-            });
-            format!("data: {}\n\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-        ClusterEndpointKind::OllamaChat => {
-            let evt = json!({
-                "model": model,
-                "created_at": iso_now_utc(),
-                "message": {
-                    "role": "assistant",
-                    "content": piece
-                },
-                "done": false
-            });
-            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-        ClusterEndpointKind::OllamaGenerate => {
-            let evt = json!({
-                "model": model,
-                "created_at": iso_now_utc(),
-                "response": piece,
-                "done": false
-            });
-            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn format_stream_done(
-    kind: ClusterEndpointKind,
-    completion_id: &str,
-    created: u64,
-    model: &str,
-    finish_reason: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    total_ns: u64,
-) -> String {
-    match kind {
-        ClusterEndpointKind::OpenAiChat => {
-            let total_ms = (total_ns as f64) / 1_000_000.0;
-            let pred_tps = if total_ms > 0.0 {
-                (completion_tokens as f64) / (total_ms / 1000.0)
-            } else {
-                0.0
-            };
-            let final_evt = json!({
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason
-                }],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens
-                },
-                "timings": {
-                    "prompt_n": prompt_tokens,
-                    "predicted_n": completion_tokens,
-                    "predicted_ms": total_ms,
-                    "predicted_per_second": pred_tps
-                }
-            });
-            format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                serde_json::to_string(&final_evt).unwrap_or_default()
-            )
-        }
-        ClusterEndpointKind::OpenAiCompletions => {
-            let final_evt = json!({
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "text": "",
-                    "finish_reason": finish_reason
-                }],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens
-                }
-            });
-            format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                serde_json::to_string(&final_evt).unwrap_or_default()
-            )
-        }
-        ClusterEndpointKind::OllamaChat => {
-            let evt = json!({
-                "model": model,
-                "created_at": iso_now_utc(),
-                "message": { "role": "assistant", "content": "" },
-                "done": true,
-                "done_reason": finish_reason,
-                "total_duration": total_ns,
-                "load_duration": 0,
-                "prompt_eval_count": prompt_tokens,
-                "eval_count": completion_tokens,
-                "eval_duration": total_ns
-            });
-            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-        ClusterEndpointKind::OllamaGenerate => {
-            let evt = json!({
-                "model": model,
-                "created_at": iso_now_utc(),
-                "response": "",
-                "done": true,
-                "done_reason": finish_reason,
-                "total_duration": total_ns,
-                "load_duration": 0,
-                "prompt_eval_count": prompt_tokens,
-                "eval_count": completion_tokens,
-                "eval_duration": total_ns
-            });
-            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn format_non_stream_json(
-    kind: ClusterEndpointKind,
-    completion_id: &str,
-    created: u64,
-    model: &str,
-    full_text: &str,
-    finish_reason: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    total_ns: u64,
-) -> Value {
-    match kind {
-        ClusterEndpointKind::OpenAiChat => {
-            let total_ms = (total_ns as f64) / 1_000_000.0;
-            let pred_tps = if total_ms > 0.0 {
-                (completion_tokens as f64) / (total_ms / 1000.0)
-            } else {
-                0.0
-            };
-            json!({
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "message": { "role": "assistant", "content": full_text },
-                    "finish_reason": finish_reason
-                }],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens
-                },
-                "timings": {
-                    "prompt_n": prompt_tokens,
-                    "predicted_n": completion_tokens,
-                    "predicted_ms": total_ms,
-                    "predicted_per_second": pred_tps
-                }
-            })
-        }
-        ClusterEndpointKind::OpenAiCompletions => json!({
-            "id": completion_id,
-            "object": "text_completion",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "text": full_text,
-                "finish_reason": finish_reason
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens
-            }
-        }),
-        ClusterEndpointKind::OllamaChat => json!({
-            "model": model,
-            "created_at": iso_now_utc(),
-            "message": { "role": "assistant", "content": full_text },
-            "done": true,
-            "done_reason": finish_reason,
-            "total_duration": total_ns,
-            "load_duration": 0,
-            "prompt_eval_count": prompt_tokens,
-            "eval_count": completion_tokens,
-            "eval_duration": total_ns
-        }),
-        ClusterEndpointKind::OllamaGenerate => json!({
-            "model": model,
-            "created_at": iso_now_utc(),
-            "response": full_text,
-            "done": true,
-            "done_reason": finish_reason,
-            "total_duration": total_ns,
-            "load_duration": 0,
-            "prompt_eval_count": prompt_tokens,
-            "eval_count": completion_tokens,
-            "eval_duration": total_ns
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oflo_core::cluster::netcode::transport::{
+        SimRttProfile, SimRttVerifyBackend, SimTargetModel,
+    };
 
     #[test]
     fn loopback_and_fallback_url_validators_reject_ssrf_and_allow_safe_origins() {
@@ -1914,14 +2171,32 @@ mod tests {
         );
 
         // SSRF bypasses that raw `starts_with("http://127.0.0.1:")` previously allowed!
-        assert!(validate_loopback_http_url("http://127.0.0.1:11438@evil.com", "cluster-daemon").is_err());
-        assert!(validate_loopback_http_url("http://localhost:11438@169.254.169.254", "cluster-daemon").is_err());
-        assert!(validate_loopback_http_url("http://user:pass@127.0.0.1:11438", "cluster-daemon").is_err());
-        assert!(validate_loopback_http_url("http://localhost.evil.com:11438", "cluster-daemon").is_err());
+        assert!(
+            validate_loopback_http_url("http://127.0.0.1:11438@evil.com", "cluster-daemon")
+                .is_err()
+        );
+        assert!(validate_loopback_http_url(
+            "http://localhost:11438@169.254.169.254",
+            "cluster-daemon"
+        )
+        .is_err());
+        assert!(
+            validate_loopback_http_url("http://user:pass@127.0.0.1:11438", "cluster-daemon")
+                .is_err()
+        );
+        assert!(
+            validate_loopback_http_url("http://localhost.evil.com:11438", "cluster-daemon")
+                .is_err()
+        );
         assert!(validate_loopback_http_url("https://127.0.0.1:11438", "cluster-daemon").is_err());
-        assert!(validate_loopback_http_url("http://192.168.1.20:11438", "cluster-daemon").is_err());
+        assert!(
+            validate_loopback_http_url("http://192.168.1.20:11438", "cluster-daemon").is_err()
+        );
         assert!(validate_loopback_http_url("http://100.64.0.5:11438", "cluster-daemon").is_err());
-        assert!(validate_loopback_http_url("http://127.0.0.1:11438/smuggled?x=1", "cluster-daemon").is_err());
+        assert!(
+            validate_loopback_http_url("http://127.0.0.1:11438/smuggled?x=1", "cluster-daemon")
+                .is_err()
+        );
 
         // Fallback upstream validator allows loopback + RFC1918 LAN, rejects SSRF/Tailscale/public/metadata.
         assert_eq!(
@@ -1954,5 +2229,271 @@ mod tests {
             })
             .expect_err("metadata SSRF fallback URL must be rejected");
         assert!(err.contains("allowlist") || err.contains("fallbackUpstreamUrl"));
+    }
+
+    #[tokio::test]
+    async fn hardened_live_spec_flip_helper_attach_detach_epoch_fencing_and_lockfree_reads() {
+        let model = SimTargetModel::new(128, 0xF119_5003);
+        let verify: Arc<dyn VerifyBackend> = Arc::new(SimRttVerifyBackend::new(
+            model,
+            SimRttProfile::zero_latency(),
+        ));
+        let bridge = ClusterRouterBridge::inactive();
+        bridge.attach_in_process_verify_backend(verify, default_token_decoder());
+        assert!(bridge.has_in_process_verify_backend());
+
+        // 1. Live flip ON with 0 helpers (epoch 2)
+        bridge
+            .flip_speculative_mode_live(true, vec![], Some(4), Some(8), 2)
+            .expect("flip ON epoch 2");
+        assert!(bridge.is_active());
+        assert_eq!(bridge.telemetry_snapshot().active_helper_nodes, 0);
+        assert_eq!(bridge.telemetry_snapshot().current_k, 4);
+
+        // Simulate prior cumulative telemetry that MUST survive live helper attach/detach!
+        bridge.record_telemetry_update(
+            NetcodeTelemetry {
+                active: true,
+                cluster_epoch: 2,
+                phase: SessionPhase::Complete,
+                verify_backend: "sim-verifyd".to_string(),
+                active_backbone_nodes: 1,
+                active_helper_nodes: 0,
+                current_k: 4,
+                committed_tokens: 120,
+                accepted_draft_tokens: 80,
+                rejected_draft_tokens: 10,
+                rollbacks: 2,
+                helper_failovers: 1,
+                engram_prefetches: 16,
+                prespec_hits: 9,
+                prespec_misses: 1,
+                prespec_hit_rate: 0.9,
+                live_tps: 68.5,
+                predicted_tps: 72.0,
+                ..NetcodeTelemetry::default()
+            },
+            1,
+        );
+
+        // 2. Hot attach 2 LAN Elastic Helpers (with duplicate helper_id deduplicated!) at epoch 3
+        bridge
+            .flip_speculative_mode_live(
+                true,
+                vec![
+                    ClusterHelperEndpoint {
+                        helper_id: "lan-helper-a".to_string(),
+                        ip: "192.168.1.51".to_string(),
+                        port: 11440,
+                        link_class: LinkClass::WiredEthernet,
+                        api_key: String::new(),
+                    },
+                    ClusterHelperEndpoint {
+                        helper_id: "lan-helper-a".to_string(),
+                        ip: "192.168.1.52".to_string(),
+                        port: 11440,
+                        link_class: LinkClass::WiredEthernet,
+                        api_key: String::new(),
+                    },
+                    ClusterHelperEndpoint {
+                        helper_id: "loopback-helper-b".to_string(),
+                        ip: "127.0.0.1".to_string(),
+                        port: 11441,
+                        link_class: LinkClass::Loopback,
+                        api_key: String::new(),
+                    },
+                ],
+                Some(12), // deliberately > max_k -> clamped to max_k=6
+                Some(6),
+                3,
+            )
+            .expect("hot attach 2 deduped helpers epoch 3");
+        let snap3 = bridge.telemetry_snapshot();
+        assert_eq!(snap3.active_helper_nodes, 2);
+        assert_eq!(snap3.current_k, 6, "initial_k must clamp to max_k");
+        assert_eq!(snap3.committed_tokens, 120, "cumulative counters must survive hot attach");
+        assert_eq!(snap3.accepted_draft_tokens, 80);
+        assert_eq!(snap3.rollbacks, 2);
+        assert_eq!(snap3.engram_prefetches, 16);
+
+        // 3. Atomic failure isolation: invalid helper (untrusted public IP / port 0 / stale epoch)
+        // MUST fail cleanly WITHOUT disturbing active epoch 3 or its 2 live helpers!
+        let bad_ip = bridge.flip_speculative_mode_live(
+            true,
+            vec![ClusterHelperEndpoint {
+                helper_id: "evil-helper".to_string(),
+                ip: "8.8.8.8".to_string(),
+                port: 11440,
+                link_class: LinkClass::Wifi,
+                api_key: String::new(),
+            }],
+            Some(4),
+            Some(8),
+            4,
+        );
+        assert!(bad_ip.is_err());
+
+        let bad_port = bridge.flip_speculative_mode_live(
+            true,
+            vec![ClusterHelperEndpoint {
+                helper_id: "zero-port".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: 0,
+                link_class: LinkClass::Loopback,
+                api_key: String::new(),
+            }],
+            Some(4),
+            Some(8),
+            4,
+        );
+        assert!(bad_port.is_err());
+
+        let stale_epoch = bridge.flip_speculative_mode_live(true, vec![], Some(2), Some(4), 2);
+        assert!(
+            stale_epoch.is_err(),
+            "stale cluster_epoch < active epoch must be rejected"
+        );
+
+        // Verify live runtime stayed completely untouched after all 3 rejected mutations!
+        assert!(bridge.is_active());
+        assert_eq!(bridge.telemetry_snapshot().cluster_epoch, 3);
+        assert_eq!(bridge.telemetry_snapshot().active_helper_nodes, 2);
+
+        // 4. Hot detach 1 helper (auto-bumped epoch 0 -> 4) while concurrent lock-free readers poll
+        let reader_bridge = Arc::clone(&bridge);
+        let reader_task = tokio::spawn(async move {
+            let t0 = Instant::now();
+            for _ in 0..2000 {
+                let s = reader_bridge.telemetry_snapshot();
+                assert!(s.cluster_epoch <= 10);
+            }
+            t0.elapsed().as_secs_f64() * 1_000_000.0 / 2000.0
+        });
+
+        bridge
+            .flip_speculative_mode_live(
+                true,
+                vec![ClusterHelperEndpoint {
+                    helper_id: "loopback-helper-b".to_string(),
+                    ip: "127.0.0.1".to_string(),
+                    port: 11441,
+                    link_class: LinkClass::Loopback,
+                    api_key: String::new(),
+                }],
+                Some(3),
+                Some(6),
+                0,
+            )
+            .expect("hot detach to 1 helper with auto-epoch");
+        let snap4 = bridge.telemetry_snapshot();
+        assert_eq!(snap4.cluster_epoch, 4);
+        assert_eq!(snap4.active_helper_nodes, 1);
+        assert_eq!(snap4.committed_tokens, 120);
+
+        let avg_read_us = reader_task.await.expect("reader task");
+        eprintln!("[W5-S03 bench] lockfree_telemetry_snapshot={avg_read_us:.3} us/read");
+        assert!(
+            avg_read_us < 20.0,
+            "lock-free atomic telemetry_snapshot() must be sub-20us, measured {avg_read_us:.3} us"
+        );
+
+        // 5. Hot flip OFF (epoch 5) and live re-enable (epoch 6) without reloading verify backend
+        bridge
+            .flip_speculative_mode_live(false, vec![], None, None, 5)
+            .expect("flip OFF epoch 5");
+        assert!(!bridge.is_active());
+        assert!(bridge.has_in_process_verify_backend());
+        assert_eq!(bridge.telemetry_json()["verifyMode"], "inactive");
+
+        bridge
+            .flip_speculative_mode_live(true, vec![], Some(4), Some(8), 6)
+            .expect("re-enable epoch 6 zero-reload");
+        assert!(bridge.is_active());
+        assert_eq!(bridge.telemetry_snapshot().cluster_epoch, 6);
+        assert!(bridge.telemetry_json()["liveFlipsTotal"].as_u64().unwrap_or(0) >= 5);
+    }
+
+    #[tokio::test]
+    async fn zero_downtime_live_flip_during_active_cluster_stream_completes_losslessly() {
+        let model = SimTargetModel::new(128, 0xCAFE_5003);
+        let verify: Arc<dyn VerifyBackend> = Arc::new(SimRttVerifyBackend::new(
+            model.clone(),
+            SimRttProfile {
+                rtt_ms: 0.0,
+                jitter_ms: 0.0,
+                compute_base_ms: 3.0,
+                compute_per_tok_ms: 0.2,
+            },
+        ));
+        let bridge = ClusterRouterBridge::inactive();
+        bridge.attach_in_process_verify_backend(Arc::clone(&verify), default_token_decoder());
+        bridge
+            .flip_speculative_mode_live(true, vec![], Some(3), Some(6), 1)
+            .expect("initial activate");
+
+        let prompt = "user: stream across live helper flip";
+        let prompt_toks = verify.tokenize(prompt).await.unwrap();
+        let (ref_toks, _) = model.generate_reference_greedy(&prompt_toks, 12, &SamplerConfig::greedy());
+        let expected: String = ref_toks.iter().map(|t| format!(" t{t}")).collect();
+
+        let body = json!({
+            "model": "qwen4-35b-a3b:iq4xs",
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": "stream across live helper flip" }]
+            }],
+            "temperature": 0.0,
+            "max_tokens": 12,
+            "stream": true
+        });
+        let client = reqwest::Client::new();
+        let resp = bridge
+            .handle_cluster_inference(
+                ClusterEndpointKind::OpenAiChat,
+                &body,
+                Bytes::new(),
+                &HeaderMap::new(),
+                "qwen4-35b-a3b:iq4xs".to_string(),
+                true,
+                256,
+                0,
+                (),
+                &client,
+                None::<fn(String, Bytes)>,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Flip speculative mode OFF mid-stream! In-flight stream MUST drain cleanly and losslessly!
+        bridge
+            .flip_speculative_mode_live(false, vec![], None, None, 2)
+            .expect("mid-stream flip OFF");
+        assert!(!bridge.is_active());
+
+        let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse = String::from_utf8_lossy(&raw);
+        let mut out = String::new();
+        let mut saw_done = false;
+        for line in sse.lines() {
+            if let Some(p) = line.strip_prefix("data: ") {
+                if p == "[DONE]" {
+                    saw_done = true;
+                } else {
+                    let v: Value = serde_json::from_str(p).expect("valid SSE json");
+                    if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                        out.push_str(c);
+                    }
+                }
+            }
+        }
+        assert!(saw_done);
+        assert_eq!(out, expected);
+        assert_eq!(
+            bridge.telemetry.in_flight_requests.load(Ordering::Acquire),
+            0,
+            "in_flight_requests must return to 0 after draining stream"
+        );
     }
 }

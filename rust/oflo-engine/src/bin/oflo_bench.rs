@@ -1,5 +1,5 @@
-//! Reproducible parity, hybrid-determinism, loopback 2-stage RPC, and RTX 5080 throughput
-//! benchmark harness (`oflo-bench`).
+//! Reproducible parity, hybrid-determinism, loopback 2-stage RPC, HTTP SSE TTFT, and
+//! RTX 5080 throughput benchmark harness (`oflo-bench`).
 //!
 //! Modes:
 //! - `--mode parity`: 8 deterministic prompts (`temp=0`, `seed=42`) vs pinned baseline JSON
@@ -8,22 +8,31 @@
 //!   splits asserting `<= 1e-4` logit delta and `0` token divergence.
 //! - `--mode rpc-parity`: Splits model across local Stage 0 + loopback `oflo-rpc` (`OFRP`)
 //!   Stage 1 asserting `0` token divergence vs single-process execution.
-//! - `--mode suite`: Throughput & latency suite (`pp512`, `pp2048`, `pp8192`, `tg256`,
-//!   cold/warm TTFT, WDDM spill check) emitting reproducible JSON metrics.
+//! - `--mode rpc-bench`: Measures loopback 2-stage `oflo-rpc` (`OFRP`) TCP activation hop
+//!   latency (`Fp16` & `F32`), 2-stage throughput, and exact greedy parity.
+//! - `--mode http-ttft`: Measures live HTTP `/v1/chat/completions` streaming SSE cold & warm
+//!   TTFT, streaming decode tok/s, `/health`, and dual `/metrics` counters via `oflo-engine`.
+//! - `--mode suite`: Full end-to-end suite (`load_ms`, `pp512`, `pp2048`, `warm_pp2048`,
+//!   `tg128`, `tg256`, loopback 2-stage `oflo-rpc`, live HTTP `/v1/chat/completions` TTFT,
+//!   WDDM zero-spill check, and side-by-side speedups vs `baseline_b13642*.json`).
 
+use futures_util::StreamExt;
 use oflo_engine::{
-    compare_logits_parity, compile_execution_plan, discover_and_parse_gguf, greedy_argmax,
-    summarize_plan, EngineStageRpcExecutor, EngineVerifyTarget, HardwareBudgetSpec,
-    LayerComputeBackend, OfloEngine, ReferenceCpuBackend, RemoteStagePeer, SamplerConfig,
-    StartupProgress,
+    build_http_router, compare_logits_parity, compile_execution_plan, discover_and_parse_gguf,
+    greedy_argmax, summarize_plan, EngineStageRpcExecutor, EngineVerifyTarget, HardwareBudgetSpec,
+    HttpServerState, LayerComputeBackend, LoadPhase, OfloEngine, ReferenceCpuBackend,
+    RemoteStagePeer, SamplerConfig, StartupProgress,
 };
-use oflo_rpc::{spawn_rpc_server, RpcServerConfig, WireDtype};
+use oflo_rpc::{flags, spawn_rpc_server, OfloRpcClient, RpcServerConfig, WireDtype};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 /// Canonical 8 deterministic verification prompts (`temp=0`, `seed=42`).
 const PARITY_PROMPTS: [&str; 8] = [
@@ -42,6 +51,8 @@ enum BenchMode {
     Parity,
     HybridDet,
     RpcParity,
+    RpcBench,
+    HttpTtft,
     Suite,
     CaptureBaseline,
 }
@@ -52,8 +63,11 @@ struct BenchCliArgs {
     model: Option<PathBuf>,
     extra_shards: Vec<PathBuf>,
     baseline_json: Option<PathBuf>,
+    idle_baseline_json: Option<PathBuf>,
     baseline_url: Option<String>,
+    server_url: Option<String>,
     out_json: Option<PathBuf>,
+    report_md: Option<PathBuf>,
     max_tokens: usize,
     warmup: usize,
     iters: usize,
@@ -61,6 +75,8 @@ struct BenchCliArgs {
     ubatch: usize,
     prefill_lens: Vec<usize>,
     skip_tg256: bool,
+    skip_rpc_bench: bool,
+    skip_http_ttft: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +161,72 @@ struct SuiteMeasurement {
     median_tok_s: f64,
 }
 
+/// Loopback 2-stage `oflo-rpc` (`OFRP`) throughput, hop latency, and exact parity summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RpcLoopbackReport {
+    mode: String,
+    model_name: String,
+    split_layer: usize,
+    total_backbone_layers: usize,
+    stream_width: usize,
+    wire_dtype: String,
+    fp16_hop_median_ms: f64,
+    fp16_hop_p95_ms: f64,
+    two_stage_hop_median_ms: f64,
+    two_stage_hop_p95_ms: f64,
+    two_stage_decode_tps: f64,
+    greedy_divergences: usize,
+    max_l_inf: f32,
+    min_cosine: f64,
+    passed: bool,
+}
+
+/// Live HTTP `/v1/chat/completions` streaming SSE cold/warm TTFT + health/metrics verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HttpTtftReport {
+    mode: String,
+    endpoint: String,
+    model_name: String,
+    health_ok: bool,
+    metrics_dual_counters_ok: bool,
+    cold_ttft_ms: f64,
+    warm_ttft_ms: f64,
+    warm_total_wall_ms: f64,
+    stream_tps: f64,
+    tokens_received: usize,
+    passed: bool,
+}
+
+/// Parsed baseline reference metrics from `baseline_b13642.json` or `baseline_b13642_idle.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BaselineReferenceEntry {
+    source_file: String,
+    engine_key: String,
+    load_time_ms: f64,
+    peak_proc_shared_vram_mib: f64,
+    pp512_tps: f64,
+    pp2048_tps: f64,
+    cold_ttft_2048_ms: f64,
+    warm_pp2048_ttft_ms: f64,
+    tg128_tps: f64,
+    tg256_tps: f64,
+}
+
+/// Side-by-side speedup ratio row comparing live `oflo-engine` suite results vs a pinned baseline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BaselineSpeedupRow {
+    baseline_source: String,
+    baseline_engine: String,
+    load_speedup_x: f64,
+    pp512_speedup_x: f64,
+    pp2048_speedup_x: f64,
+    cold_ttft_speedup_x: f64,
+    warm_ttft_speedup_x: f64,
+    tg128_speedup_x: f64,
+    tg256_speedup_x: f64,
+    baseline: BaselineReferenceEntry,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SuiteReport {
     mode: String,
@@ -153,6 +235,8 @@ struct SuiteReport {
     plan_summary: String,
     warmup_runs: usize,
     timed_runs: usize,
+    /// Real wall-clock model startup / warm load latency (`OfloEngine::load_from_gguf`, ms).
+    load_ms: f64,
     wddm_nonlocal_spill_bytes: u64,
     /// Exact field names checked by `scripts/swarm-bench-gate.ps1`.
     wddm_nonlocal_delta_mib: f64,
@@ -168,6 +252,12 @@ struct SuiteReport {
     tg128_tps_median: f64,
     tg256_tps_median: f64,
     measurements: Vec<SuiteMeasurement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpc_loopback: Option<RpcLoopbackReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_ttft: Option<HttpTtftReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    baseline_comparisons: Vec<BaselineSpeedupRow>,
 }
 
 fn parse_args<I, S>(iter: I) -> Result<BenchCliArgs, String>
@@ -180,8 +270,11 @@ where
     let mut model: Option<PathBuf> = None;
     let mut extra_shards: Vec<PathBuf> = Vec::new();
     let mut baseline_json = None;
+    let mut idle_baseline_json = None;
     let mut baseline_url = None;
+    let mut server_url = None;
     let mut out_json = None;
+    let mut report_md = None;
     let mut max_tokens = 128usize;
     let mut warmup = 1usize;
     let mut iters = 3usize;
@@ -189,16 +282,20 @@ where
     let mut ubatch = 512usize;
     let mut prefill_lens = vec![512usize, 2048usize];
     let mut skip_tg256 = false;
+    let mut skip_rpc_bench = false;
+    let mut skip_http_ttft = false;
 
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
             "-h" | "--help" => {
                 return Err(
-                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|suite|capture-baseline> \
-                     -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--baseline-url <HTTP_URL>] \
-                     [--json-out|--out <JSON>] [--max-tokens <N>] [--prompts <N>] \
-                     [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>]"
+                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline> \
+                     -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
+                     [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--json-out|--out <JSON>] \
+                     [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
+                     [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>] \
+                     [--no-tg256|--skip-tg256] [--skip-rpc-bench] [--skip-http-ttft]"
                         .to_string(),
                 );
             }
@@ -208,6 +305,8 @@ where
                     "parity" => BenchMode::Parity,
                     "hybrid-det" => BenchMode::HybridDet,
                     "rpc-parity" => BenchMode::RpcParity,
+                    "rpc-bench" => BenchMode::RpcBench,
+                    "http-ttft" => BenchMode::HttpTtft,
                     "suite" => BenchMode::Suite,
                     "capture-baseline" => BenchMode::CaptureBaseline,
                     other => return Err(format!("unknown --mode '{other}'")),
@@ -231,14 +330,29 @@ where
                 baseline_json = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--idle-baseline" => {
+                let v = raw.get(i + 1).ok_or("missing value for --idle-baseline")?;
+                idle_baseline_json = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--baseline-url" => {
                 let v = raw.get(i + 1).ok_or("missing value for --baseline-url")?;
                 baseline_url = Some(v.clone());
                 i += 2;
             }
+            "--server-url" => {
+                let v = raw.get(i + 1).ok_or("missing value for --server-url")?;
+                server_url = Some(v.clone());
+                i += 2;
+            }
             "--out" | "--json-out" => {
                 let v = raw.get(i + 1).ok_or("missing value for --out/--json-out")?;
                 out_json = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--report-md" => {
+                let v = raw.get(i + 1).ok_or("missing value for --report-md")?;
+                report_md = Some(PathBuf::from(v));
                 i += 2;
             }
             "--prefill-lens" => {
@@ -285,15 +399,25 @@ where
                 ubatch = v.parse().map_err(|e| format!("invalid --ubatch: {e}"))?;
                 i += 2;
             }
-            "--no-tg256" => {
+            "--no-tg256" | "--skip-tg256" => {
                 skip_tg256 = true;
+                i += 1;
+            }
+            "--skip-rpc-bench" => {
+                skip_rpc_bench = true;
+                i += 1;
+            }
+            "--skip-http-ttft" => {
+                skip_http_ttft = true;
                 i += 1;
             }
             other => return Err(format!("unrecognized argument '{other}'")),
         }
     }
 
-    if mode != BenchMode::CaptureBaseline && model.is_none() {
+    let needs_model = !matches!(mode, BenchMode::CaptureBaseline)
+        && !(mode == BenchMode::HttpTtft && server_url.is_some());
+    if needs_model && model.is_none() {
         return Err("missing required -m/--model <GGUF_OR_DIR>".to_string());
     }
     Ok(BenchCliArgs {
@@ -301,8 +425,11 @@ where
         model,
         extra_shards,
         baseline_json,
+        idle_baseline_json,
         baseline_url,
+        server_url,
         out_json,
+        report_md,
         max_tokens,
         warmup,
         iters,
@@ -310,6 +437,8 @@ where
         ubatch,
         prefill_lens,
         skip_tg256,
+        skip_rpc_bench,
+        skip_http_ttft,
     })
 }
 
@@ -898,6 +1027,586 @@ async fn run_rpc_parity(args: &BenchCliArgs) -> Result<bool, String> {
     Ok(passed)
 }
 
+/// Parses baseline throughput/TTFT/load reference entries from `benchmarks/baseline_b13642.json`
+/// or `benchmarks/baseline_b13642_idle.json`.
+fn load_baseline_reference_entries(path: &Path) -> Result<Vec<BaselineReferenceEntry>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read baseline {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse baseline JSON {}: {e}", path.display()))?;
+    let source_file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let Some(engines) = val.get("engines").and_then(|e| e.as_object()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (eng_key, eng_val) in engines {
+        let obj = if let Some(arr) = eng_val.as_array() {
+            arr.iter()
+                .rev()
+                .find(|el| el.is_object() && el.get("metrics").is_some())
+        } else if eng_val.is_object() {
+            Some(eng_val)
+        } else {
+            None
+        };
+        let Some(dict) = obj else {
+            continue;
+        };
+        let Some(metrics) = dict.get("metrics") else {
+            continue;
+        };
+        let f64_at = |v: &serde_json::Value, a: &str, b: &str| -> f64 {
+            v.get(a)
+                .and_then(|x| x.get(b))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0)
+        };
+        out.push(BaselineReferenceEntry {
+            source_file: source_file.clone(),
+            engine_key: eng_key.clone(),
+            load_time_ms: dict
+                .get("load_time_ms")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            peak_proc_shared_vram_mib: dict
+                .get("peak_proc_shared_vram_mib")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            pp512_tps: f64_at(metrics, "pp512", "median_tps"),
+            pp2048_tps: f64_at(metrics, "pp2048", "median_tps"),
+            cold_ttft_2048_ms: f64_at(metrics, "pp2048", "cold_ttft_ms_med"),
+            warm_pp2048_ttft_ms: f64_at(metrics, "warm_pp2048", "warm_ttft_ms_med"),
+            tg128_tps: f64_at(metrics, "tg128", "median_tps"),
+            tg256_tps: f64_at(metrics, "tg256", "median_tps"),
+        });
+    }
+    Ok(out)
+}
+
+#[inline]
+fn ratio_higher_is_better(cur: f64, base: f64) -> f64 {
+    if cur > 0.0 && base > 0.0 {
+        cur / base
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn ratio_lower_is_better(cur: f64, base: f64) -> f64 {
+    if cur > 0.0 && base > 0.0 {
+        base / cur
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_baseline_comparisons(
+    baseline_paths: &[PathBuf],
+    load_ms: f64,
+    pp512_tps: f64,
+    pp2048_tps: f64,
+    cold_ttft_ms: f64,
+    warm_ttft_ms: f64,
+    tg128_tps: f64,
+    tg256_tps: f64,
+) -> Vec<BaselineSpeedupRow> {
+    let mut rows = Vec::new();
+    for path in baseline_paths {
+        if !path.exists() {
+            continue;
+        }
+        if let Ok(entries) = load_baseline_reference_entries(path) {
+            for b in entries {
+                rows.push(BaselineSpeedupRow {
+                    baseline_source: b.source_file.clone(),
+                    baseline_engine: b.engine_key.clone(),
+                    load_speedup_x: ratio_lower_is_better(load_ms, b.load_time_ms),
+                    pp512_speedup_x: ratio_higher_is_better(pp512_tps, b.pp512_tps),
+                    pp2048_speedup_x: ratio_higher_is_better(pp2048_tps, b.pp2048_tps),
+                    cold_ttft_speedup_x: ratio_lower_is_better(cold_ttft_ms, b.cold_ttft_2048_ms),
+                    warm_ttft_speedup_x: ratio_lower_is_better(
+                        warm_ttft_ms,
+                        b.warm_pp2048_ttft_ms,
+                    ),
+                    tg128_speedup_x: ratio_higher_is_better(tg128_tps, b.tg128_tps),
+                    tg256_speedup_x: ratio_higher_is_better(tg256_tps, b.tg256_tps),
+                    baseline: b,
+                });
+            }
+        }
+    }
+    rows
+}
+
+fn render_speedup_markdown_table(report: &SuiteReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "| Baseline | Engine | Load | pp512 | pp2048 | Cold 2K TTFT | Warm 2K TTFT | tg128 | tg256 |"
+    );
+    let _ = writeln!(
+        out,
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|"
+    );
+    let _ = writeln!(
+        out,
+        "| **oflo-engine v8** | **current** | **{:.1} ms** | **{:.2} t/s** | **{:.2} t/s** | **{:.1} ms** | **{:.2} ms** | **{:.2} t/s** | **{:.2} t/s** |",
+        report.load_ms,
+        report.pp512_tps_median,
+        report.pp2048_tps_median,
+        report.cold_ttft_ms,
+        report.warm_pp2048_ttft_ms,
+        report.tg128_tps_median,
+        report.tg256_tps_median,
+    );
+    for r in &report.baseline_comparisons {
+        let fmt_x = |x: f64| {
+            if x > 0.0 {
+                format!("{x:.2}x")
+            } else {
+                "n/a".to_string()
+            }
+        };
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {:.1} ms ({}) | {:.2} ({}) | {:.2} ({}) | {:.1} ms ({}) | {:.1} ms ({}) | {:.2} ({}) | {:.2} ({}) |",
+            r.baseline_source,
+            r.baseline_engine,
+            r.baseline.load_time_ms,
+            fmt_x(r.load_speedup_x),
+            r.baseline.pp512_tps,
+            fmt_x(r.pp512_speedup_x),
+            r.baseline.pp2048_tps,
+            fmt_x(r.pp2048_speedup_x),
+            r.baseline.cold_ttft_2048_ms,
+            fmt_x(r.cold_ttft_speedup_x),
+            r.baseline.warm_pp2048_ttft_ms,
+            fmt_x(r.warm_ttft_speedup_x),
+            r.baseline.tg128_tps,
+            fmt_x(r.tg128_speedup_x),
+            r.baseline.tg256_tps,
+            fmt_x(r.tg256_speedup_x),
+        );
+    }
+    out
+}
+
+/// Runs a loopback 2-stage `oflo-rpc` (`OFRP`) benchmark + exact parity check using the model's
+/// real architecture & `stream_width` (`8192` on `Qwen4-35B-A3B`) with ZERO extra GPU VRAM!
+async fn run_rpc_loopback_bench_for_hyper(
+    hyper: &oflo_engine::arch::ModelHyperParams,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    ubatch: usize,
+    warmup: usize,
+    iters: usize,
+) -> Result<RpcLoopbackReport, String> {
+    let budget = HardwareBudgetSpec {
+        prefill_ubatch_tokens: ubatch,
+        ..HardwareBudgetSpec::default()
+    };
+    let total_backbone = hyper.backbone_blocks;
+    let split_layer = (total_backbone / 2).max(1).min(total_backbone);
+    let stream_width = hyper.stream_width();
+    let prompt_toks: Vec<u32> = vec![1, 17, 99, 203];
+
+    // 1. Single-process reference logits for exact parity verification.
+    let single_plan = compile_execution_plan(hyper.clone(), &budget, &[]);
+    let single_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&single_plan));
+    let single_engine = OfloEngine::with_backend(
+        single_plan,
+        single_backend,
+        Vec::new(),
+        bos_token_id,
+        eos_token_id,
+        Arc::new(StartupProgress::new()),
+    );
+    let single_logits = single_engine.forward_tokens_local(1, 0, &prompt_toks)?;
+
+    // 2. Spawn real loopback `oflo-rpc` (`OFRP`) TCP server owning Stage 1 (`split_layer..N`).
+    let remote_plan = compile_execution_plan(hyper.clone(), &budget, &[]);
+    let remote_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&remote_plan));
+    let remote_engine = Arc::new(OfloEngine::with_backend(
+        remote_plan,
+        remote_backend,
+        Vec::new(),
+        bos_token_id,
+        eos_token_id,
+        Arc::new(StartupProgress::new()),
+    ));
+    let exec = Arc::new(EngineStageRpcExecutor::new(
+        remote_engine,
+        1,
+        split_layer,
+        total_backbone,
+    ));
+    let srv = spawn_rpc_server(
+        RpcServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            min_cluster_epoch: 1,
+            ratchet_epoch: true,
+            device_label: "LOOPBACK-OFRP-V8".to_string(),
+            threads: 8,
+            cache_dir: None,
+        },
+        exec,
+    )
+    .await
+    .map_err(|e| format!("spawn loopback rpc: {e}"))?;
+
+    let peer = RemoteStagePeer {
+        stage_id: 1,
+        endpoint: srv.local_addr,
+        layer_range: split_layer..total_backbone,
+        wire_dtype: WireDtype::F32,
+        cluster_epoch: 1,
+    };
+    let split_plan = compile_execution_plan(hyper.clone(), &budget, &[peer]);
+    let split_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&split_plan));
+    let split_engine = OfloEngine::with_backend(
+        split_plan,
+        split_backend,
+        Vec::new(),
+        bos_token_id,
+        eos_token_id,
+        Arc::new(StartupProgress::new()),
+    );
+
+    // Exact F32 parity pass across 2-stage loopback OFRP.
+    let split_logits = split_engine
+        .forward_tokens_distributed(1, 0, &prompt_toks)
+        .await?;
+    let vocab = hyper.vocab_size;
+    let last_off = (prompt_toks.len() - 1) * vocab;
+    let tok_single = greedy_argmax(&single_logits[last_off..]);
+    let tok_split = greedy_argmax(&split_logits[last_off..]);
+    let divergent_tokens = usize::from(tok_single != tok_split);
+    let (max_l_inf, min_cosine) =
+        compare_logits_parity(&single_logits[last_off..], &split_logits[last_off..]);
+
+    // Measure 2-stage distributed decode hop latency (`T=1` token over real OFRP TCP).
+    let timed_hops = iters.max(3) * 4;
+    for w in 0..warmup.max(1) {
+        let _ = split_engine
+            .forward_tokens_distributed(2, w, &[42])
+            .await?;
+    }
+    let mut two_stage_ms = Vec::with_capacity(timed_hops);
+    for step in 0..timed_hops {
+        let t0 = Instant::now();
+        let _ = split_engine
+            .forward_tokens_distributed(3, step, &[42 + (step as u32 % 17)])
+            .await?;
+        two_stage_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Measure direct `OfloRpcClient` `Fp16` activation frame hop latency (`stream_width` floats).
+    let mut rpc_cli = OfloRpcClient::connect(srv.local_addr, 1)
+        .await
+        .map_err(|e| format!("connect loopback rpc client: {e}"))?;
+    let hidden_in: Vec<f32> = (0..stream_width)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.02)
+        .collect();
+    let mut hidden_out = Vec::with_capacity(stream_width);
+    for _ in 0..warmup.max(2) {
+        rpc_cli
+            .forward_stage_f32(
+                1,
+                9,
+                0,
+                1,
+                stream_width as u16,
+                WireDtype::Fp16,
+                flags::CAPTURE_SSM_CKPT,
+                &hidden_in,
+                &mut hidden_out,
+            )
+            .await
+            .map_err(|e| format!("loopback fp16 warmup hop: {e}"))?;
+    }
+    let mut fp16_hop_ms = Vec::with_capacity(timed_hops);
+    for step in 0..timed_hops {
+        let t0 = Instant::now();
+        rpc_cli
+            .forward_stage_f32(
+                1,
+                9,
+                step as u32,
+                1,
+                stream_width as u16,
+                WireDtype::Fp16,
+                flags::CAPTURE_SSM_CKPT,
+                &hidden_in,
+                &mut hidden_out,
+            )
+            .await
+            .map_err(|e| format!("loopback fp16 timed hop: {e}"))?;
+        fp16_hop_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    srv.shutdown().await;
+
+    let fp16_hop_median_ms = percentile_ms(&mut fp16_hop_ms, 0.50);
+    let fp16_hop_p95_ms = percentile_ms(&mut fp16_hop_ms, 0.95);
+    let two_stage_hop_median_ms = percentile_ms(&mut two_stage_ms, 0.50);
+    let two_stage_hop_p95_ms = percentile_ms(&mut two_stage_ms, 0.95);
+    let two_stage_decode_tps = if two_stage_hop_median_ms > 0.0 {
+        1000.0 / two_stage_hop_median_ms
+    } else {
+        0.0
+    };
+    let passed = divergent_tokens == 0 && max_l_inf <= 1e-2 && min_cosine >= 0.9999;
+
+    Ok(RpcLoopbackReport {
+        mode: "rpc-bench".to_string(),
+        model_name: hyper.model_name.clone(),
+        split_layer,
+        total_backbone_layers: total_backbone,
+        stream_width,
+        wire_dtype: "fp16+f32-parity".to_string(),
+        fp16_hop_median_ms,
+        fp16_hop_p95_ms,
+        two_stage_hop_median_ms,
+        two_stage_hop_p95_ms,
+        two_stage_decode_tps,
+        greedy_divergences: divergent_tokens,
+        max_l_inf,
+        min_cosine,
+        passed,
+    })
+}
+
+async fn run_rpc_bench(args: &BenchCliArgs) -> Result<bool, String> {
+    let model = args.model.as_ref().ok_or("missing -m/--model")?;
+    let discovered = discover_and_parse_gguf(model, false)?;
+    let report = run_rpc_loopback_bench_for_hyper(
+        &discovered.hyper,
+        discovered.bos_token_id,
+        discovered.eos_token_id,
+        args.ubatch,
+        args.warmup,
+        args.iters,
+    )
+    .await?;
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
+/// Streams a single OpenAI `/v1/chat/completions` SSE request and returns
+/// `(ttft_ms, total_wall_ms, content_chunks_received)`.
+async fn measure_http_chat_sse_stream(
+    client: &reqwest::Client,
+    base_url: &str,
+    model_name: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+) -> Result<(f64, f64, usize), String> {
+    let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    let t0 = Instant::now();
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": model_name,
+            "messages": [{ "role": "user", "content": user_prompt }],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "seed": 42,
+            "stream": true
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP POST {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP POST {url} returned status {}", resp.status()));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut carry = String::new();
+    let mut first_token_ms: Option<f64> = None;
+    let mut chunks_received = 0usize;
+
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("HTTP SSE chunk read: {e}"))?;
+        carry.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].trim().to_string();
+            carry.drain(..=pos);
+            let Some(payload) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = payload.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                let content = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if !content.is_empty() {
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    chunks_received += 1;
+                }
+            }
+        }
+    }
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let ttft_ms = first_token_ms.unwrap_or(total_ms);
+    Ok((ttft_ms, total_ms, chunks_received))
+}
+
+/// Measures live HTTP `/health`, `/metrics` (dual `oflo:` + `llamacpp:` counters), and
+/// `/v1/chat/completions` streaming SSE cold & warm TTFT against either an external
+/// `--server-url` or an ephemeral in-process `oflo-engine` HTTP server sharing `engine`
+/// (ZERO extra VRAM allocation!).
+async fn run_http_ttft_against(
+    engine: Option<Arc<OfloEngine>>,
+    external_url: Option<&str>,
+    max_tokens: usize,
+) -> Result<HttpTtftReport, String> {
+    let mut shutdown_tx: Option<oneshot::Sender<()>> = None;
+    let mut server_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    let (base_url, model_name) = if let Some(url) = external_url {
+        (url.trim_end_matches('/').to_string(), "oflo-engine".to_string())
+    } else {
+        let eng = engine.ok_or("http-ttft requires either --server-url or a loaded OfloEngine")?;
+        eng.startup.set(LoadPhase::Ready);
+        let model_id = eng.plan.hyper.model_name.clone();
+        let state = HttpServerState::new(eng);
+        state.set_ready(true);
+        let app = build_http_router(state);
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|e| format!("bind ephemeral http-ttft server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("ephemeral http-ttft local_addr: {e}"))?;
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        shutdown_tx = Some(tx);
+        server_task = Some(handle);
+        (format!("http://{addr}"), model_id)
+    };
+
+    let client = reqwest::Client::new();
+    let health_resp = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP GET /health: {e}"))?;
+    let health_ok = health_resp.status().is_success();
+
+    let n_gen = max_tokens.clamp(4, 16);
+    let cold_prompt = "Explain in one crisp sentence how Blackwell GDDR7 memory bandwidth limits single-token MoE decode latency.";
+    let (cold_ttft_ms, _cold_total_ms, cold_chunks) =
+        measure_http_chat_sse_stream(&client, &base_url, &model_name, cold_prompt, n_gen).await?;
+
+    // Warm follow-up request on the same prompt measuring steady-state HTTP SSE TTFT & stream tok/s.
+    let (warm_ttft_ms, warm_total_ms, warm_chunks) =
+        measure_http_chat_sse_stream(&client, &base_url, &model_name, cold_prompt, n_gen).await?;
+
+    let metrics_body = client
+        .get(format!("{base_url}/metrics"))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP GET /metrics: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("read /metrics text: {e}"))?;
+    let metrics_dual_counters_ok =
+        metrics_body.contains("oflo:") && metrics_body.contains("llamacpp:");
+
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(h) = server_task {
+        let _ = h.await;
+    }
+
+    let decode_ms = (warm_total_ms - warm_ttft_ms).max(0.0);
+    // When tokens stream incrementally (`decode_ms >= 1.0 ms`), compute inter-token streaming
+    // decode tok/s; if chunks arrive as a burst right after prefill+decode, report honest
+    // end-to-end HTTP tok/s over `warm_total_ms` rather than an artificial burst spike.
+    let stream_tps = if warm_chunks > 1 && decode_ms >= 1.0 {
+        ((warm_chunks - 1) as f64) / (decode_ms / 1000.0)
+    } else if warm_chunks >= 1 && warm_total_ms > 0.0 {
+        (warm_chunks as f64) / (warm_total_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let tokens_received = warm_chunks.max(cold_chunks);
+    let passed = health_ok && metrics_dual_counters_ok && tokens_received > 0;
+
+    Ok(HttpTtftReport {
+        mode: "http-ttft".to_string(),
+        endpoint: base_url,
+        model_name,
+        health_ok,
+        metrics_dual_counters_ok,
+        cold_ttft_ms,
+        warm_ttft_ms,
+        warm_total_wall_ms: warm_total_ms,
+        stream_tps,
+        tokens_received,
+        passed,
+    })
+}
+
+async fn run_http_ttft(args: &BenchCliArgs) -> Result<bool, String> {
+    let engine = if args.server_url.is_none() {
+        let model = args.model.as_ref().ok_or("missing -m/--model")?;
+        let mut budget = HardwareBudgetSpec::detect_local();
+        budget.prefill_ubatch_tokens = args.ubatch;
+        Some(Arc::new(OfloEngine::load_from_gguf(model, &budget, &[])?))
+    } else {
+        None
+    };
+    let report = run_http_ttft_against(engine, args.server_url.as_deref(), args.max_tokens).await?;
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
+fn default_baseline_paths(args: &BenchCliArgs) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ref p) = args.baseline_json {
+        paths.push(p.clone());
+    } else {
+        let def = PathBuf::from("benchmarks").join("baseline_b13642.json");
+        if def.exists() {
+            paths.push(def);
+        }
+    }
+    if let Some(ref p) = args.idle_baseline_json {
+        paths.push(p.clone());
+    } else {
+        let def = PathBuf::from("benchmarks").join("baseline_b13642_idle.json");
+        if def.exists() {
+            paths.push(def);
+        }
+    }
+    paths
+}
+
 fn build_suite_prompt_tokens(engine: &OfloEngine, target_len: usize) -> Vec<u32> {
     const CORPUS: &str = "In modern hybrid GPU-CPU inference runtimes on consumer Blackwell RTX 5080 \
         workstations with 16 GiB GDDR7 and Zen 5 AVX-512 host memory, zero-spill WDDM VRAM \
@@ -920,7 +1629,9 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
     let model = args.model.as_ref().ok_or("missing -m/--model")?;
     let mut budget = HardwareBudgetSpec::detect_local();
     budget.prefill_ubatch_tokens = args.ubatch;
-    let engine = OfloEngine::load_from_gguf(model, &budget, &[])?;
+    let t_load = Instant::now();
+    let engine = Arc::new(OfloEngine::load_from_gguf(model, &budget, &[])?);
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let mut measurements = Vec::new();
     let mut pp512_tps_median = 0.0_f64;
@@ -1085,10 +1796,59 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
         tg256_tps_median = tg128_tps_median;
     }
 
+    // Optional integrated loopback 2-stage `oflo-rpc` (`OFRP`) hop & parity check (0 extra VRAM).
+    let rpc_loopback = if !args.skip_rpc_bench {
+        Some(
+            run_rpc_loopback_bench_for_hyper(
+                &engine.plan.hyper,
+                engine.bos_token_id,
+                engine.eos_token_id,
+                args.ubatch,
+                args.warmup,
+                args.iters,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    // Optional integrated live HTTP `/v1/chat/completions` SSE cold & warm TTFT check (shares `engine`, 0 extra VRAM).
+    let http_ttft = if !args.skip_http_ttft {
+        engine.rollback_sequence(1, 0, None)?;
+        Some(
+            run_http_ttft_against(
+                Some(Arc::clone(&engine)),
+                args.server_url.as_deref(),
+                16,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Live Windows DXGI WDDM non-local spill check via `oflo-tier`!
     let live_spill = engine.live_wddm_nonlocal_spill_bytes();
     let total_spill_bytes = engine.plan.memory.wddm_spill_bytes.max(live_spill);
     let wddm_nonlocal_delta_mib = (total_spill_bytes as f64) / (1024.0 * 1024.0);
+
+    let baseline_paths = default_baseline_paths(args);
+    let final_cold_ttft_ms = if ttft_ms_median > 0.0 {
+        ttft_ms_median
+    } else {
+        cold_ttft_ms
+    };
+    let baseline_comparisons = build_baseline_comparisons(
+        &baseline_paths,
+        load_ms,
+        pp512_tps_median,
+        pp2048_tps_median,
+        final_cold_ttft_ms,
+        warm_pp2048_ttft_ms,
+        tg128_tps_median,
+        tg256_tps_median,
+    );
 
     let report = SuiteReport {
         mode: "suite".to_string(),
@@ -1097,16 +1857,13 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
         plan_summary: summarize_plan(&engine.plan),
         warmup_runs: args.warmup,
         timed_runs: args.iters,
+        load_ms,
         wddm_nonlocal_spill_bytes: total_spill_bytes,
         wddm_nonlocal_delta_mib,
         decode_tps_median,
         prefill_tps_median,
-        ttft_ms_median: if ttft_ms_median > 0.0 {
-            ttft_ms_median
-        } else {
-            cold_ttft_ms
-        },
-        cold_ttft_ms,
+        ttft_ms_median: final_cold_ttft_ms,
+        cold_ttft_ms: final_cold_ttft_ms,
         warm_radix_ttft_ms: warm_pp2048_ttft_ms,
         pp512_tps_median,
         pp2048_tps_median,
@@ -1114,9 +1871,27 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
         tg128_tps_median,
         tg256_tps_median,
         measurements,
+        rpc_loopback: rpc_loopback.clone(),
+        http_ttft: http_ttft.clone(),
+        baseline_comparisons,
     };
+    if !report.baseline_comparisons.is_empty() {
+        let md_table = render_speedup_markdown_table(&report);
+        eprintln!("\n=== Oflo v8 Side-by-Side Speedup Table ===\n{md_table}");
+        if let Some(ref md_path) = args.report_md {
+            if let Some(parent) = md_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            fs::write(md_path, &md_table)
+                .map_err(|e| format!("write {}: {e}", md_path.display()))?;
+        }
+    }
     emit_json(&report, args.out_json.as_ref())?;
-    Ok(total_spill_bytes == 0)
+    let rpc_ok = rpc_loopback.as_ref().is_none_or(|r| r.passed);
+    let http_ok = http_ttft.as_ref().is_none_or(|h| h.passed);
+    Ok(total_spill_bytes == 0 && rpc_ok && http_ok)
 }
 
 async fn run_capture_baseline(args: &BenchCliArgs) -> Result<bool, String> {
@@ -1202,10 +1977,12 @@ async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|suite|capture-baseline> \
-             -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--baseline-url <HTTP_URL>] \
-             [--json-out|--out <JSON>] [--max-tokens <N>] [--prompts <N>] \
-             [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>]"
+            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline> \
+             -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
+             [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--json-out|--out <JSON>] \
+             [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
+             [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>] \
+             [--no-tg256|--skip-tg256] [--skip-rpc-bench] [--skip-http-ttft]"
         );
         return;
     }
@@ -1221,6 +1998,8 @@ async fn main() {
         BenchMode::Parity => run_parity(&args).await,
         BenchMode::HybridDet => run_hybrid_det(&args).await,
         BenchMode::RpcParity => run_rpc_parity(&args).await,
+        BenchMode::RpcBench => run_rpc_bench(&args).await,
+        BenchMode::HttpTtft => run_http_ttft(&args).await,
         BenchMode::Suite => run_suite(&args).await,
         BenchMode::CaptureBaseline => run_capture_baseline(&args).await,
     };
@@ -1235,5 +2014,171 @@ async fn main() {
             eprintln!("oflo-bench error: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oflo_engine::arch::{ModelArchKind, ModelHyperParams};
+
+    fn tiny_test_hyper() -> ModelHyperParams {
+        ModelHyperParams {
+            arch: ModelArchKind::Llama,
+            raw_arch_name: "llama".to_string(),
+            model_name: "TinyTest-Llama".to_string(),
+            vocab_size: 128,
+            block_count: 4,
+            backbone_blocks: 4,
+            nextn_predict_layers: 0,
+            context_length: 512,
+            embedding_length: 64,
+            head_count: 4,
+            head_count_kv: 2,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 128,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_length: 0,
+            shared_ffn_length: 0,
+            rope_dim: 16,
+            rope_freq_base: 500_000.0,
+            rope_sections: [0; 4],
+            rms_eps: 1e-5,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_group_count: 0,
+            ssm_time_step_rank: 0,
+            ssm_inner_size: 0,
+            recurrent_layers: Vec::new(),
+            full_attention_interval: 1,
+            indexer_head_count: 0,
+            indexer_key_length: 0,
+            indexer_top_k: 0,
+            compress_ratios: Vec::new(),
+            kv_lora_rank: 0,
+            q_lora_rank: 0,
+            leading_dense_blocks: 4,
+            hyper_connection: None,
+            ple: None,
+            engram: None,
+        }
+    }
+
+    #[test]
+    fn parses_new_wave5_bench_modes_and_flags() {
+        let a1 = parse_args([
+            "--mode",
+            "rpc-bench",
+            "-m",
+            "model.gguf",
+            "--warmup",
+            "2",
+            "--iters",
+            "4",
+        ])
+        .expect("parse rpc-bench");
+        assert_eq!(a1.mode, BenchMode::RpcBench);
+        assert_eq!(a1.warmup, 2);
+        assert_eq!(a1.iters, 4);
+
+        let a2 = parse_args([
+            "--mode",
+            "http-ttft",
+            "--server-url",
+            "http://127.0.0.1:11436",
+            "--max-tokens",
+            "16",
+        ])
+        .expect("parse http-ttft with external server");
+        assert_eq!(a2.mode, BenchMode::HttpTtft);
+        assert_eq!(a2.server_url.as_deref(), Some("http://127.0.0.1:11436"));
+
+        let a3 = parse_args([
+            "--mode",
+            "suite",
+            "-m",
+            "model.gguf",
+            "--idle-baseline",
+            "benchmarks/baseline_b13642_idle.json",
+            "--skip-tg256",
+            "--skip-rpc-bench",
+            "--skip-http-ttft",
+        ])
+        .expect("parse suite flags");
+        assert!(a3.skip_tg256);
+        assert!(a3.skip_rpc_bench);
+        assert!(a3.skip_http_ttft);
+    }
+
+    #[test]
+    fn parses_repo_baselines_and_computes_speedup_table() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("benchmarks");
+        let b1 = root.join("baseline_b13642.json");
+        let b2 = root.join("baseline_b13642_idle.json");
+        if !b1.exists() || !b2.exists() {
+            return;
+        }
+        let rows = build_baseline_comparisons(
+            &[b1, b2],
+            2_500.0,
+            899.68,
+            2_073.87,
+            987.5,
+            31.51,
+            73.20,
+            68.01,
+        );
+        assert_eq!(rows.len(), 5, "expected 2 contended + 3 idle baseline rows");
+        let idle_stock = rows
+            .iter()
+            .find(|r| {
+                r.baseline_source == "baseline_b13642_idle.json"
+                    && r.baseline_engine == "stock_b13642"
+            })
+            .expect("idle stock_b13642 row");
+        assert!(idle_stock.pp2048_speedup_x > 7.0);
+        assert!(idle_stock.tg128_speedup_x > 5.5);
+        assert!(idle_stock.warm_ttft_speedup_x > 40.0);
+    }
+
+    #[tokio::test]
+    async fn loopback_rpc_bench_and_ephemeral_http_ttft_pass_end_to_end() {
+        let hp = tiny_test_hyper();
+        let rpc_rep = run_rpc_loopback_bench_for_hyper(&hp, 1, 2, 64, 1, 2)
+            .await
+            .expect("rpc loopback bench");
+        assert!(rpc_rep.passed);
+        assert_eq!(rpc_rep.greedy_divergences, 0);
+        assert_eq!(rpc_rep.max_l_inf, 0.0);
+        assert!(rpc_rep.fp16_hop_median_ms > 0.0);
+        assert!(rpc_rep.two_stage_decode_tps > 0.0);
+
+        let budget = HardwareBudgetSpec::default();
+        let plan = compile_execution_plan(hp, &budget, &[]);
+        let backend: Arc<dyn LayerComputeBackend> =
+            Arc::new(ReferenceCpuBackend::from_plan(&plan));
+        let vocab: Vec<String> = (0..128).map(|i| format!("tok{i} ")).collect();
+        let engine = Arc::new(OfloEngine::with_backend(
+            plan,
+            backend,
+            vocab,
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        ));
+        let http_rep = run_http_ttft_against(Some(engine), None, 6)
+            .await
+            .expect("ephemeral http ttft");
+        assert!(http_rep.passed);
+        assert!(http_rep.health_ok);
+        assert!(http_rep.metrics_dual_counters_ok);
+        assert!(http_rep.tokens_received > 0);
+        assert!(http_rep.cold_ttft_ms > 0.0);
+        assert!(http_rep.warm_ttft_ms > 0.0);
     }
 }

@@ -1,6 +1,6 @@
 # ninja log v7
-37	11760	8203514993084897	fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4
-37	11760	8203514993084897	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4
+18	10445	8203680069392844	fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4
+18	10445	8203680069392844	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4
 59	30708	8203515184649665	fatbins/sm120/flash_attn_sm120.fatbin	dfa271f2786b0b6a
 59	30708	8203515184649665	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/flash_attn_sm120.fatbin	dfa271f2786b0b6a
 22	13205	8203636136798649	fatbins/common/ple_engram_inject.fatbin	d08a2e57558bb35b
@@ -15,8 +15,8 @@
 19	33119	8203515209670122	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/common/deltanet_ssm.fatbin	1dab084cbf33ae9b
 34	16456	8203636169400054	fatbins/sm120/dequant_iq_sm120.fatbin	37e8f9158c77645
 34	16456	8203636169400054	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/dequant_iq_sm120.fatbin	37e8f9158c77645
-28721	42763	8203401912151793	fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
-28721	42763	8203401912151793	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
+25	5305	8203680017883229	fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
+25	5305	8203680017883229	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
 90	11804	8203514993074903	fatbins/sm120/l2_persist_sm120.fatbin	299d98e20e7efb33
 90	11804	8203514993074903	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/l2_persist_sm120.fatbin	299d98e20e7efb33
 28	10850	8203636112291023	fatbins/sm100/moe_grouped_sm100.fatbin	98f5cbc971995de3
@@ -37,7 +37,3 @@
 83	26026	8203515134853754	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/gemv_repack_sm120.fatbin	e5ec3e02bc7c3636
 41	34309	8203636347957253	fatbins/sm120/moe_grouped_sm120.fatbin	e9668aa7a62fda90
 41	34309	8203636347957253	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/moe_grouped_sm120.fatbin	e9668aa7a62fda90
-25	5305	8203680017883229	fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
-25	5305	8203680017883229	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm120/mla_csa2_sm120.fatbin	b4c3eeb50bd496d9
-18	10445	8203680069392844	fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4
-18	10445	8203680069392844	C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/fatbins/sm100/flash_attn_sm100.fatbin	84597f825c980df4

@@ -3,14 +3,22 @@
 //! Zero `#[repr(C, packed)]` reference UB: every field of [`RpcStageFrameHeader`] is encoded
 //! and decoded through explicit little-endian byte slices (`from_le_bytes` / `to_le_bytes`).
 //!
-//! Also provides low-latency socket tuning (`TCP_NODELAY`, Windows `SIO_TCP_SET_ACK_FREQUENCY`,
-//! 4 MiB send/recv buffers, keepalive) and wire activation codecs (`Fp16`, `Bf16`, `Fp8E4M3`, `F32`).
+//! Provides:
+//! - Zero-copy header encode/decode directly into reusable 4 KiB page-aligned / 64-byte
+//!   AVX-512-aligned (and Windows `VirtualLock` page-lockable) [`AlignedFrameBuffer`]s
+//! - Hardware-accelerated F16C (`Fp16`), AVX2 (`Bf16`), compile-time L1 LUT (`Fp8E4M3`), and
+//!   memcpy-speed little-endian (`F32`) activation codecs (`< 10 us` framing overhead)
+//! - Low-latency LAN socket tuning (`TCP_NODELAY`, Windows `SIO_TCP_SET_ACK_FREQUENCY = 1`,
+//!   pre-connect TCP window-scale buffer sizing for 1GbE / 2.5GbE / 10GbE / `EthernetDirect`)
 
 use serde::{Deserialize, Serialize};
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::fmt;
 use std::io;
+use std::ptr::NonNull;
+use std::sync::Mutex;
 use std::time::Duration;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Magic header bytes identifying Oflo v8 Stage Activation RPC frames.
 pub const OFRP_MAGIC: [u8; 4] = *b"OFRP";
@@ -26,6 +34,22 @@ pub const OFRP_MAX_PAYLOAD_BYTES: u32 = 256 * 1024 * 1024;
 
 /// 4 MiB kernel TCP send/recv buffers matching `rpc_guard.rs` for 2.5GbE/10GbE activation bursts.
 pub const OFRP_SOCKET_BUF_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Cache-line & AVX-512 ZMM alignment in bytes for reusable frame buffers.
+pub const OFRP_FRAME_CACHELINE_ALIGN: usize = 64;
+
+/// OS page alignment in bytes (strictly satisfies 64-byte AVX-512 and NIC DMA boundaries).
+pub const OFRP_FRAME_PAGE_ALIGN: usize = 4096;
+
+/// Default reusable aligned frame buffer capacity (64 KiB covers up to `m=8, hidden=4096` FP16
+/// with zero steady-state reallocations).
+pub const OFRP_DEFAULT_FRAME_CAPACITY: usize = 64 * 1024;
+
+/// Target single-hop budget in microseconds on `EthernetDirect` links (`<= 0.85 ms`).
+pub const OFRP_ETHERNET_DIRECT_HOP_BUDGET_US: u64 = 850;
+
+/// Target CPU framing overhead budget in microseconds (`< 10 us`).
+pub const OFRP_FRAMING_OVERHEAD_BUDGET_US: u64 = 10;
 
 /// Frame flags bitmask.
 pub mod flags {
@@ -53,6 +77,7 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    #[inline]
     pub fn from_u16(raw: u16) -> Result<Self, ProtocolError> {
         match raw {
             1 => Ok(Self::ForwardStage),
@@ -82,6 +107,7 @@ pub enum WireDtype {
 }
 
 impl WireDtype {
+    #[inline]
     pub fn from_u8(raw: u8) -> Result<Self, ProtocolError> {
         match raw {
             0 => Ok(Self::Fp16),
@@ -92,6 +118,7 @@ impl WireDtype {
         }
     }
 
+    #[inline]
     pub const fn elem_bytes(self) -> usize {
         match self {
             Self::Fp16 | Self::Bf16 => 2,
@@ -133,6 +160,7 @@ pub struct RpcStageFrameHeader {
 }
 
 impl RpcStageFrameHeader {
+    #[inline]
     pub fn new(op_kind: OpKind, cluster_epoch: u64) -> Self {
         Self {
             magic: OFRP_MAGIC,
@@ -150,25 +178,50 @@ impl RpcStageFrameHeader {
         }
     }
 
+    /// Zero-copy little-endian header encoding directly into a caller-owned 36-byte array
+    /// (100% safe, zero packed-struct UB).
+    #[inline]
+    pub fn encode_into(&self, dst: &mut [u8; OFRP_HEADER_BYTES]) {
+        dst[0..4].copy_from_slice(&self.magic);
+        dst[4..6].copy_from_slice(&self.protocol_ver.to_le_bytes());
+        dst[6..8].copy_from_slice(&(self.op_kind as u16).to_le_bytes());
+        dst[8..16].copy_from_slice(&self.cluster_epoch.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.seq_id.to_le_bytes());
+        dst[20..24].copy_from_slice(&self.start_pos.to_le_bytes());
+        dst[24..26].copy_from_slice(&self.batch_tokens.to_le_bytes());
+        dst[26..28].copy_from_slice(&self.hidden_dim.to_le_bytes());
+        dst[28] = self.wire_dtype as u8;
+        dst[29] = self.flags;
+        dst[30..32].copy_from_slice(&self.stage_id.to_le_bytes());
+        dst[32..36].copy_from_slice(&self.payload_bytes.to_le_bytes());
+    }
+
+    /// Zero-copy little-endian header encoding directly into the first 36 bytes of `dst`.
+    #[inline]
+    pub fn encode_into_slice(&self, dst: &mut [u8]) -> Result<(), ProtocolError> {
+        let dst_len = dst.len();
+        let hdr_dst: &mut [u8; OFRP_HEADER_BYTES] = dst
+            .get_mut(..OFRP_HEADER_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                ProtocolError::InvalidPayload(format!(
+                    "OFRP header destination slice too small: {dst_len} < {OFRP_HEADER_BYTES}"
+                ))
+            })?;
+        self.encode_into(hdr_dst);
+        Ok(())
+    }
+
     /// Explicitly encodes this header into 36 little-endian bytes (100% safe, zero UB).
+    #[inline]
     pub fn encode(&self) -> [u8; OFRP_HEADER_BYTES] {
         let mut buf = [0u8; OFRP_HEADER_BYTES];
-        buf[0..4].copy_from_slice(&self.magic);
-        buf[4..6].copy_from_slice(&self.protocol_ver.to_le_bytes());
-        buf[6..8].copy_from_slice(&(self.op_kind as u16).to_le_bytes());
-        buf[8..16].copy_from_slice(&self.cluster_epoch.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.seq_id.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.start_pos.to_le_bytes());
-        buf[24..26].copy_from_slice(&self.batch_tokens.to_le_bytes());
-        buf[26..28].copy_from_slice(&self.hidden_dim.to_le_bytes());
-        buf[28] = self.wire_dtype as u8;
-        buf[29] = self.flags;
-        buf[30..32].copy_from_slice(&self.stage_id.to_le_bytes());
-        buf[32..36].copy_from_slice(&self.payload_bytes.to_le_bytes());
+        self.encode_into(&mut buf);
         buf
     }
 
     /// Explicitly decodes 36 little-endian bytes and validates magic, version, enums, and bounds.
+    #[inline]
     pub fn decode(buf: &[u8; OFRP_HEADER_BYTES]) -> Result<Self, ProtocolError> {
         let magic: [u8; 4] = [buf[0], buf[1], buf[2], buf[3]];
         if magic != OFRP_MAGIC {
@@ -212,11 +265,531 @@ impl RpcStageFrameHeader {
         })
     }
 
+    /// Zero-copy decodes an `OFRP` header from the first 36 bytes of `buf`.
+    #[inline]
+    pub fn decode_slice(buf: &[u8]) -> Result<Self, ProtocolError> {
+        let hdr_src: &[u8; OFRP_HEADER_BYTES] = buf
+            .get(..OFRP_HEADER_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                ProtocolError::InvalidPayload(format!(
+                    "OFRP header slice too short: {} < {OFRP_HEADER_BYTES}",
+                    buf.len()
+                ))
+            })?;
+        Self::decode(hdr_src)
+    }
+
+    /// Checked expected activation tensor byte size for a `ForwardStage` frame.
+    #[inline]
+    pub fn checked_expected_activation_bytes(&self) -> Option<usize> {
+        (self.batch_tokens as usize)
+            .checked_mul(self.hidden_dim as usize)?
+            .checked_mul(self.wire_dtype.elem_bytes())
+    }
+
     /// Expected activation tensor byte size for a `ForwardStage` frame.
+    #[inline]
     pub fn expected_activation_bytes(&self) -> usize {
         (self.batch_tokens as usize)
             .saturating_mul(self.hidden_dim as usize)
             .saturating_mul(self.wire_dtype.elem_bytes())
+    }
+
+    /// Validates that `payload_bytes` matches `batch_tokens * hidden_dim * wire_dtype.elem_bytes()`.
+    #[inline]
+    pub fn validate_forward_payload_len(&self) -> Result<usize, ProtocolError> {
+        let expected = self.checked_expected_activation_bytes().ok_or_else(|| {
+            ProtocolError::InvalidPayload("ForwardStage tensor dimensions overflow usize".into())
+        })?;
+        if expected > OFRP_MAX_PAYLOAD_BYTES as usize {
+            return Err(ProtocolError::PayloadTooLarge {
+                bytes: expected.min(u32::MAX as usize) as u32,
+                max: OFRP_MAX_PAYLOAD_BYTES,
+            });
+        }
+        if self.payload_bytes as usize != expected {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "ForwardStage payload_bytes {} != expected {} ({}x{} {:?})",
+                self.payload_bytes, expected, self.batch_tokens, self.hidden_dim, self.wire_dtype
+            )));
+        }
+        Ok(expected)
+    }
+
+    /// Enforces `cluster_epoch >= min_cluster_epoch`, returning `ProtocolError::StaleEpoch` on violation.
+    #[inline]
+    pub fn check_epoch(&self, min_cluster_epoch: u64) -> Result<(), ProtocolError> {
+        if self.cluster_epoch < min_cluster_epoch {
+            return Err(ProtocolError::StaleEpoch {
+                got: self.cluster_epoch,
+                expected_min: min_cluster_epoch,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn is_response(&self) -> bool {
+        (self.flags & flags::IS_RESPONSE) != 0
+            || matches!(self.op_kind, OpKind::ResponseOk | OpKind::ResponseErr)
+    }
+
+    #[inline]
+    pub const fn is_error(&self) -> bool {
+        matches!(self.op_kind, OpKind::ResponseErr)
+    }
+}
+
+/// Zero-copy borrowed view of an encoded `OFRP` wire frame (`[36-byte header | payload]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameEnvelope<'a> {
+    pub header: RpcStageFrameHeader,
+    pub payload: &'a [u8],
+}
+
+impl<'a> FrameEnvelope<'a> {
+    /// Parses a complete wire frame without copying its payload.
+    #[inline]
+    pub fn parse(raw: &'a [u8]) -> Result<Self, ProtocolError> {
+        let header = RpcStageFrameHeader::decode_slice(raw)?;
+        let plen = header.payload_bytes as usize;
+        let total = OFRP_HEADER_BYTES
+            .checked_add(plen)
+            .ok_or_else(|| ProtocolError::InvalidPayload("frame length overflow".into()))?;
+        if raw.len() < total {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "truncated OFRP frame: have {} bytes, need {} (header {} + payload {})",
+                raw.len(),
+                total,
+                OFRP_HEADER_BYTES,
+                plen
+            )));
+        }
+        Ok(Self {
+            header,
+            payload: &raw[OFRP_HEADER_BYTES..total],
+        })
+    }
+
+    /// Total wire bytes consumed by this frame (`OFRP_HEADER_BYTES + payload.len()`).
+    #[inline]
+    pub const fn wire_bytes(&self) -> usize {
+        OFRP_HEADER_BYTES + self.payload.len()
+    }
+}
+
+// ============================================================================
+// Reusable 4 KiB Page-Aligned / 64-Byte AVX-512 Aligned Pinned Frame Buffers
+// ============================================================================
+
+#[cfg(windows)]
+mod win_pin {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
+        fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
+    }
+
+    #[inline]
+    pub unsafe fn lock_pages(ptr: *const u8, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        VirtualLock(ptr.cast::<c_void>(), len) != 0
+    }
+
+    #[inline]
+    pub unsafe fn unlock_pages(ptr: *const u8, len: usize) {
+        if len > 0 {
+            let _ = VirtualUnlock(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+/// Reusable 4 KiB page-aligned (and 64-byte AVX-512 cache-line aligned), optionally OS-pinned
+/// contiguous frame buffer for zero-copy `OFRP` wire framing.
+///
+/// Backing pages are prefaulted via `alloc_zeroed` once on allocation/growth so steady-state
+/// activation hops execute with **zero heap allocations, zero page faults, and zero redundant
+/// memsets**, emitting `[36-byte header | payload]` in a single contiguous socket write.
+pub struct AlignedFrameBuffer {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+    layout: Option<Layout>,
+    pinned: bool,
+    alloc_count: u64,
+}
+
+// SAFETY: `AlignedFrameBuffer` uniquely owns its backing heap allocation (identical to `Vec<u8>`)
+// with no interior mutability.
+unsafe impl Send for AlignedFrameBuffer {}
+unsafe impl Sync for AlignedFrameBuffer {}
+
+impl Drop for AlignedFrameBuffer {
+    fn drop(&mut self) {
+        self.unpin();
+        if let Some(layout) = self.layout.take() {
+            // SAFETY: `self.ptr` was allocated with `alloc_zeroed(layout)` and is uniquely owned.
+            unsafe { dealloc(self.ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+impl Default for AlignedFrameBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for AlignedFrameBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedFrameBuffer")
+            .field("len", &self.len)
+            .field("cap", &self.cap)
+            .field("pinned", &self.pinned)
+            .field("alloc_count", &self.alloc_count)
+            .field("aligned_64", &self.is_aligned_64())
+            .field("page_aligned", &self.is_page_aligned())
+            .finish()
+    }
+}
+
+impl AlignedFrameBuffer {
+    /// Creates an empty aligned frame buffer without allocating until first use.
+    pub const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            layout: None,
+            pinned: false,
+            alloc_count: 0,
+        }
+    }
+
+    /// Allocates a 4 KiB page-aligned (64-byte AVX-512 aligned), prefaulted frame buffer.
+    pub fn with_capacity(min_bytes: usize) -> Self {
+        let mut buf = Self::new();
+        if min_bytes > 0 {
+            buf.reserve(min_bytes);
+        }
+        buf
+    }
+
+    /// Allocates a 4 KiB page-aligned frame buffer and attempts to pin pages in physical RAM
+    /// (falling back gracefully if the OS working-set lock quota is reached).
+    pub fn with_capacity_pinned(min_bytes: usize) -> Self {
+        let mut buf = Self::with_capacity(min_bytes);
+        let _ = buf.try_pin();
+        buf
+    }
+
+    /// Attempts to lock backing pages in physical RAM (`VirtualLock` on Windows).
+    pub fn try_pin(&mut self) -> bool {
+        if self.cap == 0 {
+            return false;
+        }
+        if self.pinned {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.ptr..self.ptr + self.cap` is a live page-aligned allocation.
+            let ok = unsafe { win_pin::lock_pages(self.ptr.as_ptr(), self.cap) };
+            self.pinned = ok;
+            ok
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Unlocks pinned pages if currently locked.
+    pub fn unpin(&mut self) {
+        if self.pinned && self.cap > 0 {
+            #[cfg(windows)]
+            {
+                // SAFETY: Matches the exact `(ptr, cap)` previously locked by `try_pin`.
+                unsafe { win_pin::unlock_pages(self.ptr.as_ptr(), self.cap) };
+            }
+            self.pinned = false;
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub const fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    #[inline]
+    pub const fn alloc_count(&self) -> u64 {
+        self.alloc_count
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn is_aligned_64(&self) -> bool {
+        self.cap == 0 || (self.ptr.as_ptr() as usize).is_multiple_of(OFRP_FRAME_CACHELINE_ALIGN)
+    }
+
+    #[inline]
+    pub fn is_page_aligned(&self) -> bool {
+        self.cap == 0 || (self.ptr.as_ptr() as usize).is_multiple_of(OFRP_FRAME_PAGE_ALIGN)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Ensures capacity for at least `min_cap` bytes with 4 KiB page alignment.
+    /// Does nothing (zero syscalls, zero allocations) when `min_cap <= self.cap`.
+    pub fn reserve(&mut self, min_cap: usize) {
+        if min_cap <= self.cap {
+            return;
+        }
+        let was_pinned = self.pinned;
+        let grown = min_cap.max(self.cap.saturating_mul(2));
+        let new_cap = grown
+            .checked_next_multiple_of(OFRP_FRAME_PAGE_ALIGN)
+            .expect("AlignedFrameBuffer capacity overflow");
+        let new_layout = Layout::from_size_align(new_cap, OFRP_FRAME_PAGE_ALIGN)
+            .expect("invalid AlignedFrameBuffer layout");
+        // SAFETY: `new_cap > 0` and alignment is a valid power of two; `alloc_zeroed` prefaults.
+        let raw = unsafe { alloc_zeroed(new_layout) };
+        let Some(new_nn) = NonNull::new(raw) else {
+            handle_alloc_error(new_layout);
+        };
+        if self.len > 0 {
+            // SAFETY: Both buffers are valid, non-overlapping, and `self.len <= self.cap < new_cap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), new_nn.as_ptr(), self.len);
+            }
+        }
+        self.unpin();
+        if let Some(old_layout) = self.layout.take() {
+            // SAFETY: `self.ptr` was allocated with `old_layout`.
+            unsafe { dealloc(self.ptr.as_ptr(), old_layout) };
+        }
+        self.ptr = new_nn;
+        self.cap = new_cap;
+        self.layout = Some(new_layout);
+        self.alloc_count += 1;
+        if was_pinned {
+            let _ = self.try_pin();
+        }
+    }
+
+    /// Sets `len = new_len` (growing if needed) without re-zeroing already-initialized capacity.
+    #[inline]
+    pub fn resize_reuse(&mut self, new_len: usize) -> &mut [u8] {
+        self.reserve(new_len);
+        self.len = new_len;
+        self.as_mut_slice()
+    }
+
+    /// Sets logical length within initialized capacity (`new_len <= self.cap`).
+    #[inline]
+    pub fn set_len(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.cap,
+            "AlignedFrameBuffer::set_len({new_len}) exceeds capacity {}",
+            self.cap
+        );
+        self.len = new_len;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `0..self.len <= self.cap` is always initialized via `alloc_zeroed`.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `0..self.len <= self.cap` is always initialized and uniquely borrowed.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    /// Exposes the entire initialized backing capacity (`0..self.cap`) for direct socket reads.
+    #[inline]
+    pub fn as_capacity_mut(&mut self) -> &mut [u8] {
+        if self.cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: Entire `0..self.cap` range was initialized by `alloc_zeroed`.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) }
+        }
+    }
+
+    /// Exposes the entire initialized backing capacity (`0..self.cap`) as a shared byte slice.
+    #[inline]
+    pub fn as_capacity_slice(&self) -> &[u8] {
+        if self.cap == 0 {
+            &[]
+        } else {
+            // SAFETY: Entire `0..self.cap` range was initialized by `alloc_zeroed`.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.cap) }
+        }
+    }
+
+    /// Copies `src` into this aligned buffer, reusing existing allocation without zeroing.
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[u8]) {
+        let dst = self.resize_reuse(src.len());
+        dst.copy_from_slice(src);
+    }
+
+    /// Encodes `[36-byte OFRP header | raw payload]` contiguously into this aligned buffer so
+    /// TCP transmission emits ONE write syscall and avoids split header/payload packets.
+    #[inline]
+    pub fn write_frame_raw(
+        &mut self,
+        header: &RpcStageFrameHeader,
+        payload: &[u8],
+    ) -> Result<&[u8], ProtocolError> {
+        if payload.len() > OFRP_MAX_PAYLOAD_BYTES as usize {
+            return Err(ProtocolError::PayloadTooLarge {
+                bytes: payload.len().min(u32::MAX as usize) as u32,
+                max: OFRP_MAX_PAYLOAD_BYTES,
+            });
+        }
+        let mut hdr = *header;
+        hdr.payload_bytes = payload.len() as u32;
+        let total = OFRP_HEADER_BYTES + payload.len();
+        let buf = self.resize_reuse(total);
+        hdr.encode_into_slice(&mut buf[..OFRP_HEADER_BYTES])?;
+        if !payload.is_empty() {
+            buf[OFRP_HEADER_BYTES..].copy_from_slice(payload);
+        }
+        Ok(self.as_slice())
+    }
+
+    /// Zero-copy contiguous `ForwardStage` framing: encodes the 36-byte header at `[0..36]` and
+    /// converts `input_f32` directly into `[36..36+payload_bytes]` in `header.wire_dtype` without
+    /// any intermediate staging `Vec`.
+    #[inline]
+    pub fn encode_forward_stage_f32(
+        &mut self,
+        header: &RpcStageFrameHeader,
+        input_f32: &[f32],
+    ) -> Result<&[u8], ProtocolError> {
+        let expected_elems = (header.batch_tokens as usize)
+            .checked_mul(header.hidden_dim as usize)
+            .ok_or_else(|| {
+                ProtocolError::InvalidPayload("batch_tokens * hidden_dim overflow".into())
+            })?;
+        if input_f32.len() != expected_elems {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "input_f32 len {} != batch_tokens ({}) * hidden_dim ({})",
+                input_f32.len(),
+                header.batch_tokens,
+                header.hidden_dim
+            )));
+        }
+        let payload_bytes = expected_elems
+            .checked_mul(header.wire_dtype.elem_bytes())
+            .ok_or_else(|| ProtocolError::InvalidPayload("activation byte size overflow".into()))?;
+        if payload_bytes > OFRP_MAX_PAYLOAD_BYTES as usize {
+            return Err(ProtocolError::PayloadTooLarge {
+                bytes: payload_bytes.min(u32::MAX as usize) as u32,
+                max: OFRP_MAX_PAYLOAD_BYTES,
+            });
+        }
+        let mut hdr = *header;
+        hdr.payload_bytes = payload_bytes as u32;
+        let total = OFRP_HEADER_BYTES + payload_bytes;
+        let buf = self.resize_reuse(total);
+        hdr.encode_into_slice(&mut buf[..OFRP_HEADER_BYTES])?;
+        encode_activations_into(input_f32, hdr.wire_dtype, &mut buf[OFRP_HEADER_BYTES..])?;
+        Ok(self.as_slice())
+    }
+}
+
+/// Thread-safe LIFO pool of reusable [`AlignedFrameBuffer`] slabs for zero-allocation pipeline stages.
+pub struct FrameBufferPool {
+    default_capacity: usize,
+    pin_buffers: bool,
+    max_pooled: usize,
+    free_list: Mutex<Vec<AlignedFrameBuffer>>,
+}
+
+impl FrameBufferPool {
+    pub fn new(default_capacity: usize, pin_buffers: bool, max_pooled: usize) -> Self {
+        Self {
+            default_capacity: default_capacity.max(OFRP_FRAME_PAGE_ALIGN),
+            pin_buffers,
+            max_pooled: max_pooled.max(1),
+            free_list: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn acquire(&self, min_capacity: usize) -> AlignedFrameBuffer {
+        let mut buf = self
+            .free_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                let cap = self.default_capacity.max(min_capacity);
+                if self.pin_buffers {
+                    AlignedFrameBuffer::with_capacity_pinned(cap)
+                } else {
+                    AlignedFrameBuffer::with_capacity(cap)
+                }
+            });
+        buf.clear();
+        if min_capacity > buf.capacity() {
+            buf.reserve(min_capacity);
+        }
+        buf
+    }
+
+    pub fn release(&self, mut buf: AlignedFrameBuffer) {
+        buf.clear();
+        let mut guard = self.free_list.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.max_pooled {
+            guard.push(buf);
+        }
+    }
+
+    pub fn pooled_count(&self) -> usize {
+        self.free_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -257,6 +830,7 @@ pub struct KvRollbackPayload {
 impl KvRollbackPayload {
     pub const BYTES: usize = 8;
 
+    #[inline]
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
         out[0..4].copy_from_slice(&self.new_kv_len.to_le_bytes());
@@ -265,6 +839,7 @@ impl KvRollbackPayload {
         out
     }
 
+    #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
         if buf.len() != Self::BYTES {
             return Err(ProtocolError::InvalidPayload(format!(
@@ -293,6 +868,7 @@ pub struct CheckpointSsmPayload {
 impl CheckpointSsmPayload {
     pub const BYTES: usize = 4;
 
+    #[inline]
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
         out[0..2].copy_from_slice(&self.snapshot_slot.to_le_bytes());
@@ -301,6 +877,7 @@ impl CheckpointSsmPayload {
         out
     }
 
+    #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
         if buf.len() != Self::BYTES {
             return Err(ProtocolError::InvalidPayload(format!(
@@ -400,8 +977,67 @@ impl From<io::Error> for ProtocolError {
 // Low-Latency Socket Tuning (TCP_NODELAY + Windows SIO_TCP_SET_ACK_FREQUENCY)
 // ============================================================================
 
+/// Transport tuning profile for LAN / direct-wired Oflo v8 clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LanLinkProfile {
+    /// Local loopback (`127.0.0.1` / `::1`) parity & benchmark link.
+    Loopback,
+    /// Direct Ethernet cable (`EthernetDirect`, 2.5GbE/10GbE point-to-point, `<= 0.85 ms` hop).
+    EthernetDirect,
+    /// Standard 1GbE switched LAN cluster.
+    Lan1GbE,
+    /// 2.5GbE switched LAN cluster.
+    Lan2p5GbE,
+    /// 10GbE switched / SFP+ LAN cluster.
+    Lan10GbE,
+}
+
+impl LanLinkProfile {
+    /// Recommended kernel TCP send/recv buffer size in bytes for this link class.
+    #[inline]
+    pub const fn socket_buf_bytes(self) -> u32 {
+        match self {
+            Self::Lan1GbE => 2 * 1024 * 1024,
+            Self::Loopback | Self::EthernetDirect | Self::Lan2p5GbE => OFRP_SOCKET_BUF_BYTES,
+            Self::Lan10GbE => 8 * 1024 * 1024,
+        }
+    }
+
+    /// Target single-hop RTT budget in microseconds for telemetry and SLA checks.
+    #[inline]
+    pub const fn hop_budget_us(self) -> u64 {
+        match self {
+            Self::Loopback => 250,
+            Self::Lan10GbE => 500,
+            Self::EthernetDirect => OFRP_ETHERNET_DIRECT_HOP_BUDGET_US,
+            Self::Lan2p5GbE => 1000,
+            Self::Lan1GbE => 1500,
+        }
+    }
+
+    /// Recommended default double-buffered pipeline depth for micro-batch streaming.
+    #[inline]
+    pub const fn default_pipeline_depth(self) -> usize {
+        match self {
+            Self::Loopback | Self::EthernetDirect | Self::Lan1GbE => 2,
+            Self::Lan2p5GbE => 3,
+            Self::Lan10GbE => 4,
+        }
+    }
+}
+
+/// Verified socket tuning outcome captured during `OFRP` connection setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketTuningReport {
+    pub link_profile: LanLinkProfile,
+    pub nodelay: bool,
+    pub windows_ack_frequency_applied: bool,
+    pub send_buf_bytes: usize,
+    pub recv_buf_bytes: usize,
+}
+
 #[cfg(windows)]
-pub fn disable_windows_delayed_ack(stream: &TcpStream) {
+pub fn try_disable_windows_delayed_ack(stream: &TcpStream) -> bool {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SOCKET};
     const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
@@ -409,8 +1045,8 @@ pub fn disable_windows_delayed_ack(stream: &TcpStream) {
     let mut bytes_returned: u32 = 0;
     // SAFETY: Valid WinSock SOCKET handle for the lifetime of `stream`; input points to
     // initialized `i32` with exact size and null overlapped/completion pointers.
-    unsafe {
-        let _ = WSAIoctl(
+    let rc = unsafe {
+        WSAIoctl(
             stream.as_raw_socket() as SOCKET,
             SIO_TCP_SET_ACK_FREQUENCY,
             (&freq as *const i32).cast(),
@@ -420,33 +1056,70 @@ pub fn disable_windows_delayed_ack(stream: &TcpStream) {
             &mut bytes_returned,
             std::ptr::null_mut(),
             None,
-        );
-    }
+        )
+    };
+    rc == 0
 }
 
 #[cfg(not(windows))]
-pub fn disable_windows_delayed_ack(_stream: &TcpStream) {}
+pub fn try_disable_windows_delayed_ack(_stream: &TcpStream) -> bool {
+    false
+}
 
-/// Configures an `OFRP` TCP stream for minimal LAN RTT: `TCP_NODELAY`, Windows Delayed-ACK
-/// disabled (`SIO_TCP_SET_ACK_FREQUENCY = 1`), 4 MiB socket buffers, and 30s keepalive.
-pub fn configure_ofrp_socket(stream: &TcpStream) -> io::Result<()> {
+/// Disables Windows TCP Delayed ACK (`SIO_TCP_SET_ACK_FREQUENCY = 1`) on `stream`.
+pub fn disable_windows_delayed_ack(stream: &TcpStream) {
+    let _ = try_disable_windows_delayed_ack(stream);
+}
+
+/// Applies pre-connect `TCP_NODELAY` and send/recv window buffer sizing on `TcpSocket` BEFORE
+/// `connect()` so TCP SYN window scaling negotiates full 2–8 MiB windows immediately.
+pub fn configure_ofrp_pre_connect_socket(sock: &TcpSocket, profile: LanLinkProfile) {
+    let buf = profile.socket_buf_bytes();
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_send_buffer_size(buf);
+    let _ = sock.set_recv_buffer_size(buf);
+}
+
+/// Configures an established `OFRP` TCP stream for minimal LAN RTT using `profile` and returns
+/// a verified [`SocketTuningReport`].
+pub fn configure_ofrp_socket_with_profile(
+    stream: &TcpStream,
+    profile: LanLinkProfile,
+) -> io::Result<SocketTuningReport> {
     stream.set_nodelay(true)?;
-    disable_windows_delayed_ack(stream);
+    let nodelay = stream.nodelay().unwrap_or(false);
+    let ack_applied = try_disable_windows_delayed_ack(stream);
+    let target_buf = profile.socket_buf_bytes() as usize;
     let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(OFRP_SOCKET_BUF_BYTES as usize);
-    let _ = sock_ref.set_recv_buffer_size(OFRP_SOCKET_BUF_BYTES as usize);
+    let _ = sock_ref.set_send_buffer_size(target_buf);
+    let _ = sock_ref.set_recv_buffer_size(target_buf);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+    let send_buf_bytes = sock_ref.send_buffer_size().unwrap_or(target_buf);
+    let recv_buf_bytes = sock_ref.recv_buffer_size().unwrap_or(target_buf);
+    Ok(SocketTuningReport {
+        link_profile: profile,
+        nodelay,
+        windows_ack_frequency_applied: ack_applied,
+        send_buf_bytes,
+        recv_buf_bytes,
+    })
+}
+
+/// Configures an `OFRP` TCP stream for minimal LAN RTT: `TCP_NODELAY`, Windows Delayed-ACK
+/// disabled (`SIO_TCP_SET_ACK_FREQUENCY = 1`), 4 MiB socket buffers, and 30s keepalive.
+pub fn configure_ofrp_socket(stream: &TcpStream) -> io::Result<()> {
+    let _ = configure_ofrp_socket_with_profile(stream, LanLinkProfile::EthernetDirect)?;
     Ok(())
 }
 
 // ============================================================================
-// Pure-Rust IEEE-754 FP16 / BF16 / FP8-E4M3 Wire Activation Codecs
+// Pure-Rust + Hardware-Accelerated (F16C / AVX2 / L1-LUT) Wire Codecs
 // ============================================================================
 
-/// Round-to-nearest-even IEEE-754 `f32 -> f16` bits.
+/// Round-to-nearest-even IEEE-754 `f32 -> f16` bits (exact bit-for-bit parity with x86 F16C).
 #[inline]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
@@ -466,11 +1139,11 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7c00; // overflow to Inf
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign; // underflow to signed zero
     }
     if unbiased < -14 {
-        // Subnormal f16
+        // Subnormal f16 (including tie-to-even boundary at unbiased == -25)
         let shift = (-14 - unbiased) as u32;
         let m = 0x0080_0000 | mant;
         let shifted = m >> (shift + 13);
@@ -543,85 +1216,445 @@ pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// Converts `f32` to FP8 E4M3FN (`S=1, E=4, M=3, bias=7`, max finite `448.0`).
+/// Compile-time 1 KiB L1-resident lookup table decoding every FP8 E4M3FN byte to exact `f32`.
+const FP8_E4M3_DECODE_LUT: [f32; 256] = {
+    let mut lut = [0.0_f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let byte = i as u8;
+        let sign_bit = ((byte & 0x80) as u32) << 24;
+        let exp = (byte >> 3) & 0x0f;
+        let mant = byte & 0x07;
+        lut[i] = if exp == 0x0f && mant == 0x07 {
+            f32::NAN
+        } else if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign_bit)
+            } else {
+                let mut m = mant as u32;
+                let mut e = 127 - 6;
+                while (m & 0x08) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                f32::from_bits(sign_bit | (e << 23) | ((m & 0x07) << 20))
+            }
+        } else {
+            let f32_exp = (exp as u32) + (127 - 7);
+            let f32_mant = (mant as u32) << 20;
+            f32::from_bits(sign_bit | (f32_exp << 23) | f32_mant)
+        };
+        i += 1;
+    }
+    lut
+};
+
+/// Converts `f32` to FP8 E4M3FN (`S=1, E=4, M=3, bias=7`, max finite `448.0`) using
+/// branch-minimal integer bit operations.
 #[inline]
 pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
-    if val.is_nan() {
-        return 0x7f;
+    let bits = val.to_bits();
+    let abs_bits = bits & 0x7fff_ffff;
+    if abs_bits > 0x7f80_0000 {
+        return 0x7f; // NaN
     }
-    let sign: u8 = if val.is_sign_negative() { 0x80 } else { 0x00 };
-    let abs = val.abs();
-    if abs >= 448.0 {
-        return sign | 0x7e; // max finite E4M3FN = 448.0
+    let sign = ((bits >> 24) & 0x80) as u8;
+    // 448.0_f32.to_bits() == 0x43e0_0000 (saturates >= 448.0 and +/-Inf to max finite E4M3FN)
+    if abs_bits >= 0x43e0_0000 {
+        return sign | 0x7e;
     }
-    if abs < 1.0 / 512.0 {
+    // (1.0 / 512.0)_f32.to_bits() == 0x3b00_0000
+    if abs_bits < 0x3b00_0000 {
         return sign;
     }
-    let bits = abs.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
-    if exp < -6 {
-        // Subnormal E4M3: value = (m / 8) * 2^-6 = m * 2^-9
-        let scaled = (abs * 512.0).round() as u8;
+    // (1.0 / 64.0)_f32.to_bits() == 0x3c80_0000 (subnormal E4M3 boundary: exp < -6)
+    if abs_bits < 0x3c80_0000 {
+        let scaled = (f32::from_bits(abs_bits) * 512.0).round() as u8;
         return sign | scaled.min(7);
     }
-    let e4 = (exp + 7) as u8;
+    let e4 = ((abs_bits >> 23) - 120) as u8;
+    let mant = abs_bits & 0x007f_ffff;
     let m3 = (mant >> 20) as u8;
     let rem = mant & 0x000f_ffff;
-    let round = if rem > 0x0008_0000 || (rem == 0x0008_0000 && (m3 & 1) != 0) {
-        1u8
-    } else {
-        0u8
-    };
+    let round = u8::from(rem > 0x0008_0000 || (rem == 0x0008_0000 && (m3 & 1) != 0));
     let raw = ((e4 << 3) | m3).wrapping_add(round);
     sign | raw.min(0x7e)
 }
 
-/// Converts FP8 E4M3FN byte to `f32`.
+/// Converts FP8 E4M3FN byte to exact `f32` via L1-resident compile-time LUT.
 #[inline]
 pub fn fp8_e4m3_to_f32(byte: u8) -> f32 {
-    let sign = if (byte & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
-    let exp = (byte >> 3) & 0x0f;
-    let mant = byte & 0x07;
-    if exp == 0x0f && mant == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        return sign * (mant as f32) * (1.0_f32 / 512.0_f32);
-    }
-    let val = (1.0_f32 + (mant as f32) / 8.0_f32) * 2.0_f32.powi((exp as i32) - 7);
-    sign * val
+    FP8_E4M3_DECODE_LUT[byte as usize]
 }
 
-/// Encodes an `f32` activation slice into `dst` (clearing `dst` first, reusing allocation).
-pub fn encode_activations(src: &[f32], dtype: WireDtype, dst: &mut Vec<u8>) {
-    dst.clear();
-    dst.reserve(src.len() * dtype.elem_bytes());
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn encode_fp16_f16c(src: &[f32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, _mm256_cvtps_ph, _mm256_loadu_ps, _mm_storeu_si128, _MM_FROUND_TO_NEAREST_INT,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, _mm256_cvtps_ph, _mm256_loadu_ps, _mm_storeu_si128, _MM_FROUND_TO_NEAREST_INT,
+    };
+
+    const ROUND_RNE: i32 = _MM_FROUND_TO_NEAREST_INT;
+    let n = src.len();
+    let mut i = 0usize;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let v0 = _mm256_loadu_ps(src_ptr.add(i));
+        let v1 = _mm256_loadu_ps(src_ptr.add(i + 8));
+        let h0 = _mm256_cvtps_ph::<ROUND_RNE>(v0);
+        let h1 = _mm256_cvtps_ph::<ROUND_RNE>(v1);
+        _mm_storeu_si128(dst_ptr.add(i * 2).cast::<__m128i>(), h0);
+        _mm_storeu_si128(dst_ptr.add((i + 8) * 2).cast::<__m128i>(), h1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(src_ptr.add(i));
+        let h = _mm256_cvtps_ph::<ROUND_RNE>(v);
+        _mm_storeu_si128(dst_ptr.add(i * 2).cast::<__m128i>(), h);
+        i += 8;
+    }
+    while i < n {
+        let b = f32_to_f16_bits(*src_ptr.add(i)).to_le_bytes();
+        *dst_ptr.add(i * 2) = b[0];
+        *dst_ptr.add(i * 2 + 1) = b[1];
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn decode_fp16_f16c(src: &[u8], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{__m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+
+    let n = dst.len();
+    let mut i = 0usize;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let h0 = _mm_loadu_si128(src_ptr.add(i * 2).cast::<__m128i>());
+        let h1 = _mm_loadu_si128(src_ptr.add((i + 8) * 2).cast::<__m128i>());
+        let v0 = _mm256_cvtph_ps(h0);
+        let v1 = _mm256_cvtph_ps(h1);
+        _mm256_storeu_ps(dst_ptr.add(i), v0);
+        _mm256_storeu_ps(dst_ptr.add(i + 8), v1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(src_ptr.add(i * 2).cast::<__m128i>());
+        let v = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dst_ptr.add(i), v);
+        i += 8;
+    }
+    while i < n {
+        let lo = *src_ptr.add(i * 2);
+        let hi = *src_ptr.add(i * 2 + 1);
+        *dst_ptr.add(i) = f16_bits_to_f32(u16::from_le_bytes([lo, hi]));
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_bf16_avx2(src: &[f32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8,
+        _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_or_si256, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_srli_epi32, _mm256_storeu_si256, _mm_packus_epi32, _mm_storeu_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8,
+        _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_or_si256, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_srli_epi32, _mm256_storeu_si256, _mm_packus_epi32, _mm_storeu_si128,
+    };
+
+    let abs_mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
+    let inf_bits = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
+    let round_base = _mm256_set1_epi32(0x7fff);
+    let ones = _mm256_set1_epi32(1);
+    let qnan_bit = _mm256_set1_epi32(0x0040);
+
+    let convert8 = |bits: __m256i| -> __m256i {
+        let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(bits, abs_mask), inf_bits);
+        let shifted = _mm256_srli_epi32(bits, 16);
+        let lsb = _mm256_and_si256(shifted, ones);
+        let bias = _mm256_add_epi32(round_base, lsb);
+        let rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+        let qnan = _mm256_or_si256(shifted, qnan_bit);
+        _mm256_blendv_epi8(rounded, qnan, is_nan)
+    };
+
+    let n = src.len();
+    let mut i = 0usize;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let b0 = _mm256_loadu_si256(src_ptr.add(i).cast::<__m256i>());
+        let b1 = _mm256_loadu_si256(src_ptr.add(i + 8).cast::<__m256i>());
+        let bf0 = convert8(b0);
+        let bf1 = convert8(b1);
+        let packed = _mm256_packus_epi32(bf0, bf1);
+        let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+        _mm256_storeu_si256(dst_ptr.add(i * 2).cast::<__m256i>(), ordered);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let b0 = _mm256_loadu_si256(src_ptr.add(i).cast::<__m256i>());
+        let bf0 = convert8(b0);
+        let lo = _mm256_castsi256_si128(bf0);
+        let hi = _mm256_extracti128_si256::<1>(bf0);
+        let packed = _mm_packus_epi32(lo, hi);
+        _mm_storeu_si128(dst_ptr.add(i * 2).cast::<__m128i>(), packed);
+        i += 8;
+    }
+    while i < n {
+        let b = f32_to_bf16_bits(*src_ptr.add(i)).to_le_bytes();
+        *dst_ptr.add(i * 2) = b[0];
+        *dst_ptr.add(i * 2 + 1) = b[1];
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bf16_avx2(src: &[u8], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, __m256i, _mm256_cvtepu16_epi32, _mm256_slli_epi32, _mm256_storeu_si256,
+        _mm_loadu_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm256_cvtepu16_epi32, _mm256_slli_epi32, _mm256_storeu_si256,
+        _mm_loadu_si128,
+    };
+
+    let n = dst.len();
+    let mut i = 0usize;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let h0 = _mm_loadu_si128(src_ptr.add(i * 2).cast::<__m128i>());
+        let h1 = _mm_loadu_si128(src_ptr.add((i + 8) * 2).cast::<__m128i>());
+        let v0 = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h0));
+        let v1 = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h1));
+        _mm256_storeu_si256(dst_ptr.add(i).cast::<__m256i>(), v0);
+        _mm256_storeu_si256(dst_ptr.add(i + 8).cast::<__m256i>(), v1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(src_ptr.add(i * 2).cast::<__m128i>());
+        let v = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h));
+        _mm256_storeu_si256(dst_ptr.add(i).cast::<__m256i>(), v);
+        i += 8;
+    }
+    while i < n {
+        let lo = *src_ptr.add(i * 2);
+        let hi = *src_ptr.add(i * 2 + 1);
+        *dst_ptr.add(i) = bf16_bits_to_f32(u16::from_le_bytes([lo, hi]));
+        i += 1;
+    }
+}
+
+/// Zero-copy encodes an `f32` activation slice directly into a caller-provided pre-sized `dst`
+/// byte slice (e.g. inside an [`AlignedFrameBuffer`] payload region).
+pub fn encode_activations_into(
+    src: &[f32],
+    dtype: WireDtype,
+    dst: &mut [u8],
+) -> Result<(), ProtocolError> {
+    let expected_bytes = src
+        .len()
+        .checked_mul(dtype.elem_bytes())
+        .ok_or_else(|| ProtocolError::InvalidPayload("encode byte length overflow".into()))?;
+    if dst.len() != expected_bytes {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "encode_activations_into dst len {} != expected {} ({} elems x {:?})",
+            dst.len(),
+            expected_bytes,
+            src.len(),
+            dtype
+        )));
+    }
+    if src.is_empty() {
+        return Ok(());
+    }
     match dtype {
         WireDtype::Fp16 => {
-            for &v in src {
-                dst.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                // SAFETY: AVX + F16C runtime-checked; `dst.len() == src.len() * 2`.
+                unsafe { encode_fp16_f16c(src, dst) };
+                return Ok(());
+            }
+            for (&v, out) in src.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+                *out = f32_to_f16_bits(v).to_le_bytes();
             }
         }
         WireDtype::Bf16 => {
-            for &v in src {
-                dst.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 runtime-checked; `dst.len() == src.len() * 2`.
+                unsafe { encode_bf16_avx2(src, dst) };
+                return Ok(());
+            }
+            for (&v, out) in src.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+                *out = f32_to_bf16_bits(v).to_le_bytes();
             }
         }
         WireDtype::Fp8E4M3 => {
-            for &v in src {
-                dst.push(f32_to_fp8_e4m3(v));
+            let mut i = 0usize;
+            let n = src.len();
+            while i + 4 <= n {
+                dst[i] = f32_to_fp8_e4m3(src[i]);
+                dst[i + 1] = f32_to_fp8_e4m3(src[i + 1]);
+                dst[i + 2] = f32_to_fp8_e4m3(src[i + 2]);
+                dst[i + 3] = f32_to_fp8_e4m3(src[i + 3]);
+                i += 4;
+            }
+            while i < n {
+                dst[i] = f32_to_fp8_e4m3(src[i]);
+                i += 1;
             }
         }
         WireDtype::F32 => {
-            for &v in src {
-                dst.extend_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `src` is initialized `&[f32]`, `dst` is uniquely borrowed `&mut [u8]`
+                // of exact length `src.len() * 4`; byte copy has alignment 1 (zero UB).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().cast::<u8>(),
+                        dst.as_mut_ptr(),
+                        expected_bytes,
+                    );
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (&v, out) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                    *out = v.to_le_bytes();
+                }
             }
         }
     }
+    Ok(())
 }
 
-/// Decodes raw wire activation bytes into `dst` (clearing `dst` first, reusing allocation).
+/// Zero-copy decodes raw wire activation bytes directly into a caller-provided pre-sized `dst`
+/// `f32` slice.
+pub fn decode_activations_into(
+    src: &[u8],
+    dtype: WireDtype,
+    dst: &mut [f32],
+) -> Result<(), ProtocolError> {
+    let eb = dtype.elem_bytes();
+    if !src.len().is_multiple_of(eb) {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "wire activation byte length {} not divisible by elem size {} ({:?})",
+            src.len(),
+            eb,
+            dtype
+        )));
+    }
+    let count = src.len() / eb;
+    if dst.len() != count {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "decode_activations_into dst len {} != expected {} ({} wire bytes, {:?})",
+            dst.len(),
+            count,
+            src.len(),
+            dtype
+        )));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    match dtype {
+        WireDtype::Fp16 => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                // SAFETY: AVX + F16C runtime-checked; `src.len() == dst.len() * 2`.
+                unsafe { decode_fp16_f16c(src, dst) };
+                return Ok(());
+            }
+            for (&chunk, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                *out = f16_bits_to_f32(u16::from_le_bytes(chunk));
+            }
+        }
+        WireDtype::Bf16 => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 runtime-checked; `src.len() == dst.len() * 2`.
+                unsafe { decode_bf16_avx2(src, dst) };
+                return Ok(());
+            }
+            for (&chunk, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                *out = bf16_bits_to_f32(u16::from_le_bytes(chunk));
+            }
+        }
+        WireDtype::Fp8E4M3 => {
+            let mut i = 0usize;
+            while i + 4 <= count {
+                dst[i] = FP8_E4M3_DECODE_LUT[src[i] as usize];
+                dst[i + 1] = FP8_E4M3_DECODE_LUT[src[i + 1] as usize];
+                dst[i + 2] = FP8_E4M3_DECODE_LUT[src[i + 2] as usize];
+                dst[i + 3] = FP8_E4M3_DECODE_LUT[src[i + 3] as usize];
+                i += 4;
+            }
+            while i < count {
+                dst[i] = FP8_E4M3_DECODE_LUT[src[i] as usize];
+                i += 1;
+            }
+        }
+        WireDtype::F32 => {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `src` is valid `&[u8]` of exact length `dst.len() * 4` and non-overlapping
+                // with `dst`; `copy_nonoverlapping` operates at byte alignment (safe for unaligned `src`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        dst.as_mut_ptr().cast::<u8>(),
+                        src.len(),
+                    );
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (&chunk, out) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                    *out = f32::from_le_bytes(chunk);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encodes an `f32` activation slice into `dst` (reusing allocation, accelerated via F16C/AVX2/LUT).
+pub fn encode_activations(src: &[f32], dtype: WireDtype, dst: &mut Vec<u8>) {
+    let needed = src.len() * dtype.elem_bytes();
+    dst.resize(needed, 0);
+    let _ = encode_activations_into(src, dtype, dst);
+}
+
+/// Decodes raw wire activation bytes into `dst` (reusing allocation, accelerated via F16C/AVX2/LUT).
 pub fn decode_activations(
     src: &[u8],
     dtype: WireDtype,
@@ -637,36 +1670,14 @@ pub fn decode_activations(
         )));
     }
     let count = src.len() / eb;
-    dst.clear();
-    dst.reserve(count);
-    match dtype {
-        WireDtype::Fp16 => {
-            for &chunk in src.as_chunks::<2>().0 {
-                dst.push(f16_bits_to_f32(u16::from_le_bytes(chunk)));
-            }
-        }
-        WireDtype::Bf16 => {
-            for &chunk in src.as_chunks::<2>().0 {
-                dst.push(bf16_bits_to_f32(u16::from_le_bytes(chunk)));
-            }
-        }
-        WireDtype::Fp8E4M3 => {
-            for &b in src {
-                dst.push(fp8_e4m3_to_f32(b));
-            }
-        }
-        WireDtype::F32 => {
-            for &chunk in src.as_chunks::<4>().0 {
-                dst.push(f32::from_le_bytes(chunk));
-            }
-        }
-    }
-    Ok(())
+    dst.resize(count, 0.0);
+    decode_activations_into(src, dtype, dst)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn header_roundtrip_all_fields() {
@@ -685,6 +1696,7 @@ mod tests {
         let decoded = RpcStageFrameHeader::decode(&encoded).expect("decode valid header");
         assert_eq!(h, decoded);
         assert_eq!(decoded.expected_activation_bytes(), 16384);
+        assert_eq!(decoded.validate_forward_payload_len().unwrap(), 16384);
     }
 
     #[test]
@@ -703,6 +1715,73 @@ mod tests {
             RpcStageFrameHeader::decode(&big_raw),
             Err(ProtocolError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn header_rejects_bad_version_unknown_op_unknown_dtype_and_stale_epoch() {
+        let mut raw = RpcStageFrameHeader::new(OpKind::LoadPlan, 10).encode();
+        raw[4..6].copy_from_slice(&99u16.to_le_bytes());
+        assert!(matches!(
+            RpcStageFrameHeader::decode(&raw),
+            Err(ProtocolError::UnsupportedVersion(99))
+        ));
+
+        let mut raw_op = RpcStageFrameHeader::new(OpKind::LoadPlan, 10).encode();
+        raw_op[6..8].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert!(matches!(
+            RpcStageFrameHeader::decode(&raw_op),
+            Err(ProtocolError::UnknownOpKind(0x1234))
+        ));
+
+        let mut raw_dt = RpcStageFrameHeader::new(OpKind::ForwardStage, 10).encode();
+        raw_dt[28] = 99;
+        assert!(matches!(
+            RpcStageFrameHeader::decode(&raw_dt),
+            Err(ProtocolError::UnknownWireDtype(99))
+        ));
+
+        let h = RpcStageFrameHeader::new(OpKind::KvRollback, 4);
+        assert!(matches!(
+            h.check_epoch(5),
+            Err(ProtocolError::StaleEpoch {
+                got: 4,
+                expected_min: 5
+            })
+        ));
+        assert!(h.check_epoch(4).is_ok());
+    }
+
+    #[test]
+    fn header_encode_decode_slice_and_frame_envelope_zero_copy() {
+        let mut buf = AlignedFrameBuffer::with_capacity_pinned(OFRP_DEFAULT_FRAME_CAPACITY);
+        assert!(buf.is_aligned_64());
+        assert!(buf.is_page_aligned());
+
+        let mut h = RpcStageFrameHeader::new(OpKind::ForwardStage, 77);
+        h.stage_id = 1;
+        h.seq_id = 7;
+        h.start_pos = 128;
+        h.batch_tokens = 2;
+        h.hidden_dim = 8;
+        h.wire_dtype = WireDtype::Fp16;
+        h.flags = flags::CAPTURE_SSM_CKPT;
+
+        let input: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.25).collect();
+        let frame = buf
+            .encode_forward_stage_f32(&h, &input)
+            .expect("encode contiguous frame");
+        assert_eq!(frame.len(), OFRP_HEADER_BYTES + 32);
+
+        let env = FrameEnvelope::parse(frame).expect("zero-copy parse");
+        assert_eq!(env.header.cluster_epoch, 77);
+        assert_eq!(env.header.payload_bytes, 32);
+        assert_eq!(env.payload.len(), 32);
+        assert_eq!(env.wire_bytes(), OFRP_HEADER_BYTES + 32);
+
+        let mut decoded = [0.0_f32; 16];
+        decode_activations_into(env.payload, env.header.wire_dtype, &mut decoded)
+            .expect("decode into slice");
+        assert_eq!(decoded.as_slice(), input.as_slice());
     }
 
     #[test]
@@ -726,6 +1805,285 @@ mod tests {
                     (a - b).abs() <= tol,
                     "dtype={dt:?} expected {a} got {b} (tol {tol})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fp16_codec_matches_scalar_all_65536_decode_and_edge_encodes() {
+        // Exhaustive all-65,536 u16 bit patterns decode parity between F16C/SIMD and scalar.
+        let mut wire = Vec::with_capacity(65536 * 2);
+        for bits in 0u16..=u16::MAX {
+            wire.extend_from_slice(&bits.to_le_bytes());
+        }
+        let mut simd_decoded = Vec::new();
+        decode_activations(&wire, WireDtype::Fp16, &mut simd_decoded).expect("decode all 65536");
+        assert_eq!(simd_decoded.len(), 65536);
+        for bits in 0u16..=u16::MAX {
+            let scalar = f16_bits_to_f32(bits);
+            let got = simd_decoded[bits as usize];
+            if scalar.is_nan() {
+                assert!(got.is_nan(), "bits={bits:#06x} expected NaN got {got}");
+            } else {
+                assert_eq!(
+                    scalar.to_bits(),
+                    got.to_bits(),
+                    "f16 decode mismatch at bits={bits:#06x}: scalar={scalar} got={got}"
+                );
+            }
+        }
+
+        // Edge-case encode parity (normals, subnormals, RNE ties, -0.0, +/-Inf, overflow, odd tail).
+        let mut edge_vals: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            65504.0,
+            -65504.0,
+            65520.0, // overflows f16 to +Inf
+            -65520.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            2.0_f32.powi(-14),        // smallest normal f16
+            2.0_f32.powi(-15),        // largest subnormal f16
+            2.0_f32.powi(-24),        // smallest subnormal f16
+            2.0_f32.powi(-25),        // exact tie -> rounds to 0
+            1.5 * 2.0_f32.powi(-25),  // rounds up to 0x0001
+            2.0_f32.powi(-26),        // underflows to 0
+            -1.5 * 2.0_f32.powi(-25), // negative subnormal round up
+            1.0 + 2.0_f32.powi(-11),  // exact RNE tie (even -> round down)
+            1.0 + 3.0 * 2.0_f32.powi(-11), // exact RNE tie (odd -> round up)
+        ];
+        // Add 37 extra non-power-of-two values to test 16-wide, 8-wide, and scalar tail paths.
+        for k in -18..=18 {
+            edge_vals.push((k as f32) * 0.371_25 + 0.001_953_125);
+        }
+        let mut encoded = Vec::new();
+        encode_activations(&edge_vals, WireDtype::Fp16, &mut encoded);
+        for (idx, (&val, &chunk)) in edge_vals
+            .iter()
+            .zip(encoded.as_chunks::<2>().0.iter())
+            .enumerate()
+        {
+            let got_bits = u16::from_le_bytes(chunk);
+            let exp_bits = f32_to_f16_bits(val);
+            if val.is_nan() {
+                assert!(
+                    f16_bits_to_f32(got_bits).is_nan(),
+                    "idx={idx} expected NaN f16 bits, got {got_bits:#06x}"
+                );
+            } else {
+                assert_eq!(
+                    got_bits, exp_bits,
+                    "f16 encode mismatch idx={idx} val={val} ({:#010x}): got={got_bits:#06x} exp={exp_bits:#06x}",
+                    val.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_codec_matches_scalar_exact_bit_for_bit() {
+        let mut vals = vec![
+            0.0_f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x3f80_8000), // exact RNE tie (even -> 0x3f80)
+            f32::from_bits(0x3f81_8000), // exact RNE tie (odd -> 0x3f82)
+            f32::from_bits(0x3f80_8001), // above tie -> 0x3f81
+            f32::from_bits(0xbf81_8000), // negative tie (odd -> 0xbf82)
+            f32::from_bits(0x7fc0_0001), // qNaN
+            f32::from_bits(0x7f80_0001), // sNaN -> qNaN
+        ];
+        for i in 0..73 {
+            vals.push(((i as f32) - 36.5) * 1.337_123);
+        }
+
+        let mut encoded = Vec::new();
+        encode_activations(&vals, WireDtype::Bf16, &mut encoded);
+        for (idx, (&val, &chunk)) in vals
+            .iter()
+            .zip(encoded.as_chunks::<2>().0.iter())
+            .enumerate()
+        {
+            let got = u16::from_le_bytes(chunk);
+            let exp = f32_to_bf16_bits(val);
+            assert_eq!(
+                got, exp,
+                "bf16 encode mismatch idx={idx} val={val} ({:#010x}): got={got:#06x} exp={exp:#06x}",
+                val.to_bits()
+            );
+        }
+
+        let mut decoded = Vec::new();
+        decode_activations(&encoded, WireDtype::Bf16, &mut decoded).expect("decode bf16");
+        for (idx, (&chunk, &got)) in encoded
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(decoded.iter())
+            .enumerate()
+        {
+            let exp = bf16_bits_to_f32(u16::from_le_bytes(chunk));
+            if exp.is_nan() {
+                assert!(got.is_nan(), "bf16 decode idx={idx} expected NaN");
+            } else {
+                assert_eq!(got.to_bits(), exp.to_bits(), "bf16 decode mismatch idx={idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_e4m3_lut_matches_reference_all_256_values() {
+        fn ref_fp8_to_f32(byte: u8) -> f32 {
+            let sign = if (byte & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
+            let exp = (byte >> 3) & 0x0f;
+            let mant = byte & 0x07;
+            if exp == 0x0f && mant == 0x07 {
+                return f32::NAN;
+            }
+            if exp == 0 {
+                return sign * (mant as f32) * (1.0_f32 / 512.0_f32);
+            }
+            let val = (1.0_f32 + (mant as f32) / 8.0_f32) * 2.0_f32.powi((exp as i32) - 7);
+            sign * val
+        }
+
+        for b in 0u8..=u8::MAX {
+            let lut_val = fp8_e4m3_to_f32(b);
+            let ref_val = ref_fp8_to_f32(b);
+            if ref_val.is_nan() {
+                assert!(lut_val.is_nan(), "byte={b:#04x} expected NaN");
+            } else {
+                assert_eq!(
+                    lut_val.to_bits(),
+                    ref_val.to_bits(),
+                    "FP8 LUT mismatch at byte={b:#04x}: lut={lut_val} ref={ref_val}"
+                );
+                // Re-encoding every representable finite E4M3 value must round-trip exactly.
+                let reencoded = f32_to_fp8_e4m3(lut_val);
+                assert_eq!(
+                    reencoded, b,
+                    "FP8 roundtrip mismatch byte={b:#04x} val={lut_val} -> {reencoded:#04x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_frame_buffer_alignment_growth_and_zero_steady_state_reallocs() {
+        let mut buf = AlignedFrameBuffer::with_capacity_pinned(OFRP_DEFAULT_FRAME_CAPACITY);
+        assert!(buf.is_aligned_64());
+        assert!(buf.is_page_aligned());
+        assert_eq!(buf.capacity(), OFRP_DEFAULT_FRAME_CAPACITY);
+        assert_eq!(buf.alloc_count(), 1);
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, 9);
+        hdr.batch_tokens = 4;
+        hdr.hidden_dim = 2048;
+        hdr.wire_dtype = WireDtype::Fp16;
+        let input = vec![1.25_f32; 4 * 2048];
+
+        for _ in 0..512 {
+            let bytes = buf
+                .encode_forward_stage_f32(&hdr, &input)
+                .expect("steady-state encode");
+            assert_eq!(bytes.len(), OFRP_HEADER_BYTES + 4 * 2048 * 2);
+        }
+        assert_eq!(
+            buf.alloc_count(),
+            1,
+            "steady-state frames within capacity must perform ZERO heap allocations"
+        );
+
+        // Growth must preserve existing bytes and maintain 4 KiB / 64 B alignment.
+        let big_len = OFRP_DEFAULT_FRAME_CAPACITY + 8192;
+        buf.reserve(big_len);
+        assert!(buf.capacity() >= big_len);
+        assert!(buf.is_aligned_64());
+        assert!(buf.is_page_aligned());
+        assert_eq!(buf.alloc_count(), 2);
+        let env = FrameEnvelope::parse(buf.as_slice()).expect("preserved frame after grow");
+        assert_eq!(env.header.cluster_epoch, 9);
+
+        // Pool reuses buffers without re-allocating.
+        let pool = FrameBufferPool::new(OFRP_DEFAULT_FRAME_CAPACITY, true, 4);
+        let b1 = pool.acquire(4096);
+        let a1 = b1.alloc_count();
+        pool.release(b1);
+        assert_eq!(pool.pooled_count(), 1);
+        let b2 = pool.acquire(4096);
+        assert_eq!(b2.alloc_count(), a1);
+    }
+
+    #[test]
+    fn measure_zero_copy_ofrp_framing_overhead_us() {
+        // Measure Qwen4-35B-A3B realistic decode (m=1, h=2048) and speculative (m=4, h=2048)
+        // zero-copy framing across Fp16, Bf16, Fp8E4M3, and F32.
+        const HIDDEN: u16 = 2048;
+        const ITERS: usize = 2000;
+
+        let mut frame_buf = AlignedFrameBuffer::with_capacity_pinned(OFRP_DEFAULT_FRAME_CAPACITY);
+
+        for batch in [1u16, 4u16] {
+            let input: Vec<f32> = (0..(batch as usize * HIDDEN as usize))
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.0625)
+                .collect();
+            let mut out = vec![0.0_f32; input.len()];
+
+            for dt in [
+                WireDtype::Fp16,
+                WireDtype::Bf16,
+                WireDtype::Fp8E4M3,
+                WireDtype::F32,
+            ] {
+                let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, 42);
+                hdr.stage_id = 1;
+                hdr.seq_id = 1;
+                hdr.batch_tokens = batch;
+                hdr.hidden_dim = HIDDEN;
+                hdr.wire_dtype = dt;
+
+                // Warmup
+                for _ in 0..64 {
+                    let raw = frame_buf.encode_forward_stage_f32(&hdr, &input).unwrap();
+                    let env = FrameEnvelope::parse(raw).unwrap();
+                    decode_activations_into(env.payload, env.header.wire_dtype, &mut out).unwrap();
+                }
+                let allocs_before = frame_buf.alloc_count();
+
+                let t0 = Instant::now();
+                for step in 0..ITERS {
+                    hdr.start_pos = step as u32;
+                    let raw = frame_buf.encode_forward_stage_f32(&hdr, &input).unwrap();
+                    let env = FrameEnvelope::parse(raw).unwrap();
+                    decode_activations_into(env.payload, env.header.wire_dtype, &mut out).unwrap();
+                }
+                let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+                let avg_us = elapsed_us / (ITERS as f64);
+                assert_eq!(frame_buf.alloc_count(), allocs_before);
+                eprintln!(
+                    "[OFRP framing bench] m={batch} hidden={HIDDEN} dtype={dt:?}: {avg_us:.3} us/frame (encode+hdr+decode, aligned_64={}, page_aligned={}, pinned={})",
+                    frame_buf.is_aligned_64(),
+                    frame_buf.is_page_aligned(),
+                    frame_buf.is_pinned(),
+                );
+                // Enforce strict < 10 us framing budget on m=1 decode (and Fp16/Bf16/F32 on m=4) in release.
+                if !cfg!(debug_assertions) && (batch == 1 || dt != WireDtype::Fp8E4M3) {
+                    assert!(
+                        avg_us < OFRP_FRAMING_OVERHEAD_BUDGET_US as f64,
+                        "OFRP framing overhead {avg_us:.3} us exceeded < {OFRP_FRAMING_OVERHEAD_BUDGET_US} us budget for m={batch} {dt:?}"
+                    );
+                }
             }
         }
     }
