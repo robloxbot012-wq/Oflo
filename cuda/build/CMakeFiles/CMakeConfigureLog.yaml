@@ -84645,3 +84645,103 @@ events:
         - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\winrt"
         - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\cppwinrt"
 ...
+
+---
+events:
+  -
+    kind: "find-v1"
+    backtrace:
+      - "C:/Users/Jaydon/AppData/Local/oflo-toolchain/cmake/cmake-4.5.2-windows-x86_64/share/cmake-4.5/Modules/FindCUDAToolkit.cmake:1146 (find_path)"
+      - "CMakeLists.txt:8 (find_package)"
+    mode: "path"
+    variable: "CUDAToolkit_CUBLAS_INCLUDE_DIR"
+    description: "Path to a file."
+    settings:
+      SearchFramework: "NEVER"
+      SearchAppBundle: "NEVER"
+      CMAKE_FIND_USE_CMAKE_PATH: true
+      CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH: true
+      CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH: true
+      CMAKE_FIND_USE_CMAKE_SYSTEM_PATH: true
+      CMAKE_FIND_USE_INSTALL_PREFIX: true
+    names:
+      - "cublas_v2.h"
+    candidate_directories:
+      - "C:/Users/Jaydon/AppData/Local/oflo-toolchain/cuda-12.9.1/include/"
+    searched_directories:
+      - "C:/Users/Jaydon/AppData/Local/oflo-toolchain/cuda-12.9.1/include/cublas_v2.h"
+    found: false
+    search_context:
+      package_stack:
+        -
+          package_paths:
+            - "C:/Users/Jaydon/AppData/Local/oflo-toolchain/cuda-12.9.1"
+      ENV{PATH}:
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\VC\\VCPackages"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\TestWindow"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\MSBuild\\Current\\bin\\Roslyn"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Team Tools\\DiagnosticsHub\\Collector"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\Extensions\\Microsoft\\CodeCoverage.Console"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\\\x64"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\\\x64"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\\\MSBuild\\Current\\Bin\\amd64"
+        - "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\Tools\\"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\oflo-toolchain\\cuda-12.9.1\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\oflo-toolchain\\cmake\\cmake-4.5.2-windows-x86_64\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\oflo-toolchain\\ninja"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Microsoft\\WinGet\\Links"
+        - "C:\\Users\\Jaydon\\.gemini\\antigravity\\plugin_cli_shims\\agy-plugin-cli-2731459004"
+        - "C:/Users/Jaydon/.gemini/antigravity/bin"
+        - "C:\\Users\\Jaydon\\AppData\\Roaming\\Antigravity\\bin"
+        - "C:\\Program Files\\OpenSSH"
+        - "C:\\WINDOWS\\system32"
+        - "C:\\WINDOWS"
+        - "C:\\WINDOWS\\System32\\Wbem"
+        - "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\"
+        - "C:\\WINDOWS\\System32\\OpenSSH\\"
+        - "C:\\Program Files\\NVIDIA Corporation\\NVIDIA App\\NvDLISR"
+        - "C:\\Program Files (x86)\\NVIDIA Corporation\\PhysX\\Common"
+        - "C:\\Program Files\\dotnet\\"
+        - "C:\\Program Files\\Tailscale\\"
+        - "C:\\Program Files\\Git\\cmd"
+        - "C:\\Program Files\\Arduino CLI\\"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\agy\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\hermes\\bin"
+        - "C:\\Users\\Jaydon\\.grok\\tools\\node-v22.22.0-win-x64"
+        - "C:\\Users\\Jaydon\\.cargo\\bin"
+        - "C:\\Users\\Jaydon\\.grok\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Microsoft\\WindowsApps"
+        - "C:\\Users\\Jaydon\\.dotnet\\tools"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Python\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Programs\\Microsoft VS Code\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Programs\\Ollama"
+        - "C:\\Users\\Jaydon\\.lmstudio\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Programs\\DockerDesktop\\resources\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Microsoft\\WinGet\\Packages\\LilyPond.LilyPond_Microsoft.Winget.Source_8wekyb3d8bbwe\\lilypond-2.24.4\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Microsoft\\WinGet\\Packages\\GitHub.cli_Microsoft.Winget.Source_8wekyb3d8bbwe\\bin"
+        - "C:\\Users\\Jaydon\\AppData\\Local\\Microsoft\\WinGet\\Packages\\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe"
+        - "C:/Users/Jaydon/.gemini/antigravity/plugin_bin/gmail"
+        - "C:/Users/Jaydon/.gemini/antigravity/plugin_bin/gslides"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\VC\\Linux\\bin\\ConnectionManagerExe"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\vcpkg"
+      CMAKE_INSTALL_PREFIX: "C:/Program Files (x86)/oflo_cuda_kernels"
+      CMAKE_SYSTEM_PREFIX_PATH:
+        - "C:/Program Files"
+        - "C:/Program Files (x86)"
+        - "C:/Users/Jaydon/AppData/Local/oflo-toolchain/cmake/cmake-4.5.2-windows-x86_64"
+        - "C:/Program Files (x86)/oflo_cuda_kernels"
+      ENV{INCLUDE}:
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\include"
+        - "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\VS\\include"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\include\\10.0.26100.0\\ucrt"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\um"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\shared"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\winrt"
+        - "C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\cppwinrt"
+...

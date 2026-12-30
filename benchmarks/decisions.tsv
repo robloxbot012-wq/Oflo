@@ -20,3 +20,13 @@ W2	W2-S07	Cloud	rust/oflo-cpu/src/pool.rs;rust/oflo-cpu/src/hybrid_exec.rs	17.56
 W2	W2-S08	Cloud	rust/oflo-tier/src/wddm_budget.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
 W2	W2-S09	Cloud	rust/oflo-bw/src/engram_ple.rs;rust/oflo-tier/src/prefetch.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
 W2	W2-S10	Cloud	rust/oflo-bw/src/cache.rs;rust/oflo-bw/src/nvme_overlapped.rs;rust/oflo-cpu/src/avx2_fallback.rs	17.56	46.93	124.29	1077.88	16477.7	1900.0	0.000039	true	0.0	KEEP	cffc84f
+W3	W3-S01	Cloud	cuda/kernels/common/moe_router_mailbox.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S02	Cloud	rust/oflo-tier/src/moe_cache.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S03	Cloud	rust/oflo-tier/src/union_batch.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S04	Cloud	cuda/kernels/sm120/moe_grouped_sm120.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S05	Cloud	cuda/kernels/sm120/moe_overlap_sched.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S06	Cloud	cuda/kernels/sm120/dequant_iq_sm120.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S07	Cloud	cuda/kernels/sm100/moe_grouped_sm100.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S08	Cloud	rust/oflo-tier/src/moe_lookahead.rs;rust/oflo-tier/src/ram_pcie_split.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S09	Cloud	rust/oflo-engine/src/arch/qwen4exp.rs;rust/oflo-engine/src/forward.rs;cuda/kernels/common/ple_engram_inject.cu	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0
+W3	W3-S10	Cloud	cuda/kernels/sm8x/moe_grouped_sm8x.cu;rust/oflo-cpu/src/ple_gather.rs	46.93	45.96	1077.88	1738.79	1900.0	1177.8	0.000022	true	0.0	KEEP	9b011a0

@@ -13,8 +13,8 @@
 //!   `nextn.hc_head_*` + Attention + 256E MoE)
 
 use crate::arch::{
-    rms_norm_f32, sigmoid_f32, softplus_f32, CompiledLayerSpec, LayerFfnKind, LayerMixerKind,
-    ModelHyperParams, PleSpec,
+    rms_norm_f32, sigmoid_f32, silu_f32, softplus_f32, CompiledLayerSpec, LayerFfnKind,
+    LayerMixerKind, ModelHyperParams, PleSpec,
 };
 use std::collections::HashMap;
 
@@ -390,10 +390,163 @@ pub fn deltanet_recurrent_step_head_f32(
     }
 }
 
+/// Exact `qwen4exp` `blk.40` Multi-Token Prediction (MTP) input fusion:
+/// `concat_out[0..d_emb] = RMSNorm(embed, enorm_w)` and
+/// `concat_out[d_emb..2*d_emb] = RMSNorm(h_prev, hnorm_w)`.
+///
+/// The resulting `[2 * d_emb]` vector feeds `blk.40.nextn.eh_proj.weight` (`[d_emb, 2 * d_emb]`)
+/// before broadcasting across `hc_count` parallel Hyper-Connection streams.
+pub fn mtp_fuse_embed_and_hidden_f32(
+    embed: &[f32],
+    h_prev: &[f32],
+    enorm_w: &[f32],
+    hnorm_w: &[f32],
+    eps: f32,
+    concat_out: &mut [f32],
+) {
+    let d_emb = embed.len();
+    debug_assert_eq!(h_prev.len(), d_emb);
+    debug_assert_eq!(enorm_w.len(), d_emb);
+    debug_assert_eq!(hnorm_w.len(), d_emb);
+    debug_assert_eq!(concat_out.len(), 2 * d_emb);
+
+    let (e_dst, h_dst) = concat_out.split_at_mut(d_emb);
+    rms_norm_f32(embed, enorm_w, eps, e_dst);
+    rms_norm_f32(h_prev, hnorm_w, eps, h_dst);
+}
+
+/// Broadcasts the `nextn.eh_proj` output `[d_emb]` across `hc_count` parallel Hyper-Connection
+/// streams `[hc_count * d_emb]` for `blk.40` transformer block entry.
+pub fn mtp_expand_to_hc_streams_f32(fused_d_emb: &[f32], hc_count: usize, streams_out: &mut [f32]) {
+    let d_emb = fused_d_emb.len();
+    debug_assert_eq!(streams_out.len(), hc_count * d_emb);
+    for s in 0..hc_count {
+        streams_out[s * d_emb..(s + 1) * d_emb].copy_from_slice(fused_d_emb);
+    }
+}
+
+/// Exact `qwen4exp` `blk.40` MTP Hyper-Connections output collapse (`nextn.hc_head_norm`,
+/// `nextn.hc_head_down`, `nextn.hc_head_up`) mapping `[hc_count * d_emb]` -> `[d_emb]` prior to
+/// shared `lm_head` (`output.weight`) draft logit projection.
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_hc_head_collapse_f32<FD, FU>(
+    streams: &[f32],
+    hc_head_norm_w: &[f32],
+    hc_count: usize,
+    d_emb: usize,
+    low_rank: usize,
+    eps: f32,
+    mut proj_down: FD,
+    mut proj_up: FU,
+    out_d_emb: &mut [f32],
+) -> Result<(), String>
+where
+    FD: FnMut(&[f32], &mut [f32]) -> Result<(), String>,
+    FU: FnMut(&[f32], &mut [f32]) -> Result<(), String>,
+{
+    let stream_w = hc_count * d_emb;
+    if streams.len() != stream_w || hc_head_norm_w.len() != stream_w || out_d_emb.len() != d_emb {
+        return Err(format!(
+            "mtp_hc_head_collapse shape mismatch: streams={}, norm={}, out={}, expected ({stream_w}, {d_emb})",
+            streams.len(),
+            hc_head_norm_w.len(),
+            out_d_emb.len()
+        ));
+    }
+    let inv_cnt = 1.0_f32 / (hc_count.max(1) as f32);
+    let mut tilde_r = vec![0.0_f32; stream_w];
+    branchwise_rms_norm_f32(streams, hc_head_norm_w, hc_count, d_emb, eps, &mut tilde_r);
+
+    let mut down = vec![0.0_f32; low_rank];
+    proj_down(&tilde_r, &mut down)?;
+    for v in &mut down {
+        *v = silu_f32(*v * inv_cnt);
+    }
+
+    let mut up = vec![0.0_f32; stream_w];
+    proj_up(&down, &mut up)?;
+
+    out_d_emb.fill(0.0);
+    for s in 0..hc_count {
+        let base = s * d_emb;
+        for d in 0..d_emb {
+            out_d_emb[d] += sigmoid_f32(up[base + d]) * tilde_r[base + d];
+        }
+    }
+    for v in out_d_emb.iter_mut() {
+        *v *= inv_cnt;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arch::{HyperConnSpec, ModelArchKind};
+
+    #[test]
+    fn qwen4exp_mtp_blk40_fusion_and_hc_head_collapse_exact() {
+        let d_emb = 8usize;
+        let hc_cnt = 4usize;
+        let lr = 4usize;
+        let eps = 1e-6_f32;
+
+        let embed: Vec<f32> = (0..d_emb).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let h_prev: Vec<f32> = (0..d_emb).map(|i| -0.5 + (i as f32) * 0.15).collect();
+        let enorm_w = vec![1.2_f32; d_emb];
+        let hnorm_w = vec![0.8_f32; d_emb];
+
+        let mut concat = vec![0.0_f32; 2 * d_emb];
+        mtp_fuse_embed_and_hidden_f32(&embed, &h_prev, &enorm_w, &hnorm_w, eps, &mut concat);
+
+        let mut e_ref = vec![0.0_f32; d_emb];
+        let mut h_ref = vec![0.0_f32; d_emb];
+        rms_norm_f32(&embed, &enorm_w, eps, &mut e_ref);
+        rms_norm_f32(&h_prev, &hnorm_w, eps, &mut h_ref);
+        for i in 0..d_emb {
+            assert!((concat[i] - e_ref[i]).abs() < 1e-7);
+            assert!((concat[d_emb + i] - h_ref[i]).abs() < 1e-7);
+        }
+
+        let mut streams = vec![0.0_f32; hc_cnt * d_emb];
+        mtp_expand_to_hc_streams_f32(&e_ref, hc_cnt, &mut streams);
+        for s in 0..hc_cnt {
+            assert_eq!(&streams[s * d_emb..(s + 1) * d_emb], &e_ref[..]);
+        }
+
+        let norm_w = vec![1.0_f32; hc_cnt * d_emb];
+        let mut out = vec![0.0_f32; d_emb];
+        // With zero up-projection, sigmoid(0) = 0.5 -> out = 0.5 * RMSNorm(e_ref)
+        mtp_hc_head_collapse_f32(
+            &streams,
+            &norm_w,
+            hc_cnt,
+            d_emb,
+            lr,
+            eps,
+            |_tr, d_buf| {
+                d_buf.fill(0.0);
+                Ok(())
+            },
+            |_d_buf, u_buf| {
+                u_buf.fill(0.0);
+                Ok(())
+            },
+            &mut out,
+        )
+        .expect("mtp_hc_head_collapse_f32");
+
+        let mut norm_e = vec![0.0_f32; d_emb];
+        rms_norm_f32(&e_ref, &vec![1.0_f32; d_emb], eps, &mut norm_e);
+        for i in 0..d_emb {
+            assert!(
+                (out[i] - 0.5 * norm_e[i]).abs() < 1e-6,
+                "collapse mismatch at {i}: got {}, expected {}",
+                out[i],
+                0.5 * norm_e[i]
+            );
+        }
+    }
 
     #[test]
     fn qwen4exp_builds_30_ssm_10_attn_and_1_mtp_block() {

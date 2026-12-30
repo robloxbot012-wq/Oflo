@@ -23,7 +23,8 @@ use crate::http_server::{
     ChatMessage, EngineTelemetry, GenerationEvent, GenerationRequest, HttpEngineBackend,
 };
 use crate::sampler::{
-    greedy_argmax, sample_token_with_scratch, ActiveSamplerState, SamplerConfig, SamplerScratch,
+    greedy_argmax, sample_token_with_scratch, verify_speculative_chunk, ActiveSamplerState,
+    DraftTokenDist, SamplerConfig, SamplerScratch,
 };
 use crate::spec_mtp::{AdaptiveMtpController, MtpConfig};
 use crate::spec_ngram::{NgramConfig, NgramDrafter};
@@ -43,10 +44,11 @@ use oflo_cuda::{
     abi::OFLO_CACHE_MISS_SENTINEL,
     mailbox::MailboxRequestInline,
     streams::{CudaStream, DoubleBufferedH2dPipeline, Qwen4MegaKernels},
-    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaEvent, CudaMailbox, KernelDispatcher,
-    KernelLibrary, OfloActivationDtype, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc,
-    OfloKvDtype, OfloMoeExpertDesc, OfloQuantFormat, OfloRoPeMode, OfloWeightLayout,
-    PinnedHostBuffer, StreamSet,
+    CapturedGraph, CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaEvent, CudaFunction,
+    CudaMailbox, CudaModule, CudaStreamHandle, KernelDispatcher, KernelLibrary,
+    OfloActivationDtype, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype,
+    OfloMoeExpertDesc, OfloQuantFormat, OfloRoPeMode, OfloWeightLayout, PinnedHostBuffer,
+    StreamSet,
 };
 use oflo_gguf::{
     format_chat_prompt, ChatMessage as GgufChatMessage, ChatTemplateKind, GgufTokenizer,
@@ -72,8 +74,9 @@ use oflo_tier::{
 };
 use rand::SeedableRng;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::c_void;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -168,6 +171,9 @@ fn dump_and_reset_prof(tag: &str, tokens: usize, store: Option<&GgufWeightStore>
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// Output `(draft_logits, next_h_mtp)` returned by a single `blk.40` MTP draft step.
+pub type MtpDraftOutput = (Vec<f32>, Vec<f32>);
+
 /// Pluggable compute execution backend wired to `oflo-cuda` (`sm_120`/`sm_100`/`sm_8x`),
 /// `oflo-cpu` (Zen 5 AVX-512), `oflo-bw` (`OfloTile128` + `IoRing`), and `oflo-tier` (WDDM guard).
 pub trait LayerComputeBackend: Send + Sync {
@@ -240,6 +246,22 @@ pub trait LayerComputeBackend: Send + Sync {
     /// Preferred 1-sweep prefill micro-batch size when the GPU-resident fast path is active.
     fn gpu_resident_prefill_ubatch(&self) -> Option<usize> {
         None
+    }
+
+    /// Optional `blk.40` Multi-Token Prediction (MTP) single-step draft logits helper.
+    /// Given `(tok, h_prev[d_emb])`, runs the `is_mtp_layer` (`blk.40`) fusion + HC head collapse +
+    /// `lm_head` projection and returns `Ok(Some((draft_logits, next_h)))`, or `Ok(None)` when
+    /// MTP tensors are unavailable.
+    fn mtp_draft_step(
+        &self,
+        _seq_id: u32,
+        _pos: usize,
+        _tok: u32,
+        _h_prev: &[f32],
+        _vram_cache_fraction: f32,
+        _telemetry: &EngineTelemetry,
+    ) -> Result<Option<MtpDraftOutput>, String> {
+        Ok(None)
     }
 }
 
@@ -1859,9 +1881,624 @@ type PleConvHistoryMap = HashMap<u32, (usize, VecDeque<Vec<f32>>)>;
 
 const MOE_PREFILL_STREAMS: usize = 8;
 
+#[inline]
+fn cuda_graphs_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("OFLO_DISABLE_CUDA_GRAPHS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn ptr_arg_mut<T>(v: &mut T) -> *mut c_void {
+    v as *mut T as *mut c_void
+}
+
+/// Wave 3 GPU-resident Qwen4 `blk.1` PLE kernels loaded from `common/ple_engram_inject.fatbin`
+/// eliminating `hidden_dev` D2H/H2D roundtrips and mid-forward `compute.synchronize()`!
+struct Qwen4PleGpuKernels {
+    ctx: Arc<CudaContext>,
+    _modules: Vec<CudaModule>,
+    gather_iq4nl_vec: Option<CudaFunction>,
+    cross_gate: Option<CudaFunction>,
+    dilated_conv_inject: Option<CudaFunction>,
+    ring_commit: Option<CudaFunction>,
+}
+
+impl Qwen4PleGpuKernels {
+    fn load_default(ctx: Arc<CudaContext>) -> Option<Self> {
+        let mut modules: Vec<CudaModule> = Vec::new();
+        let try_load_dir = |dir: &Path, out: &mut Vec<CudaModule>| {
+            for rel in [
+                "common/ple_engram_inject.fatbin",
+                "ple_engram_inject.fatbin",
+                "oflo_kernels.fatbin",
+            ] {
+                let p = dir.join(rel);
+                if p.is_file() {
+                    if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
+                        out.push(m);
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Ok(explicit) = std::env::var("OFLO_FATBIN_PATH") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
+                    modules.push(m);
+                }
+            } else if p.is_dir() {
+                try_load_dir(&p, &mut modules);
+            }
+        }
+        if modules.is_empty() {
+            if let Ok(build_dir) = std::env::var("OFLO_CUDA_BUILD_DIR") {
+                let p = PathBuf::from(build_dir);
+                if p.is_dir() {
+                    try_load_dir(&p.join("fatbins"), &mut modules);
+                    if modules.is_empty() {
+                        try_load_dir(&p, &mut modules);
+                    }
+                }
+            }
+        }
+        if modules.is_empty() {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    dirs.push(parent.join("fatbins"));
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+            let repo_fatbins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../cuda/build/fatbins");
+            dirs.push(repo_fatbins);
+            for d in dirs {
+                if d.is_dir() {
+                    try_load_dir(&d, &mut modules);
+                    if !modules.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if modules.is_empty() {
+            return None;
+        }
+        let find = |sym: &str| -> Option<CudaFunction> {
+            for m in &modules {
+                if let Ok(Some(f)) = m.try_get_function(sym) {
+                    return Some(f);
+                }
+            }
+            None
+        };
+        let me = Self {
+            ctx,
+            gather_iq4nl_vec: find("oflo_ple_gather_iq4nl_vec_f32"),
+            cross_gate: find("oflo_qwen4_ple_cross_gate_f32"),
+            dilated_conv_inject: find("oflo_qwen4_ple_dilated_conv_inject_f32"),
+            ring_commit: find("oflo_qwen4_ple_ring_commit_f32"),
+            _modules: modules,
+        };
+        if me.has_all() {
+            Some(me)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn has_all(&self) -> bool {
+        self.gather_iq4nl_vec.is_some()
+            && self.cross_gate.is_some()
+            && self.dilated_conv_inject.is_some()
+            && self.ring_commit.is_some()
+    }
+
+    unsafe fn launch_gather_iq4nl_vec(
+        &self,
+        stream: CudaStreamHandle,
+        staged_raw: CudaDevicePtr,
+        out_f32: CudaDevicePtr,
+        batch_tokens: u32,
+        total_blks_per_tok: u32,
+    ) -> Result<(), String> {
+        let f = self.gather_iq4nl_vec.ok_or("missing oflo_ple_gather_iq4nl_vec_f32")?;
+        let mut p_in = staged_raw.as_raw();
+        let mut p_out = out_f32.as_raw();
+        let mut bt = batch_tokens;
+        let mut nb = total_blks_per_tok;
+        let mut params = [
+            ptr_arg_mut(&mut p_in),
+            ptr_arg_mut(&mut p_out),
+            ptr_arg_mut(&mut bt),
+            ptr_arg_mut(&mut nb),
+        ];
+        let block = total_blks_per_tok.next_power_of_two().clamp(32, 256);
+        f.launch(&self.ctx, (batch_tokens, 1, 1), (block, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU ple_gather_iq4nl_vec: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_cross_gate(
+        &self,
+        stream: CudaStreamHandle,
+        streams: CudaDevicePtr,
+        key_raw: CudaDevicePtr,
+        val_vec: CudaDevicePtr,
+        norm_query: CudaDevicePtr,
+        norm_key: CudaDevicePtr,
+        norm_conv: CudaDevicePtr,
+        gated_out: CudaDevicePtr,
+        norm_conv_out: CudaDevicePtr,
+        batch_tokens: u32,
+        hc_count: u32,
+        d_emb: u32,
+        eps: f32,
+    ) -> Result<(), String> {
+        let f = self.cross_gate.ok_or("missing oflo_qwen4_ple_cross_gate_f32")?;
+        let mut p_st = streams.as_raw();
+        let mut p_k = key_raw.as_raw();
+        let mut p_v = val_vec.as_raw();
+        let mut p_nq = norm_query.as_raw();
+        let mut p_nk = norm_key.as_raw();
+        let mut p_nc = norm_conv.as_raw();
+        let mut p_g = gated_out.as_raw();
+        let mut p_nco = norm_conv_out.as_raw();
+        let mut bt = batch_tokens;
+        let mut hc = hc_count;
+        let mut de = d_emb;
+        let mut ep = eps;
+        let mut params = [
+            ptr_arg_mut(&mut p_st),
+            ptr_arg_mut(&mut p_k),
+            ptr_arg_mut(&mut p_v),
+            ptr_arg_mut(&mut p_nq),
+            ptr_arg_mut(&mut p_nk),
+            ptr_arg_mut(&mut p_nc),
+            ptr_arg_mut(&mut p_g),
+            ptr_arg_mut(&mut p_nco),
+            ptr_arg_mut(&mut bt),
+            ptr_arg_mut(&mut hc),
+            ptr_arg_mut(&mut de),
+            ptr_arg_mut(&mut ep),
+        ];
+        f.launch(&self.ctx, (batch_tokens, hc_count, 1), (256, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU qwen4_ple_cross_gate: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_dilated_conv_inject(
+        &self,
+        stream: CudaStreamHandle,
+        hidden_inout: CudaDevicePtr,
+        gated: CudaDevicePtr,
+        norm_conv: CudaDevicePtr,
+        conv_ring: CudaDevicePtr,
+        conv_w: CudaDevicePtr,
+        batch_tokens: u32,
+        stream_w: u32,
+        start_pos: u32,
+        k_sz: u32,
+        dilation: u32,
+        ring_cap: u32,
+        ring_base: u32,
+        ring_end: u32,
+    ) -> Result<(), String> {
+        let f = self
+            .dilated_conv_inject
+            .ok_or("missing oflo_qwen4_ple_dilated_conv_inject_f32")?;
+        let mut p_h = hidden_inout.as_raw();
+        let mut p_g = gated.as_raw();
+        let mut p_nc = norm_conv.as_raw();
+        let mut p_cr = conv_ring.as_raw();
+        let mut p_cw = conv_w.as_raw();
+        let mut bt = batch_tokens;
+        let mut sw = stream_w;
+        let mut sp = start_pos;
+        let mut ks = k_sz;
+        let mut dl = dilation;
+        let mut rc = ring_cap;
+        let mut rb = ring_base;
+        let mut re = ring_end;
+        let mut params = [
+            ptr_arg_mut(&mut p_h),
+            ptr_arg_mut(&mut p_g),
+            ptr_arg_mut(&mut p_nc),
+            ptr_arg_mut(&mut p_cr),
+            ptr_arg_mut(&mut p_cw),
+            ptr_arg_mut(&mut bt),
+            ptr_arg_mut(&mut sw),
+            ptr_arg_mut(&mut sp),
+            ptr_arg_mut(&mut ks),
+            ptr_arg_mut(&mut dl),
+            ptr_arg_mut(&mut rc),
+            ptr_arg_mut(&mut rb),
+            ptr_arg_mut(&mut re),
+        ];
+        let gx = stream_w.div_ceil(256);
+        f.launch(&self.ctx, (gx, batch_tokens, 1), (256, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU qwen4_ple_dilated_conv_inject: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_ring_commit(
+        &self,
+        stream: CudaStreamHandle,
+        norm_conv: CudaDevicePtr,
+        conv_ring: CudaDevicePtr,
+        stream_w: u32,
+        start_pos: u32,
+        tok_start: u32,
+        n_commit: u32,
+        ring_cap: u32,
+    ) -> Result<(), String> {
+        if n_commit == 0 {
+            return Ok(());
+        }
+        let f = self.ring_commit.ok_or("missing oflo_qwen4_ple_ring_commit_f32")?;
+        let mut p_nc = norm_conv.as_raw();
+        let mut p_cr = conv_ring.as_raw();
+        let mut sw = stream_w;
+        let mut sp = start_pos;
+        let mut ts = tok_start;
+        let mut nc = n_commit;
+        let mut rc = ring_cap;
+        let mut params = [
+            ptr_arg_mut(&mut p_nc),
+            ptr_arg_mut(&mut p_cr),
+            ptr_arg_mut(&mut sw),
+            ptr_arg_mut(&mut sp),
+            ptr_arg_mut(&mut ts),
+            ptr_arg_mut(&mut nc),
+            ptr_arg_mut(&mut rc),
+        ];
+        let gx = stream_w.div_ceil(256);
+        f.launch(&self.ctx, (gx, n_commit, 1), (256, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU qwen4_ple_ring_commit: {e}"))
+    }
+}
+
+/// Wave 3 GPU-resident Blackwell `sm_120` prefill MoE gather + canonical weighted scatter
+/// kernels loaded from `sm120/moe_overlap_sched.fatbin` (`W3-S05`).
+/// Eliminates `normed_dev` D2H, CPU gather, wave `x` H2D, wave `y` D2H, CPU scatter, and
+/// `routed_out` H2D during `T=512..2048` prefill while preserving 0-ULP canonical ascending
+/// `expert_id` FP32 accumulation order!
+struct Qwen4PrefillOverlapKernels {
+    ctx: Arc<CudaContext>,
+    _modules: Vec<CudaModule>,
+    token_gather: Option<CudaFunction>,
+    token_gather_weighted_canonical: Option<CudaFunction>,
+}
+
+impl Qwen4PrefillOverlapKernels {
+    fn load_default(ctx: Arc<CudaContext>) -> Option<Self> {
+        let props = ctx.props();
+        if props.cc_major < 12 {
+            return None;
+        }
+        let mut modules: Vec<CudaModule> = Vec::new();
+        let try_load_dir = |dir: &Path, out: &mut Vec<CudaModule>| {
+            for rel in [
+                "sm120/moe_overlap_sched.fatbin",
+                "moe_overlap_sched.fatbin",
+                "oflo_kernels.fatbin",
+            ] {
+                let p = dir.join(rel);
+                if p.is_file() {
+                    if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
+                        out.push(m);
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Ok(explicit) = std::env::var("OFLO_FATBIN_PATH") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
+                    modules.push(m);
+                }
+            } else if p.is_dir() {
+                try_load_dir(&p, &mut modules);
+            }
+        }
+        if modules.is_empty() {
+            if let Ok(build_dir) = std::env::var("OFLO_CUDA_BUILD_DIR") {
+                let p = PathBuf::from(build_dir);
+                if p.is_dir() {
+                    try_load_dir(&p.join("fatbins"), &mut modules);
+                    if modules.is_empty() {
+                        try_load_dir(&p, &mut modules);
+                    }
+                }
+            }
+        }
+        if modules.is_empty() {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    dirs.push(parent.join("fatbins"));
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+            let repo_fatbins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../cuda/build/fatbins");
+            dirs.push(repo_fatbins);
+            for d in dirs {
+                if d.is_dir() {
+                    try_load_dir(&d, &mut modules);
+                    if !modules.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if modules.is_empty() {
+            return None;
+        }
+        let find = |sym: &str| -> Option<CudaFunction> {
+            for m in &modules {
+                if let Ok(Some(f)) = m.try_get_function(sym) {
+                    return Some(f);
+                }
+            }
+            None
+        };
+        let me = Self {
+            ctx,
+            token_gather: find("oflo_moe_token_gather_f32_sm120"),
+            token_gather_weighted_canonical: find(
+                "oflo_moe_token_gather_weighted_canonical_f32_sm120",
+            ),
+            _modules: modules,
+        };
+        if me.token_gather.is_some() && me.token_gather_weighted_canonical.is_some() {
+            Some(me)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn launch_token_gather(
+        &self,
+        stream: CudaStreamHandle,
+        x_in: CudaDevicePtr,
+        gather_token_idx: CudaDevicePtr,
+        x_permuted: CudaDevicePtr,
+        num_rows: u32,
+        hidden_dim: u32,
+    ) -> Result<(), String> {
+        let f = self
+            .token_gather
+            .ok_or("missing oflo_moe_token_gather_f32_sm120")?;
+        let mut p_in = x_in.as_raw();
+        let mut p_idx = gather_token_idx.as_raw();
+        let mut p_nr: u64 = 0;
+        let mut p_out = x_permuted.as_raw();
+        let mut mr = num_rows;
+        let mut hd = hidden_dim;
+        let mut params = [
+            ptr_arg_mut(&mut p_in),
+            ptr_arg_mut(&mut p_idx),
+            ptr_arg_mut(&mut p_nr),
+            ptr_arg_mut(&mut p_out),
+            ptr_arg_mut(&mut mr),
+            ptr_arg_mut(&mut hd),
+        ];
+        let gx = hidden_dim.div_ceil(1024).max(1);
+        let gy = num_rows.clamp(1, 65535);
+        f.launch(&self.ctx, (gx, gy, 1), (256, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU moe_token_gather: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_token_gather_weighted_canonical(
+        &self,
+        stream: CudaStreamHandle,
+        expert_out_f32: CudaDevicePtr,
+        tok_offsets: CudaDevicePtr,
+        tok_src_rows: CudaDevicePtr,
+        tok_weights: CudaDevicePtr,
+        shared_f32: CudaDevicePtr,
+        shared_gate_f32: CudaDevicePtr,
+        out_f32: CudaDevicePtr,
+        batch_tokens: u32,
+        hidden_dim: u32,
+        flags: u32,
+    ) -> Result<(), String> {
+        let f = self
+            .token_gather_weighted_canonical
+            .ok_or("missing oflo_moe_token_gather_weighted_canonical_f32_sm120")?;
+        let mut p_eo = expert_out_f32.as_raw();
+        let mut p_to = tok_offsets.as_raw();
+        let mut p_ts = tok_src_rows.as_raw();
+        let mut p_tw = tok_weights.as_raw();
+        let mut p_mb: u64 = 0;
+        let mut p_dma: u64 = 0;
+        let mut p_cpu: u64 = 0;
+        let mut p_sh = shared_f32.as_raw();
+        let mut p_shg = shared_gate_f32.as_raw();
+        let mut p_res: u64 = 0;
+        let mut p_out = out_f32.as_raw();
+        let mut bt = batch_tokens;
+        let mut hd = hidden_dim;
+        let mut exp_seq: u64 = 0;
+        let mut fl = flags;
+        let mut params = [
+            ptr_arg_mut(&mut p_eo),
+            ptr_arg_mut(&mut p_to),
+            ptr_arg_mut(&mut p_ts),
+            ptr_arg_mut(&mut p_tw),
+            ptr_arg_mut(&mut p_mb),
+            ptr_arg_mut(&mut p_dma),
+            ptr_arg_mut(&mut p_cpu),
+            ptr_arg_mut(&mut p_sh),
+            ptr_arg_mut(&mut p_shg),
+            ptr_arg_mut(&mut p_res),
+            ptr_arg_mut(&mut p_out),
+            ptr_arg_mut(&mut bt),
+            ptr_arg_mut(&mut hd),
+            ptr_arg_mut(&mut exp_seq),
+            ptr_arg_mut(&mut fl),
+        ];
+        let gx = hidden_dim.div_ceil(1024).max(1);
+        let gy = batch_tokens.clamp(1, 65535);
+        f.launch(&self.ctx, (gx, gy, 1), (256, 1, 1), 0, stream, &mut params)
+            .map_err(|e| format!("GPU moe_token_gather_weighted_canonical: {e}"))
+    }
+}
+
+/// Per-sequence GPU-resident circular conv1d ring buffer for Qwen4 `blk.1` PLE (`512 KiB/seq`)
+/// with CoW checkpoint/rollback mirroring `GpuSsmStatePool`.
+struct GpuPleStatePool {
+    ring_cap: usize,
+    stream_w: usize,
+    /// `seq_id -> (ring_dev, ring_base_pos, ring_end_pos)`
+    seq_rings: HashMap<u32, (CudaDeviceBuffer, usize, usize)>,
+    /// `(seq_id, slot_id) -> (ring_copy, ring_base_pos, ring_end_pos)`
+    snapshots: HashMap<(u32, u16), (CudaDeviceBuffer, usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedWeight2D {
+    dev_ptr: u64,
+    rows: usize,
+    cols: usize,
+    quant: QuantFormat,
+    oflo_q: OfloQuantFormat,
+    layout: WeightLayout,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedPlePlan {
+    ple_key: ResolvedWeight2D,
+    ple_value: ResolvedWeight2D,
+    norm_query: CudaDevicePtr,
+    norm_key: CudaDevicePtr,
+    norm_conv: CudaDevicePtr,
+    conv_w: CudaDevicePtr,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedShexpPlan {
+    gate: ResolvedWeight2D,
+    up: ResolvedWeight2D,
+    down: ResolvedWeight2D,
+    shared_dim: usize,
+    gate_inp_1d: Option<CudaDevicePtr>,
+}
+
+struct ResolvedMoePlan {
+    router: ResolvedWeight2D,
+    n_experts: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+    expert_dim: usize,
+    g_exps_name: String,
+    u_exps_name: String,
+    d_exps_name: String,
+    cache_dir_ptr: CudaDevicePtr,
+    shexp: Option<ResolvedShexpPlan>,
+}
+
+enum ResolvedMixerPlan {
+    DeltaNet {
+        ssm_idx: usize,
+        qkv_gate: ResolvedWeight2D,
+        ba: ResolvedWeight2D,
+        ssm_out: ResolvedWeight2D,
+        conv_w: CudaDevicePtr,
+        ssm_a: CudaDevicePtr,
+        dt_bias: CudaDevicePtr,
+        ssm_norm: CudaDevicePtr,
+        ssm_a_host: Arc<Vec<f32>>,
+        dt_bias_host: Arc<Vec<f32>>,
+        neg_a_host: Vec<f32>,
+        n_qk_groups: usize,
+        n_v_heads: usize,
+        d_k: usize,
+        k_sz: usize,
+        q_len: usize,
+        v_len: usize,
+    },
+    Gqa {
+        attn_idx: usize,
+        q: ResolvedWeight2D,
+        k: ResolvedWeight2D,
+        v: ResolvedWeight2D,
+        o: ResolvedWeight2D,
+        q_norm: CudaDevicePtr,
+        k_norm: CudaDevicePtr,
+        gated_q: bool,
+    },
+}
+
+struct ResolvedLayerPlan {
+    layer_idx: usize,
+    has_ple_inject: bool,
+    ple: Option<ResolvedPlePlan>,
+    hc_attn_norm: CudaDevicePtr,
+    hc_attn_down: ResolvedWeight2D,
+    hc_attn_up: ResolvedWeight2D,
+    mixer: ResolvedMixerPlan,
+    hc_ffn_norm: CudaDevicePtr,
+    hc_ffn_down: ResolvedWeight2D,
+    hc_ffn_up: ResolvedWeight2D,
+    moe: ResolvedMoePlan,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedOutputHead {
+    out_hc_norm: CudaDevicePtr,
+    out_hc_down: ResolvedWeight2D,
+    out_hc_up: ResolvedWeight2D,
+    lm_head: ResolvedWeight2D,
+}
+
+/// Pre-resolved static device pointer plan for all 40 Qwen4Exp backbone layers + output head:
+/// eliminates ~500 `HashMap<String>` / `RwLock` / `Arc::clone` lookups on every decode token!
+struct GpuResolvedPlan {
+    layers: Vec<ResolvedLayerPlan>,
+    output_head: ResolvedOutputHead,
+    max_q_rows: usize,
+    max_n_experts: usize,
+    max_sh_dim: usize,
+}
+
+enum DecodeLayerGraph {
+    DeltaNet {
+        pre_moe: CapturedGraph,
+    },
+    Gqa {
+        pre_attn: CapturedGraph,
+        post_attn: CapturedGraph,
+    },
+}
+
+/// Captured full-layer `T=1` CUDA Graph bundle collapsing ~996 WDDM launches/tok -> ~61 launches!
+/// Each layer graph captures HC + Mixer + HC + Router + Mailbox + `moe_grouped_forward` +
+/// Shared Expert + Gated Merge into ONE single `cuGraphLaunch`!
+struct DecodeT1GraphSet {
+    seq_id: u32,
+    ws_gen: u64,
+    ssm_sig: u64,
+    kv_sig: u64,
+    layers: Vec<DecodeLayerGraph>,
+    lm_head: CapturedGraph,
+}
+
 struct GpuMoeSlabPool {
     slab_buf: CudaDeviceBuffer,
     max_slots_per_layer: usize,
+    layer_max_slots: HashMap<usize, usize>,
     n_experts_per_layer: usize,
     step_counter: u64,
     layer_base_byte_off: HashMap<usize, usize>,
@@ -1886,6 +2523,10 @@ struct GpuMoeSlabPool {
     pre_gate_devs: [Option<CudaDeviceBuffer>; MOE_PREFILL_STREAMS],
     pre_up_devs: [Option<CudaDeviceBuffer>; MOE_PREFILL_STREAMS],
     pre_out_devs: [Option<CudaDeviceBuffer>; 2],
+    pre_gather_idx_devs: [Option<CudaDeviceBuffer>; 2],
+    pre_tok_off_devs: [Option<CudaDeviceBuffer>; 2],
+    pre_tok_src_devs: [Option<CudaDeviceBuffer>; 2],
+    pre_tok_w_devs: [Option<CudaDeviceBuffer>; 2],
     pre_x_host: Vec<f32>,
     pre_y_host: Vec<f32>,
     host_slab_stage: Vec<u8>,
@@ -1904,19 +2545,25 @@ impl GpuMoeSlabPool {
     }
 
     #[inline]
-    fn layer_free_slots(&self, layer_idx: usize) -> usize {
-        let used = self
-            .layer_next_slot
+    fn layer_max_slots_for(&self, layer_idx: usize) -> usize {
+        self.layer_max_slots
             .get(&layer_idx)
             .copied()
-            .unwrap_or(self.max_slots_per_layer);
-        self.max_slots_per_layer.saturating_sub(used)
+            .unwrap_or(self.max_slots_per_layer)
+    }
+
+    #[inline]
+    fn layer_free_slots(&self, layer_idx: usize) -> usize {
+        let cap = self.layer_max_slots_for(layer_idx);
+        let used = self.layer_next_slot.get(&layer_idx).copied().unwrap_or(cap);
+        cap.saturating_sub(used)
     }
 
     #[inline]
     fn alloc_layer_slot(&mut self, layer_idx: usize) -> Option<usize> {
+        let cap = self.layer_max_slots_for(layer_idx);
         let next = self.layer_next_slot.get_mut(&layer_idx)?;
-        if *next < self.max_slots_per_layer {
+        if *next < cap {
             let s = *next;
             *next += 1;
             Some(s)
@@ -1931,6 +2578,7 @@ impl GpuMoeSlabPool {
 /// resident in GDDR7 VRAM with ZERO intermediate `hidden` D2H/H2D roundtrips!
 #[derive(Default)]
 struct GpuForwardWorkspace {
+    ws_gen: u64,
     hidden_dev: Option<CudaDeviceBuffer>,
     tilde_r_dev: Option<CudaDeviceBuffer>,
     di_dev: Option<CudaDeviceBuffer>,
@@ -1952,13 +2600,15 @@ struct GpuForwardWorkspace {
     router_dev: Option<CudaDeviceBuffer>,
     logits_dev: Option<CudaDeviceBuffer>,
     pos_dev: Option<CudaDeviceBuffer>,
-    // Reusable host buffers for prefill routing / MoE scatter (zero per-layer VirtualAlloc!)
+    ple_raw_dev: Option<CudaDeviceBuffer>,
+    // Reusable host buffers for prefill routing / MoE scatter / PLE raw staging
     router_host: Vec<f32>,
     normed_host: Vec<f32>,
     routed_host: Vec<f32>,
     ba_host: Vec<f32>,
     beta_host: Vec<f32>,
     decay_host: Vec<f32>,
+    ple_raw_host: Vec<u8>,
 }
 
 #[inline]
@@ -1985,6 +2635,129 @@ fn ensure_dev_buf(
 }
 
 #[inline]
+fn ensure_dev_buf_tracked(
+    ctx: &Arc<CudaContext>,
+    slot: &mut Option<CudaDeviceBuffer>,
+    need_bytes: usize,
+    min_bytes: usize,
+    ws_gen: &mut u64,
+) -> Result<CudaDevicePtr, String> {
+    if slot.as_ref().is_none_or(|b| b.len() < need_bytes) {
+        *slot = None;
+        *slot = Some(
+            CudaDeviceBuffer::alloc(Arc::clone(ctx), need_bytes.max(min_bytes))
+                .map_err(|e| format!("GPU scratch alloc ({need_bytes} B): {e}"))?,
+        );
+        *ws_gen = ws_gen.wrapping_add(1);
+    }
+    Ok(slot.as_ref().unwrap().dev_ptr())
+}
+
+/// Computes entropy-weighted per-layer MoE VRAM slot quotas fitting strictly within `cap_bytes`.
+/// Empirical Qwen4/DeepSeek routing Shannon entropy is higher in middle transformer layers and
+/// narrower (sharper Zipf head) in early/late layers, yielding higher VRAM hit rates within the
+/// exact same zero-spill WDDM memory ceiling.
+fn compute_entropy_weighted_layer_quotas(
+    aligned_layers: &[(usize, usize)],
+    cap_bytes: u64,
+    n_experts_per_layer: usize,
+) -> Vec<(usize, usize, usize)> {
+    let n = aligned_layers.len();
+    if n == 0 || cap_bytes == 0 || n_experts_per_layer == 0 {
+        return Vec::new();
+    }
+    let sum_strides: u64 = aligned_layers.iter().map(|&(_, s)| s as u64).sum();
+    if sum_strides == 0 {
+        return Vec::new();
+    }
+    let avg_slots = ((cap_bytes / sum_strides) as usize).min(n_experts_per_layer);
+    if avg_slots == 0 {
+        return Vec::new();
+    }
+    // If all experts fit in VRAM, give every layer full capacity directly.
+    if avg_slots >= n_experts_per_layer {
+        return aligned_layers
+            .iter()
+            .map(|&(l, s)| (l, s, n_experts_per_layer))
+            .collect();
+    }
+
+    // Smooth raised-cosine entropy prior peaking in middle layers (`[0.86 .. 1.14]`).
+    let mut weights = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = if n > 1 {
+            (i as f64) / ((n - 1) as f64)
+        } else {
+            0.5
+        };
+        let bell = (std::f64::consts::PI * u).sin();
+        weights.push(0.86 + 0.28 * bell);
+    }
+    let weighted_stride_sum: f64 = aligned_layers
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, s))| weights[i] * (s as f64))
+        .sum();
+    let scale = (cap_bytes as f64) / weighted_stride_sum.max(1.0);
+
+    let min_floor = (avg_slots / 2).max(1);
+    let mut quotas: Vec<usize> = (0..n)
+        .map(|i| ((weights[i] * scale).floor() as usize).clamp(min_floor, n_experts_per_layer))
+        .collect();
+
+    // Trim if clamping pushed total bytes above `cap_bytes`.
+    let total_bytes = |qs: &[usize]| -> u64 {
+        aligned_layers
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, s))| (qs[i] as u64) * (s as u64))
+            .sum()
+    };
+    while total_bytes(&quotas) > cap_bytes {
+        let Some((idx, _)) = quotas
+            .iter()
+            .enumerate()
+            .filter(|&(_, &q)| q > 1)
+            .max_by(|&(i, _), &(j, _)| {
+                weights[j]
+                    .partial_cmp(&weights[i])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        else {
+            break;
+        };
+        quotas[idx] -= 1;
+    }
+
+    // Distribute any leftover byte headroom to highest-entropy layers first.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        weights[b]
+            .partial_cmp(&weights[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut used = total_bytes(&quotas);
+    let mut progressed = true;
+    while progressed {
+        progressed = false;
+        for &i in &order {
+            let stride = aligned_layers[i].1 as u64;
+            if quotas[i] < n_experts_per_layer && used + stride <= cap_bytes {
+                quotas[i] += 1;
+                used += stride;
+                progressed = true;
+            }
+        }
+    }
+
+    aligned_layers
+        .iter()
+        .enumerate()
+        .map(|(i, &(l, s))| (l, s, quotas[i]))
+        .collect()
+}
+
+#[inline]
 fn weight_layout_to_cuda(layout: WeightLayout) -> OfloWeightLayout {
     match layout {
         WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
@@ -1997,13 +2770,15 @@ fn weight_layout_to_cuda(layout: WeightLayout) -> OfloWeightLayout {
 /// Always initializes `CudaContext` + `StreamSet` + cached `CudaMailbox` when a local NVIDIA
 /// GPU is present (`nvcuda.dll`), and attaches [`KernelDispatcher`] + WDDM-bounded static VRAM
 /// weight cache + GPU-resident 30L DeltaNet SSM + 10L Paged FlashAttention-2 + single-launch
-/// grouped `VramCached` MoE slab pool automatically once AOT `.fatbin` kernels are loaded.
+/// grouped `VramCached` MoE slab pool + GPU-resident `blk.1` PLE + `T=1` CUDA Graphs automatically.
 pub struct CudaGpuRuntime {
     pub ctx: Arc<CudaContext>,
     pub streams: StreamSet,
     pub mailbox: CudaMailbox,
     pub dispatcher: Option<KernelDispatcher>,
     pub mega: Option<Qwen4MegaKernels>,
+    ple_kernels: Option<Qwen4PleGpuKernels>,
+    overlap_kernels: Option<Qwen4PrefillOverlapKernels>,
     vram_weight_cache: RwLock<HashMap<String, Arc<CudaDeviceBuffer>>>,
     vram_weight_meta: RwLock<HashMap<String, ResidentWeightEntry>>,
     vram_1d_weights: RwLock<HashMap<String, CudaDeviceBuffer>>,
@@ -2029,7 +2804,10 @@ pub struct CudaGpuRuntime {
     gpu_fwd_ws: Mutex<GpuForwardWorkspace>,
     gpu_ssm: Mutex<Option<GpuSsmStatePool>>,
     gpu_kv: Mutex<Option<GpuPagedKvPool>>,
+    gpu_ple: Mutex<Option<GpuPleStatePool>>,
     gpu_moe: Mutex<Option<GpuMoeSlabPool>>,
+    resolved_plan: RwLock<Option<Arc<GpuResolvedPlan>>>,
+    decode_graphs: Mutex<Option<DecodeT1GraphSet>>,
 }
 
 impl CudaGpuRuntime {
@@ -2044,6 +2822,8 @@ impl CudaGpuRuntime {
         let mega = Qwen4MegaKernels::load_default(Arc::clone(&ctx))
             .ok()
             .filter(|m| m.has_all_qwen4_kernels());
+        let ple_kernels = Qwen4PleGpuKernels::load_default(Arc::clone(&ctx));
+        let overlap_kernels = Qwen4PrefillOverlapKernels::load_default(Arc::clone(&ctx));
         let router_done_event = CudaEvent::new(Arc::clone(&ctx), false).ok()?;
         let shexp_done_event = CudaEvent::new(Arc::clone(&ctx), false).ok()?;
         let merge_done_event = CudaEvent::new(Arc::clone(&ctx), false).ok()?;
@@ -2061,7 +2841,7 @@ impl CudaGpuRuntime {
         // Allocate ALL fixed host-mapped pinned staging buffers & double-buffered PCIe DMA
         // pipeline BEFORE taking the DXGI WDDM non-local baseline snapshot so steady-state
         // WDDM non-local spill delta stays strictly 0.0 MiB!
-        let pinned_io = PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), 512 * 1024)
+        let pinned_io = PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), 2 * 1024 * 1024)
             .ok()
             .map(|b| Mutex::new((b, 0usize)));
         let pinned_bulk =
@@ -2084,13 +2864,17 @@ impl CudaGpuRuntime {
             PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), (1 + 64) * 4).ok();
         let dma_pipe = DoubleBufferedH2dPipeline::new(Arc::clone(&ctx), 32 * 1024 * 1024).ok();
 
-        // Live Windows DXGI zero-spill guard + cuMemGetInfo_v2 free VRAM check!
-        // Passes the true WDDM safety margin (`768 MiB`) as `wddm_headroom_bytes` and caps
-        // `live_dxgi_budget_bytes` to `min(live_free, dxgi_local_budget, usable_vram_cap + margin)`
-        // so external VRAM holders (e.g. live cluster `rpc-server.exe`) are NEVER double-subtracted.
-        let margin_bytes = 768 * MIB;
-        let dxgi_guard =
-            WddmBudgetGuard::from_live_dxgi(device_index.max(0) as u8, margin_bytes).ok();
+        // Live Windows DXGI tight-pack zero-spill guard (`W2-S08`) + cuMemGetInfo_v2 check!
+        // Uses `from_live_dxgi_tight_pack` (`~93%` idle dedicated VRAM, elastic contention
+        // hysteresis) while capping to `live_free` so external desktop VRAM holders never cause
+        // silent WDDM local-VRAM demotion.
+        let dxgi_guard = WddmBudgetGuard::from_live_dxgi_tight_pack(device_index.max(0) as u8)
+            .or_else(|_| WddmBudgetGuard::from_live_dxgi(device_index.max(0) as u8, 768 * MIB))
+            .ok();
+        let margin_bytes = dxgi_guard
+            .as_ref()
+            .map(|g| g.budget().wddm_headroom_bytes.max(320 * MIB))
+            .unwrap_or(768 * MIB);
         let live_free = ctx
             .mem_info()
             .map(|(free, _)| free)
@@ -2112,6 +2896,8 @@ impl CudaGpuRuntime {
             mailbox,
             dispatcher,
             mega,
+            ple_kernels,
+            overlap_kernels,
             vram_weight_cache: RwLock::new(HashMap::new()),
             vram_weight_meta: RwLock::new(HashMap::new()),
             vram_1d_weights: RwLock::new(HashMap::new()),
@@ -2145,7 +2931,10 @@ impl CudaGpuRuntime {
             gpu_fwd_ws: Mutex::new(GpuForwardWorkspace::default()),
             gpu_ssm: Mutex::new(None),
             gpu_kv: Mutex::new(None),
+            gpu_ple: Mutex::new(None),
             gpu_moe: Mutex::new(None),
+            resolved_plan: RwLock::new(None),
+            decode_graphs: Mutex::new(None),
         })
     }
 
@@ -2172,6 +2961,23 @@ impl CudaGpuRuntime {
             return guard.non_local_spill_delta_bytes();
         }
         0
+    }
+
+    /// Initializes the GPU-resident circular conv1d ring pool for Qwen4 `blk.1` PLE (`512 KiB/seq`).
+    pub fn init_gpu_ple(&self, stream_w: usize, conv_kernel: usize, dilation: usize) {
+        if self.ple_kernels.is_none() || stream_w == 0 {
+            return;
+        }
+        let ring_cap = (conv_kernel.saturating_sub(1) * dilation.max(1) + 1)
+            .next_power_of_two()
+            .max(16);
+        let mut guard = self.gpu_ple.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(GpuPleStatePool {
+            ring_cap,
+            stream_w,
+            seq_rings: HashMap::new(),
+            snapshots: HashMap::new(),
+        });
     }
 
     /// Initializes the GPU-resident 30-layer Gated DeltaNet SSM state & conv1d pool.
@@ -2262,7 +3068,7 @@ impl CudaGpuRuntime {
 
     /// Reserves explicit `VramAllocationKind::GraphWorkspace` upfront inside `WddmVramBudget`
     /// BEFORE `init_moe_slab_pool` so scratch buffers (`x_dev`, `y_dev`, `pre_x_dev`, `q/k/v`)
-    /// NEVER eat into the 768 MiB WDDM safety floor or trigger dedicated-VRAM paging!
+    /// NEVER eat into the WDDM safety floor or trigger dedicated-VRAM paging!
     pub fn reserve_graph_workspace(&self, bytes: u64) -> bool {
         let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
         budget
@@ -2271,9 +3077,9 @@ impl CudaGpuRuntime {
     }
 
     /// Allocates ONE contiguous WDDM-guarded GDDR7 VRAM slab pool with **exact per-layer
-    /// 4 KiB-aligned slab strides** (reclaiming ~1.8 GiB wasted padding on mixed `IQ3_S`/`Q4_K`
-    /// models like Qwen4-35B-A3B while keeping `>= 2,304 MiB` physical VRAM free so WDDM NEVER
-    /// demotes static weights during `T=2048` prefill!).
+    /// 4 KiB-aligned slab strides** AND **entropy-weighted per-layer slot quotas** (reclaiming
+    /// ~1.8 GiB padding and shifting slots toward high-entropy middle layers while enforcing
+    /// zero Windows WDDM local-VRAM demotion!).
     pub fn init_moe_slab_pool(
         &self,
         layer_strides: &[(usize, usize)],
@@ -2299,39 +3105,35 @@ impl CudaGpuRuntime {
             .mem_info()
             .map(|(free, _)| free)
             .unwrap_or(u64::MAX);
-        // Query live DXGI local budget headroom too so desktop spikes NEVER cause WDDM demotion!
+        // Live DXGI tight-pack elastic ceiling (`W2-S08`) paired with physical `live_free`
+        // desktop-contention cushion so dedicated GPUs pack ~93% VRAM while shared desktops
+        // keep >= 2.2 GiB free for KV/SSM/T=2048 WS/DWM and NEVER trigger WDDM demotion!
         let dxgi_headroom = if let Some(ref g) = self.dxgi_guard {
             let mut guard = g.lock().unwrap_or_else(|e| e.into_inner());
             let _ = guard.refresh_from_dxgi();
-            guard
-                .last_sample()
-                .map(|s| {
-                    s.local_budget_bytes
-                        .saturating_sub(s.local_usage_bytes)
-                        .saturating_sub(1536 * MIB)
-                })
-                .unwrap_or(u64::MAX)
+            let tel = guard.telemetry();
+            let tight_avail = tel.hard_ceiling_bytes.saturating_sub(tel.local_usage_bytes);
+            tight_avail.saturating_sub(1536 * MIB)
         } else {
             u64::MAX
         };
-        // Guarantee >= 2,432 MiB physical VRAM free AFTER `moe_pool` (+ 512 MiB KV/SSM reserve)
-        // for KV (160 MiB) + 30L SSM (60 MiB) + aliased T=2048 GraphWorkspace (308 MiB) +
-        // double-buffered wave (148 MiB) + >= 1.7 GiB WDDM desktop cushion so T=2048 NEVER
-        // triggers Windows WDDM local-VRAM page demotion!
         let remaining = self
             .remaining_vram_bytes()
-            .min(live_free.saturating_sub(2432 * MIB))
+            .min(live_free.saturating_sub(2560 * MIB))
             .min(dxgi_headroom);
         let kv_ssm_reserve = (512 * MIB).min(remaining / 3);
         let cap_bytes = (remaining.saturating_sub(kv_ssm_reserve).saturating_mul(95)) / 100;
-        let max_slots_per_layer =
-            ((cap_bytes / (sum_strides as u64)) as usize).min(n_experts_per_layer);
-        if max_slots_per_layer == 0 {
+        let quotas =
+            compute_entropy_weighted_layer_quotas(&aligned_layers, cap_bytes, n_experts_per_layer);
+        if quotas.is_empty() {
             return 0;
         }
-        let num_moe_layers = aligned_layers.len();
-        let num_slots = max_slots_per_layer * num_moe_layers;
-        let pool_bytes = max_slots_per_layer * sum_strides;
+        let num_moe_layers = quotas.len();
+        let num_slots: usize = quotas.iter().map(|&(_, _, q)| q).sum();
+        let pool_bytes: usize = quotas.iter().map(|&(_, s, q)| s * q).sum();
+        let avg_slots_per_layer = (num_slots / num_moe_layers).max(1);
+        let min_q = quotas.iter().map(|&(_, _, q)| q).min().unwrap_or(0);
+        let max_q = quotas.iter().map(|&(_, _, q)| q).max().unwrap_or(0);
         let reserved = {
             let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
             budget
@@ -2375,26 +3177,27 @@ impl CudaGpuRuntime {
 
         let mut layer_base_byte_off = HashMap::with_capacity(num_moe_layers);
         let mut layer_slot_stride = HashMap::with_capacity(num_moe_layers);
+        let mut layer_max_slots = HashMap::with_capacity(num_moe_layers);
         let mut layer_next_slot = HashMap::with_capacity(num_moe_layers);
         let mut layer_slot_meta = HashMap::with_capacity(num_moe_layers);
         let mut cur_byte_off = 0usize;
-        for &(l_idx, stride) in &aligned_layers {
+        for &(l_idx, stride, q_slots) in &quotas {
             layer_base_byte_off.insert(l_idx, cur_byte_off);
             layer_slot_stride.insert(l_idx, stride);
+            layer_max_slots.insert(l_idx, q_slots);
             layer_next_slot.insert(l_idx, 0usize);
-            layer_slot_meta.insert(l_idx, vec![None; max_slots_per_layer]);
-            cur_byte_off += max_slots_per_layer * stride;
+            layer_slot_meta.insert(l_idx, vec![None; q_slots]);
+            cur_byte_off += q_slots * stride;
         }
 
         self.mailbox.reset();
         if prof().enabled {
             eprintln!(
-                "[OFLO_PROFILE INIT] live_free={}MiB dxgi_head={}MiB moe_pool={}MiB slots={} max_per_layer={} avg_stride={}KiB max_stride={}KiB",
+                "[OFLO_PROFILE INIT] live_free={}MiB dxgi_head={}MiB moe_pool={}MiB slots={} per_layer={min_q}..{max_q} (avg={avg_slots_per_layer}) avg_stride={}KiB max_stride={}KiB",
                 live_free / (1024 * 1024),
                 dxgi_headroom / (1024 * 1024),
                 pool_bytes / (1024 * 1024),
                 num_slots,
-                max_slots_per_layer,
                 (sum_strides / num_moe_layers) / 1024,
                 max_stride / 1024
             );
@@ -2402,7 +3205,8 @@ impl CudaGpuRuntime {
         let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(GpuMoeSlabPool {
             slab_buf,
-            max_slots_per_layer,
+            max_slots_per_layer: avg_slots_per_layer,
+            layer_max_slots,
             n_experts_per_layer: n_experts_per_layer.max(1),
             step_counter: 0,
             layer_base_byte_off,
@@ -2427,6 +3231,10 @@ impl CudaGpuRuntime {
             pre_gate_devs: std::array::from_fn(|_| None),
             pre_up_devs: std::array::from_fn(|_| None),
             pre_out_devs: [None, None],
+            pre_gather_idx_devs: [None, None],
+            pre_tok_off_devs: [None, None],
+            pre_tok_src_devs: [None, None],
+            pre_tok_w_devs: [None, None],
             pre_x_host: Vec::new(),
             pre_y_host: Vec::new(),
             host_slab_stage: vec![0u8; max_stride],
@@ -2570,6 +3378,67 @@ impl CudaGpuRuntime {
             (drv.cu_memcpy_htod_async_v2)(dst_dev, src.as_ptr().cast(), n_bytes, stream.as_raw())
         })
         .map_err(|e| format!("GPU u32 H2D: {e}"))
+    }
+
+    /// Fast rotating pinned-staging H2D helper for raw byte arrays (e.g. `IQ4_NL` PLE rows).
+    fn h2d_bytes_fast(
+        &self,
+        dst_dev: u64,
+        src: &[u8],
+        stream: oflo_cuda::CudaStreamHandle,
+    ) -> Result<(), String> {
+        let n_bytes = src.len();
+        if n_bytes == 0 {
+            return Ok(());
+        }
+        let drv = self.ctx.driver();
+        if let Some(ref pm) = self.pinned_io {
+            let mut g = pm.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref buf, ref mut cursor) = *g;
+            if n_bytes <= buf.len() / 2 {
+                let mut off = align_up(*cursor, 256);
+                if off + n_bytes > buf.len() {
+                    off = 0;
+                }
+                *cursor = off + n_bytes;
+                unsafe {
+                    let dst_h = buf.host_ptr().add(off);
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst_h, n_bytes);
+                    drv.check("cuMemcpyHtoDAsync_v2(pinned_bytes)", {
+                        (drv.cu_memcpy_htod_async_v2)(
+                            dst_dev,
+                            dst_h.cast(),
+                            n_bytes,
+                            stream.as_raw(),
+                        )
+                    })
+                    .map_err(|e| format!("GPU pinned_bytes H2D: {e}"))?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(ref pb) = self.pinned_bulk {
+            let buf = pb.lock().unwrap_or_else(|e| e.into_inner());
+            if n_bytes <= buf.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), buf.host_ptr(), n_bytes);
+                    drv.check("cuMemcpyHtoDAsync_v2(pinned_bulk_bytes)", {
+                        (drv.cu_memcpy_htod_async_v2)(
+                            dst_dev,
+                            buf.host_ptr().cast(),
+                            n_bytes,
+                            stream.as_raw(),
+                        )
+                    })
+                    .map_err(|e| format!("GPU pinned_bulk_bytes H2D: {e}"))?;
+                }
+                return Ok(());
+            }
+        }
+        drv.check("cuMemcpyHtoDAsync_v2(bytes)", unsafe {
+            (drv.cu_memcpy_htod_async_v2)(dst_dev, src.as_ptr().cast(), n_bytes, stream.as_raw())
+        })
+        .map_err(|e| format!("GPU bytes H2D: {e}"))
     }
 
     /// Fast rotating pinned-staging H2D helper for `T=1..8` activations (`<= 256 KiB`) plus
@@ -3692,6 +4561,28 @@ impl CudaGpuRuntime {
             }
             snap.push((s_copy, c_copy));
         }
+        // Also snapshot per-sequence GPU PLE circular conv1d ring (`512 KiB`) if present!
+        {
+            let mut ple_guard = self.gpu_ple.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ple_pool) = ple_guard.as_mut() {
+                if let Some((ring_buf, r_base, r_end)) = ple_pool.seq_rings.get(&seq_id) {
+                    let r_copy = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), ring_buf.len())
+                        .map_err(|e| format!("GPU alloc PLE ring snap: {e}"))?;
+                    unsafe {
+                        disp.d2d_copy_u128(
+                            stream,
+                            ring_buf.dev_ptr(),
+                            r_copy.dev_ptr(),
+                            ring_buf.len() as u64,
+                        )
+                        .map_err(|e| format!("GPU snap D2D ple_ring: {e}"))?;
+                    }
+                    ple_pool
+                        .snapshots
+                        .insert((seq_id, slot), (r_copy, *r_base, *r_end));
+                }
+            }
+        }
         self.streams
             .compute
             .synchronize()
@@ -3751,6 +4642,62 @@ impl CudaGpuRuntime {
                     .compute
                     .synchronize()
                     .map_err(|e| format!("GPU restore sync: {e}"))?;
+            }
+        }
+        drop(guard);
+
+        // Rollback or restore GPU PLE circular conv1d ring in lockstep with SSM!
+        let mut ple_guard = self.gpu_ple.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ple_pool) = ple_guard.as_mut() {
+            if new_kv_len == 0 {
+                if ple_pool.seq_rings.len() > 1 {
+                    ple_pool.seq_rings.remove(&seq_id);
+                } else if let Some((ring_buf, r_base, r_end)) = ple_pool.seq_rings.get_mut(&seq_id) {
+                    ring_buf
+                        .zero_async(&self.streams.compute)
+                        .map_err(|e| format!("GPU zero PLE ring: {e}"))?;
+                    self.streams
+                        .compute
+                        .synchronize()
+                        .map_err(|e| format!("GPU zero PLE ring sync: {e}"))?;
+                    *r_base = 0;
+                    *r_end = 0;
+                }
+                ple_pool.snapshots.retain(|&(sid, _), _| sid != seq_id);
+            } else if let (Some(slot), Some(ref disp)) = (checkpoint_slot, &self.dispatcher) {
+                let restored = if let (Some((snap_buf, sb, se)), Some((ring_buf, r_base, r_end))) = (
+                    ple_pool.snapshots.get(&(seq_id, slot)),
+                    ple_pool.seq_rings.get_mut(&seq_id),
+                ) {
+                    let stream = self.streams.compute.raw();
+                    unsafe {
+                        disp.d2d_copy_u128(
+                            stream,
+                            snap_buf.dev_ptr(),
+                            ring_buf.dev_ptr(),
+                            snap_buf.len() as u64,
+                        )
+                        .map_err(|e| format!("GPU restore D2D ple_ring: {e}"))?;
+                    }
+                    *r_base = *sb;
+                    *r_end = (*se).min(new_kv_len);
+                    true
+                } else {
+                    false
+                };
+                if restored {
+                    self.streams
+                        .compute
+                        .synchronize()
+                        .map_err(|e| format!("GPU restore PLE ring sync: {e}"))?;
+                }
+            } else if let Some((_, r_base, r_end)) = ple_pool.seq_rings.get_mut(&seq_id) {
+                if new_kv_len <= *r_base {
+                    *r_base = new_kv_len;
+                    *r_end = new_kv_len;
+                } else {
+                    *r_end = (*r_end).min(new_kv_len);
+                }
             }
         }
         Ok(())
@@ -5107,10 +6054,11 @@ impl CudaGpuRuntime {
             cpu_list.push(eid);
         }
 
-        // 2. Reserve >= 12% of per-layer VRAM slots FREE for instant decode CRF while filling
-        //    88% with hottest prefill experts (slashing cold DMA & Token 1..20 decode misses!).
-        let prefill_slot_cap = ((pool.max_slots_per_layer * 88) / 100).max(1);
-        let layer_cnt = pool.layer_next_slot.get(&layer_idx).copied().unwrap_or(pool.max_slots_per_layer);
+        // 2. Reserve >= 12% of this layer's entropy-weighted VRAM quota FREE for instant decode
+        //    CRF while filling 88% with hottest prefill experts (slashing cold DMA & Token 1..20 misses!).
+        let layer_cap = pool.layer_max_slots_for(layer_idx);
+        let prefill_slot_cap = ((layer_cap * 88) / 100).max(1);
+        let layer_cnt = pool.layer_next_slot.get(&layer_idx).copied().unwrap_or(layer_cap);
         let admit_budget = prefill_slot_cap.saturating_sub(layer_cnt);
         let (Some(layer_base_ptr), Some(slot_stride)) =
             (pool.layer_base_ptr(layer_idx), pool.layer_stride(layer_idx))
@@ -6101,20 +7049,65 @@ impl CudaGpuRuntime {
             }
 
             let x_pinned = self.mailbox.activation_in_f32(1);
+            type DecodeColdEntry = (
+                u32,
+                u64,
+                [f32; 8],
+                Arc<Vec<u8>>,
+                Arc<Vec<u8>>,
+                Arc<Vec<u8>>,
+                QuantFormat,
+                QuantFormat,
+                WeightLayout,
+            );
             let mut missed_eids = Vec::with_capacity(m_cnt);
-            let mut expert_bufs = Vec::with_capacity(m_cnt);
-            for i in 0..m_cnt {
+            let mut expert_slots: Vec<Option<DecodeColdEntry>> = vec![None; m_cnt];
+            let mut miss_load_idx: Vec<(usize, usize, u64, [f32; 8])> = Vec::new();
+            for (i, slot) in expert_slots.iter_mut().enumerate().take(m_cnt) {
                 let eid = req_inline.miss_expert_ids[i] as usize;
                 missed_eids.push(eid);
                 let tmask = req_inline.miss_token_masks[i] as u64;
                 let mut rw = [0.0_f32; 8];
                 rw.copy_from_slice(&req_inline.miss_router_weights[i * 8..(i + 1) * 8]);
+                if let Some((gb, ub, db, gq, dq, layout)) =
+                    store.try_get_expert_triple_cached(g_exps, u_exps, d_exps, eid)
+                {
+                    *slot = Some((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
+                } else {
+                    miss_load_idx.push((i, eid, tmask, rw));
+                }
+            }
+            if miss_load_idx.len() >= 2 {
+                let cells: Vec<Mutex<Option<Result<DecodeColdEntry, String>>>> =
+                    (0..miss_load_idx.len()).map(|_| Mutex::new(None)).collect();
+                let cells_ref = &cells;
+                let miss_ref = &miss_load_idx;
+                spin_pool.parallel_for(miss_load_idx.len(), |lo, hi| {
+                    for mi in lo..hi {
+                        let (_, eid, tmask, rw) = miss_ref[mi];
+                        let res = (|| -> Result<DecodeColdEntry, String> {
+                            let (gb, _, _, gq, gl) = store.read_expert_slice(g_exps, eid)?;
+                            let (ub, _, _, _, _) = store.read_expert_slice(u_exps, eid)?;
+                            let (db, _, _, dq, dl) = store.read_expert_slice(d_exps, eid)?;
+                            let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                            Ok((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout))
+                        })();
+                        *cells_ref[mi].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+                for (mi, cell) in cells.into_iter().enumerate() {
+                    if let Some(res) = cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        expert_slots[miss_load_idx[mi].0] = Some(res?);
+                    }
+                }
+            } else if let Some(&(slot_i, eid, tmask, rw)) = miss_load_idx.first() {
                 let (gb, _, _, gq, gl) = store.read_expert_slice(g_exps, eid)?;
                 let (ub, _, _, _, _) = store.read_expert_slice(u_exps, eid)?;
                 let (db, _, _, dq, dl) = store.read_expert_slice(d_exps, eid)?;
                 let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
-                expert_bufs.push((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
+                expert_slots[slot_i] = Some((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
             }
+            let expert_bufs: Vec<DecodeColdEntry> = expert_slots.into_iter().flatten().collect();
             let cpu_out = unsafe { self.mailbox.cpu_partial_out_f32_mut(1) };
             let moe_exec = HybridMoeExecutor::new(spin_pool);
             let tasks: Vec<CpuExpertTask<'_>> = expert_bufs
@@ -6429,16 +7422,19 @@ impl CudaGpuRuntime {
                 .map_err(|e| format!("GPU record prefill shexp_done: {e}"))?;
         }
 
+        let use_gpu_overlap = self.overlap_kernels.is_some();
         let rtr_elems = batch_tokens * n_experts;
         let norm_elems = batch_tokens * d_emb;
         if router_host.len() < rtr_elems {
             router_host.resize(rtr_elems, 0.0);
         }
-        if normed_host.len() < norm_elems {
-            normed_host.resize(norm_elems, 0.0);
-        }
-        if routed_host.len() < norm_elems {
-            routed_host.resize(norm_elems, 0.0);
+        if !use_gpu_overlap {
+            if normed_host.len() < norm_elems {
+                normed_host.resize(norm_elems, 0.0);
+            }
+            if routed_host.len() < norm_elems {
+                routed_host.resize(norm_elems, 0.0);
+            }
         }
         let rtr_bytes = rtr_elems * 4;
         let norm_bytes = norm_elems * 4;
@@ -6446,7 +7442,12 @@ impl CudaGpuRuntime {
         let mut did_async_d2h = false;
         if let Some(ref pd_mtx) = self.pinned_d2h {
             let pd = pd_mtx.lock().unwrap_or_else(|e| e.into_inner());
-            if norm_off_in_pin + norm_bytes <= pd.len() {
+            let need_pin = if use_gpu_overlap {
+                rtr_bytes
+            } else {
+                norm_off_in_pin + norm_bytes
+            };
+            if need_pin <= pd.len() {
                 self.streams
                     .dma_d2h
                     .wait_event(&self.router_done_event)
@@ -6462,31 +7463,35 @@ impl CudaGpuRuntime {
                         )
                     })
                     .map_err(|e| format!("GPU async D2H rtr: {e}"))?;
-                    drv.check("cuMemcpyDtoHAsync_v2(normed)", {
-                        (drv.cu_memcpy_dtoh_async_v2)(
-                            pd.host_ptr().add(norm_off_in_pin).cast(),
-                            normed_dev.as_raw(),
-                            norm_bytes,
-                            d2h_s.as_raw(),
-                        )
-                    })
-                    .map_err(|e| format!("GPU async D2H normed: {e}"))?;
+                    if !use_gpu_overlap {
+                        drv.check("cuMemcpyDtoHAsync_v2(normed)", {
+                            (drv.cu_memcpy_dtoh_async_v2)(
+                                pd.host_ptr().add(norm_off_in_pin).cast(),
+                                normed_dev.as_raw(),
+                                norm_bytes,
+                                d2h_s.as_raw(),
+                            )
+                        })
+                        .map_err(|e| format!("GPU async D2H normed: {e}"))?;
+                    }
                 }
                 self.streams
                     .dma_d2h
                     .synchronize()
-                    .map_err(|e| format!("GPU sync dma_d2h rtr+normed: {e}"))?;
+                    .map_err(|e| format!("GPU sync dma_d2h rtr: {e}"))?;
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         pd.host_ptr(),
                         router_host.as_mut_ptr().cast::<u8>(),
                         rtr_bytes,
                     );
-                    std::ptr::copy_nonoverlapping(
-                        pd.host_ptr().add(norm_off_in_pin),
-                        normed_host.as_mut_ptr().cast::<u8>(),
-                        norm_bytes,
-                    );
+                    if !use_gpu_overlap {
+                        std::ptr::copy_nonoverlapping(
+                            pd.host_ptr().add(norm_off_in_pin),
+                            normed_host.as_mut_ptr().cast::<u8>(),
+                            norm_bytes,
+                        );
+                    }
                 }
                 did_async_d2h = true;
             }
@@ -6496,7 +7501,9 @@ impl CudaGpuRuntime {
                 .synchronize()
                 .map_err(|e| format!("GPU sync prefill router_done: {e}"))?;
             self.d2h_f32_fast(&mut router_host[..rtr_elems], router_dev.as_raw())?;
-            self.d2h_f32_fast(&mut normed_host[..norm_elems], normed_dev.as_raw())?;
+            if !use_gpu_overlap {
+                self.d2h_f32_fast(&mut normed_host[..norm_elems], normed_dev.as_raw())?;
+            }
         }
         if let Some(t0) = t_rtr0 {
             prof().router_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -6689,8 +7696,9 @@ impl CudaGpuRuntime {
             ci += 1;
         }
 
-        let routed_out = &mut routed_host[..norm_elems];
-        routed_out.fill(0.0);
+        if !use_gpu_overlap {
+            routed_host[..norm_elems].fill(0.0);
+        }
 
         let mut moe_guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pool) = moe_guard.as_mut() else {
@@ -6708,7 +7716,100 @@ impl CudaGpuRuntime {
             .unwrap_or(4096)
             .clamp(1, 4096);
         let use_bf16_mma = batch_tokens >= 64;
-        let norm_slice = &normed_host[..norm_elems];
+
+        // Pre-scan all waves BEFORE launching Wave 0 so `pre_x_devs`, `pre_out_devs`,
+        // `pre_gate_devs`, `pre_up_devs`, and tiny GPU CSR index buffers are allocated ONCE
+        // while all 8 `moe_streams` are 100% idle — NEVER reallocating under an in-flight wave!
+        let n_ms = self.moe_streams.len().clamp(1, MOE_PREFILL_STREAMS);
+        let (layer_max_wave_rows, layer_max_wave_bytes, layer_max_m, num_waves) = {
+            let mut scan = 0usize;
+            let mut max_w_rows = 0usize;
+            let mut max_e_m = 1usize;
+            let mut waves = 0usize;
+            while scan < merged.len() {
+                let mut wr = 0usize;
+                while scan < merged.len() {
+                    let m_e = expert_routes[merged[scan].0].len();
+                    if wr > 0 && wr + m_e > bulk_cap_rows {
+                        break;
+                    }
+                    wr += m_e;
+                    max_e_m = max_e_m.max(m_e);
+                    scan += 1;
+                }
+                if wr > 0 {
+                    max_w_rows = max_w_rows.max(wr);
+                    waves += 1;
+                }
+            }
+            (max_w_rows, max_w_rows * d_emb * 4, max_e_m, waves)
+        };
+        if num_waves == 0 || layer_max_wave_bytes == 0 {
+            return Ok(true);
+        }
+        let wave_buf_slots = num_waves.min(2);
+        let mut x_ptrs = [CudaDevicePtr::null(); 2];
+        let mut o_ptrs = [CudaDevicePtr::null(); 2];
+        let mut gidx_ptrs = [CudaDevicePtr::null(); 2];
+        let mut toff_ptrs = [CudaDevicePtr::null(); 2];
+        let mut tsrc_ptrs = [CudaDevicePtr::null(); 2];
+        let mut tw_ptrs = [CudaDevicePtr::null(); 2];
+        for s in 0..wave_buf_slots {
+            x_ptrs[s] = ensure_dev_buf(
+                &self.ctx,
+                &mut pool.pre_x_devs[s],
+                layer_max_wave_bytes,
+                256 * 1024,
+            )?;
+            o_ptrs[s] = ensure_dev_buf(
+                &self.ctx,
+                &mut pool.pre_out_devs[s],
+                layer_max_wave_bytes,
+                256 * 1024,
+            )?;
+            if use_gpu_overlap {
+                gidx_ptrs[s] = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.pre_gather_idx_devs[s],
+                    layer_max_wave_rows * 4,
+                    4096,
+                )?;
+                toff_ptrs[s] = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.pre_tok_off_devs[s],
+                    (batch_tokens + 1) * 4,
+                    4096,
+                )?;
+                tsrc_ptrs[s] = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.pre_tok_src_devs[s],
+                    layer_max_wave_rows * 4,
+                    4096,
+                )?;
+                tw_ptrs[s] = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.pre_tok_w_devs[s],
+                    layer_max_wave_rows * 4,
+                    4096,
+                )?;
+            }
+        }
+        let mut g_ptrs = [CudaDevicePtr::null(); MOE_PREFILL_STREAMS];
+        let mut u_ptrs = [CudaDevicePtr::null(); MOE_PREFILL_STREAMS];
+        for s in 0..n_ms {
+            g_ptrs[s] = ensure_dev_buf(
+                &self.ctx,
+                &mut pool.pre_gate_devs[s],
+                layer_max_m * expert_dim * 4,
+                64 * 1024,
+            )?;
+            u_ptrs[s] = ensure_dev_buf(
+                &self.ctx,
+                &mut pool.pre_up_devs[s],
+                layer_max_m * expert_dim * 4,
+                64 * 1024,
+            )?;
+        }
 
         pipe.reset_layer_state();
         let mut pending_scatter: Option<Vec<Vec<(u32, f32)>>> = None;
@@ -6717,14 +7818,12 @@ impl CudaGpuRuntime {
         while cursor < merged.len() {
             let wave_start = cursor;
             let mut wave_rows = 0usize;
-            let mut max_m = 1usize;
             while cursor < merged.len() {
                 let m_e = expert_routes[merged[cursor].0].len();
                 if wave_rows > 0 && wave_rows + m_e > bulk_cap_rows {
                     break;
                 }
                 wave_rows += m_e;
-                max_m = max_m.max(m_e);
                 cursor += 1;
             }
             if wave_rows == 0 {
@@ -6732,85 +7831,133 @@ impl CudaGpuRuntime {
             }
             let w_slot = wave_idx & 1;
             let wave_slice = &merged[wave_start..cursor];
-            let mut row_offsets = Vec::with_capacity(wave_slice.len());
             let mut acc_off = 0usize;
             let mut vram_sub: Vec<(usize, usize, GpuMoeSlotInfo)> = Vec::new();
             let mut cold_sub: Vec<(usize, usize, usize)> = Vec::new();
-            // Build per-token inverted gather/scatter lists in strictly ascending `eid` order!
-            let mut tok_hits: Vec<Vec<(u32, f32)>> = vec![Vec::new(); batch_tokens];
-            let mut gather_map: Vec<(usize, usize)> = Vec::with_capacity(wave_rows);
-
-            for (eid, src) in wave_slice {
-                let routes = &expert_routes[*eid];
-                row_offsets.push(acc_off);
-                for (li, &(tok_i, rw)) in routes.iter().enumerate() {
-                    let w_row = acc_off + li;
-                    gather_map.push((w_row, tok_i));
-                    tok_hits[tok_i].push((w_row as u32, rw));
-                }
-                match *src {
-                    WaveSrc::Vram(info) => vram_sub.push((*eid, acc_off, info)),
-                    WaveSrc::Cold(cidx) => cold_sub.push((*eid, acc_off, cidx)),
-                }
-                acc_off += routes.len();
-            }
-
             let wave_elems = wave_rows * d_emb;
             let wave_bytes = wave_elems * 4;
-            let x_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_x_devs[w_slot], wave_bytes, 256 * 1024)?;
-            let o_ptr = ensure_dev_buf(&self.ctx, &mut pool.pre_out_devs[w_slot], wave_bytes, 256 * 1024)?;
-            let n_ms = self.moe_streams.len().clamp(1, MOE_PREFILL_STREAMS);
-            let mut g_ptrs = [CudaDevicePtr::null(); MOE_PREFILL_STREAMS];
-            let mut u_ptrs = [CudaDevicePtr::null(); MOE_PREFILL_STREAMS];
-            for s in 0..n_ms {
-                g_ptrs[s] = ensure_dev_buf(
-                    &self.ctx,
-                    &mut pool.pre_gate_devs[s],
-                    max_m * expert_dim * 4,
-                    64 * 1024,
-                )?;
-                u_ptrs[s] = ensure_dev_buf(
-                    &self.ctx,
-                    &mut pool.pre_up_devs[s],
-                    max_m * expert_dim * 4,
-                    64 * 1024,
-                )?;
-            }
+            let x_ptr = x_ptrs[w_slot];
+            let o_ptr = o_ptrs[w_slot];
 
-            // Ensure prior wave finished reading `pinned_bulk` H2D before overwriting it!
-            if wave_idx > 0 {
-                self.wave_ready_event
-                    .synchronize()
-                    .map_err(|e| format!("GPU sync prev wave_ready: {e}"))?;
-            }
-            // Parallel 7-core gather directly into `pinned_bulk` (ZERO intermediate copy!) + async H2D!
-            let t_g0 = if prof().enabled { Some(Instant::now()) } else { None };
-            if let Some(ref pb_mtx) = self.pinned_bulk {
-                let pb = pb_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if wave_bytes <= pb.len() {
-                    let dst_addr = pb.host_ptr() as usize;
-                    let gm_ref = &gather_map;
-                    spin_pool.parallel_for(gm_ref.len(), |lo, hi| {
-                        for &(w_row, tok_i) in &gm_ref[lo..hi] {
-                            let src = &norm_slice[tok_i * d_emb..(tok_i + 1) * d_emb];
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src.as_ptr(),
-                                    (dst_addr as *mut f32).add(w_row * d_emb),
-                                    d_emb,
-                                );
+            // Build per-wave routing maps & launch gather (GPU-resident GDDR7 OR fallback host)!
+            let mut tok_hits_fallback: Vec<Vec<(u32, f32)>> = Vec::new();
+            let mut tok_offsets_gpu: Vec<u32> = Vec::new();
+            let mut tok_src_gpu: Vec<u32> = Vec::new();
+            let mut tok_w_gpu: Vec<f32> = Vec::new();
+
+            if let Some(ref ov_k) = self.overlap_kernels {
+                let t_g0 = if prof().enabled { Some(Instant::now()) } else { None };
+                let mut gather_idx = Vec::with_capacity(wave_rows);
+                let mut tok_counts = vec![0u32; batch_tokens];
+                for (eid, src) in wave_slice {
+                    let routes = &expert_routes[*eid];
+                    for &(tok_i, _) in routes {
+                        gather_idx.push(tok_i as u32);
+                        tok_counts[tok_i] += 1;
+                    }
+                    match *src {
+                        WaveSrc::Vram(info) => vram_sub.push((*eid, acc_off, info)),
+                        WaveSrc::Cold(cidx) => cold_sub.push((*eid, acc_off, cidx)),
+                    }
+                    acc_off += routes.len();
+                }
+                tok_offsets_gpu = vec![0u32; batch_tokens + 1];
+                let mut run = 0u32;
+                for t in 0..batch_tokens {
+                    tok_offsets_gpu[t] = run;
+                    run += tok_counts[t];
+                }
+                tok_offsets_gpu[batch_tokens] = run;
+                let mut write_pos = tok_offsets_gpu[..batch_tokens].to_vec();
+                tok_src_gpu = vec![0u32; wave_rows];
+                tok_w_gpu = vec![0.0_f32; wave_rows];
+                let mut cur_row = 0u32;
+                for (eid, _) in wave_slice {
+                    for &(tok_i, rw) in &expert_routes[*eid] {
+                        let p = write_pos[tok_i] as usize;
+                        write_pos[tok_i] += 1;
+                        tok_src_gpu[p] = cur_row;
+                        tok_w_gpu[p] = rw;
+                        cur_row += 1;
+                    }
+                }
+                // 16 KiB index upload + 1,745 GB/s GDDR7 float4 gather (ZERO PCIe bounce!)
+                self.h2d_u32_fast(gidx_ptrs[w_slot].as_raw(), &gather_idx, stream)?;
+                unsafe {
+                    ov_k.launch_token_gather(
+                        stream,
+                        normed_dev,
+                        gidx_ptrs[w_slot],
+                        x_ptr,
+                        wave_rows as u32,
+                        d_emb as u32,
+                    )?;
+                }
+                if let Some(t0) = t_g0 {
+                    prof().p_gather_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            } else {
+                let norm_slice = &normed_host[..norm_elems];
+                tok_hits_fallback = vec![Vec::new(); batch_tokens];
+                let mut gather_map: Vec<(usize, usize)> = Vec::with_capacity(wave_rows);
+                for (eid, src) in wave_slice {
+                    let routes = &expert_routes[*eid];
+                    for (li, &(tok_i, rw)) in routes.iter().enumerate() {
+                        let w_row = acc_off + li;
+                        gather_map.push((w_row, tok_i));
+                        tok_hits_fallback[tok_i].push((w_row as u32, rw));
+                    }
+                    match *src {
+                        WaveSrc::Vram(info) => vram_sub.push((*eid, acc_off, info)),
+                        WaveSrc::Cold(cidx) => cold_sub.push((*eid, acc_off, cidx)),
+                    }
+                    acc_off += routes.len();
+                }
+
+                // Ensure prior wave finished reading `pinned_bulk` H2D before overwriting it!
+                if wave_idx > 0 {
+                    self.wave_ready_event
+                        .synchronize()
+                        .map_err(|e| format!("GPU sync prev wave_ready: {e}"))?;
+                }
+                // Parallel 7-core gather directly into `pinned_bulk` (ZERO intermediate copy!) + async H2D!
+                let t_g0 = if prof().enabled { Some(Instant::now()) } else { None };
+                if let Some(ref pb_mtx) = self.pinned_bulk {
+                    let pb = pb_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    if wave_bytes <= pb.len() {
+                        let dst_addr = pb.host_ptr() as usize;
+                        let gm_ref = &gather_map;
+                        spin_pool.parallel_for(gm_ref.len(), |lo, hi| {
+                            for &(w_row, tok_i) in &gm_ref[lo..hi] {
+                                let src = &norm_slice[tok_i * d_emb..(tok_i + 1) * d_emb];
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr(),
+                                        (dst_addr as *mut f32).add(w_row * d_emb),
+                                        d_emb,
+                                    );
+                                }
                             }
+                        });
+                        drv.check("cuMemcpyHtoDAsync_v2(wave_x_pinned)", unsafe {
+                            (drv.cu_memcpy_htod_async_v2)(
+                                x_ptr.as_raw(),
+                                pb.host_ptr().cast(),
+                                wave_bytes,
+                                stream.as_raw(),
+                            )
+                        })
+                        .map_err(|e| format!("GPU H2D wave_x_pinned: {e}"))?;
+                    } else {
+                        if pool.pre_x_host.len() < wave_elems {
+                            pool.pre_x_host.resize(wave_elems, 0.0);
                         }
-                    });
-                    drv.check("cuMemcpyHtoDAsync_v2(wave_x_pinned)", unsafe {
-                        (drv.cu_memcpy_htod_async_v2)(
-                            x_ptr.as_raw(),
-                            pb.host_ptr().cast(),
-                            wave_bytes,
-                            stream.as_raw(),
-                        )
-                    })
-                    .map_err(|e| format!("GPU H2D wave_x_pinned: {e}"))?;
+                        for &(w_row, tok_i) in &gather_map {
+                            pool.pre_x_host[w_row * d_emb..(w_row + 1) * d_emb]
+                                .copy_from_slice(&norm_slice[tok_i * d_emb..(tok_i + 1) * d_emb]);
+                        }
+                        self.h2d_f32_fast(x_ptr.as_raw(), &pool.pre_x_host[..wave_elems], stream)?;
+                    }
                 } else {
                     if pool.pre_x_host.len() < wave_elems {
                         pool.pre_x_host.resize(wave_elems, 0.0);
@@ -6821,18 +7968,9 @@ impl CudaGpuRuntime {
                     }
                     self.h2d_f32_fast(x_ptr.as_raw(), &pool.pre_x_host[..wave_elems], stream)?;
                 }
-            } else {
-                if pool.pre_x_host.len() < wave_elems {
-                    pool.pre_x_host.resize(wave_elems, 0.0);
+                if let Some(t0) = t_g0 {
+                    prof().p_gather_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                for &(w_row, tok_i) in &gather_map {
-                    pool.pre_x_host[w_row * d_emb..(w_row + 1) * d_emb]
-                        .copy_from_slice(&norm_slice[tok_i * d_emb..(tok_i + 1) * d_emb]);
-                }
-                self.h2d_f32_fast(x_ptr.as_raw(), &pool.pre_x_host[..wave_elems], stream)?;
-            }
-            if let Some(t0) = t_g0 {
-                prof().p_gather_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
 
             // Group `cold_sub` into <= 32 MiB super-slabs (~21 experts per PCIe Gen 5 DMA!) so
@@ -7082,7 +8220,7 @@ impl CudaGpuRuntime {
                     .map_err(|e| format!("GPU sync prev wave_d2h_done: {e}"))?;
                 if let Some(ref pd_mtx) = self.pinned_d2h {
                     let pd = pd_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                    let routed_addr = routed_out.as_mut_ptr() as usize;
+                    let routed_addr = routed_host[..norm_elems].as_mut_ptr() as usize;
                     let src_addr = pd.host_ptr() as usize;
                     let hits_ref = &prev_hits;
                     spin_pool.parallel_for(batch_tokens, |t_lo, t_hi| {
@@ -7166,8 +8304,9 @@ impl CudaGpuRuntime {
                 }
             }
 
-            // Join all 8 worker streams onto `streams.compute` -> launch ASYNC full-duplex
-            // `dma_d2h` into `pinned_d2h` (ZERO CPU stall between waves!)
+            // Join all 8 worker streams onto `streams.compute` -> GPU canonical weighted scatter
+            // (`oflo_moe_token_gather_weighted_canonical_f32_sm120` @ 893 GB/s in GDDR7, fusing
+            // shared-expert merge on the final wave with ZERO PCIe bounce!), or fallback D2H!
             for s_idx in 0..n_ms {
                 self.moe_streams[s_idx]
                     .record_event(&self.moe_done_events[s_idx])
@@ -7177,76 +8316,119 @@ impl CudaGpuRuntime {
                     .wait_event(&self.moe_done_events[s_idx])
                     .map_err(|e| format!("GPU compute final wait[{s_idx}]: {e}"))?;
             }
-            let can_async_wave_d2h = self
-                .pinned_d2h
-                .as_ref()
-                .is_some_and(|pd| wave_bytes <= pd.lock().unwrap_or_else(|e| e.into_inner()).len());
-            if can_async_wave_d2h {
-                self.streams
-                    .compute
-                    .record_event(&self.wave_compute_done)
-                    .map_err(|e| format!("GPU record wave_compute_done: {e}"))?;
-                self.streams
-                    .dma_d2h
-                    .wait_event(&self.wave_compute_done)
-                    .map_err(|e| format!("GPU dma_d2h wait wave_compute_done: {e}"))?;
-                let pd = self.pinned_d2h.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
-                drv.check("cuMemcpyDtoHAsync_v2(wave_y_d2h)", unsafe {
-                    (drv.cu_memcpy_dtoh_async_v2)(
-                        pd.host_ptr().cast(),
-                        o_ptr.as_raw(),
-                        wave_bytes,
-                        self.streams.dma_d2h.raw().as_raw(),
-                    )
-                })
-                .map_err(|e| format!("GPU async D2H wave_y_d2h: {e}"))?;
-                self.streams
-                    .dma_d2h
-                    .record_event(&self.wave_d2h_done)
-                    .map_err(|e| format!("GPU record wave_d2h_done: {e}"))?;
-                pending_scatter = Some(tok_hits);
-            } else {
-                let t_sy0 = if prof().enabled { Some(Instant::now()) } else { None };
-                self.streams
-                    .compute
-                    .synchronize()
-                    .map_err(|e| format!("GPU sync prefill wave: {e}"))?;
-                if let Some(t0) = t_sy0 {
-                    prof().p_sync_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
+            if let Some(ref ov_k) = self.overlap_kernels {
                 let t_sc0 = if prof().enabled { Some(Instant::now()) } else { None };
-                if pool.pre_y_host.len() < wave_elems {
-                    pool.pre_y_host.resize(wave_elems, 0.0);
+                self.h2d_u32_fast(toff_ptrs[w_slot].as_raw(), &tok_offsets_gpu, stream)?;
+                self.h2d_u32_fast(tsrc_ptrs[w_slot].as_raw(), &tok_src_gpu, stream)?;
+                self.h2d_f32_fast(tw_ptrs[w_slot].as_raw(), &tok_w_gpu, stream)?;
+                let is_last_wave = wave_idx + 1 == num_waves;
+                if is_last_wave && has_shexp {
+                    self.streams
+                        .compute
+                        .wait_event(&self.shexp_done_event)
+                        .map_err(|e| format!("GPU compute wait prefill shexp_done: {e}"))?;
                 }
-                self.d2h_f32_fast(&mut pool.pre_y_host[..wave_elems], o_ptr.as_raw())?;
-                let routed_addr = routed_out.as_mut_ptr() as usize;
-                let y_ref = &pool.pre_y_host[..wave_elems];
-                let hits_ref = &tok_hits;
-                spin_pool.parallel_for(batch_tokens, |t_lo, t_hi| {
-                    for (tok_i, list) in hits_ref.iter().enumerate().take(t_hi).skip(t_lo) {
-                        if list.is_empty() {
-                            continue;
-                        }
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (routed_addr as *mut f32).add(tok_i * d_emb),
-                                d_emb,
-                            )
-                        };
-                        for &(w_row, rw) in list {
-                            let base = (w_row as usize) * d_emb;
-                            let src = &y_ref[base..base + d_emb];
-                            axpy_f32_fast(dst, src, rw);
-                        }
-                    }
-                });
+                let sh_ptr = if is_last_wave && has_shexp {
+                    sh_out_dev
+                } else {
+                    CudaDevicePtr::null()
+                };
+                let shg_ptr = if is_last_wave && has_shexp_gate {
+                    sh_scale_dev
+                } else {
+                    CudaDevicePtr::null()
+                };
+                let sc_flags: u32 = if wave_idx > 0 { 0x2 } else { 0 };
+                unsafe {
+                    ov_k.launch_token_gather_weighted_canonical(
+                        stream,
+                        o_ptr,
+                        toff_ptrs[w_slot],
+                        tsrc_ptrs[w_slot],
+                        tw_ptrs[w_slot],
+                        sh_ptr,
+                        shg_ptr,
+                        ffn_out_dev,
+                        batch_tokens as u32,
+                        d_emb as u32,
+                        sc_flags,
+                    )?;
+                }
                 if let Some(t0) = t_sc0 {
                     prof().p_scatter_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            } else {
+                let can_async_wave_d2h = self
+                    .pinned_d2h
+                    .as_ref()
+                    .is_some_and(|pd| wave_bytes <= pd.lock().unwrap_or_else(|e| e.into_inner()).len());
+                if can_async_wave_d2h {
+                    self.streams
+                        .compute
+                        .record_event(&self.wave_compute_done)
+                        .map_err(|e| format!("GPU record wave_compute_done: {e}"))?;
+                    self.streams
+                        .dma_d2h
+                        .wait_event(&self.wave_compute_done)
+                        .map_err(|e| format!("GPU dma_d2h wait wave_compute_done: {e}"))?;
+                    let pd = self.pinned_d2h.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+                    drv.check("cuMemcpyDtoHAsync_v2(wave_y_d2h)", unsafe {
+                        (drv.cu_memcpy_dtoh_async_v2)(
+                            pd.host_ptr().cast(),
+                            o_ptr.as_raw(),
+                            wave_bytes,
+                            self.streams.dma_d2h.raw().as_raw(),
+                        )
+                    })
+                    .map_err(|e| format!("GPU async D2H wave_y_d2h: {e}"))?;
+                    self.streams
+                        .dma_d2h
+                        .record_event(&self.wave_d2h_done)
+                        .map_err(|e| format!("GPU record wave_d2h_done: {e}"))?;
+                    pending_scatter = Some(tok_hits_fallback);
+                } else {
+                    let t_sy0 = if prof().enabled { Some(Instant::now()) } else { None };
+                    self.streams
+                        .compute
+                        .synchronize()
+                        .map_err(|e| format!("GPU sync prefill wave: {e}"))?;
+                    if let Some(t0) = t_sy0 {
+                        prof().p_sync_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let t_sc0 = if prof().enabled { Some(Instant::now()) } else { None };
+                    if pool.pre_y_host.len() < wave_elems {
+                        pool.pre_y_host.resize(wave_elems, 0.0);
+                    }
+                    self.d2h_f32_fast(&mut pool.pre_y_host[..wave_elems], o_ptr.as_raw())?;
+                    let routed_addr = routed_host[..norm_elems].as_mut_ptr() as usize;
+                    let y_ref = &pool.pre_y_host[..wave_elems];
+                    let hits_ref = &tok_hits_fallback;
+                    spin_pool.parallel_for(batch_tokens, |t_lo, t_hi| {
+                        for (tok_i, list) in hits_ref.iter().enumerate().take(t_hi).skip(t_lo) {
+                            if list.is_empty() {
+                                continue;
+                            }
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (routed_addr as *mut f32).add(tok_i * d_emb),
+                                    d_emb,
+                                )
+                            };
+                            for &(w_row, rw) in list {
+                                let base = (w_row as usize) * d_emb;
+                                let src = &y_ref[base..base + d_emb];
+                                axpy_f32_fast(dst, src, rw);
+                            }
+                        }
+                    });
+                    if let Some(t0) = t_sc0 {
+                        prof().p_scatter_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                 }
             }
             wave_idx += 1;
         }
-        // Finalize the last wave's async D2H + AVX-512 scatter!
+        // Finalize the last wave's async D2H + AVX-512 scatter (fallback path only)!
         if let Some(last_hits) = pending_scatter.take() {
             let t_sy0 = if prof().enabled { Some(Instant::now()) } else { None };
             self.wave_d2h_done
@@ -7258,7 +8440,7 @@ impl CudaGpuRuntime {
             let t_sc0 = if prof().enabled { Some(Instant::now()) } else { None };
             if let Some(ref pd_mtx) = self.pinned_d2h {
                 let pd = pd_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let routed_addr = routed_out.as_mut_ptr() as usize;
+                let routed_addr = routed_host[..norm_elems].as_mut_ptr() as usize;
                 let src_addr = pd.host_ptr() as usize;
                 let hits_ref = &last_hits;
                 spin_pool.parallel_for(batch_tokens, |t_lo, t_hi| {
@@ -7294,47 +8476,1496 @@ impl CudaGpuRuntime {
             prof().moe_gpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
 
-        // 6. Upload reduced `routed_host` -> `ffn_out_dev` + join overlapped `shexp` on GPU!
-        self.h2d_f32_fast(ffn_out_dev.as_raw(), routed_out, stream)?;
-        if has_shexp {
-            self.streams
-                .compute
-                .wait_event(&self.shexp_done_event)
-                .map_err(|e| format!("GPU compute wait prefill shexp_done: {e}"))?;
-            unsafe {
-                if has_shexp_gate {
-                    disp.hc_post_merge_f32(
-                        stream,
-                        ffn_out_dev,
-                        sh_out_dev,
-                        sh_scale_dev,
-                        ffn_out_dev,
-                        batch_tokens as u32,
-                        1,
-                        d_emb as u32,
-                    )
-                    .map_err(|e| format!("GPU prefill shexp gated merge: {e}"))?;
-                } else {
-                    disp.smoke_vector_add(
-                        stream,
-                        ffn_out_dev,
-                        sh_out_dev,
-                        ffn_out_dev,
-                        (batch_tokens * d_emb) as u32,
-                    )
-                    .map_err(|e| format!("GPU prefill shexp add: {e}"))?;
+        // 6. Upload reduced `routed_host` -> `ffn_out_dev` + join overlapped `shexp` on GPU
+        //    (skipped completely when `overlap_kernels` fused canonical scatter + shexp in GDDR7!).
+        if !use_gpu_overlap {
+            self.h2d_f32_fast(ffn_out_dev.as_raw(), &routed_host[..norm_elems], stream)?;
+            if has_shexp {
+                self.streams
+                    .compute
+                    .wait_event(&self.shexp_done_event)
+                    .map_err(|e| format!("GPU compute wait prefill shexp_done: {e}"))?;
+                unsafe {
+                    if has_shexp_gate {
+                        disp.hc_post_merge_f32(
+                            stream,
+                            ffn_out_dev,
+                            sh_out_dev,
+                            sh_scale_dev,
+                            ffn_out_dev,
+                            batch_tokens as u32,
+                            1,
+                            d_emb as u32,
+                        )
+                        .map_err(|e| format!("GPU prefill shexp gated merge: {e}"))?;
+                    } else {
+                        disp.smoke_vector_add(
+                            stream,
+                            ffn_out_dev,
+                            sh_out_dev,
+                            ffn_out_dev,
+                            (batch_tokens * d_emb) as u32,
+                        )
+                        .map_err(|e| format!("GPU prefill shexp add: {e}"))?;
+                    }
                 }
             }
         }
         Ok(true)
     }
 
-    /// Complete 40-layer GPU-resident Qwen4Exp forward pass (`T == 1` decode AND `T >= 16` prefill):
-    /// Keeps `hidden_dev`, Hyper-Connections, 30L Gated DeltaNet SSM, 10L Gated-Q FlashAttention-2,
-    /// Shared Expert, and `output_hc -> lm_head` 100% resident in GDDR7 VRAM with ZERO intermediate
-    /// `hidden` D2H/H2D roundtrips (except `blk.1` PLE).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_chunk_qwen4_gpu_resident<F>(
+    fn enqueue_resolved_linear_cuda(
+        disp: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        w: ResolvedWeight2D,
+        a_ptr: u64,
+        c_ptr: u64,
+        m: usize,
+        alpha: f32,
+    ) -> oflo_cuda::CudaResult<()> {
+        let cuda_layout = weight_layout_to_cuda(w.layout) as u8;
+        if m == 1 {
+            let desc = OfloGemvDesc {
+                weight_ptr: w.dev_ptr,
+                x_ptr: a_ptr,
+                y_ptr: c_ptr,
+                rows: w.rows as u32,
+                cols: w.cols as u32,
+                quant_format: w.oflo_q as u16,
+                weight_layout: cuda_layout,
+                x_dtype: OfloActivationDtype::F32 as u8,
+                y_dtype: OfloActivationDtype::F32 as u8,
+                accumulate: 0,
+                _pad: 0,
+                scale: alpha,
+                _pad2: 0,
+            };
+            let is_iq = matches!(
+                w.quant,
+                QuantFormat::IQ4XS
+                    | QuantFormat::IQ4NL
+                    | QuantFormat::IQ3S
+                    | QuantFormat::IQ3XXS
+                    | QuantFormat::IQ2XXS
+                    | QuantFormat::IQ2XS
+                    | QuantFormat::IQ2S
+                    | QuantFormat::IQ1S
+                    | QuantFormat::IQ1M
+            );
+            unsafe {
+                if is_iq {
+                    disp.gemv_iq(stream, desc)
+                } else {
+                    disp.gemv(stream, desc)
+                }
+            }
+        } else if m >= 64 {
+            let desc = OfloGemmDesc {
+                weight_ptr: w.dev_ptr,
+                a_ptr,
+                c_ptr,
+                m: m as u32,
+                n: w.rows as u32,
+                k: w.cols as u32,
+                quant_format: w.oflo_q as u16,
+                weight_layout: cuda_layout,
+                a_dtype: OfloActivationDtype::F32 as u8,
+                c_dtype: OfloActivationDtype::F32 as u8,
+                accumulate: 0,
+                _pad: 0,
+                alpha,
+                beta: 0.0,
+            };
+            unsafe { disp.gemm_bf16_mma(stream, desc) }
+        } else {
+            let mut row_off = 0usize;
+            while row_off < m {
+                let cm = (m - row_off).min(8);
+                let desc = OfloGemmDesc {
+                    weight_ptr: w.dev_ptr,
+                    a_ptr: a_ptr + (row_off * w.cols * 4) as u64,
+                    c_ptr: c_ptr + (row_off * w.rows * 4) as u64,
+                    m: cm as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    quant_format: w.oflo_q as u16,
+                    weight_layout: cuda_layout,
+                    a_dtype: OfloActivationDtype::F32 as u8,
+                    c_dtype: OfloActivationDtype::F32 as u8,
+                    accumulate: 0,
+                    _pad: 0,
+                    alpha,
+                    beta: 0.0,
+                };
+                unsafe { disp.gemv_batch(stream, desc) }?;
+                row_off += cm;
+            }
+            Ok(())
+        }
+    }
+
+    fn resolve_2d_copy(
+        &self,
+        store: &GgufWeightStore,
+        name: &str,
+    ) -> Result<Option<ResolvedWeight2D>, String> {
+        let Some((buf, rows, cols, quant, layout)) = self.resolve_weight(store, name)? else {
+            return Ok(None);
+        };
+        let Some(oflo_q) = quant_to_cuda_format(quant) else {
+            return Ok(None);
+        };
+        Ok(Some(ResolvedWeight2D {
+            dev_ptr: buf.dev_ptr().as_raw(),
+            rows,
+            cols,
+            quant,
+            oflo_q,
+            layout,
+        }))
+    }
+
+    /// Pre-resolves all 40 Qwen4Exp backbone layers + output head + `cache_dir_dev[0..40]` ONCE
+    /// into a flat pointer table (0 `HashMap<String>` / `RwLock` / `Arc::clone` on decode hot path!).
+    fn build_or_get_resolved_plan(
+        &self,
+        store: &GgufWeightStore,
+        plan: &CompiledExecutionPlan,
+        layer_to_attn_idx: &[Option<usize>],
+        layer_to_ssm_idx: &[Option<usize>],
+    ) -> Result<Option<Arc<GpuResolvedPlan>>, String> {
+        if let Some(hit) = self
+            .resolved_plan
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return Ok(Some(hit));
+        }
+
+        let hp = &plan.hyper;
+        let mut max_q_rows = hp.head_count * hp.key_length * 2;
+        let mut max_n_experts = hp.expert_count.max(1);
+        let mut max_sh_dim = hp.shared_ffn_length.max(1);
+        let mut layers = Vec::with_capacity(plan.layers.len());
+
+        for layer_spec in &plan.layers {
+            if layer_spec.is_mtp_layer {
+                continue;
+            }
+            if !layer_spec.has_hyper_connections {
+                return Ok(None);
+            }
+
+            let hc_an_name = layer_spec.tensors.get("hc_attn_norm").ok_or("missing hc_attn_norm")?;
+            let hc_ad_name = layer_spec
+                .tensors
+                .get("hc_attn_down_inject")
+                .ok_or("missing hc_attn_down_inject")?;
+            let hc_au_name = layer_spec.tensors.get("hc_attn_up").ok_or("missing hc_attn_up")?;
+            let hc_fn_name = layer_spec.tensors.get("hc_ffn_norm").ok_or("missing hc_ffn_norm")?;
+            let hc_fd_name = layer_spec
+                .tensors
+                .get("hc_ffn_down_inject")
+                .ok_or("missing hc_ffn_down_inject")?;
+            let hc_fu_name = layer_spec.tensors.get("hc_ffn_up").ok_or("missing hc_ffn_up")?;
+
+            let (
+                Some(hc_attn_norm),
+                Some(hc_attn_down),
+                Some(hc_attn_up),
+                Some(hc_ffn_norm),
+                Some(hc_ffn_down),
+                Some(hc_ffn_up),
+            ) = (
+                self.resolve_1d_weight(store, hc_an_name)?,
+                self.resolve_2d_copy(store, hc_ad_name)?,
+                self.resolve_2d_copy(store, hc_au_name)?,
+                self.resolve_1d_weight(store, hc_fn_name)?,
+                self.resolve_2d_copy(store, hc_fd_name)?,
+                self.resolve_2d_copy(store, hc_fu_name)?,
+            )
+            else {
+                return Ok(None);
+            };
+
+            let ple = if layer_spec.has_ple_inject {
+                if let (
+                    Some(kn),
+                    Some(vn),
+                    Some(nqn),
+                    Some(nkn),
+                    Some(ncn),
+                    Some(cwn),
+                ) = (
+                    layer_spec.tensors.get("ple_key"),
+                    layer_spec.tensors.get("ple_value"),
+                    layer_spec.tensors.get("ple_norm_query"),
+                    layer_spec.tensors.get("ple_norm_key"),
+                    layer_spec.tensors.get("ple_norm_conv"),
+                    layer_spec.tensors.get("ple_conv1d"),
+                ) {
+                    match (
+                        self.resolve_2d_copy(store, kn)?,
+                        self.resolve_2d_copy(store, vn)?,
+                        self.resolve_1d_weight(store, nqn)?,
+                        self.resolve_1d_weight(store, nkn)?,
+                        self.resolve_1d_weight(store, ncn)?,
+                    ) {
+                        (Some(ple_key), Some(ple_value), Some(norm_query), Some(norm_key), Some(norm_conv)) => {
+                            let conv_w = self
+                                .resolve_1d_weight(store, cwn)?
+                                .unwrap_or(CudaDevicePtr::null());
+                            Some(ResolvedPlePlan {
+                                ple_key,
+                                ple_value,
+                                norm_query,
+                                norm_key,
+                                norm_conv,
+                                conv_w,
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mixer = match &layer_spec.mixer {
+                LayerMixerKind::GatedDeltaNetSsm {
+                    inner_size,
+                    state_size,
+                    group_count,
+                    time_step_rank,
+                    conv_kernel,
+                } => {
+                    let ssm_idx = layer_to_ssm_idx[layer_spec.layer_idx].unwrap_or(0);
+                    let d_k = (*state_size).max(1);
+                    let n_qk_groups = (*group_count).max(1);
+                    let n_v_heads = (*time_step_rank).max(n_qk_groups);
+                    let k_sz = (*conv_kernel).max(1);
+                    let q_len = n_qk_groups * d_k;
+                    let v_len = *inner_size;
+                    max_q_rows = max_q_rows.max(2 * q_len + 2 * v_len);
+
+                    let qkv_gate_name = layer_spec.tensors.get("attn_qkv_gate").ok_or("missing attn_qkv_gate")?;
+                    let ba_name = layer_spec.tensors.get("ssm_beta_alpha").ok_or("missing ssm_beta_alpha")?;
+                    let ssm_out_name = layer_spec.tensors.get("ssm_out").ok_or("missing ssm_out")?;
+                    let ssm_a_name = layer_spec.tensors.get("ssm_a").ok_or("missing ssm_a")?;
+                    let dt_bias_name = layer_spec.tensors.get("ssm_dt_bias").ok_or("missing ssm_dt_bias")?;
+                    let ssm_norm_name = layer_spec.tensors.get("ssm_norm").ok_or("missing ssm_norm")?;
+
+                    let (
+                        Some(qkv_gate),
+                        Some(ba),
+                        Some(ssm_out),
+                        Some(ssm_a),
+                        Some(dt_bias),
+                        Some(ssm_norm),
+                    ) = (
+                        self.resolve_2d_copy(store, qkv_gate_name)?,
+                        self.resolve_2d_copy(store, ba_name)?,
+                        self.resolve_2d_copy(store, ssm_out_name)?,
+                        self.resolve_1d_weight(store, ssm_a_name)?,
+                        self.resolve_1d_weight(store, dt_bias_name)?,
+                        self.resolve_1d_weight(store, ssm_norm_name)?,
+                    )
+                    else {
+                        return Ok(None);
+                    };
+                    let conv_w = if let Some(cn) = layer_spec.tensors.get("ssm_conv1d") {
+                        self.resolve_1d_weight(store, cn)?
+                            .unwrap_or(CudaDevicePtr::null())
+                    } else {
+                        CudaDevicePtr::null()
+                    };
+                    let ssm_a_host = store.get_f32_vec(ssm_a_name)?;
+                    let dt_bias_host = store.get_f32_vec(dt_bias_name)?;
+                    let neg_a_host: Vec<f32> = ssm_a_host
+                        .iter()
+                        .map(|&a| if a <= 0.0 { a } else { -a.exp() })
+                        .collect();
+                    ResolvedMixerPlan::DeltaNet {
+                        ssm_idx,
+                        qkv_gate,
+                        ba,
+                        ssm_out,
+                        conv_w,
+                        ssm_a,
+                        dt_bias,
+                        ssm_norm,
+                        ssm_a_host,
+                        dt_bias_host,
+                        neg_a_host,
+                        n_qk_groups,
+                        n_v_heads,
+                        d_k,
+                        k_sz,
+                        q_len,
+                        v_len,
+                    }
+                }
+                LayerMixerKind::GqaAttention {
+                    gated_q, qk_norm, ..
+                } => {
+                    let attn_idx = layer_to_attn_idx[layer_spec.layer_idx].unwrap_or(0);
+                    let q_name = layer_spec.tensors.get("attn_q").ok_or("missing attn_q")?;
+                    let k_name = layer_spec.tensors.get("attn_k").ok_or("missing attn_k")?;
+                    let v_name = layer_spec.tensors.get("attn_v").ok_or("missing attn_v")?;
+                    let o_name = layer_spec.tensors.get("attn_output").ok_or("missing attn_output")?;
+                    let (Some(q), Some(k), Some(v), Some(o)) = (
+                        self.resolve_2d_copy(store, q_name)?,
+                        self.resolve_2d_copy(store, k_name)?,
+                        self.resolve_2d_copy(store, v_name)?,
+                        self.resolve_2d_copy(store, o_name)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let q_norm = if *qk_norm {
+                        if let Some(qn) = layer_spec.tensors.get("attn_q_norm") {
+                            self.resolve_1d_weight(store, qn)?
+                                .unwrap_or(CudaDevicePtr::null())
+                        } else {
+                            CudaDevicePtr::null()
+                        }
+                    } else {
+                        CudaDevicePtr::null()
+                    };
+                    let k_norm = if *qk_norm {
+                        if let Some(kn) = layer_spec.tensors.get("attn_k_norm") {
+                            self.resolve_1d_weight(store, kn)?
+                                .unwrap_or(CudaDevicePtr::null())
+                        } else {
+                            CudaDevicePtr::null()
+                        }
+                    } else {
+                        CudaDevicePtr::null()
+                    };
+                    ResolvedMixerPlan::Gqa {
+                        attn_idx,
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                        gated_q: *gated_q,
+                    }
+                }
+                LayerMixerKind::MlaAttention { .. } => return Ok(None),
+            };
+
+            let moe = match &layer_spec.ffn {
+                LayerFfnKind::RoutedMoe {
+                    n_experts,
+                    top_k,
+                    expert_dim,
+                    shared_dim,
+                    shared_sigmoid_gate,
+                    norm_topk_prob,
+                } => {
+                    max_n_experts = max_n_experts.max(*n_experts);
+                    max_sh_dim = max_sh_dim.max(*shared_dim);
+                    let router_name = layer_spec.tensors.get("ffn_gate_inp").ok_or("missing ffn_gate_inp")?;
+                    let g_exps = layer_spec.tensors.get("ffn_gate_exps").ok_or("missing ffn_gate_exps")?;
+                    let u_exps = layer_spec.tensors.get("ffn_up_exps").ok_or("missing ffn_up_exps")?;
+                    let d_exps = layer_spec.tensors.get("ffn_down_exps").ok_or("missing ffn_down_exps")?;
+                    let Some(router) = self.resolve_2d_copy(store, router_name)? else {
+                        return Ok(None);
+                    };
+                    let cache_dir_ptr = {
+                        let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(pool) = guard.as_mut() else {
+                            return Ok(None);
+                        };
+                        let Some(_) = self.ensure_layer_moe_meta(
+                            pool,
+                            store,
+                            layer_spec.layer_idx,
+                            g_exps,
+                            u_exps,
+                            d_exps,
+                        )? else {
+                            return Ok(None);
+                        };
+                        pool.cache_dir_dev[&layer_spec.layer_idx].dev_ptr()
+                    };
+                    let shexp = if *shared_dim > 0 {
+                        match (
+                            layer_spec.tensors.get("ffn_gate_shexp"),
+                            layer_spec.tensors.get("ffn_up_shexp"),
+                            layer_spec.tensors.get("ffn_down_shexp"),
+                        ) {
+                            (Some(gs), Some(us), Some(ds)) => {
+                                let (Some(gate), Some(up), Some(down)) = (
+                                    self.resolve_2d_copy(store, gs)?,
+                                    self.resolve_2d_copy(store, us)?,
+                                    self.resolve_2d_copy(store, ds)?,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                let gate_inp_1d = if *shared_sigmoid_gate {
+                                    if let Some(gn) = layer_spec.tensors.get("ffn_gate_inp_shexp") {
+                                        self.resolve_1d_weight(store, gn)?
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some(ResolvedShexpPlan {
+                                    gate,
+                                    up,
+                                    down,
+                                    shared_dim: *shared_dim,
+                                    gate_inp_1d,
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    ResolvedMoePlan {
+                        router,
+                        n_experts: *n_experts,
+                        top_k: *top_k,
+                        norm_topk_prob: *norm_topk_prob,
+                        expert_dim: *expert_dim,
+                        g_exps_name: g_exps.clone(),
+                        u_exps_name: u_exps.clone(),
+                        d_exps_name: d_exps.clone(),
+                        cache_dir_ptr,
+                        shexp,
+                    }
+                }
+                LayerFfnKind::DenseSwiGlu { .. } => return Ok(None),
+            };
+
+            layers.push(ResolvedLayerPlan {
+                layer_idx: layer_spec.layer_idx,
+                has_ple_inject: layer_spec.has_ple_inject,
+                ple,
+                hc_attn_norm,
+                hc_attn_down,
+                hc_attn_up,
+                mixer,
+                hc_ffn_norm,
+                hc_ffn_down,
+                hc_ffn_up,
+                moe,
+            });
+        }
+
+        let lm_name = if store.meta("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let (Some(out_hc_norm), Some(out_hc_down), Some(out_hc_up), Some(lm_head)) = (
+            self.resolve_1d_weight(store, "output_hc_norm.weight")?,
+            self.resolve_2d_copy(store, "output_hc_down.weight")?,
+            self.resolve_2d_copy(store, "output_hc_up.weight")?,
+            self.resolve_2d_copy(store, lm_name)?,
+        ) else {
+            return Ok(None);
+        };
+
+        let resolved = Arc::new(GpuResolvedPlan {
+            layers,
+            output_head: ResolvedOutputHead {
+                out_hc_norm,
+                out_hc_down,
+                out_hc_up,
+                lm_head,
+            },
+            max_q_rows,
+            max_n_experts,
+            max_sh_dim,
+        });
+        *self.resolved_plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&resolved));
+        Ok(Some(resolved))
+    }
+
+    /// Executes Qwen4 `blk.1` PLE 100% in GDDR7 VRAM with **ZERO `compute.synchronize()` and
+    /// ZERO `hidden_dev` D2H/H2D roundtrips**!
+    #[allow(clippy::too_many_arguments)]
+    fn try_gpu_ple_inject_dev(
+        &self,
+        disp: &KernelDispatcher,
+        seq_id: u32,
+        start_pos: usize,
+        batch_tokens: usize,
+        hc_cnt: usize,
+        d_emb: usize,
+        eps: f32,
+        ple_spec: &crate::arch::PleSpec,
+        ple_plan: &ResolvedPlePlan,
+        raw_iq4nl_bytes: &[u8],
+        ple_raw_dev: CudaDevicePtr,
+        hidden_dev: CudaDevicePtr,
+        ple_e_dev: CudaDevicePtr,
+        ple_key_and_nc_dev: CudaDevicePtr,
+        ple_val_dev: CudaDevicePtr,
+        ple_gated_dev: CudaDevicePtr,
+    ) -> Result<bool, String> {
+        let Some(ref pk) = self.ple_kernels else {
+            return Ok(false);
+        };
+        let stream_w = hc_cnt * d_emb;
+        let row_dim = ple_spec.embd_dim as usize;
+        if row_dim == 0 || !row_dim.is_multiple_of(32) || !d_emb.is_multiple_of(row_dim) {
+            return Ok(false);
+        }
+        let n_heads = d_emb / row_dim;
+        let total_blks_per_tok = (n_heads * row_dim) / 32;
+        let expected_bytes = batch_tokens * total_blks_per_tok * 18;
+        if raw_iq4nl_bytes.len() != expected_bytes {
+            return Ok(false);
+        }
+
+        let stream = self.streams.compute.raw();
+        let k_sz = (ple_spec.conv_kernel as usize).max(1);
+        let dilation = (ple_spec.ngram_size as usize).max(1);
+
+        let mut ple_guard = self.gpu_ple.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ple_pool) = ple_guard.as_mut() else {
+            return Ok(false);
+        };
+        if ple_pool.stream_w != stream_w {
+            return Ok(false);
+        }
+        if !ple_pool.seq_rings.contains_key(&seq_id) {
+            let ring_bytes = ple_pool.ring_cap * stream_w * 4;
+            let buf = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), ring_bytes)
+                .map_err(|e| format!("GPU alloc PLE conv_ring: {e}"))?;
+            buf.zero_async(&self.streams.compute)
+                .map_err(|e| format!("GPU zero PLE conv_ring: {e}"))?;
+            ple_pool.seq_rings.insert(seq_id, (buf, 0usize, 0usize));
+        }
+
+        let ring_cap = ple_pool.ring_cap;
+        let (ring_ptr, r_base_val, r_end_val) = {
+            let (buf, r_base, r_end) = ple_pool.seq_rings.get_mut(&seq_id).unwrap();
+            if start_pos < *r_base {
+                *r_base = start_pos;
+                *r_end = start_pos;
+            } else if *r_end > start_pos {
+                *r_end = start_pos;
+            }
+            (buf.dev_ptr(), *r_base, *r_end)
+        };
+
+        self.h2d_bytes_fast(ple_raw_dev.as_raw(), raw_iq4nl_bytes, stream)?;
+
+        unsafe {
+            pk.launch_gather_iq4nl_vec(
+                stream,
+                ple_raw_dev,
+                ple_e_dev,
+                batch_tokens as u32,
+                total_blks_per_tok as u32,
+            )?;
+        }
+        Self::enqueue_resolved_linear_cuda(
+            disp,
+            stream,
+            ple_plan.ple_key,
+            ple_e_dev.as_raw(),
+            ple_key_and_nc_dev.as_raw(),
+            batch_tokens,
+            1.0,
+        )
+        .map_err(|e| format!("GPU ple_key: {e}"))?;
+        Self::enqueue_resolved_linear_cuda(
+            disp,
+            stream,
+            ple_plan.ple_value,
+            ple_e_dev.as_raw(),
+            ple_val_dev.as_raw(),
+            batch_tokens,
+            1.0,
+        )
+        .map_err(|e| format!("GPU ple_value: {e}"))?;
+        unsafe {
+            pk.launch_cross_gate(
+                stream,
+                hidden_dev,
+                ple_key_and_nc_dev,
+                ple_val_dev,
+                ple_plan.norm_query,
+                ple_plan.norm_key,
+                ple_plan.norm_conv,
+                ple_gated_dev,
+                ple_key_and_nc_dev,
+                batch_tokens as u32,
+                hc_cnt as u32,
+                d_emb as u32,
+                eps,
+            )?;
+            pk.launch_dilated_conv_inject(
+                stream,
+                hidden_dev,
+                ple_gated_dev,
+                ple_key_and_nc_dev,
+                ring_ptr,
+                ple_plan.conv_w,
+                batch_tokens as u32,
+                stream_w as u32,
+                start_pos as u32,
+                k_sz as u32,
+                dilation as u32,
+                ring_cap as u32,
+                r_base_val as u32,
+                r_end_val as u32,
+            )?;
+            let n_commit = batch_tokens.min(ring_cap);
+            let tok_start = batch_tokens - n_commit;
+            pk.launch_ring_commit(
+                stream,
+                ple_key_and_nc_dev,
+                ring_ptr,
+                stream_w as u32,
+                start_pos as u32,
+                tok_start as u32,
+                n_commit as u32,
+                ring_cap as u32,
+            )?;
+        }
+
+        let new_end = start_pos + batch_tokens;
+        let new_base = if r_end_val == start_pos {
+            r_base_val.max(new_end.saturating_sub(ring_cap))
+        } else {
+            new_end.saturating_sub(batch_tokens.min(ring_cap))
+        };
+        if let Some((_, r_base, r_end)) = ple_pool.seq_rings.get_mut(&seq_id) {
+            *r_base = new_base;
+            *r_end = new_end;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_decode_t1_graphs(
+        &self,
+        disp: &KernelDispatcher,
+        mega: &Qwen4MegaKernels,
+        resolved: &GpuResolvedPlan,
+        seq_id: u32,
+        ws_gen: u64,
+        cnt: usize,
+        lr: usize,
+        d_emb: usize,
+        n_heads: usize,
+        n_kv: usize,
+        hd: usize,
+        rope_d: usize,
+        eps: f32,
+        rope_freq_base: f32,
+        hidden_dev: CudaDevicePtr,
+        tilde_r_dev: CudaDevicePtr,
+        di_dev: CudaDevicePtr,
+        silu_dev: CudaDevicePtr,
+        attn_inj_dev: CudaDevicePtr,
+        ffn_inj_dev: CudaDevicePtr,
+        up_dev: CudaDevicePtr,
+        normed_dev: CudaDevicePtr,
+        mixer_out_dev: CudaDevicePtr,
+        ffn_out_dev: CudaDevicePtr,
+        k_dev: CudaDevicePtr,
+        v_dev: CudaDevicePtr,
+        attn_out_dev: CudaDevicePtr,
+        sh_gate_dev: CudaDevicePtr,
+        sh_up_dev: CudaDevicePtr,
+        sh_out_dev: CudaDevicePtr,
+        sh_dot_dev: CudaDevicePtr,
+        sh_scale_dev: CudaDevicePtr,
+        router_dev: CudaDevicePtr,
+        pos_dev: CudaDevicePtr,
+        logits_dev: CudaDevicePtr,
+    ) -> Result<bool, String> {
+        let (ssm_ptrs, ssm_sig) = {
+            let guard = self.gpu_ssm.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pool) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let Some((sts, cvs)) = pool.seq_states.get(&seq_id) else {
+                return Ok(false);
+            };
+            let mut sig = 0x55AA_1234_u64;
+            let mut pairs = Vec::with_capacity(sts.len());
+            for (s, c) in sts.iter().zip(cvs.iter()) {
+                let sp = s.dev_ptr();
+                let cp = c.dev_ptr();
+                sig = sig.rotate_left(7) ^ sp.as_raw() ^ cp.as_raw().rotate_right(11);
+                pairs.push((sp, cp));
+            }
+            (pairs, sig)
+        };
+        let (kv_ptrs, pt_ptr, page_tokens, kv_sig) = {
+            let guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pool) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let Some(lkv) = pool.seq_kv.get(&seq_id) else {
+                return Ok(false);
+            };
+            let mut sig = pool.page_table_dev.dev_ptr().as_raw();
+            let mut pairs = Vec::with_capacity(lkv.len());
+            for (kb, vb) in lkv {
+                let kp = kb.dev_ptr();
+                let vp = vb.dev_ptr();
+                sig = sig.rotate_left(7) ^ kp.as_raw() ^ vp.as_raw().rotate_right(11);
+                pairs.push((kp, vp));
+            }
+            (pairs, pool.page_table_dev.dev_ptr(), pool.page_tokens, sig)
+        };
+
+        {
+            let guard = self.decode_graphs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref gs) = *guard {
+                if gs.seq_id == seq_id
+                    && gs.ws_gen == ws_gen
+                    && gs.ssm_sig == ssm_sig
+                    && gs.kv_sig == kv_sig
+                {
+                    return Ok(true);
+                }
+            }
+        }
+
+        let (
+            pool_out_ptr,
+            pool_mid_ptr,
+            hit_ids_ptr,
+            hit_slots_ptr,
+            hit_masks_ptr,
+            hit_weights_ptr,
+            hit_count_ptr,
+            layer_moe_descs,
+        ) = {
+            let guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pool) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let mut descs = Vec::with_capacity(resolved.layers.len());
+            for lp in &resolved.layers {
+                let (Some(lay), Some(base_ptr), Some(stride)) = (
+                    pool.layer_layout.get(&lp.layer_idx).copied(),
+                    pool.layer_base_ptr(lp.layer_idx),
+                    pool.layer_stride(lp.layer_idx),
+                ) else {
+                    return Ok(false);
+                };
+                let (Some(gu_q), Some(dn_q)) = (
+                    quant_to_cuda_format(lay.gate_up_quant),
+                    quant_to_cuda_format(lay.down_quant),
+                ) else {
+                    return Ok(false);
+                };
+                descs.push(OfloMoeExpertDesc {
+                    gate_up_down_base_ptr: base_ptr,
+                    expert_slot_stride: stride as u64,
+                    gate_offset: 0,
+                    up_offset: lay.up_off as u64,
+                    down_offset: lay.down_off as u64,
+                    x_ptr: normed_dev.as_raw(),
+                    out_ptr: pool.out_dev.dev_ptr().as_raw(),
+                    hit_expert_ids_ptr: pool.hit_ids_dev.dev_ptr().as_raw(),
+                    hit_slot_ids_ptr: pool.hit_slots_dev.dev_ptr().as_raw(),
+                    hit_token_masks_ptr: pool.hit_masks_dev.dev_ptr().as_raw(),
+                    hit_weights_ptr: pool.hit_weights_dev.dev_ptr().as_raw(),
+                    hit_count_ptr: pool.hit_count_dev.dev_ptr().as_raw(),
+                    scratch_mid_ptr: pool.mid_dev.dev_ptr().as_raw(),
+                    batch_tokens: 1,
+                    hidden_dim: d_emb as u32,
+                    ffn_dim: lp.moe.expert_dim as u32,
+                    max_hits: lp.moe.top_k.min(64) as u32,
+                    gate_up_quant: gu_q as u16,
+                    down_quant: dn_q as u16,
+                    weight_layout: weight_layout_to_cuda(lay.layout) as u8,
+                    _pad: [0; 3],
+                });
+            }
+            (
+                pool.out_dev.dev_ptr(),
+                pool.mid_dev.dev_ptr(),
+                pool.hit_ids_dev.dev_ptr(),
+                pool.hit_slots_dev.dev_ptr(),
+                pool.hit_masks_dev.dev_ptr(),
+                pool.hit_weights_dev.dev_ptr(),
+                pool.hit_count_dev.dev_ptr(),
+                descs,
+            )
+        };
+        let _ = pool_mid_ptr;
+
+        let inv_cnt = 1.0_f32 / (cnt as f32);
+        let q_full_dev = up_dev;
+        let q_ready_dev = tilde_r_dev;
+        let mb_act_ptr = self.mailbox.activation_in_dev_ptr();
+        let mb_cb_ptr = self.mailbox.control_block_dev_ptr();
+
+        // Captures Router -> Mailbox -> `moe_grouped_forward` -> Shared Expert -> Gated Merge
+        // directly onto `comp_stream` inside the single layer CUDA Graph (ZERO cross-stream WDDM
+        // events, ZERO per-layer host `moe_grouped`/`shexp` launches -> ~61 launches/tok total!).
+        let capture_moe_shexp_tail =
+            |comp_stream: CudaStreamHandle, lp: &ResolvedLayerPlan, moe_desc: OfloMoeExpertDesc|
+             -> Result<(), oflo_cuda::CudaError> {
+                Self::enqueue_resolved_linear_cuda(
+                    disp, comp_stream, lp.moe.router, normed_dev.as_raw(), router_dev.as_raw(), 1, 1.0,
+                )?;
+                unsafe {
+                    disp.moe_router_mailbox(
+                        comp_stream,
+                        router_dev,
+                        CudaDevicePtr::null(),
+                        lp.moe.cache_dir_ptr,
+                        normed_dev,
+                        mb_act_ptr,
+                        hit_ids_ptr,
+                        hit_slots_ptr,
+                        hit_masks_ptr,
+                        hit_weights_ptr,
+                        hit_count_ptr,
+                        mb_cb_ptr,
+                        lp.layer_idx as u32,
+                        1,
+                        d_emb as u32,
+                        lp.moe.n_experts as u32,
+                        lp.moe.top_k as u32,
+                        0,
+                        u32::from(lp.moe.norm_topk_prob),
+                        1.0,
+                        1,
+                    )?;
+                    disp.moe_grouped_forward(comp_stream, moe_desc)?;
+                }
+                if let Some(sh) = lp.moe.shexp {
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, comp_stream, sh.gate, normed_dev.as_raw(), sh_gate_dev.as_raw(), 1, 1.0,
+                    )?;
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, comp_stream, sh.up, normed_dev.as_raw(), sh_up_dev.as_raw(), 1, 1.0,
+                    )?;
+                    unsafe {
+                        disp.swiglu_f32(
+                            comp_stream, sh_gate_dev, sh_up_dev, sh_gate_dev, sh.shared_dim as u32,
+                        )?;
+                    }
+                    let (down_alpha, has_gate) = if let Some(gw_1d) = sh.gate_inp_1d {
+                        let gw_2d = ResolvedWeight2D {
+                            dev_ptr: gw_1d.as_raw(),
+                            rows: 1,
+                            cols: d_emb,
+                            quant: QuantFormat::F32,
+                            oflo_q: OfloQuantFormat::F32,
+                            layout: WeightLayout::RawGguf,
+                        };
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, gw_2d, normed_dev.as_raw(), sh_dot_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_down_inject_act_f32(
+                                comp_stream, sh_dot_dev, CudaDevicePtr::null(), sh_scale_dev,
+                                1, 0, 1, 1, 1.0,
+                            )?;
+                        }
+                        (0.5_f32, true)
+                    } else {
+                        (1.0_f32, false)
+                    };
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, comp_stream, sh.down, sh_gate_dev.as_raw(), sh_out_dev.as_raw(), 1, down_alpha,
+                    )?;
+                    unsafe {
+                        if has_gate {
+                            disp.hc_post_merge_f32(
+                                comp_stream, pool_out_ptr, sh_out_dev, sh_scale_dev, ffn_out_dev,
+                                1, 1, d_emb as u32,
+                            )?;
+                        } else {
+                            disp.smoke_vector_add(
+                                comp_stream, pool_out_ptr, sh_out_dev, ffn_out_dev, d_emb as u32,
+                            )?;
+                        }
+                    }
+                } else {
+                    unsafe {
+                        disp.d2d_copy_u128(
+                            comp_stream, pool_out_ptr, ffn_out_dev, (d_emb * 4) as u64,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+
+        let mut layer_graphs = Vec::with_capacity(resolved.layers.len());
+
+        for (i, lp) in resolved.layers.iter().enumerate() {
+            let has_prev_ffn = i > 0 && !lp.has_ple_inject;
+            let comp_stream = self.streams.compute.raw();
+            let moe_desc = layer_moe_descs[i];
+
+            let lg = match &lp.mixer {
+                ResolvedMixerPlan::DeltaNet {
+                    ssm_idx,
+                    qkv_gate,
+                    ba,
+                    ssm_out,
+                    conv_w,
+                    ssm_a,
+                    dt_bias,
+                    ssm_norm,
+                    n_qk_groups,
+                    n_v_heads,
+                    d_k,
+                    k_sz,
+                    ..
+                } => {
+                    let (state_ptr, conv_state_ptr) = ssm_ptrs[*ssm_idx];
+                    let g = CapturedGraph::capture(&self.streams.compute, || {
+                        unsafe {
+                            if has_prev_ffn {
+                                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                    comp_stream, hidden_dev, ffn_out_dev, ffn_inj_dev,
+                                    lp.hc_attn_norm, hidden_dev, tilde_r_dev,
+                                    1, cnt as u32, d_emb as u32, eps, 0.0,
+                                )?;
+                            } else {
+                                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                    comp_stream, hidden_dev, CudaDevicePtr::null(), CudaDevicePtr::null(),
+                                    lp.hc_attn_norm, CudaDevicePtr::null(), tilde_r_dev,
+                                    1, cnt as u32, d_emb as u32, eps, 0.0,
+                                )?;
+                            }
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_attn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_down_inject_act_f32(
+                                comp_stream, di_dev, silu_dev, attn_inj_dev,
+                                1, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_attn_up, silu_dev.as_raw(), up_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_up_merge_f32(
+                                comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                1, cnt as u32, d_emb as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *qkv_gate, normed_dev.as_raw(), q_full_dev.as_raw(), 1, 1.0,
+                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *ba, normed_dev.as_raw(), k_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.deltanet_fused_decode_step_f32(
+                                comp_stream, q_full_dev, k_dev, conv_state_ptr, *conv_w,
+                                *ssm_a, *dt_bias, *ssm_norm, state_ptr, attn_out_dev,
+                                *n_qk_groups as u32, *n_v_heads as u32, *d_k as u32, *d_k as u32,
+                                *k_sz as u32, eps,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *ssm_out, attn_out_dev.as_raw(), mixer_out_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                comp_stream, hidden_dev, mixer_out_dev, attn_inj_dev,
+                                lp.hc_ffn_norm, hidden_dev, tilde_r_dev,
+                                1, cnt as u32, d_emb as u32, eps, 0.0,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_ffn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_down_inject_act_f32(
+                                comp_stream, di_dev, silu_dev, ffn_inj_dev,
+                                1, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_ffn_up, silu_dev.as_raw(), up_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_up_merge_f32(
+                                comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                1, cnt as u32, d_emb as u32, inv_cnt,
+                            )?;
+                        }
+                        capture_moe_shexp_tail(comp_stream, lp, moe_desc)?;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("CUDA Graph capture DeltaNet L{}: {e}", lp.layer_idx))?;
+                    DecodeLayerGraph::DeltaNet { pre_moe: g }
+                }
+                ResolvedMixerPlan::Gqa {
+                    attn_idx,
+                    q,
+                    k,
+                    v,
+                    o,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                } => {
+                    let (k_cache_ptr, v_cache_ptr) = kv_ptrs[*attn_idx];
+                    let q_head_stride = if *gated_q { 2 * hd } else { hd };
+                    let pre_attn = CapturedGraph::capture(&self.streams.compute, || {
+                        unsafe {
+                            if has_prev_ffn {
+                                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                    comp_stream, hidden_dev, ffn_out_dev, ffn_inj_dev,
+                                    lp.hc_attn_norm, hidden_dev, tilde_r_dev,
+                                    1, cnt as u32, d_emb as u32, eps, 0.0,
+                                )?;
+                            } else {
+                                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                    comp_stream, hidden_dev, CudaDevicePtr::null(), CudaDevicePtr::null(),
+                                    lp.hc_attn_norm, CudaDevicePtr::null(), tilde_r_dev,
+                                    1, cnt as u32, d_emb as u32, eps, 0.0,
+                                )?;
+                            }
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_attn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_down_inject_act_f32(
+                                comp_stream, di_dev, silu_dev, attn_inj_dev,
+                                1, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_attn_up, silu_dev.as_raw(), up_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_up_merge_f32(
+                                comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                1, cnt as u32, d_emb as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *q, normed_dev.as_raw(), q_full_dev.as_raw(), 1, 1.0,
+                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *k, normed_dev.as_raw(), k_dev.as_raw(), 1, 1.0,
+                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *v, normed_dev.as_raw(), v_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.qwen4_qk_rmsnorm_rope_kv_write_f32(
+                                comp_stream,
+                                q_full_dev,
+                                q_ready_dev,
+                                CudaDevicePtr::null(),
+                                k_dev,
+                                v_dev,
+                                *q_norm,
+                                *k_norm,
+                                k_cache_ptr,
+                                v_cache_ptr,
+                                CudaDevicePtr::null(),
+                                CudaDevicePtr::null(),
+                                pt_ptr,
+                                pos_dev,
+                                1,
+                                n_heads as u32,
+                                n_kv as u32,
+                                hd as u32,
+                                q_head_stride as u32,
+                                rope_d as u32,
+                                page_tokens as u32,
+                                eps,
+                                0.0,
+                                rope_freq_base,
+                                1.0,
+                                1.0,
+                                OfloRoPeMode::NeoX as u8,
+                                OfloKvDtype::Fp16 as u8,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| format!("CUDA Graph capture GQA-pre L{}: {e}", lp.layer_idx))?;
+
+                    let post_attn = CapturedGraph::capture(&self.streams.compute, || {
+                        if *gated_q {
+                            unsafe {
+                                mega.attn_gate_sigmoid_f32(
+                                    comp_stream, attn_out_dev, q_full_dev, attn_out_dev,
+                                    1, n_heads as u32, hd as u32, (2 * hd) as u32, hd as u32,
+                                )?;
+                            }
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, *o, attn_out_dev.as_raw(), mixer_out_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                comp_stream, hidden_dev, mixer_out_dev, attn_inj_dev,
+                                lp.hc_ffn_norm, hidden_dev, tilde_r_dev,
+                                1, cnt as u32, d_emb as u32, eps, 0.0,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_ffn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_down_inject_act_f32(
+                                comp_stream, di_dev, silu_dev, ffn_inj_dev,
+                                1, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                            )?;
+                        }
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, lp.hc_ffn_up, silu_dev.as_raw(), up_dev.as_raw(), 1, 1.0,
+                        )?;
+                        unsafe {
+                            mega.hc_up_merge_f32(
+                                comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                1, cnt as u32, d_emb as u32, inv_cnt,
+                            )?;
+                        }
+                        capture_moe_shexp_tail(comp_stream, lp, moe_desc)?;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("CUDA Graph capture GQA-post L{}: {e}", lp.layer_idx))?;
+
+                    DecodeLayerGraph::Gqa {
+                        pre_attn,
+                        post_attn,
+                    }
+                }
+            };
+            layer_graphs.push(lg);
+        }
+
+        let comp_stream = self.streams.compute.raw();
+        let oh = resolved.output_head;
+        let lm_head = CapturedGraph::capture(&self.streams.compute, || {
+            unsafe {
+                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                    comp_stream, hidden_dev, ffn_out_dev, ffn_inj_dev,
+                    oh.out_hc_norm, CudaDevicePtr::null(), tilde_r_dev,
+                    1, cnt as u32, d_emb as u32, eps, 0.0,
+                )?;
+            }
+            Self::enqueue_resolved_linear_cuda(
+                disp, comp_stream, oh.out_hc_down, tilde_r_dev.as_raw(), di_dev.as_raw(), 1, 1.0,
+            )?;
+            unsafe {
+                mega.hc_down_inject_act_f32(
+                    comp_stream, di_dev, silu_dev, CudaDevicePtr::null(),
+                    1, lr as u32, 0, lr as u32, inv_cnt,
+                )?;
+            }
+            Self::enqueue_resolved_linear_cuda(
+                disp, comp_stream, oh.out_hc_up, silu_dev.as_raw(), up_dev.as_raw(), 1, 1.0,
+            )?;
+            unsafe {
+                mega.hc_up_merge_f32(
+                    comp_stream, tilde_r_dev, up_dev, normed_dev,
+                    1, cnt as u32, d_emb as u32, inv_cnt,
+                )?;
+            }
+            Self::enqueue_resolved_linear_cuda(
+                disp, comp_stream, oh.lm_head, normed_dev.as_raw(), logits_dev.as_raw(), 1, 1.0,
+            )?;
+            Ok(())
+        })
+        .map_err(|e| format!("CUDA Graph capture lm_head: {e}"))?;
+
+        *self.decode_graphs.lock().unwrap_or_else(|e| e.into_inner()) = Some(DecodeT1GraphSet {
+            seq_id,
+            ws_gen,
+            ssm_sig,
+            kv_sig,
+            layers: layer_graphs,
+            lm_head,
+        });
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_gpu_moe_mailbox_dev_after_router(
+        &self,
+        store: &GgufWeightStore,
+        spin_pool: &SpinPool,
+        disp: &KernelDispatcher,
+        layer_idx: usize,
+        moe_plan: &ResolvedMoePlan,
+        ffn_out_dev: CudaDevicePtr,
+        d_emb: usize,
+        vram_cutoff: usize,
+        telemetry: &EngineTelemetry,
+        merge_pending: &mut bool,
+        hits_pending: &mut Option<usize>,
+    ) -> Result<bool, String> {
+        let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return Ok(false);
+        };
+        pool.step_counter = pool.step_counter.wrapping_add(1);
+        let stream = self.streams.compute.raw();
+        let drv = self.ctx.driver();
+
+        // `moe_grouped_forward`, `shexp`, and `shexp_merge -> ffn_out_dev` are ALL already
+        // fused inside the single full-layer CUDA Graph on `streams.compute`!
+        // Recording `router_done_event` marks completion of the full layer graph for zero-miss
+        // fast-path wakeup while `moe_router_mailbox` wakes CPU immediately via pinned `req_seq`!
+        self.streams
+            .compute
+            .record_event(&self.router_done_event)
+            .map_err(|e| format!("GPU record graph router_done_event: {e}"))?;
+
+        let max_hits = moe_plan.top_k.min(64) as u32;
+        let use_pinned_hits = hits_pending.is_none()
+            && pool.layer_free_slots(layer_idx) == 0
+            && self
+                .pinned_moe_hits
+                .as_ref()
+                .is_some_and(|p| p.len() >= (1 + max_hits as usize) * 4);
+        if use_pinned_hits {
+            let ph = self.pinned_moe_hits.as_ref().unwrap().host_ptr();
+            drv.check("cuMemcpyDtoHAsync_v2(dev_hit_cnt)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    ph.cast(),
+                    pool.hit_count_dev.dev_ptr().as_raw(),
+                    4,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H dev_hit_cnt: {e}"))?;
+            drv.check("cuMemcpyDtoHAsync_v2(dev_hit_slots)", unsafe {
+                (drv.cu_memcpy_dtoh_async_v2)(
+                    ph.add(4).cast(),
+                    pool.hit_slots_dev.dev_ptr().as_raw(),
+                    (max_hits as usize) * 4,
+                    stream.as_raw(),
+                )
+            })
+            .map_err(|e| format!("GPU async D2H dev_hit_slots: {e}"))?;
+            self.streams
+                .compute
+                .record_event(&pool.done_event)
+                .map_err(|e| format!("GPU record done_event: {e}"))?;
+            *hits_pending = Some(layer_idx);
+        }
+
+        let t_wr0 = if prof().enabled { Some(Instant::now()) } else { None };
+        let mut router_done = self
+            .router_done_event
+            .is_complete()
+            .map_err(|e| format!("GPU initial poll router_done_event: {e}"))?;
+        let mut req_inline = MailboxRequestInline::new();
+        let mut poll_spins: u64 = 0;
+        let got_req = loop {
+            if self.mailbox.poll_request_inline(0, &mut req_inline) {
+                break true;
+            }
+            if router_done {
+                break self.mailbox.poll_request_inline(0, &mut req_inline);
+            }
+            poll_spins = poll_spins.wrapping_add(1);
+            if (poll_spins & 255) == 0 {
+                router_done = self
+                    .router_done_event
+                    .is_complete()
+                    .map_err(|e| format!("GPU poll router_done_event: {e}"))?;
+            }
+            oflo_cpu::cpu_pause();
+        };
+        if let Some(t0) = t_wr0 {
+            prof().p_wait_rtr_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
+        let g_exps = &moe_plan.g_exps_name;
+        let u_exps = &moe_plan.u_exps_name;
+        let d_exps = &moe_plan.d_exps_name;
+        let top_k = moe_plan.top_k;
+        let expert_dim = moe_plan.expert_dim;
+
+        if got_req && req_inline.miss_count > 0 {
+            let m_cnt = req_inline.miss_count as usize;
+            let t_dc0 = if prof().enabled { Some(Instant::now()) } else { None };
+            telemetry
+                .moe_cache_misses_total
+                .fetch_add(m_cnt as u64, Ordering::Relaxed);
+            telemetry
+                .moe_cache_hits_total
+                .fetch_add(top_k.saturating_sub(m_cnt) as u64, Ordering::Relaxed);
+            if prof().enabled {
+                prof().cpu_exp_calls.fetch_add(m_cnt as u64, Ordering::Relaxed);
+                prof().gpu_exp_calls.fetch_add(
+                    top_k.saturating_sub(m_cnt) as u64,
+                    Ordering::Relaxed,
+                );
+            }
+
+            let x_pinned = self.mailbox.activation_in_f32(1);
+            type DecodeColdEntry = (
+                u32,
+                u64,
+                [f32; 8],
+                Arc<Vec<u8>>,
+                Arc<Vec<u8>>,
+                Arc<Vec<u8>>,
+                QuantFormat,
+                QuantFormat,
+                WeightLayout,
+            );
+            let mut missed_eids = Vec::with_capacity(m_cnt);
+            let mut expert_slots: Vec<Option<DecodeColdEntry>> = vec![None; m_cnt];
+            let mut miss_load_idx: Vec<(usize, usize, u64, [f32; 8])> = Vec::new();
+            for (i, slot) in expert_slots.iter_mut().enumerate().take(m_cnt) {
+                let eid = req_inline.miss_expert_ids[i] as usize;
+                missed_eids.push(eid);
+                let tmask = req_inline.miss_token_masks[i] as u64;
+                let mut rw = [0.0_f32; 8];
+                rw.copy_from_slice(&req_inline.miss_router_weights[i * 8..(i + 1) * 8]);
+                if let Some((gb, ub, db, gq, dq, layout)) =
+                    store.try_get_expert_triple_cached(g_exps, u_exps, d_exps, eid)
+                {
+                    *slot = Some((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
+                } else {
+                    miss_load_idx.push((i, eid, tmask, rw));
+                }
+            }
+            if miss_load_idx.len() >= 2 {
+                let cells: Vec<Mutex<Option<Result<DecodeColdEntry, String>>>> =
+                    (0..miss_load_idx.len()).map(|_| Mutex::new(None)).collect();
+                let cells_ref = &cells;
+                let miss_ref = &miss_load_idx;
+                spin_pool.parallel_for(miss_load_idx.len(), |lo, hi| {
+                    for mi in lo..hi {
+                        let (_, eid, tmask, rw) = miss_ref[mi];
+                        let res = (|| -> Result<DecodeColdEntry, String> {
+                            let (gb, _, _, gq, gl) = store.read_expert_slice(g_exps, eid)?;
+                            let (ub, _, _, _, _) = store.read_expert_slice(u_exps, eid)?;
+                            let (db, _, _, dq, dl) = store.read_expert_slice(d_exps, eid)?;
+                            let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                            Ok((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout))
+                        })();
+                        *cells_ref[mi].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+                for (mi, cell) in cells.into_iter().enumerate() {
+                    if let Some(res) = cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        expert_slots[miss_load_idx[mi].0] = Some(res?);
+                    }
+                }
+            } else if let Some(&(slot_i, eid, tmask, rw)) = miss_load_idx.first() {
+                let (gb, _, _, gq, gl) = store.read_expert_slice(g_exps, eid)?;
+                let (ub, _, _, _, _) = store.read_expert_slice(u_exps, eid)?;
+                let (db, _, _, dq, dl) = store.read_expert_slice(d_exps, eid)?;
+                let layout = if gl == dl { gl } else { WeightLayout::RawGguf };
+                expert_slots[slot_i] = Some((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
+            }
+            let expert_bufs: Vec<DecodeColdEntry> = expert_slots.into_iter().flatten().collect();
+            let cpu_out = unsafe { self.mailbox.cpu_partial_out_f32_mut(1) };
+            let moe_exec = HybridMoeExecutor::new(spin_pool);
+            let tasks: Vec<CpuExpertTask<'_>> = expert_bufs
+                .iter()
+                .map(|(eid, tmask, rweights, gb, ub, db, gq, dq, layout)| CpuExpertTask {
+                    weights: ExpertWeightsView {
+                        expert_id: *eid,
+                        gate: gb,
+                        up: ub,
+                        down: db,
+                        gate_up_quant: *gq,
+                        down_quant: *dq,
+                        layout: *layout,
+                    },
+                    token_mask: *tmask,
+                    router_weights: *rweights,
+                })
+                .collect();
+            moe_exec.execute_cold_experts(x_pinned, 1, d_emb, expert_dim, &tasks, cpu_out);
+            std::sync::atomic::fence(Ordering::Release);
+            if let Some(t0) = t_dc0 {
+                prof().moe_cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
+            // `ffn_out_dev` already holds `gpu_routed + sh_scale * sh_out` from the layer graph;
+            // accumulate CPU cold-expert partial with a single vector add!
+            unsafe {
+                disp.smoke_vector_add(
+                    stream,
+                    ffn_out_dev,
+                    self.mailbox.cpu_partial_out_dev_ptr(),
+                    ffn_out_dev,
+                    d_emb as u32,
+                )
+                .map_err(|e| format!("GPU graph moe merge add: {e}"))?;
+            }
+
+            let evict_host = store.is_expert_cache_near_full();
+            let eligible: Vec<usize> = (0..missed_eids.len())
+                .filter(|&i| missed_eids[i] < vram_cutoff)
+                .collect();
+            let mut evicted_this_step = 0usize;
+            for (pos_i, &buf_idx) in eligible.iter().enumerate() {
+                let is_last = pos_i + 1 == eligible.len();
+                let eid = missed_eids[buf_idx];
+                let (_, _, _, ref gb, ref ub, ref db, gq, dq, layout) = expert_bufs[buf_idx];
+                let pre = Some((gb.as_slice(), ub.as_slice(), db.as_slice(), gq, dq, layout));
+                let has_free = pool.layer_free_slots(layer_idx) > 0;
+                if has_free {
+                    let _ = self.try_admit_vram_expert_crf_ex(
+                        pool, store, layer_idx, eid, g_exps, u_exps, d_exps, 1.0, false, !is_last,
+                        evict_host, pre,
+                    )?;
+                } else if evicted_this_step == 0
+                    && self
+                        .try_admit_vram_expert_crf_ex(
+                            pool, store, layer_idx, eid, g_exps, u_exps, d_exps, 1.0, true, false,
+                            evict_host, pre,
+                        )?
+                        .is_some()
+                {
+                    evicted_this_step += 1;
+                }
+            }
+
+            self.streams
+                .compute
+                .record_event(&self.merge_done_event)
+                .map_err(|e| format!("GPU record merge_done_event: {e}"))?;
+            *merge_pending = true;
+        } else {
+            // ZERO-MISS LAYER: `ffn_out_dev` is ALREADY 100% finalized by the single layer graph!
+            // ZERO extra GPU launches on host!
+            telemetry
+                .moe_cache_hits_total
+                .fetch_add(top_k as u64, Ordering::Relaxed);
+            if prof().enabled {
+                prof().gpu_exp_calls.fetch_add(top_k as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Complete 40-layer GPU-resident Qwen4Exp forward pass (`T == 1` decode AND `T >= 16` prefill):
+    /// - Uses pre-resolved static 40-layer weight pointers (0 `RwLock`/`HashMap<String>`/`Arc::clone`).
+    /// - Runs `blk.1` PLE 100% in GDDR7 VRAM via `ple_engram_inject.fatbin` (0 syncs, 0 `hidden_dev` D2H/H2D).
+    /// - Replays per-layer `T=1` CUDA Graphs (`~996 -> ~181` WDDM launches/tok!) with Router-First
+    ///   `CudaMailbox` overlap and Zen 5 AVX-512 cold-expert execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_chunk_qwen4_gpu_resident<F, G>(
         &self,
         store: &GgufWeightStore,
         spin_pool: &SpinPool,
@@ -7349,10 +9980,12 @@ impl CudaGpuRuntime {
         compute_lm_head: bool,
         return_all_logits: bool,
         telemetry: &EngineTelemetry,
+        mut ple_raw_fn: G,
         mut ple_inject_fn: F,
     ) -> Result<Option<Vec<f32>>, String>
     where
         F: FnMut(&CompiledLayerSpec, &mut [f32]) -> Result<(), String>,
+        G: FnMut(&mut Vec<u8>) -> Result<bool, String>,
     {
         if batch_tokens != 1 && batch_tokens < 16 {
             return Ok(None);
@@ -7382,43 +10015,15 @@ impl CudaGpuRuntime {
         {
             return Ok(None);
         }
-        // Verify all backbone layers match Qwen4Exp GPU-resident ops (HC + DeltaNet/GQA + RoutedMoe).
-        let mut max_q_rows = hp.head_count * hp.key_length * 2;
-        let mut max_n_experts = hp.expert_count.max(1);
-        let mut max_sh_dim = hp.shared_ffn_length.max(1);
-        for l in &plan.layers {
-            if l.is_mtp_layer {
-                continue;
-            }
-            if !l.has_hyper_connections {
-                return Ok(None);
-            }
-            match l.mixer {
-                LayerMixerKind::GatedDeltaNetSsm {
-                    inner_size,
-                    state_size,
-                    group_count,
-                    ..
-                } => {
-                    let qkv_gate_dim = 2 * group_count * state_size + 2 * inner_size;
-                    max_q_rows = max_q_rows.max(qkv_gate_dim);
-                }
-                LayerMixerKind::GqaAttention { .. } => {}
-                LayerMixerKind::MlaAttention { .. } => return Ok(None),
-            }
-            match l.ffn {
-                LayerFfnKind::RoutedMoe {
-                    n_experts,
-                    shared_dim,
-                    ..
-                } => {
-                    max_n_experts = max_n_experts.max(n_experts);
-                    max_sh_dim = max_sh_dim.max(shared_dim);
-                }
-                LayerFfnKind::DenseSwiGlu { .. } => return Ok(None),
-            }
-        }
+        let Some(resolved) =
+            self.build_or_get_resolved_plan(store, plan, layer_to_attn_idx, layer_to_ssm_idx)?
+        else {
+            return Ok(None);
+        };
 
+        let max_q_rows = resolved.max_q_rows;
+        let max_n_experts = resolved.max_n_experts;
+        let max_sh_dim = resolved.max_sh_dim;
         let inv_cnt = 1.0_f32 / (cnt as f32);
         let eps = hp.rms_eps;
         let n_heads = hp.head_count;
@@ -7437,60 +10042,394 @@ impl CudaGpuRuntime {
 
         let mut ws_guard = self.gpu_fwd_ws.lock().unwrap_or_else(|e| e.into_inner());
         let ws = &mut *ws_guard;
-        // Alias non-overlapping giant activation buffers (`up_dev == q_full == ssm_qkv_in == ssm_y`,
-        // `tilde_r_dev == q_ready == ssm_qkv_out`) cutting T=2048 workspace from 667 MiB -> 308 MiB!
         let up_width = if batch_tokens == 1 {
             stream_w.max(max_q_rows)
         } else {
             stream_w.max(q_dim * 2)
         };
-        let tilde_width = stream_w.max(q_dim).max(2 * hp.ssm_group_count * hp.ssm_state_size + hp.ssm_inner_size);
-        let hidden_dev = ensure_dev_buf(&self.ctx, &mut ws.hidden_dev, batch_tokens * stream_w * 4, 64 * 1024)?;
-        let tilde_r_dev = ensure_dev_buf(&self.ctx, &mut ws.tilde_r_dev, batch_tokens * tilde_width * 4, 64 * 1024)?;
-        let di_dev = ensure_dev_buf(&self.ctx, &mut ws.di_dev, batch_tokens * (lr + cnt) * 4, 16 * 1024)?;
-        let silu_dev = ensure_dev_buf(&self.ctx, &mut ws.silu_dev, batch_tokens * lr * 4, 16 * 1024)?;
-        let attn_inj_dev = ensure_dev_buf(&self.ctx, &mut ws.attn_inj_dev, batch_tokens * cnt * 4, 4096)?;
-        let ffn_inj_dev = ensure_dev_buf(&self.ctx, &mut ws.ffn_inj_dev, batch_tokens * cnt * 4, 4096)?;
-        let up_dev = ensure_dev_buf(&self.ctx, &mut ws.up_dev, batch_tokens * up_width * 4, 64 * 1024)?;
-        let normed_dev = ensure_dev_buf(&self.ctx, &mut ws.normed_dev, batch_tokens * d_emb * 4, 64 * 1024)?;
-        let mixer_out_dev = ensure_dev_buf(&self.ctx, &mut ws.mixer_out_dev, batch_tokens * d_emb * 4, 64 * 1024)?;
-        let ffn_out_dev = ensure_dev_buf(&self.ctx, &mut ws.ffn_out_dev, batch_tokens * d_emb * 4, 64 * 1024)?;
+        let tilde_width = stream_w
+            .max(q_dim)
+            .max(2 * hp.ssm_group_count * hp.ssm_state_size + hp.ssm_inner_size);
+        let hidden_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.hidden_dev, batch_tokens * stream_w * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let tilde_r_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.tilde_r_dev, batch_tokens * tilde_width * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let di_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.di_dev, batch_tokens * (lr + cnt) * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let silu_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.silu_dev, batch_tokens * lr * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let attn_inj_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.attn_inj_dev, batch_tokens * cnt * 4, 4096, &mut ws.ws_gen,
+        )?;
+        let ffn_inj_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.ffn_inj_dev, batch_tokens * cnt * 4, 4096, &mut ws.ws_gen,
+        )?;
+        let up_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.up_dev, batch_tokens * up_width * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let normed_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.normed_dev, batch_tokens * d_emb * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let mixer_out_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.mixer_out_dev, batch_tokens * d_emb * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let ffn_out_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.ffn_out_dev, batch_tokens * d_emb * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
         let q_full_dev = up_dev;
         let q_ready_dev = tilde_r_dev;
-        let k_dev = ensure_dev_buf(&self.ctx, &mut ws.k_dev, batch_tokens * kv_dim.max(128) * 4, 16 * 1024)?;
-        let v_dev = ensure_dev_buf(&self.ctx, &mut ws.v_dev, batch_tokens * kv_dim.max(128) * 4, 16 * 1024)?;
-        let attn_out_dev = ensure_dev_buf(&self.ctx, &mut ws.attn_out_dev, batch_tokens * q_dim.max(hp.ssm_inner_size) * 4, 64 * 1024)?;
-        let sh_gate_dev = ensure_dev_buf(&self.ctx, &mut ws.sh_gate_dev, batch_tokens * max_sh_dim * 4, 16 * 1024)?;
-        let sh_up_dev = ensure_dev_buf(&self.ctx, &mut ws.sh_up_dev, batch_tokens * max_sh_dim * 4, 16 * 1024)?;
-        let sh_out_dev = ensure_dev_buf(&self.ctx, &mut ws.sh_out_dev, batch_tokens * d_emb * 4, 64 * 1024)?;
-        let sh_dot_dev = ensure_dev_buf(&self.ctx, &mut ws.sh_dot_dev, batch_tokens * 4, 4096)?;
-        let sh_scale_dev = ensure_dev_buf(&self.ctx, &mut ws.sh_scale_dev, batch_tokens * 4, 4096)?;
-        let router_dev = ensure_dev_buf(&self.ctx, &mut ws.router_dev, batch_tokens * max_n_experts * 4, 16 * 1024)?;
-        let pos_dev = ensure_dev_buf(&self.ctx, &mut ws.pos_dev, batch_tokens * 4, 4096)?;
-        let logits_dev = if compute_lm_head {
-            ensure_dev_buf(&self.ctx, &mut ws.logits_dev, lm_rows * vocab * 4, 1024 * 1024)?
+        let k_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.k_dev, batch_tokens * kv_dim.max(128) * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let v_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.v_dev, batch_tokens * kv_dim.max(128) * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let attn_out_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.attn_out_dev, batch_tokens * q_dim.max(hp.ssm_inner_size) * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let sh_gate_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.sh_gate_dev, batch_tokens * max_sh_dim * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let sh_up_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.sh_up_dev, batch_tokens * max_sh_dim * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let sh_out_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.sh_out_dev, batch_tokens * d_emb * 4, 64 * 1024, &mut ws.ws_gen,
+        )?;
+        let sh_dot_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.sh_dot_dev, batch_tokens * 4, 4096, &mut ws.ws_gen,
+        )?;
+        let sh_scale_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.sh_scale_dev, batch_tokens * 4, 4096, &mut ws.ws_gen,
+        )?;
+        let router_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.router_dev, batch_tokens * max_n_experts * 4, 16 * 1024, &mut ws.ws_gen,
+        )?;
+        let pos_dev = ensure_dev_buf_tracked(
+            &self.ctx, &mut ws.pos_dev, batch_tokens * 4, 4096, &mut ws.ws_gen,
+        )?;
+        let logits_dev = if compute_lm_head || batch_tokens == 1 {
+            ensure_dev_buf_tracked(
+                &self.ctx, &mut ws.logits_dev, lm_rows * vocab * 4, 1024 * 1024, &mut ws.ws_gen,
+            )?
+        } else {
+            CudaDevicePtr::null()
+        };
+        let ple_raw_bytes_need = if hp.ple.is_some() {
+            batch_tokens * (d_emb / 32) * 18
+        } else {
+            0
+        };
+        let ple_raw_dev = if ple_raw_bytes_need > 0 && self.ple_kernels.is_some() {
+            ensure_dev_buf_tracked(
+                &self.ctx, &mut ws.ple_raw_dev, ple_raw_bytes_need, 4096, &mut ws.ws_gen,
+            )?
         } else {
             CudaDevicePtr::null()
         };
 
+        let use_t1_graphs = batch_tokens == 1
+            && cuda_graphs_enabled()
+            && self.ensure_decode_t1_graphs(
+                disp,
+                mega,
+                &resolved,
+                seq_id,
+                ws.ws_gen,
+                cnt,
+                lr,
+                d_emb,
+                n_heads,
+                n_kv,
+                hd,
+                rope_d,
+                eps,
+                hp.rope_freq_base,
+                hidden_dev,
+                tilde_r_dev,
+                di_dev,
+                silu_dev,
+                attn_inj_dev,
+                ffn_inj_dev,
+                up_dev,
+                normed_dev,
+                mixer_out_dev,
+                ffn_out_dev,
+                k_dev,
+                v_dev,
+                attn_out_dev,
+                sh_gate_dev,
+                sh_up_dev,
+                sh_out_dev,
+                sh_dot_dev,
+                sh_scale_dev,
+                router_dev,
+                pos_dev,
+                logits_dev,
+            )?;
+
         // Upload initial `hidden` + `positions` ONCE!
         self.h2d_f32_fast(hidden_dev.as_raw(), hidden_init, stream)?;
-        let positions: Vec<u32> = (start_pos..start_pos + batch_tokens)
-            .map(|p| p as u32)
-            .collect();
-        self.h2d_u32_fast(pos_dev.as_raw(), &positions, stream)?;
+        if batch_tokens == 1 {
+            self.h2d_u32_fast(pos_dev.as_raw(), &[start_pos as u32], stream)?;
+        } else {
+            let positions: Vec<u32> = (start_pos..start_pos + batch_tokens)
+                .map(|p| p as u32)
+                .collect();
+            self.h2d_u32_fast(pos_dev.as_raw(), &positions, stream)?;
+        }
 
         let mut has_pending_ffn_res = false;
         let mut merge_pending = false;
         let mut hits_pending: Option<usize> = None;
 
-        for layer_spec in &plan.layers {
-            if layer_spec.is_mtp_layer {
-                continue;
+        if use_t1_graphs {
+            let graphs_guard = self.decode_graphs.lock().unwrap_or_else(|e| e.into_inner());
+            let gset = graphs_guard.as_ref().unwrap();
+            let total_kv = start_pos + 1;
+            let scale = 1.0_f32 / (hd as f32).sqrt();
+
+            for (i, lp) in resolved.layers.iter().enumerate() {
+                if lp.has_ple_inject {
+                    let t_ple0 = if prof().enabled { Some(Instant::now()) } else { None };
+                    if has_pending_ffn_res {
+                        unsafe {
+                            disp.hc_post_merge_f32(
+                                stream, hidden_dev, ffn_out_dev, ffn_inj_dev, hidden_dev,
+                                1, cnt as u32, d_emb as u32,
+                            )
+                        }
+                        .map_err(|e| format!("GPU pre-PLE hc_post_merge: {e}"))?;
+                    }
+                    let mut ran_gpu_ple = false;
+                    if let (Some(ref ple_spec), Some(ref ple_plan)) = (&hp.ple, &lp.ple) {
+                        if !ple_raw_dev.is_null() && ple_raw_fn(&mut ws.ple_raw_host)? {
+                            ran_gpu_ple = self.try_gpu_ple_inject_dev(
+                                disp, seq_id, start_pos, 1, cnt, d_emb, eps,
+                                ple_spec, ple_plan, &ws.ple_raw_host, ple_raw_dev,
+                                hidden_dev, normed_dev, up_dev, mixer_out_dev, tilde_r_dev,
+                            )?;
+                        }
+                    }
+                    if !ran_gpu_ple {
+                        self.streams
+                            .compute
+                            .synchronize()
+                            .map_err(|e| format!("GPU sync pre-PLE fallback: {e}"))?;
+                        merge_pending = false;
+                        self.d2h_f32_fast(hidden_init, hidden_dev.as_raw())?;
+                        if let Some(ls) = plan.layers.get(lp.layer_idx) {
+                            ple_inject_fn(ls, hidden_init)?;
+                        }
+                        self.h2d_f32_fast(hidden_dev.as_raw(), hidden_init, stream)?;
+                    }
+                    if let Some(t0) = t_ple0 {
+                        prof().ple_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                }
+
+                let t_mix0 = if prof().enabled { Some(Instant::now()) } else { None };
+                if merge_pending {
+                    self.merge_done_event
+                        .synchronize()
+                        .map_err(|e| format!("GPU sync prev merge_done_event: {e}"))?;
+                    merge_pending = false;
+                }
+                if let Some(prev_layer) = hits_pending {
+                    let done = {
+                        let guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .as_ref()
+                            .is_some_and(|p| p.done_event.is_complete().unwrap_or(false))
+                    };
+                    if done {
+                        if let Some(ref ph_buf) = self.pinned_moe_hits {
+                            let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(pool) = guard.as_mut() {
+                                let step = pool.step_counter;
+                                let ph = ph_buf.host_ptr() as *const u32;
+                                let h_cnt = (unsafe { *ph } as usize).min(64);
+                                if let Some(meta_vec) = pool.layer_slot_meta.get_mut(&prev_layer) {
+                                    for j in 0..h_cnt {
+                                        let sl = unsafe { *ph.add(1 + j) } as usize;
+                                        if let Some(Some(meta)) = meta_vec.get_mut(sl) {
+                                            meta.crf_score = decay_crf_score(
+                                                meta.crf_score, meta.last_step, step, 32.0, 1.0,
+                                            );
+                                            meta.last_step = step;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        hits_pending = None;
+                    }
+                }
+
+                match (&gset.layers[i], &lp.mixer) {
+                    (DecodeLayerGraph::DeltaNet { pre_moe }, _) => {
+                        self.mailbox.reset();
+                        pre_moe
+                            .launch(&self.streams.compute)
+                            .map_err(|e| format!("GPU launch DeltaNet graph L{}: {e}", lp.layer_idx))?;
+                    }
+                    (
+                        DecodeLayerGraph::Gqa {
+                            pre_attn,
+                            post_attn,
+                        },
+                        ResolvedMixerPlan::Gqa { attn_idx, .. },
+                    ) => {
+                        pre_attn
+                            .launch(&self.streams.compute)
+                            .map_err(|e| format!("GPU launch GQA-pre graph L{}: {e}", lp.layer_idx))?;
+                        let mut kv_guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
+                        let pool = kv_guard.as_mut().unwrap();
+                        let (k_cache_ptr, v_cache_ptr) = {
+                            let lkv = &pool.seq_kv[&seq_id][*attn_idx];
+                            (lkv.0.dev_ptr(), lkv.1.dev_ptr())
+                        };
+                        let pt_ptr = pool.page_table_dev.dev_ptr();
+                        let n_splits: u32 = if total_kv >= 4096 {
+                            32
+                        } else if total_kv >= 1024 {
+                            16
+                        } else if total_kv >= 256 {
+                            8
+                        } else if total_kv >= 64 {
+                            4
+                        } else {
+                            1
+                        };
+                        let po_bytes = (n_splits as usize) * n_heads * hd * 4;
+                        let pl_bytes = (n_splits as usize) * n_heads * 2 * 4;
+                        let po_ptr =
+                            ensure_dev_buf(&self.ctx, &mut pool.part_o_dev, po_bytes, 64 * 1024)?;
+                        let pl_ptr =
+                            ensure_dev_buf(&self.ctx, &mut pool.part_lse_dev, pl_bytes, 4096)?;
+                        let desc = OfloFlashAttnDesc {
+                            q_ptr: q_ready_dev.as_raw(),
+                            k_cache_ptr: k_cache_ptr.as_raw(),
+                            v_cache_ptr: v_cache_ptr.as_raw(),
+                            k_scales_ptr: 0,
+                            v_scales_ptr: 0,
+                            page_table_ptr: pt_ptr.as_raw(),
+                            out_ptr: attn_out_dev.as_raw(),
+                            split_partial_o_ptr: po_ptr.as_raw(),
+                            split_partial_lse_ptr: pl_ptr.as_raw(),
+                            q_len: 1,
+                            kv_len: total_kv as u32,
+                            start_pos: start_pos as u32,
+                            n_head: n_heads as u32,
+                            n_kv: n_kv as u32,
+                            head_dim: hd as u32,
+                            page_tokens: pool.page_tokens as u32,
+                            n_splits,
+                            sliding_window: 0,
+                            scale,
+                            logit_softcap: 0.0,
+                            kv_dtype: OfloKvDtype::Fp16 as u8,
+                            q_is_fp16: 0,
+                            causal: 1,
+                            _pad: 0,
+                        };
+                        unsafe { disp.flash_attn_decode_splitkv(stream, desc) }
+                            .map_err(|e| format!("GPU graph flash_attn_decode_splitkv: {e}"))?;
+                        drop(kv_guard);
+
+                        self.mailbox.reset();
+                        post_attn
+                            .launch(&self.streams.compute)
+                            .map_err(|e| format!("GPU launch GQA-post graph L{}: {e}", lp.layer_idx))?;
+                    }
+                    _ => return Ok(None),
+                }
+                if let Some(t0) = t_mix0 {
+                    prof().mixer_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+
+                let t_mb0 = if prof().enabled { Some(Instant::now()) } else { None };
+                let vram_cutoff =
+                    ((lp.moe.n_experts as f32) * vram_cache_fraction.clamp(0.0, 1.0)).round() as usize;
+                let ok = self.finish_gpu_moe_mailbox_dev_after_router(
+                    store,
+                    spin_pool,
+                    disp,
+                    lp.layer_idx,
+                    &lp.moe,
+                    ffn_out_dev,
+                    d_emb,
+                    vram_cutoff,
+                    telemetry,
+                    &mut merge_pending,
+                    &mut hits_pending,
+                )?;
+                if !ok {
+                    return Ok(None);
+                }
+                if let Some(t0) = t_mb0 {
+                    prof().moe_gpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                has_pending_ffn_res = true;
             }
 
-            // 0. Optional Shard-1 PLE injection (`blk.1` ONLY; all other 39 layers stay 100% in VRAM!)
-            if layer_spec.has_ple_inject {
+            if !compute_lm_head {
+                self.streams
+                    .compute
+                    .synchronize()
+                    .map_err(|e| format!("GPU sync graph T=1 end: {e}"))?;
+                return Ok(Some(Vec::new()));
+            }
+            let t_lm0 = if prof().enabled { Some(Instant::now()) } else { None };
+            gset.lm_head
+                .launch(&self.streams.compute)
+                .map_err(|e| format!("GPU launch lm_head graph: {e}"))?;
+            self.streams
+                .compute
+                .synchronize()
+                .map_err(|e| format!("GPU sync final lm_head graph: {e}"))?;
+            drop(graphs_guard);
+
+            if let Some(prev_layer) = hits_pending {
+                if let Some(ref ph_buf) = self.pinned_moe_hits {
+                    let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pool) = guard.as_mut() {
+                        let step = pool.step_counter;
+                        let ph = ph_buf.host_ptr() as *const u32;
+                        let h_cnt = (unsafe { *ph } as usize).min(64);
+                        if let Some(meta_vec) = pool.layer_slot_meta.get_mut(&prev_layer) {
+                            for j in 0..h_cnt {
+                                let sl = unsafe { *ph.add(1 + j) } as usize;
+                                if let Some(Some(meta)) = meta_vec.get_mut(sl) {
+                                    meta.crf_score = decay_crf_score(
+                                        meta.crf_score, meta.last_step, step, 32.0, 1.0,
+                                    );
+                                    meta.last_step = step;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut logits = vec![0.0_f32; vocab];
+            self.d2h_f32_fast(&mut logits, logits_dev.as_raw())?;
+            if let Some(t0) = t_lm0 {
+                prof().lm_head_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if prof().enabled {
+                dump_and_reset_prof("gpu_res_graph", 1, Some(store));
+            }
+            return Ok(Some(logits));
+        }
+
+        for lp in &resolved.layers {
+            // 0. GPU-resident Shard-1 PLE injection (`blk.1` ONLY; ZERO sync, ZERO hidden D2H/H2D!)
+            if lp.has_ple_inject {
                 let t_ple0 = if prof().enabled { Some(Instant::now()) } else { None };
                 if has_pending_ffn_res {
                     unsafe {
@@ -7508,14 +10447,28 @@ impl CudaGpuRuntime {
                     .map_err(|e| format!("GPU pre-PLE hc_post_merge: {e}"))?;
                     has_pending_ffn_res = false;
                 }
-                self.streams
-                    .compute
-                    .synchronize()
-                    .map_err(|e| format!("GPU sync pre-PLE: {e}"))?;
-                merge_pending = false;
-                self.d2h_f32_fast(hidden_init, hidden_dev.as_raw())?;
-                ple_inject_fn(layer_spec, hidden_init)?;
-                self.h2d_f32_fast(hidden_dev.as_raw(), hidden_init, stream)?;
+                let mut ran_gpu_ple = false;
+                if let (Some(ref ple_spec), Some(ref ple_plan)) = (&hp.ple, &lp.ple) {
+                    if !ple_raw_dev.is_null() && ple_raw_fn(&mut ws.ple_raw_host)? {
+                        ran_gpu_ple = self.try_gpu_ple_inject_dev(
+                            disp, seq_id, start_pos, batch_tokens, cnt, d_emb, eps,
+                            ple_spec, ple_plan, &ws.ple_raw_host, ple_raw_dev,
+                            hidden_dev, normed_dev, up_dev, mixer_out_dev, tilde_r_dev,
+                        )?;
+                    }
+                }
+                if !ran_gpu_ple {
+                    self.streams
+                        .compute
+                        .synchronize()
+                        .map_err(|e| format!("GPU sync pre-PLE: {e}"))?;
+                    merge_pending = false;
+                    self.d2h_f32_fast(hidden_init, hidden_dev.as_raw())?;
+                    if let Some(ls) = plan.layers.get(lp.layer_idx) {
+                        ple_inject_fn(ls, hidden_init)?;
+                    }
+                    self.h2d_f32_fast(hidden_dev.as_raw(), hidden_init, stream)?;
+                }
                 if let Some(t0) = t_ple0 {
                     prof().ple_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
@@ -7523,37 +10476,7 @@ impl CudaGpuRuntime {
 
             // 1. Pre-Mixer Hyper-Connections (fused with previous layer's post-FFN residual!)
             let t_hc0 = if prof().enabled { Some(Instant::now()) } else { None };
-            let hc_an_name = layer_spec
-                .tensors
-                .get("hc_attn_norm")
-                .ok_or("missing hc_attn_norm")?;
-            let hc_ad_name = layer_spec
-                .tensors
-                .get("hc_attn_down_inject")
-                .ok_or("missing hc_attn_down_inject")?;
-            let hc_au_name = layer_spec
-                .tensors
-                .get("hc_attn_up")
-                .ok_or("missing hc_attn_up")?;
-            let Some(hc_an_ptr) = self.resolve_1d_weight(store, hc_an_name)? else {
-                return Ok(None);
-            };
-            let (
-                Some((hc_ad_b, _, _, hc_ad_q, hc_ad_l)),
-                Some((hc_au_b, _, _, hc_au_q, hc_au_l)),
-            ) = (
-                self.resolve_weight(store, hc_ad_name)?,
-                self.resolve_weight(store, hc_au_name)?,
-            )
-            else {
-                return Ok(None);
-            };
-            let (Some(ohad_q), Some(ohau_q)) =
-                (quant_to_cuda_format(hc_ad_q), quant_to_cuda_format(hc_au_q))
-            else {
-                return Ok(None);
-            };
-
+            let layer_spec = &plan.layers[lp.layer_idx];
             unsafe {
                 if has_pending_ffn_res {
                     mega.hc_post_merge_branchwise_rmsnorm_f32(
@@ -7561,7 +10484,7 @@ impl CudaGpuRuntime {
                         hidden_dev,
                         ffn_out_dev,
                         ffn_inj_dev,
-                        hc_an_ptr,
+                        lp.hc_attn_norm,
                         hidden_dev,
                         tilde_r_dev,
                         batch_tokens as u32,
@@ -7578,7 +10501,7 @@ impl CudaGpuRuntime {
                         hidden_dev,
                         CudaDevicePtr::null(),
                         CudaDevicePtr::null(),
-                        hc_an_ptr,
+                        lp.hc_attn_norm,
                         CudaDevicePtr::null(),
                         tilde_r_dev,
                         batch_tokens as u32,
@@ -7590,10 +10513,10 @@ impl CudaGpuRuntime {
                     .map_err(|e| format!("GPU hc_attn_norm: {e}"))?;
                 }
             }
-            Self::enqueue_linear(
-                disp, stream, hc_ad_b.dev_ptr().as_raw(), tilde_r_dev.as_raw(), di_dev.as_raw(),
-                batch_tokens, lr + cnt, stream_w, hc_ad_q, ohad_q, hc_ad_l, 1.0,
-            )?;
+            Self::enqueue_resolved_linear_cuda(
+                disp, stream, lp.hc_attn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), batch_tokens, 1.0,
+            )
+            .map_err(|e| format!("GPU hc_attn_down: {e}"))?;
             unsafe {
                 mega.hc_down_inject_act_f32(
                     stream,
@@ -7608,10 +10531,10 @@ impl CudaGpuRuntime {
                 )
             }
             .map_err(|e| format!("GPU hc_attn_down_inject_act: {e}"))?;
-            Self::enqueue_linear(
-                disp, stream, hc_au_b.dev_ptr().as_raw(), silu_dev.as_raw(), up_dev.as_raw(),
-                batch_tokens, stream_w, lr, hc_au_q, ohau_q, hc_au_l, 1.0,
-            )?;
+            Self::enqueue_resolved_linear_cuda(
+                disp, stream, lp.hc_attn_up, silu_dev.as_raw(), up_dev.as_raw(), batch_tokens, 1.0,
+            )
+            .map_err(|e| format!("GPU hc_attn_up: {e}"))?;
             unsafe {
                 mega.hc_up_merge_f32(
                     stream,
@@ -7629,92 +10552,54 @@ impl CudaGpuRuntime {
                 prof().hc_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
 
-            // 2. Mixer (`GatedDeltaNetSsm` OR `GqaAttention`) — 100% GPU-RESIDENT!
+            // 2. Mixer (`GatedDeltaNetSsm` OR `GqaAttention`) — 100% GPU-RESIDENT via pre-resolved pointers!
             let t_mix0 = if prof().enabled { Some(Instant::now()) } else { None };
-            match &layer_spec.mixer {
-                LayerMixerKind::GatedDeltaNetSsm {
-                    inner_size,
-                    state_size,
-                    group_count,
-                    time_step_rank,
-                    conv_kernel,
+            match &lp.mixer {
+                ResolvedMixerPlan::DeltaNet {
+                    ssm_idx,
+                    qkv_gate,
+                    ba,
+                    ssm_out,
+                    conv_w,
+                    ssm_a,
+                    dt_bias,
+                    ssm_norm,
+                    ssm_a_host,
+                    dt_bias_host,
+                    neg_a_host,
+                    n_qk_groups,
+                    n_v_heads,
+                    d_k,
+                    k_sz,
+                    q_len,
+                    v_len,
                 } => {
-                    let ssm_idx = layer_to_ssm_idx[layer_spec.layer_idx].unwrap_or(0);
-                    let d_k = (*state_size).max(1);
-                    let n_qk_groups = (*group_count).max(1);
-                    let n_v_heads = (*time_step_rank).max(n_qk_groups);
-                    let k_sz = (*conv_kernel).max(1);
-                    let q_len = n_qk_groups * d_k;
-                    let v_len = *inner_size;
+                    let ssm_idx = *ssm_idx;
+                    let d_k = *d_k;
+                    let n_qk_groups = *n_qk_groups;
+                    let n_v_heads = *n_v_heads;
+                    let k_sz = *k_sz;
+                    let q_len = *q_len;
+                    let v_len = *v_len;
                     let qkv_dim = 2 * q_len + v_len;
-
-                    let qkv_gate_name = layer_spec
-                        .tensors
-                        .get("attn_qkv_gate")
-                        .ok_or("missing attn_qkv_gate")?;
-                    let ba_name = layer_spec
-                        .tensors
-                        .get("ssm_beta_alpha")
-                        .ok_or("missing ssm_beta_alpha")?;
-                    let ssm_out_name = layer_spec
-                        .tensors
-                        .get("ssm_out")
-                        .ok_or("missing ssm_out")?;
-                    let ssm_a_name = layer_spec.tensors.get("ssm_a").ok_or("missing ssm_a")?;
-                    let dt_bias_name = layer_spec
-                        .tensors
-                        .get("ssm_dt_bias")
-                        .ok_or("missing ssm_dt_bias")?;
-                    let ssm_norm_name = layer_spec
-                        .tensors
-                        .get("ssm_norm")
-                        .ok_or("missing ssm_norm")?;
-
-                    let (
-                        Some((qw_b, q_rows, q_cols, qq, ql)),
-                        Some((bw_b, b_rows, b_cols, bq, bl)),
-                        Some((ow_b, o_rows, o_cols, oq, ol)),
-                    ) = (
-                        self.resolve_weight(store, qkv_gate_name)?,
-                        self.resolve_weight(store, ba_name)?,
-                        self.resolve_weight(store, ssm_out_name)?,
-                    )
-                    else {
-                        return Ok(None);
-                    };
-                    let (Some(oqq), Some(obq), Some(ooq)) = (
-                        quant_to_cuda_format(qq),
-                        quant_to_cuda_format(bq),
-                        quant_to_cuda_format(oq),
-                    ) else {
-                        return Ok(None);
-                    };
-                    let conv_w_ptr = if let Some(cn) = layer_spec.tensors.get("ssm_conv1d") {
-                        self.resolve_1d_weight(store, cn)?
-                            .unwrap_or(CudaDevicePtr::null())
-                    } else {
-                        CudaDevicePtr::null()
-                    };
-                    let Some(ssm_a_ptr) = self.resolve_1d_weight(store, ssm_a_name)? else {
-                        return Ok(None);
-                    };
-                    let Some(dt_bias_ptr) = self.resolve_1d_weight(store, dt_bias_name)? else {
-                        return Ok(None);
-                    };
-                    let Some(ssm_norm_ptr) = self.resolve_1d_weight(store, ssm_norm_name)? else {
-                        return Ok(None);
-                    };
+                    let q_rows = qkv_gate.rows;
+                    let q_cols = qkv_gate.cols;
+                    let qq = qkv_gate.quant;
+                    let oqq = qkv_gate.oflo_q;
+                    let ql = qkv_gate.layout;
+                    let b_rows = ba.rows;
+                    let conv_w_ptr = *conv_w;
 
                     if batch_tokens == 1 {
                         // SINGLE-LAUNCH GPU-RESIDENT T=1 DELTANET DECODE (0 HOST ROUNDTRIPS!)
-                        Self::enqueue_linear(
-                            disp, stream, qw_b.dev_ptr().as_raw(), normed_dev.as_raw(), q_full_dev.as_raw(),
-                            1, q_rows, q_cols, qq, oqq, ql, 1.0,
-                        )?;
-                        Self::enqueue_linear(
-                            disp, stream, bw_b.dev_ptr().as_raw(), normed_dev.as_raw(), k_dev.as_raw(),
-                            1, b_rows, b_cols, bq, obq, bl, 1.0,
-                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, stream, *qkv_gate, normed_dev.as_raw(), q_full_dev.as_raw(), 1, 1.0,
+                        )
+                        .map_err(|e| format!("GPU deltanet qkv_gate: {e}"))?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, stream, *ba, normed_dev.as_raw(), k_dev.as_raw(), 1, 1.0,
+                        )
+                        .map_err(|e| format!("GPU deltanet ba: {e}"))?;
                         let (state_ptr, conv_state_ptr) = {
                             let guard = self.gpu_ssm.lock().unwrap_or_else(|e| e.into_inner());
                             let pool = guard.as_ref().unwrap();
@@ -7728,9 +10613,9 @@ impl CudaGpuRuntime {
                                 k_dev,
                                 conv_state_ptr,
                                 conv_w_ptr,
-                                ssm_a_ptr,
-                                dt_bias_ptr,
-                                ssm_norm_ptr,
+                                *ssm_a,
+                                *dt_bias,
+                                *ssm_norm,
                                 state_ptr,
                                 attn_out_dev,
                                 n_qk_groups as u32,
@@ -7742,10 +10627,10 @@ impl CudaGpuRuntime {
                             )
                         }
                         .map_err(|e| format!("GPU deltanet_fused_decode_step: {e}"))?;
-                        Self::enqueue_linear(
-                            disp, stream, ow_b.dev_ptr().as_raw(), attn_out_dev.as_raw(), mixer_out_dev.as_raw(),
-                            1, o_rows, o_cols, oq, ooq, ol, 1.0,
-                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, stream, *ssm_out, attn_out_dev.as_raw(), mixer_out_dev.as_raw(), 1, 1.0,
+                        )
+                        .map_err(|e| format!("GPU deltanet ssm_out: {e}"))?;
                     } else {
                         // ZERO-COPY 4x SUB-GEMM + WY PREFILL (eliminates 96 MiB/L qkv_gate D2H/H2D!)
                         let slice_byte_off = |row_start: usize| -> u64 {
@@ -7790,7 +10675,7 @@ impl CudaGpuRuntime {
                             (sts[ssm_idx].dev_ptr(), cvs[ssm_idx].dev_ptr())
                         };
                         let km1 = pool.conv_km1;
-                        let w_base = qw_b.dev_ptr().as_raw();
+                        let w_base = qkv_gate.dev_ptr;
 
                         // 4 zero-copy sub-GEMMs directly into contiguous q_in, k_in, v_in, gate(attn_out_dev)!
                         Self::enqueue_linear(
@@ -7809,10 +10694,10 @@ impl CudaGpuRuntime {
                             disp, stream, w_base + slice_byte_off(qkv_dim), normed_dev.as_raw(), attn_out_dev.as_raw(),
                             batch_tokens, v_len, q_cols, qq, oqq, ql, 1.0,
                         )?;
-                        Self::enqueue_linear(
-                            disp, stream, bw_b.dev_ptr().as_raw(), normed_dev.as_raw(), k_dev.as_raw(),
-                            batch_tokens, b_rows, b_cols, bq, obq, bl, 1.0,
-                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, stream, *ba, normed_dev.as_raw(), k_dev.as_raw(), batch_tokens, 1.0,
+                        )
+                        .map_err(|e| format!("GPU prefill deltanet ba: {e}"))?;
 
                         let (act_q, act_k, act_v) = if !conv_w_ptr.is_null() {
                             let cs_q = conv_state_ptr;
@@ -7860,20 +10745,14 @@ impl CudaGpuRuntime {
                             ws.decay_host.resize(bd_elems, 0.0);
                         }
                         self.d2h_f32_fast(&mut ws.ba_host[..ba_elems], k_dev.as_raw())?;
-                        let ssm_a_h = store.get_f32_vec(ssm_a_name)?;
-                        let dt_bias_h = store.get_f32_vec(dt_bias_name)?;
-                        let a_len = ssm_a_h.len();
-                        let neg_a: Vec<f32> = ssm_a_h
-                            .iter()
-                            .map(|&a| if a <= 0.0 { a } else { -a.exp() })
-                            .collect();
+                        let a_len = ssm_a_host.len();
                         for t in 0..batch_tokens {
                             let ba_row = &ws.ba_host[t * b_rows..(t + 1) * b_rows];
                             for h in 0..n_v_heads {
                                 let ai = h % a_len;
                                 ws.beta_host[t * n_v_heads + h] = sigmoid_f32(ba_row[ai]);
                                 ws.decay_host[t * n_v_heads + h] =
-                                    neg_a[ai] * softplus_f32(ba_row[a_len + ai] + dt_bias_h[ai]);
+                                    neg_a_host[ai] * softplus_f32(ba_row[a_len + ai] + dt_bias_host[ai]);
                             }
                         }
                         self.h2d_f32_fast(beta_ptr.as_raw(), &ws.beta_host[..bd_elems], stream)?;
@@ -7902,7 +10781,7 @@ impl CudaGpuRuntime {
                                 stream,
                                 ssm_y_ptr,
                                 CudaDevicePtr::null(),
-                                ssm_norm_ptr,
+                                *ssm_norm,
                                 ssm_y_ptr,
                                 CudaDevicePtr::null(),
                                 (batch_tokens * n_v_heads) as u32,
@@ -7925,78 +10804,35 @@ impl CudaGpuRuntime {
                             .map_err(|e| format!("GPU prefill ssm gate_sigmoid: {e}"))?;
                         }
                         drop(ssm_guard);
-                        Self::enqueue_linear(
-                            disp, stream, ow_b.dev_ptr().as_raw(), ssm_y_ptr.as_raw(), mixer_out_dev.as_raw(),
-                            batch_tokens, o_rows, o_cols, oq, ooq, ol, 1.0,
-                        )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, stream, *ssm_out, ssm_y_ptr.as_raw(), mixer_out_dev.as_raw(), batch_tokens, 1.0,
+                        )
+                        .map_err(|e| format!("GPU prefill deltanet ssm_out: {e}"))?;
                     }
                 }
-                LayerMixerKind::GqaAttention {
-                    gated_q, qk_norm, ..
+                ResolvedMixerPlan::Gqa {
+                    attn_idx,
+                    q,
+                    k,
+                    v,
+                    o,
+                    q_norm,
+                    k_norm,
+                    gated_q,
                 } => {
-                    let attn_idx = layer_to_attn_idx[layer_spec.layer_idx].unwrap_or(0);
-                    let q_name = layer_spec.tensors.get("attn_q").ok_or("missing attn_q")?;
-                    let k_name = layer_spec.tensors.get("attn_k").ok_or("missing attn_k")?;
-                    let v_name = layer_spec.tensors.get("attn_v").ok_or("missing attn_v")?;
-                    let o_name = layer_spec
-                        .tensors
-                        .get("attn_output")
-                        .ok_or("missing attn_output")?;
-                    let (
-                        Some((qw_b, q_rows, q_cols, qq, ql)),
-                        Some((kw_b, k_rows, k_cols, kq, kl)),
-                        Some((vw_b, v_rows, v_cols, vq, vl)),
-                        Some((ow_b, o_rows, o_cols, oq, ol)),
-                    ) = (
-                        self.resolve_weight(store, q_name)?,
-                        self.resolve_weight(store, k_name)?,
-                        self.resolve_weight(store, v_name)?,
-                        self.resolve_weight(store, o_name)?,
+                    let attn_idx = *attn_idx;
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, stream, *q, normed_dev.as_raw(), q_full_dev.as_raw(), batch_tokens, 1.0,
                     )
-                    else {
-                        return Ok(None);
-                    };
-                    let (Some(oqq), Some(okq), Some(ovq), Some(ooq)) = (
-                        quant_to_cuda_format(qq),
-                        quant_to_cuda_format(kq),
-                        quant_to_cuda_format(vq),
-                        quant_to_cuda_format(oq),
-                    ) else {
-                        return Ok(None);
-                    };
-                    let q_norm_ptr = if *qk_norm {
-                        if let Some(qn) = layer_spec.tensors.get("attn_q_norm") {
-                            self.resolve_1d_weight(store, qn)?
-                                .unwrap_or(CudaDevicePtr::null())
-                        } else {
-                            CudaDevicePtr::null()
-                        }
-                    } else {
-                        CudaDevicePtr::null()
-                    };
-                    let k_norm_ptr = if *qk_norm {
-                        if let Some(kn) = layer_spec.tensors.get("attn_k_norm") {
-                            self.resolve_1d_weight(store, kn)?
-                                .unwrap_or(CudaDevicePtr::null())
-                        } else {
-                            CudaDevicePtr::null()
-                        }
-                    } else {
-                        CudaDevicePtr::null()
-                    };
-
-                    Self::enqueue_linear(
-                        disp, stream, qw_b.dev_ptr().as_raw(), normed_dev.as_raw(), q_full_dev.as_raw(),
-                        batch_tokens, q_rows, q_cols, qq, oqq, ql, 1.0,
-                    )?;
-                    Self::enqueue_linear(
-                        disp, stream, kw_b.dev_ptr().as_raw(), normed_dev.as_raw(), k_dev.as_raw(),
-                        batch_tokens, k_rows, k_cols, kq, okq, kl, 1.0,
-                    )?;
-                    Self::enqueue_linear(
-                        disp, stream, vw_b.dev_ptr().as_raw(), normed_dev.as_raw(), v_dev.as_raw(),
-                        batch_tokens, v_rows, v_cols, vq, ovq, vl, 1.0,
-                    )?;
+                    .map_err(|e| format!("GPU gqa q: {e}"))?;
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, stream, *k, normed_dev.as_raw(), k_dev.as_raw(), batch_tokens, 1.0,
+                    )
+                    .map_err(|e| format!("GPU gqa k: {e}"))?;
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, stream, *v, normed_dev.as_raw(), v_dev.as_raw(), batch_tokens, 1.0,
+                    )
+                    .map_err(|e| format!("GPU gqa v: {e}"))?;
 
                     let mut kv_guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
                     let pool = kv_guard.as_mut().unwrap();
@@ -8017,8 +10853,8 @@ impl CudaGpuRuntime {
                             CudaDevicePtr::null(),
                             k_dev,
                             v_dev,
-                            q_norm_ptr,
-                            k_norm_ptr,
+                            *q_norm,
+                            *k_norm,
                             k_cache_ptr,
                             v_cache_ptr,
                             CudaDevicePtr::null(),
@@ -8137,12 +10973,11 @@ impl CudaGpuRuntime {
                         }
                         .map_err(|e| format!("GPU dev attn_gate_sigmoid: {e}"))?;
                     }
-                    Self::enqueue_linear(
-                        disp, stream, ow_b.dev_ptr().as_raw(), attn_out_dev.as_raw(), mixer_out_dev.as_raw(),
-                        batch_tokens, o_rows, o_cols, oq, ooq, ol, 1.0,
-                    )?;
+                    Self::enqueue_resolved_linear_cuda(
+                        disp, stream, *o, attn_out_dev.as_raw(), mixer_out_dev.as_raw(), batch_tokens, 1.0,
+                    )
+                    .map_err(|e| format!("GPU gqa o: {e}"))?;
                 }
-                LayerMixerKind::MlaAttention { .. } => return Ok(None),
             }
             if let Some(t0) = t_mix0 {
                 prof().mixer_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -8150,44 +10985,13 @@ impl CudaGpuRuntime {
 
             // 3. Fused Post-Mixer Residual + Pre-FFN Hyper-Connections (100% GPU-RESIDENT!)
             let t_hc2 = if prof().enabled { Some(Instant::now()) } else { None };
-            let hc_fn_name = layer_spec
-                .tensors
-                .get("hc_ffn_norm")
-                .ok_or("missing hc_ffn_norm")?;
-            let hc_fd_name = layer_spec
-                .tensors
-                .get("hc_ffn_down_inject")
-                .ok_or("missing hc_ffn_down_inject")?;
-            let hc_fu_name = layer_spec
-                .tensors
-                .get("hc_ffn_up")
-                .ok_or("missing hc_ffn_up")?;
-            let Some(hc_fn_ptr) = self.resolve_1d_weight(store, hc_fn_name)? else {
-                return Ok(None);
-            };
-            let (
-                Some((hc_fd_b, _, _, hc_fd_q, hc_fd_l)),
-                Some((hc_fu_b, _, _, hc_fu_q, hc_fu_l)),
-            ) = (
-                self.resolve_weight(store, hc_fd_name)?,
-                self.resolve_weight(store, hc_fu_name)?,
-            )
-            else {
-                return Ok(None);
-            };
-            let (Some(ohfd_q), Some(ohfu_q)) =
-                (quant_to_cuda_format(hc_fd_q), quant_to_cuda_format(hc_fu_q))
-            else {
-                return Ok(None);
-            };
-
             unsafe {
                 mega.hc_post_merge_branchwise_rmsnorm_f32(
                     stream,
                     hidden_dev,
                     mixer_out_dev,
                     attn_inj_dev,
-                    hc_fn_ptr,
+                    lp.hc_ffn_norm,
                     hidden_dev,
                     tilde_r_dev,
                     batch_tokens as u32,
@@ -8198,10 +11002,10 @@ impl CudaGpuRuntime {
                 )
             }
             .map_err(|e| format!("GPU fused post_mix+hc_ffn_norm: {e}"))?;
-            Self::enqueue_linear(
-                disp, stream, hc_fd_b.dev_ptr().as_raw(), tilde_r_dev.as_raw(), di_dev.as_raw(),
-                batch_tokens, lr + cnt, stream_w, hc_fd_q, ohfd_q, hc_fd_l, 1.0,
-            )?;
+            Self::enqueue_resolved_linear_cuda(
+                disp, stream, lp.hc_ffn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), batch_tokens, 1.0,
+            )
+            .map_err(|e| format!("GPU hc_ffn_down: {e}"))?;
             unsafe {
                 mega.hc_down_inject_act_f32(
                     stream,
@@ -8216,10 +11020,10 @@ impl CudaGpuRuntime {
                 )
             }
             .map_err(|e| format!("GPU hc_ffn_down_inject_act: {e}"))?;
-            Self::enqueue_linear(
-                disp, stream, hc_fu_b.dev_ptr().as_raw(), silu_dev.as_raw(), up_dev.as_raw(),
-                batch_tokens, stream_w, lr, hc_fu_q, ohfu_q, hc_fu_l, 1.0,
-            )?;
+            Self::enqueue_resolved_linear_cuda(
+                disp, stream, lp.hc_ffn_up, silu_dev.as_raw(), up_dev.as_raw(), batch_tokens, 1.0,
+            )
+            .map_err(|e| format!("GPU hc_ffn_up: {e}"))?;
             unsafe {
                 mega.hc_up_merge_f32(
                     stream,
@@ -8385,41 +11189,14 @@ impl CudaGpuRuntime {
             CudaDevicePtr::null()
         };
 
-        let Some(out_hc_norm_ptr) = self.resolve_1d_weight(store, "output_hc_norm.weight")? else {
-            return Ok(None);
-        };
-        let lm_name = if store.meta("output.weight").is_some() {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
-        let (
-            Some((ohd_b, _, _, ohd_q, ohd_l)),
-            Some((ohu_b, _, _, ohu_q, ohu_l)),
-            Some((lm_b, _, _, lm_q, lm_l)),
-        ) = (
-            self.resolve_weight(store, "output_hc_down.weight")?,
-            self.resolve_weight(store, "output_hc_up.weight")?,
-            self.resolve_weight(store, lm_name)?,
-        )
-        else {
-            return Ok(None);
-        };
-        let (Some(o_ohd_q), Some(o_ohu_q), Some(o_lm_q)) = (
-            quant_to_cuda_format(ohd_q),
-            quant_to_cuda_format(ohu_q),
-            quant_to_cuda_format(lm_q),
-        ) else {
-            return Ok(None);
-        };
-
+        let oh = resolved.output_head;
         unsafe {
             mega.hc_post_merge_branchwise_rmsnorm_f32(
                 stream,
                 h_lm,
                 f_lm,
                 i_lm,
-                out_hc_norm_ptr,
+                oh.out_hc_norm,
                 CudaDevicePtr::null(),
                 tilde_r_dev,
                 lm_rows as u32,
@@ -8430,10 +11207,10 @@ impl CudaGpuRuntime {
             )
             .map_err(|e| format!("GPU output_hc_norm: {e}"))?;
         }
-        Self::enqueue_linear(
-            disp, stream, ohd_b.dev_ptr().as_raw(), tilde_r_dev.as_raw(), di_dev.as_raw(),
-            lm_rows, lr, stream_w, ohd_q, o_ohd_q, ohd_l, 1.0,
-        )?;
+        Self::enqueue_resolved_linear_cuda(
+            disp, stream, oh.out_hc_down, tilde_r_dev.as_raw(), di_dev.as_raw(), lm_rows, 1.0,
+        )
+        .map_err(|e| format!("GPU output_hc_down: {e}"))?;
         unsafe {
             mega.hc_down_inject_act_f32(
                 stream,
@@ -8448,10 +11225,10 @@ impl CudaGpuRuntime {
             )
             .map_err(|e| format!("GPU output_hc_down_act: {e}"))?;
         }
-        Self::enqueue_linear(
-            disp, stream, ohu_b.dev_ptr().as_raw(), silu_dev.as_raw(), up_dev.as_raw(),
-            lm_rows, stream_w, lr, ohu_q, o_ohu_q, ohu_l, 1.0,
-        )?;
+        Self::enqueue_resolved_linear_cuda(
+            disp, stream, oh.out_hc_up, silu_dev.as_raw(), up_dev.as_raw(), lm_rows, 1.0,
+        )
+        .map_err(|e| format!("GPU output_hc_up: {e}"))?;
         unsafe {
             mega.hc_up_merge_f32(
                 stream,
@@ -8465,10 +11242,10 @@ impl CudaGpuRuntime {
             )
             .map_err(|e| format!("GPU output_hc_up_merge: {e}"))?;
         }
-        Self::enqueue_linear(
-            disp, stream, lm_b.dev_ptr().as_raw(), normed_dev.as_raw(), logits_dev.as_raw(),
-            lm_rows, vocab, d_emb, lm_q, o_lm_q, lm_l, 1.0,
-        )?;
+        Self::enqueue_resolved_linear_cuda(
+            disp, stream, oh.lm_head, normed_dev.as_raw(), logits_dev.as_raw(), lm_rows, 1.0,
+        )
+        .map_err(|e| format!("GPU lm_head: {e}"))?;
 
         self.streams
             .compute
@@ -8499,6 +11276,48 @@ impl CudaGpuRuntime {
 
         let mut logits = vec![0.0_f32; lm_rows * vocab];
         self.d2h_f32_fast(&mut logits, logits_dev.as_raw())?;
+        // Pre-capture `T=1` CUDA Graphs once while `streams.compute` is idle after prefill
+        // (O(1) instant cache hit on subsequent prefills!) so the very first decode token
+        // & `warm_pp2048` hit warm CUDA Graphs with 0.0 ms capture stall!
+        if batch_tokens > 1 && cuda_graphs_enabled() {
+            let _ = self.ensure_decode_t1_graphs(
+                disp,
+                mega,
+                &resolved,
+                seq_id,
+                ws.ws_gen,
+                cnt,
+                lr,
+                d_emb,
+                n_heads,
+                n_kv,
+                hd,
+                rope_d,
+                eps,
+                hp.rope_freq_base,
+                hidden_dev,
+                tilde_r_dev,
+                di_dev,
+                silu_dev,
+                attn_inj_dev,
+                ffn_inj_dev,
+                up_dev,
+                normed_dev,
+                mixer_out_dev,
+                ffn_out_dev,
+                k_dev,
+                v_dev,
+                attn_out_dev,
+                sh_gate_dev,
+                sh_up_dev,
+                sh_out_dev,
+                sh_dot_dev,
+                sh_scale_dev,
+                router_dev,
+                pos_dev,
+                logits_dev,
+            );
+        }
         if let Some(t0) = t_lm0 {
             prof().lm_head_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -8674,6 +11493,13 @@ impl GgufCpuHybridBackend {
                 if attn_n > 0 && hp.kv_lora_rank == 0 {
                     let gpu_max_pages = (hp.context_length.min(8192) / 16).max(32);
                     cu.init_gpu_kv(attn_n, hp.head_count_kv.max(1), hp.key_length.max(1), gpu_max_pages);
+                }
+                if let Some(ref ple) = hp.ple {
+                    cu.init_gpu_ple(
+                        hp.stream_width(),
+                        ple.conv_kernel as usize,
+                        ple.ngram_size as usize,
+                    );
                 }
                 // Preload & repack all static backbone 2D weights (`OfloTile128`) and 1D norms/biases
                 // once during startup so cold TTFT & prompt_ms measure pure inference, NOT disk I/O!
@@ -9194,6 +12020,158 @@ impl GgufCpuHybridBackend {
             }
         }
         Ok(())
+    }
+
+    /// Gathers raw `IQ4_NL` PLE bytes (`[batch_tokens * n_heads * row_bytes]`) from the 256 MiB
+    /// RAM cache + `oflo-bw` Win11 `IoRing` DirectIO prefetcher (zero CPU dequant!) for the
+    /// GPU-resident `ple_engram_inject.fatbin` fast path.
+    fn gather_ple_raw_bytes(
+        &self,
+        batch_tokens: usize,
+        ple_rows: Option<&[Vec<u64>]>,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        let hp = &self.plan.hyper;
+        let d_emb = hp.embedding_length;
+        let (Some(rows_batch), Some(ple_spec)) = (ple_rows, &hp.ple) else {
+            return Ok(false);
+        };
+        let row_dim = ple_spec.embd_dim as usize;
+        if row_dim == 0 || !row_dim.is_multiple_of(32) || !d_emb.is_multiple_of(row_dim) {
+            return Ok(false);
+        }
+        let n_heads = d_emb / row_dim;
+        let row_bytes = (row_dim / 32) * 18;
+        let mut missing_row_ids: Vec<u64> = Vec::new();
+        {
+            let cache_r = self.ple_row_cache.read().unwrap_or_else(|e| e.into_inner());
+            for rows in rows_batch.iter().take(batch_tokens) {
+                for &rid in rows.iter().take(n_heads) {
+                    if !cache_r.contains_key(&rid) {
+                        missing_row_ids.push(rid);
+                    }
+                }
+            }
+        }
+        missing_row_ids.sort_unstable();
+        missing_row_ids.dedup();
+        let prefetched = if !missing_row_ids.is_empty() {
+            self.ple_prefetcher
+                .as_ref()
+                .and_then(|pf| pf.prefetch_rows_batch(&missing_row_ids, 64 * 1024).ok())
+        } else {
+            None
+        };
+        if !missing_row_ids.is_empty() {
+            const PLE_CACHE_CAP_BYTES: usize = 256 * 1024 * 1024;
+            let mut raw_fb = vec![0u8; row_bytes];
+            let mut to_insert: Vec<(u64, Vec<u8>)> = Vec::new();
+            for &rid in &missing_row_ids {
+                if let Some(raw_hit) = prefetched.as_ref().and_then(|b| b.get_row(rid)) {
+                    to_insert.push((rid, raw_hit.to_vec()));
+                } else if self
+                    .store
+                    .read_slice_into(
+                        "per_layer_token_embd.weight",
+                        rid * (row_bytes as u64),
+                        &mut raw_fb,
+                    )
+                    .is_ok()
+                {
+                    to_insert.push((rid, raw_fb.clone()));
+                }
+            }
+            let cur_b = self.ple_row_cache_bytes.load(Ordering::Relaxed);
+            if cur_b < PLE_CACHE_CAP_BYTES && !to_insert.is_empty() {
+                let mut cache_w = self.ple_row_cache.write().unwrap_or_else(|e| e.into_inner());
+                let mut added = 0usize;
+                for (rid, data) in to_insert {
+                    if cur_b + added + data.len() > PLE_CACHE_CAP_BYTES {
+                        break;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = cache_w.entry(rid) {
+                        added += data.len();
+                        e.insert(data);
+                    }
+                }
+                self.ple_row_cache_bytes.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+
+        let total_bytes = batch_tokens * n_heads * row_bytes;
+        dst.resize(total_bytes, 0u8);
+        let cache_r = self.ple_row_cache.read().unwrap_or_else(|e| e.into_inner());
+        if batch_tokens >= 32 {
+            let dst_addr = dst.as_mut_ptr() as usize;
+            let cache_ref = &*cache_r;
+            let pref_ref = prefetched.as_ref();
+            let store_ref = &self.store;
+            self.pool.parallel_for(batch_tokens, |t_lo, t_hi| {
+                let mut raw_fb = vec![0u8; row_bytes];
+                for (tok_i, rows) in rows_batch.iter().enumerate().take(t_hi).skip(t_lo) {
+                    let tok_base = tok_i * n_heads * row_bytes;
+                    for head_i in 0..n_heads {
+                        let out_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (dst_addr as *mut u8).add(tok_base + head_i * row_bytes),
+                                row_bytes,
+                            )
+                        };
+                        if let Some(&rid) = rows.get(head_i) {
+                            if let Some(cached) = cache_ref.get(&rid) {
+                                out_slice.copy_from_slice(&cached[..row_bytes]);
+                            } else if let Some(hit) = pref_ref.and_then(|b| b.get_row(rid)) {
+                                out_slice.copy_from_slice(&hit[..row_bytes]);
+                            } else if store_ref
+                                .read_slice_into(
+                                    "per_layer_token_embd.weight",
+                                    rid * (row_bytes as u64),
+                                    &mut raw_fb,
+                                )
+                                .is_ok()
+                            {
+                                out_slice.copy_from_slice(&raw_fb);
+                            } else {
+                                out_slice.fill(0);
+                            }
+                        } else {
+                            out_slice.fill(0);
+                        }
+                    }
+                }
+            });
+        } else {
+            let mut raw_fb = vec![0u8; row_bytes];
+            for tok_i in 0..batch_tokens {
+                let rows = rows_batch.get(tok_i);
+                let tok_base = tok_i * n_heads * row_bytes;
+                for head_i in 0..n_heads {
+                    let out_slice = &mut dst[tok_base + head_i * row_bytes..tok_base + (head_i + 1) * row_bytes];
+                    if let Some(&rid) = rows.and_then(|r| r.get(head_i)) {
+                        if let Some(cached) = cache_r.get(&rid) {
+                            out_slice.copy_from_slice(&cached[..row_bytes]);
+                        } else if let Some(hit) = prefetched.as_ref().and_then(|b| b.get_row(rid)) {
+                            out_slice.copy_from_slice(&hit[..row_bytes]);
+                        } else if self
+                            .store
+                            .read_slice_into(
+                                "per_layer_token_embd.weight",
+                                rid * (row_bytes as u64),
+                                &mut raw_fb,
+                            )
+                            .is_ok()
+                        {
+                            out_slice.copy_from_slice(&raw_fb);
+                        } else {
+                            out_slice.fill(0);
+                        }
+                    } else {
+                        out_slice.fill(0);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Executes exact Shard-1 PLE n-gram lookup (`oflo-bw` Win11 `IoRing`/DirectIO + 256 MiB RAM
@@ -11500,6 +14478,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             compute_lm_head,
             return_all_logits,
             telemetry,
+            |raw_dst| self.gather_ple_raw_bytes(tokens.len(), ple_rows, raw_dst),
             |layer_spec, h_buf| {
                 self.apply_ple_inject_host(
                     seq_id,
@@ -11518,6 +14497,99 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 .insert(seq_id, start_pos + tokens.len());
         }
         Ok(res)
+    }
+
+    fn mtp_draft_step(
+        &self,
+        _seq_id: u32,
+        _pos: usize,
+        tok: u32,
+        h_prev: &[f32],
+        _vram_cache_fraction: f32,
+        _telemetry: &EngineTelemetry,
+    ) -> Result<Option<MtpDraftOutput>, String> {
+        let Some(mtp_layer) = self.plan.layers.iter().find(|l| l.is_mtp_layer) else {
+            return Ok(None);
+        };
+        let hp = &self.plan.hyper;
+        let d_emb = hp.embedding_length;
+        if h_prev.len() != d_emb {
+            return Ok(None);
+        }
+        let (
+            Some(enorm_name),
+            Some(hnorm_name),
+            Some(eh_proj_name),
+            Some(hc_head_norm_name),
+            Some(hc_head_down_name),
+            Some(hc_head_up_name),
+        ) = (
+            mtp_layer.tensors.get("nextn_enorm"),
+            mtp_layer.tensors.get("nextn_hnorm"),
+            mtp_layer.tensors.get("nextn_eh_proj"),
+            mtp_layer.tensors.get("nextn_hc_head_norm"),
+            mtp_layer.tensors.get("nextn_hc_head_down"),
+            mtp_layer.tensors.get("nextn_hc_head_up"),
+        )
+        else {
+            return Ok(None);
+        };
+        if self.store.meta(eh_proj_name).is_none()
+            || self.store.meta(hc_head_down_name).is_none()
+            || self.store.meta(hc_head_up_name).is_none()
+        {
+            return Ok(None);
+        }
+        let (Ok(enorm_w), Ok(hnorm_w), Ok(hc_head_norm_w)) = (
+            self.store.get_f32_vec(enorm_name),
+            self.store.get_f32_vec(hnorm_name),
+            self.store.get_f32_vec(hc_head_norm_name),
+        ) else {
+            return Ok(None);
+        };
+
+        let hc = hp.hyper_connection.unwrap_or(crate::arch::HyperConnSpec {
+            count: 1,
+            low_rank: 1,
+        });
+        let hc_cnt = (hc.count as usize).max(1);
+        let lr = (hc.low_rank as usize).max(1);
+        let stream_w = hc_cnt * d_emb;
+        let embed_full = self.embed_tokens(&[tok], stream_w)?;
+        let mut concat = vec![0.0_f32; 2 * d_emb];
+        qwen4exp::mtp_fuse_embed_and_hidden_f32(
+            &embed_full[..d_emb],
+            h_prev,
+            &enorm_w,
+            &hnorm_w,
+            hp.rms_eps,
+            &mut concat,
+        );
+        let mut fused_d = vec![0.0_f32; d_emb];
+        self.matvec(eh_proj_name, &concat, &mut fused_d)?;
+        let mut streams = vec![0.0_f32; stream_w];
+        qwen4exp::mtp_expand_to_hc_streams_f32(&fused_d, hc_cnt, &mut streams);
+
+        let mut next_h = vec![0.0_f32; d_emb];
+        qwen4exp::mtp_hc_head_collapse_f32(
+            &streams,
+            &hc_head_norm_w,
+            hc_cnt,
+            d_emb,
+            lr,
+            hp.rms_eps,
+            |x, y| self.matvec(hc_head_down_name, x, y),
+            |x, y| self.matvec(hc_head_up_name, x, y),
+            &mut next_h,
+        )?;
+        let lm_name = if self.store.meta("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let mut draft_logits = vec![0.0_f32; hp.vocab_size];
+        self.matvec(lm_name, &next_h, &mut draft_logits)?;
+        Ok(Some((draft_logits, next_h)))
     }
 }
 
@@ -11964,6 +15036,9 @@ impl OfloEngine {
 
     /// Generates `max_new_tokens` deterministically (greedy or sampled) from `prompt_tokens`,
     /// returning `(generated_tokens, last_step_logits, prompt_ms, decode_ms)`.
+    ///
+    /// When `OFLO_MTP_DRAFT_TOKENS` is set to `k > 0`, transparently delegates to
+    /// [`Self::generate_tokens_mtp_sync`] (strictly lossless verified speculative decode).
     pub fn generate_tokens_sync(
         &self,
         seq_id: u32,
@@ -11971,6 +15046,19 @@ impl OfloEngine {
         max_new_tokens: usize,
         sampler_cfg: &SamplerConfig,
     ) -> Result<(Vec<u32>, Vec<f32>, f64, f64), String> {
+        let env_mtp_k: usize = std::env::var("OFLO_MTP_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if env_mtp_k > 0 {
+            return self.generate_tokens_mtp_sync(
+                seq_id,
+                prompt_tokens,
+                max_new_tokens,
+                sampler_cfg,
+                env_mtp_k,
+            );
+        }
         if prompt_tokens.is_empty() {
             return Err("prompt_tokens cannot be empty".to_string());
         }
@@ -12026,6 +15114,229 @@ impl OfloEngine {
         self.telemetry
             .record_decode(generated.len() as u64, dec_us);
 
+        Ok((
+            generated,
+            last_logits,
+            prefill_us as f64 / 1000.0,
+            dec_us as f64 / 1000.0,
+        ))
+    }
+
+    /// Strictly lossless speculative decode combining `blk.40` MTP drafting (`mtp_draft_step`)
+    /// and zero-VRAM `NgramDrafter` with `O(1)` CoW KV/SSM/PLE checkpoint & rollback and exact
+    /// full-vocabulary FP64 residual verification (`verify_speculative_chunk`).
+    ///
+    /// Guarantees `0` greedy token divergences vs [`Self::generate_tokens_sync`] on both pure
+    /// attention and hybrid Gated DeltaNet SSM + PLE architectures.
+    pub fn generate_tokens_mtp_sync(
+        &self,
+        seq_id: u32,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler_cfg: &SamplerConfig,
+        max_draft_k: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, f64, f64), String> {
+        if prompt_tokens.is_empty() {
+            return Err("prompt_tokens cannot be empty".to_string());
+        }
+        self.rollback_sequence(seq_id, 0, None)?;
+        let vocab = self.plan.hyper.vocab_size;
+        let d_emb = self.plan.hyper.embedding_length;
+        let has_recurrent_state = self.plan.hyper.ple.is_some()
+            || self.plan.layers.iter().any(|l| {
+                !l.is_mtp_layer && matches!(l.mixer, LayerMixerKind::GatedDeltaNetSsm { .. })
+            });
+        let mut scratch = SamplerScratch::with_vocab(vocab);
+        let mut state = ActiveSamplerState::new(
+            sampler_cfg.repeat_last_n,
+            prompt_tokens,
+            &sampler_cfg.stop_sequences,
+        );
+        let mut rng = rand::rngs::StdRng::seed_from_u64(sampler_cfg.seed);
+
+        let t_pre = Instant::now();
+        let last_row = self.forward_tokens_last_logits_local(seq_id, 0, prompt_tokens)?;
+        let prefill_us = t_pre.elapsed().as_micros() as u64;
+        self.telemetry
+            .record_prefill(prompt_tokens.len() as u64, prefill_us, 0);
+
+        let mut last_logits = last_row;
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let mut full_history = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        full_history.extend_from_slice(prompt_tokens);
+
+        let first = if sampler_cfg.is_greedy() && !sampler_cfg.has_penalties() {
+            greedy_argmax(&last_logits)
+        } else {
+            sample_token_with_scratch(&last_logits, &state, sampler_cfg, &mut rng, &mut scratch)
+        };
+        generated.push(first);
+        full_history.push(first);
+        state.push_token(first);
+        if first == self.eos_token_id || state.check_stop_after_push(sampler_cfg, first) {
+            return Ok((generated, last_logits, prefill_us as f64 / 1000.0, 0.0));
+        }
+
+        let t_dec = Instant::now();
+        let mut kv_pos = prompt_tokens.len();
+        let mut step_idx: u64 = 0;
+        let mut mtp_h_seed = vec![0.0_f32; d_emb];
+
+        while generated.len() < max_new_tokens {
+            let remaining = max_new_tokens - generated.len();
+            let cur = *generated.last().unwrap();
+            let want_k = {
+                let mut ctrl = self
+                    .mtp_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let ctrl_k = if self.plan.mtp_enabled {
+                    ctrl.next_draft_k()
+                } else {
+                    max_draft_k
+                };
+                ctrl_k.min(max_draft_k).min(remaining.saturating_sub(1))
+            };
+
+            let mut draft_tokens: Vec<u32> = Vec::new();
+            let mut draft_dists: Vec<DraftTokenDist> = Vec::new();
+
+            if want_k > 0 {
+                // 1. Try `blk.40` MTP drafting when MTP weights are resident.
+                if self.plan.mtp_enabled {
+                    let mut d_tok = cur;
+                    let mut h_cur = mtp_h_seed.clone();
+                    for step in 0..want_k {
+                        match self.backend.mtp_draft_step(
+                            seq_id,
+                            kv_pos + step,
+                            d_tok,
+                            &h_cur,
+                            self.plan.vram_cache_fraction,
+                            &self.telemetry,
+                        )? {
+                            Some((d_logits, h_next)) => {
+                                let cand = greedy_argmax(&d_logits);
+                                draft_tokens.push(cand);
+                                draft_dists.push(DraftTokenDist::GreedyOneHot { token: cand });
+                                d_tok = cand;
+                                h_cur = h_next;
+                            }
+                            None => break,
+                        }
+                    }
+                    mtp_h_seed = h_cur;
+                }
+                // 2. Fallback to zero-VRAM prompt+output N-gram lookup drafter (`spec_ngram`).
+                if draft_tokens.is_empty() {
+                    let prop = self
+                        .ngram_drafter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .propose(&full_history, want_k);
+                    if let Some(p) = prop {
+                        draft_tokens = p.tokens;
+                        draft_dists = p.dists;
+                    }
+                }
+            }
+
+            if draft_tokens.is_empty() {
+                let step_logits = self.forward_tokens_last_logits_local(seq_id, kv_pos, &[cur])?;
+                kv_pos += 1;
+                let next = if sampler_cfg.is_greedy() && !sampler_cfg.has_penalties() {
+                    greedy_argmax(&step_logits)
+                } else {
+                    sample_token_with_scratch(
+                        &step_logits,
+                        &state,
+                        sampler_cfg,
+                        &mut rng,
+                        &mut scratch,
+                    )
+                };
+                last_logits = step_logits;
+                generated.push(next);
+                full_history.push(next);
+                state.push_token(next);
+                if next == self.eos_token_id || state.check_stop_after_push(sampler_cfg, next) {
+                    break;
+                }
+                continue;
+            }
+
+            // Capture O(1) CoW snapshot of KV + DeltaNet SSM + GPU PLE conv ring BEFORE verifying!
+            let ckpt_slot = self.backend.checkpoint_seq(seq_id)?;
+            let m = draft_tokens.len();
+            let mut verify_batch = Vec::with_capacity(1 + m);
+            verify_batch.push(cur);
+            verify_batch.extend_from_slice(&draft_tokens);
+
+            let batch_logits = self.forward_tokens_local(seq_id, kv_pos, &verify_batch)?;
+            let logits_rows: Vec<&[f32]> = (0..=m)
+                .map(|i| &batch_logits[i * vocab..(i + 1) * vocab])
+                .collect();
+
+            step_idx = step_idx.wrapping_add(1);
+            let step_seed = sampler_cfg
+                .seed
+                .wrapping_add(step_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let outcome = verify_speculative_chunk(
+                &logits_rows,
+                &draft_tokens,
+                &draft_dists,
+                &mut state,
+                sampler_cfg,
+                step_seed,
+                &mut scratch,
+            );
+
+            self.mtp_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_outcome(m, outcome.accepted_len, Some(&self.telemetry.spec_decode));
+
+            let committed_keep = 1 + outcome.accepted_len;
+            let last_logit_row_idx = outcome.accepted_len.min(m);
+            last_logits = logits_rows[last_logit_row_idx].to_vec();
+
+            if outcome.rolled_back || outcome.accepted_len < m {
+                if has_recurrent_state {
+                    // Restore exact CoW SSM + PLE + KV snapshot at `kv_pos`, then replay ONLY
+                    // the accepted prefix `[cur, d_0, .., d_{accepted_len-1}]` so recurrent states
+                    // remain bit-identical to sequential m=1 decode!
+                    self.rollback_sequence(seq_id, kv_pos, Some(ckpt_slot))?;
+                    let _ = self.forward_tokens_last_logits_local(
+                        seq_id,
+                        kv_pos,
+                        &verify_batch[..committed_keep],
+                    )?;
+                } else {
+                    self.rollback_sequence(seq_id, kv_pos + committed_keep, None)?;
+                }
+            }
+            kv_pos += committed_keep;
+
+            let mut stop_now = outcome.eog_hit;
+            for tok in outcome.committed_delta {
+                if generated.len() >= max_new_tokens {
+                    break;
+                }
+                generated.push(tok);
+                full_history.push(tok);
+                if tok == self.eos_token_id {
+                    stop_now = true;
+                    break;
+                }
+            }
+            if stop_now {
+                break;
+            }
+        }
+
+        let dec_us = t_dec.elapsed().as_micros() as u64;
+        self.telemetry
+            .record_decode(generated.len() as u64, dec_us);
         Ok((
             generated,
             last_logits,
@@ -12948,5 +16259,272 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn entropy_weighted_layer_quotas_respect_cap_and_favor_middle_layers() {
+        let mut strides = Vec::new();
+        for l in 0..40usize {
+            strides.push((l, 1_440_000usize));
+        }
+        let total_budget = (40 * 110 * 1_440_000usize) as u64;
+        let quotas = compute_entropy_weighted_layer_quotas(&strides, total_budget, 256);
+        assert_eq!(quotas.len(), 40);
+        let used_bytes: u64 = quotas.iter().map(|&(_, st, q)| (st * q) as u64).sum();
+        assert!(
+            used_bytes <= total_budget,
+            "quotas exceeded VRAM budget: {used_bytes} > {total_budget}"
+        );
+        let q_map: HashMap<usize, usize> = quotas.into_iter().map(|(l, _, q)| (l, q)).collect();
+        assert!(q_map[&20] > q_map[&0], "middle layer should receive more slots than layer 0");
+        assert!(q_map[&20] > q_map[&39], "middle layer should receive more slots than layer 39");
+        for &q in q_map.values() {
+            assert!((1..=256).contains(&q));
+        }
+    }
+
+    #[test]
+    fn mtp_speculative_generate_matches_exact_greedy_zero_divergence() {
+        let hp = tiny_qwen4_hyper();
+        let budget = HardwareBudgetSpec::default();
+        // Repeated pattern ensures zero-VRAM N-gram drafter fires during speculative verification.
+        let prompt = [5u32, 11, 23, 37, 5, 11, 23, 37, 5, 11];
+
+        let plan_ref = compile_execution_plan(hp.clone(), &budget, &[]);
+        let eng_ref = OfloEngine::with_backend(
+            plan_ref.clone(),
+            Arc::new(ReferenceCpuBackend::from_plan(&plan_ref)),
+            Vec::new(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+        let (ref_toks, ref_logits, _, _) = eng_ref
+            .generate_tokens_sync(1, &prompt, 16, &SamplerConfig::greedy())
+            .expect("baseline greedy");
+
+        let plan_spec = compile_execution_plan(hp, &budget, &[]);
+        let eng_spec = OfloEngine::with_backend(
+            plan_spec.clone(),
+            Arc::new(ReferenceCpuBackend::from_plan(&plan_spec)),
+            Vec::new(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+        let (spec_toks, spec_logits, _, _) = eng_spec
+            .generate_tokens_mtp_sync(1, &prompt, 16, &SamplerConfig::greedy(), 3)
+            .expect("speculative greedy");
+
+        assert_eq!(
+            spec_toks, ref_toks,
+            "MTP/speculative decode diverged from exact greedy baseline"
+        );
+        let (l_inf, cos) = compare_logits_parity(&ref_logits, &spec_logits);
+        assert!(
+            l_inf <= 1e-4 && cos >= 0.99999,
+            "MTP/speculative final logits drifted: l_inf={l_inf} cos={cos}"
+        );
+    }
+
+    #[test]
+    fn live_rtx5080_gpu_ple_kernels_match_host_reference_bit_closely() {
+        let hw = HardwareBudgetSpec::detect_local();
+        if !hw.has_cuda {
+            return;
+        }
+        let ctx = CudaContext::new(0).expect("CudaContext::new(0)");
+        let Some(ple_k) = Qwen4PleGpuKernels::load_default(Arc::clone(&ctx)) else {
+            if std::env::var("OFLO_REQUIRE_CUDA_KERNELS").as_deref() == Ok("1") {
+                panic!("OFLO_REQUIRE_CUDA_KERNELS=1 but ple_engram_inject.fatbin GPU PLE kernels failed to load");
+            }
+            return;
+        };
+        let stream = CudaStream::new(Arc::clone(&ctx)).expect("CudaStream");
+
+        let hc_cnt = 4usize;
+        let d_emb = 64usize;
+        let stream_w = hc_cnt * d_emb;
+        let k_sz = 4usize;
+        let dilation = 3usize;
+        let ring_cap = (k_sz - 1) * dilation + 1;
+        let blks_per_tok = d_emb / 32;
+
+        // Synthesize raw IQ4_NL blocks for T=8 prefill + T=1 decode (total 9 positions)
+        let total_pos = 9usize;
+        let mut raw_all = vec![0u8; total_pos * blks_per_tok * 18];
+        for t in 0..total_pos {
+            for b in 0..blks_per_tok {
+                let off = (t * blks_per_tok + b) * 18;
+                let d_f16 = oflo_cpu::f32_to_f16(0.015 * ((t + b + 1) as f32));
+                raw_all[off..off + 2].copy_from_slice(&d_f16.to_le_bytes());
+                for j in 0..16 {
+                    raw_all[off + 2 + j] = ((t * 31 + b * 17 + j * 13) & 0xff) as u8;
+                }
+            }
+        }
+
+        // Verify `oflo_ple_gather_iq4nl_vec_f32` vs CPU `dequant_iq4nl_row`
+        let raw_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), raw_all.len()).expect("raw_dev");
+        let ple_e_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), total_pos * d_emb * 4).expect("ple_e_dev");
+        raw_dev.copy_from_host_sync(&raw_all).expect("h2d raw");
+        unsafe {
+            ple_k
+                .launch_gather_iq4nl_vec(
+                    stream.raw(),
+                    raw_dev.dev_ptr(),
+                    ple_e_dev.dev_ptr(),
+                    total_pos as u32,
+                    blks_per_tok as u32,
+                )
+                .expect("launch_gather_iq4nl_vec");
+        }
+        stream.synchronize().expect("sync gather");
+        let mut ple_e_gpu = vec![0.0_f32; total_pos * d_emb];
+        ple_e_dev
+            .copy_to_host_sync(unsafe {
+                std::slice::from_raw_parts_mut(ple_e_gpu.as_mut_ptr() as *mut u8, ple_e_gpu.len() * 4)
+            })
+            .expect("d2h ple_e");
+        let mut ple_e_cpu = vec![0.0_f32; total_pos * d_emb];
+        for t in 0..total_pos {
+            dequant_iq4nl_row(
+                &raw_all[t * blks_per_tok * 18..(t + 1) * blks_per_tok * 18],
+                &mut ple_e_cpu[t * d_emb..(t + 1) * d_emb],
+            );
+        }
+        let (li_g, cos_g) = compare_logits_parity(&ple_e_gpu, &ple_e_cpu);
+        assert!(li_g <= 1e-5 && cos_g >= 0.999999, "GPU PLE IQ4_NL gather drift: l_inf={li_g} cos={cos_g}");
+
+        // Verify cross-gate (with in-place `norm_conv_out == key_raw` aliasing!) + dilated conv + ring commit across [0..8] + [8..9]
+        let eps = 1e-6_f32;
+        let hidden_orig: Vec<f32> = (0..total_pos * stream_w).map(|i| ((i as f32) * 0.03).sin() * 0.7).collect();
+        let key_orig: Vec<f32> = (0..total_pos * stream_w).map(|i| ((i as f32) * 0.05).cos() * 0.5).collect();
+        let val_orig: Vec<f32> = (0..total_pos * d_emb).map(|i| ((i as f32) * 0.07).sin() * 0.4).collect();
+        let nq: Vec<f32> = (0..stream_w).map(|i| 0.8 + 0.002 * (i as f32)).collect();
+        let nk: Vec<f32> = (0..stream_w).map(|i| 1.1 - 0.001 * (i as f32)).collect();
+        let nc: Vec<f32> = (0..stream_w).map(|i| 0.9 + 0.0015 * (i as f32)).collect();
+        let conv_w: Vec<f32> = (0..stream_w * k_sz).map(|i| ((i as f32) * 0.11).sin() * 0.3).collect();
+
+        // CPU reference over all 9 positions
+        let mut hidden_cpu = hidden_orig.clone();
+        let mut norm_conv_hist: Vec<Vec<f32>> = Vec::with_capacity(total_pos);
+        for t in 0..total_pos {
+            let mut gated = vec![0.0_f32; stream_w];
+            let mut norm_c = vec![0.0_f32; stream_w];
+            qwen4exp::ple_signed_sqrt_cross_gate_f32(
+                &hidden_cpu[t * stream_w..(t + 1) * stream_w],
+                &key_orig[t * stream_w..(t + 1) * stream_w],
+                &val_orig[t * d_emb..(t + 1) * d_emb],
+                &nq,
+                &nk,
+                &nc,
+                hc_cnt,
+                d_emb,
+                eps,
+                &mut gated,
+                &mut norm_c,
+            );
+            norm_conv_hist.push(norm_c);
+            let h_dst = &mut hidden_cpu[t * stream_w..(t + 1) * stream_w];
+            for c in 0..stream_w {
+                let mut acc = 0.0_f32;
+                for k in 0..k_sz {
+                    let lag = (k_sz - 1 - k) * dilation;
+                    if let Some(src_p) = t.checked_sub(lag) {
+                        acc += norm_conv_hist[src_p][c] * conv_w[c * k_sz + k];
+                    }
+                }
+                h_dst[c] += gated[c] + silu_f32(acc);
+            }
+        }
+
+        // GPU execution: chunk 1 = [0..8] prefill, chunk 2 = [8..9] decode
+        let to_bytes = |s: &[f32]| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
+        let h_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8 * stream_w * 4).expect("h_dev");
+        let key_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8 * stream_w * 4).expect("key_dev");
+        let val_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8 * d_emb * 4).expect("val_dev");
+        let gated_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8 * stream_w * 4).expect("gated_dev");
+        let ring_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), ring_cap * stream_w * 4).expect("ring_dev");
+        ring_dev
+            .copy_from_host_sync(&vec![0u8; ring_cap * stream_w * 4])
+            .expect("zero ring");
+        let nq_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), stream_w * 4).expect("nq");
+        let nk_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), stream_w * 4).expect("nk");
+        let nc_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), stream_w * 4).expect("nc");
+        let cw_dev = CudaDeviceBuffer::alloc(Arc::clone(&ctx), stream_w * k_sz * 4).expect("cw");
+        nq_dev.copy_from_host_sync(to_bytes(&nq)).unwrap();
+        nk_dev.copy_from_host_sync(to_bytes(&nk)).unwrap();
+        nc_dev.copy_from_host_sync(to_bytes(&nc)).unwrap();
+        cw_dev.copy_from_host_sync(to_bytes(&conv_w)).unwrap();
+
+        let mut ring_base = 0usize;
+        let mut ring_end = 0usize;
+        let mut hidden_gpu_all = Vec::with_capacity(total_pos * stream_w);
+        for (start_p, len) in [(0usize, 8usize), (8usize, 1usize)] {
+            h_dev.copy_from_host_sync(to_bytes(&hidden_orig[start_p * stream_w..(start_p + len) * stream_w])).unwrap();
+            key_dev.copy_from_host_sync(to_bytes(&key_orig[start_p * stream_w..(start_p + len) * stream_w])).unwrap();
+            val_dev.copy_from_host_sync(to_bytes(&val_orig[start_p * d_emb..(start_p + len) * d_emb])).unwrap();
+            unsafe {
+                // In-place `norm_conv_out == key_dev` matching production workspace aliasing!
+                ple_k.launch_cross_gate(
+                    stream.raw(),
+                    h_dev.dev_ptr(),
+                    key_dev.dev_ptr(),
+                    val_dev.dev_ptr(),
+                    nq_dev.dev_ptr(),
+                    nk_dev.dev_ptr(),
+                    nc_dev.dev_ptr(),
+                    gated_dev.dev_ptr(),
+                    key_dev.dev_ptr(),
+                    len as u32,
+                    hc_cnt as u32,
+                    d_emb as u32,
+                    eps,
+                ).expect("cross_gate");
+                ple_k.launch_dilated_conv_inject(
+                    stream.raw(),
+                    h_dev.dev_ptr(),
+                    gated_dev.dev_ptr(),
+                    key_dev.dev_ptr(),
+                    ring_dev.dev_ptr(),
+                    cw_dev.dev_ptr(),
+                    len as u32,
+                    stream_w as u32,
+                    start_p as u32,
+                    k_sz as u32,
+                    dilation as u32,
+                    ring_cap as u32,
+                    ring_base as u32,
+                    ring_end as u32,
+                ).expect("dilated_conv_inject");
+                let n_commit = len.min(ring_cap);
+                let tok_start = len - n_commit;
+                ple_k.launch_ring_commit(
+                    stream.raw(),
+                    key_dev.dev_ptr(),
+                    ring_dev.dev_ptr(),
+                    stream_w as u32,
+                    start_p as u32,
+                    tok_start as u32,
+                    n_commit as u32,
+                    ring_cap as u32,
+                ).expect("ring_commit");
+            }
+            stream.synchronize().expect("sync ple chunk");
+            ring_end = start_p + len;
+            ring_base = ring_end.saturating_sub(ring_cap);
+            let mut chunk_out = vec![0.0_f32; len * stream_w];
+            h_dev.copy_to_host_sync(unsafe {
+                std::slice::from_raw_parts_mut(chunk_out.as_mut_ptr() as *mut u8, chunk_out.len() * 4)
+            }).unwrap();
+            hidden_gpu_all.extend_from_slice(&chunk_out);
+        }
+
+        let (li_p, cos_p) = compare_logits_parity(&hidden_gpu_all, &hidden_cpu);
+        assert!(
+            li_p <= 1e-4 && cos_p >= 0.999999,
+            "GPU Qwen4 PLE pipeline vs CPU reference drift: l_inf={li_p} cos={cos_p}"
+        );
     }
 }

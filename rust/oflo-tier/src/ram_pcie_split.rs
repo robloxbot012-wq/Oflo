@@ -1,15 +1,189 @@
-//! Online `c*` Dual-Channel DDR5 AVX-512 vs PCIe Gen5 DMA Split Controller.
+//! Closed-Loop Online `c*` Dual-Channel DDR5 AVX-512 vs PCIe Gen 5 DMA Split Controller.
 //!
-//! Calibrated from hardware bandwidth envelope (`c* = BW_RAM / (BW_RAM + BW_PCIE) ≈ 0.54`
-//! on Ryzen 7 9800X3D + RTX 5080 PCIe Gen 5) and adapted online via exponential moving
-//! average so `t_cpu_ms ≈ t_pcie_gpu_ms`, saturating DDR5 and PCIe simultaneously without
-//! either side idling.
+//! Dynamically balances cold-expert MoE execution and dense split rows between host Zen 5 AVX-512
+//! DDR5 GEMV (`B_ram_gemv`) and RTX 5080 PCIe Gen 5 H2D DMA + GPU compute (`B_pcie_eff`):
+//!
+//! ```text
+//!     c*_bw = B_ram_gemv / (B_ram_gemv + B_pcie_eff)
+//!     c*    = clamp(c*_bw + wait_trim, min_cpu_fraction, max_cpu_fraction)
+//! ```
+//!
+//! Calibrated initially from real hardware envelopes (`Ryzen 7 9800X3D ~53 GB/s` DDR5 AVX-512 vs
+//! `RTX 5080 PCIe Gen 5 ~45 GB/s` effective H2D -> `c* = 0.54`) and continuously adapted from real
+//! per-step microsecond execution and barrier-wait telemetry (`gpu_wait_us` vs `cpu_wait_us`) with:
+//! - Winsorized outlier clamping (immune to single-step Windows 11 WDDM/DPC preemption spikes
+//!   while still converging rapidly on genuine thermal/bandwidth regime shifts),
+//! - Wait-imbalance deadband + anti-windup bounded trim (eliminates micro-oscillation and
+//!   captures GPU hot-expert overlap headroom),
+//! - Slew-rate bounded EWMA smoothing so neither Ryzen 7 9800X3D nor RTX 5080 PCIe DMA ever
+//!   stalls the critical path,
+//! - Exact discrete makespan minimizer (`partition_cold_makespan`) for small cold-expert counts
+//!   (`N_cold = 1..8`) accounting for Zen 5 `0.25 us` wake vs PCIe WDDM DMA launch latency.
 
 use oflo_tensor::OFLO_TILE128_ROWS;
 use serde::{Deserialize, Serialize};
 
-/// Online adaptive split controller balancing host DDR5 Zen 5 AVX-512 compute against
-/// PCIe Gen 5 H2D DMA + GPU compute.
+/// Hardware-calibrated initial Zen 5 dual-channel DDR5 AVX-512 GEMV bandwidth (`GB/s`).
+pub const DEFAULT_ZEN5_RAM_GEMV_GBPS: f32 = 53.0;
+/// Hardware-calibrated initial RTX 5080 PCIe Gen 5 effective H2D+compute bandwidth (`GB/s`).
+pub const DEFAULT_RTX5080_PCIE_EFF_GBPS: f32 = 45.0;
+/// Measured Zen 5 `SpinPool` physical-core wakeup overhead (microseconds).
+pub const DEFAULT_CPU_WAKE_US: f32 = 0.25;
+/// Typical Windows WDDM PCIe Gen 5 H2D DMA + kernel launch latency floor (microseconds).
+pub const DEFAULT_PCIE_LAUNCH_US: f32 = 6.0;
+
+const MIN_BW_GBPS: f32 = 1.0;
+const MAX_BW_GBPS: f32 = 2_000.0;
+const MAX_WAIT_TRIM: f32 = 0.30;
+const OUTLIER_WARMUP_STEPS: u64 = 4;
+
+fn default_b_ram_gbps() -> f32 {
+    DEFAULT_ZEN5_RAM_GEMV_GBPS
+}
+fn default_b_pcie_gbps() -> f32 {
+    DEFAULT_RTX5080_PCIE_EFF_GBPS
+}
+fn default_deadband_us() -> f32 {
+    2.0
+}
+fn default_max_slew_per_step() -> f32 {
+    0.06
+}
+fn default_outlier_clamp_ratio() -> f32 {
+    4.0
+}
+fn default_cpu_wake_us() -> f32 {
+    DEFAULT_CPU_WAKE_US
+}
+fn default_pcie_launch_us() -> f32 {
+    DEFAULT_PCIE_LAUNCH_US
+}
+
+/// Configuration for [`OnlineSplitController`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SplitControllerConfig {
+    pub initial_c_star: f32,
+    pub min_cpu_fraction: f32,
+    pub max_cpu_fraction: f32,
+    pub ema_alpha: f32,
+    pub wait_gain: f32,
+    pub deadband_us: f32,
+    pub max_slew_per_step: f32,
+    pub outlier_clamp_ratio: f32,
+    pub initial_b_ram_gbps: f32,
+    pub initial_b_pcie_gbps: f32,
+    pub cpu_wake_us: f32,
+    pub pcie_launch_us: f32,
+}
+
+impl Default for SplitControllerConfig {
+    fn default() -> Self {
+        Self::rtx5080_zen5()
+    }
+}
+
+impl SplitControllerConfig {
+    /// Hardware-calibrated profile for AMD Ryzen 7 9800X3D (`~53 GB/s` DDR5 AVX-512) +
+    /// NVIDIA RTX 5080 (`~45 GB/s` effective PCIe Gen 5 H2D) -> `c* = 0.54`.
+    pub const fn rtx5080_zen5() -> Self {
+        Self {
+            initial_c_star: 0.54,
+            min_cpu_fraction: 0.0,
+            max_cpu_fraction: 0.85,
+            ema_alpha: 0.20,
+            wait_gain: 0.15,
+            deadband_us: 2.0,
+            max_slew_per_step: 0.06,
+            outlier_clamp_ratio: 4.0,
+            initial_b_ram_gbps: DEFAULT_ZEN5_RAM_GEMV_GBPS,
+            initial_b_pcie_gbps: DEFAULT_RTX5080_PCIE_EFF_GBPS,
+            cpu_wake_us: DEFAULT_CPU_WAKE_US,
+            pcie_launch_us: DEFAULT_PCIE_LAUNCH_US,
+        }
+    }
+}
+
+/// Per-step real microsecond execution and barrier-wait telemetry fed into [`OnlineSplitController`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepSplitTelemetry {
+    /// Wall-clock microseconds spent executing cold experts on host CPU (`HybridMoeExecutor`).
+    pub cpu_exec_us: f32,
+    /// Wall-clock microseconds spent on PCIe H2D DMA + GPU compute for PCIe-routed cold experts.
+    pub pcie_gpu_exec_us: f32,
+    /// Microseconds the GPU stalled at the canonical merge barrier waiting for CPU cold experts.
+    pub gpu_wait_us: f32,
+    /// Microseconds the CPU sat idle waiting for PCIe H2D / GPU compute to finish.
+    pub cpu_wait_us: f32,
+    /// Exact cold-expert weight bytes processed by host CPU this step (`0` if unavailable).
+    pub cpu_bytes: u64,
+    /// Exact cold-expert weight bytes transferred over PCIe H2D this step (`0` if unavailable).
+    pub pcie_bytes: u64,
+    /// Number of cold experts executed by CPU this step (`0` if unavailable).
+    pub cpu_experts: u32,
+    /// Number of cold experts transferred over PCIe H2D this step (`0` if unavailable).
+    pub pcie_experts: u32,
+    /// Optional GPU hot-expert + shared-expert compute duration overlapped with CPU (microseconds).
+    pub gpu_hot_us: f32,
+}
+
+impl StepSplitTelemetry {
+    /// Constructs a pure byte + timing telemetry sample, deriving barrier waits automatically
+    /// from `(cpu_exec_us, gpu_hot_us.max(pcie_gpu_exec_us))`.
+    #[inline]
+    pub fn from_bytes_and_us(
+        cpu_bytes: u64,
+        cpu_exec_us: f32,
+        pcie_bytes: u64,
+        pcie_gpu_exec_us: f32,
+        gpu_hot_us: f32,
+    ) -> Self {
+        let gpu_side = pcie_gpu_exec_us.max(gpu_hot_us).max(0.0);
+        let cpu_side = cpu_exec_us.max(0.0);
+        Self {
+            cpu_exec_us: cpu_side,
+            pcie_gpu_exec_us: pcie_gpu_exec_us.max(0.0),
+            gpu_wait_us: (cpu_side - gpu_side).max(0.0),
+            cpu_wait_us: (gpu_side - cpu_side).max(0.0),
+            cpu_bytes,
+            pcie_bytes,
+            cpu_experts: 0,
+            pcie_experts: 0,
+            gpu_hot_us: gpu_hot_us.max(0.0),
+        }
+    }
+}
+
+/// Live telemetry snapshot of the closed-loop `c*` controller state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitTelemetrySnapshot {
+    pub c_star: f32,
+    pub c_star_bandwidth: f32,
+    pub wait_trim: f32,
+    pub b_ram_gemv_gbps: f32,
+    pub b_pcie_eff_gbps: f32,
+    pub ema_cpu_us: f32,
+    pub ema_pcie_gpu_us: f32,
+    pub ema_gpu_wait_us: f32,
+    pub ema_cpu_wait_us: f32,
+    /// Fraction of step critical-path time spent in cross-device wait (`0.0` = perfect overlap).
+    pub critical_path_stall_ratio: f32,
+    pub outliers_clamped: u64,
+    pub observations: u64,
+}
+
+/// Discrete makespan-optimal cold-expert split decision returned by
+/// [`OnlineSplitController::partition_cold_makespan`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColdPartitionDecision {
+    pub cpu_count: usize,
+    pub pcie_dma_count: usize,
+    pub est_cpu_us: f32,
+    pub est_gpu_side_us: f32,
+    pub est_makespan_us: f32,
+}
+
+/// Closed-loop online adaptive split controller balancing host DDR5 Zen 5 AVX-512 compute
+/// (`B_ram_gemv`) against RTX 5080 PCIe Gen 5 H2D DMA + GPU compute (`B_pcie_eff`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineSplitController {
     c_star: f32,
@@ -20,13 +194,76 @@ pub struct OnlineSplitController {
     ema_cpu_ms: f32,
     ema_pcie_gpu_ms: f32,
     observations: u64,
+    #[serde(default = "default_b_ram_gbps")]
+    b_ram_gemv_gbps: f32,
+    #[serde(default = "default_b_pcie_gbps")]
+    b_pcie_eff_gbps: f32,
+    #[serde(default)]
+    ema_gpu_wait_us: f32,
+    #[serde(default)]
+    ema_cpu_wait_us: f32,
+    #[serde(default)]
+    wait_trim: f32,
+    #[serde(default = "default_deadband_us")]
+    deadband_us: f32,
+    #[serde(default = "default_max_slew_per_step")]
+    max_slew_per_step: f32,
+    #[serde(default = "default_outlier_clamp_ratio")]
+    outlier_clamp_ratio: f32,
+    #[serde(default = "default_cpu_wake_us")]
+    cpu_wake_us: f32,
+    #[serde(default = "default_pcie_launch_us")]
+    pcie_launch_us: f32,
+    #[serde(default)]
+    ram_bw_obs: u64,
+    #[serde(default)]
+    pcie_bw_obs: u64,
+    #[serde(default)]
+    wait_obs: u64,
+    #[serde(default)]
+    outliers_clamped: u64,
 }
 
 impl OnlineSplitController {
     /// Hardware-calibrated initial default for AMD Ryzen 7 9800X3D (`~53 GB/s` DDR5) +
     /// NVIDIA RTX 5080 PCIe Gen 5 (`~45 GB/s` effective H2D) -> `c* = 0.54`.
     pub fn new_rtx5080_zen5() -> Self {
-        Self::new(0.54, 0.0, 0.85, 0.20, 0.15)
+        Self::from_config(SplitControllerConfig::rtx5080_zen5())
+    }
+
+    pub fn from_config(cfg: SplitControllerConfig) -> Self {
+        let min_f = sanitize_finite(cfg.min_cpu_fraction, 0.0).clamp(0.0, 1.0);
+        let max_f = sanitize_finite(cfg.max_cpu_fraction, 0.85).clamp(min_f, 1.0);
+        let c_init = sanitize_finite(cfg.initial_c_star, 0.54).clamp(min_f, max_f);
+        let b_ram = sanitize_finite(cfg.initial_b_ram_gbps, DEFAULT_ZEN5_RAM_GEMV_GBPS)
+            .clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let b_pcie = sanitize_finite(cfg.initial_b_pcie_gbps, DEFAULT_RTX5080_PCIE_EFF_GBPS)
+            .clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+
+        Self {
+            c_star: c_init,
+            min_cpu_fraction: min_f,
+            max_cpu_fraction: max_f,
+            ema_alpha: sanitize_finite(cfg.ema_alpha, 0.20).clamp(0.01, 1.0),
+            gain: sanitize_finite(cfg.wait_gain, 0.15).clamp(0.01, 0.50),
+            ema_cpu_ms: 0.0,
+            ema_pcie_gpu_ms: 0.0,
+            observations: 0,
+            b_ram_gemv_gbps: b_ram,
+            b_pcie_eff_gbps: b_pcie,
+            ema_gpu_wait_us: 0.0,
+            ema_cpu_wait_us: 0.0,
+            wait_trim: 0.0,
+            deadband_us: sanitize_finite(cfg.deadband_us, 2.0).max(0.0),
+            max_slew_per_step: sanitize_finite(cfg.max_slew_per_step, 0.06).clamp(0.005, 0.50),
+            outlier_clamp_ratio: sanitize_finite(cfg.outlier_clamp_ratio, 4.0).clamp(1.5, 50.0),
+            cpu_wake_us: sanitize_finite(cfg.cpu_wake_us, DEFAULT_CPU_WAKE_US).max(0.0),
+            pcie_launch_us: sanitize_finite(cfg.pcie_launch_us, DEFAULT_PCIE_LAUNCH_US).max(0.0),
+            ram_bw_obs: 0,
+            pcie_bw_obs: 0,
+            wait_obs: 0,
+            outliers_clamped: 0,
+        }
     }
 
     pub fn new(
@@ -36,23 +273,45 @@ impl OnlineSplitController {
         ema_alpha: f32,
         gain: f32,
     ) -> Self {
-        let min_f = min_cpu_fraction.clamp(0.0, 1.0);
-        let max_f = max_cpu_fraction.clamp(min_f, 1.0);
-        Self {
-            c_star: initial_c_star.clamp(min_f, max_f),
+        let min_f = sanitize_finite(min_cpu_fraction, 0.0).clamp(0.0, 1.0);
+        let max_f = sanitize_finite(max_cpu_fraction, 0.85).clamp(min_f, 1.0);
+        let c_init = sanitize_finite(initial_c_star, 0.54).clamp(min_f, max_f);
+        // Scale hardware priors consistently with the requested initial c*
+        let total_bw = DEFAULT_ZEN5_RAM_GEMV_GBPS + DEFAULT_RTX5080_PCIE_EFF_GBPS;
+        let b_ram = (total_bw * c_init).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let b_pcie = (total_bw * (1.0 - c_init)).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        Self::from_config(SplitControllerConfig {
+            initial_c_star: c_init,
             min_cpu_fraction: min_f,
             max_cpu_fraction: max_f,
-            ema_alpha: ema_alpha.clamp(0.01, 1.0),
-            gain: gain.clamp(0.01, 0.5),
-            ema_cpu_ms: 0.0,
-            ema_pcie_gpu_ms: 0.0,
-            observations: 0,
-        }
+            ema_alpha,
+            wait_gain: gain,
+            initial_b_ram_gbps: b_ram,
+            initial_b_pcie_gbps: b_pcie,
+            ..SplitControllerConfig::rtx5080_zen5()
+        })
     }
 
     #[inline]
     pub fn c_star(&self) -> f32 {
         self.c_star
+    }
+
+    /// Physical bandwidth ratio `B_ram_gemv / (B_ram_gemv + B_pcie_eff)` prior to wait-trim.
+    #[inline]
+    pub fn c_star_bandwidth(&self) -> f32 {
+        let denom = (self.b_ram_gemv_gbps + self.b_pcie_eff_gbps).max(1e-6);
+        (self.b_ram_gemv_gbps / denom).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn b_ram_gemv_gbps(&self) -> f32 {
+        self.b_ram_gemv_gbps
+    }
+
+    #[inline]
+    pub fn b_pcie_eff_gbps(&self) -> f32 {
+        self.b_pcie_eff_gbps
     }
 
     #[inline]
@@ -66,30 +325,321 @@ impl OnlineSplitController {
     }
 
     #[inline]
+    pub fn ema_gpu_wait_us(&self) -> f32 {
+        self.ema_gpu_wait_us
+    }
+
+    #[inline]
+    pub fn ema_cpu_wait_us(&self) -> f32 {
+        self.ema_cpu_wait_us
+    }
+
+    #[inline]
     pub fn observations(&self) -> u64 {
         self.observations
     }
 
+    /// Returns a full diagnostic telemetry snapshot of the online `c*` controller.
+    pub fn snapshot(&self) -> SplitTelemetrySnapshot {
+        let ema_cpu_us = self.ema_cpu_ms * 1_000.0;
+        let ema_pcie_gpu_us = self.ema_pcie_gpu_ms * 1_000.0;
+        let crit_us = ema_cpu_us.max(ema_pcie_gpu_us).max(1e-3);
+        let stall_us = self.ema_gpu_wait_us.max(self.ema_cpu_wait_us);
+        let critical_path_stall_ratio = if self.wait_obs == 0 {
+            0.0
+        } else {
+            (stall_us / crit_us).clamp(0.0, 1.0)
+        };
+        SplitTelemetrySnapshot {
+            c_star: self.c_star,
+            c_star_bandwidth: self.c_star_bandwidth(),
+            wait_trim: self.wait_trim,
+            b_ram_gemv_gbps: self.b_ram_gemv_gbps,
+            b_pcie_eff_gbps: self.b_pcie_eff_gbps,
+            ema_cpu_us,
+            ema_pcie_gpu_us,
+            ema_gpu_wait_us: self.ema_gpu_wait_us,
+            ema_cpu_wait_us: self.ema_cpu_wait_us,
+            critical_path_stall_ratio,
+            outliers_clamped: self.outliers_clamped,
+            observations: self.observations,
+        }
+    }
+
+    /// Resets dynamic EWMA telemetry while retaining calibrated bandwidth priors and bounds.
+    pub fn reset_telemetry(&mut self) {
+        self.ema_cpu_ms = 0.0;
+        self.ema_pcie_gpu_ms = 0.0;
+        self.ema_gpu_wait_us = 0.0;
+        self.ema_cpu_wait_us = 0.0;
+        self.wait_trim = 0.0;
+        self.observations = 0;
+        self.ram_bw_obs = 0;
+        self.pcie_bw_obs = 0;
+        self.wait_obs = 0;
+        self.outliers_clamped = 0;
+        self.c_star = self
+            .c_star_bandwidth()
+            .clamp(self.min_cpu_fraction, self.max_cpu_fraction);
+    }
+
+    /// Winsorizes a positive timing measurement against its running EWMA after warmup to reject
+    /// single-step Windows 11 WDDM/DPC preemption spikes while still tracking permanent shifts.
+    #[inline]
+    fn winsorize_duration(&mut self, raw: f32, ema: f32, floor: f32) -> f32 {
+        let v = raw.max(floor);
+        if self.observations >= OUTLIER_WARMUP_STEPS && ema > floor * 2.0 {
+            let cap = ema * self.outlier_clamp_ratio;
+            if v > cap {
+                self.outliers_clamped = self.outliers_clamped.saturating_add(1);
+                return cap;
+            }
+        }
+        v
+    }
+
     /// Updates online `c*` from observed CPU and PCIe+GPU step durations (milliseconds).
-    /// - If `t_cpu > t_pcie_gpu`, CPU is the bottleneck -> decrease `c*`.
-    /// - If `t_pcie_gpu > t_cpu`, PCIe+GPU is the bottleneck -> increase `c*`.
+    ///
+    /// Uses the exact algebraic bandwidth ratio implied by `(c*, t_cpu, t_pcie_gpu)`:
+    /// `c*_implied = (c* * t_pcie) / (c* * t_pcie + (1 - c*) * t_cpu) == B_ram / (B_ram + B_pcie)`
+    /// smoothed with EWMA and slew-rate bounds so it converges rapidly to exact equilibrium
+    /// with zero oscillation.
     pub fn observe_step(&mut self, t_cpu_ms: f32, t_pcie_gpu_ms: f32) -> f32 {
-        let t_cpu = t_cpu_ms.max(1e-6);
-        let t_gpu = t_pcie_gpu_ms.max(1e-6);
+        if !t_cpu_ms.is_finite() || !t_pcie_gpu_ms.is_finite() {
+            return self.c_star;
+        }
+        let t_cpu = self.winsorize_duration(t_cpu_ms, self.ema_cpu_ms, 1e-6);
+        let t_gpu = self.winsorize_duration(t_pcie_gpu_ms, self.ema_pcie_gpu_ms, 1e-6);
+        let a = self.ema_alpha;
+
         if self.observations == 0 {
             self.ema_cpu_ms = t_cpu;
             self.ema_pcie_gpu_ms = t_gpu;
         } else {
-            let a = self.ema_alpha;
             self.ema_cpu_ms = a * t_cpu + (1.0 - a) * self.ema_cpu_ms;
             self.ema_pcie_gpu_ms = a * t_gpu + (1.0 - a) * self.ema_pcie_gpu_ms;
         }
-        self.observations += 1;
+        self.observations = self.observations.saturating_add(1);
 
-        let denom = (self.ema_cpu_ms + self.ema_pcie_gpu_ms).max(1e-6);
-        let imbalance = (self.ema_pcie_gpu_ms - self.ema_cpu_ms) / denom;
-        self.c_star = (self.c_star + self.gain * imbalance)
-            .clamp(self.min_cpu_fraction, self.max_cpu_fraction);
+        // Update synthetic wait EWMAs from duration skew
+        let cpu_us = t_cpu * 1_000.0;
+        let gpu_us = t_gpu * 1_000.0;
+        let gpu_wait = (cpu_us - gpu_us).max(0.0);
+        let cpu_wait = (gpu_us - cpu_us).max(0.0);
+        if self.wait_obs == 0 {
+            self.ema_gpu_wait_us = gpu_wait;
+            self.ema_cpu_wait_us = cpu_wait;
+        } else {
+            self.ema_gpu_wait_us = a * gpu_wait + (1.0 - a) * self.ema_gpu_wait_us;
+            self.ema_cpu_wait_us = a * cpu_wait + (1.0 - a) * self.ema_cpu_wait_us;
+        }
+        self.wait_obs = self.wait_obs.saturating_add(1);
+
+        let c = self.c_star;
+        let next_c = if c > 0.005 && c < 0.995 {
+            // Exact implied bandwidth split: B_ram / (B_ram + B_pcie)
+            let num = c * t_gpu;
+            let den = (num + (1.0 - c) * t_cpu).max(1e-12);
+            let implied = (num / den).clamp(self.min_cpu_fraction, self.max_cpu_fraction);
+            let blend = a.max(self.gain);
+            let delta = (blend * (implied - c)).clamp(-self.max_slew_per_step, self.max_slew_per_step);
+            // Keep internal bandwidth ratio coherent with implied throughput
+            let total_bw = (self.b_ram_gemv_gbps + self.b_pcie_eff_gbps).max(2.0);
+            let target_ram = (total_bw * implied).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            let target_pcie = (total_bw - target_ram).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            self.b_ram_gemv_gbps = a * target_ram + (1.0 - a) * self.b_ram_gemv_gbps;
+            self.b_pcie_eff_gbps = a * target_pcie + (1.0 - a) * self.b_pcie_eff_gbps;
+            c + delta
+        } else {
+            let denom = (self.ema_cpu_ms + self.ema_pcie_gpu_ms).max(1e-6);
+            let imbalance = (self.ema_pcie_gpu_ms - self.ema_cpu_ms) / denom;
+            let delta = (self.gain * imbalance).clamp(-self.max_slew_per_step, self.max_slew_per_step);
+            c + delta
+        };
+
+        self.c_star = next_c.clamp(self.min_cpu_fraction, self.max_cpu_fraction);
+        self.c_star
+    }
+
+    /// Lightweight microsecond closed-loop update driven directly by per-step execution and
+    /// cross-device barrier wait telemetry (`gpu_wait_us` vs `cpu_wait_us`).
+    pub fn observe_us(
+        &mut self,
+        cpu_exec_us: f32,
+        pcie_gpu_exec_us: f32,
+        gpu_wait_us: f32,
+        cpu_wait_us: f32,
+    ) -> f32 {
+        let sample = StepSplitTelemetry {
+            cpu_exec_us,
+            pcie_gpu_exec_us,
+            gpu_wait_us,
+            cpu_wait_us,
+            ..StepSplitTelemetry::default()
+        };
+        self.observe_telemetry(&sample)
+    }
+
+    /// Full closed-loop update from real per-step microsecond telemetry:
+    /// 1. Independently updates physical `B_ram_gemv` (`GB/s`) and `B_pcie_eff` (`GB/s`) EWMAs
+    ///    whenever `cpu_bytes` / `pcie_bytes` (or `cpu_experts` / `pcie_experts`) are observed —
+    ///    so one-sided steps (`N_cpu = 1, N_pcie = 0`) refine the active side without corrupting
+    ///    the idle side!
+    /// 2. Computes `c*_bw = B_ram_gemv / (B_ram_gemv + B_pcie_eff)`.
+    /// 3. Applies deadband-filtered, anti-windup bounded `gpu_wait_us` vs `cpu_wait_us` trim so
+    ///    GPU hot-expert overlap headroom is exploited without stalling either device.
+    /// 4. Smoothly updates `c*` within `[min_cpu_fraction, max_cpu_fraction]` and slew limits.
+    pub fn observe_telemetry(&mut self, sample: &StepSplitTelemetry) -> f32 {
+        if !sample.cpu_exec_us.is_finite()
+            || !sample.pcie_gpu_exec_us.is_finite()
+            || !sample.gpu_wait_us.is_finite()
+            || !sample.cpu_wait_us.is_finite()
+        {
+            return self.c_star;
+        }
+
+        let a = self.ema_alpha;
+        let cpu_us_raw = sample.cpu_exec_us.max(0.0);
+        let pcie_us_raw = sample.pcie_gpu_exec_us.max(0.0);
+        let gpu_wait_raw = sample.gpu_wait_us.max(0.0);
+        let cpu_wait_raw = sample.cpu_wait_us.max(0.0);
+
+        let cpu_us = if cpu_us_raw > 0.0 {
+            self.winsorize_duration(cpu_us_raw, self.ema_cpu_ms * 1_000.0, 0.1)
+        } else {
+            0.0
+        };
+        let pcie_us = if pcie_us_raw > 0.0 {
+            self.winsorize_duration(pcie_us_raw, self.ema_pcie_gpu_ms * 1_000.0, 0.1)
+        } else {
+            0.0
+        };
+
+        // Update execution-duration EWMAs only on active channels (prevents 0-work side poisoning)
+        if cpu_us > 0.0 {
+            let cpu_ms = cpu_us * 1e-3;
+            if self.ema_cpu_ms == 0.0 {
+                self.ema_cpu_ms = cpu_ms;
+            } else {
+                self.ema_cpu_ms = a * cpu_ms + (1.0 - a) * self.ema_cpu_ms;
+            }
+        }
+        if pcie_us > 0.0 {
+            let pcie_ms = pcie_us * 1e-3;
+            if self.ema_pcie_gpu_ms == 0.0 {
+                self.ema_pcie_gpu_ms = pcie_ms;
+            } else {
+                self.ema_pcie_gpu_ms = a * pcie_ms + (1.0 - a) * self.ema_pcie_gpu_ms;
+            }
+        }
+
+        // Winsorize wait telemetry against critical path scale
+        let wait_cap = (self.ema_cpu_ms.max(self.ema_pcie_gpu_ms) * 1_000.0)
+            .max(50.0)
+            * self.outlier_clamp_ratio;
+        let gpu_wait = if self.observations >= OUTLIER_WARMUP_STEPS && gpu_wait_raw > wait_cap {
+            self.outliers_clamped = self.outliers_clamped.saturating_add(1);
+            wait_cap
+        } else {
+            gpu_wait_raw
+        };
+        let cpu_wait = if self.observations >= OUTLIER_WARMUP_STEPS && cpu_wait_raw > wait_cap {
+            self.outliers_clamped = self.outliers_clamped.saturating_add(1);
+            wait_cap
+        } else {
+            cpu_wait_raw
+        };
+
+        if self.wait_obs == 0 {
+            self.ema_gpu_wait_us = gpu_wait;
+            self.ema_cpu_wait_us = cpu_wait;
+        } else {
+            self.ema_gpu_wait_us = a * gpu_wait + (1.0 - a) * self.ema_gpu_wait_us;
+            self.ema_cpu_wait_us = a * cpu_wait + (1.0 - a) * self.ema_cpu_wait_us;
+        }
+        self.wait_obs = self.wait_obs.saturating_add(1);
+        self.observations = self.observations.saturating_add(1);
+
+        // 1. Physical bandwidth estimation: B = bytes / (us * 1000) in SI GB/s
+        let mut has_explicit_bw = false;
+        let cpu_work_bytes = if sample.cpu_bytes > 0 {
+            sample.cpu_bytes
+        } else if sample.cpu_experts > 0 {
+            // Proxy work bytes (1.5 MiB/expert) preserving exact relative CPU vs PCIe ratio
+            (sample.cpu_experts as u64) * (1536 * 1024)
+        } else {
+            0
+        };
+        let pcie_work_bytes = if sample.pcie_bytes > 0 {
+            sample.pcie_bytes
+        } else if sample.pcie_experts > 0 {
+            (sample.pcie_experts as u64) * (1536 * 1024)
+        } else {
+            0
+        };
+
+        if cpu_work_bytes > 0 && cpu_us > 0.0 {
+            let obs_gbps = ((cpu_work_bytes as f64) / ((cpu_us as f64) * 1_000.0)) as f32;
+            let obs_clamped = obs_gbps.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            self.b_ram_gemv_gbps = a * obs_clamped + (1.0 - a) * self.b_ram_gemv_gbps;
+            self.ram_bw_obs = self.ram_bw_obs.saturating_add(1);
+            has_explicit_bw = true;
+        }
+        if pcie_work_bytes > 0 && pcie_us > 0.0 {
+            let obs_gbps = ((pcie_work_bytes as f64) / ((pcie_us as f64) * 1_000.0)) as f32;
+            let obs_clamped = obs_gbps.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            self.b_pcie_eff_gbps = a * obs_clamped + (1.0 - a) * self.b_pcie_eff_gbps;
+            self.pcie_bw_obs = self.pcie_bw_obs.saturating_add(1);
+            has_explicit_bw = true;
+        }
+
+        // Fallback implied-bandwidth update when bytes/experts are omitted but both timings exist
+        if !has_explicit_bw && cpu_us > 0.0 && pcie_us > 0.0 && self.c_star > 0.005 && self.c_star < 0.995 {
+            let num = self.c_star * pcie_us;
+            let den = (num + (1.0 - self.c_star) * cpu_us).max(1e-9);
+            let implied = (num / den).clamp(0.01, 0.99);
+            let total_bw = (self.b_ram_gemv_gbps + self.b_pcie_eff_gbps).max(2.0);
+            let target_ram = (total_bw * implied).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            let target_pcie = (total_bw - target_ram).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            self.b_ram_gemv_gbps = a * target_ram + (1.0 - a) * self.b_ram_gemv_gbps;
+            self.b_pcie_eff_gbps = a * target_pcie + (1.0 - a) * self.b_pcie_eff_gbps;
+        }
+
+        // 2. Closed-loop wait-imbalance trim with deadband + anti-windup
+        // Only apply wait trim when both sides participated or GPU hot-overlap created real wait
+        let both_active = (cpu_us > 0.0 && pcie_us > 0.0)
+            || sample.gpu_hot_us > 0.0
+            || (!has_explicit_bw && (gpu_wait > 0.0 || cpu_wait > 0.0));
+        if both_active {
+            let net_wait_us = self.ema_cpu_wait_us - self.ema_gpu_wait_us;
+            if net_wait_us.abs() > self.deadband_us {
+                let excess = net_wait_us - net_wait_us.signum() * self.deadband_us;
+                let scale_us = (self.ema_cpu_ms * 1_000.0 + self.ema_pcie_gpu_ms * 1_000.0)
+                    .max(sample.gpu_hot_us)
+                    .max(10.0);
+                let norm_err = (excess / scale_us).clamp(-1.0, 1.0);
+                // Anti-windup: never push wait_trim further into an already saturated bound
+                let saturated_high =
+                    self.c_star >= self.max_cpu_fraction - 1e-4 && norm_err > 0.0;
+                let saturated_low =
+                    self.c_star <= self.min_cpu_fraction + 1e-4 && norm_err < 0.0;
+                if !saturated_high && !saturated_low {
+                    let eff_gain = if has_explicit_bw {
+                        self.gain * 0.5
+                    } else {
+                        self.gain
+                    };
+                    self.wait_trim =
+                        (self.wait_trim + eff_gain * norm_err).clamp(-MAX_WAIT_TRIM, MAX_WAIT_TRIM);
+                }
+            }
+        }
+
+        // 3. Combine physical c*_bw + wait_trim, clamp to [min, max], and slew-rate limit
+        let c_bw = self.c_star_bandwidth();
+        let target_c = (c_bw + self.wait_trim).clamp(self.min_cpu_fraction, self.max_cpu_fraction);
+        let delta = (target_c - self.c_star).clamp(-self.max_slew_per_step, self.max_slew_per_step);
+        self.c_star = (self.c_star + delta).clamp(self.min_cpu_fraction, self.max_cpu_fraction);
         self.c_star
     }
 
@@ -104,6 +654,121 @@ impl OnlineSplitController {
         (cpu, total_cold_experts - cpu)
     }
 
+    /// Exact discrete makespan minimizer for small cold-expert batches (`N_cold = 1..32`).
+    ///
+    /// Evaluates every feasible integer split `k in [min_k..=max_k]` against live measured
+    /// `(B_ram_gemv, B_pcie_eff)`, fixed Zen 5 wake (`cpu_wake_us`) vs WDDM PCIe launch latency
+    /// (`pcie_launch_us`), and overlapped `gpu_hot_overlap_us`, selecting the exact integer split
+    /// minimizing `max(est_cpu_us(k), est_gpu_side_us(N - k))`.
+    pub fn partition_cold_makespan(
+        &self,
+        total_cold_experts: usize,
+        expert_bytes: usize,
+        gpu_hot_overlap_us: f32,
+    ) -> ColdPartitionDecision {
+        if total_cold_experts == 0 {
+            let hot = gpu_hot_overlap_us.max(0.0);
+            return ColdPartitionDecision {
+                cpu_count: 0,
+                pcie_dma_count: 0,
+                est_cpu_us: 0.0,
+                est_gpu_side_us: hot,
+                est_makespan_us: hot,
+            };
+        }
+
+        let hot_us = sanitize_finite(gpu_hot_overlap_us, 0.0).max(0.0);
+        let bytes_per_exp = expert_bytes.max(1) as f64;
+        let ram_us_per_exp = (bytes_per_exp / ((self.b_ram_gemv_gbps as f64) * 1_000.0)) as f32;
+        let pcie_us_per_exp = (bytes_per_exp / ((self.b_pcie_eff_gbps as f64) * 1_000.0)) as f32;
+
+        // Respect min/max fraction bounds while always allowing at least one feasible discrete split
+        let min_k = ((total_cold_experts as f32) * self.min_cpu_fraction).floor() as usize;
+        let max_k = if self.max_cpu_fraction <= 0.0 {
+            0
+        } else {
+            (((total_cold_experts as f32) * self.max_cpu_fraction).ceil() as usize)
+                .min(total_cold_experts)
+                .max(min_k)
+        };
+
+        let mut best: Option<ColdPartitionDecision> = None;
+        for cpu_k in min_k..=max_k {
+            let pcie_k = total_cold_experts - cpu_k;
+            let est_cpu_us = if cpu_k == 0 {
+                0.0
+            } else {
+                self.cpu_wake_us + (cpu_k as f32) * ram_us_per_exp
+            };
+            let est_pcie_us = if pcie_k == 0 {
+                0.0
+            } else {
+                self.pcie_launch_us + (pcie_k as f32) * pcie_us_per_exp
+            };
+            // PCIe H2D overlaps with GPU hot-expert compute on Stream::DmaH2D
+            let est_gpu_side_us = hot_us.max(est_pcie_us);
+            let est_makespan_us = est_cpu_us.max(est_gpu_side_us);
+
+            let cand = ColdPartitionDecision {
+                cpu_count: cpu_k,
+                pcie_dma_count: pcie_k,
+                est_cpu_us,
+                est_gpu_side_us,
+                est_makespan_us,
+            };
+
+            let better = match best {
+                None => true,
+                Some(prev) => {
+                    if (cand.est_makespan_us - prev.est_makespan_us).abs() > 1e-3 {
+                        cand.est_makespan_us < prev.est_makespan_us
+                    } else {
+                        // On exact makespan tie (e.g. both hidden inside GPU hot compute), prefer
+                        // fewer PCIe DMA transfers to preserve PCIe Gen 5 headroom for lookahead!
+                        cand.pcie_dma_count < prev.pcie_dma_count
+                    }
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        }
+
+        best.unwrap_or(ColdPartitionDecision {
+            cpu_count: 0,
+            pcie_dma_count: total_cold_experts,
+            est_cpu_us: 0.0,
+            est_gpu_side_us: hot_us,
+            est_makespan_us: hot_us,
+        })
+    }
+
+    /// Byte-weighted prefix split for heterogeneous-quant cold experts (`expert_byte_sizes`),
+    /// returning `(cpu_count, pcie_dma_count)` whose byte share best matches `c*`.
+    pub fn partition_cold_by_bytes(&self, expert_byte_sizes: &[usize]) -> (usize, usize) {
+        let n = expert_byte_sizes.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let total_bytes: u64 = expert_byte_sizes.iter().map(|&b| b as u64).sum();
+        if total_bytes == 0 {
+            return self.partition_cold_count(n);
+        }
+        let target_bytes = (total_bytes as f64) * (self.c_star as f64);
+        let mut best_k = 0usize;
+        let mut best_err = target_bytes.abs();
+        let mut prefix = 0u64;
+        for (i, &sz) in expert_byte_sizes.iter().enumerate() {
+            prefix += sz as u64;
+            let err = ((prefix as f64) - target_bytes).abs();
+            if err < best_err {
+                best_err = err;
+                best_k = i + 1;
+            }
+        }
+        (best_k, n - best_k)
+    }
+
     /// Partitions a dense matrix's `total_rows` into `(cpu_rows, pcie_gpu_rows)` snapped to
     /// `OfloTile128` 32-row tile boundaries (`oflo_cpu::DenseSplitPlan` compatible).
     #[inline]
@@ -113,6 +778,15 @@ impl OnlineSplitController {
         let aligned = ((raw_cpu + tile / 2) / tile) * tile;
         let cpu = aligned.min(total_rows);
         (cpu, total_rows - cpu)
+    }
+}
+
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
     }
 }
 
@@ -144,5 +818,213 @@ mod tests {
         let (cpu_r, gpu_r) = ctrl.partition_dense_rows(2048);
         assert_eq!(cpu_r + gpu_r, 2048);
         assert_eq!(cpu_r % 32, 0);
+    }
+
+    #[test]
+    fn test_ram_pcie_split_closed_loop_microsecond_bandwidth_and_stall_elimination() {
+        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        // True system: Zen 5 IQ3_S GEMV = 56 GB/s, RTX 5080 PCIe Gen 5 effective = 38 GB/s
+        // -> exact physical optimum c* = 56 / (56 + 38) = 0.5957
+        let true_b_ram = 56.0f32;
+        let true_b_pcie = 38.0f32;
+        let total_cold_bytes = 8 * 1_536_000u64; // 8 cold experts @ ~1.5 MB each
+
+        for _ in 0..40 {
+            let c = ctrl.c_star();
+            let cpu_bytes = ((total_cold_bytes as f64) * (c as f64)).round() as u64;
+            let pcie_bytes = total_cold_bytes - cpu_bytes;
+            let cpu_us = (cpu_bytes as f64 / (true_b_ram as f64 * 1_000.0)) as f32;
+            let pcie_us = (pcie_bytes as f64 / (true_b_pcie as f64 * 1_000.0)) as f32;
+            let sample = StepSplitTelemetry::from_bytes_and_us(
+                cpu_bytes, cpu_us, pcie_bytes, pcie_us, 0.0,
+            );
+            ctrl.observe_telemetry(&sample);
+        }
+
+        let expected = true_b_ram / (true_b_ram + true_b_pcie);
+        let snap = ctrl.snapshot();
+        assert!(
+            (snap.b_ram_gemv_gbps - true_b_ram).abs() < 0.5,
+            "expected B_ram ~{true_b_ram}, got {:.2}",
+            snap.b_ram_gemv_gbps
+        );
+        assert!(
+            (snap.b_pcie_eff_gbps - true_b_pcie).abs() < 0.5,
+            "expected B_pcie ~{true_b_pcie}, got {:.2}",
+            snap.b_pcie_eff_gbps
+        );
+        assert!(
+            (snap.c_star_bandwidth - expected).abs() < 0.01,
+            "expected c*_bw ~{expected:.4}, got {:.4}",
+            snap.c_star_bandwidth
+        );
+        assert!(
+            (snap.c_star - expected).abs() < 0.025,
+            "expected converged c* ~{expected:.4}, got {:.4}",
+            snap.c_star
+        );
+        assert!(
+            snap.ema_gpu_wait_us < 5.0 && snap.ema_cpu_wait_us < 5.0,
+            "expected near-zero critical-path waits, got gpu_wait={:.2}us cpu_wait={:.2}us",
+            snap.ema_gpu_wait_us,
+            snap.ema_cpu_wait_us
+        );
+    }
+
+    #[test]
+    fn test_ram_pcie_split_one_sided_steps_and_outlier_spike_rejection() {
+        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        // Warm up with balanced 54 / 46 GB/s steps
+        for _ in 0..10 {
+            let s = StepSplitTelemetry::from_bytes_and_us(
+                3_000_000,
+                3_000.0 / 54.0,
+                3_000_000,
+                3_000.0 / 46.0,
+                0.0,
+            );
+            ctrl.observe_telemetry(&s);
+        }
+        let pre_spike_c = ctrl.c_star();
+        let pre_spike_pcie_bw = ctrl.b_pcie_eff_gbps();
+
+        // 1. One-sided step (1 cold expert on CPU, 0 on PCIe) must NOT corrupt PCIe bandwidth!
+        ctrl.observe_telemetry(&StepSplitTelemetry {
+            cpu_exec_us: 1_500.0 / 54.0,
+            pcie_gpu_exec_us: 0.0,
+            gpu_wait_us: 0.0,
+            cpu_wait_us: 0.0,
+            cpu_bytes: 1_500_000,
+            pcie_bytes: 0,
+            cpu_experts: 1,
+            pcie_experts: 0,
+            gpu_hot_us: 0.0,
+        });
+        assert!(
+            (ctrl.b_pcie_eff_gbps() - pre_spike_pcie_bw).abs() < 1e-5,
+            "one-sided CPU step corrupted PCIe BW!"
+        );
+
+        // 2. Single 15.6 ms Windows DPC preemption spike on CPU must be Winsorized & slew-bounded!
+        ctrl.observe_telemetry(&StepSplitTelemetry::from_bytes_and_us(
+            3_000_000,
+            15_600.0, // 15.6 ms OS preemption stall!
+            3_000_000,
+            3_000.0 / 46.0,
+            0.0,
+        ));
+        let post_spike_c = ctrl.c_star();
+        assert!(
+            (pre_spike_c - post_spike_c).abs() <= 0.061,
+            "single spike caused unbounded c* jump: {pre_spike_c:.4} -> {post_spike_c:.4}"
+        );
+        assert!(ctrl.snapshot().outliers_clamped >= 1);
+
+        // 3. NaN/Inf telemetry must be safely ignored without tainting state
+        ctrl.observe_step(f32::NAN, 1.0);
+        ctrl.observe_us(f32::INFINITY, 50.0, f32::NAN, 0.0);
+        assert!(ctrl.c_star().is_finite());
+        assert!((0.0..=0.85).contains(&ctrl.c_star()));
+    }
+
+    #[test]
+    fn test_ram_pcie_split_gpu_hot_overlap_headroom_and_makespan_partitioner() {
+        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        // With 100 us of GPU hot-expert compute overlapping CPU, 2 cold experts @ 1.5 MiB (~28.3 us each
+        // on 53 GB/s Zen 5) finish in 56.85 us < 100 us -> 100% hidden on CPU with ZERO PCIe traffic!
+        let d2 = ctrl.partition_cold_makespan(2, 1_500_000, 100.0);
+        assert_eq!(d2.cpu_count, 2);
+        assert_eq!(d2.pcie_dma_count, 0);
+        assert!((d2.est_makespan_us - 100.0).abs() < 1e-3);
+
+        // With 0 us GPU hot overlap and 1 cold expert, Zen 5 (0.25 us wake + 28.3 us) beats
+        // PCIe Gen 5 (6.0 us WDDM launch + 33.3 us) -> routes to CPU!
+        let d1 = ctrl.partition_cold_makespan(1, 1_500_000, 0.0);
+        assert_eq!(d1.cpu_count, 1);
+        assert_eq!(d1.pcie_dma_count, 0);
+        assert!(d1.est_cpu_us < 30.0);
+
+        // With 0 us GPU hot overlap and 6 cold experts, splits 3/3 or 4/2 minimizing makespan!
+        let d6 = ctrl.partition_cold_makespan(6, 1_500_000, 0.0);
+        assert_eq!(d6.cpu_count + d6.pcie_dma_count, 6);
+        assert!(d6.cpu_count >= 3 && d6.pcie_dma_count >= 2);
+        let all_cpu = 0.25 + 6.0 * (1_500.0 / 53.0);
+        assert!(
+            d6.est_makespan_us < all_cpu * 0.65,
+            "hybrid split makespan {:.1}us should strongly beat all-CPU {:.1}us",
+            d6.est_makespan_us,
+            all_cpu
+        );
+
+        // Closed-loop wait feedback adapts upward when CPU consistently waits on GPU hot overlap
+        let c0 = ctrl.c_star();
+        for _ in 0..25 {
+            ctrl.observe_us(60.0, 120.0, 0.0, 60.0);
+        }
+        assert!(
+            ctrl.c_star() > c0 + 0.05,
+            "expected c* to rise from {c0:.3} when CPU waits on GPU, got {:.3}",
+            ctrl.c_star()
+        );
+
+        // Heterogeneous byte-weighted split (e.g. mixed IQ3_S + Q6_K slabs)
+        let sizes = [1_000_000usize, 1_000_000, 2_000_000, 2_000_000];
+        let (cpu_n, pcie_n) = ctrl.partition_cold_by_bytes(&sizes);
+        assert_eq!(cpu_n + pcie_n, 4);
+        assert!(cpu_n >= 2);
+    }
+
+    #[test]
+    fn test_ram_pcie_split_regime_shift_tracking_and_reset() {
+        // Verify Serialize + Deserialize bounds remain satisfied on OnlineSplitController
+        fn assert_serde<T: Serialize + for<'de> Deserialize<'de>>() {}
+        assert_serde::<OnlineSplitController>();
+        assert_serde::<SplitControllerConfig>();
+
+        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let total_cold_bytes = 8 * 1_536_000u64;
+
+        // Regime 1: Zen 5 55 GB/s vs PCIe Gen5 45 GB/s -> c* ~ 0.55
+        for _ in 0..25 {
+            let c = ctrl.c_star();
+            let cpu_b = ((total_cold_bytes as f64) * (c as f64)).round() as u64;
+            let pcie_b = total_cold_bytes - cpu_b;
+            let sample = StepSplitTelemetry::from_bytes_and_us(
+                cpu_b,
+                (cpu_b as f64 / 55_000.0) as f32,
+                pcie_b,
+                (pcie_b as f64 / 45_000.0) as f32,
+                0.0,
+            );
+            ctrl.observe_telemetry(&sample);
+        }
+        assert!((ctrl.c_star() - 0.55).abs() < 0.03);
+
+        // Regime 2: Sudden permanent 4.5x PCIe congestion (45 -> 10 GB/s) — Winsorized clamping
+        // must NOT freeze; controller must smoothly adapt upward to max_cpu_fraction (~0.846)!
+        for _ in 0..60 {
+            let c = ctrl.c_star();
+            let cpu_b = ((total_cold_bytes as f64) * (c as f64)).round() as u64;
+            let pcie_b = total_cold_bytes - cpu_b;
+            let sample = StepSplitTelemetry::from_bytes_and_us(
+                cpu_b,
+                (cpu_b as f64 / 55_000.0) as f32,
+                pcie_b,
+                (pcie_b as f64 / 10_000.0) as f32,
+                0.0,
+            );
+            ctrl.observe_telemetry(&sample);
+        }
+        let target_r2 = (55.0f32 / (55.0 + 10.0)).min(0.85);
+        assert!(
+            (ctrl.c_star() - target_r2).abs() < 0.03,
+            "expected regime-2 c* near {target_r2:.4}, got {:.4}",
+            ctrl.c_star()
+        );
+
+        ctrl.reset_telemetry();
+        assert_eq!(ctrl.observations(), 0);
+        assert_eq!(ctrl.ema_gpu_wait_us(), 0.0);
+        assert_eq!(ctrl.ema_cpu_wait_us(), 0.0);
     }
 }
