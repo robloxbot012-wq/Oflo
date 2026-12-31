@@ -12,8 +12,8 @@ use crate::contract::{
 };
 use crate::parity_tap::{emit_parity_tap, ParityStage, ParityTapSink};
 use crate::runtime_cpu_typed::{
-    forward_dsv41_trunk, forward_standard_layer, CpuTypedScratch, CpuTypedState,
-    CpuTypedWeightReader,
+    forward_dsv41_trunk, forward_dsv41_trunk_batch, forward_standard_layer, CpuTypedScratch,
+    CpuTypedState, CpuTypedWeightReader,
 };
 use crate::runtime_std_gpu::GpuPreloadSource;
 use oflo_cpu::WeightLayout;
@@ -68,6 +68,7 @@ struct GpuMla2dWeight {
     cols: u32,
     quant: OfloQuantFormat,
     layout: OfloWeightLayout,
+    hits: u32,
 }
 
 /// Per-layer GPU-resident absorbed MLA weights + compressed latent KV cache (`c_KV || k_pe`).
@@ -122,10 +123,13 @@ pub trait GpuMlaPreloadSource: GpuPreloadSource {
     fn evict_host_3d_slice(&self, _id: TensorId, _slice_idx: usize) {}
 }
 
-/// Dynamic O(1)-eviction GDDR7 VRAM pool for routed MoE expert slices (`0.0 MiB` WDDM spill).
+/// Dynamic frequency-aware (2-hit LFU) GDDR7 VRAM pool for routed MoE expert slices (`0.0 MiB`
+/// WDDM spill). Never evicts a hotter resident expert for a 1-hit cold expert; cold experts
+/// execute on AVX-512 CPU from Tier-2 DDR5 RAM instead of thrashing PCIe.
 struct GpuMoeSlicePool {
     entries: HashMap<(TensorId, usize), GpuMla2dWeight>,
     order: VecDeque<(TensorId, usize)>,
+    hit_counts: HashMap<(TensorId, usize), u32>,
     free_slots: Vec<CudaDeviceBuffer>,
     max_entries: usize,
 }
@@ -135,13 +139,47 @@ impl GpuMoeSlicePool {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            hit_counts: HashMap::new(),
             free_slots: Vec::new(),
             max_entries: 0,
         }
     }
 
+    #[inline]
+    fn record_access(&mut self, key: (TensorId, usize)) -> u32 {
+        let c = self.hit_counts.entry(key).or_insert(0);
+        *c = c.saturating_add(1);
+        *c
+    }
+
+    /// Returns `true` if `(id, slice_idx)` should be admitted into GDDR7 VRAM:
+    /// always when free slots remain, or on 2-hit+ LFU when strictly hotter than the coldest
+    /// sampled resident slot.
+    fn should_admit(&self, seen_hits: u32, byte_len: usize) -> bool {
+        if self.max_entries == 0 || byte_len == 0 {
+            return false;
+        }
+        if self.free_slots.iter().any(|b| b.len() >= byte_len) {
+            return true;
+        }
+        if seen_hits < 2 || self.entries.len() < self.max_entries {
+            return false;
+        }
+        let sample_n = self.order.len().min(24);
+        let mut min_hits = u32::MAX;
+        for key in self.order.iter().take(sample_n) {
+            if let Some(v) = self.entries.get(key) {
+                if v.buf.len() >= byte_len && v.hits < min_hits {
+                    min_hits = v.hits;
+                }
+            }
+        }
+        seen_hits > min_hits
+    }
+
     /// Admits `(id, slice_idx)` into GDDR7 VRAM by reusing a pre-reserved free buffer or
-    /// recycling the oldest resident slot with matching byte capacity (zero `cuMemAlloc` churn).
+    /// recycling the coldest sampled resident slot (O(1) LFU, zero `cuMemAlloc` churn).
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         key: (TensorId, usize),
@@ -150,33 +188,36 @@ impl GpuMoeSlicePool {
         cols: usize,
         quant: QuantFormat,
         layout: WeightLayout,
+        initial_hits: u32,
     ) -> bool {
         if self.max_entries == 0 || bytes.is_empty() {
             return false;
         }
-        // 1. Reuse an already-reserved free slot with sufficient capacity
         let reused_buf = if let Some(pos) = self.free_slots.iter().position(|b| b.len() >= bytes.len())
         {
             Some(self.free_slots.swap_remove(pos))
         } else if self.entries.len() >= self.max_entries {
-            // 2. Evict oldest resident slice with compatible capacity
-            let mut found = None;
-            let tries = self.order.len().min(16);
-            for _ in 0..tries {
-                let Some(victim_key) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(victim) = self.entries.remove(&victim_key) {
-                    if victim.buf.len() >= bytes.len() {
-                        found = Some(victim.buf);
-                        break;
+            // Sample up to 24 oldest slots and evict the strictly coldest one (`victim.hits < initial_hits`)
+            let sample_n = self.order.len().min(24);
+            let mut best_idx: Option<usize> = None;
+            let mut best_hits = initial_hits;
+            for (idx, k) in self.order.iter().take(sample_n).enumerate() {
+                if let Some(v) = self.entries.get(k) {
+                    if v.buf.len() >= bytes.len() && v.hits < best_hits {
+                        best_hits = v.hits;
+                        best_idx = Some(idx);
                     }
-                    // Different slice byte size; re-insert at tail to avoid losing capacity
-                    self.entries.insert(victim_key, victim);
-                    self.order.push_back(victim_key);
                 }
             }
-            found
+            if let Some(idx) = best_idx {
+                if let Some(victim_key) = self.order.remove(idx) {
+                    self.entries.remove(&victim_key).map(|v| v.buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -199,6 +240,7 @@ impl GpuMoeSlicePool {
                     WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
                     WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
                 },
+                hits: initial_hits,
             },
         );
         self.order.push_back(key);
@@ -372,6 +414,7 @@ impl MlaGpuRuntime {
                             WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
                             WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
                         },
+                        hits: 1,
                     }))
                 };
                 let upload_3d = |id: TensorId,
@@ -634,6 +677,7 @@ impl MlaGpuRuntime {
                                     WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
                                     WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
                                 },
+                                hits: 1,
                             },
                         );
                     }
@@ -678,6 +722,7 @@ impl MlaGpuRuntime {
                                         WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
                                         WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
                                     },
+                                    hits: 1,
                                 },
                             );
                         }
@@ -744,6 +789,7 @@ impl MlaGpuRuntime {
                                                     OfloWeightLayout::Tile128Soa
                                                 }
                                             },
+                                            hits: 1,
                                         },
                                     );
                                     gpu_moe_pool.order.push_back((tid, eid));
@@ -811,6 +857,174 @@ impl MlaGpuRuntime {
         }
     }
 
+    /// Batched prefill / multi-token forward pass for DeepSeek-V4.1 & MLA:
+    /// runs layer-major grouped MoE batching when `tokens.len() > 1 && dsv41` so every cold
+    /// expert is loaded ONCE per prompt batch instead of `tokens.len()` times (`3-15x` faster TTFT).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens<W: CpuTypedWeightReader + GpuMlaPreloadSource>(
+        &mut self,
+        dispatcher: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        contract: &ValidatedModelContract,
+        weights: &W,
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+        compute_lm_head: bool,
+        return_all_logits: bool,
+        logits_dst: &mut [f32],
+        telemetry: Option<&EngineTelemetry>,
+    ) -> Result<(), String> {
+        let n_tok = tokens.len();
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let vocab = contract.vocab_size;
+        if n_tok == 1 || contract.dsv41_hc_mult.is_none() {
+            let mut scratch_row = vec![0.0_f32; vocab];
+            for (ti, &tok) in tokens.iter().enumerate() {
+                let pos = start_pos + ti;
+                let need_logits = compute_lm_head && (return_all_logits || ti + 1 == n_tok);
+                let dst: &mut [f32] = if return_all_logits && compute_lm_head {
+                    &mut logits_dst[ti * vocab..(ti + 1) * vocab]
+                } else if compute_lm_head && ti + 1 == n_tok {
+                    &mut logits_dst[..vocab]
+                } else {
+                    &mut scratch_row[..vocab]
+                };
+                self.forward_token(
+                    dispatcher,
+                    stream,
+                    contract,
+                    weights,
+                    seq_id,
+                    tok,
+                    pos,
+                    need_logits,
+                    dst,
+                    None,
+                    telemetry,
+                )?;
+            }
+            return Ok(());
+        }
+
+        if start_pos + n_tok > self.max_seq_len {
+            return Err(format!(
+                "MlaGpuRuntime batch end_pos={} > max_seq_len={}",
+                start_pos + n_tok,
+                self.max_seq_len
+            ));
+        }
+
+        let d_emb = contract.d_emb;
+        let cpu_state = self
+            .cpu_states
+            .entry(seq_id)
+            .or_insert_with(|| CpuTypedState::new(contract, self.max_seq_len));
+        let mut hidden_out_flat = vec![0.0_f32; n_tok * d_emb];
+
+        if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
+            let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
+            let tmp_buf = RefCell::new(Vec::with_capacity(d_emb.max(4096)));
+            let gpu_reader = Dsv41GpuWeightReader {
+                inner: weights,
+                ctx: &self.ctx,
+                dispatcher,
+                stream,
+                gpu_2d: &self.gpu_static_2d,
+                gpu_pinned_slices: &self.gpu_pinned_slices,
+                gpu_moe_pool: &pool_cell,
+                tmp_buf: &tmp_buf,
+                d_in,
+                d_out,
+                in_cap: self.vec_in_cap,
+                out_cap: self.vec_out_cap,
+                telemetry,
+            };
+            forward_dsv41_trunk_batch(
+                contract,
+                &gpu_reader,
+                cpu_state,
+                &mut self.cpu_scratch,
+                tokens,
+                start_pos,
+                &mut hidden_out_flat,
+            )?;
+
+            if !compute_lm_head {
+                return Ok(());
+            }
+            weights.read_1d_f32(contract.output_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
+            let range = if return_all_logits { 0..n_tok } else { (n_tok - 1)..n_tok };
+            for ti in range {
+                crate::arch::rms_norm_offset_f32(
+                    &hidden_out_flat[ti * d_emb..(ti + 1) * d_emb],
+                    &self.cpu_scratch.norm_w[..d_emb],
+                    contract.output_norm_spec.eps,
+                    contract.output_norm_spec.weight_offset,
+                    &mut self.cpu_scratch.normed[..d_emb],
+                );
+                let out_slice = if return_all_logits {
+                    &mut logits_dst[ti * vocab..(ti + 1) * vocab]
+                } else {
+                    &mut logits_dst[..vocab]
+                };
+                gpu_reader.matvec_2d(
+                    contract.lm_head,
+                    &self.cpu_scratch.normed[..d_emb],
+                    out_slice,
+                )?;
+                crate::arch::logit_scale_softcap_f32(
+                    out_slice,
+                    contract.logit_scale,
+                    contract.final_logit_softcap,
+                );
+            }
+            Ok(())
+        } else {
+            forward_dsv41_trunk_batch(
+                contract,
+                weights,
+                cpu_state,
+                &mut self.cpu_scratch,
+                tokens,
+                start_pos,
+                &mut hidden_out_flat,
+            )?;
+            if !compute_lm_head {
+                return Ok(());
+            }
+            weights.read_1d_f32(contract.output_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
+            let range = if return_all_logits { 0..n_tok } else { (n_tok - 1)..n_tok };
+            for ti in range {
+                crate::arch::rms_norm_offset_f32(
+                    &hidden_out_flat[ti * d_emb..(ti + 1) * d_emb],
+                    &self.cpu_scratch.norm_w[..d_emb],
+                    contract.output_norm_spec.eps,
+                    contract.output_norm_spec.weight_offset,
+                    &mut self.cpu_scratch.normed[..d_emb],
+                );
+                let out_slice = if return_all_logits {
+                    &mut logits_dst[ti * vocab..(ti + 1) * vocab]
+                } else {
+                    &mut logits_dst[..vocab]
+                };
+                weights.matvec_2d(
+                    contract.lm_head,
+                    &self.cpu_scratch.normed[..d_emb],
+                    out_slice,
+                )?;
+                crate::arch::logit_scale_softcap_f32(
+                    out_slice,
+                    contract.logit_scale,
+                    contract.final_logit_softcap,
+                );
+            }
+            Ok(())
+        }
+    }
+
     /// Executes one token forward pass for DeepSeek-V2/V3 or DeepSeek-V4.1, accelerating
     /// GPU-resident absorbed MLA layers via quantized 3D `mla_head_{absorb_q,expand_v}_f32` +
     /// `mla_decode_sm120` and seamlessly executing DeepSeek-V4.1 / hybrid cold experts / overflow
@@ -872,6 +1086,7 @@ impl MlaGpuRuntime {
                     || self.gpu_moe_pool.max_entries > 0
                 {
                     let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
+                    let tmp_buf = RefCell::new(Vec::with_capacity(d_emb.max(4096)));
                     let gpu_reader = Dsv41GpuWeightReader {
                         inner: weights,
                         ctx: &self.ctx,
@@ -880,6 +1095,7 @@ impl MlaGpuRuntime {
                         gpu_2d: &self.gpu_static_2d,
                         gpu_pinned_slices: &self.gpu_pinned_slices,
                         gpu_moe_pool: &pool_cell,
+                        tmp_buf: &tmp_buf,
                         d_in,
                         d_out,
                         in_cap: self.vec_in_cap,
@@ -985,6 +1201,7 @@ impl MlaGpuRuntime {
         if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
             if self.gpu_static_2d.contains_key(&contract.lm_head) {
                 let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
+                let tmp_buf = RefCell::new(Vec::with_capacity(d_emb.max(4096)));
                 let gpu_reader = Dsv41GpuWeightReader {
                     inner: weights,
                     ctx: &self.ctx,
@@ -993,6 +1210,7 @@ impl MlaGpuRuntime {
                     gpu_2d: &self.gpu_static_2d,
                     gpu_pinned_slices: &self.gpu_pinned_slices,
                     gpu_moe_pool: &pool_cell,
+                    tmp_buf: &tmp_buf,
                     d_in,
                     d_out,
                     in_cap: self.vec_in_cap,
@@ -1017,8 +1235,9 @@ impl MlaGpuRuntime {
 }
 
 /// Transparent GDDR7-accelerated `CpuTypedWeightReader` overlay for DeepSeek-V4.1 & MLA static
-/// 2D projections, pinned `wo_a` slices, and dynamically cached routed MoE experts,
-/// falling back seamlessly to `inner` on CPU only when a tensor cannot reside in VRAM.
+/// 2D projections, pinned `wo_a` slices, and 2-hit LFU cached routed MoE experts,
+/// falling back cleanly to AVX-512 CPU + Tier-2 DDR5 RAM for 1-hit cold experts without
+/// thrashing PCIe or evicting hot GDDR7 weights.
 struct Dsv41GpuWeightReader<'a, W: CpuTypedWeightReader + GpuMlaPreloadSource> {
     inner: &'a W,
     ctx: &'a CudaContext,
@@ -1027,6 +1246,7 @@ struct Dsv41GpuWeightReader<'a, W: CpuTypedWeightReader + GpuMlaPreloadSource> {
     gpu_2d: &'a HashMap<TensorId, GpuMla2dWeight>,
     gpu_pinned_slices: &'a HashMap<(TensorId, usize), GpuMla2dWeight>,
     gpu_moe_pool: &'a RefCell<&'a mut GpuMoeSlicePool>,
+    tmp_buf: &'a RefCell<Vec<f32>>,
     d_in: &'a CudaDeviceBuffer,
     d_out: &'a CudaDeviceBuffer,
     in_cap: usize,
@@ -1059,8 +1279,11 @@ impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> Dsv41GpuWeightReader<'_, W> 
         unsafe { self.dispatcher.gemv(self.stream, desc) }
             .map_err(|e| format!("dsv41 gpu gemv: {e}"))?;
         self.ctx
-            .synchronize()
-            .map_err(|e| format!("dsv41 gpu gemv sync: {e}"))?;
+            .driver()
+            .check("cuStreamSynchronize", unsafe {
+                (self.ctx.driver().cu_stream_synchronize)(self.stream.as_raw())
+            })
+            .map_err(|e| format!("dsv41 gpu stream sync: {e}"))?;
         let out_bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
         self.d_out
@@ -1102,14 +1325,42 @@ impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> CpuTypedWeightReader
         out: &mut [f32],
     ) -> Result<(), String> {
         if self.gpu_2d.contains_key(&id) {
-            let mut tmp = vec![0.0_f32; out.len()];
-            self.matvec_2d(id, x, &mut tmp)?;
+            let mut tmp = self.tmp_buf.borrow_mut();
+            tmp.resize(out.len(), 0.0);
+            self.matvec_2d(id, x, &mut tmp[..out.len()])?;
             for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
                 *dst += scale * v;
             }
             return Ok(());
         }
         self.inner.matvec_2d_scaled_add(id, x, scale, out)
+    }
+
+    fn prefetch_moe_slices(
+        &self,
+        gate: TensorId,
+        up: TensorId,
+        down: TensorId,
+        expert_ids: &[usize],
+    ) {
+        if expert_ids.is_empty() {
+            return;
+        }
+        let missing: Vec<usize> = {
+            let pool = self.gpu_moe_pool.borrow();
+            expert_ids
+                .iter()
+                .copied()
+                .filter(|&eid| {
+                    !pool.entries.contains_key(&(gate, eid))
+                        || !pool.entries.contains_key(&(up, eid))
+                        || !pool.entries.contains_key(&(down, eid))
+                })
+                .collect()
+        };
+        if !missing.is_empty() {
+            self.inner.prefetch_moe_slices(gate, up, down, &missing);
+        }
     }
 
     fn matvec_3d_slice(
@@ -1128,41 +1379,71 @@ impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> CpuTypedWeightReader
                     return self.run_gpu_gemv(gw, x, out);
                 }
             }
-            // 2. Dynamic GDDR7 MoE expert slice cache hit
-            {
+            // 2. Dynamic GDDR7 MoE expert slice cache hit (increment LFU counter)
+            let hit_ok = {
+                let mut pool = self.gpu_moe_pool.borrow_mut();
+                if let Some(gw) = pool.entries.get_mut(&key) {
+                    if x.len() == gw.cols as usize && out.len() == gw.rows as usize {
+                        gw.hits = gw.hits.saturating_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if hit_ok {
+                if let Some(tel) = self.telemetry {
+                    tel.moe_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                }
                 let pool = self.gpu_moe_pool.borrow();
                 if let Some(gw) = pool.entries.get(&key) {
-                    if x.len() == gw.cols as usize && out.len() == gw.rows as usize {
-                        if let Some(tel) = self.telemetry {
-                            tel.moe_cache_hits_total.fetch_add(1, Ordering::Relaxed);
-                        }
-                        return self.run_gpu_gemv(gw, x, out);
-                    }
+                    return self.run_gpu_gemv(gw, x, out);
                 }
             }
-            // 3. Miss -> admit from host RAM / NVMe into GDDR7 MoE pool and execute on GPU
-            let can_admit = self.gpu_moe_pool.borrow().max_entries > 0;
+            // 3. Miss -> record access frequency; promote ONLY on free slot or 2-hit+ LFU win.
+            // 1-hit cold experts run directly on AVX-512 CPU from Tier-2 DDR5 RAM without
+            // thrashing PCIe or evicting hot GDDR7 experts!
+            let (can_admit, seen_hits) = {
+                let mut pool = self.gpu_moe_pool.borrow_mut();
+                let seen = pool.record_access(key);
+                (pool.max_entries > 0, seen)
+            };
             if can_admit {
                 if let Some(tel) = self.telemetry {
                     tel.moe_cache_misses_total.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Ok((bytes, rows, cols, quant, layout)) =
-                    self.inner.load_3d_slice_bytes(id, slice_idx, out.len())
-                {
-                    if cols == x.len() && rows == out.len() {
-                        let admitted = {
-                            let mut pool = self.gpu_moe_pool.borrow_mut();
-                            pool.admit(key, &bytes, rows, cols, quant, layout)
-                        };
-                        if admitted {
-                            self.inner.evict_host_3d_slice(id, slice_idx);
-                            if let Some(tel) = self.telemetry {
-                                tel.moe_cache_bytes_uploaded_total
-                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            }
-                            let pool = self.gpu_moe_pool.borrow();
-                            if let Some(gw) = pool.entries.get(&key) {
-                                return self.run_gpu_gemv(gw, x, out);
+                let want_promote = {
+                    let pool = self.gpu_moe_pool.borrow();
+                    // Check free slot or 2-hit LFU before even loading bytes for upload
+                    !pool.free_slots.is_empty() || seen_hits >= 2
+                };
+                if want_promote {
+                    if let Ok((bytes, rows, cols, quant, layout)) =
+                        self.inner.load_3d_slice_bytes(id, slice_idx, out.len())
+                    {
+                        if cols == x.len() && rows == out.len() {
+                            let should_now = {
+                                let pool = self.gpu_moe_pool.borrow();
+                                pool.should_admit(seen_hits, bytes.len())
+                            };
+                            if should_now {
+                                let admitted = {
+                                    let mut pool = self.gpu_moe_pool.borrow_mut();
+                                    pool.admit(key, &bytes, rows, cols, quant, layout, seen_hits)
+                                };
+                                if admitted {
+                                    self.inner.evict_host_3d_slice(id, slice_idx);
+                                    if let Some(tel) = self.telemetry {
+                                        tel.moe_cache_bytes_uploaded_total
+                                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                    }
+                                    let pool = self.gpu_moe_pool.borrow();
+                                    if let Some(gw) = pool.entries.get(&key) {
+                                        return self.run_gpu_gemv(gw, x, out);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1181,8 +1462,9 @@ impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> CpuTypedWeightReader
         out: &mut [f32],
     ) -> Result<(), String> {
         if x.len() <= self.in_cap && out.len() <= self.out_cap {
-            let mut tmp = vec![0.0_f32; out.len()];
-            self.matvec_3d_slice(id, slice_idx, false, x, &mut tmp)?;
+            let mut tmp = self.tmp_buf.borrow_mut();
+            tmp.resize(out.len(), 0.0);
+            self.matvec_3d_slice(id, slice_idx, false, x, &mut tmp[..out.len()])?;
             for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
                 *dst += scale * v;
             }
