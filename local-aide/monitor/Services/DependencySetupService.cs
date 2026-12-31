@@ -36,26 +36,87 @@ public static class DependencySetupService
         return null;
     }
 
-    public static bool AreCoreRuntimesPresent(string? userProfile = null)
+    public static bool AreCoreRuntimesPresent(string? userProfile = null, string? appBaseDirOverride = null)
     {
         string home = !string.IsNullOrWhiteSpace(userProfile)
             ? userProfile!
             : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (string.IsNullOrWhiteSpace(home)) return true;
 
-        string llamaExe = Path.Combine(home, "local-aide", "engine", "llama-server.exe");
-        string strataLlamaExe = Path.Combine(home, "local-aide", "engine", "strata", "llama-server.exe");
-        string llamaCppExe = Path.Combine(home, "local-aide", "llama-cpp", "llama-server.exe");
-        string binLlamaExe = Path.Combine(home, "local-aide", "bin", "llama-server.exe");
-        bool hasLlama = File.Exists(llamaExe)
-            || File.Exists(strataLlamaExe)
-            || File.Exists(llamaCppExe)
-            || File.Exists(binLlamaExe);
+        string exeDir = !string.IsNullOrWhiteSpace(appBaseDirOverride)
+            ? appBaseDirOverride!
+            : AppContext.BaseDirectory;
 
-        string exeDir = AppContext.BaseDirectory;
+        bool hasOfloEngine = ValidateOfloEngineRuntimes(home, exeDir);
         bool hasVenv = PythonLocator.HasAnyTrainingVenv(home, exeDir);
 
-        return hasLlama && hasVenv;
+        return hasOfloEngine && hasVenv;
+    }
+
+    /// <summary>
+    /// Validates Oflo v8.1+ native inference runtimes (<c>oflo-engine.exe</c>, <c>oflo-rpc.exe</c>, and <c>fatbins/</c>)
+    /// without requiring legacy <c>strata/llama-server.exe</c> or <c>strata/ggml-rpc-server.exe</c>.
+    /// </summary>
+    public static bool ValidateOfloEngineRuntimes(string userProfile, string? appBaseDir = null)
+    {
+        string exeDir = !string.IsNullOrWhiteSpace(appBaseDir) ? appBaseDir! : AppContext.BaseDirectory;
+        var searchDirs = new[]
+        {
+            Path.Combine(userProfile, "local-aide", "bin"),
+            Path.Combine(userProfile, "local-aide", "engine"),
+            Path.Combine(exeDir, "rust", "bin"),
+            exeDir,
+            Path.Combine(exeDir, "..", "rust", "bin")
+        };
+
+        bool hasEngine = false;
+        bool hasRpc = false;
+        bool hasFatbins = false;
+
+        foreach (string dir in searchDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            string full;
+            try { full = Path.GetFullPath(dir); } catch { continue; }
+            if (!Directory.Exists(full)) continue;
+
+            if (!hasEngine && File.Exists(Path.Combine(full, "oflo-engine.exe")))
+                hasEngine = true;
+            if (!hasRpc && File.Exists(Path.Combine(full, "oflo-rpc.exe")))
+                hasRpc = true;
+            if (!hasFatbins)
+            {
+                string fbDir = Path.Combine(full, "fatbins");
+                if (Directory.Exists(fbDir) && Directory.EnumerateFiles(fbDir, "*.fatbin", SearchOption.AllDirectories).GetEnumerator().MoveNext())
+                    hasFatbins = true;
+            }
+        }
+
+        // Also check cuda/fatbins adjacent to exeDir or repo root
+        if (!hasFatbins)
+        {
+            foreach (string fbCandidate in new[]
+            {
+                Path.Combine(exeDir, "fatbins"),
+                Path.Combine(exeDir, "cuda", "fatbins"),
+                Path.Combine(exeDir, "..", "cuda", "fatbins"),
+                Path.Combine(userProfile, "local-aide", "fatbins")
+            })
+            {
+                try
+                {
+                    string fullFb = Path.GetFullPath(fbCandidate);
+                    if (Directory.Exists(fullFb) && Directory.EnumerateFiles(fullFb, "*.fatbin", SearchOption.AllDirectories).GetEnumerator().MoveNext())
+                    {
+                        hasFatbins = true;
+                        break;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        return hasEngine && hasRpc && hasFatbins;
     }
 
     public static (bool Started, string Message) LaunchInstallWizard(string? scriptPathOverride = null)

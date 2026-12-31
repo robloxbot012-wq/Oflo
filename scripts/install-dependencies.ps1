@@ -9,7 +9,7 @@
       3. Node.js LTS (for offload CLI & switch-engine.mjs fallback)
       4. Git for Windows (for repo diff & GitHub activity telemetry)
       5. Ollama (for local GGUF model catalog & fallback inference)
-      6. llama.cpp native runtime (llama-server.exe, llama.dll, ggml-rpc.dll + CUDA/Vulkan runtime DLLs)
+      6. Oflo v8.1 native inference runtime (oflo-engine.exe, oflo-rpc.exe + fatbins/)
       7. Python 3.12 + isolated CUDA/CPU LoRA & DiLoCo training + Graphify virtual environment (.venv)
       8. Private LAN/Ethernet Windows Firewall rules (when elevated) & optional Startup registration
 .EXAMPLE
@@ -168,6 +168,22 @@ function Find-Python312 {
     return $null
 }
 
+function Find-OfloEngine {
+    param([string]$Root)
+    $candidates = @(
+        (Join-Path $Root "rust\bin\oflo-engine.exe"),
+        (Join-Path $Root "oflo-engine.exe"),
+        (Join-Path $env:USERPROFILE "local-aide\bin\oflo-engine.exe"),
+        (Join-Path $env:USERPROFILE "local-aide\engine\oflo-engine.exe")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    $cmd = Get-Command oflo-engine -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) { return $cmd.Source }
+    return $null
+}
+
 function Find-LlamaServer {
     param([string]$Root)
     $candidates = @(
@@ -321,16 +337,21 @@ if (-not $ollamaCmd -and (-not $CheckOnly) -and (-not $SkipOllama)) {
 $ollamaPath = if ($ollamaCmd) { if ($ollamaCmd.Source) { $ollamaCmd.Source } else { $ollamaCmd.FullName } } else { "" }
 Add-DepResult "ollama" "Ollama Local Model Runtime" $(if ($ollamaPath) { "installed" } else { "missing" }) $ollamaPath "GGUF model catalog and fallback inference server"
 
-# 5. llama.cpp native runtime (llama-server.exe + llama.dll + ggml-rpc.dll)
-$llamaServer = Find-LlamaServer -Root $InstallRoot
-if (-not $llamaServer -and (-not $CheckOnly) -and (-not $SkipLlamaCpp)) {
-    try {
-        $llamaServer = Install-LlamaCppRuntime -Root $InstallRoot -GpuInfo $gpu
-    } catch {
-        Write-WarnMsg "llama.cpp auto-download warning: $($_.Exception.Message)"
+# 5. Oflo v8.1 native inference runtime (oflo-engine.exe + oflo-rpc.exe + fatbins/)
+$ofloEngine = Find-OfloEngine -Root $InstallRoot
+if ($ofloEngine) {
+    Add-DepResult "oflo_engine" "Oflo Native Engine (oflo-engine.exe + oflo-rpc.exe)" "installed" $ofloEngine "Zero-llama.cpp CUDA/CPU multi-slot inference & LAN cluster RPC backend"
+} else {
+    $llamaServer = Find-LlamaServer -Root $InstallRoot
+    if (-not $llamaServer -and (-not $CheckOnly) -and (-not $SkipLlamaCpp)) {
+        try {
+            $llamaServer = Install-LlamaCppRuntime -Root $InstallRoot -GpuInfo $gpu
+        } catch {
+            Write-WarnMsg "Fallback runtime auto-download warning: $($_.Exception.Message)"
+        }
     }
+    Add-DepResult "oflo_engine" "Oflo Native Engine (oflo-engine.exe)" $(if ($llamaServer) { "installed" } else { "missing" }) $(if ($llamaServer) { $llamaServer } else { "" }) "Bundled oflo-engine.exe not found; fallback runtime checked"
 }
-Add-DepResult "llama_cpp" "llama.cpp (llama-server.exe + ggml-rpc)" $(if ($llamaServer) { "installed" } else { "missing" }) $(if ($llamaServer) { $llamaServer } else { "" }) "High-speed multi-slot inference & LAN cluster RPC backend"
 
 # 6. Python 3.12 + Training & Graphify .venv
 $pyExe = Find-Python312

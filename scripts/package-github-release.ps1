@@ -153,6 +153,15 @@ if ($graphDll) {
     [void](Copy-FileSafe $graphDll (Join-Path $stageOflo "rust\bin\jstack_graph_engine.dll"))
 }
 
+# Bundle multi-arch CUDA fatbins (common, sm120, sm100, sm8x) if present
+$fatbinsSrcDir = @(
+    (Join-Path $RepoRoot "cuda\fatbins"),
+    (Join-Path $RepoRoot "rust\bin\fatbins")
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($fatbinsSrcDir) {
+    Copy-TreeFiltered -SrcDir $fatbinsSrcDir -DstDir (Join-Path $stageOflo "rust\bin\fatbins") -ExcludeDirs @() -ExcludeFilePatterns @()
+}
+
 # Server Mode v2.1 toolkit
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path $stageOflo "server-mode")
 
@@ -197,6 +206,9 @@ Write-Host "[package] Staging oflo-node-win-x64 (v$Version)..." -ForegroundColor
 [void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-verifyd.exe") (Join-Path $stageNode "oflo-verifyd.exe"))
 [void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-engine.exe") (Join-Path $stageNode "oflo-engine.exe"))
 [void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-rpc.exe") (Join-Path $stageNode "oflo-rpc.exe"))
+if ($fatbinsSrcDir) {
+    Copy-TreeFiltered -SrcDir $fatbinsSrcDir -DstDir (Join-Path $stageNode "fatbins") -ExcludeDirs @() -ExcludeFilePatterns @()
+}
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageNode "app.ico")) }
 
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path $stageNode "server-mode")

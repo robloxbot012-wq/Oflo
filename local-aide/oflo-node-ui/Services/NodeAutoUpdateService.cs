@@ -165,7 +165,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "8.0.0";
+        return "8.1.0";
     }
 
     public static bool TryParseSemVerFull(string? raw, out NodeSemVer parsed, out string normalized)
@@ -323,6 +323,20 @@ public sealed class NodeAutoUpdateService : IDisposable
             }
         }
         return best;
+    }
+
+    /// <summary>
+    /// Validates an extracted OfloNode v8.1+ payload contains <c>oflo-node.exe</c>, <c>oflo-rpc.exe</c>, and <c>fatbins/</c>
+    /// without requiring legacy <c>strata/ggml-rpc-server.exe</c>.
+    /// </summary>
+    public static bool ValidateOfloNodePayload(string rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return false;
+        bool hasNode = Directory.EnumerateFiles(rootDir, "oflo-node.exe", SearchOption.AllDirectories).Any();
+        bool hasRpc = Directory.EnumerateFiles(rootDir, "oflo-rpc.exe", SearchOption.AllDirectories).Any();
+        bool hasFatbins = Directory.EnumerateDirectories(rootDir, "fatbins", SearchOption.AllDirectories)
+            .Any(d => Directory.EnumerateFiles(d, "*.fatbin", SearchOption.AllDirectories).Any());
+        return hasNode && hasRpc && hasFatbins;
     }
 
     /// <summary>
@@ -832,7 +846,7 @@ function Write-ApplyLog([string]$msg) {{
 }}
 
 function Stop-NodeWorkers {{
-    foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd','llama-server','rpc-server','ggml-rpc-server')) {{
+    foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd','oflo-engine','oflo-rpc','llama-server','rpc-server','ggml-rpc-server')) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
 }}
@@ -911,6 +925,9 @@ if (Test-Path -LiteralPath $daemonPrimary) {{ Copy-Item -LiteralPath $daemonPrim
 $stagedUi = Get-ChildItem -LiteralPath $extractDir -Filter 'OfloNode.exe' -Recurse -File | Select-Object -First 1
 $stagedDaemon = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-node.exe' -Recurse -File | Select-Object -First 1
 $stagedVerifyd = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-verifyd.exe' -Recurse -File | Select-Object -First 1
+$stagedEngine = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-engine.exe' -Recurse -File | Select-Object -First 1
+$stagedRpc = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-rpc.exe' -Recurse -File | Select-Object -First 1
+$stagedFatbins = Get-ChildItem -LiteralPath $extractDir -Filter 'fatbins' -Recurse -Directory | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
 $trainClusterDir = Get-ChildItem -LiteralPath $extractDir -Filter 'training-cluster' -Recurse -Directory | Select-Object -First 1
@@ -930,6 +947,19 @@ foreach ($targetExe in $targets) {{
         if (-not $okD) {{ $allOk = $false }}
     }}
     if ($stagedVerifyd) {{ [void](Copy-WithRetry $stagedVerifyd.FullName (Join-Path $dir 'oflo-verifyd.exe')) }}
+    if ($stagedEngine) {{ [void](Copy-WithRetry $stagedEngine.FullName (Join-Path $dir 'oflo-engine.exe')) }}
+    if ($stagedRpc) {{ [void](Copy-WithRetry $stagedRpc.FullName (Join-Path $dir 'oflo-rpc.exe')) }}
+    if ($stagedFatbins) {{
+        $fbDst = Join-Path $dir 'fatbins'
+        New-Item -ItemType Directory -Path $fbDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $stagedFatbins.FullName -Recurse -File -Filter '*.fatbin' | ForEach-Object {{
+            $rel = $_.FullName.Substring($stagedFatbins.FullName.Length).TrimStart('\')
+            $targetFb = Join-Path $fbDst $rel
+            $targetFbParent = Split-Path -Parent $targetFb
+            if (-not (Test-Path -LiteralPath $targetFbParent)) {{ New-Item -ItemType Directory -Path $targetFbParent -Force | Out-Null }}
+            [void](Copy-WithRetry $_.FullName $targetFb)
+        }}
+    }}
     if ($stagedIcon) {{ [void](Copy-WithRetry $stagedIcon.FullName (Join-Path $dir 'app.ico')) }}
     if ($smEntry) {{
         $smDst = Join-Path $dir 'server-mode'

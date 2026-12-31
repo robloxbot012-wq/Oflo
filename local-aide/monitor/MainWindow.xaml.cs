@@ -363,6 +363,7 @@ public partial class MainWindow : Window
                 SidebarRoleText.Text = connState switch
                 {
                     ClusterConnectionState.Connected => baseLabel,
+                    ClusterConnectionState.Degraded when health?.RouterReachable == false => $"{baseLabel} · :{health.ActiveRouterPort} Unreachable",
                     ClusterConnectionState.Degraded => $"{baseLabel} · Syncing",
                     ClusterConnectionState.Reconnecting => $"{baseLabel} · Reconnecting",
                     ClusterConnectionState.Disconnected => $"{baseLabel} · Offline",
@@ -373,6 +374,10 @@ public partial class MainWindow : Window
                 SidebarRoleBtn.ToolTip = connState switch
                 {
                     ClusterConnectionState.Connected => $"Connected to Main Server {activeIp} ({health?.ActiveLinkClass ?? "LAN"})",
+                    ClusterConnectionState.Degraded when health?.RouterReachable == false =>
+                        !string.IsNullOrWhiteSpace(health.LastError)
+                            ? health.LastError
+                            : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
                     ClusterConnectionState.Degraded => $"Monitor connected ({activeIp}) — syncing cluster worker lease...",
                     ClusterConnectionState.Reconnecting => $"Reconnecting to Main Server {activeIp}...",
                     ClusterConnectionState.Disconnected => $"Main Server {activeIp} unreachable — auto-reconnecting",
@@ -400,17 +405,27 @@ public partial class MainWindow : Window
             string tone = connState switch
             {
                 ClusterConnectionState.Connected => "SignalLocal",
-                ClusterConnectionState.Reconnecting or ClusterConnectionState.Connecting => "SignalWarning",
+                ClusterConnectionState.Degraded or ClusterConnectionState.Reconnecting or ClusterConnectionState.Connecting => "SignalWarning",
                 ClusterConnectionState.Disconnected or ClusterConnectionState.AuthRejected => "SignalDanger",
                 _ => "SignalWarning"
             };
-            SidebarRoleText.Text = connState == ClusterConnectionState.Disconnected
-                ? "Client PC · Offline"
-                : (connState == ClusterConnectionState.Reconnecting ? "Client PC · Reconnecting" : "Client PC");
+            SidebarRoleText.Text = connState switch
+            {
+                ClusterConnectionState.Disconnected => "Client PC · Offline",
+                ClusterConnectionState.Reconnecting => "Client PC · Reconnecting",
+                ClusterConnectionState.Degraded when health?.RouterReachable == false => $"Client PC · :{health.ActiveRouterPort} Unreachable",
+                ClusterConnectionState.Degraded => "Client PC · Degraded",
+                _ => "Client PC"
+            };
             SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, tone);
             SidebarRoleBtn.ToolTip = connState switch
             {
                 ClusterConnectionState.Connected => $"Client PC connected to {activeIp}",
+                ClusterConnectionState.Degraded when health?.RouterReachable == false =>
+                    !string.IsNullOrWhiteSpace(health.LastError)
+                        ? health.LastError
+                        : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
+                ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(health?.LastError) ? health!.LastError : $"Client PC degraded ({activeIp})",
                 ClusterConnectionState.Reconnecting => $"Client PC reconnecting to {activeIp}...",
                 ClusterConnectionState.Disconnected => $"Client PC offline — {activeIp} unreachable",
                 ClusterConnectionState.AuthRejected => $"Pairing revoked by {activeIp} — re-pair required",

@@ -498,6 +498,38 @@ public sealed partial class StatsPoller
         string activeIp = !string.IsNullOrWhiteSpace(_activeServerHost)
             ? _activeServerHost
             : (candidates.Count > 0 ? candidates[0] : cfg.LanHost.Ip);
+        int activeMonitorPort = ResolveMonitorPortForHost(activeIp);
+        int activeRouterPort = cfg.LanHost.RouterPort is >= 1 and <= 65535 ? cfg.LanHost.RouterPort : 11434;
+
+        bool routerReachable = false;
+        if (monitorReachable)
+        {
+            if (RemoteRouterHealthProbeOverride != null)
+            {
+                try
+                {
+                    using var routerCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    routerCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                    routerReachable = await RemoteRouterHealthProbeOverride(activeIp, activeRouterPort, routerCts.Token).ConfigureAwait(false);
+                }
+                catch { routerReachable = false; }
+            }
+            else if (RemoteStatsFetcherOverride != null)
+            {
+                // Synthetic test mock for :11435 without a router override: preserve existing mock behavior.
+                routerReachable = true;
+            }
+            else
+            {
+                routerReachable = await OfloControlClient.ProbeInferenceRouterHealthAsync(activeIp, activeRouterPort, _cts.Token).ConfigureAwait(false);
+            }
+
+            if (!routerReachable && (DateTime.UtcNow - _lastRouterEnsureHealUtc).TotalSeconds >= 15.0)
+            {
+                _lastRouterEnsureHealUtc = DateTime.UtcNow;
+                await TrySelfHealRemoteRouterAsync(activeIp, activeMonitorPort, activeRouterPort).ConfigureAwait(false);
+            }
+        }
 
         bool leaseConfirmed = !requiresLease || (monitorReachable && IsLocalMachineConfirmedInCluster(cfg, LatestClusterStatus, _lastRawRemoteContributingNodes));
         if (monitorReachable && requiresLease && !leaseConfirmed)
@@ -521,7 +553,9 @@ public sealed partial class StatsPoller
         }
         else if (monitorReachable)
         {
-            if (!requiresLease || leaseConfirmed)
+            if (!routerReachable)
+                state = ClusterConnectionState.Degraded;
+            else if (!requiresLease || leaseConfirmed)
                 state = ClusterConnectionState.Connected;
             else
                 state = _splitBrainMissStreak >= 2 ? ClusterConnectionState.Degraded : ClusterConnectionState.Connecting;
@@ -540,6 +574,8 @@ public sealed partial class StatsPoller
         string errMsg = state switch
         {
             ClusterConnectionState.Connected => "",
+            ClusterConnectionState.Degraded when !routerReachable =>
+                $"Control reachable ({activeIp}:{activeMonitorPort}), inference port :{activeRouterPort} unreachable — check firewall or router",
             ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError)
                 ? LatestLocalClusterStatus!.LocalWorkerError!
                 : $"Monitor connected ({activeIp}:11435), syncing cluster worker lease (:11438)...",
@@ -552,11 +588,13 @@ public sealed partial class StatsPoller
         {
             State = state,
             MonitorReachable = monitorReachable,
+            RouterReachable = routerReachable,
             ClusterLeaseConfirmed = leaseConfirmed,
             RequiresClusterLease = requiresLease,
             HostName = string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? activeIp : cfg.LanHost.HostName,
             ActiveServerIp = activeIp,
-            ActiveMonitorPort = ResolveMonitorPortForHost(activeIp),
+            ActiveMonitorPort = activeMonitorPort,
+            ActiveRouterPort = activeRouterPort,
             ActiveLinkClass = ClassifyLinkLabelForIp(activeIp),
             LastRttMs = _lastRemoteRttMs,
             CandidateEndpoints = candidates,
@@ -565,6 +603,33 @@ public sealed partial class StatsPoller
             LastError = errMsg,
             LastSelfHealAction = _lastSelfHealAction
         });
+    }
+
+    private async Task TrySelfHealRemoteRouterAsync(string activeIp, int monitorPort, int routerPort)
+    {
+        try
+        {
+            string? bearer = _ofloStore.LoadSecrets().PairedHostToken;
+            using var healCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            healCts.CancelAfter(TimeSpan.FromSeconds(10));
+            bool ok;
+            if (RemoteRouterEnsureOverride != null)
+            {
+                ok = await RemoteRouterEnsureOverride(activeIp, monitorPort, bearer, healCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var res = await _controlClient.EnsureEngineAsync(activeIp, monitorPort, bearer, healCts.Token).ConfigureAwait(false);
+                ok = res.Ok;
+            }
+            _lastSelfHealAction = ok
+                ? $"Requested router self-heal on {activeIp}:{monitorPort} for inference :{routerPort}"
+                : $"Router self-heal on {activeIp}:{monitorPort} did not restore :{routerPort} — check firewall";
+        }
+        catch (Exception ex)
+        {
+            _lastSelfHealAction = $"Router self-heal request failed ({ex.Message})";
+        }
     }
 
     private void PublishConnectionHealth(ConnectionHealthSnapshot health)

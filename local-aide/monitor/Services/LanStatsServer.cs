@@ -2819,7 +2819,7 @@ public sealed partial class LanStatsServer : IDisposable
         cur.State = "failed";
         cur.Stage = isClusterLaunch ? "cluster_error" : "startup_error";
         cur.StageDetail = isClusterLaunch
-            ? $"Cluster trainer exited (code {exitCode} after {aliveSecs:0.1}s): {errSummary}"
+            ? $"Cluster trainer exited (code {exitCode} after {aliveSecs:0.0}s): {errSummary}"
             : $"Trainer exited (code {exitCode}): {errSummary}";
         cur.LastResult = errSummary;
         cur.Pid = 0;
@@ -2827,7 +2827,7 @@ public sealed partial class LanStatsServer : IDisposable
         if (isClusterLaunch)
         {
             cur.ClusterError = errSummary;
-            cur.DegradedSoloReason = $"Cluster launch exited early (code {exitCode} after {aliveSecs:0.1}s); silent solo fallback is disabled.";
+            cur.DegradedSoloReason = $"Cluster launch exited early (code {exitCode} after {aliveSecs:0.0}s); silent solo fallback is disabled.";
         }
         if (tailSnapshot.Count > 0)
             cur.LogTail = tailSnapshot;
@@ -2875,9 +2875,9 @@ public sealed partial class LanStatsServer : IDisposable
                 {
                     string errSummary = tailSnapshot.LastOrDefault(l => l.Contains("[ERR]", StringComparison.Ordinal) || l.Contains("FATAL", StringComparison.OrdinalIgnoreCase))
                         ?? tailSnapshot.LastOrDefault()
-                        ?? $"Training script exited with code {exitCode} after {aliveSecs:0.1}s";
+                        ?? $"Training script exited with code {exitCode} after {aliveSecs:0.0}s";
 
-                    RecordRecoveryError("TrainingProcessExit", null, $"PID {pid} exit={exitCode} ({aliveSecs:0.1}s): {errSummary}");
+                    RecordRecoveryError("TrainingProcessExit", null, $"PID {pid} exit={exitCode} ({aliveSecs:0.0}s): {errSummary}");
 
                     // Disarm continuous auto-resume on failed training exit so broken setups never loop.
                     WriteContinuousModeEnabled(false);
@@ -2887,7 +2887,7 @@ public sealed partial class LanStatsServer : IDisposable
                     // Surface explicit clusterError / degradedSoloReason telemetry directly to the UI.
                     if (isClusterLaunch && !File.Exists(EffectiveStopFlagPath) && !_cts.IsCancellationRequested)
                     {
-                        RecordRecoveryError("ClusterTrainError", null, $"Cluster launch failed (exit={exitCode}, {aliveSecs:0.1}s): {errSummary}");
+                        RecordRecoveryError("ClusterTrainError", null, $"Cluster launch failed (exit={exitCode}, {aliveSecs:0.0}s): {errSummary}");
                     }
 
                     // Write exact captured stderr/stdout into training-status.json so UI never shows blind "dead PID"
@@ -3266,7 +3266,7 @@ public sealed partial class LanStatsServer : IDisposable
             catch { return false; }
         }
 
-        if (engineMode == "llama-server")
+        if (engineMode == "oflo-engine" || engineMode == "llama-server")
         {
             try
             {
@@ -3551,9 +3551,9 @@ public sealed partial class LanStatsServer : IDisposable
         _lastLivenessProbeUtc = DateTime.UtcNow;
         try
         {
-            if (mode == "llama-server")
+            if (mode == "oflo-engine" || mode == "llama-server")
             {
-                // Zero-token health probe: NEVER POST /api/chat in llama-server mode (prevents Slot 0 KV-cache eviction).
+                // Zero-token health probe: NEVER POST /api/chat in native engine mode (prevents Slot 0 KV-cache eviction).
                 if (await ProbeLlamaServerHealthAsync(_livenessHttp, RouterHealthUrlOverride, EngineHealthUrlOverride, ct))
                 {
                     _livenessFailStreak = 0;
@@ -5453,6 +5453,12 @@ public sealed partial class LanStatsServer : IDisposable
                     await HandleStrataToggleAsync(stream, remoteIp, headerRead);
                     return;
                 }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                    && cleanPath.Equals("/oflo/engine/ensure", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleEngineEnsureAsync(stream, remoteIp, headerRead);
+                    return;
+                }
                 if (method.Equals("GET", StringComparison.OrdinalIgnoreCase)
                     && cleanPath.Equals("/oflo/engine/log", StringComparison.OrdinalIgnoreCase))
                 {
@@ -6349,6 +6355,58 @@ public sealed partial class LanStatsServer : IDisposable
         {
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
         }
+    }
+
+    private async Task HandleEngineEnsureAsync(
+        NetworkStream stream,
+        IPAddress? remoteIp,
+        HttpHeaderReadResult headerRead)
+    {
+        var (allowDirectCluster, onPhysicalWiredNicForCluster) = ResolveClusterDirectEthernetContext(remoteIp);
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster))
+        {
+            await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            return;
+        }
+        var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+            remoteIp,
+            headerRead.Headers,
+            ResolveExpectedHostToken(),
+            allowEthernetDirectLinkLocal: allowDirectCluster,
+            peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
+        if (!ofloAllowed)
+        {
+            await WriteResponseAsync(stream, errStatus, errJson);
+            return;
+        }
+        if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+        {
+            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+            return;
+        }
+
+        string engineMode = GetConfiguredEngineMode();
+        bool healthy = await ProbeInferenceHealthAsync(engineMode, _cts.Token);
+        if (!healthy)
+        {
+            try
+            {
+                await TryAutoRecoverInferenceAsync(_cts.Token, bypassBackoff: true);
+                healthy = await ProbeInferenceHealthAsync(engineMode, _cts.Token);
+            }
+            catch { }
+        }
+
+        string payload = JsonSerializer.Serialize(new
+        {
+            ok = healthy,
+            routerHealthy = healthy,
+            engineMode,
+            message = healthy
+                ? $"Inference router healthy ({engineMode})."
+                : $"Inference router did not respond after ensure ({engineMode}); check local firewall or engine logs."
+        });
+        await WriteResponseAsync(stream, healthy ? "200 OK" : "503 Service Unavailable", payload);
     }
 
     private async Task HandleStrataToggleAsync(

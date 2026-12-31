@@ -92,6 +92,7 @@ public sealed partial class StatsPoller : IDisposable
     private int _splitBrainMissStreak = 0;
     private List<ContributingGpuNodeDto>? _lastRawRemoteContributingNodes;
     private DateTime _lastSplitBrainHealUtc = DateTime.MinValue;
+    private DateTime _lastRouterEnsureHealUtc = DateTime.MinValue;
     private DateTime _lastServerRediscoveryUtc = DateTime.MinValue;
     private double? _lastRemoteRttMs;
     private string _lastRemoteError = "";
@@ -111,6 +112,8 @@ public sealed partial class StatsPoller : IDisposable
     internal Func<GpuInfo>? LocalGpuProbeOverride { get; set; }
     internal Func<long>? LocalRamMbProbeOverride { get; set; }
     internal Func<string, int, string?, CancellationToken, Task<StatsSnapshot?>>? RemoteStatsFetcherOverride { get; set; }
+    internal Func<string, int, CancellationToken, Task<bool>>? RemoteRouterHealthProbeOverride { get; set; }
+    internal Func<string, int, string?, CancellationToken, Task<bool>>? RemoteRouterEnsureOverride { get; set; }
     internal Func<string, int, string?, CancellationToken, Task<int?>>? RemotePairStatusCheckerOverride { get; set; }
     internal Func<string, IReadOnlyList<string>, CancellationToken, Task<bool>>? SplitBrainSelfHealOverride { get; set; }
     internal Func<CancellationToken, Task<IReadOnlyList<DiscoveredLanHost>>>? LanDiscoveryScanOverride { get; set; }

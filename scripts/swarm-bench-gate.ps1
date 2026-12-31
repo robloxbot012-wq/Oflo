@@ -4,7 +4,7 @@
     Oflo v8 (oflo-engine) benchmark-gated verification harness for Phase 0-4 and 50-subagent optimization waves.
     Enforces:
       1. Disjoint file ownership (optional -AllowedPrefixes)
-      2. Zero-llama.cpp & zero-cudart/cublas/mtmd PE import + clean-PATH purity gate (all 5 binaries: oflo-engine, oflo-rpc, oflo-bench, oflo-verifyd, jstack-router)
+      2. Zero-llama.cpp & zero-cudart/cublas/mtmd PE import + clean-PATH purity gate (all 6 binaries: oflo-engine, oflo-rpc, oflo-bench, oflo-verifyd, jstack-router, oflo-node)
       3. 0 ULP OfloTile128 repack identity gate (cargo test -p oflo-bw)
       4. Deterministic lossless parity gate (oflo-bench --mode parity: 0 greedy div, L_inf <= 1e-2, cos >= 0.9999)
       5. Hybrid split determinism (100%/60%/20% <= 1e-4) + CoW DeltaNet SSM rollback + 2-stage RPC parity
@@ -56,6 +56,7 @@ $ofloRpcExe = Join-Path $binDir 'oflo-rpc.exe'
 $ofloBenchExe = Join-Path $binDir 'oflo-bench.exe'
 $ofloVerifydExe = Join-Path $binDir 'oflo-verifyd.exe'
 $jstackRouterExe = Join-Path $binDir 'jstack-router.exe'
+$ofloNodeExe = Join-Path $binDir 'oflo-node.exe'
 
 $gateFailures = New-Object 'System.Collections.Generic.List[string]'
 $metrics = [ordered]@{
@@ -274,7 +275,8 @@ function Test-PurityGate {
     $okBench   = Test-SingleBinaryPurity -ExePath $ofloBenchExe   -DumpbinExe $dumpbin -SmokeMode 'help'
     $okVerifyd = Test-SingleBinaryPurity -ExePath $ofloVerifydExe -DumpbinExe $dumpbin -SmokeMode 'help'
     $okRouter  = Test-SingleBinaryPurity -ExePath $jstackRouterExe -DumpbinExe $dumpbin -SmokeMode 'daemon'
-    return ($okEngine -and $okRpc -and $okBench -and $okVerifyd -and $okRouter)
+    $okNode    = Test-SingleBinaryPurity -ExePath $ofloNodeExe    -DumpbinExe $dumpbin -SmokeMode 'help'
+    return ($okEngine -and $okRpc -and $okBench -and $okVerifyd -and $okRouter -and $okNode)
 }
 
 function Test-RepackGate {

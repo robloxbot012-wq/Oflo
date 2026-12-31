@@ -1628,11 +1628,13 @@ public sealed record ConnectionHealthSnapshot
 {
     public ClusterConnectionState State { get; init; } = ClusterConnectionState.Unpaired;
     public bool MonitorReachable { get; init; }
+    public bool RouterReachable { get; init; } = true;
     public bool ClusterLeaseConfirmed { get; init; }
     public bool RequiresClusterLease { get; init; }
     public string HostName { get; init; } = "";
     public string ActiveServerIp { get; init; } = "";
     public int ActiveMonitorPort { get; init; } = 11435;
+    public int ActiveRouterPort { get; init; } = 11434;
     public string ActiveLinkClass { get; init; } = "";
     public double? LastRttMs { get; init; }
     public IReadOnlyList<string> CandidateEndpoints { get; init; } = Array.Empty<string>();

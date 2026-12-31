@@ -212,13 +212,44 @@ public sealed class NodeStrataTrainingTelemetry
     public string? ExportedGgufLoraPathSnake { get => null; set { if (value != null && _exportedGgufLoraPath == null) _exportedGgufLoraPath = value; } }
 }
 
+public sealed class NodeGpuCapabilities
+{
+    public string DeviceName { get; set; } = string.Empty;
+    public int SmMajor { get; set; }
+    public int SmMinor { get; set; }
+    public string SmArch { get; set; } = string.Empty;
+    public string ExecutionTrack { get; set; } = "cpu";
+    public ulong TotalVramMib { get; set; }
+    public ulong FreeVramMib { get; set; }
+    public ulong? DxgiHeadroomMib { get; set; }
+    public bool SupportsNvfp4 { get; set; }
+    public bool SupportsFp8 { get; set; }
+    public bool SupportsBf16 { get; set; }
+    public bool SupportsL2Persist { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ForcedTrack { get; set; }
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+public sealed class NodeOfrpV2Info
+{
+    public bool Supported { get; set; }
+    public int ProtocolVersion { get; set; } = 2;
+    public bool PipelinedTransport { get; set; }
+    public bool EpochFencing { get; set; }
+    public List<string> WireDtypes { get; set; } = new();
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
 public sealed class NodeApplianceStatus
 {
     public int SchemaVersion { get; set; } = 1;
     public string NodeId { get; set; } = string.Empty;
     public string MachineName { get; set; } = Environment.MachineName;
     public bool DaemonOnline { get; set; }
-    public string DaemonVersion { get; set; } = "8.0.0";
+    public string DaemonVersion { get; set; } = "8.1.0";
     public string DaemonUrl { get; set; } = "http://127.0.0.1:11438";
     public NodeOperatingState OperatingState { get; set; } = NodeOperatingState.Standby;
     public double RamTotalMb { get; set; }
@@ -294,6 +325,18 @@ public sealed class NodeApplianceStatus
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("strata_training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NodeStrataTrainingTelemetry? StrataTrainingSnake { get => null; set { if (value != null && _strataTraining == null) _strataTraining = value; } }
 
+    private NodeGpuCapabilities? _gpuCapabilities;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeGpuCapabilities? GpuCapabilities { get => _gpuCapabilities; set => _gpuCapabilities = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("gpu_capabilities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeGpuCapabilities? GpuCapabilitiesSnake { get => null; set { if (value != null && _gpuCapabilities == null) _gpuCapabilities = value; } }
+
+    private NodeOfrpV2Info? _ofrpV2;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeOfrpV2Info? OfrpV2 { get => _ofrpV2; set => _ofrpV2 = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("ofrp_v2"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeOfrpV2Info? OfrpV2Snake { get => null; set { if (value != null && _ofrpV2 == null) _ofrpV2 = value; } }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ConnectionState { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -321,7 +364,7 @@ public sealed class NodeApplianceStatus
             SchemaVersion = 1,
             MachineName = Environment.MachineName,
             DaemonOnline = false,
-            DaemonVersion = "8.0.0",
+            DaemonVersion = "8.1.0",
             DaemonUrl = string.IsNullOrWhiteSpace(daemonUrl) ? "http://127.0.0.1:11438" : daemonUrl,
             OperatingState = NodeOperatingState.Standby,
             Network = detectedNetwork ?? new NodeNetworkInfo { TransportMode = ClusterTransportMode.Auto },
@@ -379,7 +422,7 @@ public sealed class NodeSelfTestReport
 {
     public bool Ok { get; set; }
     public string App { get; set; } = "OfloNode";
-    public string Version { get; set; } = "8.0.0";
+    public string Version { get; set; } = "8.1.0";
     public string ServerModeDefault { get; set; } = "Aggressive";
     public bool ClusterApplianceDefault { get; set; } = true;
     public string TransportDefault { get; set; } = "Auto";

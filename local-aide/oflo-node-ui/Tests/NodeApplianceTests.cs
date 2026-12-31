@@ -489,10 +489,10 @@ public sealed class NodeApplianceTests
         Assert.DoesNotContain("zstd", wiredLine);
         Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
 
-        // Version 8.0.0 metadata check
+        // Version 8.1.0 metadata check
         var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
-        Assert.Equal("8.0.0", report.Version);
-        Assert.Equal("8.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
+        Assert.Equal("8.1.0", report.Version);
+        Assert.Equal("8.1.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 
     [Fact]
@@ -611,5 +611,89 @@ public sealed class NodeApplianceTests
         baseStatus.ConnectionState = "auth_rejected";
         Assert.Equal("PAIRING REJECTED — RE-PAIR", NodeApplianceFormatting.FormatHeaderBanner(baseStatus));
         Assert.Contains("TOKEN REJECTED", NodeApplianceFormatting.FormatPairedCoordinatorLine(baseStatus));
+    }
+
+    [Fact]
+    public void NodeApplianceStatus_DeserializesAdditiveGpuCapabilitiesAndOfrpV2Cleanly()
+    {
+        string camelJson = @"{
+          ""daemonOnline"": true,
+          ""daemonVersion"": ""8.1.0"",
+          ""gpuCapabilities"": {
+            ""deviceName"": ""NVIDIA GeForce RTX 5080"",
+            ""smMajor"": 12,
+            ""smMinor"": 0,
+            ""smArch"": ""sm_120a"",
+            ""executionTrack"": ""sm120"",
+            ""totalVramMib"": 16303,
+            ""freeVramMib"": 15200,
+            ""dxgiHeadroomMib"": 14800,
+            ""supportsNvfp4"": true,
+            ""supportsFp8"": true,
+            ""supportsBf16"": true,
+            ""supportsL2Persist"": true,
+            ""futureField"": 42
+          },
+          ""ofrpV2"": {
+            ""supported"": true,
+            ""protocolVersion"": 2,
+            ""pipelinedTransport"": true,
+            ""epochFencing"": true,
+            ""wireDtypes"": [""f32"", ""bf16_exact"", ""scaled_fp8_e4m3""]
+          }
+        }";
+
+        var camel = JsonSerializer.Deserialize<NodeApplianceStatus>(camelJson, NodeJson.Options);
+        Assert.NotNull(camel);
+        Assert.NotNull(camel!.GpuCapabilities);
+        Assert.Equal("sm_120a", camel.GpuCapabilities!.SmArch);
+        Assert.Equal("sm120", camel.GpuCapabilities.ExecutionTrack);
+        Assert.True(camel.GpuCapabilities.SupportsNvfp4);
+        Assert.Equal(14800UL, camel.GpuCapabilities.DxgiHeadroomMib);
+        Assert.NotNull(camel.OfrpV2);
+        Assert.True(camel.OfrpV2!.Supported);
+        Assert.Equal(2, camel.OfrpV2.ProtocolVersion);
+        Assert.True(camel.OfrpV2.PipelinedTransport);
+        Assert.Contains("f32", camel.OfrpV2.WireDtypes);
+
+        string snakeJson = @"{
+          ""daemonOnline"": true,
+          ""gpu_capabilities"": {
+            ""deviceName"": ""RTX 4090"",
+            ""smArch"": ""sm_89"",
+            ""executionTrack"": ""sm8x""
+          },
+          ""ofrp_v2"": {
+            ""supported"": true,
+            ""protocolVersion"": 2,
+            ""epochFencing"": true
+          }
+        }";
+        var snake = JsonSerializer.Deserialize<NodeApplianceStatus>(snakeJson, NodeJson.Options);
+        Assert.NotNull(snake?.GpuCapabilities);
+        Assert.Equal("sm8x", snake!.GpuCapabilities!.ExecutionTrack);
+        Assert.NotNull(snake.OfrpV2);
+        Assert.True(snake.OfrpV2!.EpochFencing);
+    }
+
+    [Fact]
+    public void NodeAutoUpdateService_ValidateOfloNodePayload_ValidatesNodeRpcFatbinsWithoutLegacyStrata()
+    {
+        string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "oflo-node-val-" + Guid.NewGuid().ToString("N"));
+        string fbDir = System.IO.Path.Combine(tmp, "fatbins", "sm8x");
+        System.IO.Directory.CreateDirectory(fbDir);
+        try
+        {
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(tmp, "oflo-node.exe"), new byte[] { 0x4D, 0x5A });
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(tmp, "oflo-rpc.exe"), new byte[] { 0x4D, 0x5A });
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(fbDir, "mla_csa2_sm8x.fatbin"), new byte[] { 0x01, 0x02 });
+
+            Assert.True(NodeAutoUpdateService.ValidateOfloNodePayload(tmp));
+            Assert.False(System.IO.File.Exists(System.IO.Path.Combine(tmp, "strata", "ggml-rpc-server.exe")));
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(tmp, true); } catch { }
+        }
     }
 }

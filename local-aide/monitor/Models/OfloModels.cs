@@ -378,12 +378,12 @@ public sealed record ActiveModelSelection(
     [property: JsonPropertyName("nativeContextLength")] int NativeContextLength,
     [property: JsonPropertyName("ggufPaths")] string[] GgufPaths,
     [property: JsonPropertyName("capabilities")] ModelCapabilityFlags Capabilities,
-    [property: JsonPropertyName("engineMode")] string EngineMode = "llama-server",
+    [property: JsonPropertyName("engineMode")] string EngineMode = "oflo-engine",
     [property: JsonPropertyName("gguf")] GgufHeaderInfo? Gguf = null
 )
 {
     public static ActiveModelSelection Empty { get; } = new(
-        "", "", "", "", "", 0, 0, Array.Empty<string>(), ModelCapabilityFlags.SafeDefault, "llama-server", null);
+        "", "", "", "", "", 0, 0, Array.Empty<string>(), ModelCapabilityFlags.SafeDefault, "oflo-engine", null);
 }
 
 public sealed record SlotConfig(

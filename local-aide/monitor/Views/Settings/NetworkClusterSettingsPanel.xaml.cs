@@ -213,12 +213,16 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ? $" · {health.CandidateEndpoints.Count} redundant links"
             : "";
 
+        int routerPort = health is { ActiveRouterPort: > 0 } ? health.ActiveRouterPort : (cfg.LanHost.RouterPort > 0 ? cfg.LanHost.RouterPort : 11434);
         var state = health?.State ?? ClusterConnectionState.Connecting;
         return state switch
         {
             ClusterConnectionState.Connected => (
                 $"CONNECTED TO MAIN SERVER PC: {hostName} ({activeIp}:{port}{linkPart}{rttPart}{backupPart})",
                 "SignalLocal"),
+            ClusterConnectionState.Degraded when health?.RouterReachable == false => (
+                $"CONTROL REACHABLE, INFERENCE PORT :{routerPort} UNREACHABLE: {hostName} ({activeIp}:{port}{linkPart}) — check firewall or router",
+                "SignalWarning"),
             ClusterConnectionState.Degraded => (
                 $"SYNCING CLUSTER WORKER: {hostName} ({activeIp}:{port}{linkPart}) — Monitor online, self-healing worker lease...",
                 "SignalWarning"),
@@ -1406,7 +1410,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             topGrid.Children.Add(rightBadges);
 
             string vramLabel = node.VramTotalMb > 0
-                ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.1}/{node.VramTotalMb / 1024.0:0.1} GB")
+                ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.0}/{node.VramTotalMb / 1024.0:0.0} GB")
                 : "0 GB";
             string tpsLabel = node.ThroughputMetric > 0.05
                 ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.0} samp/s")

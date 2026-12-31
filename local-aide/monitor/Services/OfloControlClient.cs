@@ -73,6 +73,22 @@ public sealed record OfloRevokeResponse(
     [property: JsonPropertyName("tokenRotated")] bool TokenRotated
 );
 
+public sealed record OfloEngineEnsureResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("routerHealthy")] bool RouterHealthy = false,
+    [property: JsonPropertyName("engineMode")] string EngineMode = "oflo-engine",
+    [property: JsonPropertyName("message")] string Message = ""
+);
+
+public sealed record PromptDispatchResult(
+    bool Ok,
+    int StatusCode,
+    string Body,
+    string Error = "",
+    bool TriggeredSelfHeal = false,
+    bool UsedLocalFallback = false
+);
+
 public sealed record OfloModelsResponse(
     [property: JsonPropertyName("models")] List<OllamaModelDescriptor> Models,
     [property: JsonPropertyName("activeModelTag")] string ActiveModelTag,
@@ -1601,6 +1617,168 @@ public sealed class OfloControlClient : IDisposable
         }
         catch { }
         return rawBody.Length > 512 ? rawBody[..512] : rawBody;
+    }
+
+    private static readonly HttpClient RouterProbeHttp =
+        OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromMilliseconds(2500),
+            connectTimeout: TimeSpan.FromSeconds(2));
+
+    private static readonly HttpClient PromptDispatchHttp =
+        OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromSeconds(120),
+            connectTimeout: TimeSpan.FromSeconds(3));
+
+    /// <summary>
+    /// Probes the inference router port (<c>:11434</c>) directly with a bounded 2s TCP connect / 2.5s total timeout.
+    /// Checks <c>/router/health</c> first and falls back to <c>/health</c> on 404/405.
+    /// Prevents false-green "Connected" UI when control <c>:11435</c> is reachable but <c>:11434</c> is blocked or stopped.
+    /// </summary>
+    public static async Task<bool> ProbeInferenceRouterHealthAsync(
+        string hostIp,
+        int routerPort = 11434,
+        CancellationToken ct = default,
+        HttpClient? httpOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(hostIp)) return false;
+        int port = routerPort is >= 1 and <= 65535 ? routerPort : 11434;
+        var client = httpOverride ?? RouterProbeHttp;
+        string baseUrl = $"http://{hostIp.Trim()}:{port}";
+
+        foreach (string path in new[] { "/router/health", "/health" })
+        {
+            try
+            {
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                using var resp = await client.GetAsync(baseUrl + path, probeCts.Token).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode) return true;
+                if (resp.StatusCode != HttpStatusCode.NotFound && resp.StatusCode != HttpStatusCode.MethodNotAllowed)
+                    return false;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Requests the Main Server over control port <c>:11435</c> to ensure/self-heal its inference router (<c>:11434</c>).
+    /// </summary>
+    public Task<OfloApiResult<OfloEngineEnsureResponse>> EnsureEngineAsync(
+        string? hostIpOverride = null,
+        int? monitorPortOverride = null,
+        string? bearerTokenOverride = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonAsync<OfloEngineEnsureResponse>(
+            HttpMethod.Post,
+            "/oflo/engine/ensure",
+            bodyObj: new { },
+            includeBearer: true,
+            hostIpOverride: hostIpOverride,
+            monitorPortOverride: monitorPortOverride,
+            bearerTokenOverride: bearerTokenOverride,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    /// <summary>
+    /// Dispatches a JSON prompt request with a strict 3-second TCP connect timeout (never 21s Winsock 10060 hang).
+    /// On connect failure/timeout, triggers router ensure/self-heal over <c>:11435</c> and retries once;
+    /// if still unreachable and <paramref name="allowLocalFallbackOnGpuHost"/> is true, falls back cleanly to local <c>127.0.0.1:11434</c>.
+    /// </summary>
+    public async Task<PromptDispatchResult> DispatchPromptWithSelfHealAsync(
+        Uri primaryRouterUri,
+        string jsonPayload,
+        string? controlHostIp = null,
+        int controlMonitorPort = LanStatsServer.DefaultPort,
+        string? bearerToken = null,
+        bool allowLocalFallbackOnGpuHost = false,
+        HttpClient? promptHttpOverride = null,
+        Func<CancellationToken, Task<bool>>? ensureOverride = null,
+        CancellationToken ct = default)
+    {
+        if (primaryRouterUri == null)
+            return new PromptDispatchResult(false, 0, "", "Primary router URI is required.");
+
+        var client = promptHttpOverride ?? PromptDispatchHttp;
+
+        static async Task<(bool Ok, bool TransportError, int StatusCode, string Body, string Error)> TryPostOnceAsync(
+            HttpClient http, Uri uri, string payload, CancellationToken token)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, uri)
+                {
+                    Content = new StringContent(payload ?? "{}", Encoding.UTF8, "application/json")
+                };
+                using var resp = await http.SendAsync(req, token).ConfigureAwait(false);
+                string body = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                int code = (int)resp.StatusCode;
+                return resp.IsSuccessStatusCode
+                    ? (true, false, code, body, "")
+                    : (false, false, code, body, $"HTTP {code} ({resp.ReasonPhrase})");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return (false, true, 0, "", ex.Message);
+            }
+        }
+
+        var first = await TryPostOnceAsync(client, primaryRouterUri, jsonPayload, ct).ConfigureAwait(false);
+        if (first.Ok || !first.TransportError)
+            return new PromptDispatchResult(first.Ok, first.StatusCode, first.Body, first.Error);
+
+        // Connect timeout / socket failure: trigger router self-heal over :11435
+        bool triggeredHeal = false;
+        try
+        {
+            triggeredHeal = true;
+            if (ensureOverride != null)
+            {
+                await ensureOverride(ct).ConfigureAwait(false);
+            }
+            else if (!string.IsNullOrWhiteSpace(controlHostIp))
+            {
+                await EnsureEngineAsync(controlHostIp, controlMonitorPort, bearerToken, ct).ConfigureAwait(false);
+            }
+        }
+        catch { }
+
+        // Retry primary once after self-heal
+        var second = await TryPostOnceAsync(client, primaryRouterUri, jsonPayload, ct).ConfigureAwait(false);
+        if (second.Ok || !second.TransportError)
+            return new PromptDispatchResult(second.Ok, second.StatusCode, second.Body, second.Error, TriggeredSelfHeal: triggeredHeal);
+
+        // Clean local fallback when running on a GPU-capable host
+        bool isLoopback = string.Equals(primaryRouterUri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(primaryRouterUri.Host, "localhost", StringComparison.OrdinalIgnoreCase);
+        if (allowLocalFallbackOnGpuHost && !isLoopback)
+        {
+            var localUri = new Uri($"http://127.0.0.1:11434{primaryRouterUri.PathAndQuery}", UriKind.Absolute);
+            var fallback = await TryPostOnceAsync(client, localUri, jsonPayload, ct).ConfigureAwait(false);
+            if (fallback.Ok)
+                return new PromptDispatchResult(true, fallback.StatusCode, fallback.Body, "", TriggeredSelfHeal: triggeredHeal, UsedLocalFallback: true);
+        }
+
+        return new PromptDispatchResult(
+            false,
+            0,
+            "",
+            $"Inference port :{primaryRouterUri.Port} on {primaryRouterUri.Host} unreachable after self-heal — check firewall or router ({second.Error})",
+            TriggeredSelfHeal: triggeredHeal,
+            UsedLocalFallback: false);
     }
 
     public void Dispose()

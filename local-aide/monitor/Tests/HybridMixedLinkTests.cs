@@ -640,28 +640,28 @@ public sealed class HybridMixedLinkTests
         string repoRoot = FindRepoRoot();
 
         string pkgJson = File.ReadAllText(IOPath.Combine(repoRoot, "package.json"));
-        Assert.Contains("\"version\": \"8.0.0\"", pkgJson);
+        Assert.Contains("\"version\": \"8.1.0\"", pkgJson);
 
         string ofloCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Oflo.csproj"));
-        Assert.Contains("<Version>8.0.0</Version>", ofloCsproj);
-        Assert.Contains("<InformationalVersion>8.0.0</InformationalVersion>", ofloCsproj);
+        Assert.Contains("<Version>8.1.0</Version>", ofloCsproj);
+        Assert.Contains("<InformationalVersion>8.1.0</InformationalVersion>", ofloCsproj);
 
         string mainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml"));
-        Assert.Contains("v8.0.0", mainXaml);
+        Assert.Contains("v8.1.0", mainXaml);
 
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
-        Assert.Contains("v8.0.0", settingsXaml);
+        Assert.Contains("v8.1.0", settingsXaml);
 
         string nodeCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "OfloNode.csproj"));
-        Assert.Contains("<Version>8.0.0</Version>", nodeCsproj);
-        Assert.Contains("<InformationalVersion>8.0.0</InformationalVersion>", nodeCsproj);
+        Assert.Contains("<Version>8.1.0</Version>", nodeCsproj);
+        Assert.Contains("<InformationalVersion>8.1.0</InformationalVersion>", nodeCsproj);
 
         string nodeAppCs = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "App.xaml.cs"));
-        Assert.Contains("\"8.0.0\"", nodeAppCs);
+        Assert.Contains("\"8.1.0\"", nodeAppCs);
 
         string nodeMainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "NodeMainWindow.xaml"));
-        Assert.Contains("[v8.0.0]", nodeMainXaml);
-        Assert.Contains("OfloNode v8.0.0", nodeMainXaml);
+        Assert.Contains("[v8.1.0]", nodeMainXaml);
+        Assert.Contains("OfloNode v8.1.0", nodeMainXaml);
 
         // Rust lease.rs parity: legacy <= 12s Wi-Fi TTL requests auto-upgrade to 25s
         Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));
@@ -692,5 +692,144 @@ public sealed class HybridMixedLinkTests
 
         string singleWifi = ClusterTelemetryFormatter.FormatCompactNicBadge(new[] { endpoints[1], endpoints[3] });
         Assert.Equal("LAN WI-FI · 192.168.1.29", singleWifi);
+    }
+
+    [Fact]
+    public async Task StatsPoller_FalseGreenRouterGate_ShowsDegradedWarningWhen11435UpAnd11434Unreachable_AndConnectedOnlyWhenBothHealthy()
+    {
+        string tmp = IOPath.Combine(IOPath.GetTempPath(), "oflo-router-gate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var store = new OfloConfigStore(tmp);
+            var cfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                MachineName = "DESKTOP-CLIENT",
+                LanHost = new LanHostBinding("192.168.1.50", "MAIN-SERVER", 11434, 11435, DateTimeOffset.UtcNow)
+            };
+            store.Save(cfg, projectCompatFiles: false);
+            var sec = store.LoadSecrets();
+            sec.PairedHostToken = new string('b', 64);
+            store.SaveSecrets(sec);
+
+            bool routerUp = false;
+            int ensureCalls = 0;
+
+            using var poller = new StatsPoller(new TelemetryStore(tmp), store)
+            {
+                RemoteStatsFetcherOverride = (host, port, bearer, ct) => Task.FromResult<StatsSnapshot?>(new StatsSnapshot
+                {
+                    ServerOnline = true,
+                    ServerHost = "MAIN-SERVER",
+                    ServerLanIps = new List<string> { "192.168.1.50" },
+                    Gpu = new GpuInfo { Available = true, Name = "RTX PRO 4000", VramTotalMb = 24000 }
+                }),
+                RemoteRouterHealthProbeOverride = (host, routerPort, ct) => Task.FromResult(routerUp),
+                RemoteRouterEnsureOverride = (host, monitorPort, bearer, ct) =>
+                {
+                    ensureCalls++;
+                    return Task.FromResult(true);
+                },
+                RemotePairStatusCheckerOverride = (host, port, bearer, ct) => Task.FromResult<int?>(200)
+            };
+
+            // 1. Control :11435 reachable, inference :11434 unreachable -> MUST NOT show false-green Connected!
+            await poller.PollOnceAsync();
+            Assert.True(poller.LatestConnectionHealth.MonitorReachable);
+            Assert.False(poller.LatestConnectionHealth.RouterReachable);
+            Assert.Equal(ClusterConnectionState.Degraded, poller.LatestConnectionHealth.State);
+            Assert.Contains("inference port :11434 unreachable", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("check firewall or router", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, ensureCalls);
+
+            var (bannerText, bannerTone) = LocalAideMonitor.Views.Settings.NetworkClusterSettingsPanel.FormatPairedServerBanner(
+                cfg, poller.LatestConnectionHealth);
+            Assert.Contains("INFERENCE PORT :11434 UNREACHABLE", bannerText);
+            Assert.DoesNotContain("CONNECTED TO MAIN SERVER", bannerText);
+            Assert.Equal("SignalWarning", bannerTone);
+
+            // 2. Once :11434 becomes reachable -> transitions cleanly to Connected!
+            routerUp = true;
+            await poller.PollOnceAsync();
+            Assert.True(poller.LatestConnectionHealth.MonitorReachable);
+            Assert.True(poller.LatestConnectionHealth.RouterReachable);
+            Assert.Equal(ClusterConnectionState.Connected, poller.LatestConnectionHealth.State);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    private sealed class StubPromptHandler : System.Net.Http.HttpMessageHandler
+    {
+        private readonly Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> _fn;
+        public StubPromptHandler(Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> fn) => _fn = fn;
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken cancellationToken)
+            => Task.FromResult(_fn(request));
+    }
+
+    [Fact]
+    public async Task OfloControlClient_DispatchPromptWithSelfHeal_TriggersEnsureAndFallsBackLocallyOnGpuHost()
+    {
+        int ensureTriggered = 0;
+        int remoteAttempts = 0;
+        int localAttempts = 0;
+
+        using var http = new System.Net.Http.HttpClient(new StubPromptHandler(req =>
+        {
+            if (req.RequestUri!.Host == "192.168.1.50")
+            {
+                remoteAttempts++;
+                throw new System.Net.Http.HttpRequestException("Simulated connect timeout to :11434");
+            }
+            localAttempts++;
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.StringContent("{\"ok\":true}", System.Text.Encoding.UTF8, "application/json")
+            };
+        }));
+
+        using var client = new OfloControlClient(http);
+        var res = await client.DispatchPromptWithSelfHealAsync(
+            new Uri("http://192.168.1.50:11434/v1/chat/completions"),
+            "{\"model\":\"qwen\",\"messages\":[]}",
+            controlHostIp: "192.168.1.50",
+            allowLocalFallbackOnGpuHost: true,
+            promptHttpOverride: http,
+            ensureOverride: _ => { ensureTriggered++; return Task.FromResult(true); });
+
+        Assert.True(res.Ok);
+        Assert.True(res.TriggeredSelfHeal);
+        Assert.True(res.UsedLocalFallback);
+        Assert.Equal(1, ensureTriggered);
+        Assert.Equal(2, remoteAttempts);
+        Assert.Equal(1, localAttempts);
+    }
+
+    [Fact]
+    public void OfloEngineCutover_DefaultsToOfloEngine_AndValidatesEngineRpcFatbinsWithoutLegacyStrata()
+    {
+        Assert.Equal("oflo-engine", ActiveModelSelection.Empty.EngineMode);
+
+        string tmp = IOPath.Combine(IOPath.GetTempPath(), "oflo-cutover-val-" + Guid.NewGuid().ToString("N"));
+        string binDir = IOPath.Combine(tmp, "local-aide", "bin");
+        string fbDir = IOPath.Combine(binDir, "fatbins", "common");
+        Directory.CreateDirectory(fbDir);
+        try
+        {
+            File.WriteAllBytes(IOPath.Combine(binDir, "oflo-engine.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(IOPath.Combine(binDir, "oflo-rpc.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(IOPath.Combine(fbDir, "util_dequant_common.fatbin"), new byte[] { 0x01, 0x02 });
+
+            Assert.True(DependencySetupService.ValidateOfloEngineRuntimes(tmp, tmp));
+            Assert.True(AutoUpdateService.ValidateOfloEnginePayload(tmp));
+            Assert.False(File.Exists(IOPath.Combine(tmp, "local-aide", "engine", "strata", "llama-server.exe")));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
     }
 }

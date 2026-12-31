@@ -249,11 +249,11 @@ public sealed class EngineOrchestratorService : IDisposable
                     return new EngineApplyResult(false, $"Model '{modelTag}' not found in local Ollama store.", prevConfig, false, "model_not_found");
                 }
                 string engineMode = found.Capabilities.CanStageForLlamaServer
-                    ? "llama-server"
-                    : (allowOllamaFallback ? "ollama" : "llama-server");
+                    ? "oflo-engine"
+                    : (allowOllamaFallback ? "ollama" : "oflo-engine");
                 if (!found.Capabilities.CanStageForLlamaServer && !allowOllamaFallback)
                 {
-                    return new EngineApplyResult(false, $"Model '{modelTag}' cannot stage into llama-server: {found.Capabilities.FallbackReason}", prevConfig, false, found.Capabilities.FallbackReason);
+                    return new EngineApplyResult(false, $"Model '{modelTag}' cannot stage into oflo-engine: {found.Capabilities.FallbackReason}", prevConfig, false, found.Capabilities.FallbackReason);
                 }
                 gguf = found.Gguf;
                 targetModel = new ActiveModelSelection(
@@ -327,15 +327,15 @@ public sealed class EngineOrchestratorService : IDisposable
             {
                 string engineTarget = string.Equals(saved.ActiveModel.EngineMode, "ollama", StringComparison.OrdinalIgnoreCase)
                     ? "ollama"
-                    : "llama-server";
+                    : "oflo-engine";
 
                 // In Cluster Server or Host mode, when a model exceeds local solo GPU VRAM (>85% of solo VRAM),
-                // let the local cluster orchestrator (:11438) launch llama-server in cross-PC PipelineSplit/Hybrid
-                // (--rpc --split-mode layer --tensor-split + Strata offload) instead of failing a solo load.
+                // let the local cluster orchestrator (:11438) launch oflo-engine in cross-PC PipelineSplit/Hybrid
+                // instead of failing a solo load.
                 bool isClusterServer = (saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved))
                     || saved.Role == OfloRole.Host;
                 bool needsClusterPipeline = false;
-                if (isClusterServer && engineTarget == "llama-server")
+                if (isClusterServer && (engineTarget == "oflo-engine" || engineTarget == "llama-server"))
                 {
                     long localSoloVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
                     needsClusterPipeline = localSoloVramMb > 0
@@ -374,10 +374,10 @@ public sealed class EngineOrchestratorService : IDisposable
                         saved);
                 }
 
-                // Optional graceful Ollama fallback if llama-server rejected an unsupported GGUF arch
+                // Optional graceful Ollama fallback if oflo-engine rejected an unsupported GGUF arch
                 // Never fall back to Ollama for standalone gguf/ models (Ollama has no manifest for them).
                 bool isStandaloneGguf = saved.ActiveModel.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
-                if (engineTarget == "llama-server" && allowOllamaFallback && !isStandaloneGguf)
+                if ((engineTarget == "oflo-engine" || engineTarget == "llama-server") && allowOllamaFallback && !isStandaloneGguf)
                 {
                     var fallbackCfg = saved with
                     {
@@ -449,7 +449,7 @@ public sealed class EngineOrchestratorService : IDisposable
 
         string prevEngine = string.Equals(prevConfig.ActiveModel.EngineMode, "ollama", StringComparison.OrdinalIgnoreCase)
             ? "ollama"
-            : "llama-server";
+            : "oflo-engine";
 
         bool restoredHealthy = false;
         try
@@ -492,7 +492,8 @@ public sealed class EngineOrchestratorService : IDisposable
             return await SwitchRunnerOverride(engineDir, nodeFallbackArgs, ct);
 
         // Native Rust hot path: invoke oflo-mcp.exe switch-engine --model <tag> --slots <auto|N> (zero Node.js dependency!)
-        bool useRustHotPath = string.Equals(engineTarget, "llama-server", StringComparison.OrdinalIgnoreCase)
+        bool useRustHotPath = (string.Equals(engineTarget, "oflo-engine", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(engineTarget, "llama-server", StringComparison.OrdinalIgnoreCase))
             && targetConfig != null
             && !string.IsNullOrWhiteSpace(targetConfig.ActiveModel.Tag);
         string? rustMcpExe = useRustHotPath ? ResolveRustMcpExe() : null;

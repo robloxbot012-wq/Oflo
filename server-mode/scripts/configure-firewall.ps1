@@ -136,7 +136,9 @@ if ($Remove) {
     $programRuleSpecs = @(
         @{ Name = "$RulePrefix-Prog-oflo-mcp"; Paths = @((Join-Path $userLocalAide 'bin\oflo-mcp.exe'), (Join-Path $repoRoot 'rust\bin\oflo-mcp.exe'), (Join-Path $repoRoot 'oflo-mcp.exe')) },
         @{ Name = "$RulePrefix-Prog-oflo-node"; Paths = @((Join-Path $userLocalAide 'bin\oflo-node.exe'), (Join-Path $repoRoot 'rust\bin\oflo-node.exe'), (Join-Path $repoRoot 'oflo-node.exe'), (Join-Path $repoRoot 'dist-node\oflo-node.exe')) },
-        @{ Name = "$RulePrefix-Prog-jstack-router"; Paths = @((Join-Path $userLocalAide 'bin\jstack-router.exe'), (Join-Path $repoRoot 'rust\bin\jstack-router.exe')) },
+        @{ Name = "$RulePrefix-Prog-jstack-router"; Paths = @((Join-Path $userLocalAide 'bin\jstack-router.exe'), (Join-Path $repoRoot 'rust\bin\jstack-router.exe'), (Join-Path $repoRoot 'dist\jstack-router.exe'), (Join-Path $userLocalAide 'engine\jstack-router.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-engine"; Paths = @((Join-Path $userLocalAide 'bin\oflo-engine.exe'), (Join-Path $repoRoot 'rust\bin\oflo-engine.exe'), (Join-Path $repoRoot 'dist\oflo-engine.exe'), (Join-Path $userLocalAide 'engine\oflo-engine.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-rpc"; Paths = @((Join-Path $userLocalAide 'bin\oflo-rpc.exe'), (Join-Path $repoRoot 'rust\bin\oflo-rpc.exe'), (Join-Path $repoRoot 'dist-node\oflo-rpc.exe'), (Join-Path $userLocalAide 'engine\oflo-rpc.exe')) },
         @{ Name = "$RulePrefix-Prog-oflo-verifyd"; Paths = @((Join-Path $userLocalAide 'bin\oflo-verifyd.exe'), (Join-Path $repoRoot 'rust\bin\oflo-verifyd.exe')) },
         @{ Name = "$RulePrefix-Prog-llama-server"; Paths = @((Join-Path $userLocalAide 'engine\llama-server.exe'), (Join-Path $userLocalAide 'llama-cpp\llama-server.exe'), (Join-Path $userLocalAide 'bin\llama-server.exe')) },
         @{ Name = "$RulePrefix-Prog-rpc-server"; Paths = @((Join-Path $userLocalAide 'engine\rpc-server.exe'), (Join-Path $userLocalAide 'engine\ggml-rpc-server.exe'), (Join-Path $userLocalAide 'llama-cpp\rpc-server.exe'), 'C:\OfloClusterWorker\engine\rpc-server.exe') },

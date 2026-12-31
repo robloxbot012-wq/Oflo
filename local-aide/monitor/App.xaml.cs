@@ -848,7 +848,7 @@ public partial class App : System.Windows.Application
                 NativeContextLength: 32768,
                 GgufPaths: Array.Empty<string>(),
                 Capabilities: ModelCapabilityFlags.SafeDefault,
-                EngineMode: "llama-server",
+                EngineMode: "oflo-engine",
                 Gguf: null);
 
             var captureSchedule = new TrainingScheduleConfig

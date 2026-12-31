@@ -5,13 +5,14 @@
  * (zero Node.js dependency). Oflo Monitor / LanStatsServer invoke Rust directly.
  * Retained strictly for legacy CLI script compatibility.
  *
- * switch-engine.mjs — Atomic 1-command switch & instant rollback on ServerPC.
+ * switch-engine.mjs — Atomic 1-command switch & instant rollback.
  * Modes:
- *   --engine canary        : Stop Ollama, launch bundled llama-server.exe on :11438 (mode="canary")
- *   --engine llama-server  : Stop Ollama, launch llama-server.exe (:11436) + jstack-router.exe (:11434)
- *   --engine ollama        : Instant rollback — stop router + llama-server.exe, restore ollama.exe serve (:11434)
+ *   --engine oflo-engine   : (Default) Stop Ollama, launch oflo-engine.exe (:11436) + jstack-router.exe (:11434)
+ *   --engine canary        : Stop Ollama, launch bundled engine on :11438 (mode="canary")
+ *   --engine llama-server  : Legacy alias for native engine launch (:11436) + jstack-router.exe (:11434)
+ *   --engine ollama        : Instant rollback — stop router + engine, restore ollama.exe serve (:11434)
  *   --ensure               : Idempotently reconcile running processes to match engine-config.json mode
- *   --drain-for-lora       : Stop llama-server.exe cleanly so A:\qwen4-lora gets 100% free VRAM
+ *   --drain-for-lora       : Stop engine cleanly so training gets 100% free VRAM
  */
 import http from "node:http";
 import { randomBytes } from "node:crypto";
@@ -958,7 +959,8 @@ async function main() {
       console.log(JSON.stringify({ action: "ensure", skipped: true, reason: "training_or_diag_active", state: tsState || "run_lock", trainingPid: tsPid || Number(lk?.pid || 0), pidAlive: true }));
       return;
     }
-    if (cfg.mode === "llama-server") {
+    const effectiveMode = cfg.mode || "oflo-engine";
+    if (effectiveMode === "oflo-engine" || effectiveMode === "llama-server") {
       const eOk = await httpOk(`http://127.0.0.1:${cfg.enginePort || 11436}/health`);
       const rOk = await httpOk(`http://127.0.0.1:${cfg.routerPort || 11434}/router/health`);
       const active = readActiveDigestAndVersion(cfg);
@@ -966,14 +968,14 @@ async function main() {
       const loadedDigest = String(loaded?.digest || "").replace(/^sha256:/, "").trim();
       const digestMatch = Boolean(active.digest && loadedDigest && active.digest === loadedDigest);
       if (eOk && rOk && digestMatch) {
-        console.log(JSON.stringify({ action: "ensure", mode: "llama-server", alreadyHealthy: true, digest: loadedDigest }));
+        console.log(JSON.stringify({ action: "ensure", mode: effectiveMode, alreadyHealthy: true, digest: loadedDigest }));
         return;
       }
-      console.log(JSON.stringify({ action: "ensure", mode: "llama-server", reloading: true, eOk, rOk, digestMatch, activeDigest: active.digest, loadedDigest }));
+      console.log(JSON.stringify({ action: "ensure", mode: effectiveMode, reloading: true, eOk, rOk, digestMatch, activeDigest: active.digest, loadedDigest }));
       await startLlamaProd(cfg);
       return;
     }
-    if (cfg.mode === "ollama") {
+    if (effectiveMode === "ollama") {
       if (await httpOk("http://127.0.0.1:11434/api/tags")) {
         console.log(JSON.stringify({ action: "ensure", mode: "ollama", alreadyHealthy: true }));
         return;
@@ -981,16 +983,29 @@ async function main() {
       await rollbackToOllama(cfg);
       return;
     }
-    console.log(JSON.stringify({ action: "ensure", mode: cfg.mode, skipped: true }));
+    console.log(JSON.stringify({ action: "ensure", mode: effectiveMode, skipped: true }));
     return;
   }
 
-  const target = getArg("--engine", "");
+  const target = getArg("--engine", "oflo-engine");
   if (target === "canary") return startCanary(cfg);
-  if (target === "llama-server") return startLlamaProd(cfg);
+  if (target === "oflo-engine" || target === "llama-server") {
+    if (!cfg.engineExe || !existsSync(cfg.engineExe)) {
+      const binName = process.platform === "win32" ? "oflo-engine.exe" : "oflo-engine";
+      const candidates = [
+        join(__dirname, binName),
+        join(dirname(__dirname), "bin", binName),
+        join(dirname(dirname(__dirname)), "rust", "bin", binName),
+      ];
+      for (const c of candidates) {
+        if (existsSync(c)) { cfg.engineExe = c; break; }
+      }
+    }
+    return startLlamaProd(cfg);
+  }
   if (target === "ollama") return rollbackToOllama(cfg);
 
-  console.error("Usage: node switch-engine.mjs --engine <canary|llama-server|ollama> | --ensure | --drain-for-lora");
+  console.error("Usage: node switch-engine.mjs --engine <oflo-engine|canary|llama-server|ollama> | --ensure | --drain-for-lora");
   process.exit(2);
 }
 

@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.0.0";
+        return "8.1.0";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -860,6 +860,20 @@ public sealed class AutoUpdateService : IDisposable
     }
 
     /// <summary>
+    /// Validates an extracted Oflo v8.1+ payload contains <c>oflo-engine.exe</c>, <c>oflo-rpc.exe</c>, and <c>fatbins/</c>
+    /// without requiring legacy <c>strata/llama-server.exe</c> or <c>strata/ggml-rpc-server.exe</c>.
+    /// </summary>
+    public static bool ValidateOfloEnginePayload(string rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return false;
+        bool hasEngine = Directory.EnumerateFiles(rootDir, "oflo-engine.exe", SearchOption.AllDirectories).Any();
+        bool hasRpc = Directory.EnumerateFiles(rootDir, "oflo-rpc.exe", SearchOption.AllDirectories).Any();
+        bool hasFatbins = Directory.EnumerateDirectories(rootDir, "fatbins", SearchOption.AllDirectories)
+            .Any(d => Directory.EnumerateFiles(d, "*.fatbin", SearchOption.AllDirectories).Any());
+        return hasEngine && hasRpc && hasFatbins;
+    }
+
+    /// <summary>
     /// Verifies and atomically stages a downloaded <c>strata-win-cuda12.zip</c> drop-in into
     /// <c>&lt;engineDir&gt;\strata</c> (preserving stock <c>&lt;engineDir&gt;</c> untouched for automatic fallback).
     /// Returns <c>true</c> when staged cleanly or already up to date.
@@ -1363,11 +1377,12 @@ public sealed class AutoUpdateService : IDisposable
                 if (!string.IsNullOrWhiteSpace(iconPath))
                     AddFile(archive, iconPath, "app.ico");
 
-                // 3. Rust binaries
+                // 3. Rust binaries (including v8 Blackwell engine + RPC + bench)
                 string[] rustBins =
                 {
                     "oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe",
-                    "oflo-verifyd.exe", "oflo-node.exe", "jstack_graph_engine.dll"
+                    "oflo-verifyd.exe", "oflo-node.exe", "oflo-engine.exe",
+                    "oflo-rpc.exe", "oflo-bench.exe", "jstack_graph_engine.dll"
                 };
                 foreach (string bn in rustBins)
                 {
@@ -2391,7 +2406,7 @@ for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
 }}
-$stopEarly = if ($routerNeedsUpdate) {{ @('Oflo','LocalAideMonitor','jstack-router','oflo-verifyd','oflo-node') }} else {{ @('Oflo','LocalAideMonitor','oflo-verifyd','oflo-node') }}
+$stopEarly = if ($routerNeedsUpdate) {{ @('Oflo','LocalAideMonitor','jstack-router','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }} else {{ @('Oflo','LocalAideMonitor','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }}
 foreach ($p in $stopEarly) {{
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
@@ -2478,13 +2493,13 @@ try {{
     Get-CimInstance Win32_Process -Filter ""Name='oflo-mcp.exe'"" -ErrorAction SilentlyContinue |
         Where-Object {{ $_.CommandLine -match '\b(cluster-daemon|worker)\b' }} |
         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
-    $stopRust = if ($routerNeedsUpdate) {{ @('jstack-router','oflo-node','oflo-verifyd') }} else {{ @('oflo-node','oflo-verifyd') }}
+    $stopRust = if ($routerNeedsUpdate) {{ @('jstack-router','oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }} else {{ @('oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }}
     foreach ($pn in $stopRust) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
     Start-Sleep -Milliseconds 300
 }} catch {{ }}
-$rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','jstack_graph_engine.dll')
+$rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','oflo-engine.exe','oflo-rpc.exe','oflo-bench.exe','jstack_graph_engine.dll')
 $rustBinDirs = New-Object System.Collections.Generic.List[string]
 foreach ($d in @((Join-Path $primaryRoot 'rust\bin'), $localAideBinDir)) {{
     if (-not [string]::IsNullOrWhiteSpace($d) -and -not $rustBinDirs.Contains($d)) {{ [void]$rustBinDirs.Add($d) }}
@@ -2521,6 +2536,21 @@ foreach ($bn in $rustBinNames) {{
             }}
         }}
     }}
+}}
+$fatbinsSrc = Get-ChildItem -LiteralPath $extractDir -Filter 'fatbins' -Recurse -Directory | Select-Object -First 1
+if ($fatbinsSrc) {{
+    foreach ($dstDir in $rustBinDirs) {{
+        $fbDst = Join-Path $dstDir 'fatbins'
+        New-Item -ItemType Directory -Path $fbDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $fatbinsSrc.FullName -Recurse -File -Filter '*.fatbin' | ForEach-Object {{
+            $rel = $_.FullName.Substring($fatbinsSrc.FullName.Length).TrimStart('\')
+            $targetFb = Join-Path $fbDst $rel
+            $targetFbParent = Split-Path -Parent $targetFb
+            if (-not (Test-Path -LiteralPath $targetFbParent)) {{ New-Item -ItemType Directory -Path $targetFbParent -Force | Out-Null }}
+            [void](Copy-WithRetry $_.FullName $targetFb)
+        }}
+    }}
+    Write-ApplyLog ""Synced fatbins -> $($rustBinDirs -join ', ')""
 }}
 
 # 4. Update harnesses.json, scripts, server-mode, and cluster training helpers
@@ -2668,6 +2698,22 @@ try {{
             $existingFw | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
         }}
     }}
+    $progFwSpecs = @(
+        @{{ Name = 'Oflo Program Allow - jstack-router.exe (11434)'; Paths = @((Join-Path $localAideBinDir 'jstack-router.exe'), (Join-Path $primaryRoot 'rust\bin\jstack-router.exe')); Ports = @('11434') }},
+        @{{ Name = 'Oflo Program Allow - oflo-engine.exe (11434)'; Paths = @((Join-Path $localAideBinDir 'oflo-engine.exe'), (Join-Path $primaryRoot 'rust\bin\oflo-engine.exe')); Ports = @('11434','11436') }},
+        @{{ Name = 'Oflo Program Allow - oflo-rpc.exe (50052)'; Paths = @((Join-Path $localAideBinDir 'oflo-rpc.exe'), (Join-Path $primaryRoot 'rust\bin\oflo-rpc.exe')); Ports = @('50052') }}
+    )
+    foreach ($pf in $progFwSpecs) {{
+        $pfExe = $pf.Paths | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
+        if (-not $pfExe) {{ continue }}
+        $existingPf = Get-NetFirewallRule -DisplayName $pf.Name -ErrorAction SilentlyContinue
+        if (-not $existingPf) {{
+            New-NetFirewallRule -DisplayName $pf.Name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $pf.Ports -Program $pfExe -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        }} else {{
+            Set-NetFirewallRule -DisplayName $pf.Name -Program $pfExe -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+            $existingPf | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
+        }}
+    }}
 }} catch {{ }}
 
 # 5. Refresh Windows Taskbar pin, Start Menu, Run key, App Paths, and Uninstall DisplayVersion in place
@@ -2721,9 +2767,9 @@ try {{
                 $postCfgObj = Get-Content -LiteralPath $sfDst -Raw | ConvertFrom-Json
                 $postRole = [string]$postCfgObj.role
                 $postHasLanHost = ($null -ne $postCfgObj.lanHost -and -not [string]::IsNullOrWhiteSpace([string]$postCfgObj.lanHost.ip))
-                if ($postRole -eq 'Standalone' -and -not $postHasLanHost) {{
+                if (($postRole -eq 'Standalone' -and -not $postHasLanHost) -or ($preCfgHasLanHost -and -not $postHasLanHost)) {{
                     $needsRestore = $true
-                    Write-ApplyLog ""WARNING: oflo-config.json reverted to Standalone (was role=$preCfgRole, hasLanHost=$preCfgHasLanHost); restoring from pre-update-backup""
+                    Write-ApplyLog ""WARNING: oflo-config.json reverted to Standalone or lost pairing (was role=$preCfgRole, hasLanHost=$preCfgHasLanHost; now role=$postRole, hasLanHost=$postHasLanHost); restoring from pre-update-backup""
                 }}
             }} catch {{
                 $needsRestore = $true
