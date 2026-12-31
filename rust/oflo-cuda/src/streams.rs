@@ -4,8 +4,8 @@
 use crate::abi::{CudaDevicePtr, CudaStreamHandle};
 use crate::allocator::{CudaDeviceBuffer, PinnedHostBuffer};
 use crate::driver::{
-    CuEvent, CuStream, CudaContext, CudaError, CudaResult, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
-    CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING,
+    CuEvent, CuStream, CudaContext, CudaError, CudaResult, CudaRetryPolicy, CUDA_ERROR_NOT_READY,
+    CUDA_SUCCESS, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING,
 };
 use crate::module::{
     CudaFunction, CudaModule, DEFAULT_CUDA_BUILD_DIR, EMBEDDED_UNIFIED_FATBIN,
@@ -26,18 +26,24 @@ unsafe impl Sync for CudaStream {}
 impl CudaStream {
     pub fn new(ctx: Arc<CudaContext>) -> CudaResult<Self> {
         ctx.make_current()?;
-        let mut raw: CuStream = std::ptr::null_mut();
-        ctx.driver().check("cuStreamCreate", unsafe {
-            (ctx.driver().cu_stream_create)(&mut raw, CU_STREAM_NON_BLOCKING)
+        let raw = CudaRetryPolicy::default().retry("cuStreamCreate", || {
+            let mut s: CuStream = std::ptr::null_mut();
+            ctx.driver().check("cuStreamCreate", unsafe {
+                (ctx.driver().cu_stream_create)(&mut s, CU_STREAM_NON_BLOCKING)
+            })?;
+            Ok(s)
         })?;
         Ok(Self { ctx, raw })
     }
 
     pub fn with_priority(ctx: Arc<CudaContext>, priority: i32) -> CudaResult<Self> {
         ctx.make_current()?;
-        let mut raw: CuStream = std::ptr::null_mut();
-        ctx.driver().check("cuStreamCreateWithPriority", unsafe {
-            (ctx.driver().cu_stream_create_with_priority)(&mut raw, CU_STREAM_NON_BLOCKING, priority)
+        let raw = CudaRetryPolicy::default().retry("cuStreamCreateWithPriority", || {
+            let mut s: CuStream = std::ptr::null_mut();
+            ctx.driver().check("cuStreamCreateWithPriority", unsafe {
+                (ctx.driver().cu_stream_create_with_priority)(&mut s, CU_STREAM_NON_BLOCKING, priority)
+            })?;
+            Ok(s)
         })?;
         Ok(Self { ctx, raw })
     }
@@ -54,8 +60,10 @@ impl CudaStream {
 
     pub fn synchronize(&self) -> CudaResult<()> {
         self.ctx.make_current()?;
-        self.ctx.driver().check("cuStreamSynchronize", unsafe {
-            (self.ctx.driver().cu_stream_synchronize)(self.raw)
+        CudaRetryPolicy::default().retry("cuStreamSynchronize", || {
+            self.ctx.driver().check("cuStreamSynchronize", unsafe {
+                (self.ctx.driver().cu_stream_synchronize)(self.raw)
+            })
         })
     }
 

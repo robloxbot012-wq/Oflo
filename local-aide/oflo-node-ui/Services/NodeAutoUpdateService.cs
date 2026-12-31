@@ -356,7 +356,8 @@ public sealed class NodeAutoUpdateService : IDisposable
         string strataDir = Path.Combine(engineDir, "strata");
         string markerPath = Path.Combine(strataDir, ".strata-sha256");
         if (File.Exists(markerPath)
-            && File.Exists(Path.Combine(strataDir, "ggml-rpc-server.exe"))
+            && (File.Exists(Path.Combine(strataDir, "oflo-rpc.exe"))
+                || File.Exists(Path.Combine(strataDir, "ggml-rpc-server.exe")))
             && File.ReadAllText(markerPath).Trim().Equals(actualSha, StringComparison.OrdinalIgnoreCase))
             return true;
 
@@ -365,7 +366,9 @@ public sealed class NodeAutoUpdateService : IDisposable
         try
         {
             ExtractZipSafely(zipPath, stageDir);
-            string? stagedRpc = Directory.EnumerateFiles(stageDir, "ggml-rpc-server.exe", SearchOption.AllDirectories).FirstOrDefault()
+            string? stagedRpc = Directory.EnumerateFiles(stageDir, "oflo-rpc.exe", SearchOption.AllDirectories).FirstOrDefault()
+                ?? Directory.EnumerateFiles(stageDir, "oflo-engine.exe", SearchOption.AllDirectories).FirstOrDefault()
+                ?? Directory.EnumerateFiles(stageDir, "ggml-rpc-server.exe", SearchOption.AllDirectories).FirstOrDefault()
                 ?? Directory.EnumerateFiles(stageDir, "rpc-server.exe", SearchOption.AllDirectories).FirstOrDefault();
             if (string.IsNullOrWhiteSpace(stagedRpc))
                 return false;
@@ -415,7 +418,8 @@ public sealed class NodeAutoUpdateService : IDisposable
             "local-aide", "engine");
         string markerPath = Path.Combine(engineDir, "strata", ".strata-sha256");
         if (File.Exists(markerPath)
-            && File.Exists(Path.Combine(engineDir, "strata", "ggml-rpc-server.exe"))
+            && (File.Exists(Path.Combine(engineDir, "strata", "oflo-rpc.exe"))
+                || File.Exists(Path.Combine(engineDir, "strata", "ggml-rpc-server.exe")))
             && File.ReadAllText(markerPath).Trim().Equals(expectedStrataSha, StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -501,28 +505,24 @@ public sealed class NodeAutoUpdateService : IDisposable
 
     public NodeAutoUpdateState LoadState()
     {
-        try
-        {
-            if (File.Exists(_statePath))
-            {
-                string raw = File.ReadAllText(_statePath, Encoding.UTF8).TrimStart('\uFEFF');
-                return JsonSerializer.Deserialize<NodeAutoUpdateState>(raw, JsonOpts) ?? new NodeAutoUpdateState();
-            }
-        }
-        catch { }
-        return new NodeAutoUpdateState();
+        return NodeJsonFileRecovery.LoadWithRecovery(
+            _statePath,
+            () => new NodeAutoUpdateState(),
+            JsonOpts,
+            out _,
+            out _);
     }
 
     public void SaveState(NodeAutoUpdateState state)
     {
         try
         {
-            Directory.CreateDirectory(_stateDir);
-            string tmp = $"{_statePath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOpts), new UTF8Encoding(false));
-            File.Move(tmp, _statePath, overwrite: true);
+            NodeJsonFileRecovery.SaveWithBackup(_statePath, state, JsonOpts);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[NodeAutoUpdateService] SaveState failed: {ex.Message}");
+        }
     }
 
     public static bool ShouldApplyRelease(

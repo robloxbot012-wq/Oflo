@@ -14,7 +14,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
@@ -22,6 +22,10 @@ use tokio::sync::{mpsc, Semaphore};
 /// Maximum TX payload size coalesced into a single aligned TX frame buffer (4 MiB).
 /// Larger diagnostic/prefill frames fall back to header + slice streaming to bound RAM.
 const MAX_COALESCED_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
+/// Default TCP connect timeout for OFRP v2 peers.
+pub const DEFAULT_OFRP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default per-frame socket read/write timeout for OFRP v2 peers.
+pub const DEFAULT_OFRP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for [`OfloRpcClient::connect_with_config`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,10 @@ pub struct OfloRpcClientConfig {
     pub pin_frame_buffers: bool,
     /// When `true`, also rejects `ResponseOk` frames whose `cluster_epoch < client.cluster_epoch`.
     pub strict_epoch_fence: bool,
+    /// Bounded TCP connect timeout (default `5 s`).
+    pub connect_timeout: Duration,
+    /// Bounded per-frame socket write/read timeout (default `15 s`).
+    pub io_timeout: Duration,
 }
 
 impl OfloRpcClientConfig {
@@ -47,6 +55,8 @@ impl OfloRpcClientConfig {
             initial_frame_capacity: OFRP_DEFAULT_FRAME_CAPACITY,
             pin_frame_buffers: true,
             strict_epoch_fence: false,
+            connect_timeout: DEFAULT_OFRP_CONNECT_TIMEOUT,
+            io_timeout: DEFAULT_OFRP_IO_TIMEOUT,
         }
     }
 
@@ -63,6 +73,16 @@ impl OfloRpcClientConfig {
 
     pub fn with_strict_epoch_fence(mut self, strict: bool) -> Self {
         self.strict_epoch_fence = strict;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout.max(Duration::from_millis(10));
+        self
+    }
+
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout.max(Duration::from_millis(10));
         self
     }
 }
@@ -101,6 +121,9 @@ pub struct OfloRpcClientStats {
     pub rx_buffer_page_aligned: bool,
     pub tx_buffers_pinned: bool,
     pub rx_buffer_pinned: bool,
+    pub reconnect_count: u64,
+    pub io_timeout_count: u64,
+    pub socket_reset_count: u64,
     pub socket_tuning: SocketTuningReport,
 }
 
@@ -136,6 +159,15 @@ impl AlignedRxStream {
     #[inline]
     fn last_payload(&self) -> &[u8] {
         &self.buf.as_capacity_slice()[self.last_payload_start..self.last_payload_end]
+    }
+
+    /// Discards any unread or partial bytes so a reconnected TCP stream starts cleanly aligned.
+    #[inline]
+    fn reset(&mut self) {
+        self.read_pos = 0;
+        self.write_pos = 0;
+        self.last_payload_start = 0;
+        self.last_payload_end = 0;
     }
 
     #[inline]
@@ -227,6 +259,8 @@ pub struct OfloRpcClient {
     strict_epoch_fence: bool,
     link_profile: LanLinkProfile,
     pipeline_depth: usize,
+    connect_timeout: Duration,
+    io_timeout: Duration,
     socket_tuning: SocketTuningReport,
     /// Double-buffered 4 KiB page-aligned / 64B cache-line-aligned TX frame slots.
     tx_slots: [AlignedFrameBuffer; 2],
@@ -242,6 +276,9 @@ pub struct OfloRpcClient {
     bytes_rx: u64,
     epoch_rejections: u64,
     hop_budget_breaches: u64,
+    reconnect_count: u64,
+    io_timeout_count: u64,
+    socket_reset_count: u64,
 }
 
 impl OfloRpcClient {
@@ -256,12 +293,11 @@ impl OfloRpcClient {
         Self::connect_with_config(addr, cfg).await
     }
 
-    /// Connects to `addr` with explicit [`OfloRpcClientConfig`] (link profile, pipeline depth,
-    /// buffer pinning, and strict epoch fencing).
-    pub async fn connect_with_config(
+    async fn establish_tuned_stream(
         addr: SocketAddr,
-        config: OfloRpcClientConfig,
-    ) -> Result<Self, ProtocolError> {
+        link_profile: LanLinkProfile,
+        connect_timeout: Duration,
+    ) -> Result<(TcpStream, SocketTuningReport), ProtocolError> {
         let sock = if addr.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -269,9 +305,25 @@ impl OfloRpcClient {
         };
         // Set TCP_NODELAY and SO_SNDBUF/SO_RCVBUF BEFORE connect() so TCP SYN window scaling
         // negotiates the full 2–8 MiB window immediately.
-        configure_ofrp_pre_connect_socket(&sock, config.link_profile);
-        let stream = sock.connect(addr).await?;
-        let socket_tuning = configure_ofrp_socket_with_profile(&stream, config.link_profile)?;
+        configure_ofrp_pre_connect_socket(&sock, link_profile);
+        let stream = tokio::time::timeout(connect_timeout, sock.connect(addr))
+            .await
+            .map_err(|_| ProtocolError::Timeout {
+                op: "connect",
+                timeout_ms: connect_timeout.as_millis() as u64,
+            })??;
+        let socket_tuning = configure_ofrp_socket_with_profile(&stream, link_profile)?;
+        Ok((stream, socket_tuning))
+    }
+
+    /// Connects to `addr` with explicit [`OfloRpcClientConfig`] (link profile, pipeline depth,
+    /// buffer pinning, bounded timeouts, and strict epoch fencing).
+    pub async fn connect_with_config(
+        addr: SocketAddr,
+        config: OfloRpcClientConfig,
+    ) -> Result<Self, ProtocolError> {
+        let (stream, socket_tuning) =
+            Self::establish_tuned_stream(addr, config.link_profile, config.connect_timeout).await?;
 
         let make_tx = || {
             if config.pin_frame_buffers {
@@ -289,6 +341,8 @@ impl OfloRpcClient {
             strict_epoch_fence: config.strict_epoch_fence,
             link_profile: config.link_profile,
             pipeline_depth: config.pipeline_depth.clamp(1, 16),
+            connect_timeout: config.connect_timeout,
+            io_timeout: config.io_timeout,
             socket_tuning,
             tx_slots: [make_tx(), make_tx()],
             tx_active: 0,
@@ -305,7 +359,40 @@ impl OfloRpcClient {
             bytes_rx: 0,
             epoch_rejections: 0,
             hop_budget_breaches: 0,
+            reconnect_count: 0,
+            io_timeout_count: 0,
+            socket_reset_count: 0,
         })
+    }
+
+    /// Performs a clean, epoch-fenced reconnect after a socket reset, EOF, or I/O timeout:
+    /// - Enforces monotonic `new_epoch >= self.cluster_epoch` (rejecting regressions).
+    /// - Discards any partial/stale RX bytes (`rx_stream.reset()`).
+    /// - Opens a fresh tuned TCP connection with bounded `connect_timeout`.
+    /// - Executes an epoch-fenced `OpKind::Ping` handshake to verify the peer is healthy.
+    pub async fn reconnect_with_epoch(
+        &mut self,
+        new_epoch: u64,
+    ) -> Result<PingPayload, ProtocolError> {
+        if new_epoch < self.cluster_epoch {
+            self.epoch_rejections += 1;
+            return Err(ProtocolError::StaleEpoch {
+                got: new_epoch,
+                expected_min: self.cluster_epoch,
+            });
+        }
+        self.rx_stream.reset();
+        let (stream, tuning) =
+            Self::establish_tuned_stream(self.addr, self.link_profile, self.connect_timeout)
+                .await?;
+        self.stream = stream;
+        self.socket_tuning = tuning;
+        self.cluster_epoch = new_epoch;
+        if self.strict_epoch_fence {
+            self.min_observed_server_epoch = self.min_observed_server_epoch.max(new_epoch);
+        }
+        self.reconnect_count = self.reconnect_count.saturating_add(1);
+        self.ping().await
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -366,6 +453,9 @@ impl OfloRpcClient {
             rx_buffer_page_aligned: self.rx_stream.buf.is_page_aligned(),
             tx_buffers_pinned: self.tx_slots[0].is_pinned() && self.tx_slots[1].is_pinned(),
             rx_buffer_pinned: self.rx_stream.buf.is_pinned(),
+            reconnect_count: self.reconnect_count,
+            io_timeout_count: self.io_timeout_count,
+            socket_reset_count: self.socket_reset_count,
             socket_tuning: self.socket_tuning,
         }
     }
@@ -435,18 +525,57 @@ impl OfloRpcClient {
     }
 
     /// Sends a pre-encoded contiguous frame stored in `self.tx_slots[slot]` in ONE write syscall,
-    /// reads the response in ONE buffered read syscall, and validates epoch fencing.
+    /// reads the response in ONE buffered read syscall with bounded `io_timeout`, and validates
+    /// epoch fencing.
     async fn roundtrip_prepared_slot(
         &mut self,
         slot: usize,
     ) -> Result<RpcStageFrameHeader, ProtocolError> {
         let t0 = Instant::now();
         let tx_len = self.tx_slots[slot].len();
-        self.stream.write_all(self.tx_slots[slot].as_slice()).await?;
+        let write_res = tokio::time::timeout(
+            self.io_timeout,
+            self.stream.write_all(self.tx_slots[slot].as_slice()),
+        )
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.socket_reset_count = self.socket_reset_count.saturating_add(1);
+                return Err(ProtocolError::Io(e));
+            }
+            Err(_) => {
+                self.io_timeout_count = self.io_timeout_count.saturating_add(1);
+                return Err(ProtocolError::Timeout {
+                    op: "write_frame",
+                    timeout_ms: self.io_timeout.as_millis() as u64,
+                });
+            }
+        }
         self.frames_sent += 1;
         self.bytes_tx += tx_len as u64;
 
-        let (resp_hdr, rx_wire_bytes) = self.rx_stream.read_next_frame(&mut self.stream).await?;
+        let read_res = tokio::time::timeout(
+            self.io_timeout,
+            self.rx_stream.read_next_frame(&mut self.stream),
+        )
+        .await;
+        let (resp_hdr, rx_wire_bytes) = match read_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                if e.is_reconnectable() {
+                    self.socket_reset_count = self.socket_reset_count.saturating_add(1);
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                self.io_timeout_count = self.io_timeout_count.saturating_add(1);
+                return Err(ProtocolError::Timeout {
+                    op: "read_frame",
+                    timeout_ms: self.io_timeout.as_millis() as u64,
+                });
+            }
+        };
         self.frames_received += 1;
         self.bytes_rx += rx_wire_bytes as u64;
         self.record_hop_rtt_us(t0.elapsed().as_micros() as u64);
@@ -672,6 +801,50 @@ impl OfloRpcClient {
         let dec_ns = tf_dec.elapsed().as_nanos() as u64;
         self.record_framing_ns(enc_ns.saturating_add(dec_ns));
         Ok(resp_hdr)
+    }
+
+    /// Resilient wrapper around [`Self::forward_stage_f32`]: on a transient socket reset, EOF,
+    /// or I/O timeout, automatically bumps `cluster_epoch`, executes an epoch-fenced reconnect
+    /// (`reconnect_with_epoch`), and retries up to `max_reconnects` times.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_stage_f32_resilient(
+        &mut self,
+        stage_id: u16,
+        seq_id: u32,
+        start_pos: u32,
+        batch_tokens: u16,
+        hidden_dim: u16,
+        wire_dtype: WireDtype,
+        frame_flags: u8,
+        input_f32: &[f32],
+        out_f32: &mut Vec<f32>,
+        max_reconnects: u32,
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        let mut attempts = 0u32;
+        loop {
+            match self
+                .forward_stage_f32(
+                    stage_id,
+                    seq_id,
+                    start_pos,
+                    batch_tokens,
+                    hidden_dim,
+                    wire_dtype,
+                    frame_flags,
+                    input_f32,
+                    out_f32,
+                )
+                .await
+            {
+                Ok(hdr) => return Ok(hdr),
+                Err(err) if err.is_reconnectable() && attempts < max_reconnects => {
+                    attempts = attempts.saturating_add(1);
+                    let next_epoch = self.cluster_epoch.saturating_add(1);
+                    self.reconnect_with_epoch(next_epoch).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Zero-allocation slice-to-slice `ForwardStage` hop decoding directly into a pre-sized
@@ -1278,5 +1451,119 @@ mod tests {
         assert_eq!(client.stats().epoch_rejections, 1);
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_detects_io_timeout_with_structured_code() {
+        // Bind a silent TCP listener that accepts connections but never replies.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_io_timeout(Duration::from_millis(80));
+        let mut client = OfloRpcClient::connect_with_config(addr, cfg)
+            .await
+            .expect("connect to silent listener");
+
+        let err = client.ping().await.expect_err("silent peer must time out");
+        assert!(matches!(err, ProtocolError::Timeout { op: "read_frame", .. }));
+        assert_eq!(err.diagnostic_code(), "OFLO_ERR_RPC_TIMEOUT");
+        assert!(err.is_reconnectable());
+        assert_eq!(client.stats().io_timeout_count, 1);
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_resilient_epoch_fenced_reconnect_recovers_from_socket_reset() {
+        // Bind a fixed loopback port, spawn server #1, connect, then kill server #1 and
+        // restart server #2 on the same port to simulate a mid-session socket reset / worker restart.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixed_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let exec1 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let srv1 = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: fixed_addr,
+                min_cluster_epoch: 1,
+                ratchet_epoch: true,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec1,
+        )
+        .await
+        .expect("spawn srv1");
+
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_io_timeout(Duration::from_secs(2));
+        let mut client = OfloRpcClient::connect_with_config(fixed_addr, cfg)
+            .await
+            .expect("connect srv1");
+        assert_eq!(client.ping().await.unwrap().server_epoch, 1);
+
+        // Shut down srv1 so existing TCP stream hits EOF/reset, then bring up srv2 on fixed_addr.
+        srv1.shutdown().await;
+        let exec2 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let srv2 = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: fixed_addr,
+                min_cluster_epoch: 2,
+                ratchet_epoch: true,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec2,
+        )
+        .await
+        .expect("spawn srv2");
+
+        // Resilient forward_stage automatically detects the dead socket, bumps epoch 1 -> 2,
+        // reconnects cleanly, and completes the hop!
+        let input = vec![0.5_f32; 64];
+        let mut out = Vec::new();
+        let hdr = client
+            .forward_stage_f32_resilient(
+                1,
+                9,
+                0,
+                1,
+                64,
+                WireDtype::Fp16,
+                0,
+                &input,
+                &mut out,
+                1,
+            )
+            .await
+            .expect("resilient forward must recover via epoch-fenced reconnect");
+        assert_eq!(hdr.op_kind, OpKind::ResponseOk);
+        assert_eq!(client.cluster_epoch(), 2);
+        assert_eq!(client.stats().reconnect_count, 1);
+        assert_eq!(out, input);
+
+        // Reconnect must refuse epoch regression (1 < 2)
+        let reg_err = client
+            .reconnect_with_epoch(1)
+            .await
+            .expect_err("epoch regression on reconnect must be rejected");
+        assert!(matches!(
+            reg_err,
+            ProtocolError::StaleEpoch {
+                got: 1,
+                expected_min: 2
+            }
+        ));
+
+        srv2.shutdown().await;
     }
 }

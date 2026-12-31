@@ -977,8 +977,17 @@ public partial class LossHistoryView : UserControl
         }
     }
 
-    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshFromServerAsync();
-    private async void ResetButton_Click(object sender, RoutedEventArgs e) => await PromptAndResetAsync();
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+    {
+        try { await RefreshFromServerAsync(); }
+        catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[LossHistoryView] RefreshButton_Click error: {ex.Message}"); }
+    }
+
+    private async void ResetButton_Click(object sender, RoutedEventArgs e)
+    {
+        try { await PromptAndResetAsync(); }
+        catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[LossHistoryView] ResetButton_Click error: {ex.Message}"); }
+    }
     private void SavePngButton_Click(object sender, RoutedEventArgs e) => ExportPngToFile();
     private void PopOutButton_Click(object sender, RoutedEventArgs e) => PopOutRequested?.Invoke();
 }

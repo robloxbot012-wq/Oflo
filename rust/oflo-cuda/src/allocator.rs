@@ -4,9 +4,9 @@
 
 use crate::abi::{CuAccessPolicyWindow, CuStreamAttrValue, CudaDevicePtr};
 use crate::driver::{
-    CudaContext, CudaError, CudaResult, CU_ACCESS_PROPERTY_NORMAL, CU_ACCESS_PROPERTY_PERSISTING,
-    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED,
-    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+    CudaContext, CudaError, CudaResult, CudaRetryPolicy, CU_ACCESS_PROPERTY_NORMAL,
+    CU_ACCESS_PROPERTY_PERSISTING, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
 };
 use crate::streams::CudaStream;
 use std::ffi::c_void;
@@ -36,9 +36,12 @@ impl CudaDeviceBuffer {
             });
         }
         ctx.make_current()?;
-        let mut raw_ptr: u64 = 0;
-        ctx.driver().check("cuMemAlloc_v2", unsafe {
-            (ctx.driver().cu_mem_alloc_v2)(&mut raw_ptr, len)
+        let raw_ptr = CudaRetryPolicy::default().retry("cuMemAlloc_v2", || {
+            let mut ptr: u64 = 0;
+            ctx.driver().check("cuMemAlloc_v2", unsafe {
+                (ctx.driver().cu_mem_alloc_v2)(&mut ptr, len)
+            })?;
+            Ok(ptr)
         })?;
         Ok(Self {
             ctx,
@@ -264,9 +267,12 @@ impl PinnedHostBuffer {
         }
 
         ctx.make_current()?;
-        let mut raw_host: *mut c_void = std::ptr::null_mut();
-        ctx.driver().check("cuMemHostAlloc(CACHED_DEVICEMAP)", unsafe {
-            (ctx.driver().cu_mem_host_alloc)(&mut raw_host, len, flags)
+        let raw_host = CudaRetryPolicy::default().retry("cuMemHostAlloc(CACHED_DEVICEMAP)", || {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            ctx.driver().check("cuMemHostAlloc(CACHED_DEVICEMAP)", unsafe {
+                (ctx.driver().cu_mem_host_alloc)(&mut ptr, len, flags)
+            })?;
+            Ok(ptr)
         })?;
 
         let mut raw_dev: u64 = 0;

@@ -205,18 +205,50 @@ if (Test-Path -LiteralPath $homeOffloadExe) {
     if ($seenTargets.Add($fullHome)) { [void]$deployTargets.Add($fullHome) }
 }
 
+function Copy-BinaryWithRenameFallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $targetDir = Split-Path -Parent $Destination
+    $leaf = Split-Path -Leaf $Destination
+    if ($targetDir -and -not (Test-Path -LiteralPath $targetDir)) {
+        New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+    if ($targetDir) {
+        Get-ChildItem -LiteralPath $targetDir -Filter "$leaf*.old" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        try {
+            Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -eq 6) {
+                if (Test-Path -LiteralPath $Destination) {
+                    $oldPath = "$Destination.old"
+                    if (Test-Path -LiteralPath $oldPath) {
+                        try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {
+                            $oldPath = "$Destination.$PID.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss')).old"
+                        }
+                    }
+                    Move-Item -LiteralPath $Destination -Destination $oldPath -Force -ErrorAction Stop
+                    Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+                    Write-Warning "[build-oflo] Self-healed locked binary $Destination via rename-aside -> $(Split-Path -Leaf $oldPath)"
+                    return
+                }
+                throw
+            }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
+
 foreach ($targetExe in $deployTargets) {
     $targetDir = Split-Path -Parent $targetExe
     New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
-    for ($attempt = 1; $attempt -le 8; $attempt++) {
-        try {
-            Copy-Item -Force -LiteralPath $StageExe -Destination $targetExe
-            break
-        } catch {
-            if ($attempt -eq 8) { throw }
-            Start-Sleep -Milliseconds 500
-        }
-    }
+    Copy-BinaryWithRenameFallback -Source $StageExe -Destination $targetExe
     if (Test-Path -LiteralPath $AssetIcon) {
         Copy-Item -Force -LiteralPath $AssetIcon -Destination (Join-Path $targetDir 'app.ico') -ErrorAction SilentlyContinue
     }
@@ -230,7 +262,11 @@ foreach ($targetExe in $deployTargets) {
             foreach ($rb in $RequiredRustBins) {
                 $srcRb = Join-Path $RustBinDir $rb
                 if (Test-Path -LiteralPath $srcRb) {
-                    Copy-Item -Force -LiteralPath $srcRb -Destination (Join-Path $candRustBin $rb) -ErrorAction SilentlyContinue
+                    try {
+                        Copy-BinaryWithRenameFallback -Source $srcRb -Destination (Join-Path $candRustBin $rb)
+                    } catch {
+                        Write-Warning "[build-oflo] Could not sync $rb to ${candRustBin}: $($_.Exception.Message)"
+                    }
                 }
             }
             if ($stagedTrainingCluster) {
@@ -255,7 +291,11 @@ if (-not $SkipStartupRegistration) {
     }
 }
 
-Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$DistExe`"" } | Out-Null
+$launchRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$DistExe`"" }
+if ($null -eq $launchRes -or $launchRes.ReturnValue -ne 0) {
+    Write-Warning "[build-oflo] Win32_Process Create returned $($launchRes.ReturnValue) when launching $DistExe; falling back to Start-Process."
+    Start-Process -FilePath $DistExe -WorkingDirectory $DistDir
+}
 Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 $deployedMb = [Math]::Round((Get-Item -LiteralPath $DistExe).Length / 1MB, 2)
 Write-Host "Done! Hybrid WPF Oflo.exe ($deployedMb MB) deployed to dist\Oflo.exe and local-aide\monitor\dist\Oflo.exe and launched." -ForegroundColor Green

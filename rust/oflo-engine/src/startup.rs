@@ -384,7 +384,7 @@ impl<'a> SliceHeaderParser<'a> {
         }
     }
 
-    fn read_gguf_value_full(&mut self, vtype: u32) -> Result<GgufValue, String> {
+    fn read_gguf_value_full(&mut self, vtype: u32, depth: usize) -> Result<GgufValue, String> {
         match vtype {
             0 => Ok(GgufValue::Uint8(self.read_u8()?)),
             1 => Ok(GgufValue::Int8(self.read_u8()? as i8)),
@@ -399,11 +399,20 @@ impl<'a> SliceHeaderParser<'a> {
             11 => Ok(GgufValue::Int64(self.read_u64()? as i64)),
             12 => Ok(GgufValue::Float64(f64::from_bits(self.read_u64()?))),
             9 => {
+                if depth >= 4 {
+                    return Err("GGUF nested array depth exceeded safety cap (4)".to_string());
+                }
                 let elem_type = self.read_u32()?;
-                let count = self.read_u64()? as usize;
-                let mut elems = Vec::with_capacity(count);
+                let count_u64 = self.read_u64()?;
+                if count_u64 > 16_777_216 {
+                    return Err(format!(
+                        "GGUF array length {count_u64} exceeds 16M safety cap"
+                    ));
+                }
+                let count = count_u64 as usize;
+                let mut elems = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    elems.push(self.read_gguf_value_full(elem_type)?);
+                    elems.push(self.read_gguf_value_full(elem_type, depth + 1)?);
                 }
                 Ok(GgufValue::Array(elems))
             }
@@ -558,7 +567,19 @@ fn parse_shard_from_slice(
         return Err(format!("unsupported GGUF version {ver} in {}", path.display()));
     }
     let tensor_count = p.read_u64()?;
+    if tensor_count > 1_000_000 {
+        return Err(format!(
+            "GGUF tensor_count {tensor_count} exceeds safety cap in {}",
+            path.display()
+        ));
+    }
     let kv_count = p.read_u64()?;
+    if kv_count > 1_000_000 {
+        return Err(format!(
+            "GGUF kv_count {kv_count} exceeds safety cap in {}",
+            path.display()
+        ));
+    }
 
     let mut kvs = HashMap::with_capacity((kv_count as usize).min(256));
     let mut tok_meta: FxHashMap<String, GgufValue> = FxHashMap::default();
@@ -569,7 +590,7 @@ fn parse_shard_from_slice(
         let vtype = p.read_u32()?;
 
         if load_vocab && is_tokenizer_header_key(key_str) {
-            let full_val = p.read_gguf_value_full(vtype)?;
+            let full_val = p.read_gguf_value_full(vtype, 0)?;
             if key_str == "tokenizer.ggml.tokens" {
                 has_tok_tokens = true;
             }
@@ -590,10 +611,16 @@ fn parse_shard_from_slice(
         kvs.insert(key_owned, val);
     }
 
-    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    let mut tensors = Vec::with_capacity((tensor_count as usize).min(4096));
     for _ in 0..tensor_count {
         let name = p.read_string_lossy()?;
-        let n_dims = p.read_u32()? as usize;
+        let n_dims_u32 = p.read_u32()?;
+        if n_dims_u32 > 16 {
+            return Err(format!(
+                "GGUF tensor '{name}' n_dims {n_dims_u32} exceeds safety cap (16)"
+            ));
+        }
+        let n_dims = n_dims_u32 as usize;
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
             dims.push(p.read_u64()?);
@@ -2067,17 +2094,35 @@ impl WarmStartupLoader {
             let candidate = OfloBwCache::cache_path(&bw_cfg, &fingerprint.gguf_sha256);
             if candidate.is_file() {
                 let tv = Instant::now();
-                if let Ok(report) = OfloBwCache::validate_warm_hit(
+                match OfloBwCache::validate_warm_hit(
                     &candidate,
                     &fingerprint.gguf_sha256,
                     cfg.target_track,
                     cfg.bw_spot_check_count,
                 ) {
-                    if let Ok(opened) = OfloBwFile::open(&candidate) {
-                        bw_validate_us = tv.elapsed().as_micros() as u64;
-                        bw_validation = Some(report);
-                        bw_file = Some(Arc::new(opened));
-                        bw_cache_hit = true;
+                    Ok(report) => match OfloBwFile::open(&candidate) {
+                        Ok(opened) => {
+                            bw_validate_us = tv.elapsed().as_micros() as u64;
+                            bw_validation = Some(report);
+                            bw_file = Some(Arc::new(opened));
+                            bw_cache_hit = true;
+                        }
+                        Err(err) => {
+                            let q = oflo_bw::quarantine_corrupt_cache(&candidate);
+                            eprintln!(
+                                "[oflo-engine] self-heal: corrupt .oflo-bw open failure at {} ({err}); quarantined={:?}",
+                                candidate.display(),
+                                q
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        let q = oflo_bw::quarantine_corrupt_cache(&candidate);
+                        eprintln!(
+                            "[oflo-engine] self-heal: corrupt/truncated .oflo-bw warm cache at {} ({err}); quarantined={:?}",
+                            candidate.display(),
+                            q
+                        );
                     }
                 }
             }

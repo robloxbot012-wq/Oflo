@@ -3,9 +3,12 @@
 //! Zero `cudart`, `cublas`, `llama`, or `ggml` linkage or runtime dependency.
 
 use crate::abi::{CuStreamAttrValue, CudaDevicePtr, OfloArchFamily};
+use crate::caps::{detect_host_cpu_track, ExecutionTrack};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use thiserror::Error;
 
 pub type CuResult = i32;
@@ -20,7 +23,23 @@ pub type CuGraphExec = *mut c_void;
 pub type CuGraphNode = *mut c_void;
 
 pub const CUDA_SUCCESS: CuResult = 0;
+pub const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
+pub const CUDA_ERROR_NOT_INITIALIZED: CuResult = 3;
+pub const CUDA_ERROR_DEINITIALIZED: CuResult = 4;
+pub const CUDA_ERROR_DEVICE_UNAVAILABLE: CuResult = 46;
+pub const CUDA_ERROR_NO_DEVICE: CuResult = 100;
+pub const CUDA_ERROR_INVALID_CONTEXT: CuResult = 201;
+pub const CUDA_ERROR_ECC_UNCORRECTABLE: CuResult = 214;
+pub const CUDA_ERROR_OPERATING_SYSTEM: CuResult = 304;
 pub const CUDA_ERROR_NOT_READY: CuResult = 600;
+pub const CUDA_ERROR_ILLEGAL_ADDRESS: CuResult = 700;
+pub const CUDA_ERROR_LAUNCH_TIMEOUT: CuResult = 702;
+pub const CUDA_ERROR_CONTEXT_IS_DESTROYED: CuResult = 709;
+pub const CUDA_ERROR_ASSERT: CuResult = 710;
+pub const CUDA_ERROR_HARDWARE_STACK_ERROR: CuResult = 714;
+pub const CUDA_ERROR_LAUNCH_FAILED: CuResult = 719;
+pub const CUDA_ERROR_SYSTEM_NOT_READY: CuResult = 802;
+pub const CUDA_ERROR_SYSTEM_DRIVER_MISMATCH: CuResult = 803;
 
 // Context flags
 pub const CU_CTX_SCHED_AUTO: c_uint = 0x00;
@@ -123,6 +142,243 @@ pub enum CudaError {
 }
 
 pub type CudaResult<T> = Result<T, CudaError>;
+
+impl CudaError {
+    /// Returns the raw CUDA Driver API `CUresult` code if this is a [`CudaError::Driver`].
+    #[inline]
+    pub const fn driver_code(&self) -> Option<CuResult> {
+        match self {
+            Self::Driver { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// True if the GPU context or hardware entered an unrecoverable device-lost / sticky fault state.
+    #[inline]
+    pub const fn is_device_lost(&self) -> bool {
+        matches!(
+            self.driver_code(),
+            Some(
+                CUDA_ERROR_DEINITIALIZED
+                    | CUDA_ERROR_DEVICE_UNAVAILABLE
+                    | CUDA_ERROR_INVALID_CONTEXT
+                    | CUDA_ERROR_ECC_UNCORRECTABLE
+                    | CUDA_ERROR_OPERATING_SYSTEM
+                    | CUDA_ERROR_ILLEGAL_ADDRESS
+                    | CUDA_ERROR_CONTEXT_IS_DESTROYED
+                    | CUDA_ERROR_ASSERT
+                    | CUDA_ERROR_HARDWARE_STACK_ERROR
+                    | CUDA_ERROR_LAUNCH_FAILED
+            )
+        )
+    }
+
+    /// True if this error represents CUDA VRAM / pinned host memory exhaustion.
+    #[inline]
+    pub const fn is_oom(&self) -> bool {
+        matches!(
+            self,
+            Self::BudgetExceeded { .. }
+                | Self::Driver {
+                    code: CUDA_ERROR_OUT_OF_MEMORY,
+                    ..
+                }
+        )
+    }
+
+    /// True if the CUDA driver or device could not be initialized.
+    #[inline]
+    pub const fn is_driver_init_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::LibraryLoad { .. }
+                | Self::MissingSymbol { .. }
+                | Self::UnsupportedArch { .. }
+                | Self::Driver {
+                    code: CUDA_ERROR_NO_DEVICE
+                        | CUDA_ERROR_NOT_INITIALIZED
+                        | CUDA_ERROR_SYSTEM_DRIVER_MISMATCH
+                        | CUDA_ERROR_SYSTEM_NOT_READY,
+                    ..
+                }
+        )
+    }
+
+    /// True if the error may succeed on a bounded retry with backoff (e.g. transient WDDM/VRAM
+    /// contention or stream/driver busy). Permanent and device-lost errors are NEVER retried.
+    #[inline]
+    pub const fn is_transient(&self) -> bool {
+        matches!(
+            self.driver_code(),
+            Some(
+                CUDA_ERROR_OUT_OF_MEMORY
+                    | CUDA_ERROR_NOT_READY
+                    | CUDA_ERROR_LAUNCH_TIMEOUT
+                    | CUDA_ERROR_SYSTEM_NOT_READY
+            )
+        )
+    }
+
+    /// True if encountering this unrecovered error should trigger graceful CUDA-to-CPU fallback.
+    #[inline]
+    pub const fn requires_cpu_fallback(&self) -> bool {
+        self.is_device_lost() || self.is_driver_init_failure() || self.is_oom()
+    }
+}
+
+/// Bounded exponential-backoff retry policy for transient CUDA stream and allocation errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaRetryPolicy {
+    pub max_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub backoff_multiplier: u32,
+}
+
+impl Default for CudaRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(160),
+            backoff_multiplier: 2,
+        }
+    }
+}
+
+impl CudaRetryPolicy {
+    /// Executes `op`, retrying ONLY transient [`CudaError`]s up to `max_attempts` with bounded
+    /// exponential backoff. Zero overhead on the `Ok` fast path.
+    pub fn retry<T, F>(&self, op_name: &'static str, mut op: F) -> CudaResult<T>
+    where
+        F: FnMut() -> CudaResult<T>,
+    {
+        let attempts = self.max_attempts.max(1);
+        let mult = self.backoff_multiplier.max(1);
+        let mut delay = self.initial_backoff;
+
+        for attempt in 1..=attempts {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if attempt >= attempts || !err.is_transient() {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        op = op_name,
+                        attempt,
+                        max_attempts = attempts,
+                        backoff_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "transient CUDA error; retrying with bounded backoff"
+                    );
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    delay = delay.saturating_mul(mult).min(self.max_backoff);
+                }
+            }
+        }
+        unreachable!("attempts >= 1 always returns inside loop")
+    }
+}
+
+/// Diagnostic snapshot of [`CudaHealthState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaHealthSnapshot {
+    pub cuda_healthy: bool,
+    pub fallback_track: ExecutionTrack,
+    pub fallback_transitions: u64,
+    pub last_fatal_code: Option<CuResult>,
+    pub fallback_reason: Option<String>,
+}
+
+/// Thread-safe CUDA health monitor that gracefully degrades execution to CPU (`CpuAvx512`/`CpuAvx2`)
+/// on device-lost, driver-init failure, or unrecoverable CUDA OOM without panicking.
+pub struct CudaHealthState {
+    cpu_fallback_active: AtomicBool,
+    fallback_transitions: AtomicU64,
+    last_fatal_code: AtomicI32,
+    fallback_track: ExecutionTrack,
+    fallback_reason: Mutex<Option<String>>,
+}
+
+impl Default for CudaHealthState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CudaHealthState {
+    pub fn new() -> Self {
+        Self {
+            cpu_fallback_active: AtomicBool::new(false),
+            fallback_transitions: AtomicU64::new(0),
+            last_fatal_code: AtomicI32::new(CUDA_SUCCESS),
+            fallback_track: detect_host_cpu_track(),
+            fallback_reason: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn is_cuda_healthy(&self) -> bool {
+        !self.cpu_fallback_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn fallback_track(&self) -> ExecutionTrack {
+        self.fallback_track
+    }
+
+    /// Transitions this runtime into graceful CPU fallback mode (idempotent).
+    pub fn trip_cpu_fallback(&self, reason: impl Into<String>, code: Option<CuResult>) {
+        let reason_str = reason.into();
+        let was_active = self.cpu_fallback_active.swap(true, Ordering::AcqRel);
+        if let Some(c) = code {
+            self.last_fatal_code.store(c, Ordering::Release);
+        }
+        if !was_active {
+            self.fallback_transitions.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = self.fallback_reason.lock() {
+                *guard = Some(reason_str.clone());
+            }
+            tracing::error!(
+                fallback_track = self.fallback_track.as_str(),
+                cuda_code = ?code,
+                reason = %reason_str,
+                "CUDA unrecoverable fault detected; degrading gracefully to CPU execution"
+            );
+        }
+    }
+
+    /// Observes a [`CudaResult`] and automatically trips CPU fallback if the error is fatal
+    /// (device-lost, driver-init failure, or unrecoverable CUDA OOM).
+    #[inline]
+    pub fn observe_result<T>(&self, res: CudaResult<T>) -> CudaResult<T> {
+        if let Err(ref err) = res {
+            if err.requires_cpu_fallback() {
+                self.trip_cpu_fallback(err.to_string(), err.driver_code());
+            }
+        }
+        res
+    }
+
+    pub fn snapshot(&self) -> CudaHealthSnapshot {
+        let code = self.last_fatal_code.load(Ordering::Acquire);
+        let reason = self
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        CudaHealthSnapshot {
+            cuda_healthy: self.is_cuda_healthy(),
+            fallback_track: self.fallback_track,
+            fallback_transitions: self.fallback_transitions.load(Ordering::Relaxed),
+            last_fatal_code: if code == CUDA_SUCCESS { None } else { Some(code) },
+            fallback_reason: reason,
+        }
+    }
+}
 
 // Raw function pointer signatures (exact CUDA Driver API C ABI)
 type FnCuInit = unsafe extern "C" fn(c_uint) -> CuResult;
@@ -629,5 +885,115 @@ impl Drop for CudaContext {
             let _ = unsafe { (self.driver.cu_ctx_destroy_v2)(self.raw) };
             self.raw = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_driver_err(code: CuResult) -> CudaError {
+        CudaError::Driver {
+            op: "test_op",
+            code,
+            name: format!("CUDA_ERR_{code}"),
+            detail: "synthetic test error".into(),
+        }
+    }
+
+    #[test]
+    fn classifies_cuda_errors_for_retry_and_cpu_fallback() {
+        let oom = mk_driver_err(CUDA_ERROR_OUT_OF_MEMORY);
+        assert!(oom.is_oom());
+        assert!(oom.is_transient());
+        assert!(oom.requires_cpu_fallback());
+        assert!(!oom.is_device_lost());
+
+        let lost = mk_driver_err(CUDA_ERROR_CONTEXT_IS_DESTROYED);
+        assert!(lost.is_device_lost());
+        assert!(!lost.is_transient());
+        assert!(lost.requires_cpu_fallback());
+
+        let illegal = mk_driver_err(CUDA_ERROR_ILLEGAL_ADDRESS);
+        assert!(illegal.is_device_lost());
+        assert!(!illegal.is_transient());
+        assert!(illegal.requires_cpu_fallback());
+
+        let lib_err = CudaError::LibraryLoad {
+            lib_name: "nvcuda.dll".into(),
+            message: "not found".into(),
+        };
+        assert!(lib_err.is_driver_init_failure());
+        assert!(!lib_err.is_transient());
+        assert!(lib_err.requires_cpu_fallback());
+
+        let bad_arg = CudaError::InvalidArgument("bad shape".into());
+        assert!(!bad_arg.is_transient());
+        assert!(!bad_arg.requires_cpu_fallback());
+    }
+
+    #[test]
+    fn bounded_retry_recovers_transient_error_and_aborts_immediately_on_device_lost() {
+        let policy = CudaRetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(4),
+            backoff_multiplier: 2,
+        };
+
+        // 1. Succeeds on attempt 3 after 2 transient OOMs.
+        let mut calls = 0u32;
+        let res = policy.retry("cuMemAlloc_v2", || {
+            calls += 1;
+            if calls < 3 {
+                Err(mk_driver_err(CUDA_ERROR_OUT_OF_MEMORY))
+            } else {
+                Ok(42usize)
+            }
+        });
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(calls, 3);
+
+        // 2. Non-transient device-lost error aborts immediately on attempt 1 (zero spin).
+        let mut lost_calls = 0u32;
+        let lost_res: CudaResult<()> = policy.retry("cuStreamSynchronize", || {
+            lost_calls += 1;
+            Err(mk_driver_err(CUDA_ERROR_CONTEXT_IS_DESTROYED))
+        });
+        assert!(lost_res.unwrap_err().is_device_lost());
+        assert_eq!(lost_calls, 1);
+
+        // 3. Persistent transient error stops strictly at max_attempts.
+        let mut exhaust_calls = 0u32;
+        let exhaust_res: CudaResult<()> = policy.retry("cuMemAlloc_v2", || {
+            exhaust_calls += 1;
+            Err(mk_driver_err(CUDA_ERROR_OUT_OF_MEMORY))
+        });
+        assert!(exhaust_res.unwrap_err().is_oom());
+        assert_eq!(exhaust_calls, 3);
+    }
+
+    #[test]
+    fn health_state_degrades_gracefully_to_cpu_track_on_fatal_cuda_faults() {
+        let health = CudaHealthState::new();
+        assert!(health.is_cuda_healthy());
+        assert!(health.fallback_track().is_cpu());
+
+        // Non-fatal invalid argument does not trip CPU fallback.
+        let _ = health.observe_result::<()>(Err(CudaError::InvalidArgument("x".into())));
+        assert!(health.is_cuda_healthy());
+
+        // Device-lost fault trips CPU fallback idempotently.
+        let _ = health.observe_result::<()>(Err(mk_driver_err(CUDA_ERROR_LAUNCH_FAILED)));
+        assert!(!health.is_cuda_healthy());
+        let snap = health.snapshot();
+        assert!(!snap.cuda_healthy);
+        assert_eq!(snap.fallback_transitions, 1);
+        assert_eq!(snap.last_fatal_code, Some(CUDA_ERROR_LAUNCH_FAILED));
+        assert!(snap.fallback_reason.as_deref().unwrap_or("").contains("test_op"));
+
+        // Second fault does not double-count transition.
+        let _ = health.observe_result::<()>(Err(mk_driver_err(CUDA_ERROR_OUT_OF_MEMORY)));
+        assert_eq!(health.snapshot().fallback_transitions, 1);
     }
 }

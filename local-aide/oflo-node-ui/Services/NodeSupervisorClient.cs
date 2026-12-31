@@ -23,6 +23,7 @@ public sealed class NodeSupervisorClient : IDisposable
 
     public string BaseUrl => _baseUrl;
     public string StatusEndpointUrl => $"{_baseUrl}{StatusEndpointPath}";
+    public string LastError { get; private set; } = string.Empty;
 
     public NodeSupervisorClient(string? baseUrl = null, HttpMessageHandler? handler = null)
     {
@@ -110,36 +111,142 @@ public sealed class NodeSupervisorClient : IDisposable
         return null;
     }
 
+    public static string? ResolveRpcDaemonPath(string? baseDirectoryOverride = null)
+    {
+        string baseDir = string.IsNullOrWhiteSpace(baseDirectoryOverride)
+            ? AppContext.BaseDirectory
+            : baseDirectoryOverride;
+
+        var candidates = new List<string>
+        {
+            Path.Combine(baseDir, "oflo-rpc.exe")
+        };
+
+        string? cursor = baseDir;
+        for (int depth = 0; depth < 6 && !string.IsNullOrWhiteSpace(cursor); depth++)
+        {
+            candidates.Add(Path.Combine(cursor, "rust", "bin", "oflo-rpc.exe"));
+            candidates.Add(Path.Combine(cursor, "dist-node", "oflo-rpc.exe"));
+            cursor = Directory.GetParent(cursor)?.FullName;
+        }
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            candidates.Add(Path.Combine(userProfile, "OfloNode", "oflo-rpc.exe"));
+            candidates.Add(Path.Combine(userProfile, "local-aide", "bin", "oflo-rpc.exe"));
+        }
+
+        foreach (string c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return null;
+    }
+
+    public static bool IsProcessRunning(string processName)
+    {
+        try
+        {
+            var procs = Process.GetProcessesByName(processName);
+            try
+            {
+                return procs.Length > 0;
+            }
+            finally
+            {
+                foreach (var p in procs)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[NodeSupervisorClient] IsProcessRunning({processName}) error: {ex.Message}");
+            return false;
+        }
+    }
+
     public bool TryEnsureDaemonRunning()
     {
         if (_daemonLaunchAttempted) return false;
         _daemonLaunchAttempted = true;
+        return TryStartDaemonProcess().Ok;
+    }
 
+    public (bool Ok, string Message) TryStartDaemonProcess()
+    {
         try
         {
-            if (Process.GetProcessesByName("oflo-node").Length > 0)
+            if (IsProcessRunning("oflo-node"))
             {
-                return true;
+                LastError = string.Empty;
+                return (true, "oflo-node.exe already running.");
             }
             string? daemonPath = ResolveNodeDaemonPath();
             if (string.IsNullOrWhiteSpace(daemonPath) || !File.Exists(daemonPath))
             {
-                return false;
+                LastError = "oflo-node.exe binary not found.";
+                Trace.WriteLine($"[NodeSupervisorClient] {LastError}");
+                return (false, LastError);
             }
-            var psi = new ProcessStartInfo
+            var psi = NodeSelfHealSupervisor.CreateNonElevatedStartInfo(
+                daemonPath,
+                "--headless",
+                Path.GetDirectoryName(daemonPath) ?? AppContext.BaseDirectory);
+            using var proc = Process.Start(psi);
+            if (proc == null)
             {
-                FileName = daemonPath,
-                Arguments = "--headless",
-                WorkingDirectory = Path.GetDirectoryName(daemonPath) ?? AppContext.BaseDirectory,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            Process.Start(psi);
-            return true;
+                LastError = "Process.Start returned null for oflo-node.exe.";
+                return (false, LastError);
+            }
+            LastError = string.Empty;
+            return (true, $"Started oflo-node.exe (PID {proc.Id}).");
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            LastError = $"Failed to launch oflo-node.exe: {ex.Message}";
+            Trace.WriteLine($"[NodeSupervisorClient] {LastError}");
+            return (false, LastError);
+        }
+    }
+
+    public (bool Ok, string Message) TryStartRpcProcess(int port = 50052)
+    {
+        try
+        {
+            if (IsProcessRunning("oflo-rpc"))
+            {
+                LastError = string.Empty;
+                return (true, "oflo-rpc.exe already running.");
+            }
+            string? rpcPath = ResolveRpcDaemonPath();
+            if (string.IsNullOrWhiteSpace(rpcPath) || !File.Exists(rpcPath))
+            {
+                LastError = "oflo-rpc.exe binary not found.";
+                Trace.WriteLine($"[NodeSupervisorClient] {LastError}");
+                return (false, LastError);
+            }
+            int safePort = port is >= 1024 and <= 65535 ? port : 50052;
+            var psi = NodeSelfHealSupervisor.CreateNonElevatedStartInfo(
+                rpcPath,
+                $"--host 0.0.0.0 --port {safePort}",
+                Path.GetDirectoryName(rpcPath) ?? AppContext.BaseDirectory);
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                LastError = "Process.Start returned null for oflo-rpc.exe.";
+                return (false, LastError);
+            }
+            LastError = string.Empty;
+            return (true, $"Started oflo-rpc.exe on :{safePort} (PID {proc.Id}).");
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Failed to launch oflo-rpc.exe: {ex.Message}";
+            Trace.WriteLine($"[NodeSupervisorClient] {LastError}");
+            return (false, LastError);
         }
     }
 
@@ -253,13 +360,19 @@ public sealed class NodeSupervisorClient : IDisposable
                     parsed.DaemonOnline = true;
                     parsed.DaemonUrl = _baseUrl;
                     _preferredTransport = parsed.Network.TransportMode;
+                    LastError = string.Empty;
                     return parsed;
                 }
             }
+            else
+            {
+                LastError = $"Status endpoint returned HTTP {(int)resp.StatusCode}";
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // Fall through to clean standby status when oflo-node daemon is not running yet.
+            LastError = $"Daemon unreachable at {_baseUrl}: {ex.Message}";
+            Trace.WriteLine($"[NodeSupervisorClient] GetStatusAsync failed: {ex.Message}");
         }
 
         var localNet = DetectLocalNetworkSnapshot(_preferredTransport);

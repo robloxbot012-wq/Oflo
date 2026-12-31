@@ -351,7 +351,7 @@ impl SlotScheduler {
 
     async fn acquire(self: &Arc<Self>, lane: &str, prefix_hash: Option<String>) -> SlotGuard {
         let rx_opt = {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot_id) = Self::pick_free_slot(&st.slots, lane, prefix_hash.as_deref()) {
                 let s = &mut st.slots[slot_id];
                 s.busy = true;
@@ -460,7 +460,7 @@ impl SlotScheduler {
     }
 
     fn release(&self, slot_id: usize) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if slot_id >= st.slots.len() {
             return;
         }
@@ -499,7 +499,7 @@ impl SlotScheduler {
     }
 
     fn snapshot(&self) -> (usize, usize, Vec<SlotStatusDto>) {
-        let st = self.inner.lock().unwrap();
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slots = st
             .slots
             .iter()
@@ -565,7 +565,7 @@ impl ResponseCache {
     }
 
     fn get(&self, key: &str) -> Option<CachedResponse> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next_seq = inner.seq.wrapping_add(1);
         if let Some((old_seq, resp)) = inner.entries.get_mut(key) {
             let prev = *old_seq;
@@ -586,7 +586,7 @@ impl ResponseCache {
         if entry_bytes > self.max_bytes || resp.body.len() > CACHE_MAX_ENTRY_BYTES {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((old_seq, old_resp)) = inner.entries.remove(&key) {
             inner.order.remove(&old_seq);
             let old_bytes = old_resp.body.len() + old_resp.content_type.len() + key.len();
@@ -610,7 +610,7 @@ impl ResponseCache {
     }
 
     fn stats(&self) -> (u64, u64, usize, usize) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             self.hits.load(Ordering::Relaxed),
             self.misses.load(Ordering::Relaxed),
@@ -675,6 +675,7 @@ struct AppState {
     local_pressure: Arc<pressure_steering::AtomicEnginePressure>,
     prewarm_guard: Arc<prefix_prewarmer::ForegroundActivityGuard>,
     confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig,
+    engine_watchdog: Arc<oflo_core::CrashWatchdog>,
 }
 
 #[derive(Debug, Clone)]
@@ -1324,7 +1325,9 @@ fn engine_unavailable_ollama_with_code(code: &str, detail: &str) -> Response {
         json!({
             "error": "engine_unavailable",
             "code": code,
-            "message": format!("llama-server unavailable or restarting: {detail}"),
+            "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+            "message": format!("oflo-engine unavailable or restarting: {detail}"),
+            "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint(),
             "retryable": true
         }),
     )
@@ -1335,10 +1338,14 @@ fn engine_unavailable_openai_with_code(code: &str, detail: &str) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
             "error": {
-                "message": format!("llama-server unavailable or restarting: {detail}"),
+                "message": format!("oflo-engine unavailable or restarting: {detail}"),
                 "type": "service_unavailable",
-                "code": code
+                "code": code,
+                "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+                "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint()
             },
+            "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+            "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint(),
             "retryable": true
         }),
     )
@@ -1688,7 +1695,8 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "cacheEntries": cache_entries,
                     "cacheBytes": cache_bytes,
                     "clusterActive": false,
-                    "cluster": cluster_json
+                    "cluster": cluster_json,
+                    "watchdog": state.engine_watchdog.snapshot()
                 }),
             )
         }
@@ -1696,7 +1704,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             json!({
                 "ok": false,
-                "engine": "llama-server",
+                "engine": "oflo-engine",
                 "router": "rust",
                 "role": role,
                 "routingMode": routing_mode.as_str(),
@@ -1711,7 +1719,10 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 "cacheMisses": cache_misses,
                 "clusterActive": false,
                 "cluster": cluster_json,
-                "error": e
+                "watchdog": state.engine_watchdog.snapshot(),
+                "error": e,
+                "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+                "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint()
             }),
         ),
     }
@@ -2360,7 +2371,15 @@ async fn handle_ollama_common_inner(
                         "done_reason": "load"
                     }),
                 ),
-                Err(_) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "llama-server offline" })),
+                Err(_) => json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "error": "oflo-engine offline",
+                        "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+                        "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint(),
+                        "retryable": true
+                    }),
+                ),
             };
         }
         let mut msgs = Vec::new();
@@ -2615,7 +2634,9 @@ async fn handle_ollama_common_inner(
             if let Ok(hv) = HeaderValue::from_str(&node_id) {
                 builder = builder.header("X-Oflo-Backend-Node", hv);
             }
-            builder.body(Body::from_stream(stream)).unwrap()
+            builder.body(Body::from_stream(stream)).unwrap_or_else(|e| {
+                engine_unavailable_ollama_with_code("response_build_error", &e.to_string())
+            })
         }
     }
 }
@@ -2685,7 +2706,9 @@ fn forward_openai_pool_response(
                 }
                 builder = builder.header(k.as_str(), v.as_bytes());
             }
-            builder.body(Body::from(body)).unwrap()
+            builder.body(Body::from(body)).unwrap_or_else(|e| {
+                engine_unavailable_openai_with_code("response_build_error", &e.to_string())
+            })
         }
         PoolUpstreamResponse::Stream {
             guard,
@@ -2840,7 +2863,9 @@ fn forward_openai_pool_response(
                 drop(guard);
             });
             let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-            builder.body(Body::from_stream(stream)).unwrap()
+            builder.body(Body::from_stream(stream)).unwrap_or_else(|e| {
+                engine_unavailable_ollama_with_code("response_build_error", &e.to_string())
+            })
         }
     }
 }
@@ -3199,7 +3224,9 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         }
     }
     let stream = up_res.bytes_stream().map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
-    let mut resp = builder.body(Body::from_stream(stream)).unwrap();
+    let mut resp = builder.body(Body::from_stream(stream)).unwrap_or_else(|e| {
+        engine_unavailable_openai_with_code("response_build_error", &e.to_string())
+    });
     if stamp_proxied {
         stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
     }
@@ -3344,6 +3371,10 @@ async fn main() {
         local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
         prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
         confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
+        engine_watchdog: Arc::new(oflo_core::CrashWatchdog::new(
+            "jstack-router/engine",
+            oflo_core::CrashWatchdogConfig::default(),
+        )),
     });
 
     let app = build_router_app(state);
@@ -3359,7 +3390,7 @@ async fn main() {
     };
     let listener = oflo_core::bind_tuned_tcp_listener(sock_addr, Some(256 * 1024))
         .unwrap_or_else(|e| panic!("jstack-router failed to bind {sock_addr}: {e}"));
-    let actual_addr = listener.local_addr().unwrap();
+    let actual_addr = listener.local_addr().unwrap_or(sock_addr);
     println!(
         "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots})"
     );

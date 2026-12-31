@@ -57,6 +57,72 @@ function Get-ConflictingOfloBlockRules {
     return $conflicts
 }
 
+function Get-OfloPortSquatters {
+    $squatters = New-Object System.Collections.ArrayList
+    $expectedOfloProcPattern = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+    $tcpPorts = @(11434, 11435, 11436, 11438, 11440, 11441, 11442, 50052)
+    $udpPorts = @(11437)
+
+    $procNameCache = @{}
+    try {
+        foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+            if ($null -ne $p) { $procNameCache[[int]$p.Id] = [string]$p.ProcessName }
+        }
+    } catch {}
+
+    try {
+        $tcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $tcpPorts -contains [int]$_.LocalPort })
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($conn in $tcpListeners) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 4) { continue }
+            $pName = if ($procNameCache.ContainsKey($ownerPid)) { $procNameCache[$ownerPid] } else { "PID-$ownerPid" }
+            if ($pName -match $expectedOfloProcPattern) { continue }
+            $key = "TCP:$($conn.LocalPort):$ownerPid"
+            if ($seen.Add($key)) {
+                [void]$squatters.Add([ordered]@{
+                    protocol = 'TCP'
+                    port     = [int]$conn.LocalPort
+                    pid      = $ownerPid
+                    process  = $pName
+                    address  = [string]$conn.LocalAddress
+                })
+            }
+        }
+    } catch {}
+
+    try {
+        $udpEndpoints = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $udpPorts -contains [int]$_.LocalPort })
+        $seenUdp = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($ep in $udpEndpoints) {
+            $ownerPid = [int]$ep.OwningProcess
+            if ($ownerPid -le 4) { continue }
+            $pName = if ($procNameCache.ContainsKey($ownerPid)) { $procNameCache[$ownerPid] } else { "PID-$ownerPid" }
+            if ($pName -match $expectedOfloProcPattern) { continue }
+            $key = "UDP:$($ep.LocalPort):$ownerPid"
+            if ($seenUdp.Add($key)) {
+                [void]$squatters.Add([ordered]@{
+                    protocol = 'UDP'
+                    port     = [int]$ep.LocalPort
+                    pid      = $ownerPid
+                    process  = $pName
+                    address  = [string]$ep.LocalAddress
+                })
+            }
+        }
+    } catch {}
+
+    return @($squatters.ToArray())
+}
+
+function Write-PortSquatterDiagnostics {
+    param([object[]]$Squatters)
+    foreach ($sq in @($Squatters)) {
+        if ($null -eq $sq) { continue }
+        Write-Output ("OFLO_PORT_SQUATTER={0}/{1} PID={2} PROCESS={3} ADDR={4}" -f $sq['protocol'], $sq['port'], $sq['pid'], $sq['process'], $sq['address'])
+    }
+}
+
 function Test-OfloFirewallReady {
     foreach ($pr in $portRules) {
         $existing = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -68,7 +134,10 @@ function Test-OfloFirewallReady {
     return $true
 }
 
+$squatters = @(Get-OfloPortSquatters)
+
 if ($CheckOnly) {
+    Write-PortSquatterDiagnostics -Squatters $squatters
     if (Test-OfloFirewallReady) {
         Write-Output "OFLO_FIREWALL_READY=True"
         exit 0
@@ -79,6 +148,7 @@ if ($CheckOnly) {
 }
 
 if (Test-OfloFirewallReady) {
+    Write-PortSquatterDiagnostics -Squatters $squatters
     Write-Output "OFLO_FIREWALL_ALREADY_CONFIGURED"
     exit 0
 }
@@ -89,12 +159,23 @@ if (-not (Test-IsAdmin)) {
         if (-not [string]::IsNullOrWhiteSpace($InstallRoot)) {
             $argList += @('-InstallRoot', "`"$InstallRoot`"")
         }
-        $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -PassThru -Wait
-        exit $proc.ExitCode
+        try {
+            $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -PassThru -Wait
+            if ($null -eq $proc) {
+                Write-Error "Elevated firewall configuration did not start."
+                exit 5
+            }
+            exit $proc.ExitCode
+        } catch {
+            Write-Error "UAC elevation cancelled or failed: $($_.Exception.Message)"
+            exit 5
+        }
     }
     Write-Error "Administrator privileges required to configure Windows Firewall rules. Re-run with -ElevateIfNeeded."
     exit 5
 }
+
+$applyErrors = New-Object 'System.Collections.Generic.List[string]'
 
 # 1. Remove any conflicting inbound Block rules for Oflo executables (Windows Firewall evaluates Block before Allow!)
 $removedBlocks = 0
@@ -102,26 +183,49 @@ foreach ($br in (Get-ConflictingOfloBlockRules)) {
     try {
         Remove-NetFirewallRule -Name $br.Name -ErrorAction Stop
         $removedBlocks++
-    } catch {}
+    } catch {
+        $applyErrors.Add("Failed to remove conflicting Block rule '$($br.DisplayName)': $($_.Exception.Message)")
+    }
 }
 
-# 2. Ensure all RFC1918 + link-local Profile=Any inbound port rules
+# 2. Ensure all RFC1918 + link-local Profile=Any inbound port rules (with self-healing recreate on partial/corrupt rule failure)
+$recreatedRules = 0
 foreach ($pr in $portRules) {
-    $existing = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue
-    if (-not $existing) {
-        New-NetFirewallRule `
-            -DisplayName $pr.Name `
-            -Direction Inbound `
-            -Action Allow `
-            -Protocol $pr.Proto `
-            -LocalPort $pr.Port `
-            -RemoteAddress $clusterSubnets `
-            -Profile Any `
-            -Description "Oflo LAN/Cluster allow rule ($($pr.Proto)/$($pr.Port), RFC1918+link-local)" `
-            -ErrorAction Stop | Out-Null
-    } else {
-        Set-NetFirewallRule -DisplayName $pr.Name -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
-        $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
+    try {
+        $existing = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue
+        if (-not $existing) {
+            New-NetFirewallRule `
+                -DisplayName $pr.Name `
+                -Direction Inbound `
+                -Action Allow `
+                -Protocol $pr.Proto `
+                -LocalPort $pr.Port `
+                -RemoteAddress $clusterSubnets `
+                -Profile Any `
+                -Description "Oflo LAN/Cluster allow rule ($($pr.Proto)/$($pr.Port), RFC1918+link-local)" `
+                -ErrorAction Stop | Out-Null
+        } else {
+            try {
+                Set-NetFirewallRule -DisplayName $pr.Name -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                $existing | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction Stop | Out-Null
+            } catch {
+                # Self-heal corrupt or mismatched existing rule by removing and recreating cleanly
+                Remove-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue
+                New-NetFirewallRule `
+                    -DisplayName $pr.Name `
+                    -Direction Inbound `
+                    -Action Allow `
+                    -Protocol $pr.Proto `
+                    -LocalPort $pr.Port `
+                    -RemoteAddress $clusterSubnets `
+                    -Profile Any `
+                    -Description "Oflo LAN/Cluster allow rule ($($pr.Proto)/$($pr.Port), RFC1918+link-local)" `
+                    -ErrorAction Stop | Out-Null
+                $recreatedRules++
+            }
+        }
+    } catch {
+        $applyErrors.Add("Failed to configure port rule '$($pr.Name)': $($_.Exception.Message)")
     }
 }
 
@@ -165,5 +269,16 @@ foreach ($pn in $progNames) {
     }
 }
 
-Write-Output "OFLO_FIREWALL_APPLIED=True REMOVED_BLOCKS=$removedBlocks"
+# 4. Post-apply rule state verification & port squatter diagnostics
+Write-PortSquatterDiagnostics -Squatters $squatters
+$verified = Test-OfloFirewallReady
+if ($applyErrors.Count -gt 0 -or -not $verified) {
+    foreach ($err in $applyErrors) {
+        Write-Warning "[ensure-oflo-firewall] $err"
+    }
+    Write-Output "OFLO_FIREWALL_APPLIED=False VERIFIED=$verified REMOVED_BLOCKS=$removedBlocks RECREATED=$recreatedRules ERRORS=$($applyErrors.Count) SQUATTERS=$($squatters.Count)"
+    exit 3
+}
+
+Write-Output "OFLO_FIREWALL_APPLIED=True VERIFIED=True REMOVED_BLOCKS=$removedBlocks RECREATED=$recreatedRules SQUATTERS=$($squatters.Count)"
 exit 0

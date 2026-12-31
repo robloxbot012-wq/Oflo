@@ -16,12 +16,33 @@ $Profile            = if ($DebugBuild) { 'debug' } else { 'release' }
 $TargetProfileDir   = Join-Path (Join-Path $RustDir 'target') $Profile
 $RustEngineDll      = Join-Path (Join-Path (Join-Path $RustEngineDir 'target') $Profile) 'jstack_graph_engine.dll'
 
+function Remove-StaleOldBinaries {
+    param([Parameter(Mandatory = $true)][string]$Destination)
+    $dstDir = Split-Path -Parent $Destination
+    $leaf = Split-Path -Leaf $Destination
+    if (-not $dstDir -or -not (Test-Path -LiteralPath $dstDir)) { return }
+    Get-ChildItem -LiteralPath $dstDir -Filter "$leaf*.old" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
+
 function Copy-BinarySafe {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
         [Parameter(Mandatory = $true)][string]$Destination,
         [Parameter(Mandatory = $true)][string]$Label
     )
+
+    if (-not (Test-Path -LiteralPath $Source)) {
+        throw "Source binary not found: $Source"
+    }
+    $dstDir = Split-Path -Parent $Destination
+    if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    }
+
+    # Best-effort cleanup of prior rename-aside *.old binaries once previous hosts exit
+    Remove-StaleOldBinaries -Destination $Destination
 
     $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Source).Hash
     if (Test-Path -LiteralPath $Destination) {
@@ -38,46 +59,80 @@ function Copy-BinarySafe {
     }
 
     try {
-        Copy-Item -Force -LiteralPath $Source -Destination $Destination
+        Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
         $sizeKb = [Math]::Round((Get-Item -LiteralPath $Destination).Length / 1KB, 1)
         Write-Host "[build-rust] $Label $Destination ($sizeKb KB)" -ForegroundColor Green
+        return
     } catch {
-        Write-Warning "[build-rust] Skipping locked running binary $Destination (will refresh after host restart): $($_.Exception.Message)"
+        $copyErr = $_
+        # Self-healing atomic rename-aside fallback: Windows NTFS allows renaming a running EXE in place
+        if (Test-Path -LiteralPath $Destination) {
+            $oldPath = "$Destination.old"
+            if (Test-Path -LiteralPath $oldPath) {
+                try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {
+                    $oldPath = "$Destination.$PID.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss')).old"
+                }
+            }
+            try {
+                Move-Item -LiteralPath $Destination -Destination $oldPath -Force -ErrorAction Stop
+                Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+                $newHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Destination).Hash
+                if ($newHash -ne $srcHash) {
+                    throw "SHA-256 mismatch after rename-aside copy ($Destination)"
+                }
+                $sizeKb = [Math]::Round((Get-Item -LiteralPath $Destination).Length / 1KB, 1)
+                Write-Host "[build-rust] $Label $Destination ($sizeKb KB) [self-healed locked EXE via rename-aside -> $(Split-Path -Leaf $oldPath)]" -ForegroundColor Yellow
+                return
+            } catch {
+                Write-Warning "[build-rust] Rename-aside fallback failed for locked binary ${Destination}: $($_.Exception.Message) (initial copy error: $($copyErr.Exception.Message))"
+                return
+            }
+        }
+        throw $copyErr
     }
+}
+
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "Rust toolchain ('cargo') not found on PATH. Install rustup from https://rustup.rs/ and retry."
 }
 
 Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node..." -ForegroundColor Cyan
 $prevRustFlags = $env:RUSTFLAGS
-if (-not $DebugBuild -and [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
-    # Portable x86-64-v3 (AVX2 + FMA + BMI2) boosts SIMD scanning, JSON, hashing, and sampling across modern CPUs.
-    $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
-}
-$cargoArgs = @('build', '--manifest-path', $RustManifest, '--workspace')
-if (-not $DebugBuild) {
-    $cargoArgs += '--release'
-}
-& cargo @cargoArgs
-$cargoExit = $LASTEXITCODE
-if ($cargoExit -ne 0) {
-    $env:RUSTFLAGS = $prevRustFlags
-    throw "cargo build failed for rust/Cargo.toml (exit $cargoExit)"
-}
+try {
+    if (-not $DebugBuild -and [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        # Portable x86-64-v3 (AVX2 + FMA + BMI2) boosts SIMD scanning, JSON, hashing, and sampling across modern CPUs.
+        $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+    }
+    $cargoArgs = @('build', '--manifest-path', $RustManifest, '--workspace')
+    if (-not $DebugBuild) {
+        $cargoArgs += '--release'
+    }
+    & cargo @cargoArgs
+    $cargoExit = $LASTEXITCODE
+    if ($cargoExit -ne 0) {
+        throw "cargo build failed for rust/Cargo.toml (exit $cargoExit)"
+    }
 
-if (-not (Test-Path -LiteralPath $RustEngineManifest)) {
-    $env:RUSTFLAGS = $prevRustFlags
-    throw "Rust graph engine manifest not found at $RustEngineManifest"
-}
+    if (-not (Test-Path -LiteralPath $RustEngineManifest)) {
+        throw "Rust graph engine manifest not found at $RustEngineManifest"
+    }
 
-Write-Host "[build-rust] Building native WPF graph & telemetry engine ($Profile): jstack_graph_engine.dll..." -ForegroundColor Cyan
-$engineArgs = @('build', '--manifest-path', $RustEngineManifest)
-if (-not $DebugBuild) {
-    $engineArgs += '--release'
-}
-& cargo @engineArgs
-$engExit = $LASTEXITCODE
-$env:RUSTFLAGS = $prevRustFlags
-if ($engExit -ne 0) {
-    throw "cargo build failed for local-aide/monitor/rust-engine/Cargo.toml (exit $engExit)"
+    Write-Host "[build-rust] Building native WPF graph & telemetry engine ($Profile): jstack_graph_engine.dll..." -ForegroundColor Cyan
+    $engineArgs = @('build', '--manifest-path', $RustEngineManifest)
+    if (-not $DebugBuild) {
+        $engineArgs += '--release'
+    }
+    & cargo @engineArgs
+    $engExit = $LASTEXITCODE
+    if ($engExit -ne 0) {
+        throw "cargo build failed for local-aide/monitor/rust-engine/Cargo.toml (exit $engExit)"
+    }
+} finally {
+    if ($null -eq $prevRustFlags) {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
 }
 if (-not (Test-Path -LiteralPath $RustEngineDll)) {
     throw "Expected native engine DLL not found at $RustEngineDll"

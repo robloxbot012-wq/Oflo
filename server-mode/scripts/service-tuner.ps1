@@ -112,7 +112,7 @@ if ($Apply) {
                 }
 
                 try {
-                    Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                    Stop-Service -Name $svc.Name -Force -ErrorAction Stop
                     if (-not $stoppedList.Contains([string]$svc.Name)) {
                         $stoppedList.Add([string]$svc.Name)
                         $baselineDirty = $true

@@ -471,20 +471,28 @@ impl SpinPool {
             let worker_id = bg_idx + 1;
             let shared_clone = shared.clone();
             let core_aff = shared.pinned_affinities[worker_id];
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("oflo-zen5-{worker_id}"))
                 .spawn(move || worker_loop(shared_clone, bg_idx, worker_id, core_aff))
-                .expect("failed to spawn oflo-cpu worker thread");
-            let _ = shared.workers[bg_idx]
-                .thread
-                .set(handle.thread().clone());
-            handles.push(handle);
+            {
+                Ok(handle) => {
+                    let _ = shared.workers[bg_idx]
+                        .thread
+                        .set(handle.thread().clone());
+                    handles.push(handle);
+                }
+                Err(_) => {
+                    // Gracefully degrade to the workers already spawned rather than panicking.
+                    break;
+                }
+            }
         }
 
+        let actual_threads = handles.len() + 1;
         Self {
             shared,
             handles,
-            num_threads: config.num_threads,
+            num_threads: actual_threads,
         }
     }
 

@@ -32,7 +32,7 @@ pub use graph_compile::{
 };
 pub use http_server::{
     build_http_router, ChatMessage, EngineTelemetry, GenerationEvent, GenerationRequest,
-    HttpEngineBackend, HttpServerState,
+    HttpEngineBackend, HttpServerState, StructuredApiError,
 };
 pub use sampler::{
     compute_target_probs_into, greedy_argmax, sample_token_with_scratch, verify_speculative_chunk,

@@ -11,8 +11,8 @@ pub mod nvme_overlapped;
 pub mod repack_tile128;
 
 pub use cache::{
-    is_verbatim_lookup_tensor, OfloBwCache, OfloBwCacheConfig, OfloBwFile, SyntheticExpertInput,
-    SyntheticTensorInput,
+    is_verbatim_lookup_tensor, quarantine_corrupt_cache, CacheRecoveryKind, CacheRecoveryReport,
+    OfloBwCache, OfloBwCacheConfig, OfloBwFile, SyntheticExpertInput, SyntheticTensorInput,
 };
 pub use engram_ple::{LookupTableSpec, PleEngramPrefetcher, PrefetchedLookupBatch};
 pub use format::{

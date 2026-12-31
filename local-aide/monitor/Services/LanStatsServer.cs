@@ -3048,7 +3048,7 @@ public sealed partial class LanStatsServer : IDisposable
         if (EngineModeOverride != null)
         {
             var overridden = (EngineModeOverride() ?? "ollama").Trim().ToLowerInvariant();
-            if (overridden is "ollama" or "llama-server" or "canary")
+            if (overridden is "ollama" or "oflo-engine" or "llama-server" or "canary")
                 return overridden;
             return "ollama";
         }
@@ -3066,7 +3066,7 @@ public sealed partial class LanStatsServer : IDisposable
                 if (doc.RootElement.TryGetProperty("mode", out var mProp) && mProp.ValueKind == JsonValueKind.String)
                 {
                     var m = (mProp.GetString() ?? "ollama").Trim().ToLowerInvariant();
-                    if (m is "ollama" or "llama-server" or "canary")
+                    if (m is "ollama" or "oflo-engine" or "llama-server" or "canary")
                     {
                         _cachedEngineMode = m;
                         return _cachedEngineMode;
@@ -3082,8 +3082,8 @@ public sealed partial class LanStatsServer : IDisposable
     private static void StopLocalInferenceProcesses(bool includeOllama)
     {
         string[] names = includeOllama
-            ? new[] { "llama-server", "jstack-router", "ollama", "ollama app" }
-            : new[] { "llama-server", "jstack-router" };
+            ? new[] { "oflo-engine", "oflo-rpc", "llama-server", "jstack-router", "ollama", "ollama app" }
+            : new[] { "oflo-engine", "oflo-rpc", "llama-server", "jstack-router" };
         foreach (string procName in names)
         {
             try
@@ -3345,7 +3345,7 @@ public sealed partial class LanStatsServer : IDisposable
                 _inferenceRecoveryAttempt++;
                 attemptNumber = _inferenceRecoveryAttempt;
 
-                if (!fromStaleLockReap && mode == "llama-server")
+                if (!fromStaleLockReap && mode is "oflo-engine" or "llama-server")
                 {
                     PruneLlamaFailureWindowLocked(now);
                     _llamaFailureTimestamps.Enqueue(now);

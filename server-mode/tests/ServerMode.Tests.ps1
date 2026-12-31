@@ -737,6 +737,33 @@ try {
     if (Test-Path -LiteralPath $tmpState) { Remove-Item -LiteralPath $tmpState -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Write-Host '=== 11. Self-Healing Diagnostics, Helper Task Parity & Firewall Verification ===' -ForegroundColor Cyan
+$helperSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\install-tray-helper.ps1') -Raw
+Assert-True -Condition ($helperSrc -match "'Apply-ClusterAppliance'[^`r`n]*-ClusterAppliance") -Message 'install-tray-helper.ps1 passes -ClusterAppliance for Apply-ClusterAppliance task'
+Assert-True -Condition ($helperSrc -match "'Apply-Low'" -and $helperSrc -match "'Apply-Medium'" -and $helperSrc -match "'Apply-Aggressive'") -Message 'install-tray-helper.ps1 includes tier tasks in uninstall list'
+
+$fwSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\configure-firewall.ps1') -Raw
+Assert-True -Condition ($fwSrc -match 'Get-ServerModePortSquatters') -Message 'configure-firewall.ps1 includes port squatter detection'
+Assert-True -Condition ($fwSrc -match 'Post-apply verification failed') -Message 'configure-firewall.ps1 verifies rule state after apply'
+Assert-True -Condition ($fwSrc -match 'Set-NetFirewallRule -DisplayName \$ruleName -Enabled True') -Message 'configure-firewall.ps1 re-enables disabled rules on apply'
+
+$svcSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\service-tuner.ps1') -Raw
+Assert-True -Condition ($svcSrc -match 'Stop-Service -Name \$svc\.Name -Force -ErrorAction Stop') -Message 'service-tuner.ps1 does not swallow Stop-Service failures'
+
+$tmpFwState = Join-Path $env:TEMP ("sm-fw-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpFwState -Force | Out-Null
+try {
+    $fwDry = & (Join-Path $repoRoot 'scripts\configure-firewall.ps1') -DryRun -StateDir $tmpFwState
+    Assert-True -Condition ($fwDry.Contains('verified')) -Message 'configure-firewall.ps1 -DryRun returns verified field'
+    Assert-True -Condition ($fwDry.Contains('portSquatters')) -Message 'configure-firewall.ps1 -DryRun returns portSquatters field'
+} finally {
+    if (Test-Path -LiteralPath $tmpFwState) { Remove-Item -LiteralPath $tmpFwState -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$healthJsonRaw = & (Join-Path $repoRoot 'scripts\server-health.ps1') -Json
+$healthObj = $healthJsonRaw | ConvertFrom-Json
+Assert-True -Condition ($null -ne $healthObj.ports) -Message 'server-health.ps1 -Json includes ports diagnostic section'
+
 Write-Host ''
 Write-Host "ServerMode Tests Complete: $script:Passed passed, $script:Failed failed." -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
 exit $(if ($script:Failed -eq 0) { 0 } else { 1 })

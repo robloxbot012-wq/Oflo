@@ -12,6 +12,13 @@ use std::path::Path;
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
 /// Default GGUF tensor payload alignment in bytes when `general.alignment` is omitted.
 pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
+/// Hard safety caps preventing OOM/capacity-overflow panics on corrupt or untrusted GGUF files.
+pub const MAX_GGUF_TENSOR_COUNT: u64 = 1_000_000;
+pub const MAX_GGUF_KV_COUNT: u64 = 1_000_000;
+pub const MAX_GGUF_DIMS: u32 = 16;
+pub const MAX_GGUF_STRING_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_GGUF_ARRAY_ELEMS: u64 = 16_777_216;
+pub const MAX_GGUF_ARRAY_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -203,14 +210,28 @@ impl GgufHeader {
         if version != 2 && version != 3 {
             return Err(GgufError::UnsupportedVersion(version));
         }
-        let tensor_count = read_u64(r)? as usize;
-        let kv_count = read_u64(r)? as usize;
+        let tensor_count_u64 = read_u64(r)?;
+        if tensor_count_u64 > MAX_GGUF_TENSOR_COUNT {
+            return Err(GgufError::InvalidShape(format!(
+                "GGUF tensor_count {tensor_count_u64} exceeds safety cap {MAX_GGUF_TENSOR_COUNT}"
+            )));
+        }
+        let tensor_count = tensor_count_u64 as usize;
 
-        let mut metadata = FxHashMap::with_capacity_and_hasher(kv_count, Default::default());
+        let kv_count_u64 = read_u64(r)?;
+        if kv_count_u64 > MAX_GGUF_KV_COUNT {
+            return Err(GgufError::InvalidShape(format!(
+                "GGUF kv_count {kv_count_u64} exceeds safety cap {MAX_GGUF_KV_COUNT}"
+            )));
+        }
+        let kv_count = kv_count_u64 as usize;
+
+        let mut metadata =
+            FxHashMap::with_capacity_and_hasher(kv_count.min(4096), Default::default());
         for _ in 0..kv_count {
             let key = read_string(r)?;
             let vtype = GgufValueType::from_u32(read_u32(r)?)?;
-            let val = read_value(r, vtype)?;
+            let val = read_value(r, vtype, 0)?;
             metadata.insert(key, val);
         }
 
@@ -220,10 +241,16 @@ impl GgufHeader {
             .filter(|&a| a > 0 && a.is_power_of_two())
             .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
 
-        let mut raw_tensors = Vec::with_capacity(tensor_count);
+        let mut raw_tensors = Vec::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = read_string(r)?;
-            let n_dims = read_u32(r)? as usize;
+            let n_dims_u32 = read_u32(r)?;
+            if n_dims_u32 > MAX_GGUF_DIMS {
+                return Err(GgufError::InvalidShape(format!(
+                    "GGUF tensor '{name}' n_dims {n_dims_u32} exceeds safety cap {MAX_GGUF_DIMS}"
+                )));
+            }
+            let n_dims = n_dims_u32 as usize;
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 dims.push(read_u64(r)?);
@@ -236,22 +263,29 @@ impl GgufHeader {
         }
 
         let pos = r.stream_position()?;
-        let data_offset = align_up_u64(pos, alignment);
+        let data_offset = align_up_u64_checked(pos, alignment).ok_or_else(|| {
+            GgufError::InvalidShape(format!(
+                "GGUF data_offset alignment overflow (pos={pos}, align={alignment})"
+            ))
+        })?;
 
-        let tensors = raw_tensors
-            .into_iter()
-            .map(
-                |(name, dims, ggml_type, quant, relative_offset, byte_len)| GgufTensorInfo {
-                    name,
-                    dims,
-                    ggml_type,
-                    quant,
-                    relative_offset,
-                    file_offset: data_offset + relative_offset,
-                    byte_len,
-                },
-            )
-            .collect();
+        let mut tensors = Vec::with_capacity(raw_tensors.len());
+        for (name, dims, ggml_type, quant, relative_offset, byte_len) in raw_tensors {
+            let file_offset = data_offset.checked_add(relative_offset).ok_or_else(|| {
+                GgufError::InvalidShape(format!(
+                    "GGUF tensor '{name}' file_offset overflow (data_offset={data_offset}, rel={relative_offset})"
+                ))
+            })?;
+            tensors.push(GgufTensorInfo {
+                name,
+                dims,
+                ggml_type,
+                quant,
+                relative_offset,
+                file_offset,
+                byte_len,
+            });
+        }
 
         Ok(Self {
             version,
@@ -324,8 +358,8 @@ impl GgufHeader {
 }
 
 #[inline]
-const fn align_up_u64(val: u64, align: u64) -> u64 {
-    (val + align - 1) & !(align - 1)
+fn align_up_u64_checked(val: u64, align: u64) -> Option<u64> {
+    val.checked_add(align.checked_sub(1)?).map(|v| v & !(align - 1))
 }
 
 #[inline]
@@ -357,13 +391,19 @@ fn read_u64<R: Read>(r: &mut R) -> Result<u64, GgufError> {
 }
 
 fn read_string<R: Read>(r: &mut R) -> Result<String, GgufError> {
-    let len = read_u64(r)? as usize;
+    let len_u64 = read_u64(r)?;
+    if len_u64 > MAX_GGUF_STRING_BYTES {
+        return Err(GgufError::InvalidShape(format!(
+            "GGUF string length {len_u64} exceeds safety cap {MAX_GGUF_STRING_BYTES}"
+        )));
+    }
+    let len = len_u64 as usize;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(String::from_utf8(buf)?)
 }
 
-fn read_value<R: Read>(r: &mut R, vtype: GgufValueType) -> Result<GgufValue, GgufError> {
+fn read_value<R: Read>(r: &mut R, vtype: GgufValueType, depth: usize) -> Result<GgufValue, GgufError> {
     match vtype {
         GgufValueType::Uint8 => Ok(GgufValue::Uint8(read_u8(r)?)),
         GgufValueType::Int8 => Ok(GgufValue::Int8(read_u8(r)? as i8)),
@@ -378,13 +418,88 @@ fn read_value<R: Read>(r: &mut R, vtype: GgufValueType) -> Result<GgufValue, Ggu
         GgufValueType::Int64 => Ok(GgufValue::Int64(read_u64(r)? as i64)),
         GgufValueType::Float64 => Ok(GgufValue::Float64(f64::from_bits(read_u64(r)?))),
         GgufValueType::Array => {
+            if depth >= MAX_GGUF_ARRAY_DEPTH {
+                return Err(GgufError::InvalidShape(format!(
+                    "GGUF nested array depth exceeded safety cap {MAX_GGUF_ARRAY_DEPTH}"
+                )));
+            }
             let elem_type = GgufValueType::from_u32(read_u32(r)?)?;
-            let count = read_u64(r)? as usize;
-            let mut elems = Vec::with_capacity(count);
+            let count_u64 = read_u64(r)?;
+            if count_u64 > MAX_GGUF_ARRAY_ELEMS {
+                return Err(GgufError::InvalidShape(format!(
+                    "GGUF array length {count_u64} exceeds safety cap {MAX_GGUF_ARRAY_ELEMS}"
+                )));
+            }
+            let count = count_u64 as usize;
+            let mut elems = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
-                elems.push(read_value(r, elem_type)?);
+                elems.push(read_value(r, elem_type, depth + 1)?);
             }
             Ok(GgufValue::Array(elems))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rejects_untrusted_gguf_header_oom_and_overflow_without_panicking() {
+        // 1. Absurd tensor_count (> MAX_GGUF_TENSOR_COUNT)
+        let mut bad_tensors = Vec::new();
+        bad_tensors.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_tensors.extend_from_slice(&3u32.to_le_bytes());
+        bad_tensors.extend_from_slice(&u64::MAX.to_le_bytes());
+        bad_tensors.extend_from_slice(&0u64.to_le_bytes());
+        let err = GgufHeader::from_reader(&mut Cursor::new(&bad_tensors)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidShape(_)));
+
+        // 2. Absurd kv_count (> MAX_GGUF_KV_COUNT)
+        let mut bad_kv = Vec::new();
+        bad_kv.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_kv.extend_from_slice(&3u32.to_le_bytes());
+        bad_kv.extend_from_slice(&0u64.to_le_bytes());
+        bad_kv.extend_from_slice(&(MAX_GGUF_KV_COUNT + 1).to_le_bytes());
+        let err = GgufHeader::from_reader(&mut Cursor::new(&bad_kv)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidShape(_)));
+
+        // 3. Absurd string length (> MAX_GGUF_STRING_BYTES)
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_str.extend_from_slice(&3u32.to_le_bytes());
+        bad_str.extend_from_slice(&0u64.to_le_bytes());
+        bad_str.extend_from_slice(&1u64.to_le_bytes());
+        bad_str.extend_from_slice(&(MAX_GGUF_STRING_BYTES + 1).to_le_bytes());
+        let err = GgufHeader::from_reader(&mut Cursor::new(&bad_str)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidShape(_)));
+
+        // 4. Absurd tensor n_dims (> MAX_GGUF_DIMS)
+        let mut bad_dims = Vec::new();
+        bad_dims.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_dims.extend_from_slice(&3u32.to_le_bytes());
+        bad_dims.extend_from_slice(&1u64.to_le_bytes());
+        bad_dims.extend_from_slice(&0u64.to_le_bytes());
+        bad_dims.extend_from_slice(&1u64.to_le_bytes()); // name len
+        bad_dims.push(b'a');
+        bad_dims.extend_from_slice(&(MAX_GGUF_DIMS + 1).to_le_bytes());
+        let err = GgufHeader::from_reader(&mut Cursor::new(&bad_dims)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidShape(_)));
+
+        // 5. Tensor relative_offset overflow
+        let mut bad_off = Vec::new();
+        bad_off.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_off.extend_from_slice(&3u32.to_le_bytes());
+        bad_off.extend_from_slice(&1u64.to_le_bytes());
+        bad_off.extend_from_slice(&0u64.to_le_bytes());
+        bad_off.extend_from_slice(&1u64.to_le_bytes());
+        bad_off.push(b't');
+        bad_off.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        bad_off.extend_from_slice(&4u64.to_le_bytes()); // dims = [4]
+        bad_off.extend_from_slice(&0u32.to_le_bytes()); // F32
+        bad_off.extend_from_slice(&u64::MAX.to_le_bytes()); // relative_offset overflow
+        let err = GgufHeader::from_reader(&mut Cursor::new(&bad_off)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidShape(_)));
     }
 }

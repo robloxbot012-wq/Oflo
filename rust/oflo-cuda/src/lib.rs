@@ -25,7 +25,10 @@ pub use allocator::{
 };
 pub use caps::{detect_host_cpu_track, DxgiVramHeadroom, ExecutionTrack, OfloGpuCapabilities};
 pub use dispatch::KernelDispatcher;
-pub use driver::{CudaContext, CudaDeviceProps, CudaDriver, CudaError, CudaResult};
+pub use driver::{
+    CudaContext, CudaDeviceProps, CudaDriver, CudaError, CudaHealthSnapshot, CudaHealthState,
+    CudaResult, CudaRetryPolicy,
+};
 pub use graph::{CapturedGraph, CudaGraphBucketCache, GraphBucketKey};
 pub use mailbox::{CudaMailbox, MailboxRequest};
 pub use module::{CudaFunction, CudaModule, KernelLibrary, KernelTable};

@@ -62,10 +62,14 @@ function Copy-TreeFiltered {
         $rel = $f.FullName.Substring($srcFull.Length).TrimStart('\')
         $segments = $rel.Split('\')
         $skip = $false
-        foreach ($seg in $segments[0..([Math]::Max(0, $segments.Length - 2))]) {
-            if ($ExcludeDirs -contains $seg) { $skip = $true; break }
+        if ($segments.Length -gt 1) {
+            foreach ($seg in $segments[0..($segments.Length - 2)]) {
+                if ($ExcludeDirs -contains $seg) { $skip = $true; break }
+            }
         }
         if ($skip) { continue }
+        # Prevent nested duplicate lib\lib or scripts\scripts trees from entering release archives
+        if ($rel -match '(^|\\)(lib\\lib|scripts\\scripts)(\\|$)') { continue }
         foreach ($pat in $ExcludeFilePatterns) {
             if ($f.Name -like $pat) { $skip = $true; break }
         }
@@ -118,6 +122,9 @@ if (-not (Test-Path -LiteralPath $ofloExe)) {
 }
 if (-not (Test-Path -LiteralPath $ofloNodeExe)) {
     throw "OfloNode.exe not found at $ofloNodeExe. Run scripts\build-oflo-node.ps1 first."
+}
+if (-not (Test-Path -LiteralPath $ofloNodeDaemonExe)) {
+    throw "oflo-node.exe not found at $ofloNodeDaemonExe. Run scripts\build-oflo-node.ps1 first."
 }
 
 $graphDll = @(

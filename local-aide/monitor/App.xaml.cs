@@ -66,6 +66,7 @@ public partial class App : System.Windows.Application
     private GitHubCollector? _githubCollector;
     private JStackWorkflowCoordinator? _workflowCoord;
     private AutoUpdateService? _autoUpdateService;
+    private ProcessSelfHealSupervisor? _selfHealSupervisor;
 
     public Domain.ModelPricingService? PricingService => _pricingService;
     public LiteLlmPricingCatalogService? PricingCatalog => _pricingCatalog;
@@ -75,6 +76,7 @@ public partial class App : System.Windows.Application
     public EngineOrchestratorService? EngineOrchestrator => _engineOrchestrator;
     public ClusterDaemonService? ClusterDaemonService => _clusterDaemonService;
     public AutoUpdateService? AutoUpdateService => _autoUpdateService;
+    public ProcessSelfHealSupervisor? SelfHealSupervisor => _selfHealSupervisor;
     public OfloConfigStore? OfloConfigStore => _ofloStore;
     public ServerModeController ServerModeController { get; } = new();
     public OfloControlClient? ControlClient => _controlClient;
@@ -95,12 +97,34 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
-        base.OnStartup(e);
-
         var bootStateDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "local-aide", "state");
+        RegisterGlobalCrashGuards(bootStateDir);
 
+        try
+        {
+            base.OnStartup(e);
+            await RunStartupCoreAsync(e, bootStateDir);
+        }
+        catch (Exception ex)
+        {
+            AppendCrashLogEntry(_crashLogPath, "App.OnStartup", ex, isTerminating: true);
+            Trace.WriteLine($"[App] Fatal OnStartup error: {ex}");
+            if (_isHeadlessMode)
+            {
+                try { Console.Error.WriteLine($"Oflo startup failed: {ex.Message}"); } catch { }
+                Environment.Exit(1);
+            }
+            else
+            {
+                try { Shutdown(1); } catch { }
+            }
+        }
+    }
+
+    private async Task RunStartupCoreAsync(StartupEventArgs e, string bootStateDir)
+    {
         string? captureDir = ParseArgValue(e.Args, "--capture-ui");
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
         bool isVerifyUpdate = e.Args.Any(a => a.Equals("--verify-update", StringComparison.OrdinalIgnoreCase));
@@ -108,7 +132,6 @@ public partial class App : System.Windows.Application
         bool isForcePush = e.Args.Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
         _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest || isVerifyUpdate || isPushServerUpdate;
 
-        RegisterGlobalCrashGuards(bootStateDir);
         FontBootstrap.InstallAndApply(this);
 
         if (!string.IsNullOrWhiteSpace(captureDir))
@@ -340,6 +363,7 @@ public partial class App : System.Windows.Application
             activeServerIpProvider: () => _poller?.ActiveServerHost);
         _poller.ConfigureHostServices(autoUpdateService: _autoUpdateService);
         _autoUpdateService.StartBackgroundLoop();
+        StartLocalProcessSelfHealSupervisor();
         DependencySetupService.TryAutoLaunchOnceOnFirstRun(stateDir, isHeadlessOrTest: _isHeadlessMode);
 
         if (!startMinimized)
@@ -413,9 +437,7 @@ public partial class App : System.Windows.Application
 
         DispatcherUnhandledException += (_, args) =>
         {
-            bool fatal = IsCatastrophicException(args.Exception);
-            AppendCrashLogEntry(_crashLogPath, "DispatcherUnhandledException", args.Exception, isTerminating: fatal || _isHeadlessMode);
-            if (!fatal && !_isHeadlessMode)
+            if (TryHandleDispatcherException(args.Exception, _isHeadlessMode, _crashLogPath, out string _))
             {
                 args.Handled = true;
             }
@@ -433,6 +455,73 @@ public partial class App : System.Windows.Application
         };
     }
 
+    public static bool TryHandleDispatcherException(Exception? ex, bool isHeadless, string crashLogPath, out string summary)
+    {
+        bool fatal = IsCatastrophicException(ex);
+        bool terminating = fatal || isHeadless;
+        summary = FormatUnhandledExceptionSummary("DispatcherUnhandledException", ex, terminating);
+        AppendCrashLogEntry(crashLogPath, "DispatcherUnhandledException", ex, isTerminating: terminating);
+        Trace.WriteLine(summary);
+        return !terminating;
+    }
+
+    public static string FormatUnhandledExceptionSummary(string source, Exception? ex, bool isTerminating)
+    {
+        string severity = isTerminating ? "FATAL" : "RECOVERED";
+        string src = string.IsNullOrWhiteSpace(source) ? "Unknown" : source.Trim();
+        if (ex == null)
+            return $"[{severity}] {src}: unknown unhandled error";
+        string typeName = ex.GetType().Name;
+        string msg = string.IsNullOrWhiteSpace(ex.Message) ? "(no message)" : ex.Message.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (msg.Length > 240) msg = msg[..240] + "...";
+        return $"[{severity}] {src}: {typeName}: {msg}";
+    }
+
+    private void StartLocalProcessSelfHealSupervisor()
+    {
+        if (_selfHealSupervisor != null || _ofloStore == null) return;
+        _selfHealSupervisor = new ProcessSelfHealSupervisor();
+        _selfHealSupervisor.RegisterTarget(new SelfHealTargetDefinition(
+            name: "oflo-engine+jstack-router",
+            shouldSupervise: () =>
+            {
+                if (_ofloStore == null) return false;
+                var cfg = _ofloStore.Load();
+                if (OfloConfigStore.UsesRemoteServerEngine(cfg)) return false;
+                var ts = _poller?.Latest?.TrainingStatus;
+                if (ts != null && (ts.ClusterTrainingActive
+                    || string.Equals(ts.State, "running", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ts.State, "training", StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                return true;
+            },
+            probeHealthyAsync: async ct =>
+            {
+                try
+                {
+                    using var probeHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                    using var rResp = await probeHttp.GetAsync("http://127.0.0.1:11434/router/health", ct).ConfigureAwait(false);
+                    if (rResp.IsSuccessStatusCode) return true;
+                    using var oResp = await probeHttp.GetAsync("http://127.0.0.1:11434/api/tags", ct).ConfigureAwait(false);
+                    return oResp.IsSuccessStatusCode;
+                }
+                catch
+                {
+                    return false;
+                }
+            },
+            healAsync: async ct =>
+            {
+                var srv = _poller?.HostServer;
+                if (srv == null) return (false, "Host server not active.");
+                bool ok = await srv.TryAutoRecoverInferenceAsync(ct, bypassBackoff: true).ConfigureAwait(false);
+                return ok
+                    ? (true, "Recovered local inference runtime (oflo-engine/jstack-router).")
+                    : (false, "Local inference recovery did not pass health probe.");
+            }));
+        _selfHealSupervisor.Start();
+    }
+
     public static bool IsCatastrophicException(Exception? ex)
     {
         return IsCatastrophicExceptionCore(ex, depth: 0);
@@ -441,7 +530,7 @@ public partial class App : System.Windows.Application
     private static bool IsCatastrophicExceptionCore(Exception? ex, int depth)
     {
         if (ex == null || depth > 8) return false;
-        if (ex is OutOfMemoryException or StackOverflowException) return true;
+        if (ex is OutOfMemoryException or StackOverflowException or AccessViolationException) return true;
         if (ex is AggregateException agg)
         {
             foreach (var inner in agg.InnerExceptions)
@@ -2255,6 +2344,7 @@ public partial class App : System.Windows.Application
             _mainWindow?.Close();
         }
         catch { }
+        _selfHealSupervisor?.Dispose();
         _autoUpdateService?.Dispose();
         _clusterDaemonService?.Dispose();
         _lanDiscovery?.Dispose();

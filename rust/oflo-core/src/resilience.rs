@@ -397,7 +397,7 @@ where
     Ok(true)
 }
 
-fn quarantine_corrupt_file(path: &Path, raw_bytes: &[u8]) {
+pub fn quarantine_corrupt_file(path: &Path, raw_bytes: &[u8]) {
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return;
     };
@@ -702,6 +702,501 @@ pub fn with_file_lock<T>(lock_path: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+// ============================================================================
+// Stale PID File Cleanup & Port-Squatter Detection / Remediation
+// ============================================================================
+
+/// Outcome of inspecting and cleaning a tracked service `*.pid` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PidFileCleanupResult {
+    pub pid_path: PathBuf,
+    pub removed_stale_pid: Option<u32>,
+    pub live_pid: Option<u32>,
+    pub was_corrupt: bool,
+}
+
+/// Inspects `pid_path` and automatically removes it if it is empty/corrupt or references a dead PID.
+/// If the recorded PID is still alive, leaves the file intact and reports `live_pid: Some(pid)`.
+pub fn cleanup_stale_pid_file(pid_path: &Path) -> PidFileCleanupResult {
+    let mut res = PidFileCleanupResult {
+        pid_path: pid_path.to_path_buf(),
+        removed_stale_pid: None,
+        live_pid: None,
+        was_corrupt: false,
+    };
+    if !pid_path.is_file() {
+        return res;
+    }
+    match fs::read_to_string(pid_path) {
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(pid) if pid > 0 => {
+                if is_pid_alive(pid) {
+                    res.live_pid = Some(pid);
+                } else {
+                    let _ = fs::remove_file(pid_path);
+                    res.removed_stale_pid = Some(pid);
+                }
+            }
+            _ => {
+                let _ = fs::remove_file(pid_path);
+                res.was_corrupt = true;
+            }
+        },
+        Err(_) => {
+            let _ = fs::remove_file(pid_path);
+            res.was_corrupt = true;
+        }
+    }
+    res
+}
+
+/// Atomically writes a service PID file (`<pid>\n`).
+pub fn write_pid_file(pid_path: &Path, pid: u32) -> io::Result<()> {
+    write_atomic_str_safe(pid_path, &format!("{pid}\n"))
+}
+
+/// A process observed listening on a TCP port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSquatterProcess {
+    pub pid: u32,
+    pub image_name: String,
+}
+
+/// Result of checking and remediating a TCP port before spawning a managed Oflo service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortRemediationOutcome {
+    /// Port was already free and bindable.
+    AlreadyFree,
+    /// Port was held by stale Oflo/reclaimable processes which were terminated and cleared.
+    ReclaimedFromOflo {
+        port: u16,
+        reclaimed: Vec<PortSquatterProcess>,
+    },
+    /// Port is held by an external (non-reclaimable) process or did not free within the timeout.
+    BlockedByExternal {
+        port: u16,
+        blockers: Vec<PortSquatterProcess>,
+    },
+}
+
+/// Fast `<0.1 ms` probe checking whether `host:port` can be bound right now.
+pub fn probe_port_bindable(host: &str, port: u16) -> bool {
+    std::net::TcpListener::bind((host, port)).is_ok()
+}
+
+/// Returns the process image name for `pid` on Windows (best-effort) or Unix (`/proc/<pid>/comm`).
+#[cfg(windows)]
+pub fn query_process_image_name(pid: u32) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    if pid == 0 {
+        return None;
+    }
+    let mut tl = Command::new("tasklist");
+    tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000);
+    let out = tl.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    if !line.starts_with('"') {
+        return None;
+    }
+    let first = line.trim_start_matches('"').split('"').next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Discovers TCP `LISTENING` processes bound to `port`.
+#[cfg(windows)]
+pub fn list_listening_processes_on_port(port: u16) -> Vec<PortSquatterProcess> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano", "-p", "TCP"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let port_suffix = format!(":{port}");
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[1].ends_with(&port_suffix)
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = cols[4].parse::<u32>() {
+                if pid > 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids.into_iter()
+        .map(|pid| PortSquatterProcess {
+            pid,
+            image_name: query_process_image_name(pid).unwrap_or_else(|| "unknown".to_string()),
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn list_listening_processes_on_port(port: u16) -> Vec<PortSquatterProcess> {
+    use std::process::{Command, Stdio};
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        if let Ok(pid) = line.trim().parse::<u32>() {
+            if pid > 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids.into_iter()
+        .map(|pid| PortSquatterProcess {
+            pid,
+            image_name: query_process_image_name(pid).unwrap_or_else(|| "unknown".to_string()),
+        })
+        .collect()
+}
+
+fn terminate_pid_fast(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+        if !handle.is_null() {
+            let term_ok = unsafe { TerminateProcess(handle, 1) } != 0;
+            if term_ok {
+                let wait_rc = unsafe { WaitForSingleObject(handle, 1200) };
+                unsafe { CloseHandle(handle) };
+                if wait_rc == WAIT_OBJECT_0 || !is_pid_alive(pid) {
+                    return true;
+                }
+            } else {
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        cmd.status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// Checks whether `127.0.0.1:port` is free; if occupied, inspects the listening process(es) and
+/// terminates ONLY those whose image name matches one of `reclaimable_images` (case-insensitive
+/// substring match, never killing the current process or unknown external services).
+pub fn remediate_port_squatter(
+    port: u16,
+    reclaimable_images: &[&str],
+    wait_timeout: Duration,
+) -> PortRemediationOutcome {
+    if probe_port_bindable("127.0.0.1", port) {
+        return PortRemediationOutcome::AlreadyFree;
+    }
+
+    let listeners = list_listening_processes_on_port(port);
+    let self_pid = std::process::id();
+    let mut reclaimed = Vec::new();
+    let mut blockers = Vec::new();
+
+    for proc_info in listeners {
+        let lower_img = proc_info.image_name.to_ascii_lowercase();
+        let is_reclaimable = proc_info.pid != self_pid
+            && reclaimable_images
+                .iter()
+                .any(|pat| !pat.is_empty() && lower_img.contains(&pat.to_ascii_lowercase()));
+        if is_reclaimable {
+            if terminate_pid_fast(proc_info.pid) {
+                reclaimed.push(proc_info);
+            } else {
+                blockers.push(proc_info);
+            }
+        } else {
+            blockers.push(proc_info);
+        }
+    }
+
+    if !blockers.is_empty() {
+        return PortRemediationOutcome::BlockedByExternal { port, blockers };
+    }
+
+    let deadline = Instant::now() + wait_timeout;
+    while Instant::now() < deadline {
+        if probe_port_bindable("127.0.0.1", port) {
+            return PortRemediationOutcome::ReclaimedFromOflo { port, reclaimed };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if probe_port_bindable("127.0.0.1", port) {
+        PortRemediationOutcome::ReclaimedFromOflo { port, reclaimed }
+    } else {
+        PortRemediationOutcome::BlockedByExternal {
+            port,
+            blockers: list_listening_processes_on_port(port),
+        }
+    }
+}
+
+// ============================================================================
+// Bounded Crash Watchdog (Exponential Backoff + Circuit Breaker)
+// ============================================================================
+
+/// Configuration for [`CrashWatchdog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashWatchdogConfig {
+    /// Maximum consecutive crashes before tripping the circuit breaker open (default `5`).
+    pub max_consecutive_crashes: u32,
+    /// Initial restart backoff delay (default `2 s`).
+    pub base_backoff: Duration,
+    /// Maximum exponential backoff delay (default `30 s`).
+    pub max_backoff: Duration,
+    /// Minimum healthy uptime required to reset `consecutive_crashes` to 0 (default `60 s`).
+    pub stable_run_reset: Duration,
+    /// Cooldown duration while circuit is open before allowing a half-open recovery probe (default `120 s`).
+    pub circuit_open_cooldown: Duration,
+}
+
+impl Default for CrashWatchdogConfig {
+    fn default() -> Self {
+        Self {
+            max_consecutive_crashes: 5,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+            stable_run_reset: Duration::from_secs(60),
+            circuit_open_cooldown: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Decision returned by [`CrashWatchdog::record_exit_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogDecision {
+    /// Restart the managed process after `delay`.
+    RestartAfter {
+        attempt: u32,
+        max_attempts: u32,
+        delay: Duration,
+    },
+    /// Crash threshold exceeded; circuit breaker is open until `cooldown` elapses.
+    CircuitOpen {
+        crashes: u32,
+        cooldown: Duration,
+        reason: String,
+    },
+}
+
+/// Serializable diagnostic snapshot of a [`CrashWatchdog`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashWatchdogSnapshot {
+    pub service: String,
+    pub consecutive_crashes: u32,
+    pub total_crashes: u64,
+    pub total_restarts: u64,
+    pub circuit_open: bool,
+    pub cooldown_remaining_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_reason: Option<String>,
+}
+
+struct CrashWatchdogInner {
+    started_at: Option<Instant>,
+    consecutive_crashes: u32,
+    total_crashes: u64,
+    total_restarts: u64,
+    circuit_open_until: Option<Instant>,
+    circuit_trips: u32,
+    last_exit_reason: Option<String>,
+}
+
+/// Thread-safe bounded crash watchdog with exponential backoff and circuit breaker for managed
+/// `oflo-engine`, `oflo-rpc`, or `WorkerAgent` processes.
+pub struct CrashWatchdog {
+    service: String,
+    config: CrashWatchdogConfig,
+    inner: Mutex<CrashWatchdogInner>,
+}
+
+impl CrashWatchdog {
+    pub fn new(service: impl Into<String>, config: CrashWatchdogConfig) -> Self {
+        Self {
+            service: service.into(),
+            config: CrashWatchdogConfig {
+                max_consecutive_crashes: config.max_consecutive_crashes.max(1),
+                base_backoff: config.base_backoff.max(Duration::from_millis(10)),
+                max_backoff: config.max_backoff.max(config.base_backoff.max(Duration::from_millis(10))),
+                stable_run_reset: config.stable_run_reset,
+                circuit_open_cooldown: config.circuit_open_cooldown.max(Duration::from_millis(50)),
+            },
+            inner: Mutex::new(CrashWatchdogInner {
+                started_at: None,
+                consecutive_crashes: 0,
+                total_crashes: 0,
+                total_restarts: 0,
+                circuit_open_until: None,
+                circuit_trips: 0,
+                last_exit_reason: None,
+            }),
+        }
+    }
+
+    pub fn record_start(&self) {
+        self.record_start_at(Instant::now());
+    }
+
+    pub fn record_start_at(&self, now: Instant) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.started_at = Some(now);
+        st.total_restarts = st.total_restarts.saturating_add(1);
+    }
+
+    /// Returns `true` when the circuit breaker is NOT currently blocking restarts.
+    pub fn can_attempt_restart_at(&self, now: Instant) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.circuit_open_until.is_none_or(|until| now >= until)
+    }
+
+    pub fn record_exit(&self, reason: impl Into<String>) -> WatchdogDecision {
+        self.record_exit_at(Instant::now(), reason)
+    }
+
+    /// Records an unexpected exit of the supervised service and computes the next bounded
+    /// backoff delay or trips the circuit breaker open.
+    pub fn record_exit_at(&self, now: Instant, reason: impl Into<String>) -> WatchdogDecision {
+        let reason_str = reason.into();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(started) = st.started_at {
+            if now.saturating_duration_since(started) >= self.config.stable_run_reset {
+                st.consecutive_crashes = 0;
+                st.circuit_trips = 0;
+            }
+        }
+        st.started_at = None;
+        st.total_crashes = st.total_crashes.saturating_add(1);
+        st.consecutive_crashes = st.consecutive_crashes.saturating_add(1);
+        st.last_exit_reason = Some(reason_str.clone());
+
+        if st.consecutive_crashes > self.config.max_consecutive_crashes {
+            st.circuit_trips = st.circuit_trips.saturating_add(1);
+            let mult = 1u32 << st.circuit_trips.saturating_sub(1).min(3);
+            let cooldown = self
+                .config
+                .circuit_open_cooldown
+                .saturating_mul(mult)
+                .min(self.config.circuit_open_cooldown.saturating_mul(4));
+            st.circuit_open_until = Some(now + cooldown);
+            // Reset consecutive counter so the half-open probe after cooldown gets one clean attempt.
+            st.consecutive_crashes = self.config.max_consecutive_crashes;
+            return WatchdogDecision::CircuitOpen {
+                crashes: st.consecutive_crashes.saturating_add(1),
+                cooldown,
+                reason: format!(
+                    "[OFLO_ERR_WATCHDOG_OPEN] '{}' crashed repeatedly ({reason_str}); pausing restarts for {}s",
+                    self.service,
+                    cooldown.as_secs()
+                ),
+            };
+        }
+
+        let shift = st.consecutive_crashes.saturating_sub(1).min(10);
+        let delay = self
+            .config
+            .base_backoff
+            .saturating_mul(1u32 << shift)
+            .min(self.config.max_backoff);
+        st.circuit_open_until = None;
+        WatchdogDecision::RestartAfter {
+            attempt: st.consecutive_crashes,
+            max_attempts: self.config.max_consecutive_crashes,
+            delay,
+        }
+    }
+
+    pub fn reset(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_crashes = 0;
+        st.circuit_open_until = None;
+        st.circuit_trips = 0;
+        st.last_exit_reason = None;
+    }
+
+    pub fn snapshot(&self) -> CrashWatchdogSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub fn snapshot_at(&self, now: Instant) -> CrashWatchdogSnapshot {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cooldown_remaining_ms = st
+            .circuit_open_until
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        CrashWatchdogSnapshot {
+            service: self.service.clone(),
+            consecutive_crashes: st.consecutive_crashes,
+            total_crashes: st.total_crashes,
+            total_restarts: st.total_restarts,
+            circuit_open: cooldown_remaining_ms > 0,
+            cooldown_remaining_ms,
+            last_exit_reason: st.last_exit_reason.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +1339,129 @@ mod tests {
         assert!(!lock_path.exists(), "RAII LockGuard must remove lockfile on drop");
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn cleanup_stale_pid_file_removes_dead_and_corrupt_but_keeps_live() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Dead PID -> removed
+        let dead_path = tmp.path().join("oflo-engine.pid");
+        fs::write(&dead_path, "4294967290\n").unwrap();
+        let res_dead = cleanup_stale_pid_file(&dead_path);
+        assert_eq!(res_dead.removed_stale_pid, Some(4294967290));
+        assert!(res_dead.live_pid.is_none());
+        assert!(!dead_path.exists());
+
+        // 2. Corrupt PID -> removed
+        let corrupt_path = tmp.path().join("jstack-router.pid");
+        fs::write(&corrupt_path, "not-a-pid").unwrap();
+        let res_corrupt = cleanup_stale_pid_file(&corrupt_path);
+        assert!(res_corrupt.was_corrupt);
+        assert!(!corrupt_path.exists());
+
+        // 3. Live PID (current process) -> preserved
+        let live_path = tmp.path().join("oflo-rpc.pid");
+        write_pid_file(&live_path, std::process::id()).unwrap();
+        let res_live = cleanup_stale_pid_file(&live_path);
+        assert_eq!(res_live.live_pid, Some(std::process::id()));
+        assert!(res_live.removed_stale_pid.is_none());
+        assert!(live_path.exists());
+    }
+
+    #[test]
+    fn remediate_port_squatter_reports_already_free_and_refuses_to_kill_external_self_listener() {
+        // Bind an ephemeral loopback listener owned by THIS test process (non-reclaimable).
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = listener.local_addr().unwrap().port();
+        let outcome = remediate_port_squatter(
+            busy_port,
+            &["oflo-engine", "llama-server"],
+            Duration::from_millis(200),
+        );
+        assert!(
+            matches!(outcome, PortRemediationOutcome::BlockedByExternal { port, .. } if port == busy_port),
+            "must never kill unknown/self process, got {outcome:?}"
+        );
+        drop(listener);
+
+        // Now port is free -> AlreadyFree
+        let free_outcome = remediate_port_squatter(
+            busy_port,
+            &["oflo-engine", "llama-server"],
+            Duration::from_millis(200),
+        );
+        assert_eq!(free_outcome, PortRemediationOutcome::AlreadyFree);
+    }
+
+    #[test]
+    fn crash_watchdog_exponential_backoff_circuit_breaker_and_stable_reset() {
+        let wd = CrashWatchdog::new(
+            "oflo-rpc",
+            CrashWatchdogConfig {
+                max_consecutive_crashes: 3,
+                base_backoff: Duration::from_secs(2),
+                max_backoff: Duration::from_secs(10),
+                stable_run_reset: Duration::from_secs(60),
+                circuit_open_cooldown: Duration::from_secs(30),
+            },
+        );
+        let t0 = Instant::now();
+
+        // Crash 1 -> 2s
+        wd.record_start_at(t0);
+        assert_eq!(
+            wd.record_exit_at(t0 + Duration::from_secs(1), "segfault"),
+            WatchdogDecision::RestartAfter {
+                attempt: 1,
+                max_attempts: 3,
+                delay: Duration::from_secs(2),
+            }
+        );
+
+        // Crash 2 -> 4s
+        wd.record_start_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            wd.record_exit_at(t0 + Duration::from_secs(4), "oom"),
+            WatchdogDecision::RestartAfter {
+                attempt: 2,
+                max_attempts: 3,
+                delay: Duration::from_secs(4),
+            }
+        );
+
+        // Crash 3 -> 8s
+        wd.record_start_at(t0 + Duration::from_secs(8));
+        assert_eq!(
+            wd.record_exit_at(t0 + Duration::from_secs(9), "oom"),
+            WatchdogDecision::RestartAfter {
+                attempt: 3,
+                max_attempts: 3,
+                delay: Duration::from_secs(8),
+            }
+        );
+
+        // Crash 4 -> exceeds max_consecutive_crashes -> CircuitOpen (30s)
+        wd.record_start_at(t0 + Duration::from_secs(17));
+        let dec4 = wd.record_exit_at(t0 + Duration::from_secs(18), "oom");
+        assert!(matches!(
+            dec4,
+            WatchdogDecision::CircuitOpen { cooldown, .. } if cooldown == Duration::from_secs(30)
+        ));
+        assert!(!wd.can_attempt_restart_at(t0 + Duration::from_secs(30)));
+        assert!(wd.can_attempt_restart_at(t0 + Duration::from_secs(49)));
+
+        // Stable run (>= 60s) resets consecutive crashes back to 0!
+        let t_stable = t0 + Duration::from_secs(50);
+        wd.record_start_at(t_stable);
+        let dec_after_stable = wd.record_exit_at(t_stable + Duration::from_secs(65), "transient");
+        assert_eq!(
+            dec_after_stable,
+            WatchdogDecision::RestartAfter {
+                attempt: 1,
+                max_attempts: 3,
+                delay: Duration::from_secs(2),
+            }
+        );
     }
 }

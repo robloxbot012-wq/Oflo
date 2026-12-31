@@ -217,6 +217,37 @@ foreach ($svcPat in $protectedOrder) {
 }
 $protectedHealth = @($protectedHealthList.ToArray())
 
+# --- Core Oflo Port Listeners & Squatter Diagnostics ---
+$ofloCorePorts = @(11434, 11435, 11436, 11438, 50052)
+$ofloExpectedProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+$procNameByPid = @{}
+foreach ($psItem in $procSnapshots) {
+    $procNameByPid[[int]$psItem.pid] = [string]$psItem.name
+}
+$portListenersList = New-Object 'System.Collections.Generic.List[object]'
+$portSquattersList = New-Object 'System.Collections.Generic.List[object]'
+try {
+    $seenPorts = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($conn in @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $ofloCorePorts -contains [int]$_.LocalPort })) {
+        $ownerPid = [int]$conn.OwningProcess
+        if ($ownerPid -le 4) { continue }
+        $pName = if ($procNameByPid.ContainsKey($ownerPid)) { $procNameByPid[$ownerPid] } else { "PID-$ownerPid" }
+        $key = "$($conn.LocalPort):$ownerPid"
+        if (-not $seenPorts.Add($key)) { continue }
+        $isOflo = [bool]($pName -match $ofloExpectedProcRx)
+        $entry = [ordered]@{
+            port     = [int]$conn.LocalPort
+            protocol = 'TCP'
+            pid      = $ownerPid
+            process  = $pName
+            address  = [string]$conn.LocalAddress
+            isOflo   = $isOflo
+        }
+        $portListenersList.Add($entry)
+        if (-not $isOflo) { $portSquattersList.Add($entry) }
+    }
+} catch {}
+
 $snapshot = [ordered]@{
     schemaVersion     = 2
     timestampUtc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -258,6 +289,10 @@ $snapshot = [ordered]@{
         helperTasksCount    = $helperTasksCount
     }
     protectedServices = $protectedHealth
+    ports             = [ordered]@{
+        listeners = @($portListenersList.ToArray())
+        squatters = @($portSquattersList.ToArray())
+    }
 }
 
 if ($Json) {

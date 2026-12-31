@@ -3699,30 +3699,71 @@ impl WorkerAgent {
                 }
             }
         }
+        let rpc_label = rpc_exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("oflo-rpc");
+        let rpc_pid_path = cfg.state_dir.join("oflo-rpc.pid");
+        // Self-healing pre-flight: reap stale PID file and clear any stale oflo-rpc/rpc-server
+        // port squatter on rpc_backend_port before spawning.
+        let _ = crate::resilience::cleanup_stale_pid_file(&rpc_pid_path);
+        if let crate::resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
+            crate::resilience::remediate_port_squatter(
+                rpc_backend_port,
+                &["oflo-rpc", "rpc-server", "ggml-rpc-server"],
+                Duration::from_millis(1500),
+            )
+        {
+            let desc = blockers
+                .iter()
+                .map(|b| format!("{} (PID {})", b.image_name, b.pid))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.handles.lock().await.rpc_retry.record_failure(Instant::now());
+            self.set_phase_with_domain(
+                WorkerPhase::Error,
+                Some(format!(
+                    "[OFLO_ERR_PORT_SQUATTER] Cannot spawn {rpc_label}: port {port} occupied by external process(es) [{desc}]. Hint: stop the conflicting process or change rpcBackendPort."
+                )),
+                Some(WorkerErrorDomain::Inference),
+            );
+            return false;
+        }
         let _ = self.configure_child_io_and_window(&mut cmd, WORKER_RPC_LOG_FILE, &rpc_exe, &rpc_args);
         let mut child = match ZeroZombieChildGuard::spawn(cmd) {
-            Ok(c) => c,
+            Ok(c) => {
+                let pid = c.pid();
+                if pid > 0 {
+                    let _ = crate::resilience::write_pid_file(&rpc_pid_path, pid);
+                }
+                c
+            }
             Err(e) => {
                 self.handles.lock().await.rpc_retry.record_failure(Instant::now());
                 self.set_phase_with_domain(
                     WorkerPhase::Error,
-                    Some(format!("Failed spawning rpc-server: {e}")),
+                    Some(format!(
+                        "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {rpc_label}: {e}. Hint: verify {rpc_label} binary and runtime dependencies."
+                    )),
                     Some(WorkerErrorDomain::Inference),
                 );
                 return false;
             }
         };
         // Real TCP readiness gate on 127.0.0.1:{rpc_backend_port} (up to 10s) so coordinator never
-        // connects to an unready rpc-server and receives EOF / recv returned 0.
+        // connects to an unready oflo-rpc worker and receives EOF / recv returned 0.
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rpc_backend_port);
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let mut tcp_ready = false;
         while Instant::now() < ready_deadline {
             if !child.is_alive() {
+                let _ = fs::remove_file(&rpc_pid_path);
                 self.handles.lock().await.rpc_retry.record_failure(Instant::now());
                 self.set_phase_with_domain(
                     WorkerPhase::Error,
-                    Some("rpc-server exited immediately after launch (check worker-rpc.log)".to_string()),
+                    Some(format!(
+                        "[OFLO_ERR_ENGINE_UNAVAILABLE] {rpc_label} exited immediately after launch (check worker-rpc.log)"
+                    )),
                     Some(WorkerErrorDomain::Inference),
                 );
                 return false;
@@ -3741,11 +3782,12 @@ impl WorkerAgent {
         }
         if !tcp_ready {
             child.terminate_now();
+            let _ = fs::remove_file(&rpc_pid_path);
             self.handles.lock().await.rpc_retry.record_failure(Instant::now());
             self.set_phase_with_domain(
                 WorkerPhase::Error,
                 Some(format!(
-                    "rpc-server did not start listening on 127.0.0.1:{rpc_backend_port} within 10s (check worker-rpc.log)"
+                    "[OFLO_ERR_ENGINE_UNAVAILABLE] {rpc_label} did not start listening on 127.0.0.1:{rpc_backend_port} within 10s (check worker-rpc.log)"
                 )),
                 Some(WorkerErrorDomain::Inference),
             );

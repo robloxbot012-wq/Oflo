@@ -447,17 +447,14 @@ impl ClusterLeaseRegistry {
                     grace.remove(&cap.node_id);
                     None
                 };
-                let (tier, inf_role, work_id, work_unit) = match prev {
-                    Some(ref p) if p.lease_state == LeaseState::Active => (
+                let (tier, inf_role, work_id, work_unit) = match (prev.as_ref(), grace_restore) {
+                    (Some(p), _) if p.lease_state == LeaseState::Active => (
                         p.assigned_training_tier,
                         p.assigned_inference_role,
                         p.active_work_unit_id.clone(),
                         p.assigned_work_unit.clone(),
                     ),
-                    _ if grace_restore.is_some() => {
-                        let (_, _, gt, gi, gid, gw) = grace_restore.unwrap();
-                        (gt, gi, gid, gw)
-                    }
+                    (_, Some((_, _, gt, gi, gid, gw))) => (gt, gi, gid, gw),
                     _ => (
                         TrainingTier::SoloExcluded,
                         if cap.role.eq_ignore_ascii_case("server") {

@@ -543,19 +543,40 @@ public partial class ServerSettingsPanel : UserControl
 
     private async void RefreshStatus_Click(object sender, RoutedEventArgs e)
     {
-        var store = _configStore ?? App.Instance?.OfloConfigStore;
-        if (store == null) return;
-        await RefreshStatusAsync(store.Load());
+        try
+        {
+            var store = _configStore ?? App.Instance?.OfloConfigStore;
+            if (store == null) return;
+            await RefreshStatusAsync(store.Load());
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"[ServerSettingsPanel] RefreshStatus_Click error: {ex.Message}");
+        }
     }
 
     private async void ApplyServerMode_Click(object sender, RoutedEventArgs e)
     {
-        await ExecuteActionAsync(isRestore: false);
+        try
+        {
+            await ExecuteActionAsync(isRestore: false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"[ServerSettingsPanel] ApplyServerMode_Click error: {ex.Message}");
+        }
     }
 
     private async void RestoreDesktop_Click(object sender, RoutedEventArgs e)
     {
-        await ExecuteActionAsync(isRestore: true);
+        try
+        {
+            await ExecuteActionAsync(isRestore: true);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"[ServerSettingsPanel] RestoreDesktop_Click error: {ex.Message}");
+        }
     }
 
     private async Task RefreshStatusAsync(OfloConfig cfg)

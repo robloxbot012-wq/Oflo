@@ -469,15 +469,31 @@ public partial class MainWindow : Window
         return $"v{normalized}";
     }
 
-    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshAllAsync();
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await RefreshAllAsync();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"[MainWindow] RefreshButton_Click error: {ex.Message}");
+        }
+    }
 
     private async Task RefreshAllAsync()
     {
         // Bug 5 fix: use coalesced RequestSyncAsync(forceRefresh: true) so repeated clicks never drop
-        var t1 = _poller.RequestSyncAsync(forceRefresh: true);
-        var t2 = _cloudCoord != null ? _cloudCoord.RefreshAsync() : Task.CompletedTask;
-        var t3 = _githubCollector != null ? _githubCollector.RefreshAsync() : Task.CompletedTask;
-        var t4 = _workflowCoord != null ? _workflowCoord.PollOnceAsync() : Task.CompletedTask;
+        static async Task SafeRunAsync(Task task, string label)
+        {
+            try { await task; }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[MainWindow] RefreshAllAsync({label}) error: {ex.Message}"); }
+        }
+
+        var t1 = SafeRunAsync(_poller.RequestSyncAsync(forceRefresh: true), "poller");
+        var t2 = _cloudCoord != null ? SafeRunAsync(_cloudCoord.RefreshAsync(), "cloud") : Task.CompletedTask;
+        var t3 = _githubCollector != null ? SafeRunAsync(_githubCollector.RefreshAsync(), "github") : Task.CompletedTask;
+        var t4 = _workflowCoord != null ? SafeRunAsync(_workflowCoord.PollOnceAsync(), "workflow") : Task.CompletedTask;
         await Task.WhenAll(t1, t2, t3, t4);
     }
 

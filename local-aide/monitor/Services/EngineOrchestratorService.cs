@@ -396,7 +396,7 @@ public sealed class EngineOrchestratorService : IDisposable
                         try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
                         return new EngineApplyResult(
                             true,
-                            $"llama-server could not load {saved.ActiveModel.Tag}; fell back cleanly to Ollama ({saved.Slots.ResolvedCount} slots).",
+                            $"{engineTarget} could not load {saved.ActiveModel.Tag}; fell back cleanly to Ollama ({saved.Slots.ResolvedCount} slots).",
                             saved);
                     }
                     stderr = $"{stderr}\nFallback error: {fbErr}".Trim();
@@ -467,7 +467,10 @@ public sealed class EngineOrchestratorService : IDisposable
                 restoredHealthy = await ProbeRouterHealthAsync(11434, prevEngine, probeCts.Token);
             }
         }
-        catch { }
+        catch (Exception rbEx)
+        {
+            Trace.WriteLine($"[EngineOrchestratorService] Rollback engine restore failed ({prevEngine}): {rbEx.Message}");
+        }
 
         string msg = restoredHealthy
             ? $"Engine switch failed; rolled back and verified previous config ({rolled.ActiveModel.Tag})."

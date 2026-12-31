@@ -84,11 +84,21 @@ fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard>
     }
 }
 
+/// Outcome recorded when [`OfloConfigStore`] self-heals a corrupt `oflo-config.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigRecoveryEvent {
+    /// Corrupt primary file was quarantined to `oflo-config.json.corrupt.<ts>` and restored from `.bak`.
+    RestoredFromBackup,
+    /// Corrupt primary file was quarantined to `oflo-config.json.corrupt.<ts>` and replaced with clean defaults.
+    ResetToCleanDefaults,
+}
+
 pub struct OfloConfigStore {
     gate: Mutex<()>,
     config_cache: CachedJsonFile<OfloConfig>,
     config_mem_cache: Mutex<Option<ConfigMemCacheEntry>>,
     secrets_cache: Mutex<Option<SecretsCacheEntry>>,
+    last_recovery: Mutex<Option<ConfigRecoveryEvent>>,
     state_dir: PathBuf,
     config_path: PathBuf,
     config_lock_path: PathBuf,
@@ -107,12 +117,21 @@ impl OfloConfigStore {
             config_cache: CachedJsonFile::new(&config_path),
             config_mem_cache: Mutex::new(None),
             secrets_cache: Mutex::new(None),
+            last_recovery: Mutex::new(None),
             state_dir,
             config_path,
             config_lock_path,
             secrets_path,
             repo_root_override,
         }
+    }
+
+    /// Returns the most recent corrupt-config self-healing recovery event observed by this store.
+    pub fn last_recovery_event(&self) -> Option<ConfigRecoveryEvent> {
+        self.last_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn default_state_dir() -> PathBuf {
@@ -272,6 +291,48 @@ impl OfloConfigStore {
                 if let Some(parsed) = parse_oflo_config_tolerant(&raw_bytes) {
                     let sanitized = Self::sanitize(parsed, None);
                     self.config_cache.store_cached(sanitized.clone());
+                    return Some(sanitized);
+                }
+                // Primary config is corrupt: quarantine to *.corrupt.<ts>, then try tolerant .bak
+                // restore; if no valid backup exists, heal disk with clean defaults instead of
+                // leaving corrupt JSON behind or crashing.
+                resilience::quarantine_corrupt_file(&self.config_path, &raw_bytes);
+                let bak_path = resilience::backup_path_for(&self.config_path);
+                if bak_path.is_file() {
+                    if let Ok(bak_bytes) = fs::read(&bak_path) {
+                        if let Some(parsed_bak) = parse_oflo_config_tolerant(&bak_bytes) {
+                            let _ = resilience::write_atomic_file_safe(&self.config_path, &bak_bytes);
+                            let sanitized = Self::sanitize(parsed_bak, None);
+                            self.config_cache.store_cached(sanitized.clone());
+                            *self.last_recovery.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(ConfigRecoveryEvent::RestoredFromBackup);
+                            return Some(sanitized);
+                        }
+                    }
+                }
+                let defaults = Self::sanitize(self.bootstrap_default_config(), None);
+                if let Ok(json) = serde_json::to_string_pretty(&defaults) {
+                    let _ = resilience::write_atomic_str_safe(
+                        &self.config_path,
+                        &format!("{json}\n"),
+                    );
+                }
+                self.config_cache.store_cached(defaults.clone());
+                *self.last_recovery.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(ConfigRecoveryEvent::ResetToCleanDefaults);
+                return Some(defaults);
+            }
+        }
+        // Primary file missing: attempt tolerant restore from .bak if present.
+        let bak_path = resilience::backup_path_for(&self.config_path);
+        if bak_path.is_file() {
+            if let Ok(bak_bytes) = fs::read(&bak_path) {
+                if let Some(parsed_bak) = parse_oflo_config_tolerant(&bak_bytes) {
+                    let _ = resilience::write_atomic_file_safe(&self.config_path, &bak_bytes);
+                    let sanitized = Self::sanitize(parsed_bak, None);
+                    self.config_cache.store_cached(sanitized.clone());
+                    *self.last_recovery.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(ConfigRecoveryEvent::RestoredFromBackup);
                     return Some(sanitized);
                 }
             }
@@ -2245,5 +2306,56 @@ mod cluster_config_tests {
         let got = store.ensure_host_auth_token().expect("should fall back to gateway-token.txt in memory");
         assert_eq!(got, gw_tok);
         assert_eq!(fs::read(store.secrets_path()).unwrap(), corrupt_bytes);
+    }
+
+    #[test]
+    fn corrupt_config_quarantines_and_restores_backup_or_heals_with_clean_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+
+        // Save v1 then v2 so .bak holds v1
+        let mut cfg1 = store.load();
+        cfg1.machine_name = "HOST-ALPHA".to_string();
+        store.save(cfg1, false).unwrap();
+
+        let mut cfg2 = store.load();
+        cfg2.machine_name = "HOST-BETA".to_string();
+        store.save(cfg2, false).unwrap();
+
+        // Corrupt primary config -> should quarantine to *.corrupt.* and restore v1 from .bak
+        fs::write(store.config_path(), b"{truncated-corrupt-json").unwrap();
+        let fresh_store = OfloConfigStore::new(&state_dir, None);
+        let recovered = fresh_store.load();
+        assert_eq!(recovered.machine_name, "HOST-ALPHA");
+        assert_eq!(
+            fresh_store.last_recovery_event(),
+            Some(ConfigRecoveryEvent::RestoredFromBackup)
+        );
+        let corrupt_count = fs::read_dir(&state_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("oflo-config.json.corrupt.")
+            })
+            .count();
+        assert_eq!(corrupt_count, 1);
+
+        // Corrupt BOTH primary and .bak -> should quarantine primary and heal disk with clean defaults
+        fs::write(store.config_path(), b"{{{bad-primary").unwrap();
+        fs::write(resilience::backup_path_for(store.config_path()), b"{{{bad-backup").unwrap();
+        let fresh_store2 = OfloConfigStore::new(&state_dir, None);
+        let healed = fresh_store2.load();
+        assert_eq!(
+            fresh_store2.last_recovery_event(),
+            Some(ConfigRecoveryEvent::ResetToCleanDefaults)
+        );
+        assert_eq!(healed.schema_version, 2);
+        // Primary on disk must now be valid JSON (not left corrupt!)
+        let disk_raw = fs::read_to_string(store.config_path()).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&disk_raw).is_ok());
     }
 }

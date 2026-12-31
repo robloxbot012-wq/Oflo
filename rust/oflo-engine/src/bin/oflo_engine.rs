@@ -102,6 +102,9 @@ where
                 args.ctx_size = v
                     .parse()
                     .map_err(|e| format!("invalid --ctx-size '{v}': {e}"))?;
+                if args.ctx_size == 0 {
+                    return Err("--ctx-size must be >= 1".to_string());
+                }
                 i += 2;
             }
             "-ub" | "--ubatch-size" => {
@@ -109,6 +112,9 @@ where
                 args.ubatch_size = v
                     .parse()
                     .map_err(|e| format!("invalid --ubatch-size '{v}': {e}"))?;
+                if args.ubatch_size == 0 {
+                    return Err("--ubatch-size must be >= 1".to_string());
+                }
                 i += 2;
             }
             "-t" | "--threads" => {
@@ -123,10 +129,13 @@ where
                 let v = raw
                     .get(i + 1)
                     .ok_or("missing value for --vram-cache-frac")?;
-                args.vram_cache_frac = v
+                let parsed = v
                     .parse::<f32>()
-                    .map_err(|e| format!("invalid --vram-cache-frac '{v}': {e}"))?
-                    .clamp(0.0, 1.0);
+                    .map_err(|e| format!("invalid --vram-cache-frac '{v}': {e}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("--vram-cache-frac must be finite, got '{v}'"));
+                }
+                args.vram_cache_frac = parsed.clamp(0.0, 1.0);
                 i += 2;
             }
             "--rpc" => {
@@ -187,12 +196,27 @@ fn print_help() {
     );
 }
 
+fn print_cli_error(code: &str, message: &str, remediation: &str) {
+    let payload = serde_json::json!({
+        "error": {
+            "code": code,
+            "message": message,
+            "remediation": remediation,
+        }
+    });
+    eprintln!("{payload}");
+}
+
 #[tokio::main]
 async fn main() {
     let args = match parse_cli_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("oflo-engine error: {e}");
+            print_cli_error(
+                "OFLO_CLI_ERR_INVALID_ARG",
+                &e,
+                "Run `oflo-engine --help` to inspect supported CLI flags and syntax.",
+            );
             std::process::exit(2);
         }
     };
@@ -243,9 +267,21 @@ async fn main() {
     }
 
     let Some(model_path) = args.model else {
-        eprintln!("oflo-engine error: -m/--model <path> is required (use --help for usage)");
+        print_cli_error(
+            "OFLO_CLI_ERR_MISSING_MODEL",
+            "-m/--model <path> is required",
+            "Pass `-m <path-to-gguf-or-shard-dir>` (or run `oflo-engine --help`).",
+        );
         std::process::exit(2);
     };
+    if !model_path.exists() {
+        print_cli_error(
+            "OFLO_CLI_ERR_MODEL_NOT_FOUND",
+            &format!("model path does not exist: {}", model_path.display()),
+            "Verify the GGUF file or shard directory path and permissions.",
+        );
+        std::process::exit(1);
+    }
 
     let gpu_caps = match args.force_track {
         Some(ft) => oflo_cuda::OfloGpuCapabilities::probe_with_override(0, Some(ft)),
@@ -261,7 +297,11 @@ async fn main() {
     let discovered = match oflo_engine::discover_and_parse_gguf(&model_path, true) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("oflo-engine failed discovering GGUF {}: {e}", model_path.display());
+            print_cli_error(
+                "OFLO_CLI_ERR_MODEL_DISCOVERY",
+                &format!("failed discovering GGUF {}: {e}", model_path.display()),
+                "Ensure the path contains valid GGUF v2/v3 shard files and is not truncated.",
+            );
             std::process::exit(1);
         }
     };
@@ -289,7 +329,11 @@ async fn main() {
     let engine = match OfloEngine::from_discovered(discovered, &budget, &peers, startup) {
         Ok(e) => Arc::new(e),
         Err(e) => {
-            eprintln!("oflo-engine initialization failed: {e}");
+            print_cli_error(
+                "OFLO_CLI_ERR_ENGINE_INIT",
+                &format!("engine initialization failed: {e}"),
+                "Check available VRAM/RAM, or pass `--force-track cpu` to force CPU execution.",
+            );
             std::process::exit(1);
         }
     };
@@ -303,7 +347,11 @@ async fn main() {
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("oflo-engine failed binding {bind_addr}: {e}");
+            print_cli_error(
+                "OFLO_CLI_ERR_PORT_BIND",
+                &format!("failed binding HTTP server on {bind_addr}: {e}"),
+                "Choose a free port via `--port <PORT>` or stop the process holding this port.",
+            );
             std::process::exit(1);
         }
     };
@@ -313,7 +361,11 @@ async fn main() {
         let _ = tokio::signal::ctrl_c().await;
     });
     if let Err(e) = serve.await {
-        eprintln!("oflo-engine server exited with error: {e}");
+        print_cli_error(
+            "OFLO_CLI_ERR_SERVER_RUNTIME",
+            &format!("HTTP server exited with error: {e}"),
+            "Inspect stderr logs and restart oflo-engine.",
+        );
         std::process::exit(1);
     }
 }
@@ -353,5 +405,13 @@ mod tests {
         assert_eq!(parsed.ubatch_size, 2048);
         assert!((parsed.vram_cache_frac - 0.6).abs() < 1e-6);
         assert_eq!(parsed.rpc_peers.len(), 1);
+    }
+
+    #[test]
+    fn rejects_invalid_zero_or_nan_cli_flags() {
+        assert!(parse_cli_args(["-c", "0"]).is_err());
+        assert!(parse_cli_args(["-ub", "0"]).is_err());
+        assert!(parse_cli_args(["--vram-cache-frac", "NaN"]).is_err());
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
     }
 }

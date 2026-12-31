@@ -1,9 +1,19 @@
-﻿# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
+﻿#Requires -Version 5.1
+# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
+[CmdletBinding()]
+param(
+    [string]$ExePath = ''
+)
+
 $ErrorActionPreference = 'Stop'
 $RepoRoot       = Split-Path -Parent $PSScriptRoot
 $DistExe        = Join-Path $RepoRoot 'dist\Oflo.exe'
 $MonitorDistExe = Join-Path $RepoRoot 'local-aide\monitor\dist\Oflo.exe'
-$ExePath        = if (Test-Path -LiteralPath $DistExe) { $DistExe } elseif (Test-Path -LiteralPath $MonitorDistExe) { $MonitorDistExe } else { $null }
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = if (Test-Path -LiteralPath $DistExe) { $DistExe } elseif (Test-Path -LiteralPath $MonitorDistExe) { $MonitorDistExe } else { $null }
+} elseif (-not (Test-Path -LiteralPath $ExePath)) {
+    throw "Specified Oflo.exe not found at $ExePath."
+}
 
 if (-not $ExePath) {
     throw "Oflo.exe not found at $DistExe or $MonitorDistExe. Run scripts/build-oflo.ps1 first."

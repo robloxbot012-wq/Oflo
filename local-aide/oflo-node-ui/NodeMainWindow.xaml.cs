@@ -12,36 +12,64 @@ namespace OfloNode;
 public partial class NodeMainWindow : Window
 {
     private readonly NodeSupervisorClient _client;
+    private readonly NodeSelfHealSupervisor? _selfHealSupervisor;
     private readonly DispatcherTimer? _pollTimer;
     private NodeApplianceStatus _latestStatus;
     private bool _allowRealClose;
     private bool _busy;
     private int _refreshInFlight;
 
+    public NodeApplianceStatus LatestStatus => _latestStatus;
+
     public event Action? MinimizeToTrayRequested;
     public event Action<NodeApplianceStatus>? StatusRefreshed;
 
-    public NodeMainWindow(NodeSupervisorClient client, bool autoPoll = true)
+    public NodeMainWindow(NodeSupervisorClient client, bool autoPoll = true, NodeSelfHealSupervisor? selfHealSupervisor = null)
     {
         InitializeComponent();
         NodeBrandVersionText.Text = $"[v{NodeAutoUpdateService.ResolveCurrentVersion()}]";
         _client = client;
+        _selfHealSupervisor = selfHealSupervisor;
         _latestStatus = NodeApplianceStatus.CreateDefaultStandby(_client.BaseUrl);
         ApplyStatusSnapshot(_latestStatus);
 
         if (autoPoll)
         {
             _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            _pollTimer.Tick += async (_, _) => await RefreshStatusAsync();
+            _pollTimer.Tick += async (_, _) =>
+            {
+                try { await RefreshStatusAsync(); }
+                catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[NodeMainWindow] Poll tick error: {ex.Message}"); }
+            };
             _pollTimer.Start();
             StateChanged += (_, _) => UpdatePollCadence();
             IsVisibleChanged += (_, _) => UpdatePollCadence();
             Loaded += async (_, _) =>
             {
-                UpdatePollCadence();
-                await RefreshStatusAsync();
+                try
+                {
+                    UpdatePollCadence();
+                    await RefreshStatusAsync();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.WriteLine($"[NodeMainWindow] Initial load refresh error: {ex.Message}");
+                }
             };
         }
+    }
+
+    internal void ReportNonFatalError(string summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary)) return;
+        try
+        {
+            if (Dispatcher.CheckAccess())
+                AppendLog(summary);
+            else
+                Dispatcher.BeginInvoke(new Action(() => AppendLog(summary)));
+        }
+        catch { }
     }
 
     private void UpdatePollCadence()
@@ -96,16 +124,20 @@ public partial class NodeMainWindow : Window
 
         string workerErr = NodeApplianceFormatting.FormatWorkerErrorText(status);
         bool hasWorkerErr = !string.IsNullOrEmpty(workerErr);
+        string selfHealAlert = _selfHealSupervisor?.FormatActiveAlertBanner() ?? string.Empty;
         string mixedHeaderStrip = NodeApplianceFormatting.FormatMixedLinkHeaderStrip(status);
         HeaderBannerText.Text = NodeApplianceFormatting.FormatHeaderBanner(status);
         HeaderSubText.Text = hasWorkerErr
             ? $"{status.MachineName} · {workerErr}"
-            : (!string.IsNullOrEmpty(mixedHeaderStrip)
-                ? $"{status.MachineName} · {mixedHeaderStrip} · {status.StatusMessage}"
-                : $"{status.MachineName} · {status.StatusMessage}");
+            : (!string.IsNullOrEmpty(selfHealAlert)
+                ? $"{status.MachineName} · {selfHealAlert}"
+                : (!string.IsNullOrEmpty(mixedHeaderStrip)
+                    ? $"{status.MachineName} · {mixedHeaderStrip} · {status.StatusMessage}"
+                    : $"{status.MachineName} · {status.StatusMessage}"));
 
         string connState = (status.ConnectionState ?? string.Empty).Trim().ToLowerInvariant();
-        bool connDisconnected = status.Coordinator.Paired && connState is "disconnected" or "auth_rejected";
+        bool connDisconnected = (!status.DaemonOnline && status.Coordinator.Paired)
+            || (status.Coordinator.Paired && connState is "disconnected" or "auth_rejected");
         bool connReconnecting = status.Coordinator.Paired && connState is "reconnecting" or "connecting";
         bool isActive = status.DaemonOnline && !connDisconnected && !connReconnecting &&
             status.OperatingState is NodeOperatingState.Ready or NodeOperatingState.ActiveBackbone or NodeOperatingState.ElasticHelper;

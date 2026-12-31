@@ -14,7 +14,7 @@
  */
 import http from "node:http";
 import { createHash } from "node:crypto";
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { readFileSync, existsSync, statSync, renameSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,22 +24,45 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.LOCAL_AIDE_ENGINE_CONFIG || join(__dirname, "engine-config.json");
 
 function loadConfig() {
-  try {
-    return JSON.parse(readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
-  } catch {
-    return {
-      mode: "llama-server",
-      modelTag: "qwen4-35b-a3b:iq4xs",
-      engineHost: "127.0.0.1",
-      enginePort: 11436,
-      routerHost: "0.0.0.0",
-      routerPort: 11434,
-      nParallel: 5,
-      ctxTotal: 163840,
-      kvUnifiedPerSlot: 131072,
-      activeModelFile: "A:\\qwen4-lora\\state\\active-model.json",
-    };
+  const defaults = {
+    mode: "oflo-engine",
+    modelTag: "qwen4-35b-a3b:iq4xs",
+    engineHost: "127.0.0.1",
+    enginePort: 11436,
+    routerHost: "0.0.0.0",
+    routerPort: 11434,
+    nParallel: 5,
+    ctxTotal: 163840,
+    kvUnifiedPerSlot: 131072,
+    activeModelFile: "A:\\qwen4-lora\\state\\active-model.json",
+  };
+  if (existsSync(CONFIG_PATH)) {
+    try {
+      const parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { ...defaults, ...parsed };
+      }
+    } catch (err) {
+      console.error(JSON.stringify({
+        ok: false,
+        errorCode: "CORRUPT_CONFIG",
+        message: `Quarantining corrupt config '${CONFIG_PATH}': ${err?.message || err}`,
+      }));
+      try {
+        renameSync(CONFIG_PATH, `${CONFIG_PATH}.corrupt-${Date.now()}`);
+      } catch {}
+    }
   }
+  const bakPath = `${CONFIG_PATH}.bak`;
+  if (existsSync(bakPath)) {
+    try {
+      const recovered = JSON.parse(readFileSync(bakPath, "utf8").replace(/^\uFEFF/, ""));
+      if (recovered && typeof recovered === "object" && !Array.isArray(recovered)) {
+        return { ...defaults, ...recovered };
+      }
+    } catch {}
+  }
+  return defaults;
 }
 
 const CFG = loadConfig();
@@ -63,7 +86,7 @@ const slots = Array.from({ length: MAX_SLOTS }, (_, id) => ({
 }));
 const waitQueue = []; // { lane: "interactive" | "swarm", prefixHash, resolve }
 
-function acquireSlot(lane, prefixHash) {
+function acquireSlot(lane, prefixHash, res = null) {
   const pickFree = () => {
     const free = slots.filter((s) => !s.busy);
     if (!free.length) return null;
@@ -96,7 +119,29 @@ function acquireSlot(lane, prefixHash) {
   }
 
   return new Promise((resolve) => {
-    const entry = { lane, prefixHash, resolve };
+    let settled = false;
+    const entry = {
+      lane,
+      prefixHash,
+      resolve: (acquired) => {
+        if (settled) {
+          releaseSlot(acquired);
+          return;
+        }
+        settled = true;
+        resolve(acquired);
+      },
+    };
+    if (res) {
+      const onClose = () => {
+        if (settled || res.writableFinished) return;
+        settled = true;
+        const idx = waitQueue.indexOf(entry);
+        if (idx !== -1) waitQueue.splice(idx, 1);
+        resolve(null);
+      };
+      res.once("close", onClose);
+    }
     if (lane === "interactive") {
       const firstSwarm = waitQueue.findIndex((q) => q.lane !== "interactive");
       if (firstSwarm === -1) waitQueue.push(entry);
@@ -420,7 +465,8 @@ async function handleOllamaChatOrGenerate(req, res, isGenerate) {
   const maxTokens = Number(body?.options?.num_predict || 0);
   const lane = resolveLane(req, maxTokens);
   const prefixHash = computePrefixHash(req, body.messages);
-  const slot = await acquireSlot(lane, prefixHash);
+  const slot = await acquireSlot(lane, prefixHash, res);
+  if (!slot) return;
   const t0 = process.hrtime.bigint();
   const payload = buildLlamaPayloadFromOllamaChat(body, slot.id);
   const payloadStr = JSON.stringify(payload);
@@ -637,7 +683,8 @@ async function handleOpenAIChat(req, res) {
   const maxTokens = Number(body.max_tokens || body.max_completion_tokens || 0);
   const lane = resolveLane(req, maxTokens);
   const prefixHash = computePrefixHash(req, body.messages);
-  const slot = await acquireSlot(lane, prefixHash);
+  const slot = await acquireSlot(lane, prefixHash, res);
+  if (!slot) return;
 
   body.cache_prompt = true;
   if (typeof body.id_slot !== "number") body.id_slot = slot.id;
@@ -900,6 +947,33 @@ const server = http.createServer(async (req, res) => {
 
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 70000;
+server.on("error", (err) => {
+  const errorCode = err?.code === "EADDRINUSE" ? "PORT_CONFLICT" : "ROUTER_LISTEN_ERROR";
+  console.error(JSON.stringify({
+    ok: false,
+    errorCode,
+    message: `Failed to bind router on ${ROUTER_HOST}:${ROUTER_PORT}: ${err?.message || err}`,
+    details: { host: ROUTER_HOST, port: ROUTER_PORT, code: err?.code || null },
+  }));
+  process.exit(1);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error(JSON.stringify({
+    ok: false,
+    errorCode: "ROUTER_UNCAUGHT_EXCEPTION",
+    message: err?.message || String(err),
+  }));
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error(JSON.stringify({
+    ok: false,
+    errorCode: "ROUTER_UNHANDLED_REJECTION",
+    message: reason instanceof Error ? reason.message : String(reason),
+  }));
+});
+
 server.listen(ROUTER_PORT, ROUTER_HOST, () => {
   console.log(`[llama-router] listening on http://${ROUTER_HOST}:${ROUTER_PORT} -> http://${ENGINE_HOST}:${ENGINE_PORT} (slots=${MAX_SLOTS})`);
 });

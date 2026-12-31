@@ -55,8 +55,14 @@ function Copy-BinarySafe {
         [Parameter(Mandatory = $true)][string]$Destination
     )
     $dstDir = Split-Path -Parent $Destination
+    $leaf = Split-Path -Leaf $Destination
     if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
         New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    }
+    if ($dstDir) {
+        Get-ChildItem -LiteralPath $dstDir -Filter "$leaf*.old" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+        }
     }
     $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Source).Hash
     if (Test-Path -LiteralPath $Destination) {
@@ -67,12 +73,26 @@ function Copy-BinarySafe {
             }
         } catch {}
     }
-    for ($attempt = 1; $attempt -le 8; $attempt++) {
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
         try {
-            Copy-Item -Force -LiteralPath $Source -Destination $Destination
+            Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
             return
         } catch {
-            if ($attempt -eq 8) { throw }
+            if ($attempt -eq 6) {
+                if (Test-Path -LiteralPath $Destination) {
+                    $oldPath = "$Destination.old"
+                    if (Test-Path -LiteralPath $oldPath) {
+                        try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {
+                            $oldPath = "$Destination.$PID.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss')).old"
+                        }
+                    }
+                    Move-Item -LiteralPath $Destination -Destination $oldPath -Force -ErrorAction Stop
+                    Copy-Item -Force -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+                    Write-Warning "[build-oflo-node] Self-healed locked binary $Destination via rename-aside -> $(Split-Path -Leaf $oldPath)"
+                    return
+                }
+                throw
+            }
             Start-Sleep -Milliseconds 400
         }
     }
@@ -109,11 +129,15 @@ function Copy-CleanServerModeBundle {
     }
     $libSrc = Join-Path $SourceDir 'lib'
     if (Test-Path -LiteralPath $libSrc) {
-        Copy-Item -Force -Recurse -Path (Join-Path $libSrc '*') -Destination (Join-Path $TargetDir 'lib')
+        Get-ChildItem -LiteralPath $libSrc -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $TargetDir 'lib') $_.Name)
+        }
     }
     $scriptsSrc = Join-Path $SourceDir 'scripts'
     if (Test-Path -LiteralPath $scriptsSrc) {
-        Copy-Item -Force -Recurse -Path (Join-Path $scriptsSrc '*') -Destination (Join-Path $TargetDir 'scripts')
+        Get-ChildItem -LiteralPath $scriptsSrc -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $TargetDir 'scripts') $_.Name)
+        }
     }
 }
 
@@ -375,7 +399,11 @@ if (-not $SkipStartupRegistration) {
 }
 
 if (-not $NoLaunch) {
-    Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$DistNodeExe`"" } | Out-Null
+    $launchRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$DistNodeExe`"" }
+    if ($null -eq $launchRes -or $launchRes.ReturnValue -ne 0) {
+        Write-Warning "[build-oflo-node] Win32_Process Create returned $($launchRes.ReturnValue) when launching $DistNodeExe; falling back to Start-Process."
+        Start-Process -FilePath $DistNodeExe -WorkingDirectory $DistNodeDir
+    }
 }
 Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 

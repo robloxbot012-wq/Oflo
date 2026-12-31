@@ -133,11 +133,77 @@ function Invoke-WingetInstall {
     if (-not [string]::IsNullOrWhiteSpace($Scope)) {
         $args += @("--scope", $Scope)
     }
-    & winget @args
-    $code = $LASTEXITCODE
+    try {
+        & winget @args
+        $code = $LASTEXITCODE
+    } catch {
+        Write-WarnMsg "winget invocation failed for $Label ($PackageId): $($_.Exception.Message)"
+        return $false
+    }
     Refresh-ProcessPath
-    # 0 = installed, -1978335189 (0x8A15002B) = already installed & up to date
-    return ($code -eq 0 -or $code -eq -1978335189)
+    # 0 = installed, -1978335189 (0x8A15002B) = already installed & up to date, -1978335135 (0x8A150061) = no applicable upgrade found
+    if ($code -eq 0 -or $code -eq -1978335189 -or $code -eq -1978335135) {
+        return $true
+    }
+    Write-WarnMsg "winget install for $Label ($PackageId) exited with code $code."
+    return $false
+}
+
+function Copy-BinaryWithRenameFallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $dstDir = Split-Path -Parent $Destination
+    $leaf = Split-Path -Leaf $Destination
+    if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+        New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    }
+    # Clean up prior *.old rename-aside files once old processes exit
+    if ($dstDir) {
+        Get-ChildItem -LiteralPath $dstDir -Filter "$leaf*.old" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        return $true
+    } catch {
+        if (Test-Path -LiteralPath $Destination) {
+            $oldPath = "$Destination.old"
+            if (Test-Path -LiteralPath $oldPath) {
+                try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {
+                    $oldPath = "$Destination.$PID.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss')).old"
+                }
+            }
+            try {
+                Move-Item -LiteralPath $Destination -Destination $oldPath -Force -ErrorAction Stop
+                Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+                Write-WarnMsg "Self-healed locked binary $Destination via rename-aside -> $(Split-Path -Leaf $oldPath)"
+                return $true
+            } catch {
+                Write-WarnMsg "Could not replace locked binary ${Destination}: $($_.Exception.Message)"
+                return $false
+            }
+        }
+        Write-WarnMsg "Failed to copy ${Source} -> ${Destination}: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Sync-DirectoryWithRenameFallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir
+    )
+    if (-not (Test-Path -LiteralPath $SourceDir)) { return }
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    $srcFull = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    Get-ChildItem -LiteralPath $SourceDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $rel = $_.FullName.Substring($srcFull.Length + 1)
+        $dst = Join-Path $TargetDir $rel
+        [void](Copy-BinaryWithRenameFallback -Source $_.FullName -Destination $dst)
+    }
 }
 
 function Find-Python312 {
@@ -236,12 +302,13 @@ function Install-LlamaCppRuntime {
     }
 
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("oflo-llamacpp-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $extractDir = Join-Path $tmpDir "extracted"
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
     try {
         $mainZip = Join-Path $tmpDir $mainAsset.name
         Write-Info "Downloading $($mainAsset.name) ($([math]::Round($mainAsset.size / 1MB, 1)) MB)..."
         Invoke-WebRequest -Uri $mainAsset.browser_download_url -OutFile $mainZip -UseBasicParsing -TimeoutSec 300
-        Expand-Archive -LiteralPath $mainZip -DestinationPath $destDir -Force
+        Expand-Archive -LiteralPath $mainZip -DestinationPath $extractDir -Force
 
         if ($GpuInfo.cudaCapable) {
             $cudartAsset = $assets | Where-Object { $_.name -match 'cudart-llama-bin-win-cuda-12\.\d+-x64\.zip$' } | Select-Object -First 1
@@ -249,13 +316,15 @@ function Install-LlamaCppRuntime {
                 $cudartZip = Join-Path $tmpDir $cudartAsset.name
                 Write-Info "Downloading $($cudartAsset.name) ($([math]::Round($cudartAsset.size / 1MB, 1)) MB)..."
                 Invoke-WebRequest -Uri $cudartAsset.browser_download_url -OutFile $cudartZip -UseBasicParsing -TimeoutSec 300
-                Expand-Archive -LiteralPath $cudartZip -DestinationPath $destDir -Force
+                Expand-Archive -LiteralPath $cudartZip -DestinationPath $extractDir -Force
             }
         }
 
+        # Deploy extracted binaries with atomic rename-aside (*.old) fallback so locked running EXEs/DLLs never abort upgrades
+        Sync-DirectoryWithRenameFallback -SourceDir $extractDir -TargetDir $destDir
+
         if ($homeDestDir -ne $destDir) {
-            New-Item -ItemType Directory -Path $homeDestDir -Force | Out-Null
-            Copy-Item -Path (Join-Path $destDir "*") -Destination $homeDestDir -Recurse -Force -ErrorAction SilentlyContinue
+            Sync-DirectoryWithRenameFallback -SourceDir $extractDir -TargetDir $homeDestDir
         }
 
         $exe = Get-ChildItem -LiteralPath $destDir -Filter "llama-server.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -337,12 +406,13 @@ if (-not $ollamaCmd -and (-not $CheckOnly) -and (-not $SkipOllama)) {
 $ollamaPath = if ($ollamaCmd) { if ($ollamaCmd.Source) { $ollamaCmd.Source } else { $ollamaCmd.FullName } } else { "" }
 Add-DepResult "ollama" "Ollama Local Model Runtime" $(if ($ollamaPath) { "installed" } else { "missing" }) $ollamaPath "GGUF model catalog and fallback inference server"
 
-# 5. Oflo v8.1 native inference runtime (oflo-engine.exe + oflo-rpc.exe + fatbins/)
+# 5. Oflo v8.1 native inference runtime (oflo-engine.exe + oflo-rpc.exe + fatbins/) + legacy llama_cpp compatibility check
 $ofloEngine = Find-OfloEngine -Root $InstallRoot
+$llamaServer = Find-LlamaServer -Root $InstallRoot
 if ($ofloEngine) {
     Add-DepResult "oflo_engine" "Oflo Native Engine (oflo-engine.exe + oflo-rpc.exe)" "installed" $ofloEngine "Zero-llama.cpp CUDA/CPU multi-slot inference & LAN cluster RPC backend"
+    Add-DepResult "llama_cpp" "Inference Runtime (oflo-engine / llama.cpp fallback)" "installed" $(if ($llamaServer) { $llamaServer } else { $ofloEngine }) "Superseded by bundled Oflo Native Engine (oflo-engine.exe)"
 } else {
-    $llamaServer = Find-LlamaServer -Root $InstallRoot
     if (-not $llamaServer -and (-not $CheckOnly) -and (-not $SkipLlamaCpp)) {
         try {
             $llamaServer = Install-LlamaCppRuntime -Root $InstallRoot -GpuInfo $gpu
@@ -351,6 +421,7 @@ if ($ofloEngine) {
         }
     }
     Add-DepResult "oflo_engine" "Oflo Native Engine (oflo-engine.exe)" $(if ($llamaServer) { "installed" } else { "missing" }) $(if ($llamaServer) { $llamaServer } else { "" }) "Bundled oflo-engine.exe not found; fallback runtime checked"
+    Add-DepResult "llama_cpp" "llama.cpp Fallback Runtime (llama-server.exe)" $(if ($llamaServer) { "installed" } else { "missing" }) $(if ($llamaServer) { $llamaServer } else { "" }) "Optional fallback inference runtime when oflo-engine.exe is absent"
 }
 
 # 6. Python 3.12 + Training & Graphify .venv
@@ -394,8 +465,13 @@ if ($venvReady -and (-not $CheckOnly) -and (-not $SkipTrainingVenv) -and (Test-P
         if ($LASTEXITCODE -ne 0) {
             Write-Info "Ensuring huggingface_hub and gguf inside training venv..."
             & $venvPy -m pip install --quiet --upgrade huggingface_hub gguf 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-WarnMsg "pip install huggingface_hub gguf exited with code $LASTEXITCODE."
+            }
         }
-    } catch {}
+    } catch {
+        Write-WarnMsg "Training venv package verification warning: $($_.Exception.Message)"
+    }
 }
 Add-DepResult "training_venv" "CUDA/CPU LoRA Training & Graphify Venv" $(if ($venvReady) { "installed" } else { "missing" }) $(if ($venvReady) { $venvPy } else { $venvTarget }) "PyTorch + transformers + peft + trl + bitsandbytes + datasets + safetensors + huggingface_hub + gguf"
 
@@ -456,6 +532,9 @@ if (-not $CheckOnly) {
         if ($ofloExe -and (Test-Path -LiteralPath $regScript)) {
             Write-Info "Registering Oflo Start Menu, App Paths, and Startup entry..."
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $regScript -ExePath $ofloExe
+            if ($LASTEXITCODE -ne 0) {
+                Write-WarnMsg "register-startup.ps1 exited with code $LASTEXITCODE."
+            }
         }
     }
 }

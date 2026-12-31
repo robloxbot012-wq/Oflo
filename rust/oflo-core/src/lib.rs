@@ -4,6 +4,7 @@ pub mod confidence_escalation;
 pub mod config;
 pub mod connectors;
 pub mod control_client;
+pub mod diagnostics;
 pub mod discovery;
 pub mod dpapi;
 pub mod engine;
@@ -56,6 +57,7 @@ pub use connectors::{
     SlotAnchor,
 };
 pub use control_client::{OfloApiResult, OfloControlClient};
+pub use diagnostics::{OfloDiagnosticError, OfloErrorCode};
 pub use discovery::discover_environment;
 pub use engine::{
     build_engine_plan, build_engine_plan_with_options, build_llama_server_args,
@@ -86,8 +88,11 @@ pub use models::*;
 pub use ollama::{pull_via_http_endpoint, OllamaCatalogService, PipeRingBuffer};
 pub use pricing::ModelPricingService;
 pub use resilience::{
-    is_pid_alive, read_json_or_restore_backup, write_atomic_file_safe, write_atomic_with_backup,
-    CachedJsonFile, CircuitBreaker, CircuitState,
+    cleanup_stale_pid_file, is_pid_alive, probe_port_bindable, read_json_or_restore_backup,
+    remediate_port_squatter, write_atomic_file_safe, write_atomic_with_backup, write_pid_file,
+    CachedJsonFile, CircuitBreaker, CircuitState, CrashWatchdog, CrashWatchdogConfig,
+    CrashWatchdogSnapshot, PidFileCleanupResult, PortRemediationOutcome, PortSquatterProcess,
+    WatchdogDecision,
 };
 pub use routing::{
     classify_prompt_class, classify_task_class, classify_task_prompt, classify_tool_call,

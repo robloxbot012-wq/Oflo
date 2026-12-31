@@ -67,7 +67,11 @@ public partial class App : Application
     private NodeSupervisorClient? _client;
     private NodeMainWindow? _mainWindow;
     private NodeAutoUpdateService? _autoUpdater;
+    private NodeSelfHealSupervisor? _selfHealSupervisor;
     private bool _isExiting;
+    private bool _isHeadlessMode;
+    private bool _crashGuardsRegistered;
+    private string _crashLogPath = string.Empty;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -79,7 +83,13 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        string stateDir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "state");
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
+        _isHeadlessMode = isSelfTest;
+        RegisterGlobalCrashGuards(stateDir);
+
         if (isSelfTest)
         {
             RunSelfTestAndExit();
@@ -112,7 +122,10 @@ public partial class App : Application
         _client = new NodeSupervisorClient();
         _client.TryEnsureDaemonRunning();
 
-        _mainWindow = new NodeMainWindow(_client, autoPoll: true);
+        _selfHealSupervisor = CreateNodeSelfHealSupervisor(_client);
+        _selfHealSupervisor.Start();
+
+        _mainWindow = new NodeMainWindow(_client, autoPoll: true, selfHealSupervisor: _selfHealSupervisor);
         _mainWindow.MinimizeToTrayRequested += HideToTray;
         _mainWindow.StatusRefreshed += UpdateTrayForStatus;
 
@@ -122,7 +135,11 @@ public partial class App : Application
             requestShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApplication)));
         _autoUpdater.StartBackgroundLoop();
 
-        _ = System.Threading.Tasks.Task.Run(() => EnsureNodeFirewallOnce());
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            try { EnsureNodeFirewallOnce(); }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[OfloNode] Firewall check error: {ex.Message}"); }
+        });
 
         if (!startMinimized)
         {
@@ -228,8 +245,94 @@ public partial class App : Application
         Shutdown(0);
     }
 
+    private void RegisterGlobalCrashGuards(string stateDir)
+    {
+        if (_crashGuardsRegistered) return;
+        _crashGuardsRegistered = true;
+        _crashLogPath = System.IO.Path.Combine(stateDir, "oflo-node-crash.log");
+
+        DispatcherUnhandledException += (_, args) =>
+        {
+            if (NodeCrashGuard.TryHandleDispatcherException(args.Exception, _isHeadlessMode, _crashLogPath, out string summary))
+            {
+                args.Handled = true;
+                _mainWindow?.ReportNonFatalError(summary);
+            }
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            NodeCrashGuard.AppendCrashLogEntry(
+                _crashLogPath,
+                "AppDomain.UnhandledException",
+                args.ExceptionObject as Exception,
+                isTerminating: args.IsTerminating,
+                rawObject: args.ExceptionObject);
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            NodeCrashGuard.AppendCrashLogEntry(
+                _crashLogPath,
+                "TaskScheduler.UnobservedTaskException",
+                args.Exception,
+                isTerminating: false);
+            args.SetObserved();
+        };
+    }
+
+    private NodeSelfHealSupervisor CreateNodeSelfHealSupervisor(NodeSupervisorClient client)
+    {
+        var supervisor = new NodeSelfHealSupervisor();
+        supervisor.RegisterTarget(new NodeSelfHealTarget(
+            name: "oflo-node.exe",
+            shouldSupervise: () => !_isExiting,
+            probeHealthyAsync: async ct =>
+            {
+                var snap = await client.GetStatusAsync(ct).ConfigureAwait(false);
+                return snap.DaemonOnline;
+            },
+            healAsync: async ct =>
+            {
+                var (ok, msg) = client.TryStartDaemonProcess();
+                if (!ok) return (false, msg);
+                try { await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return (false, "Canceled during daemon startup wait."); }
+                var snap = await client.GetStatusAsync(ct).ConfigureAwait(false);
+                return snap.DaemonOnline
+                    ? (true, "oflo-node.exe restarted and responded healthy.")
+                    : (false, "oflo-node.exe launched but did not respond to status probe yet.");
+            }));
+        supervisor.RegisterTarget(new NodeSelfHealTarget(
+            name: "oflo-rpc.exe",
+            shouldSupervise: () =>
+            {
+                if (_isExiting) return false;
+                var latest = _mainWindow?.LatestStatus;
+                if (latest == null || !latest.DaemonOnline) return false;
+                bool rpcExpected = (latest.ActiveLease != null && latest.ActiveLease.RpcPort > 0)
+                    || string.Equals(latest.WorkerPhase, "rpc_serving", StringComparison.OrdinalIgnoreCase);
+                return rpcExpected;
+            },
+            probeHealthyAsync: _ => Task.FromResult(NodeSupervisorClient.IsProcessRunning("oflo-rpc")),
+            healAsync: async ct =>
+            {
+                var latest = _mainWindow?.LatestStatus;
+                int port = latest?.ActiveLease?.RpcPort is > 0 ? latest.ActiveLease.RpcPort : 50052;
+                var (ok, msg) = client.TryStartRpcProcess(port);
+                if (!ok) return (false, msg);
+                try { await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return (false, "Canceled waiting for oflo-rpc.exe."); }
+                return NodeSupervisorClient.IsProcessRunning("oflo-rpc")
+                    ? (true, $"oflo-rpc.exe restarted on port {port}.")
+                    : (false, "oflo-rpc.exe exited immediately after restart.");
+            }));
+        return supervisor;
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        _selfHealSupervisor?.Dispose();
         _autoUpdater?.Dispose();
         if (_trayIcon != null)
         {

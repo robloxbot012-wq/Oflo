@@ -5263,7 +5263,14 @@ pub fn check_cluster_auth(
     if expected.len() < 24 {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "cluster_token_not_configured" })),
+            Json(
+                crate::diagnostics::OfloDiagnosticError::new(
+                    crate::diagnostics::OfloErrorCode::AuthInvalid,
+                    "cluster_token_not_configured",
+                    "Cluster host authentication token is not configured on this daemon.",
+                )
+                .to_http_json(),
+            ),
         )
             .into_response());
     }
@@ -5282,14 +5289,28 @@ pub fn check_cluster_auth(
     if provided.is_empty() {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "bearer_token_required" })),
+            Json(
+                crate::diagnostics::OfloDiagnosticError::new(
+                    crate::diagnostics::OfloErrorCode::AuthRequired,
+                    "bearer_token_required",
+                    "Authorization Bearer token is required for cluster control-plane access.",
+                )
+                .to_http_json(),
+            ),
         )
             .into_response());
     }
     if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
+            Json(
+                crate::diagnostics::OfloDiagnosticError::new(
+                    crate::diagnostics::OfloErrorCode::AuthInvalid,
+                    "invalid_bearer_token",
+                    "Presented Bearer token does not match this cluster node's paired token.",
+                )
+                .to_http_json(),
+            ),
         )
             .into_response());
     }
@@ -5329,7 +5350,14 @@ fn guard_cluster_req_scoped(
         if !allowed_ip {
             return Err((
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "forbidden_ip" })),
+                Json(
+                    crate::diagnostics::OfloDiagnosticError::new(
+                        crate::diagnostics::OfloErrorCode::ForbiddenPeer,
+                        "forbidden_ip",
+                        format!("Remote peer IP {norm_ip} is outside the trusted private LAN boundary."),
+                    )
+                    .to_http_json(),
+                ),
             )
                 .into_response());
         }
@@ -5342,14 +5370,28 @@ fn guard_cluster_req_scoped(
         if provided.is_empty() {
             return Err((
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "ok": false, "error": "bearer_token_required" })),
+                Json(
+                    crate::diagnostics::OfloDiagnosticError::new(
+                        crate::diagnostics::OfloErrorCode::AuthRequired,
+                        "bearer_token_required",
+                        "Authorization Bearer token is required for worker wake requests.",
+                    )
+                    .to_http_json(),
+                ),
             )
                 .into_response());
         }
         if !state.pairing.validate_cluster_bearer_token(provided, true) {
             return Err((
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
+                Json(
+                    crate::diagnostics::OfloDiagnosticError::new(
+                        crate::diagnostics::OfloErrorCode::AuthInvalid,
+                        "invalid_bearer_token",
+                        "Worker wake Bearer token is invalid or out of sync.",
+                    )
+                    .to_http_json(),
+                ),
             )
                 .into_response());
         }
@@ -5363,7 +5405,14 @@ fn guard_loopback_only(remote_ip: IpAddr) -> Result<(), Response> {
     if !lan_policy::is_loopback(remote_ip) {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "loopback_only" })),
+            Json(
+                crate::diagnostics::OfloDiagnosticError::new(
+                    crate::diagnostics::OfloErrorCode::ForbiddenPeer,
+                    "loopback_only",
+                    "This local control endpoint only accepts loopback (127.0.0.1 / ::1) requests.",
+                )
+                .to_http_json(),
+            ),
         )
             .into_response());
     }
@@ -9803,7 +9852,24 @@ async fn handle_node_join(
             .into_response();
     }
 
-    let claimed = claim.data.unwrap();
+    let Some(claimed) = claim.data else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(NodeCommandResultDto {
+                ok: false,
+                message: format!(
+                    "[OFLO_ERR_PAIRING_FAILED] Coordinator ({clean_ip}:{monitor_port}) returned an empty pairing payload. Hint: ensure the Coordinator is running a compatible Oflo version and retry with a fresh 6-digit PIN."
+                ),
+                exit_code: StatusCode::BAD_GATEWAY.as_u16() as i32,
+                dry_run: false,
+                would_kill_count: 0,
+                estimated_reclaimed_mb: 0.0,
+                swept_processes: Vec::new(),
+                updated_status: None,
+            }),
+        )
+            .into_response();
+    };
     // Persist primary `clean_ip` + ALL alternate Server PC LAN/Ethernet/Wi-Fi IPs returned by
     // `/pair/claim`, then immediately retarget or spawn the local WorkerAgent with full multi-NIC pool!
     let mut backup_ips: Vec<String> = Vec::new();

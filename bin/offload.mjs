@@ -55,6 +55,9 @@ const RUST_BIN_NAMES = Object.freeze([
   "jstack-fast.exe",
   "oflo-verifyd.exe",
   "oflo-node.exe",
+  "oflo-engine.exe",
+  "oflo-rpc.exe",
+  "oflo-bench.exe",
   "jstack_graph_engine.dll",
 ]);
 const NODE_BIN_NAMES = Object.freeze(["oflo-node.exe", "oflo-verifyd.exe"]);
@@ -500,8 +503,31 @@ function copyFileWithRetry(src, dest, maxAttempts = 8, delayMs = 350) {
   throw lastErr;
 }
 
+function cleanupStaleOldBinaries(dest) {
+  const dir = dirname(dest);
+  const base = basename(dest);
+  if (!existsSync(dir)) return 0;
+  let removed = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(`${base}.`) && name.endsWith(".old")) {
+        try {
+          unlinkSync(join(dir, name));
+          removed += 1;
+        } catch {
+          // Still locked by a prior running host; will be cleaned next run.
+        }
+      }
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+  return removed;
+}
+
 function copyBinarySkipIfIdentical(src, dest) {
   mkdirSync(dirname(dest), { recursive: true });
+  cleanupStaleOldBinaries(dest);
   if (existsSync(dest)) {
     try {
       if (sha256File(src) === sha256File(dest)) {
@@ -515,6 +541,29 @@ function copyBinarySkipIfIdentical(src, dest) {
     copyFileWithRetry(src, dest, 5, 250);
     return { copied: true, skipped: false };
   } catch (err) {
+    // Self-healing atomic rename-aside fallback: Windows NTFS allows renaming a running EXE in place.
+    if (existsSync(dest)) {
+      let oldPath = `${dest}.old`;
+      if (existsSync(oldPath)) {
+        try {
+          unlinkSync(oldPath);
+        } catch {
+          oldPath = `${dest}.${process.pid}.${Date.now()}.old`;
+        }
+      }
+      try {
+        renameSync(dest, oldPath);
+        copyFileSync(src, dest);
+        return { copied: true, skipped: false, selfHealed: true, renamedAside: oldPath };
+      } catch (renameErr) {
+        return {
+          copied: false,
+          skipped: false,
+          locked: true,
+          error: `${err.message}; rename-aside failed: ${renameErr.message}`,
+        };
+      }
+    }
     return { copied: false, skipped: false, locked: true, error: err.message };
   }
 }
@@ -2470,14 +2519,211 @@ async function cmdStatus(args) {
   return 0;
 }
 
-async function cmdDoctor(args) {
-  if (args.includes("--help") || args.includes("-h")) {
-    printHelp();
-    return 0;
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user/elevation level.
+    return err?.code === "EPERM";
   }
-  const jsonOut = args.includes("--json");
+}
+
+function inspectStaleStateFiles(stateDir) {
+  const stale = [];
+  if (!stateDir || !existsSync(stateDir)) return stale;
+  let entries = [];
+  try {
+    entries = readdirSync(stateDir, { withFileTypes: true });
+  } catch {
+    return stale;
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    const full = join(stateDir, name);
+    const lower = name.toLowerCase();
+
+    if (lower.endsWith(".lock") || lower.endsWith(".pid") || lower === "operation-in-progress.json") {
+      let pid = null;
+      let corrupt = false;
+      try {
+        const raw = readFileSync(full, "utf8").replace(/^\uFEFF/, "").trim();
+        if (!raw) {
+          corrupt = true;
+        } else if (/^\d+$/.test(raw)) {
+          pid = Number(raw);
+        } else {
+          const parsed = JSON.parse(raw);
+          const candidate = parsed?.pid ?? parsed?.processId ?? parsed?.PID;
+          if (Number.isInteger(Number(candidate)) && Number(candidate) > 0) {
+            pid = Number(candidate);
+          } else {
+            corrupt = true;
+          }
+        }
+      } catch {
+        corrupt = true;
+      }
+
+      if (corrupt) {
+        stale.push({ path: full, name, kind: "corrupt-lock", pid: null, reason: "corrupt/unparseable lock or PID file" });
+      } else if (pid !== null && !isPidAlive(pid)) {
+        stale.push({ path: full, name, kind: "stale-pid", pid, reason: `dead PID ${pid}` });
+      }
+      continue;
+    }
+
+    if (lower.endsWith(".tmp")) {
+      let ageMs = 0;
+      try {
+        ageMs = now - statSync(full).mtimeMs;
+      } catch {
+        ageMs = 0;
+      }
+      const pidMatch = name.match(/\.(\d+)\.[0-9a-f]+\.tmp$/i);
+      const tmpPid = pidMatch ? Number(pidMatch[1]) : null;
+      if ((tmpPid !== null && !isPidAlive(tmpPid)) || ageMs > 5000) {
+        stale.push({
+          path: full,
+          name,
+          kind: "orphaned-tmp",
+          pid: tmpPid,
+          reason: tmpPid !== null ? `orphaned temp file from dead PID ${tmpPid}` : "orphaned .tmp file",
+        });
+      }
+    }
+  }
+  return stale;
+}
+
+function inspectAndMaybeFixConfig(stateDir, fixMode) {
+  const configPath = join(stateDir, "oflo-config.json");
+  const bakPath = `${configPath}.bak`;
+
+  if (!existsSync(configPath)) {
+    if (existsSync(bakPath)) {
+      try {
+        const bakCfg = parseJsonObjectFile(bakPath);
+        if (fixMode) {
+          writeFileAtomic(configPath, JSON.stringify(bakCfg, null, 2) + "\n", { skipBak: true });
+          return {
+            ok: true,
+            exists: true,
+            configPath,
+            config: bakCfg,
+            fixed: true,
+            fixAction: `Restored missing oflo-config.json from ${bakPath}`,
+            detail: `${configPath} restored from valid .bak backup`,
+            hint: null,
+          };
+        }
+        return {
+          ok: false,
+          exists: false,
+          configPath,
+          config: bakCfg,
+          fixed: false,
+          detail: `${configPath} missing while valid .bak exists`,
+          hint: 'Run "offload doctor --fix" to restore oflo-config.json from backup.',
+        };
+      } catch {
+        // Ignore corrupt .bak when primary is absent; defaults apply.
+      }
+    }
+    const def = buildDefaultOfloConfig();
+    return {
+      ok: true,
+      exists: false,
+      configPath,
+      config: def,
+      fixed: false,
+      detail: `${configPath} not yet created (defaults: Standalone / ${def.routing.mode})`,
+      hint: null,
+    };
+  }
+
+  try {
+    const parsed = parseJsonObjectFile(configPath);
+    const routing = normalizeRoutingConfig(parsed.routing);
+    return {
+      ok: true,
+      exists: true,
+      configPath,
+      config: parsed,
+      fixed: false,
+      detail: `${configPath} (role=${parsed.role || "Standalone"}, route=${routing.mode}, v${parsed.configVersion ?? 1})`,
+      hint: null,
+    };
+  } catch (err) {
+    if (!fixMode) {
+      return {
+        ok: false,
+        exists: true,
+        configPath,
+        config: buildDefaultOfloConfig(),
+        fixed: false,
+        corrupt: true,
+        detail: `Corrupt JSON in ${configPath}: ${err.message}`,
+        hint: 'Run "offload doctor --fix" to recover from .bak or quarantine corrupt config and regenerate defaults.',
+      };
+    }
+
+    const quarantined = quarantineCorruptJsonFile(configPath, 3);
+    if (existsSync(bakPath)) {
+      try {
+        const recovered = parseJsonObjectFile(bakPath);
+        writeFileAtomic(configPath, JSON.stringify(recovered, null, 2) + "\n", { skipBak: true });
+        return {
+          ok: true,
+          exists: true,
+          configPath,
+          config: recovered,
+          fixed: true,
+          fixAction: `Recovered corrupt oflo-config.json from .bak (quarantined -> ${quarantined ? basename(quarantined) : "removed"})`,
+          detail: `${configPath} recovered from .bak backup`,
+          hint: null,
+        };
+      } catch {
+        // .bak also corrupt; fall through to clean default regeneration.
+      }
+    }
+    const fresh = buildDefaultOfloConfig();
+    writeFileAtomic(configPath, JSON.stringify(fresh, null, 2) + "\n", { skipBak: true });
+    return {
+      ok: true,
+      exists: true,
+      configPath,
+      config: fresh,
+      fixed: true,
+      fixAction: `Quarantined corrupt oflo-config.json (${quarantined ? basename(quarantined) : "removed"}) and regenerated clean default config`,
+      detail: `${configPath} regenerated with clean defaults (v1)`,
+      hint: null,
+    };
+  }
+}
+
+async function cmdDoctor(args) {
+  let jsonOut = false;
+  let fixMode = false;
+  for (const arg of args) {
+    if (arg === "--help" || arg === "-h") {
+      printHelp();
+      return 0;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (arg === "--fix") {
+      fixMode = true;
+    } else {
+      throw new CliUsageError(`Unknown option "${arg}" for "offload doctor". Expected --fix or --json.`);
+    }
+  }
+
   const mcpExe = findOfloMcpBinary();
-  if (mcpExe && !jsonOut) {
+  if (mcpExe && !jsonOut && !fixMode) {
     const res = spawnSync(mcpExe, ["doctor", ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
@@ -2494,8 +2740,46 @@ async function cmdDoctor(args) {
   }
 
   const stateDir = getStateDir();
-  const loaded = loadOfloConfig(stateDir);
-  const routing = normalizeRoutingConfig(loaded.config.routing);
+  const fixes = [];
+  const cfgCheck = inspectAndMaybeFixConfig(stateDir, fixMode);
+  if (cfgCheck.fixed && cfgCheck.fixAction) {
+    fixes.push(cfgCheck.fixAction);
+  }
+
+  // Inspect stale lock / PID / orphaned .tmp files in stateDir
+  const staleFiles = inspectStaleStateFiles(stateDir);
+  let remainingStale = staleFiles;
+  if (fixMode && staleFiles.length > 0) {
+    remainingStale = [];
+    for (const item of staleFiles) {
+      try {
+        unlinkSync(item.path);
+        fixes.push(`Removed ${item.kind} ${item.name} (${item.reason})`);
+      } catch (err) {
+        remainingStale.push({ ...item, error: err.message });
+      }
+    }
+  }
+
+  // Opportunistically clean stale *.old rename-aside binaries when --fix is enabled
+  if (fixMode && !hasStateDirOverride()) {
+    const binDir = getLocalAideBinDir();
+    if (existsSync(binDir)) {
+      try {
+        for (const name of readdirSync(binDir)) {
+          if (name.endsWith(".old")) {
+            try {
+              unlinkSync(join(binDir, name));
+              fixes.push(`Removed stale rename-aside binary ${name}`);
+            } catch {
+              // Still locked by running process; skip safely.
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
   const guiExe = findOfloGuiBinary();
   const routerProbe = await probeHttpReachable("http://127.0.0.1:11434/router/health");
   const monitorProbe = await probeHttpReachable("http://127.0.0.1:11435/health");
@@ -2505,60 +2789,101 @@ async function cmdDoctor(args) {
     {
       name: "node-version",
       ok: nodeMajor >= 18,
+      severity: nodeMajor >= 18 ? "ok" : "error",
       detail: `Node.js v${process.versions.node} (requires >=18)`,
+      hint: nodeMajor >= 18 ? null : "Upgrade Node.js to LTS >= 18 (winget install OpenJS.NodeJS.LTS).",
     },
     {
       name: "platform",
       ok: process.platform === "win32",
+      severity: process.platform === "win32" ? "ok" : "warn",
       detail: process.platform,
+      hint: process.platform === "win32" ? null : "Native desktop installer targets Windows (win32).",
     },
     {
       name: "oflo-config",
-      ok: true,
-      detail: loaded.exists
-        ? `${loaded.configPath} (role=${loaded.config.role || "Standalone"}, route=${routing.mode}, v${loaded.config.configVersion ?? 1})`
-        : `${loaded.configPath} not yet created (defaults: Standalone / ${routing.mode})`,
+      ok: cfgCheck.ok,
+      severity: cfgCheck.ok ? "ok" : "error",
+      fixed: Boolean(cfgCheck.fixed),
+      detail: cfgCheck.detail,
+      hint: cfgCheck.hint,
+    },
+    {
+      name: "stale-locks",
+      ok: remainingStale.length === 0,
+      severity: remainingStale.length === 0 ? "ok" : "warn",
+      fixed: fixMode && staleFiles.length > 0 && remainingStale.length === 0,
+      detail:
+        remainingStale.length === 0
+          ? staleFiles.length > 0
+            ? `cleaned ${staleFiles.length} stale lock/PID/temp file(s)`
+            : "no stale lock, PID, or temp files in state directory"
+          : `${remainingStale.length} stale file(s): ${remainingStale.map((s) => `${s.name} (${s.reason})`).join(", ")}`,
+      hint:
+        remainingStale.length === 0
+          ? null
+          : 'Run "offload doctor --fix" to remove stale lock/PID/temp files automatically.',
     },
     {
       name: "oflo-gui-binary",
       ok: Boolean(guiExe),
+      severity: guiExe ? "ok" : "warn",
       detail: guiExe || "Oflo.exe not found (run `offload install`)",
+      hint: guiExe ? null : 'Run "offload install" to download and install Oflo.exe.',
     },
     {
       name: "oflo-mcp-binary",
       ok: Boolean(mcpExe),
+      severity: mcpExe ? "ok" : "warn",
       detail: mcpExe || "oflo-mcp.exe not found (run `offload install`)",
+      hint: mcpExe ? null : 'Run "offload install" to install oflo-mcp.exe.',
     },
     {
       name: "router-11434",
       ok: routerProbe.reachable,
+      severity: routerProbe.reachable ? "ok" : "warn",
       detail: routerProbe.reachable ? `HTTP ${routerProbe.status}` : "not listening on 127.0.0.1:11434",
+      hint: routerProbe.reachable ? null : "Start Oflo.exe or jstack-router.exe to bring up local router :11434.",
     },
     {
       name: "monitor-11435",
       ok: monitorProbe.reachable,
+      severity: monitorProbe.reachable ? "ok" : "warn",
       detail: monitorProbe.reachable ? `HTTP ${monitorProbe.status}` : "not listening on 127.0.0.1:11435",
+      hint: monitorProbe.reachable ? null : "Launch Oflo.exe to start the local monitor & control plane on :11435.",
     },
   ];
 
+  const hasFatalError = checks.some((c) => !c.ok && c.severity === "error");
   const report = {
-    ok: nodeMajor >= 18,
+    ok: !hasFatalError,
+    fixMode,
     version: VERSION,
     stateDir,
+    fixes,
     checks,
   };
 
   if (jsonOut) {
     console.log(JSON.stringify(report, null, 2));
-    return 0;
+    return hasFatalError ? 1 : 0;
   }
 
-  console.log(`Offload Doctor (v${VERSION})`);
+  console.log(`Offload Doctor (v${VERSION}${fixMode ? " --fix" : ""})`);
   for (const c of checks) {
-    const tag = c.ok ? "[ OK ]" : "[WARN]";
+    const tag = c.ok ? (c.fixed ? "[FIX ]" : "[ OK ]") : c.severity === "error" ? "[FAIL]" : "[WARN]";
     console.log(`  ${tag} ${c.name.padEnd(16)} ${c.detail}`);
+    if (!c.ok && c.hint) {
+      console.log(`         Hint: ${c.hint}`);
+    }
   }
-  return 0;
+  if (fixes.length > 0) {
+    console.log("  Applied self-healing fixes:");
+    for (const f of fixes) {
+      console.log(`    - ${f}`);
+    }
+  }
+  return hasFatalError ? 1 : 0;
 }
 
 function printHelp() {
@@ -2573,7 +2898,7 @@ Usage:
   offload connect <harness|all>         Connect AI harness(es) via oflo-mcp.exe
   offload disconnect <harness|all>      Disconnect AI harness(es) via oflo-mcp.exe
   offload status [--json]               Inspect Oflo config, LAN routes & live ports
-  offload doctor [--json]               Run environment, binary & endpoint diagnostics
+  offload doctor [--fix] [--json]       Run diagnostics (and --fix corrupt config / stale locks)
   offload --version | --help            Print version or this help
 
 Install / Update Options:
@@ -2689,12 +3014,32 @@ export {
   resolveInstallDirFromShortcutTarget,
 };
 
+function getRemediationHint(err) {
+  const msg = String(err?.message || err || "");
+  const code = String(err?.code || "");
+  if (err instanceof CliUsageError) return 'Run "offload --help" for valid commands and options.';
+  if (/Unexpected token|JSON|Invalid JSON/i.test(msg)) {
+    return 'Run "offload doctor --fix" to recover or regenerate a clean oflo-config.json.';
+  }
+  if (code === "EBUSY" || code === "EPERM" || code === "EACCES" || /access is denied|in use/i.test(msg)) {
+    return 'Close any locked Oflo/IDE processes or run "offload doctor --fix" and retry.';
+  }
+  if (code === "ENOENT" || /not found/i.test(msg)) {
+    return 'Run "offload install" to restore missing Offload binaries.';
+  }
+  return null;
+}
+
 if (isDirectRun) {
   try {
     const exitCode = await main(process.argv.slice(2));
     process.exitCode = exitCode;
   } catch (err) {
     console.error(`Error: ${err?.message || String(err)}`);
+    const hint = getRemediationHint(err);
+    if (hint) {
+      console.error(`Hint: ${hint}`);
+    }
     process.exitCode = typeof err?.exitCode === "number" ? err.exitCode : 1;
   }
 }

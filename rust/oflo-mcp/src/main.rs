@@ -23,7 +23,7 @@ fn print_usage() {
     eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
     eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
     eprintln!("  oflo-mcp strata <plan|bench|status> [--model <path|preset>] [--topology <server-solo|cluster-server24+host16|host-solo>] [--nvme <gen5|gen4|sata>] [--json]");
-    eprintln!("  oflo-mcp stop-engine                            Gracefully stop llama-server + jstack-router");
+    eprintln!("  oflo-mcp stop-engine                            Gracefully stop oflo-engine/llama-server + jstack-router");
     eprintln!("  oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>]");
     eprintln!("  oflo-mcp graphify-roi [--dir <repo>] [--query <q>] [--file <rel>]");
     eprintln!("  oflo-mcp bench [--repo <dir>] [--telemetry <path>]");

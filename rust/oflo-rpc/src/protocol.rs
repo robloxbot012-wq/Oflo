@@ -1285,6 +1285,42 @@ pub enum RpcErrorCode {
     RollbackFailed = 6,
 }
 
+impl RpcErrorCode {
+    /// Returns the structured `OFLO_ERR_*` diagnostic code for this RPC error.
+    #[inline]
+    pub const fn diagnostic_code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest | Self::ShapeMismatch => "OFLO_ERR_BAD_REQUEST",
+            Self::StaleClusterEpoch => "OFLO_ERR_RPC_STALE_EPOCH",
+            Self::StageNotLoaded => "OFLO_ERR_ENGINE_UNAVAILABLE",
+            Self::ExecutionFailed | Self::RollbackFailed => "OFLO_ERR_INTERNAL",
+        }
+    }
+
+    /// Returns an actionable remediation hint for operators and UI diagnostics.
+    #[inline]
+    pub const fn remediation_hint(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "Verify the OFRP v2 frame payload schema and retry.",
+            Self::StaleClusterEpoch => {
+                "Advance the client cluster_epoch to the latest lease epoch and reconnect."
+            }
+            Self::StageNotLoaded => {
+                "Send OpKind::LoadPlan for the target stage_id before dispatching ForwardStage hops."
+            }
+            Self::ShapeMismatch => {
+                "Ensure input activation elements match batch_tokens * hidden_dim and wire_dtype."
+            }
+            Self::ExecutionFailed => {
+                "Inspect worker-rpc.log for GPU/CUDA/CPU execution errors and verify free VRAM."
+            }
+            Self::RollbackFailed => {
+                "Reset the sequence KV/SSM state or start a fresh sequence ID on the worker."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorPayload {
     pub code: RpcErrorCode,
@@ -1303,7 +1339,73 @@ pub enum ProtocolError {
     InvalidPayload(String),
     StaleEpoch { got: u64, expected_min: u64 },
     RemoteError(ErrorPayload),
+    Timeout { op: &'static str, timeout_ms: u64 },
     Io(io::Error),
+}
+
+impl ProtocolError {
+    /// Returns the structured `OFLO_ERR_*` diagnostic code for this protocol/transport error.
+    #[inline]
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::BadMagic(_)
+            | Self::UnsupportedVersion(_)
+            | Self::UnknownOpKind(_)
+            | Self::UnknownWireDtype(_)
+            | Self::PayloadTooLarge { .. }
+            | Self::InvalidPayload(_) => "OFLO_ERR_BAD_REQUEST",
+            Self::StaleEpoch { .. } => "OFLO_ERR_RPC_STALE_EPOCH",
+            Self::RemoteError(err) => err.code.diagnostic_code(),
+            Self::Timeout { .. } => "OFLO_ERR_RPC_TIMEOUT",
+            Self::Io(e) if e.kind() == io::ErrorKind::TimedOut => "OFLO_ERR_RPC_TIMEOUT",
+            Self::Io(_) => "OFLO_ERR_RPC_DISCONNECTED",
+        }
+    }
+
+    /// Returns an actionable remediation hint for this error.
+    #[inline]
+    pub fn remediation_hint(&self) -> &'static str {
+        match self {
+            Self::BadMagic(_)
+            | Self::UnsupportedVersion(_)
+            | Self::UnknownOpKind(_)
+            | Self::UnknownWireDtype(_)
+            | Self::PayloadTooLarge { .. }
+            | Self::InvalidPayload(_) => {
+                "Verify both Coordinator and Worker run matching OFRP v2 binaries and reconnect cleanly."
+            }
+            Self::StaleEpoch { .. } => {
+                "Reconnect with the server's active cluster_epoch to fence stale in-flight frames."
+            }
+            Self::RemoteError(err) => err.code.remediation_hint(),
+            Self::Timeout { .. } => {
+                "Remote oflo-rpc worker timed out; check LAN cable/link health and reconnect with a bumped epoch."
+            }
+            Self::Io(_) => {
+                "TCP connection to oflo-rpc worker was reset or closed; reconnect with a bumped cluster_epoch."
+            }
+        }
+    }
+
+    /// Returns `true` when the error represents a transient socket reset/EOF/timeout that can be
+    /// healed by dropping the broken stream and performing an epoch-fenced reconnect.
+    #[inline]
+    pub fn is_reconnectable(&self) -> bool {
+        match self {
+            Self::Timeout { .. } => true,
+            Self::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::ConnectionRefused
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for ProtocolError {
@@ -1326,6 +1428,12 @@ impl fmt::Display for ProtocolError {
                     f,
                     "remote OFRP error {:?} (epoch {}): {}",
                     err.code, err.server_epoch, err.message
+                )
+            }
+            Self::Timeout { op, timeout_ms } => {
+                write!(
+                    f,
+                    "[OFLO_ERR_RPC_TIMEOUT] OFRP {op} timed out after {timeout_ms}ms"
                 )
             }
             Self::Io(e) => write!(f, "OFRP I/O error: {e}"),

@@ -102,10 +102,18 @@ impl WddmVramBudget {
             });
         }
         match kind {
-            VramAllocationKind::StaticWeights => self.static_weights_bytes += bytes,
-            VramAllocationKind::KvAndSsmState => self.kv_and_ssm_state_bytes += bytes,
-            VramAllocationKind::GraphWorkspace => self.graph_workspace_bytes += bytes,
-            VramAllocationKind::MoeExpertCache => self.moe_cache_pool_bytes += bytes,
+            VramAllocationKind::StaticWeights => {
+                self.static_weights_bytes = self.static_weights_bytes.saturating_add(bytes);
+            }
+            VramAllocationKind::KvAndSsmState => {
+                self.kv_and_ssm_state_bytes = self.kv_and_ssm_state_bytes.saturating_add(bytes);
+            }
+            VramAllocationKind::GraphWorkspace => {
+                self.graph_workspace_bytes = self.graph_workspace_bytes.saturating_add(bytes);
+            }
+            VramAllocationKind::MoeExpertCache => {
+                self.moe_cache_pool_bytes = self.moe_cache_pool_bytes.saturating_add(bytes);
+            }
         }
         Ok(())
     }

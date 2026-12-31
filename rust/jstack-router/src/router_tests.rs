@@ -45,6 +45,10 @@ fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<Ap
         local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
         prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
         confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
+        engine_watchdog: Arc::new(oflo_core::CrashWatchdog::new(
+            "jstack-router/engine",
+            oflo_core::CrashWatchdogConfig::default(),
+        )),
     })
 }
 
@@ -457,6 +461,10 @@ fn test_state_with_cluster(
         local_pressure: Arc::new(pressure_steering::AtomicEnginePressure::default()),
         prewarm_guard: Arc::new(prefix_prewarmer::ForegroundActivityGuard::new()),
         confidence_probe_cfg: oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
+        engine_watchdog: Arc::new(oflo_core::CrashWatchdog::new(
+            "jstack-router/engine",
+            oflo_core::CrashWatchdogConfig::default(),
+        )),
     })
 }
 
@@ -2661,6 +2669,54 @@ async fn internal_cluster_backends_and_pool_stats_reject_non_loopback_with_403()
         .insert(ConnectInfo("[::ffff:192.168.137.2]:50004".parse::<SocketAddr>().unwrap()));
     let mapped_403 = handle_internal_cluster_pool_stats(State(Arc::clone(&state)), mapped_lan_get).await;
     assert_eq!(mapped_403.status(), StatusCode::FORBIDDEN);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn router_unavailable_errors_include_structured_oflo_err_code_hint_and_watchdog() {
+    let tmp = std::env::temp_dir().join(format!(
+        "jstack-router-diag-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&tmp);
+    // Use an unbound ephemeral port so upstream engine is guaranteed offline.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let state = test_state(EngineConfig::default(), dead_port, tmp.clone());
+
+    let health_resp = handle_router_health(State(Arc::clone(&state))).await;
+    assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let health_bytes = axum::body::to_bytes(health_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health_json["ok"], false);
+    assert_eq!(health_json["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
+    assert!(health_json["hint"].as_str().unwrap_or("").len() > 10);
+    assert_eq!(health_json["watchdog"]["service"], "jstack-router/engine");
+    assert_eq!(health_json["watchdog"]["circuitOpen"], false);
+
+    let openai_503 = engine_unavailable_openai_with_code("engine_restarting", "connection refused");
+    assert_eq!(openai_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let openai_bytes = axum::body::to_bytes(openai_503.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let openai_json: Value = serde_json::from_slice(&openai_bytes).unwrap();
+    assert_eq!(openai_json["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
+    assert_eq!(openai_json["error"]["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
+    assert!(openai_json["hint"].as_str().unwrap_or("").len() > 10);
+
+    let ollama_503 = engine_unavailable_ollama_with_code("engine_restarting", "connection refused");
+    assert_eq!(ollama_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let ollama_bytes = axum::body::to_bytes(ollama_503.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ollama_json: Value = serde_json::from_slice(&ollama_bytes).unwrap();
+    assert_eq!(ollama_json["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
+    assert!(ollama_json["hint"].as_str().unwrap_or("").len() > 10);
 
     let _ = fs::remove_dir_all(&tmp);
 }

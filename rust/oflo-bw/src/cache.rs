@@ -284,6 +284,66 @@ pub struct EvictionReport {
     pub stale_temps_removed: usize,
 }
 
+/// Self-healing outcome reported by [`OfloBwCache::open_or_rebuild_with_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheRecoveryKind {
+    /// Existing `.oflo-bw` artifact passed header, directory CRC32C, and extent validation.
+    WarmHit,
+    /// No cache artifact existed yet; built atomically from scratch.
+    CacheMiss,
+    /// Existing `.oflo-bw` artifact was corrupt/truncated/mismatched; quarantined and rebuilt atomically.
+    CorruptRebuilt,
+}
+
+/// Detailed self-healing report for `.oflo-bw` cache open/recovery operations.
+#[derive(Debug, Clone)]
+pub struct CacheRecoveryReport {
+    pub path: PathBuf,
+    pub kind: CacheRecoveryKind,
+    pub quarantined_path: Option<PathBuf>,
+    pub reason: Option<String>,
+}
+
+/// Quarantines a corrupt or half-written `.oflo-bw` artifact by atomically renaming it to
+/// `<name>.corrupt.<unix_secs>.<pid>` (falling back to deletion if rename fails) and pruning
+/// any stale `<name>.tmp.*` siblings so startup is never bricked.
+pub fn quarantine_corrupt_cache(path: &Path) -> Option<PathBuf> {
+    let mut quarantined = None;
+    if path.exists() {
+        let ts = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut qname = path
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "cache.oflo-bw".into());
+        qname.push(format!(".corrupt.{ts}.{pid}.{seq}"));
+        let qpath = path.with_file_name(qname);
+        if fs::rename(path, &qpath).is_ok() {
+            quarantined = Some(qpath);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    // Best-effort cleanup of half-written `.tmp.*` siblings for this cache artifact.
+    if let (Some(parent), Some(base)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) {
+        let tmp_prefix = format!("{base}.tmp.");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for de in entries.flatten() {
+                let fname = de.file_name();
+                if fname.to_string_lossy().starts_with(&tmp_prefix) {
+                    let _ = fs::remove_file(de.path());
+                }
+            }
+        }
+    }
+    quarantined
+}
+
 /// Fast warm-restart validation report for an existing `.oflo-bw` artifact.
 #[derive(Debug, Clone)]
 pub struct CacheValidationReport {
@@ -522,6 +582,7 @@ impl OfloBwFile {
         }
 
         let directory = OfloBwDirectory::decode_tables(header, &dir_bytes)?;
+        validate_directory_extents(&directory, file_len)?;
 
         let mut tensor_index =
             FxHashMap::with_capacity_and_hasher(directory.tensors.len(), Default::default());
@@ -708,6 +769,66 @@ fn validate_header_bounds(header: &OfloBwHeader, file_len: u64) -> Result<(), Bw
     Ok(())
 }
 
+/// Validates that every tensor and expert slab entry in `dir` has aligned, non-overflowing
+/// payload bounds strictly inside `[OFLO_BW_HEADER_SECTOR_BYTES .. file_len]` (when payloads
+/// are present before `directory_offset`), catching truncated or corrupt `.oflo-bw` files on open.
+fn validate_directory_extents(dir: &OfloBwDirectory, file_len: u64) -> Result<(), BwError> {
+    let dir_off = dir.header.directory_offset;
+    let has_payload_section = dir_off > OFLO_BW_HEADER_SECTOR_BYTES;
+    for t in &dir.tensors {
+        if t.file_offset_4k < OFLO_BW_HEADER_SECTOR_BYTES
+            || !t.file_offset_4k.is_multiple_of(SECTOR_SIZE_4K)
+            || !t.aligned_4k_len.is_multiple_of(SECTOR_SIZE_4K)
+            || t.byte_len > t.aligned_4k_len
+        {
+            return Err(BwError::CorruptDirectory(format!(
+                "tensor '{}' invalid 4K extent (off={}, byte_len={}, aligned={})",
+                t.name, t.file_offset_4k, t.byte_len, t.aligned_4k_len
+            )));
+        }
+        let end = t
+            .file_offset_4k
+            .checked_add(t.aligned_4k_len)
+            .ok_or_else(|| {
+                BwError::CorruptDirectory(format!("tensor '{}' offset+len overflow", t.name))
+            })?;
+        if has_payload_section && (end > file_len || end > dir_off) {
+            return Err(BwError::CorruptDirectory(format!(
+                "truncated tensor '{}' extent: end {end} > limit {} (file_len={file_len})",
+                t.name,
+                dir_off.min(file_len)
+            )));
+        }
+    }
+    for e in &dir.experts {
+        e.validate_layout()?;
+        if e.file_offset_4k < OFLO_BW_HEADER_SECTOR_BYTES {
+            return Err(BwError::CorruptDirectory(format!(
+                "expert L{} E{} offset {} inside header sector",
+                e.layer_idx, e.expert_idx, e.file_offset_4k
+            )));
+        }
+        let end = e
+            .file_offset_4k
+            .checked_add(e.slab.aligned_4k_bytes as u64)
+            .ok_or_else(|| {
+                BwError::CorruptDirectory(format!(
+                    "expert L{} E{} offset+len overflow",
+                    e.layer_idx, e.expert_idx
+                ))
+            })?;
+        if has_payload_section && (end > file_len || end > dir_off) {
+            return Err(BwError::CorruptDirectory(format!(
+                "truncated expert L{} E{} extent: end {end} > limit {} (file_len={file_len})",
+                e.layer_idx,
+                e.expert_idx,
+                dir_off.min(file_len)
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Synthetic Inputs & Persistent-Pool Streaming `.oflo-bw` Builder
 // ============================================================================
@@ -807,7 +928,7 @@ impl ChunkBufferPool {
     }
 
     fn take(&self, needed: usize) -> Vec<u8> {
-        let mut guard = self.free.lock().unwrap();
+        let mut guard = self.free.lock().unwrap_or_else(|e| e.into_inner());
         // Prefer an existing pre-faulted buffer already >= needed to avoid realloc/page-faults
         if let Some(pos) = guard.iter().position(|b| b.len() >= needed) {
             return guard.swap_remove(pos);
@@ -822,7 +943,7 @@ impl ChunkBufferPool {
     }
 
     fn put(&self, buf: Vec<u8>) {
-        let mut guard = self.free.lock().unwrap();
+        let mut guard = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < self.max_cached {
             guard.push(buf);
         }
@@ -972,6 +1093,7 @@ impl OfloBwCache {
         let mut sampled_payloads_verified = 0usize;
         if spot_check_count > 0 {
             let dir = OfloBwDirectory::decode_tables(header.clone(), &dir_bytes)?;
+            validate_directory_extents(&dir, file_len)?;
             let t_len = dir.tensors.len();
             let e_len = dir.experts.len();
             let total_items = t_len + e_len;
@@ -1042,6 +1164,9 @@ impl OfloBwCache {
 
     /// Opens an existing valid `.oflo-bw` matching `(gguf_sha256, target_track)`, or atomically
     /// builds one from the multi-shard `GgufModel` (keeping PLE/Engram verbatim).
+    ///
+    /// Self-healing: if an existing `.oflo-bw` artifact is corrupt, truncated, or mismatched,
+    /// it is quarantined to `*.corrupt.<ts>.<pid>` and atomically rebuilt without bricking startup.
     pub fn open_or_build(
         model: &GgufModel,
         cfg: &OfloBwCacheConfig,
@@ -1049,9 +1174,19 @@ impl OfloBwCache {
         let gguf_sha = model.gguf_sha256;
         let target = Self::cache_path(cfg, &gguf_sha);
         if target.exists() {
-            if let Ok(opened) = Self::try_open_warm_hit(&target, &gguf_sha, cfg.target_track) {
-                LruDiskCacheGuard::touch_lru(&target);
-                return Ok(opened);
+            match Self::try_open_warm_hit(&target, &gguf_sha, cfg.target_track) {
+                Ok(opened) => {
+                    LruDiskCacheGuard::touch_lru(&target);
+                    return Ok(opened);
+                }
+                Err(err) => {
+                    let quarantined = quarantine_corrupt_cache(&target);
+                    eprintln!(
+                        "[oflo-bw] self-heal: detected corrupt/invalid cache {} ({err}); quarantined={:?}, rebuilding atomically",
+                        target.display(),
+                        quarantined.as_ref().map(|p| p.display().to_string())
+                    );
+                }
             }
         }
         let built = Self::build_from_gguf(model, cfg, &target)?;
@@ -1219,9 +1354,13 @@ impl OfloBwCache {
             else {
                 continue;
             };
-            let g_info = model.tensor(&gate_name).unwrap();
-            let u_info = model.tensor(&up_name).unwrap();
-            let d_info = model.tensor(&down_name).unwrap();
+            let (Some(g_info), Some(u_info), Some(d_info)) = (
+                model.tensor(&gate_name),
+                model.tensor(&up_name),
+                model.tensor(&down_name),
+            ) else {
+                continue;
+            };
             if g_info.dims.len() < 3 || u_info.dims.len() < 3 || d_info.dims.len() < 3 {
                 continue;
             }
@@ -1494,7 +1633,7 @@ impl OfloBwCache {
     }
 
     /// Opens an existing cache file if valid and matching `gguf_sha256` & `target_track`,
-    /// otherwise invokes `rebuild_fn` to recreate it atomically.
+    /// otherwise quarantines any corrupt file and invokes `rebuild_fn` to recreate it atomically.
     pub fn open_or_rebuild_with<F>(
         cfg: &OfloBwCacheConfig,
         gguf_sha256: [u8; 32],
@@ -1503,15 +1642,61 @@ impl OfloBwCache {
     where
         F: FnOnce() -> Result<OfloBwFile, BwError>,
     {
+        let (file, report) = Self::open_or_rebuild_with_report(cfg, gguf_sha256, rebuild_fn)?;
+        Ok((file, report.kind != CacheRecoveryKind::WarmHit))
+    }
+
+    /// Same as [`Self::open_or_rebuild_with`], returning a structured [`CacheRecoveryReport`]
+    /// distinguishing warm hits, clean misses, and self-healed corruption rebuilds.
+    pub fn open_or_rebuild_with_report<F>(
+        cfg: &OfloBwCacheConfig,
+        gguf_sha256: [u8; 32],
+        rebuild_fn: F,
+    ) -> Result<(OfloBwFile, CacheRecoveryReport), BwError>
+    where
+        F: FnOnce() -> Result<OfloBwFile, BwError>,
+    {
         let path = Self::cache_path(cfg, &gguf_sha256);
-        if path.exists() {
-            if let Ok(file) = Self::try_open_warm_hit(&path, &gguf_sha256, cfg.target_track) {
-                LruDiskCacheGuard::touch_lru(&path);
-                return Ok((file, false));
+        let mut recovery_reason: Option<String> = None;
+        let mut quarantined_path: Option<PathBuf> = None;
+        let existed = path.exists();
+
+        if existed {
+            match Self::try_open_warm_hit(&path, &gguf_sha256, cfg.target_track) {
+                Ok(file) => {
+                    LruDiskCacheGuard::touch_lru(&path);
+                    return Ok((
+                        file,
+                        CacheRecoveryReport {
+                            path,
+                            kind: CacheRecoveryKind::WarmHit,
+                            quarantined_path: None,
+                            reason: None,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    recovery_reason = Some(err.to_string());
+                    quarantined_path = quarantine_corrupt_cache(&path);
+                }
             }
         }
+
         let rebuilt = rebuild_fn()?;
-        Ok((rebuilt, true))
+        let kind = if existed {
+            CacheRecoveryKind::CorruptRebuilt
+        } else {
+            CacheRecoveryKind::CacheMiss
+        };
+        Ok((
+            rebuilt,
+            CacheRecoveryReport {
+                path,
+                kind,
+                quarantined_path,
+                reason: recovery_reason,
+            },
+        ))
     }
 
     fn try_open_warm_hit(
@@ -1750,7 +1935,9 @@ fn run_single_job(
             can_tile128,
             zero_pad,
         } => {
-            let m = model.expect("GgufModel required for GgufTensorStrip");
+            let m = model.ok_or_else(|| {
+                BwError::InvalidShape("GgufModel required for GgufTensorStrip".into())
+            })?;
             let (buf, valid_len) = if *can_tile128 {
                 let row_stride = quant.raw_row_bytes(*cols as u64) as usize;
                 let chunk_rows = *row_end - *row_start;
@@ -1804,7 +1991,9 @@ fn run_single_job(
             gu_q,
             dn_q,
         } => {
-            let m = model.expect("GgufModel required for GgufExpert");
+            let m = model.ok_or_else(|| {
+                BwError::InvalidShape("GgufModel required for GgufExpert".into())
+            })?;
             scratch_a.resize(*gate_one, 0);
             scratch_b.resize(*gate_one, 0);
             scratch_c.resize(*down_one, 0);
@@ -2765,5 +2954,74 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn test_self_healing_quarantines_and_rebuilds_truncated_and_corrupt_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("cache");
+        let cfg = OfloBwCacheConfig::new(cache_dir.clone(), TargetSmTrack::Sm120GeForce)
+            .with_num_threads(2);
+        let sha = [0x5Au8; 32];
+        let tensor = SyntheticTensorInput {
+            name: "blk.0.attn_q.weight".into(),
+            quant: QuantFormat::Q8_0,
+            rows: 32,
+            cols: 128,
+            raw_gguf: vec![0x22u8; QuantFormat::Q8_0.raw_matrix_bytes(32, 128) as usize],
+        };
+
+        // 1. Clean miss builds atomically.
+        let (built, rep_miss) = OfloBwCache::open_or_rebuild_with_report(&cfg, sha, || {
+            OfloBwCache::build_synthetic(&cfg, sha, std::slice::from_ref(&tensor), &[], Vec::new())
+        })
+        .expect("initial build");
+        assert_eq!(rep_miss.kind, CacheRecoveryKind::CacheMiss);
+        assert!(rep_miss.quarantined_path.is_none());
+        let cache_path = built.path().to_path_buf();
+        drop(built);
+
+        // 2. Warm hit succeeds cleanly without quarantine.
+        let (_hit, rep_hit) = OfloBwCache::open_or_rebuild_with_report(&cfg, sha, || {
+            panic!("should not rebuild on warm hit")
+        })
+        .expect("warm hit");
+        assert_eq!(rep_hit.kind, CacheRecoveryKind::WarmHit);
+
+        // 3. Simulate half-written/truncated cache file + leftover .tmp.* sibling.
+        let mut stale_tmp = cache_path.file_name().unwrap().to_os_string();
+        stale_tmp.push(".tmp.99999.0");
+        let stale_tmp_path = cache_path.with_file_name(stale_tmp);
+        fs::write(&stale_tmp_path, b"partial-write").unwrap();
+        let orig_bytes = fs::read(&cache_path).unwrap();
+        fs::write(&cache_path, &orig_bytes[..orig_bytes.len() / 2]).unwrap();
+
+        let (healed, rep_trunc) = OfloBwCache::open_or_rebuild_with_report(&cfg, sha, || {
+            OfloBwCache::build_synthetic(&cfg, sha, std::slice::from_ref(&tensor), &[], Vec::new())
+        })
+        .expect("self-heal truncated cache");
+        assert_eq!(rep_trunc.kind, CacheRecoveryKind::CorruptRebuilt);
+        assert!(rep_trunc.quarantined_path.as_ref().is_some_and(|p| p.exists()));
+        assert!(!stale_tmp_path.exists(), "stale .tmp.* must be pruned on self-heal");
+        assert!(healed.read_tensor_bytes("blk.0.attn_q.weight", true).is_ok());
+        drop(healed);
+
+        // 4. Simulate directory CRC32C bit-rot on disk.
+        let mut rotted = fs::read(&cache_path).unwrap();
+        let last = rotted.len() - 1;
+        rotted[last] ^= 0xFF;
+        // Flip a byte inside the directory region as well
+        let hdr = OfloBwHeader::decode(&rotted[..OfloBwHeader::ENCODED_BYTES]).unwrap();
+        let dir_off = hdr.directory_offset as usize;
+        rotted[dir_off] ^= 0xAA;
+        fs::write(&cache_path, &rotted).unwrap();
+
+        let (healed2, rep_crc) = OfloBwCache::open_or_rebuild_with_report(&cfg, sha, || {
+            OfloBwCache::build_synthetic(&cfg, sha, std::slice::from_ref(&tensor), &[], Vec::new())
+        })
+        .expect("self-heal bit-rotted directory");
+        assert_eq!(rep_crc.kind, CacheRecoveryKind::CorruptRebuilt);
+        assert!(rep_crc.reason.as_deref().unwrap_or("").contains("CRC32C"));
+        assert!(healed2.read_tensor_bytes("blk.0.attn_q.weight", true).is_ok());
     }
 }

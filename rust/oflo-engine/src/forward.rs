@@ -45,7 +45,7 @@ use oflo_cuda::{
     mailbox::MailboxRequestInline,
     streams::{CudaStream, DoubleBufferedH2dPipeline, Qwen4MegaKernels},
     CapturedGraph, CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaEvent, CudaFunction,
-    CudaMailbox, CudaModule, CudaStreamHandle, KernelDispatcher, KernelLibrary,
+    CudaHealthState, CudaMailbox, CudaModule, CudaStreamHandle, KernelDispatcher, KernelLibrary,
     OfloActivationDtype, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype,
     OfloMoeExpertDesc, OfloQuantFormat, OfloRoPeMode, OfloWeightLayout, PinnedHostBuffer,
     StreamSet,
@@ -2791,7 +2791,9 @@ fn ensure_dev_buf(
                 .map_err(|e| format!("GPU scratch alloc ({need_bytes} B): {e}"))?,
         );
     }
-    Ok(slot.as_ref().unwrap().dev_ptr())
+    slot.as_ref()
+        .map(CudaDeviceBuffer::dev_ptr)
+        .ok_or_else(|| "GPU scratch buffer unexpectedly empty".to_string())
 }
 
 #[inline]
@@ -2810,7 +2812,9 @@ fn ensure_dev_buf_tracked(
         );
         *ws_gen = ws_gen.wrapping_add(1);
     }
-    Ok(slot.as_ref().unwrap().dev_ptr())
+    slot.as_ref()
+        .map(CudaDeviceBuffer::dev_ptr)
+        .ok_or_else(|| "GPU tracked scratch buffer unexpectedly empty".to_string())
 }
 
 /// Computes entropy-weighted per-layer MoE VRAM slot quotas fitting strictly within `cap_bytes`.
@@ -2973,11 +2977,23 @@ pub struct CudaGpuRuntime {
     decode_graphs: Mutex<HashMap<(usize, bool), DecodeT1GraphSet>>,
     /// Cached 3-graph CUDA Graph bundle for `blk.40` MTP drafting (`<= 0.55 ms/tok`!).
     mtp_graph: Mutex<Option<MtpBlk40GraphSet>>,
+    /// Automatic CUDA-to-CPU graceful fallback controller for device-lost / driver / OOM faults.
+    health: CudaHealthState,
 }
 
 impl CudaGpuRuntime {
     pub fn try_init(device_index: i32, hidden_dim: usize, usable_vram_cap: u64) -> Option<Self> {
-        let ctx = CudaContext::new(device_index).ok()?;
+        let ctx = match CudaContext::new(device_index) {
+            Ok(c) => c,
+            Err(e) => {
+                let cpu_track = oflo_cuda::detect_host_cpu_track();
+                eprintln!(
+                    "[oflo-engine] CUDA context init failed on device {device_index} ({e}); falling back gracefully to CPU ({})",
+                    cpu_track.as_str()
+                );
+                return None;
+            }
+        };
         let streams = StreamSet::new(Arc::clone(&ctx)).ok()?;
         let h_dim = hidden_dim.max(256);
         let mailbox = CudaMailbox::new(Arc::clone(&ctx), 8, h_dim).ok()?;
@@ -3103,6 +3119,7 @@ impl CudaGpuRuntime {
             resolved_plan: RwLock::new(None),
             decode_graphs: Mutex::new(HashMap::new()),
             mtp_graph: Mutex::new(None),
+            health: CudaHealthState::new(),
         })
     }
 
@@ -3116,11 +3133,43 @@ impl CudaGpuRuntime {
     }
 
     pub fn has_qwen4_mega_kernels(&self) -> bool {
-        self.dispatcher.is_some() && self.mega.is_some()
+        self.health.is_cuda_healthy() && self.dispatcher.is_some() && self.mega.is_some()
     }
 
     pub fn has_loaded_kernels(&self) -> bool {
-        self.dispatcher.is_some()
+        self.health.is_cuda_healthy() && self.dispatcher.is_some()
+    }
+
+    #[inline]
+    pub fn is_cuda_healthy(&self) -> bool {
+        self.health.is_cuda_healthy()
+    }
+
+    #[inline]
+    pub fn health(&self) -> &CudaHealthState {
+        &self.health
+    }
+
+    /// Inspects a formatted GPU error string and trips graceful CUDA-to-CPU fallback when it
+    /// indicates device-lost, driver-init failure, or unrecoverable CUDA OOM.
+    pub fn trip_cpu_fallback_on_error(&self, err: &str) {
+        let lower = err.to_ascii_lowercase();
+        let is_fatal = lower.contains("out_of_memory")
+            || lower.contains("out of memory")
+            || lower.contains("budget exceeded")
+            || lower.contains("context_is_destroyed")
+            || lower.contains("illegal_address")
+            || lower.contains("launch_failed")
+            || lower.contains("device_unavailable")
+            || lower.contains("ecc_uncorrectable")
+            || lower.contains("deinitialized")
+            || lower.contains("invalid_context")
+            || lower.contains("operating_system")
+            || lower.contains("no_device")
+            || lower.contains("not_initialized");
+        if is_fatal {
+            self.health.trip_cpu_fallback(err.to_string(), None);
+        }
     }
 
     pub fn remaining_vram_bytes(&self) -> u64 {
@@ -3926,8 +3975,16 @@ impl CudaGpuRuntime {
             );
         }
 
-        let x_ptr = sc.x_dev.as_ref().unwrap().dev_ptr();
-        let y_ptr = sc.y_dev.as_ref().unwrap().dev_ptr();
+        let x_ptr = sc
+            .x_dev
+            .as_ref()
+            .ok_or_else(|| "GPU x scratch buffer missing".to_string())?
+            .dev_ptr();
+        let y_ptr = sc
+            .y_dev
+            .as_ref()
+            .ok_or_else(|| "GPU y scratch buffer missing".to_string())?
+            .dev_ptr();
         let x_raw_bytes =
             unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x_bytes_len) };
         let stream = self.streams.compute.raw();
@@ -4043,8 +4100,16 @@ impl CudaGpuRuntime {
                     .map_err(|e| format!("GPU alloc c scratch: {e}"))?,
             );
         }
-        let a_ptr = sc.x_dev.as_ref().unwrap().dev_ptr();
-        let c_ptr = sc.y_dev.as_ref().unwrap().dev_ptr();
+        let a_ptr = sc
+            .x_dev
+            .as_ref()
+            .ok_or_else(|| "GPU a scratch buffer missing".to_string())?
+            .dev_ptr();
+        let c_ptr = sc
+            .y_dev
+            .as_ref()
+            .ok_or_else(|| "GPU c scratch buffer missing".to_string())?
+            .dev_ptr();
         let a_raw = unsafe { std::slice::from_raw_parts(a.as_ptr().cast::<u8>(), a_bytes_len) };
         let stream = self.streams.compute.raw();
         self.ctx
@@ -4296,7 +4361,11 @@ impl CudaGpuRuntime {
                 .map_err(|e| format!("GPU H2D ones: {e}"))?;
             sc.ones_dev = Some(buf);
         }
-        let ones_ptr = sc.ones_dev.as_ref().unwrap().dev_ptr();
+        let ones_ptr = sc
+            .ones_dev
+            .as_ref()
+            .ok_or_else(|| "GPU ones scratch buffer missing".to_string())?
+            .dev_ptr();
 
         let stream = self.streams.compute.raw();
         self.ctx
@@ -15501,8 +15570,18 @@ impl GgufCpuHybridBackend {
 
     fn matvec(&self, tensor_name: &str, x: &[f32], y: &mut [f32]) -> Result<(), String> {
         if let Some(ref cu) = self.cuda {
-            if cu.try_gpu_linear_resident(tensor_name, x, y, 1)? {
-                return Ok(());
+            if cu.is_cuda_healthy() {
+                match cu.try_gpu_linear_resident(tensor_name, x, y, 1) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        cu.trip_cpu_fallback_on_error(&e);
+                        eprintln!(
+                            "[oflo-engine] GPU resident matvec failed for '{tensor_name}' ({e}); falling back to CPU ({})",
+                            cu.health().fallback_track().as_str()
+                        );
+                    }
+                }
             }
         }
         let (bytes, rows, cols, quant, layout) = self.store.get_matrix_bytes(tensor_name)?;
@@ -15514,8 +15593,18 @@ impl GgufCpuHybridBackend {
             ));
         }
         if let Some(ref cu) = self.cuda {
-            if cu.try_gpu_gemv(tensor_name, &bytes, x, y, rows, cols, quant, layout)? {
-                return Ok(());
+            if cu.is_cuda_healthy() {
+                match cu.try_gpu_gemv(tensor_name, &bytes, x, y, rows, cols, quant, layout) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        cu.trip_cpu_fallback_on_error(&e);
+                        eprintln!(
+                            "[oflo-engine] GPU gemv failed for '{tensor_name}' ({e}); falling back to CPU ({})",
+                            cu.health().fallback_track().as_str()
+                        );
+                    }
+                }
             }
         }
         gemv_matrix(
@@ -15545,8 +15634,18 @@ impl GgufCpuHybridBackend {
             return self.matvec(tensor_name, x, y);
         }
         if let Some(ref cu) = self.cuda {
-            if cu.try_gpu_linear_resident(tensor_name, x, y, batch)? {
-                return Ok(());
+            if cu.is_cuda_healthy() {
+                match cu.try_gpu_linear_resident(tensor_name, x, y, batch) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        cu.trip_cpu_fallback_on_error(&e);
+                        eprintln!(
+                            "[oflo-engine] GPU resident batched matvec failed for '{tensor_name}' (batch={batch}, {e}); falling back to CPU ({})",
+                            cu.health().fallback_track().as_str()
+                        );
+                    }
+                }
             }
         }
         let (bytes, rows, cols, quant, layout) = self.store.get_matrix_bytes(tensor_name)?;
@@ -15558,8 +15657,18 @@ impl GgufCpuHybridBackend {
             ));
         }
         if let Some(ref cu) = self.cuda {
-            if cu.try_gpu_gemm_batch(tensor_name, &bytes, x, y, batch, rows, cols, quant, layout)? {
-                return Ok(());
+            if cu.is_cuda_healthy() {
+                match cu.try_gpu_gemm_batch(tensor_name, &bytes, x, y, batch, rows, cols, quant, layout) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        cu.trip_cpu_fallback_on_error(&e);
+                        eprintln!(
+                            "[oflo-engine] GPU gemm_batch failed for '{tensor_name}' (batch={batch}, {e}); falling back to CPU ({})",
+                            cu.health().fallback_track().as_str()
+                        );
+                    }
+                }
             }
         }
         for t in 0..batch {

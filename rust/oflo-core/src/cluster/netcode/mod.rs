@@ -466,7 +466,11 @@ impl NetcodeCoordinator {
 
             // 3. Execute 1-pass batched lossless Backbone verification
             telemetry.phase = SessionPhase::Verifying;
-            let anchor_token = *committed_tokens.last().unwrap();
+            let Some(&anchor_token) = committed_tokens.last() else {
+                return Err(NetcodeError::InvariantViolation(
+                    "committed_tokens unexpectedly empty before verification".into(),
+                ));
+            };
             let verify_req = SpecVerifyRequest {
                 session_id: session_id.to_string(),
                 kv_pos: backbone_kv_len,

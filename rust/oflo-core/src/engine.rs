@@ -1517,7 +1517,7 @@ fn find_listening_llama_server_pids_on_port(port: u16) -> Vec<u32> {
         hide_window(&mut tl);
         if let Ok(tl_out) = tl.output() {
             let line = String::from_utf8_lossy(&tl_out.stdout).to_ascii_lowercase();
-            if line.contains("llama-server") {
+            if line.contains("oflo-engine") || line.contains("llama-server") {
                 llama_pids.push(pid);
             }
         }
@@ -1579,15 +1579,23 @@ pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> Eng
     let mut warnings = Vec::new();
     let mut seen_pids = Vec::new();
     let pid_path = state_dir.join("llama-server.pid");
-    if let Ok(raw) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid > 0 {
-                seen_pids.push(pid);
-                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
-            }
+    let cleanup = resilience::cleanup_stale_pid_file(&pid_path);
+    if let Some(pid) = cleanup.live_pid {
+        // Verify the live PID still belongs to an Oflo/llama engine before terminating so a
+        // recycled OS PID belonging to an unrelated application is never killed.
+        let image_matches = resilience::query_process_image_name(pid)
+            .map(|img| {
+                let low = img.to_ascii_lowercase();
+                low.contains("oflo-engine") || low.contains("llama-server")
+            })
+            .unwrap_or(true);
+        if image_matches {
+            seen_pids.push(pid);
+            kill_single_llama_pid(pid, &mut stopped, &mut warnings);
         }
         let _ = fs::remove_file(&pid_path);
     }
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
 
     #[cfg(windows)]
     {
@@ -2005,6 +2013,30 @@ pub fn spawn_llama_server_configured(
     model_path: &str,
 ) -> Result<u32, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let engine_label = if is_oflo_engine_exe(engine_exe) {
+        "oflo-engine"
+    } else {
+        "llama-server"
+    };
+    // Self-healing pre-flight: reap stale PID files and remediate Oflo port squatters before spawn.
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("llama-server.pid"));
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
+    if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
+        resilience::remediate_port_squatter(
+            engine_port,
+            &["oflo-engine", "llama-server", "oflo-verifyd"],
+            Duration::from_millis(2000),
+        )
+    {
+        let desc = blockers
+            .iter()
+            .map(|b| format!("{} (PID {})", b.image_name, b.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn {engine_label}: port {port} is occupied by external process(es) [{desc}]. Hint: stop the conflicting process or change enginePort in engine-config.json."
+        ));
+    }
     let ls_args = if is_oflo_engine_exe(engine_exe) {
         build_oflo_engine_args(engine_cfg, engine_host, engine_port, model_path)
     } else {
@@ -2086,9 +2118,17 @@ pub fn spawn_llama_server_configured(
 
     let ls_child = ls_cmd
         .spawn()
-        .map_err(|e| format!("Failed spawning {}: {e}", engine_exe.display()))?;
+        .map_err(|e| {
+            format!(
+                "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}. Hint: verify binary permissions and CUDA/runtime DLLs.",
+                engine_exe.display()
+            )
+        })?;
     let pid = ls_child.id();
-    let _ = fs::write(state_dir.join("llama-server.pid"), pid.to_string());
+    let _ = resilience::write_pid_file(&state_dir.join("llama-server.pid"), pid);
+    if is_oflo_engine_exe(engine_exe) {
+        let _ = resilience::write_pid_file(&state_dir.join("oflo-engine.pid"), pid);
+    }
     Ok(pid)
 }
 
@@ -2167,9 +2207,14 @@ pub async fn start_engine_stack(
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
     let staged_model_path = stage_model_shards_atomic(engine_dir, plan)?;
 
+    let engine_label = if is_oflo_engine_exe(&plan.engine_exe) {
+        "oflo-engine"
+    } else {
+        "llama-server"
+    };
     if !plan.engine_exe.is_file() {
         return Err(format!(
-            "llama-server executable not found at '{}'.",
+            "[OFLO_ERR_ENGINE_SPAWN_FAILED] {engine_label} executable not found at '{}'. Hint: verify local-aide/engine or rust/bin staging.",
             plan.engine_exe.display()
         ));
     }
@@ -2196,7 +2241,7 @@ pub async fn start_engine_stack(
             Ok(false) => {
                 kill_pid_best_effort(engine_pid);
                 return Err(format!(
-                    "llama-server (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
+                    "[OFLO_ERR_ENGINE_UNAVAILABLE] {engine_label} (PID {engine_pid}) failed health probe at {engine_health_url} within 90s. Hint: check llama-server-prod.log for VRAM/model load errors."
                 ));
             }
             Err(e) => {
@@ -2205,6 +2250,27 @@ pub async fn start_engine_stack(
             }
         };
 
+    // Self-healing pre-flight for jstack-router: clean stale PID file and reclaim router port.
+    let router_pid_path = state_dir.join("jstack-router.pid");
+    let _ = resilience::cleanup_stale_pid_file(&router_pid_path);
+    if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
+        resilience::remediate_port_squatter(
+            plan.router_port,
+            &["jstack-router", "ollama"],
+            Duration::from_millis(2000),
+        )
+    {
+        kill_pid_best_effort(engine_pid);
+        let desc = blockers
+            .iter()
+            .map(|b| format!("{} (PID {})", b.image_name, b.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn jstack-router: port {port} is occupied by external process(es) [{desc}]. Hint: stop the conflicting process or change routerPort in engine-config.json."
+        ));
+    }
+
     let router_bin = plan
         .router_exe
         .clone()
@@ -2212,7 +2278,7 @@ pub async fn start_engine_stack(
         .or_else(|| resolve_binary("jstack-router", state_dir, engine_dir, None))
         .ok_or_else(|| {
             kill_pid_best_effort(engine_pid);
-            "jstack-router executable not found in bin/, engine/, or rust/bin/.".to_string()
+            "[OFLO_ERR_ENGINE_SPAWN_FAILED] jstack-router executable not found in bin/, engine/, or rust/bin/.".to_string()
         })?;
 
     let router_log_path = state_dir.join("llama-router.log");
@@ -2238,10 +2304,14 @@ pub async fn start_engine_stack(
         Ok(c) => c,
         Err(e) => {
             kill_pid_best_effort(engine_pid);
-            return Err(format!("Failed spawning {}: {e}", router_bin.display()));
+            return Err(format!(
+                "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}",
+                router_bin.display()
+            ));
         }
     };
     let router_pid = r_child.id();
+    let _ = resilience::write_pid_file(&router_pid_path, router_pid);
 
     let router_health_url = format!("http://127.0.0.1:{}/router/health", plan.router_port);
     let router_healthy =
@@ -2252,13 +2322,15 @@ pub async fn start_engine_stack(
             Ok(false) => {
                 kill_pid_best_effort(router_pid);
                 kill_pid_best_effort(engine_pid);
+                let _ = fs::remove_file(&router_pid_path);
                 return Err(format!(
-                    "jstack-router (PID {router_pid}) failed health probe at {router_health_url} within 20s."
+                    "[OFLO_ERR_ENGINE_UNAVAILABLE] jstack-router (PID {router_pid}) failed health probe at {router_health_url} within 20s."
                 ));
             }
             Err(e) => {
                 kill_pid_best_effort(router_pid);
                 kill_pid_best_effort(engine_pid);
+                let _ = fs::remove_file(&router_pid_path);
                 return Err(e);
             }
         };
@@ -2273,7 +2345,7 @@ pub async fn start_engine_stack(
         engine_healthy,
         router_healthy,
         message: format!(
-            "Started llama-server (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
+            "Started {engine_label} (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
             plan.engine_port, plan.router_port
         ),
     })

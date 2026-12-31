@@ -18,7 +18,8 @@
 use crate::sampler::SamplerConfig;
 use crate::spec_mtp::{SpecDecodeMetrics, MAX_MTP_K};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -49,8 +50,175 @@ const MAX_COALESCE_BYTES: usize = 4096;
 /// Pre-sized Prometheus render buffer capacity (fits full dual `oflo:*` + `llamacpp:*` exposition).
 const PROMETHEUS_RENDER_CAP: usize = 4096;
 
-/// Static HTTP 503 payload matching `jstack-router/src/multi_node_pool.rs` and `LanStatsServer.cs`.
-const LOADING_503_BODY: &[u8] = br#"{"error":{"message":"Loading model","type":"unavailable_error","code":503},"status":"loading model"}"#;
+/// Static HTTP 503 payload matching `jstack-router/src/multi_node_pool.rs` and `LanStatsServer.cs`
+/// while providing structured diagnostic error fields (`code`, `message`, `remediation`, `retryable`).
+const LOADING_503_BODY: &[u8] = br#"{"error":{"code":"OFLO_ERR_MODEL_LOADING","message":"Loading model","type":"unavailable_error","remediation":"Wait for model initialization to complete and retry after the Retry-After interval.","retryable":true,"http_status":503},"status":"loading model"}"#;
+
+/// Maximum allowed `max_tokens` per single HTTP generation request.
+const MAX_REQUEST_TOKENS: usize = 1_048_576;
+
+/// Structured diagnostic JSON error payload returned on HTTP 400 / 422 / 503 / 500 responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuredApiError {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(rename = "type")]
+    pub error_type: &'static str,
+    pub remediation: &'static str,
+    pub retryable: bool,
+    pub http_status: u16,
+}
+
+#[inline]
+fn structured_error_response(
+    status: StatusCode,
+    code: &'static str,
+    error_type: &'static str,
+    message: impl Into<String>,
+    remediation: &'static str,
+    retryable: bool,
+) -> Response {
+    let payload = StructuredApiError {
+        code,
+        message: message.into(),
+        error_type,
+        remediation,
+        retryable,
+        http_status: status.as_u16(),
+    };
+    (status, Json(json!({ "error": payload }))).into_response()
+}
+
+/// Hardened Axum JSON extractor that converts malformed JSON (`400`) and schema/type mismatches
+/// (`422`) into structured JSON error responses instead of opaque plain-text strings.
+struct ValidatedJson<T>(T);
+
+impl<S, T> FromRequest<S> for ValidatedJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(JsonRejection::JsonDataError(err)) => Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_UNPROCESSABLE_ENTITY",
+                "invalid_request_error",
+                format!("Request JSON schema/type validation failed: {err}"),
+                "Verify field names and value types match the OpenAI/Ollama API schema.",
+                false,
+            )),
+            Err(JsonRejection::JsonSyntaxError(err)) => Err(structured_error_response(
+                StatusCode::BAD_REQUEST,
+                "OFLO_ERR_INVALID_JSON",
+                "invalid_request_error",
+                format!("Malformed JSON syntax in request body: {err}"),
+                "Ensure the request body is valid UTF-8 JSON.",
+                false,
+            )),
+            Err(JsonRejection::MissingJsonContentType(err)) => Err(structured_error_response(
+                StatusCode::BAD_REQUEST,
+                "OFLO_ERR_MISSING_CONTENT_TYPE",
+                "invalid_request_error",
+                format!("Missing or invalid Content-Type header: {err}"),
+                "Set the HTTP header `Content-Type: application/json`.",
+                false,
+            )),
+            Err(err) => Err(structured_error_response(
+                StatusCode::BAD_REQUEST,
+                "OFLO_ERR_INVALID_REQUEST_BODY",
+                "invalid_request_error",
+                format!("Failed to read JSON request body: {err}"),
+                "Send a complete, well-formed JSON request body within payload size limits.",
+                false,
+            )),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_sampling_params(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    max_tokens: Option<usize>,
+) -> Result<(), Response> {
+    if let Some(t) = temperature {
+        if !t.is_finite() || !(0.0..=10.0).contains(&t) {
+            return Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_INVALID_SAMPLING_PARAMS",
+                "invalid_request_error",
+                format!("Invalid temperature {t}: must be finite and within [0.0, 10.0]."),
+                "Set `temperature` between 0.0 (greedy) and 2.0 (creative).",
+                false,
+            ));
+        }
+    }
+    if let Some(p) = top_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_INVALID_SAMPLING_PARAMS",
+                "invalid_request_error",
+                format!("Invalid top_p {p}: must be finite and within (0.0, 1.0]."),
+                "Set `top_p` to a value in (0.0, 1.0], e.g. 0.9 or 1.0.",
+                false,
+            ));
+        }
+    }
+    if let Some(p) = min_p {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_INVALID_SAMPLING_PARAMS",
+                "invalid_request_error",
+                format!("Invalid min_p {p}: must be finite and within [0.0, 1.0]."),
+                "Set `min_p` to a value in [0.0, 1.0], e.g. 0.05 or 0.0.",
+                false,
+            ));
+        }
+    }
+    if let Some(rp) = repeat_penalty {
+        if !rp.is_finite() || rp <= 0.0 || rp > 10.0 {
+            return Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_INVALID_SAMPLING_PARAMS",
+                "invalid_request_error",
+                format!("Invalid repeat_penalty {rp}: must be finite and within (0.0, 10.0]."),
+                "Set `repeat_penalty` to a positive value such as 1.0 or 1.1.",
+                false,
+            ));
+        }
+    }
+    if let Some(mt) = max_tokens {
+        if mt > MAX_REQUEST_TOKENS {
+            return Err(structured_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "OFLO_ERR_MAX_TOKENS_EXCEEDED",
+                "invalid_request_error",
+                format!("Requested max_tokens {mt} exceeds engine limit {MAX_REQUEST_TOKENS}."),
+                "Reduce `max_tokens` to fit within the model context window.",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_transient_backend_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timeout")
+        || lower.contains("busy")
+        || lower.contains("temporarily")
+        || lower.contains("try again")
+        || lower.contains("out of memory")
+        || lower.contains("out_of_memory")
+}
 
 const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
 const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
@@ -2523,7 +2691,7 @@ async fn handle_models(State(state): State<HttpServerState>) -> Response {
 
 async fn handle_tokenize(
     State(state): State<HttpServerState>,
-    Json(req): Json<TokenizeRequest>,
+    ValidatedJson(req): ValidatedJson<TokenizeRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
@@ -2546,17 +2714,20 @@ async fn handle_tokenize(
             buf.extend_from_slice(b"]}");
             json_bytes_response(StatusCode::OK, buf.freeze())
         }
-        Err(e) => (
+        Err(e) => structured_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
+            "OFLO_ERR_TOKENIZATION_FAILED",
+            "server_error",
+            e,
+            "Verify the loaded model includes valid GGUF tokenizer metadata and retry.",
+            false,
+        ),
     }
 }
 
 async fn handle_detokenize(
     State(state): State<HttpServerState>,
-    Json(req): Json<DetokenizeRequest>,
+    ValidatedJson(req): ValidatedJson<DetokenizeRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
@@ -2571,30 +2742,50 @@ async fn handle_detokenize(
             buf.put_u8(b'}');
             json_bytes_response(StatusCode::OK, buf.freeze())
         }
-        Err(e) => (
+        Err(e) => structured_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
+            "OFLO_ERR_DETOKENIZATION_FAILED",
+            "server_error",
+            e,
+            "Verify all token IDs are within the loaded model's vocabulary range.",
+            false,
+        ),
     }
 }
 
 async fn handle_chat_completions(
     State(state): State<HttpServerState>,
-    Json(req): Json<ChatCompletionsRequest>,
+    ValidatedJson(req): ValidatedJson<ChatCompletionsRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
+    }
+    if req.messages.is_empty() {
+        return structured_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "OFLO_ERR_EMPTY_MESSAGES",
+            "invalid_request_error",
+            "Request `messages` array must contain at least one message.",
+            "Include at least one message object with `role` and `content` in `messages`.",
+            false,
+        );
+    }
+    let requested_max = req.max_completion_tokens.or(req.max_tokens);
+    if let Err(resp) = validate_sampling_params(
+        req.temperature,
+        req.top_p,
+        req.min_p,
+        req.repeat_penalty,
+        requested_max,
+    ) {
+        return resp;
     }
     let model = req.model.unwrap_or_else(|| state.backend.model_id());
     let enable_tools =
         should_enable_tool_parsing(req.tools.as_deref(), req.tool_choice.as_ref());
     let messages = prepare_chat_messages(req.messages, req.tools.as_deref(), enable_tools);
     let prompt = state.backend.format_chat(&messages);
-    let max_tokens = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(1024);
+    let max_tokens = requested_max.unwrap_or(1024);
     let sampler = SamplerConfig {
         temperature: req.temperature.unwrap_or(0.0),
         top_k: req.top_k.unwrap_or(0),
@@ -2675,11 +2866,19 @@ async fn handle_chat_completions(
                 break;
             }
             GenerationEvent::Error(err) => {
-                return (
+                let retryable = is_transient_backend_error(&err);
+                return structured_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": { "message": err } })),
-                )
-                    .into_response();
+                    "OFLO_ERR_GENERATION_FAILED",
+                    "server_error",
+                    err,
+                    if retryable {
+                        "Retry the request with backoff or reduce batch/context length."
+                    } else {
+                        "Inspect oflo-engine stderr logs and verify model integrity."
+                    },
+                    retryable,
+                );
             }
         }
     }
@@ -2760,10 +2959,19 @@ async fn handle_chat_completions(
 
 async fn handle_completions(
     State(state): State<HttpServerState>,
-    Json(req): Json<CompletionsRequest>,
+    ValidatedJson(req): ValidatedJson<CompletionsRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
+    }
+    if let Err(resp) = validate_sampling_params(
+        req.temperature,
+        req.top_p,
+        req.min_p,
+        req.repeat_penalty,
+        req.max_tokens,
+    ) {
+        return resp;
     }
     let model = req.model.unwrap_or_else(|| state.backend.model_id());
     let prompt = match req.prompt {
@@ -2831,11 +3039,19 @@ async fn handle_completions(
                 break;
             }
             GenerationEvent::Error(e) => {
-                return (
+                let retryable = is_transient_backend_error(&e);
+                return structured_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": { "message": e } })),
-                )
-                    .into_response();
+                    "OFLO_ERR_GENERATION_FAILED",
+                    "server_error",
+                    e,
+                    if retryable {
+                        "Retry the request with backoff or reduce prompt/max_tokens."
+                    } else {
+                        "Inspect oflo-engine stderr logs and verify model integrity."
+                    },
+                    retryable,
+                );
             }
         }
     }
@@ -2875,10 +3091,31 @@ async fn handle_ollama_tags(State(state): State<HttpServerState>) -> Response {
 
 async fn handle_ollama_chat(
     State(state): State<HttpServerState>,
-    Json(req): Json<OllamaChatRequest>,
+    ValidatedJson(req): ValidatedJson<OllamaChatRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
+    }
+    if req.messages.is_empty() {
+        return structured_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "OFLO_ERR_EMPTY_MESSAGES",
+            "invalid_request_error",
+            "Request `messages` array must contain at least one message.",
+            "Include at least one message object with `role` and `content` in `messages`.",
+            false,
+        );
+    }
+    if let Some(ref opts) = req.options {
+        if let Err(resp) = validate_sampling_params(
+            opts.temperature,
+            opts.top_p,
+            opts.min_p,
+            opts.repeat_penalty,
+            opts.num_predict.filter(|&n| n > 0).map(|n| n as usize),
+        ) {
+            return resp;
+        }
     }
     let t0 = Instant::now();
     let model = req.model.unwrap_or_else(|| state.backend.model_id());
@@ -2950,11 +3187,19 @@ async fn handle_ollama_chat(
                 break;
             }
             GenerationEvent::Error(e) => {
-                return (
+                let retryable = is_transient_backend_error(&e);
+                return structured_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e })),
-                )
-                    .into_response();
+                    "OFLO_ERR_GENERATION_FAILED",
+                    "server_error",
+                    e,
+                    if retryable {
+                        "Retry the request with backoff or reduce context length."
+                    } else {
+                        "Inspect oflo-engine stderr logs and verify model integrity."
+                    },
+                    retryable,
+                );
             }
         }
     }
@@ -3033,10 +3278,21 @@ async fn handle_ollama_chat(
 
 async fn handle_ollama_generate(
     State(state): State<HttpServerState>,
-    Json(req): Json<OllamaGenerateRequest>,
+    ValidatedJson(req): ValidatedJson<OllamaGenerateRequest>,
 ) -> Response {
     if !state.is_ready() {
         return loading_503_response();
+    }
+    if let Some(ref opts) = req.options {
+        if let Err(resp) = validate_sampling_params(
+            opts.temperature,
+            opts.top_p,
+            opts.min_p,
+            opts.repeat_penalty,
+            opts.num_predict.filter(|&n| n > 0).map(|n| n as usize),
+        ) {
+            return resp;
+        }
     }
     let t0 = Instant::now();
     let model = req.model.unwrap_or_else(|| state.backend.model_id());
@@ -3088,11 +3344,19 @@ async fn handle_ollama_generate(
                 break;
             }
             GenerationEvent::Error(e) => {
-                return (
+                let retryable = is_transient_backend_error(&e);
+                return structured_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e })),
-                )
-                    .into_response();
+                    "OFLO_ERR_GENERATION_FAILED",
+                    "server_error",
+                    e,
+                    if retryable {
+                        "Retry the request with backoff or reduce context length."
+                    } else {
+                        "Inspect oflo-engine stderr logs and verify model integrity."
+                    },
+                    retryable,
+                );
             }
         }
     }
@@ -3971,7 +4235,137 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "route {path} must return 503 while loading"
             );
+            let err_json: Value = resp.json().await.expect("structured 503 json");
+            assert_eq!(err_json["error"]["code"], "OFLO_ERR_MODEL_LOADING");
+            assert_eq!(err_json["error"]["retryable"], true);
+            assert!(err_json["error"]["remediation"].as_str().is_some_and(|s| !s.is_empty()));
         }
+
+        server_task.abort();
+    }
+
+    struct FailingHttpBackend {
+        telemetry: Arc<EngineTelemetry>,
+        err_msg: String,
+    }
+
+    impl HttpEngineBackend for FailingHttpBackend {
+        fn model_id(&self) -> String {
+            "Qwen4-35B-A3B".to_string()
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn telemetry(&self) -> Arc<EngineTelemetry> {
+            Arc::clone(&self.telemetry)
+        }
+        fn tokenize(&self, _text: &str, _add_special: bool) -> Result<Vec<u32>, String> {
+            Err("tokenizer table missing".to_string())
+        }
+        fn detokenize(&self, _tokens: &[u32]) -> Result<String, String> {
+            Err("token id out of vocab range".to_string())
+        }
+        fn format_chat(&self, _messages: &[ChatMessage]) -> String {
+            "prompt".to_string()
+        }
+        fn start_generation(&self, _req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
+            let (tx, rx) = mpsc::channel(4);
+            let msg = self.err_msg.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(GenerationEvent::Error(msg)).await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_json_errors_for_400_422_and_500_responses() {
+        let backend = Arc::new(FailingHttpBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            err_msg: "CUDA out of memory during decode".to_string(),
+        });
+        let (addr, _state, server_task) = spawn_test_server(backend).await;
+        let client = reqwest::Client::new();
+
+        // 1. 400 Bad Request on malformed JSON syntax
+        let r400 = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header(header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+            .body("{not valid json")
+            .send()
+            .await
+            .expect("400 req");
+        assert_eq!(r400.status(), StatusCode::BAD_REQUEST);
+        let j400: Value = r400.json().await.expect("400 json");
+        assert_eq!(j400["error"]["code"], "OFLO_ERR_INVALID_JSON");
+        assert_eq!(j400["error"]["retryable"], false);
+        assert_eq!(j400["error"]["http_status"], 400);
+        assert!(j400["error"]["remediation"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 2. 422 Unprocessable Entity on empty messages
+        let r422_empty = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({"messages": []}))
+            .send()
+            .await
+            .expect("422 empty");
+        assert_eq!(r422_empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let j422_empty: Value = r422_empty.json().await.expect("422 empty json");
+        assert_eq!(j422_empty["error"]["code"], "OFLO_ERR_EMPTY_MESSAGES");
+        assert_eq!(j422_empty["error"]["retryable"], false);
+
+        // 3. 422 Unprocessable Entity on invalid sampling params
+        let r422_temp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": -1.5
+            }))
+            .send()
+            .await
+            .expect("422 temp");
+        assert_eq!(r422_temp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let j422_temp: Value = r422_temp.json().await.expect("422 temp json");
+        assert_eq!(j422_temp["error"]["code"], "OFLO_ERR_INVALID_SAMPLING_PARAMS");
+
+        // 4. 422 Unprocessable Entity on JSON type mismatch
+        let r422_type = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({"messages": "not-an-array"}))
+            .send()
+            .await
+            .expect("422 type");
+        assert_eq!(r422_type.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let j422_type: Value = r422_type.json().await.expect("422 type json");
+        assert_eq!(j422_type["error"]["code"], "OFLO_ERR_UNPROCESSABLE_ENTITY");
+
+        // 5. 500 Internal Server Error on backend generation failure (transient OOM -> retryable=true)
+        let r500 = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("500 gen");
+        assert_eq!(r500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let j500: Value = r500.json().await.expect("500 json");
+        assert_eq!(j500["error"]["code"], "OFLO_ERR_GENERATION_FAILED");
+        assert_eq!(j500["error"]["retryable"], true);
+        assert_eq!(j500["error"]["http_status"], 500);
+
+        // 6. 500 Internal Server Error on tokenize failure (non-transient -> retryable=false)
+        let r500_tok = client
+            .post(format!("http://{addr}/tokenize"))
+            .json(&json!({"content": "hello"}))
+            .send()
+            .await
+            .expect("500 tok");
+        assert_eq!(r500_tok.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let j500_tok: Value = r500_tok.json().await.expect("500 tok json");
+        assert_eq!(j500_tok["error"]["code"], "OFLO_ERR_TOKENIZATION_FAILED");
+        assert_eq!(j500_tok["error"]["retryable"], false);
 
         server_task.abort();
     }

@@ -15,6 +15,7 @@
  *   --drain-for-lora       : Stop engine cleanly so training gets 100% free VRAM
  */
 import http from "node:http";
+import net from "node:net";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -44,6 +45,64 @@ const CONFIG_PATH = join(__dirname, "engine-config.json");
 const SHARDS_MANIFEST_PATH = join(__dirname, "active-shards.manifest.json");
 const ROUTER_SCRIPT = join(__dirname, "llama-router.mjs");
 const LOG_DIR = join(dirname(__dirname), "state");
+
+export class SwitchEngineError extends Error {
+  constructor(errorCode, message, details = {}) {
+    super(message);
+    this.name = "SwitchEngineError";
+    this.errorCode = errorCode || "SWITCH_ENGINE_ERROR";
+    this.details = details || {};
+  }
+
+  toStructuredJson() {
+    return {
+      ok: false,
+      errorCode: this.errorCode,
+      message: this.message,
+      details: this.details,
+    };
+  }
+}
+
+export function resolveEngineBinary(cfg, baseDir = __dirname) {
+  if (cfg?.engineExe && existsSync(cfg.engineExe)) {
+    return cfg.engineExe;
+  }
+  const primaryNames = process.platform === "win32"
+    ? ["oflo-engine.exe", "llama-server.exe"]
+    : ["oflo-engine", "llama-server"];
+  const dirs = [
+    baseDir,
+    join(dirname(baseDir), "bin"),
+    join(dirname(dirname(baseDir)), "rust", "bin"),
+  ];
+  for (const name of primaryNames) {
+    for (const d of dirs) {
+      const candidate = join(d, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export function checkPortAvailable(port, host = "127.0.0.1") {
+  return new Promise((resolve) => {
+    const bindHost = host === "0.0.0.0" ? "127.0.0.1" : (host || "127.0.0.1");
+    const tester = net.createServer();
+    tester.unref();
+    tester.once("error", (err) => {
+      resolve({ available: false, code: err?.code || "EADDRINUSE", message: err?.message || "port in use" });
+    });
+    tester.once("listening", () => {
+      tester.close(() => resolve({ available: true, code: null, message: null }));
+    });
+    try {
+      tester.listen(Number(port), bindHost);
+    } catch (err) {
+      resolve({ available: false, code: err?.code || "EADDRINUSE", message: err?.message || "port in use" });
+    }
+  });
+}
 
 function resolveRustRouterBin() {
   const binName = process.platform === "win32" ? "jstack-router.exe" : "jstack-router";
@@ -539,7 +598,7 @@ function stopOllama(modelTag = "") {
       execFileSync("ollama", ["stop", modelTag], { stdio: "ignore", timeout: 10000 });
     } catch {}
   }
-  for (const img of ["ollama app.exe", "ollama.exe", "llama-server.exe"]) {
+  for (const img of ["ollama app.exe", "ollama.exe", "oflo-engine.exe", "llama-server.exe"]) {
     try { execFileSync("taskkill", ["/F", "/T", "/IM", img], { stdio: "ignore", timeout: 8000 }); } catch {}
   }
 }
@@ -548,6 +607,7 @@ function stopRouterAndLlama() {
   stopProcessByMatch(
     "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'llama-router\\.mjs' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " +
     "Get-Process -Name 'jstack-router' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " +
+    "Get-Process -Name 'oflo-engine' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " +
     "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"
   );
 }
@@ -737,7 +797,7 @@ function boostLlamaPriority(pid) {
     } catch {}
   }
   stopProcessByMatch(
-    "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'High' } catch {} }"
+    "Get-Process -Name 'oflo-engine','llama-server' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'High' } catch {} }"
   );
 }
 
@@ -777,11 +837,25 @@ async function startCanary(cfg, { allowRollback = true } = {}) {
   const prevMode = cfg.mode;
   const host = cfg.canaryHost || "0.0.0.0";
   const port = Number(cfg.canaryPort || 11438);
-  if (!cfg.engineExe || !existsSync(cfg.engineExe)) {
-    throw new Error(`llama-server binary not found: ${cfg.engineExe || "(unset)"}`);
+  const resolvedBin = resolveEngineBinary(cfg);
+  if (!resolvedBin) {
+    throw new SwitchEngineError(
+      "BINARY_NOT_FOUND",
+      `Engine binary (oflo-engine / llama-server) not found: ${cfg.engineExe || "(unset)"}`,
+      { configuredEngineExe: cfg.engineExe || null, action: "canary" }
+    );
   }
+  cfg.engineExe = resolvedBin;
   // Pre-resolve model blobs & CLI args BEFORE stopping the current engine
-  const modelPath = resolveModelBlobPath(cfg, hasFlag("--allow-fallback"), __dirname, { keepPrev: true });
+  let modelPath;
+  try {
+    modelPath = resolveModelBlobPath(cfg, hasFlag("--allow-fallback"), __dirname, { keepPrev: true });
+  } catch (modelErr) {
+    throw new SwitchEngineError("MODEL_NOT_FOUND", modelErr?.message || String(modelErr), {
+      modelTag: cfg.modelTag || null,
+      action: "canary",
+    });
+  }
   let lsArgs;
   let cuda;
   try {
@@ -797,10 +871,22 @@ async function startCanary(cfg, { allowRollback = true } = {}) {
     stopRouterAndLlama();
     stopOllama(cfg.modelTag);
     await waitForVramSettle(500);
+    const portCheck = await checkPortAvailable(port, host);
+    if (!portCheck.available) {
+      throw new SwitchEngineError(
+        "PORT_CONFLICT",
+        `Canary port ${port} is already occupied (${portCheck.code}: ${portCheck.message})`,
+        { port, host, code: portCheck.code, action: "canary" }
+      );
+    }
     const { pid } = spawnDetached(cfg.engineExe, lsArgs, cuda.env, "llama-server-canary.log", cuda.cwd);
     spawnedPid = pid || 0;
     if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${port}/health`, spawnedPid, 90, "llama-server-canary.log"))) {
-      throw new Error(`Canary llama-server failed to become healthy on :${port}`);
+      throw new SwitchEngineError(
+        "ENGINE_START_FAILED",
+        `Canary engine failed to become healthy on :${port}`,
+        { port, pid: spawnedPid, action: "canary" }
+      );
     }
     boostLlamaPriority(spawnedPid);
     cfg.mode = "canary";
@@ -822,21 +908,39 @@ async function startCanary(cfg, { allowRollback = true } = {}) {
   }
 }
 
-async function startLlamaProd(cfg, { allowRollback = true } = {}) {
+async function startLlamaProd(cfg, { allowRollback = true, requestedMode = "oflo-engine" } = {}) {
   const prevMode = cfg.mode;
   const eHost = cfg.engineHost || "127.0.0.1";
   const ePort = Number(cfg.enginePort || 11436);
   const rPort = Number(cfg.routerPort || 11434);
-  if (!cfg.engineExe || !existsSync(cfg.engineExe)) {
-    throw new Error(`llama-server binary not found: ${cfg.engineExe || "(unset)"}`);
+  const resolvedBin = resolveEngineBinary(cfg);
+  if (!resolvedBin) {
+    throw new SwitchEngineError(
+      "BINARY_NOT_FOUND",
+      `Engine binary (oflo-engine / llama-server) not found: ${cfg.engineExe || "(unset)"}`,
+      { configuredEngineExe: cfg.engineExe || null, action: requestedMode }
+    );
   }
+  cfg.engineExe = resolvedBin;
   const routerPref = String(getArg("--router", cfg.routerImpl || "rust")).toLowerCase();
   const rustRouterBin = routerPref !== "node" ? resolveRustRouterBin() : null;
   if (!rustRouterBin && !existsSync(ROUTER_SCRIPT)) {
-    throw new Error(`Router binary and fallback script not found: ${ROUTER_SCRIPT}`);
+    throw new SwitchEngineError(
+      "BINARY_NOT_FOUND",
+      `Router binary (jstack-router) and fallback script not found: ${ROUTER_SCRIPT}`,
+      { routerScript: ROUTER_SCRIPT, action: requestedMode }
+    );
   }
   // Pre-resolve model blobs & CLI args BEFORE stopping the current engine
-  const modelPath = resolveModelBlobPath(cfg, hasFlag("--allow-fallback"), __dirname, { keepPrev: true });
+  let modelPath;
+  try {
+    modelPath = resolveModelBlobPath(cfg, hasFlag("--allow-fallback"), __dirname, { keepPrev: true });
+  } catch (modelErr) {
+    throw new SwitchEngineError("MODEL_NOT_FOUND", modelErr?.message || String(modelErr), {
+      modelTag: cfg.modelTag || null,
+      action: requestedMode,
+    });
+  }
   let lsArgs;
   let cuda;
   try {
@@ -849,14 +953,38 @@ async function startLlamaProd(cfg, { allowRollback = true } = {}) {
 
   let lsPid = 0;
   let routerPid = 0;
+  const isOfloEngineBin = basename(cfg.engineExe).toLowerCase().includes("oflo-engine");
+  const targetMode = (requestedMode === "llama-server" && !isOfloEngineBin) ? "llama-server" : "oflo-engine";
   try {
     stopRouterAndLlama();
     stopOllama(cfg.modelTag);
     await waitForVramSettle(500);
+
+    const ePortCheck = await checkPortAvailable(ePort, eHost);
+    if (!ePortCheck.available) {
+      throw new SwitchEngineError(
+        "PORT_CONFLICT",
+        `Engine port ${ePort} is already occupied (${ePortCheck.code}: ${ePortCheck.message})`,
+        { port: ePort, host: eHost, code: ePortCheck.code, component: "engine" }
+      );
+    }
+    const rPortCheck = await checkPortAvailable(rPort, cfg.routerHost || "0.0.0.0");
+    if (!rPortCheck.available) {
+      throw new SwitchEngineError(
+        "PORT_CONFLICT",
+        `Router port ${rPort} is already occupied (${rPortCheck.code}: ${rPortCheck.message})`,
+        { port: rPort, host: cfg.routerHost || "0.0.0.0", code: rPortCheck.code, component: "router" }
+      );
+    }
+
     const lsProc = spawnDetached(cfg.engineExe, lsArgs, cuda.env, "llama-server-prod.log", cuda.cwd);
     lsPid = lsProc.pid || 0;
     if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${ePort}/health`, lsPid, 90, "llama-server-prod.log"))) {
-      throw new Error(`Prod llama-server failed to become healthy on :${ePort}`);
+      throw new SwitchEngineError(
+        "ENGINE_START_FAILED",
+        `Prod engine (${basename(cfg.engineExe)}) failed to become healthy on :${ePort}`,
+        { port: ePort, pid: lsPid, binary: cfg.engineExe }
+      );
     }
     boostLlamaPriority(lsPid);
     const routerProc = rustRouterBin
@@ -864,12 +992,16 @@ async function startLlamaProd(cfg, { allowRollback = true } = {}) {
       : spawnDetached(process.execPath, [ROUTER_SCRIPT], { LOCAL_AIDE_ENGINE_CONFIG: CONFIG_PATH }, "llama-router.log");
     routerPid = routerProc.pid || 0;
     if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${rPort}/router/health`, routerPid, 15, "llama-router.log"))) {
-      throw new Error(`llama-router failed to become healthy on :${rPort}`);
+      throw new SwitchEngineError(
+        "ROUTER_START_FAILED",
+        `Router (${rustRouterBin ? "jstack-router" : "llama-router.mjs"}) failed to become healthy on :${rPort}`,
+        { port: rPort, pid: routerPid, routerImpl: rustRouterBin ? "rust" : "node" }
+      );
     }
-    cfg.mode = "llama-server";
+    cfg.mode = targetMode;
     saveConfigIfModeChanged(cfg, prevMode);
     try { rmDirWithRetry(join(__dirname, "active-shards.prev")); } catch {}
-    console.log(JSON.stringify({ action: "llama-server", ok: true, llamaPid: lsPid, routerPid, routerImpl: rustRouterBin ? "rust" : "node", enginePort: ePort, routerPort: rPort, vram: getFreeVramMiB() }));
+    console.log(JSON.stringify({ action: targetMode, ok: true, enginePid: lsPid, llamaPid: lsPid, routerPid, routerImpl: rustRouterBin ? "rust" : "node", enginePort: ePort, routerPort: rPort, vram: getFreeVramMiB() }));
   } catch (err) {
     killPidBestEffort(routerPid);
     killPidBestEffort(lsPid);
@@ -879,7 +1011,7 @@ async function startLlamaProd(cfg, { allowRollback = true } = {}) {
       try {
         await rollbackToOllama(cfg, { allowRollback: false });
       } catch (rbErr) {
-        console.error(`[switch-engine] Bounded rollback to ollama after llama-server failure also failed: ${rbErr?.message || rbErr}`);
+        console.error(`[switch-engine] Bounded rollback to ollama after engine failure also failed: ${rbErr?.message || rbErr}`);
       }
     }
     throw err;
@@ -896,7 +1028,11 @@ async function rollbackToOllama(cfg, { allowRollback = true } = {}) {
     try {
       execFileSync("where", ["ollama"], { stdio: "ignore", timeout: 5000 });
     } catch {
-      throw new Error(`Ollama executable not found at '${ollamaExe}' or on PATH`);
+      throw new SwitchEngineError(
+        "BINARY_NOT_FOUND",
+        `Ollama executable not found at '${ollamaExe}' or on PATH`,
+        { ollamaExe, action: "ollama-rollback" }
+      );
     }
   }
 
@@ -904,10 +1040,22 @@ async function rollbackToOllama(cfg, { allowRollback = true } = {}) {
   try {
     stopRouterAndLlama();
     await sleep(1200);
+    const portCheck = await checkPortAvailable(11434, "127.0.0.1");
+    if (!portCheck.available) {
+      throw new SwitchEngineError(
+        "PORT_CONFLICT",
+        `Ollama port 11434 is already occupied (${portCheck.code}: ${portCheck.message})`,
+        { port: 11434, code: portCheck.code, action: "ollama-rollback" }
+      );
+    }
     const proc = spawnDetached(ollamaBin, ["serve"], { OLLAMA_HOST: "0.0.0.0:11434" }, "ollama-rollback.log");
     ollamaPid = proc.pid || 0;
     if (!(await waitForUrlOrProcessExit("http://127.0.0.1:11434/api/tags", ollamaPid, 20, "ollama-rollback.log"))) {
-      throw new Error("Ollama failed to become healthy on :11434 during rollback");
+      throw new SwitchEngineError(
+        "OLLAMA_ROLLBACK_FAILED",
+        "Ollama failed to become healthy on :11434 during rollback",
+        { port: 11434, pid: ollamaPid }
+      );
     }
     cfg.mode = "ollama";
     saveConfigIfModeChanged(cfg, prevMode);
@@ -990,29 +1138,30 @@ async function main() {
   const target = getArg("--engine", "oflo-engine");
   if (target === "canary") return startCanary(cfg);
   if (target === "oflo-engine" || target === "llama-server") {
-    if (!cfg.engineExe || !existsSync(cfg.engineExe)) {
-      const binName = process.platform === "win32" ? "oflo-engine.exe" : "oflo-engine";
-      const candidates = [
-        join(__dirname, binName),
-        join(dirname(__dirname), "bin", binName),
-        join(dirname(dirname(__dirname)), "rust", "bin", binName),
-      ];
-      for (const c of candidates) {
-        if (existsSync(c)) { cfg.engineExe = c; break; }
-      }
-    }
-    return startLlamaProd(cfg);
+    return startLlamaProd(cfg, { requestedMode: target });
   }
   if (target === "ollama") return rollbackToOllama(cfg);
 
-  console.error("Usage: node switch-engine.mjs --engine <oflo-engine|canary|llama-server|ollama> | --ensure | --drain-for-lora");
+  console.error(JSON.stringify({
+    ok: false,
+    errorCode: "INVALID_ARGS",
+    message: "Usage: node switch-engine.mjs --engine <oflo-engine|canary|llama-server|ollama> | --ensure | --drain-for-lora",
+  }));
   process.exit(2);
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === process.argv[1].toLowerCase();
 if (isMain) {
   main().catch((err) => {
-    console.error("SWITCH_ENGINE_FATAL:", err?.message || err);
+    const structured = err instanceof SwitchEngineError
+      ? err.toStructuredJson()
+      : {
+          ok: false,
+          errorCode: err?.code || "SWITCH_ENGINE_FATAL",
+          message: err?.message || String(err),
+          details: {},
+        };
+    console.error(JSON.stringify(structured));
     process.exit(1);
   });
 }

@@ -107,23 +107,39 @@ impl OfloBwHeader {
         if magic != OFLO_BW_MAGIC {
             return Err(BwError::InvalidMagic(magic));
         }
-        let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let read_u32_at = |off: usize| -> u32 {
+            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let read_u64_at = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ])
+        };
+
+        let version = read_u32_at(8);
         if version != OFLO_BW_VERSION {
             return Err(BwError::UnsupportedVersion(version));
         }
-        let track_raw = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let track_raw = read_u32_at(12);
         let target_track = TargetSmTrack::from_u32(track_raw).ok_or_else(|| {
             BwError::CorruptHeader(format!("unknown target_track {track_raw}"))
         })?;
-        let layout_flags = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        let layout_flags = read_u32_at(16);
         let mut gguf_sha256 = [0u8; 32];
         gguf_sha256.copy_from_slice(&buf[20..52]);
-        let tensor_count = u32::from_le_bytes(buf[52..56].try_into().unwrap());
-        let expert_slice_count = u32::from_le_bytes(buf[56..60].try_into().unwrap());
-        let lookup_count = u32::from_le_bytes(buf[60..64].try_into().unwrap());
-        let directory_offset = u64::from_le_bytes(buf[64..72].try_into().unwrap());
-        let directory_len = u64::from_le_bytes(buf[72..80].try_into().unwrap());
-        let directory_crc32c = u32::from_le_bytes(buf[80..84].try_into().unwrap());
+        let tensor_count = read_u32_at(52);
+        let expert_slice_count = read_u32_at(56);
+        let lookup_count = read_u32_at(60);
+        let directory_offset = read_u64_at(64);
+        let directory_len = read_u64_at(72);
+        let directory_crc32c = read_u32_at(80);
 
         Ok(Self {
             magic,
@@ -531,7 +547,7 @@ impl OfloBwDirectory {
                 header.tensor_count, tensor_count
             )));
         }
-        let mut tensors = Vec::with_capacity(tensor_count);
+        let mut tensors = Vec::with_capacity(tensor_count.min(65_536));
         for _ in 0..tensor_count {
             let name = read_str(&mut cursor)?;
             let quant_raw = read_u16(&mut cursor)? as u32;
@@ -565,7 +581,7 @@ impl OfloBwDirectory {
                 header.expert_slice_count, expert_count
             )));
         }
-        let mut experts = Vec::with_capacity(expert_count);
+        let mut experts = Vec::with_capacity(expert_count.min(65_536));
         for _ in 0..expert_count {
             let layer_idx = read_u16(&mut cursor)?;
             let expert_idx = read_u16(&mut cursor)?;
@@ -614,7 +630,7 @@ impl OfloBwDirectory {
                 header.lookup_count, lookup_count
             )));
         }
-        let mut lookups = Vec::with_capacity(lookup_count);
+        let mut lookups = Vec::with_capacity(lookup_count.min(65_536));
         for _ in 0..lookup_count {
             let name = read_str(&mut cursor)?;
             let quant_raw = read_u16(&mut cursor)? as u32;

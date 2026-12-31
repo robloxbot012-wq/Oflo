@@ -1,5 +1,4 @@
 use chrono::Utc;
-use oflo_core::cluster::compute_restart_backoff_ms;
 use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
     ClusterMachineRole, ClusterTransportMode, LinkClass, WireLinkClass, WorkerPhase,
@@ -15,7 +14,8 @@ use oflo_core::cluster::worker_agent::{
 use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
 use oflo_core::models::{LanBeaconPacket, OfloRole, ServerModeActionKind};
 use oflo_core::{
-    lan_policy, LanPairingManager, OfloConfigStore, OfloControlClient, ServerModeController,
+    lan_policy, CrashWatchdog, CrashWatchdogConfig, LanPairingManager, OfloConfigStore,
+    OfloControlClient, ServerModeController, WatchdogDecision,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
@@ -28,6 +28,17 @@ use tokio::net::TcpStream;
 pub const OFLO_NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 120;
 pub const DEFAULT_MONITOR_PORT: u16 = 11435;
+
+/// Default bounded crash watchdog configuration for supervised `oflo-node` WorkerAgent tasks.
+pub fn default_worker_watchdog_config() -> CrashWatchdogConfig {
+    CrashWatchdogConfig {
+        max_consecutive_crashes: 8,
+        base_backoff: Duration::from_secs(2),
+        max_backoff: Duration::from_secs(30),
+        stable_run_reset: Duration::from_secs(60),
+        circuit_open_cooldown: Duration::from_secs(120),
+    }
+}
 
 /// Preferred RPC backend worker executable spawned behind `rpc_guard` (`:50052 -> :50053`),
 /// defaulting to native Oflo v8 `oflo-rpc` with automatic fallback to `ggml-rpc-server`/`rpc-server`.
@@ -422,9 +433,9 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
     let now = Instant::now();
     let future = now + Duration::from_secs(15);
     let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
-    let coord_ll: IpAddr = "169.254.42.10".parse().unwrap();
-    let other_lan: IpAddr = "192.168.1.99".parse().unwrap();
-    let ts_ip: IpAddr = "100.64.0.1".parse().unwrap();
+    let coord_ll: IpAddr = IpAddr::V4(Ipv4Addr::new(169, 254, 42, 10));
+    let other_lan: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+    let ts_ip: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
     let rpc_guard_verified = rpc_guard::is_peer_allowed(
         coord_ll,
         coord_ll,
@@ -875,11 +886,11 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
 
     // Register supervised live WorkerAgent spawn factory so GUI pairing (POST /oflo/node/join)
     // spawns immediately, drains prior JoinHandles cleanly on re-pair, and restarts crashed/exited
-    // WorkerAgent tasks with bounded exponential backoff (`compute_restart_backoff_ms`).
-    const MAX_WORKER_RESTARTS: u32 = 8;
-    const WORKER_RESTART_BASE_MS: u64 = 2_000;
-    const WORKER_RESTART_MAX_MS: u64 = 30_000;
-    const STABLE_RUN_RESET_SECS: u64 = 60;
+    // WorkerAgent tasks via a bounded CrashWatchdog (exponential backoff + circuit breaker).
+    let worker_watchdog = Arc::new(CrashWatchdog::new(
+        "oflo-node/worker-agent",
+        default_worker_watchdog_config(),
+    ));
 
     type SupervisedWorkerSlot = (
         tokio::sync::oneshot::Sender<()>,
@@ -990,6 +1001,7 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         let sup_spawn = Arc::clone(&sup);
         let store_spawn = Arc::clone(&store);
         let pairing_spawn = Arc::clone(&pairing);
+        let watchdog_spawn = Arc::clone(&worker_watchdog);
         let spawn_fn = move |coord_url: String, token: String| {
             // Take and signal any prior supervised WorkerAgent immediately; its JoinHandle is
             // drained cleanly inside the new supervisor task BEFORE starting the new WorkerAgent.
@@ -1017,6 +1029,7 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
             let store_loop = Arc::clone(&store_spawn);
             let pairing_loop = Arc::clone(&pairing_spawn);
             let build_cfg_loop = Arc::clone(&build_worker_cfg);
+            let wd_loop = Arc::clone(&watchdog_spawn);
             let supervisor_handle = tokio::spawn(async move {
                 if let Some(mut old_h) = prev_handle {
                     tokio::select! {
@@ -1031,8 +1044,8 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                 let (mut current_wtx, w_rx) = tokio::sync::oneshot::channel::<()>();
                 let mut current_agent = agent;
                 let mut current_wh = tokio::spawn(Arc::clone(&current_agent).run_loop(w_rx));
-                let mut started_at = Instant::now();
-                let mut consecutive_restarts: u32 = 0;
+                wd_loop.reset();
+                wd_loop.record_start();
 
                 loop {
                     tokio::select! {
@@ -1047,45 +1060,47 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                                 Err(e) if e.is_panic() => "WorkerAgent task panicked".to_string(),
                                 Err(e) => format!("WorkerAgent task failed: {e}"),
                             };
-                            if started_at.elapsed() >= Duration::from_secs(STABLE_RUN_RESET_SECS) {
-                                consecutive_restarts = 0;
-                            }
-                            consecutive_restarts = consecutive_restarts.saturating_add(1);
                             sup_loop.clear_worker_control();
                             current_agent.stop_active_workload().await;
-                            sup_loop.set_local_worker_snapshot(
-                                WorkerPhase::Error,
-                                Some(reason.clone()),
-                                None,
-                                None,
-                                None,
-                            );
-                            if consecutive_restarts > MAX_WORKER_RESTARTS {
-                                let fatal = format!(
-                                    "{reason}; exhausted {MAX_WORKER_RESTARTS} consecutive restart attempts"
-                                );
-                                eprintln!("[oflo-node] {fatal}");
-                                sup_loop.set_local_worker_snapshot(
-                                    WorkerPhase::Error,
-                                    Some(fatal),
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                sup_loop.clear_worker_control();
-                                break;
-                            }
-                            let delay_ms = compute_restart_backoff_ms(
-                                consecutive_restarts,
-                                WORKER_RESTART_BASE_MS,
-                                WORKER_RESTART_MAX_MS,
-                            );
-                            eprintln!(
-                                "[oflo-node] {reason}; restarting WorkerAgent in {delay_ms}ms (attempt {consecutive_restarts}/{MAX_WORKER_RESTARTS})"
-                            );
+                            let sleep_dur = match wd_loop.record_exit(reason.clone()) {
+                                WatchdogDecision::RestartAfter {
+                                    attempt,
+                                    max_attempts,
+                                    delay,
+                                } => {
+                                    let msg = format!(
+                                        "{reason}; restarting WorkerAgent in {}ms (attempt {attempt}/{max_attempts})",
+                                        delay.as_millis()
+                                    );
+                                    eprintln!("[oflo-node] {msg}");
+                                    sup_loop.set_local_worker_snapshot(
+                                        WorkerPhase::Error,
+                                        Some(msg),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    delay
+                                }
+                                WatchdogDecision::CircuitOpen {
+                                    cooldown,
+                                    reason: cb_reason,
+                                    ..
+                                } => {
+                                    eprintln!("[oflo-node] {cb_reason}");
+                                    sup_loop.set_local_worker_snapshot(
+                                        WorkerPhase::Error,
+                                        Some(cb_reason),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    cooldown
+                                }
+                            };
                             tokio::select! {
                                 _ = &mut stop_rx => break,
-                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = tokio::time::sleep(sleep_dur) => {}
                             }
 
                             // Reload current coordinator URL & paired_host_token so re-pairs are preserved across restarts.
@@ -1120,7 +1135,7 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                             current_agent = next_agent;
                             current_wtx = next_wtx;
                             current_wh = next_wh;
-                            started_at = Instant::now();
+                            wd_loop.record_start();
                         }
                     }
                 }
@@ -1750,5 +1765,31 @@ mod tests {
         let v8_name = preferred_rpc_worker_binary_name();
         std::fs::write(bin.join(v8_name), b"oflo-v8-rpc").unwrap();
         assert_eq!(resolve_node_rpc_exe(&ws, &eng), Some(bin.join(v8_name)));
+    }
+
+    #[test]
+    fn worker_crash_watchdog_bounds_restarts_and_trips_circuit_breaker() {
+        let wd = CrashWatchdog::new("oflo-node/worker-agent", default_worker_watchdog_config());
+        let t0 = Instant::now();
+        for i in 1..=8 {
+            wd.record_start_at(t0);
+            let dec = wd.record_exit_at(t0 + Duration::from_secs(1), "boom");
+            assert!(
+                matches!(dec, WatchdogDecision::RestartAfter { attempt, .. } if attempt == i),
+                "expected RestartAfter attempt {i}, got {dec:?}"
+            );
+        }
+        // 9th consecutive crash trips circuit breaker open with OFLO_ERR_WATCHDOG_OPEN
+        wd.record_start_at(t0);
+        let dec = wd.record_exit_at(t0 + Duration::from_secs(1), "boom");
+        match dec {
+            WatchdogDecision::CircuitOpen {
+                cooldown, reason, ..
+            } => {
+                assert_eq!(cooldown, Duration::from_secs(120));
+                assert!(reason.contains("OFLO_ERR_WATCHDOG_OPEN"));
+            }
+            other => panic!("expected CircuitOpen, got {other:?}"),
+        }
     }
 }

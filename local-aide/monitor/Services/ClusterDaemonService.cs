@@ -909,7 +909,11 @@ public sealed class ClusterDaemonService : IDisposable
             }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
-            catch { }
+            catch (Exception ex)
+            {
+                LastError = $"Cluster daemon auto-restart failed: {ex.Message}";
+                Trace.WriteLine($"[ClusterDaemonService] Auto-restart task error: {ex}");
+            }
             finally
             {
                 Interlocked.Exchange(ref _crashRestartInFlight, 0);
