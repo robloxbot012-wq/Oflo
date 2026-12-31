@@ -28,7 +28,8 @@ pub enum QuantFormat {
     IQ1M = 29,
     BF16 = 30,
     MXFP4 = 39,
-    FP8E4M3 = 40,
+    NVFP4 = 40,
+    FP8E4M3 = 43,
 }
 
 impl QuantFormat {
@@ -51,6 +52,7 @@ impl QuantFormat {
         Self::IQ4XS,
         Self::IQ1M,
         Self::MXFP4,
+        Self::NVFP4,
     ];
 
     pub const fn from_ggml_type(id: u32) -> Option<Self> {
@@ -72,7 +74,8 @@ impl QuantFormat {
             29 => Some(Self::IQ1M),
             30 => Some(Self::BF16),
             39 => Some(Self::MXFP4),
-            40 => Some(Self::FP8E4M3),
+            40 => Some(Self::NVFP4),
+            43 => Some(Self::FP8E4M3),
             _ => None,
         }
     }
@@ -81,6 +84,7 @@ impl QuantFormat {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
             Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            Self::NVFP4 => 64,
             _ => 256,
         }
     }
@@ -93,6 +97,7 @@ impl QuantFormat {
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::MXFP4 => 17,
+            Self::NVFP4 => 36,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -116,10 +121,10 @@ impl QuantFormat {
         matches!(self, Self::MXFP4)
     }
 
-    /// K-tile width in `OfloTile128` 32-row SoA layout (`128` for 32-elem quants, `256` for K/IQ quants).
+    /// K-tile width in `OfloTile128` 32-row SoA layout (`128` for 32/64-elem quants, `256` for K/IQ quants).
     pub const fn tile128_k(self) -> u32 {
         match self {
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => OFLO_TILE128_K_128,
+            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 | Self::NVFP4 => OFLO_TILE128_K_128,
             _ => OFLO_TILE128_K_256,
         }
     }
@@ -141,6 +146,7 @@ impl QuantFormat {
             Self::Q8_0 => 4352,
             Self::IQ4NL => 2304,
             Self::MXFP4 => 2176,
+            Self::NVFP4 => 2304,
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
         }
     }

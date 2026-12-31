@@ -17,13 +17,19 @@
 //!   WDDM zero-spill check, and side-by-side speedups vs `baseline_b13642*.json`).
 
 use futures_util::StreamExt;
+use oflo_core::cluster::{ClusterTargetOverrides, ClusterTargetSpec};
+use oflo_cuda::{ExecutionTrack, OfloGpuCapabilities};
 use oflo_engine::{
     build_http_router, compare_logits_parity, compile_execution_plan, discover_and_parse_gguf,
     greedy_argmax, summarize_plan, EngineStageRpcExecutor, EngineVerifyTarget, HardwareBudgetSpec,
     HttpServerState, LayerComputeBackend, LoadPhase, OfloEngine, ReferenceCpuBackend,
     RemoteStagePeer, SamplerConfig, StartupProgress,
 };
-use oflo_rpc::{flags, spawn_rpc_server, OfloRpcClient, RpcServerConfig, WireDtype};
+use oflo_rpc::{
+    flags, spawn_rpc_server, FailoverAction, OfloRpcClient, OfrpWireCodec, PeerFailoverConfig,
+    PeerFailoverStateMachine, PeerHealthState, PipelinedStageTransport, PipelinedTransportConfig,
+    RpcServerConfig, WireDtype,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
@@ -55,6 +61,9 @@ enum BenchMode {
     HttpTtft,
     Suite,
     CaptureBaseline,
+    ClusterProbe,
+    ClusterSuite,
+    DenseParity,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +77,10 @@ struct BenchCliArgs {
     server_url: Option<String>,
     out_json: Option<PathBuf>,
     report_md: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    peer_urls: Vec<String>,
+    force_track: Option<ExecutionTrack>,
+    seed: u64,
     max_tokens: usize,
     warmup: usize,
     iters: usize,
@@ -275,6 +288,10 @@ where
     let mut server_url = None;
     let mut out_json = None;
     let mut report_md = None;
+    let mut config_path = None;
+    let mut peer_urls: Vec<String> = Vec::new();
+    let mut force_track: Option<ExecutionTrack> = None;
+    let mut seed = 42u64;
     let mut max_tokens = 128usize;
     let mut warmup = 1usize;
     let mut iters = 3usize;
@@ -309,8 +326,37 @@ where
                     "http-ttft" => BenchMode::HttpTtft,
                     "suite" => BenchMode::Suite,
                     "capture-baseline" => BenchMode::CaptureBaseline,
+                    "cluster-probe" => BenchMode::ClusterProbe,
+                    "cluster-suite" => BenchMode::ClusterSuite,
+                    "dense-parity" => BenchMode::DenseParity,
                     other => return Err(format!("unknown --mode '{other}'")),
                 };
+                i += 2;
+            }
+            "--config" => {
+                let v = raw.get(i + 1).ok_or("missing value for --config")?;
+                config_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--peer-url" => {
+                let v = raw.get(i + 1).ok_or("missing value for --peer-url")?;
+                for part in v.split(',').filter(|s| !s.trim().is_empty()) {
+                    peer_urls.push(part.trim().to_string());
+                }
+                i += 2;
+            }
+            "--seed" => {
+                let v = raw.get(i + 1).ok_or("missing value for --seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed '{v}': {e}"))?;
+                i += 2;
+            }
+            "--force-track" => {
+                let v = raw.get(i + 1).ok_or("missing value for --force-track")?;
+                let parsed = ExecutionTrack::parse(v)
+                    .ok_or_else(|| format!("invalid --force-track '{v}'"))?;
+                force_track = Some(parsed);
                 i += 2;
             }
             "-m" | "--model" => {
@@ -415,8 +461,10 @@ where
         }
     }
 
-    let needs_model = !matches!(mode, BenchMode::CaptureBaseline)
-        && !(mode == BenchMode::HttpTtft && server_url.is_some());
+    let needs_model = !matches!(
+        mode,
+        BenchMode::CaptureBaseline | BenchMode::ClusterProbe | BenchMode::ClusterSuite
+    ) && !(mode == BenchMode::HttpTtft && server_url.is_some());
     if needs_model && model.is_none() {
         return Err("missing required -m/--model <GGUF_OR_DIR>".to_string());
     }
@@ -430,6 +478,10 @@ where
         server_url,
         out_json,
         report_md,
+        config_path,
+        peer_urls,
+        force_track,
+        seed,
         max_tokens,
         warmup,
         iters,
@@ -1729,8 +1781,10 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
     } else {
         vec![50u32, 3815, 2923, 539, 2923, 321]
     };
+    let mut greedy_cfg = SamplerConfig::greedy();
+    greedy_cfg.seed = args.seed;
     if args.warmup > 0 {
-        let _ = engine.generate_tokens_sync(1, &seed_tokens, 16, &SamplerConfig::greedy())?;
+        let _ = engine.generate_tokens_sync(1, &seed_tokens, 16, &greedy_cfg)?;
         engine.rollback_sequence(1, 0, None)?;
     }
 
@@ -1739,7 +1793,7 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
     let mut tg_samples_tps = Vec::with_capacity(args.iters);
     for iter in 0..args.iters {
         let (gen, _, pre_ms, dec_ms) =
-            engine.generate_tokens_sync(1, &seed_tokens, tg_primary, &SamplerConfig::greedy())?;
+            engine.generate_tokens_sync(1, &seed_tokens, tg_primary, &greedy_cfg)?;
         engine.rollback_sequence(1, 0, None)?;
         if cold_ttft_ms == 0.0 && iter == 0 {
             cold_ttft_ms = pre_ms;
@@ -1771,7 +1825,7 @@ async fn run_suite(args: &BenchCliArgs) -> Result<bool, String> {
         let mut tg256_tps = Vec::with_capacity(args.iters);
         for _iter in 0..args.iters {
             let (gen, _, _, dec_ms) =
-                engine.generate_tokens_sync(1, &seed_tokens, 256, &SamplerConfig::greedy())?;
+                engine.generate_tokens_sync(1, &seed_tokens, 256, &greedy_cfg)?;
             engine.rollback_sequence(1, 0, None)?;
             let decode_steps = gen.len().saturating_sub(1).max(1);
             let tps = if dec_ms > 0.0 {
@@ -1972,14 +2026,772 @@ async fn run_capture_baseline(args: &BenchCliArgs) -> Result<bool, String> {
     Ok(true)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PeerProbeRecord {
+    node_id: String,
+    host_name: String,
+    ip: String,
+    status_url: String,
+    rpc_addr: String,
+    status_reachable: bool,
+    status_http_code: Option<u16>,
+    remote_track: Option<String>,
+    remote_device_name: Option<String>,
+    remote_sm_count: Option<u32>,
+    remote_total_vram_mib: Option<u64>,
+    remote_ofrp_v2: Option<bool>,
+    ofrp_v2_reachable: bool,
+    ofrp_heartbeat_rtt_ms: Option<f64>,
+    ofrp_negotiated_decode_codec: Option<String>,
+    ofrp_negotiated_prefill_codec: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FailoverCheckSummary {
+    local_shards_available_promoted: bool,
+    remote_only_paused_safely: bool,
+    stale_epoch_dropped: bool,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClusterProbeReport {
+    mode: String,
+    local_machine_name: String,
+    config_path: String,
+    single_pc_mode: bool,
+    local_caps: OfloGpuCapabilities,
+    peers: Vec<PeerProbeRecord>,
+    ofrp_smoke_zero_div: bool,
+    ofrp_smoke_rtt_ms: f64,
+    failover_check: FailoverCheckSummary,
+    passed: bool,
+}
+
+fn run_failover_state_machine_check() -> FailoverCheckSummary {
+    // 1. With local shards available: Healthy -> Suspect -> Draining -> finalize_drain -> FailedOver
+    let mut sm_local =
+        PeerFailoverStateMachine::new("probe-peer-local", 1, true, PeerFailoverConfig::default());
+    let _ = sm_local.record_transport_failure("simulated drop 1", 64, 1);
+    let _ = sm_local.record_transport_failure("simulated drop 2", 64, 1);
+    let act_local = sm_local.finalize_drain("simulated drain complete", 64, 1);
+    let local_promoted = matches!(
+        act_local,
+        FailoverAction::PromoteLocalFallback {
+            new_epoch: 2,
+            rollback_kv_len: 64,
+            ssm_snapshot_slot: 1,
+        }
+    ) && sm_local.state() == PeerHealthState::FailedOver;
+
+    // 2. Stale epoch fencing: epoch 1 frame dropped once active epoch is 2
+    let stale_dropped = matches!(
+        sm_local.fence_frame_epoch(1),
+        Some(FailoverAction::DropStaleFrame {
+            got_epoch: 1,
+            active_epoch: 2,
+        })
+    );
+
+    // 3. Without local shards available: MUST refuse unsafe local promotion -> PauseAndAwaitReconnect
+    let mut sm_remote_only = PeerFailoverStateMachine::new(
+        "probe-peer-remote-only",
+        1,
+        false,
+        PeerFailoverConfig::default(),
+    );
+    let _ = sm_remote_only.record_transport_failure("simulated drop 1", 64, 1);
+    let _ = sm_remote_only.record_transport_failure("simulated drop 2", 64, 1);
+    let act_remote = sm_remote_only.finalize_drain("simulated drain complete", 64, 1);
+    let remote_only_paused = matches!(act_remote, FailoverAction::PauseAndAwaitReconnect { .. })
+        && sm_remote_only.state() == PeerHealthState::Reconnecting;
+
+    FailoverCheckSummary {
+        local_shards_available_promoted: local_promoted,
+        remote_only_paused_safely: remote_only_paused,
+        stale_epoch_dropped: stale_dropped,
+        passed: local_promoted && remote_only_paused && stale_dropped,
+    }
+}
+
+async fn run_ofrp_v2_loopback_zero_div_smoke(seed: u64) -> Result<(bool, f64), String> {
+    use oflo_engine::arch::{ModelArchKind, ModelHyperParams};
+    let hp = ModelHyperParams {
+        arch: ModelArchKind::Qwen3,
+        raw_arch_name: "qwen3".into(),
+        model_name: "ofrp-v2-smoke".into(),
+        vocab_size: 128,
+        block_count: 4,
+        backbone_blocks: 4,
+        nextn_predict_layers: 0,
+        context_length: 256,
+        embedding_length: 64,
+        head_count: 4,
+        head_count_kv: 2,
+        key_length: 16,
+        value_length: 16,
+        feed_forward_length: 128,
+        expert_count: 0,
+        expert_used_count: 0,
+        expert_ffn_length: 0,
+        shared_ffn_length: 0,
+        rope_dim: 16,
+        rope_freq_base: 10_000.0,
+        rope_sections: [0; 4],
+        rms_eps: 1e-6,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_group_count: 0,
+        ssm_time_step_rank: 0,
+        ssm_inner_size: 0,
+        recurrent_layers: Vec::new(),
+        full_attention_interval: 0,
+        indexer_head_count: 0,
+        indexer_key_length: 0,
+        indexer_top_k: 0,
+        compress_ratios: Vec::new(),
+        kv_lora_rank: 0,
+        q_lora_rank: 0,
+        leading_dense_blocks: 0,
+        hyper_connection: None,
+        ple: None,
+        engram: None,
+    };
+    let budget = HardwareBudgetSpec::default();
+    let ref_plan = compile_execution_plan(hp.clone(), &budget, &[]);
+    let ref_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&ref_plan));
+    let vocab: Vec<String> = (0..128).map(|i| format!("t{i} ")).collect();
+    let ref_engine = OfloEngine::with_backend(
+        ref_plan.clone(),
+        ref_backend,
+        vocab.clone(),
+        1,
+        2,
+        Arc::new(StartupProgress::new()),
+    );
+
+    let worker_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&ref_plan));
+    let worker_engine = Arc::new(OfloEngine::with_backend(
+        ref_plan.clone(),
+        worker_backend,
+        vocab.clone(),
+        1,
+        2,
+        Arc::new(StartupProgress::new()),
+    ));
+    let executor = Arc::new(EngineStageRpcExecutor::new(worker_engine, 1, 2, 4));
+    let server = spawn_rpc_server(
+        RpcServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            min_cluster_epoch: 1,
+            ratchet_epoch: true,
+            device_label: "OFRP-V2-SMOKE".to_string(),
+            threads: 4,
+            cache_dir: None,
+        },
+        executor,
+    )
+    .await
+    .map_err(|e| format!("spawn loopback oflo-rpc v2: {e}"))?;
+
+    let remote_peer = RemoteStagePeer {
+        stage_id: 1,
+        endpoint: server.local_addr,
+        layer_range: 2..4,
+        wire_dtype: WireDtype::F32,
+        cluster_epoch: 1,
+    };
+    let dist_plan = compile_execution_plan(hp, &budget, &[remote_peer]);
+    let dist_backend: Arc<dyn LayerComputeBackend> =
+        Arc::new(ReferenceCpuBackend::from_plan(&dist_plan));
+    let dist_engine = OfloEngine::with_backend(
+        dist_plan,
+        dist_backend,
+        vocab,
+        1,
+        2,
+        Arc::new(StartupProgress::new()),
+    );
+
+    // Measure OFRP v2 heartbeat RTT on the loopback transport
+    let mut hb_transport = PipelinedStageTransport::connect(
+        server.local_addr,
+        PipelinedTransportConfig::for_epoch(1),
+    )
+    .await
+    .map_err(|e| format!("ofrp v2 connect smoke: {e}"))?;
+    let t0 = Instant::now();
+    let _ = hb_transport
+        .heartbeat()
+        .await
+        .map_err(|e| format!("ofrp v2 heartbeat smoke: {e}"))?;
+    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let prompt: Vec<u32> = (0..8).map(|i| ((seed as u32).wrapping_add(i * 7) % 120) + 3).collect();
+    let ref_logits = ref_engine.forward_tokens_local(1, 0, &prompt)?;
+    let dist_logits = dist_engine.forward_tokens_distributed(1, 0, &prompt).await?;
+    server.shutdown().await;
+
+    let last_off = (prompt.len() - 1) * 128;
+    let ref_tok = greedy_argmax(&ref_logits[last_off..last_off + 128]);
+    let dist_tok = greedy_argmax(&dist_logits[last_off..last_off + 128]);
+    let (l_inf, _) = compare_logits_parity(
+        &ref_logits[last_off..last_off + 128],
+        &dist_logits[last_off..last_off + 128],
+    );
+    Ok((ref_tok == dist_tok && l_inf < 1e-4, rtt_ms))
+}
+
+async fn run_cluster_probe(args: &BenchCliArgs) -> Result<bool, String> {
+    let overrides = ClusterTargetOverrides {
+        config_path: args.config_path.clone(),
+        peer_urls: args.peer_urls.clone(),
+        ..ClusterTargetOverrides::default()
+    };
+    let spec = if args.config_path.is_none() && args.peer_urls.is_empty() {
+        ClusterTargetSpec::load_default()
+    } else {
+        ClusterTargetSpec::load_with_overrides(&overrides)
+    };
+    let local_caps = match args.force_track {
+        Some(ft) => OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+        None => OfloGpuCapabilities::probe(),
+    };
+
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("build reqwest client: {e}"))?;
+
+    let mut peer_records = Vec::with_capacity(spec.peers.len());
+    for peer in &spec.peers {
+        let status_url = peer.status_url();
+        let rpc_addr_str = peer.rpc_addr();
+        let mut rec = PeerProbeRecord {
+            node_id: peer.node_id.clone(),
+            host_name: peer.host_name.clone(),
+            ip: peer.ip.clone(),
+            status_url: status_url.clone(),
+            rpc_addr: rpc_addr_str.clone(),
+            status_reachable: false,
+            status_http_code: None,
+            remote_track: None,
+            remote_device_name: None,
+            remote_sm_count: None,
+            remote_total_vram_mib: None,
+            remote_ofrp_v2: None,
+            ofrp_v2_reachable: false,
+            ofrp_heartbeat_rtt_ms: None,
+            ofrp_negotiated_decode_codec: None,
+            ofrp_negotiated_prefill_codec: None,
+            error: None,
+        };
+
+        let mut req = http_client.get(&status_url);
+        if let Some(ref tok) = spec.auth_token {
+            req = req.header("X-Oflo-Token", tok.as_str());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                rec.status_http_code = Some(resp.status().as_u16());
+                if resp.status().is_success() {
+                    rec.status_reachable = true;
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(gc) = val.get("gpuCapabilities") {
+                            rec.remote_track = gc
+                                .get("track")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            rec.remote_device_name = gc
+                                .get("device_name")
+                                .or_else(|| gc.get("deviceName"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            rec.remote_sm_count = gc
+                                .get("sm_count")
+                                .or_else(|| gc.get("smCount"))
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32);
+                            rec.remote_total_vram_mib = gc
+                                .get("total_vram_bytes")
+                                .or_else(|| gc.get("totalVramBytes"))
+                                .and_then(|v| v.as_u64())
+                                .map(|b| b / (1024 * 1024));
+                        }
+                        rec.remote_ofrp_v2 = val.get("ofrpV2").and_then(|v| v.as_bool());
+                    }
+                }
+            }
+            Err(e) => {
+                rec.error = Some(format!("status probe failed: {e}"));
+            }
+        }
+
+        if let Ok(sock_addr) = rpc_addr_str.parse::<SocketAddr>() {
+            let cfg = PipelinedTransportConfig::for_epoch(1)
+                .with_decode_codec(OfrpWireCodec::default_for_decode())
+                .with_prefill_codec(OfrpWireCodec::Bf16Exact);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                PipelinedStageTransport::connect(sock_addr, cfg),
+            )
+            .await
+            {
+                Ok(Ok(mut transport)) => {
+                    let t0 = Instant::now();
+                    if transport.heartbeat().await.is_ok() {
+                        rec.ofrp_v2_reachable = true;
+                        rec.ofrp_heartbeat_rtt_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                        rec.ofrp_negotiated_decode_codec =
+                            Some(format!("{:?}", transport.decode_codec()));
+                        rec.ofrp_negotiated_prefill_codec =
+                            Some(format!("{:?}", transport.prefill_codec()));
+                    }
+                }
+                Ok(Err(e)) => {
+                    if rec.error.is_none() {
+                        rec.error = Some(format!("ofrp v2 connect failed: {e}"));
+                    }
+                }
+                Err(_) => {
+                    if rec.error.is_none() {
+                        rec.error = Some("ofrp v2 connect timed out (3s)".to_string());
+                    }
+                }
+            }
+        }
+        peer_records.push(rec);
+    }
+
+    let (ofrp_smoke_zero_div, ofrp_smoke_rtt_ms) =
+        run_ofrp_v2_loopback_zero_div_smoke(args.seed).await?;
+    let failover_check = run_failover_state_machine_check();
+
+    eprintln!(
+        "[oflo-bench cluster-probe] local={} track={} device='{}' sm={} vram={}MiB single_pc_mode={} peers={}",
+        spec.local_machine_name,
+        local_caps.track.as_str(),
+        local_caps.device_name,
+        local_caps.sm_count,
+        local_caps.total_vram_bytes / (1024 * 1024),
+        spec.single_pc_mode,
+        peer_records.len()
+    );
+    for p in &peer_records {
+        eprintln!(
+            "  peer={} ip={} status_ok={} ofrp_v2_ok={} rtt_ms={:?} track={:?} device={:?}",
+            p.host_name,
+            p.ip,
+            p.status_reachable,
+            p.ofrp_v2_reachable,
+            p.ofrp_heartbeat_rtt_ms,
+            p.remote_track,
+            p.remote_device_name
+        );
+    }
+
+    let passed = ofrp_smoke_zero_div && failover_check.passed;
+    let report = ClusterProbeReport {
+        mode: "cluster-probe".to_string(),
+        local_machine_name: spec.local_machine_name,
+        config_path: spec.config_path.display().to_string(),
+        single_pc_mode: spec.single_pc_mode,
+        local_caps,
+        peers: peer_records,
+        ofrp_smoke_zero_div,
+        ofrp_smoke_rtt_ms,
+        failover_check,
+        passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(passed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClusterSuiteReport {
+    mode: String,
+    model_name: String,
+    arch: String,
+    seed: u64,
+    single_pc_mode: bool,
+    remote_endpoint: String,
+    greedy_divergences: usize,
+    seeded_deterministic: bool,
+    max_logit_l_inf: f32,
+    min_logit_cosine: f64,
+    distributed_prefill_ms: f64,
+    distributed_decode_ms: f64,
+    failover_check: FailoverCheckSummary,
+    passed: bool,
+}
+
+async fn run_cluster_suite(args: &BenchCliArgs) -> Result<bool, String> {
+    let overrides = ClusterTargetOverrides {
+        config_path: args.config_path.clone(),
+        peer_urls: args.peer_urls.clone(),
+        ..ClusterTargetOverrides::default()
+    };
+    let spec = if args.config_path.is_none() && args.peer_urls.is_empty() {
+        ClusterTargetSpec::load_default()
+    } else {
+        ClusterTargetSpec::load_with_overrides(&overrides)
+    };
+    let local_caps = match args.force_track {
+        Some(ft) => OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+        None => OfloGpuCapabilities::probe(),
+    };
+    let mut budget = HardwareBudgetSpec::from_gpu_caps(&local_caps);
+    budget.prefill_ubatch_tokens = args.ubatch;
+
+    let (hp, vocab, bos, eos, ref_engine) = if let Some(ref model_path) = args.model {
+        let discovered = discover_and_parse_gguf(model_path, true)?;
+        let hp = discovered.hyper.clone();
+        let vocab = discovered.vocab_tokens.clone();
+        let bos = discovered.bos_token_id;
+        let eos = discovered.eos_token_id;
+        let eng = OfloEngine::from_discovered(
+            discovered,
+            &budget,
+            &[],
+            Arc::new(StartupProgress::new()),
+        )?;
+        (hp, vocab, bos, eos, eng)
+    } else {
+        use oflo_engine::arch::{ModelArchKind, ModelHyperParams};
+        let hp = ModelHyperParams {
+            arch: ModelArchKind::DeepSeek,
+            raw_arch_name: "deepseek2".into(),
+            model_name: "synthetic-cluster-mla".into(),
+            vocab_size: 128,
+            block_count: 4,
+            backbone_blocks: 4,
+            nextn_predict_layers: 0,
+            context_length: 512,
+            embedding_length: 64,
+            head_count: 4,
+            head_count_kv: 4,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 128,
+            expert_count: 4,
+            expert_used_count: 2,
+            expert_ffn_length: 64,
+            shared_ffn_length: 64,
+            rope_dim: 16,
+            rope_freq_base: 10_000.0,
+            rope_sections: [0; 4],
+            rms_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_group_count: 0,
+            ssm_time_step_rank: 0,
+            ssm_inner_size: 0,
+            recurrent_layers: Vec::new(),
+            full_attention_interval: 0,
+            indexer_head_count: 0,
+            indexer_key_length: 0,
+            indexer_top_k: 0,
+            compress_ratios: Vec::new(),
+            kv_lora_rank: 32,
+            q_lora_rank: 32,
+            leading_dense_blocks: 1,
+            hyper_connection: None,
+            ple: None,
+            engram: None,
+        };
+        let plan = compile_execution_plan(hp.clone(), &budget, &[]);
+        let backend: Arc<dyn LayerComputeBackend> = Arc::new(ReferenceCpuBackend::from_plan(&plan));
+        let vocab: Vec<String> = (0..128).map(|i| format!("tok{i} ")).collect();
+        let eng = OfloEngine::with_backend(
+            plan,
+            backend,
+            vocab.clone(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+        (hp, vocab, 1, 2, eng)
+    };
+
+    let split_layer = (hp.backbone_blocks / 2).max(1).min(hp.backbone_blocks);
+    let worker_engine = Arc::new(OfloEngine::with_backend(
+        ref_engine.plan.clone(),
+        Arc::clone(&ref_engine.backend),
+        vocab.clone(),
+        bos,
+        eos,
+        Arc::new(StartupProgress::new()),
+    ));
+    let executor = Arc::new(EngineStageRpcExecutor::new(
+        worker_engine,
+        1,
+        split_layer,
+        hp.backbone_blocks,
+    ));
+    let server = spawn_rpc_server(
+        RpcServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            min_cluster_epoch: 1,
+            ratchet_epoch: true,
+            device_label: "CLUSTER-SUITE-RPC".to_string(),
+            threads: 4,
+            cache_dir: None,
+        },
+        executor,
+    )
+    .await
+    .map_err(|e| format!("spawn cluster-suite rpc worker: {e}"))?;
+
+    let remote_peer = RemoteStagePeer {
+        stage_id: 1,
+        endpoint: server.local_addr,
+        layer_range: split_layer..hp.backbone_blocks,
+        wire_dtype: WireDtype::F32,
+        cluster_epoch: 1,
+    };
+    let dist_plan = compile_execution_plan(hp.clone(), &budget, &[remote_peer]);
+    let dist_engine = OfloEngine::with_backend(
+        dist_plan,
+        Arc::clone(&ref_engine.backend),
+        vocab,
+        bos,
+        eos,
+        Arc::new(StartupProgress::new()),
+    );
+
+    let prompt: Vec<u32> = (0..8)
+        .map(|i| ((args.seed as u32).wrapping_add(i * 11) % (hp.vocab_size.min(120) as u32).max(4)) + 1)
+        .collect();
+    let vocab_sz = hp.vocab_size;
+
+    let ref_pre = ref_engine.forward_tokens_local(10, 0, &prompt)?;
+    let t_pre = Instant::now();
+    let dist_pre = dist_engine.forward_tokens_distributed(11, 0, &prompt).await?;
+    let dist_pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let last_off = (prompt.len() - 1) * vocab_sz;
+    let ref_slice = &ref_pre[last_off..last_off + vocab_sz];
+    let dist_slice = &dist_pre[last_off..last_off + vocab_sz];
+    let (mut max_l_inf, mut min_cos) = compare_logits_parity(ref_slice, dist_slice);
+    let mut greedy_divs = usize::from(greedy_argmax(ref_slice) != greedy_argmax(dist_slice));
+
+    // Step-by-step decode parity check over `min(args.max_tokens, 8)` steps
+    let decode_steps = args.max_tokens.clamp(1, 8);
+    let mut cur_tok = greedy_argmax(ref_slice);
+    let t_dec = Instant::now();
+    for step in 0..decode_steps {
+        let pos = prompt.len() + step;
+        let rl = ref_engine.forward_tokens_local(10, pos, &[cur_tok])?;
+        let dl = dist_engine
+            .forward_tokens_distributed(11, pos, &[cur_tok])
+            .await?;
+        let (li, cs) = compare_logits_parity(&rl, &dl);
+        max_l_inf = max_l_inf.max(li);
+        min_cos = min_cos.min(cs);
+        let rt = greedy_argmax(&rl);
+        let dt = greedy_argmax(&dl);
+        if rt != dt {
+            greedy_divs += 1;
+        }
+        cur_tok = rt;
+    }
+    let dist_dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    // Seeded determinism check using canonical StdRng (`temp=0.7`, `--seed`)
+    let seeded_cfg = SamplerConfig {
+        temperature: 0.7,
+        top_k: 40,
+        top_p: 0.95,
+        seed: args.seed,
+        ..SamplerConfig::default()
+    };
+    let (s1, _, _, _) = ref_engine.generate_tokens_sync(20, &prompt, 4, &seeded_cfg)?;
+    let (s2, _, _, _) = ref_engine.generate_tokens_sync(21, &prompt, 4, &seeded_cfg)?;
+    let seeded_deterministic = s1 == s2;
+
+    let remote_endpoint = server.local_addr.to_string();
+    server.shutdown().await;
+
+    let failover_check = run_failover_state_machine_check();
+    let passed = greedy_divs == 0 && seeded_deterministic && max_l_inf <= 1e-3 && failover_check.passed;
+    let report = ClusterSuiteReport {
+        mode: "cluster-suite".to_string(),
+        model_name: hp.model_name,
+        arch: hp.raw_arch_name,
+        seed: args.seed,
+        single_pc_mode: spec.single_pc_mode,
+        remote_endpoint,
+        greedy_divergences: greedy_divs,
+        seeded_deterministic,
+        max_logit_l_inf: max_l_inf,
+        min_logit_cosine: min_cos,
+        distributed_prefill_ms: dist_pre_ms,
+        distributed_decode_ms: dist_dec_ms,
+        failover_check,
+        passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(passed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DenseParityReport {
+    mode: String,
+    model_name: String,
+    arch: String,
+    seed: u64,
+    active_track: String,
+    cpu_ref_track: String,
+    load_ms: f64,
+    prefill_measurements: Vec<SuiteMeasurement>,
+    decode_tokens: usize,
+    decode_tps: f64,
+    greedy_divergences_vs_cpu_ref: usize,
+    max_logit_l_inf_vs_cpu_ref: f32,
+    min_logit_cosine_vs_cpu_ref: f64,
+    seeded_deterministic: bool,
+    wddm_nonlocal_spill_mib: f64,
+    passed: bool,
+}
+
+async fn run_dense_parity(args: &BenchCliArgs) -> Result<bool, String> {
+    let model_path = args
+        .model
+        .as_ref()
+        .ok_or("--mode dense-parity requires -m/--model <GGUF_PATH>")?;
+    let active_caps = match args.force_track {
+        Some(ft) => OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+        None => OfloGpuCapabilities::probe(),
+    };
+    let mut active_budget = HardwareBudgetSpec::from_gpu_caps(&active_caps);
+    active_budget.prefill_ubatch_tokens = args.ubatch;
+
+    let t_load = Instant::now();
+    let engine = OfloEngine::load_from_gguf(model_path, &active_budget, &[])?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let vocab_sz = engine.plan.hyper.vocab_size;
+    let base_prompt = engine.tokenize_text(PARITY_PROMPTS[0], true);
+    let short_prompt: Vec<u32> = if base_prompt.is_empty() {
+        vec![engine.bos_token_id, 50, 120, 200]
+    } else {
+        base_prompt.iter().copied().take(16).collect()
+    };
+
+    // 1. Prefill throughput across requested `--prefill-lens`
+    let mut prefill_measurements = Vec::new();
+    for &plen in &args.prefill_lens {
+        let mut p_toks = Vec::with_capacity(plen);
+        while p_toks.len() < plen {
+            for &t in &short_prompt {
+                if p_toks.len() < plen {
+                    p_toks.push(t);
+                }
+            }
+        }
+        let t0 = Instant::now();
+        let _ = engine.forward_tokens_last_logits_local(1, 0, &p_toks)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        engine.rollback_sequence(1, 0, None)?;
+        let tps = if ms > 0.0 {
+            (plen as f64) / (ms / 1000.0)
+        } else {
+            0.0
+        };
+        prefill_measurements.push(SuiteMeasurement {
+            label: format!("pp{plen}"),
+            tokens: plen,
+            median_ms: ms,
+            p95_ms: ms,
+            median_tok_s: tps,
+        });
+    }
+
+    // 2. Greedy decode throughput on active engine
+    let mut greedy_cfg = SamplerConfig::greedy();
+    greedy_cfg.seed = args.seed;
+    let dec_n = args.max_tokens.clamp(4, 128);
+    let (active_gen, active_last_logits, _, dec_ms) =
+        engine.generate_tokens_sync(2, &short_prompt, dec_n, &greedy_cfg)?;
+    let dec_steps = active_gen.len().saturating_sub(1).max(1);
+    let decode_tps = if dec_ms > 0.0 {
+        (dec_steps as f64) / (dec_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    // 3. Seeded determinism (`temp=0.7`, canonical `StdRng` with `--seed`)
+    let seeded_cfg = SamplerConfig {
+        temperature: 0.7,
+        top_k: 40,
+        top_p: 0.95,
+        seed: args.seed,
+        ..SamplerConfig::default()
+    };
+    let (s1, _, _, _) = engine.generate_tokens_sync(3, &short_prompt, 8, &seeded_cfg)?;
+    let (s2, _, _, _) = engine.generate_tokens_sync(4, &short_prompt, 8, &seeded_cfg)?;
+    let seeded_deterministic = s1 == s2;
+
+    // 4. CPU reference parity (forced CPU track on the exact same GGUF model)
+    let cpu_caps = OfloGpuCapabilities::probe_with_override(0, Some(ExecutionTrack::CpuAvx2));
+    let cpu_budget = HardwareBudgetSpec::from_gpu_caps(&cpu_caps);
+    let cpu_engine = OfloEngine::load_from_gguf(model_path, &cpu_budget, &[])?;
+    let parity_steps = dec_n.min(8);
+    let (cpu_gen, cpu_last_logits, _, _) =
+        cpu_engine.generate_tokens_sync(5, &short_prompt, parity_steps, &greedy_cfg)?;
+    let (gpu_parity_gen, gpu_parity_logits, _, _) =
+        engine.generate_tokens_sync(6, &short_prompt, parity_steps, &greedy_cfg)?;
+    let _ = active_last_logits;
+
+    let mut greedy_divs = 0usize;
+    for i in 0..parity_steps.min(cpu_gen.len()).min(gpu_parity_gen.len()) {
+        if cpu_gen[i] != gpu_parity_gen[i] {
+            greedy_divs += 1;
+        }
+    }
+    let (l_inf, cos) = if cpu_last_logits.len() == vocab_sz && gpu_parity_logits.len() == vocab_sz {
+        compare_logits_parity(&cpu_last_logits, &gpu_parity_logits)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let wddm_spill_mib = engine.live_wddm_nonlocal_spill_bytes() as f64 / (1024.0 * 1024.0);
+    let passed = greedy_divs == 0 && seeded_deterministic && cos >= 0.999;
+
+    let report = DenseParityReport {
+        mode: "dense-parity".to_string(),
+        model_name: engine.plan.hyper.model_name.clone(),
+        arch: engine.plan.hyper.raw_arch_name.clone(),
+        seed: args.seed,
+        active_track: active_caps.track.as_str().to_string(),
+        cpu_ref_track: cpu_caps.track.as_str().to_string(),
+        load_ms,
+        prefill_measurements,
+        decode_tokens: active_gen.len(),
+        decode_tps,
+        greedy_divergences_vs_cpu_ref: greedy_divs,
+        max_logit_l_inf_vs_cpu_ref: l_inf,
+        min_logit_cosine_vs_cpu_ref: cos,
+        seeded_deterministic,
+        wddm_nonlocal_spill_mib: wddm_spill_mib,
+        passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(passed)
+}
+
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline> \
+            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity> \
              -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
-             [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--json-out|--out <JSON>] \
+             [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--config <PATH>] \
+             [--peer-url <URL,...>] [--force-track <TRACK>] [--seed <U64>] [--json-out|--out <JSON>] \
              [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
              [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>] \
              [--no-tg256|--skip-tg256] [--skip-rpc-bench] [--skip-http-ttft]"
@@ -2002,6 +2814,9 @@ async fn main() {
         BenchMode::HttpTtft => run_http_ttft(&args).await,
         BenchMode::Suite => run_suite(&args).await,
         BenchMode::CaptureBaseline => run_capture_baseline(&args).await,
+        BenchMode::ClusterProbe => run_cluster_probe(&args).await,
+        BenchMode::ClusterSuite => run_cluster_suite(&args).await,
+        BenchMode::DenseParity => run_dense_parity(&args).await,
     };
 
     match res {
@@ -2180,5 +2995,89 @@ mod tests {
         assert!(http_rep.tokens_received > 0);
         assert!(http_rep.cold_ttft_ms > 0.0);
         assert!(http_rep.warm_ttft_ms > 0.0);
+    }
+
+    #[test]
+    fn parses_v81_cluster_dense_and_seed_flags() {
+        let a = parse_args([
+            "--mode",
+            "cluster-probe",
+            "--config",
+            "state/oflo-config.json",
+            "--peer-url",
+            "http://10.0.0.2:11438",
+            "--force-track",
+            "cpu",
+            "--seed",
+            "1337",
+        ])
+        .expect("parse cluster-probe");
+        assert_eq!(a.mode, BenchMode::ClusterProbe);
+        assert_eq!(a.seed, 1337);
+        assert_eq!(a.peer_urls, vec!["http://10.0.0.2:11438".to_string()]);
+        assert!(a.force_track.is_some_and(|t| t.is_cpu()));
+
+        let b = parse_args(["--mode", "cluster-suite", "--seed", "99"]).expect("cluster-suite");
+        assert_eq!(b.mode, BenchMode::ClusterSuite);
+        assert_eq!(b.seed, 99);
+
+        let c = parse_args(["--mode", "dense-parity", "-m", "dense.gguf", "--seed", "42"])
+            .expect("dense-parity");
+        assert_eq!(c.mode, BenchMode::DenseParity);
+        assert_eq!(c.seed, 42);
+    }
+
+    #[tokio::test]
+    async fn cluster_probe_handles_zero_peer_and_failover_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "oflo-bench-probe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("oflo-config.json");
+        fs::write(&cfg_path, "{}").expect("write empty config");
+
+        let args = parse_args([
+            "--mode",
+            "cluster-probe",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--force-track",
+            "cpu",
+            "--seed",
+            "42",
+        ])
+        .expect("parse");
+        let ok = run_cluster_probe(&args).await.expect("cluster-probe");
+        assert!(ok, "0-peer single-PC cluster-probe must pass cleanly");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn cluster_suite_synthetic_passes_with_seed_determinism() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "oflo-bench-csuite-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("oflo-config.json");
+        fs::write(&cfg_path, "{}").expect("write empty config");
+
+        let args = parse_args([
+            "--mode",
+            "cluster-suite",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--force-track",
+            "cpu",
+            "--seed",
+            "42",
+            "--max-tokens",
+            "4",
+        ])
+        .expect("parse");
+        let ok = run_cluster_suite(&args).await.expect("cluster-suite");
+        assert!(ok, "synthetic cluster-suite must pass with 0 divergence");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

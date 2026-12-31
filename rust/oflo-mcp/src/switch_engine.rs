@@ -21,6 +21,8 @@ pub struct SwitchEngineOptions {
     pub context_mode: Option<ContextWindowMode>,
     pub manual_context_tokens: Option<i32>,
     pub strata_mode: Option<oflo_core::StrataMode>,
+    /// Override for native v8 `oflo-engine` preference (`None` defaults to `true`).
+    pub prefer_v8: Option<bool>,
     pub dry_run: bool,
     pub engine_dir_override: Option<PathBuf>,
     pub models_dir_override: Option<PathBuf>,
@@ -39,6 +41,7 @@ pub fn parse_engine_args(
     let mut context_mode: Option<ContextWindowMode> = None;
     let mut manual_context_tokens: Option<i32> = None;
     let mut strata_mode: Option<oflo_core::StrataMode> = None;
+    let mut prefer_v8: Option<bool> = None;
     let mut dry_run = false;
     let mut engine_dir_override = None;
     let mut models_dir_override = None;
@@ -79,6 +82,31 @@ pub fn parse_engine_args(
             }
             "--dry-run" => {
                 dry_run = true;
+            }
+            "--prefer-v8" => {
+                prefer_v8 = Some(true);
+            }
+            "--legacy-engine" => {
+                prefer_v8 = Some(false);
+            }
+            "--engine" => {
+                i += 1;
+                if i < args.len() {
+                    let raw = args[i].trim().to_ascii_lowercase();
+                    prefer_v8 = match raw.as_str() {
+                        "oflo-engine" | "oflo-engine-v8" | "v8" => Some(true),
+                        "llama-server" | "ollama" | "legacy" => Some(false),
+                        _ => prefer_v8,
+                    };
+                }
+            }
+            other if other.starts_with("--engine=") => {
+                let raw = other["--engine=".len()..].trim().to_ascii_lowercase();
+                prefer_v8 = match raw.as_str() {
+                    "oflo-engine" | "oflo-engine-v8" | "v8" => Some(true),
+                    "llama-server" | "ollama" | "legacy" => Some(false),
+                    _ => prefer_v8,
+                };
             }
             "--strata" => {
                 i += 1;
@@ -161,6 +189,7 @@ pub fn parse_engine_args(
         context_mode,
         manual_context_tokens,
         strata_mode,
+        prefer_v8,
         dry_run,
         engine_dir_override,
         models_dir_override,
@@ -235,6 +264,7 @@ fn to_engine_plan_options(store: &OfloConfigStore, opts: &SwitchEngineOptions) -
         manual_context_tokens_override: opts.manual_context_tokens,
         slot_mode_override: opts.slot_mode,
         strata_mode_override: opts.strata_mode,
+        prefer_v8: opts.prefer_v8,
         dry_run: opts.dry_run,
     }
 }
@@ -343,7 +373,8 @@ pub async fn run_cli(args: &[String]) -> i32 {
         || opts.kv_cache_type.is_some()
         || opts.context_mode.is_some()
         || opts.manual_context_tokens.is_some()
-        || opts.slot_mode == Some(SlotAllocationMode::Auto);
+        || opts.slot_mode == Some(SlotAllocationMode::Auto)
+        || opts.prefer_v8.is_some();
 
     let outcome_res = if !has_extended_overrides {
         switch_engine_atomic(

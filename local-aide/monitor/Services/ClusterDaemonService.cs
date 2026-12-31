@@ -431,6 +431,7 @@ public sealed class ClusterDaemonService : IDisposable
                     {
                         string t = (raw ?? "").Trim();
                         if (!string.IsNullOrEmpty(t)
+                            && !Domain.LanAddressPolicy.IsLocalSelfIp(t)
                             && !remoteTargets.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
                         {
                             remoteTargets.Add(t);
@@ -535,6 +536,7 @@ public sealed class ClusterDaemonService : IDisposable
             {
                 string t = (raw ?? "").Trim();
                 if (!string.IsNullOrEmpty(t)
+                    && !Domain.LanAddressPolicy.IsLocalSelfIp(t)
                     && !ips.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
                 {
                     ips.Add(t);

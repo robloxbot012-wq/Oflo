@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const OFLO_BW_MAGIC: [u8; 8] = *b"OFLOBW01";
-pub const OFLO_BW_VERSION: u32 = 1;
+pub const OFLO_BW_VERSION: u32 = 2;
 pub const OFLO_BW_HEADER_SECTOR_BYTES: u64 = SECTOR_SIZE_4K;
 
 /// Zen 5 AVX-512 ZMM register alignment (64 bytes).

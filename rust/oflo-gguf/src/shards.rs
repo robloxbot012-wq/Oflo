@@ -1699,6 +1699,48 @@ mod tests {
     }
 
     #[test]
+    fn five_shard_split_discovery_and_canonical_tensor_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "oflo-gguf-5shard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut paths = Vec::new();
+        for i in 0..5u32 {
+            let p = dir.join(format!("deepseek-0000{}-of-00005.gguf", i + 1));
+            let name = format!("blk.{i}.ffn_gate_exps.weight");
+            fs::write(
+                &p,
+                build_synth_shard(i, 5, &name, 64 * 1024, (0x10 + i) as u8, i == 0),
+            )
+            .unwrap();
+            paths.push(p);
+        }
+
+        // Open via shard 0, via shard 3, and via directory: all must discover all 5 shards in order
+        let m0 = GgufModel::open(&paths[0]).expect("open 5-shard via shard 0");
+        let m3 = GgufModel::open(&paths[3]).expect("open 5-shard via shard 3");
+        let md = GgufModel::open(&dir).expect("open 5-shard via dir");
+
+        for m in [&m0, &m3, &md] {
+            assert_eq!(m.shards.len(), 5);
+            assert_eq!(m.tensor_count(), 5);
+            for i in 0..5u16 {
+                let t = m
+                    .tensor(&format!("blk.{i}.ffn_gate_exps.weight"))
+                    .expect("tensor present");
+                assert_eq!(t.span.file_id, i);
+            }
+        }
+        assert_eq!(m0.gguf_sha256, m3.gguf_sha256);
+        assert_eq!(m0.gguf_sha256, md.gguf_sha256);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_parse_real_32gb_qwen4_35b_a3b_multi_shard_gguf() {
         let path = Path::new(QWEN4_CACHE_DIR);
         if !path.exists() {

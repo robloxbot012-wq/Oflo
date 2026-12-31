@@ -466,6 +466,8 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
                             Ok(dto) => {
                                 dto.daemon_online
                                     && dto.training_capable
+                                    && dto.ofrp_v2
+                                    && dto.gpu_capabilities.is_some()
                                     && dto.server_mode.cluster_appliance
                                     && dto.network.transport_mode == ClusterTransportMode::Auto
                                     && !dto.operating_state.is_empty()
@@ -1389,10 +1391,24 @@ mod tests {
             Some(true)
         );
 
+        assert_eq!(
+            raw_val.get("ofrpV2").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let gpu_caps = raw_val
+            .get("gpuCapabilities")
+            .expect("additive gpuCapabilities object present");
+        assert!(gpu_caps.get("smTrack").and_then(|v| v.as_str()).is_some());
+        assert!(gpu_caps.get("totalVramMb").and_then(|v| v.as_u64()).is_some());
+        assert!(gpu_caps.get("freeVramMb").and_then(|v| v.as_u64()).is_some());
+        assert!(gpu_caps.get("cpuFallback").and_then(|v| v.as_bool()).is_some());
+
         let dto: NodeApplianceStatusDto =
             serde_json::from_value(raw_val).expect("deserialize NodeApplianceStatusDto");
         assert!(dto.daemon_online);
         assert!(dto.training_capable);
+        assert!(dto.ofrp_v2);
+        assert!(dto.gpu_capabilities.is_some());
         assert!(!dto.training_active);
         assert!(dto.server_mode.cluster_appliance);
 

@@ -452,6 +452,15 @@ unsafe fn pack_one_row_tile_ptr(
             ptr::copy_nonoverlapping(b.add(35), qdst.add(32), 16);
             ptr::copy_nonoverlapping(b.add(52), qdst.add(48), 16);
         }
+        QuantFormat::NVFP4 => {
+            // 2 x RawNvfp4 (36B = 72B) -> Tile128Nvfp4 (2304B): d[32*8](256), qs[32*64](2048)
+            let d0 = read_u32_u(b) as u64;
+            let d1 = read_u32_u(b.add(36)) as u64;
+            write_u64_u(tile.add(lr * 8), d0 | (d1 << 32));
+            let qdst = tile.add(256 + lr * 64);
+            ptr::copy_nonoverlapping(b.add(4), qdst, 32);
+            ptr::copy_nonoverlapping(b.add(40), qdst.add(32), 32);
+        }
         QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::FP8E4M3 => {
             unreachable!()
         }
@@ -1497,6 +1506,13 @@ mod simd_x86 {
                             copy16_xmm(b.add(32), tile.add(256 + lr * 16));
                             copy32_ymm(b, tile.add(768 + lr * 32));
                         }
+                        QuantFormat::NVFP4 => {
+                            let d0 = read_u32_u(b) as u64;
+                            let d1 = read_u32_u(b.add(36)) as u64;
+                            write_u64_u(tile.add(lr * 8), d0 | (d1 << 32));
+                            copy32_ymm(b.add(4), tile.add(256 + lr * 64));
+                            copy32_ymm(b.add(40), tile.add(256 + lr * 64 + 32));
+                        }
                         _ => unreachable!(),
                     }
                     b = b.add(rbytes);
@@ -2226,6 +2242,13 @@ mod simd_x86 {
                             copy16_avx2(b.add(32), tile.add(256 + lr * 16));
                             copy32_avx2(b, tile.add(768 + lr * 32));
                         }
+                        QuantFormat::NVFP4 => {
+                            let d0 = read_u32_u(b) as u64;
+                            let d1 = read_u32_u(b.add(36)) as u64;
+                            write_u64_u(tile.add(lr * 8), d0 | (d1 << 32));
+                            copy32_avx2(b.add(4), tile.add(256 + lr * 64));
+                            copy32_avx2(b.add(40), tile.add(256 + lr * 64 + 32));
+                        }
                         _ => unreachable!(),
                     }
                     b = b.add(rbytes);
@@ -2485,6 +2508,14 @@ unsafe fn unpack_one_row_tile_ptr(tile: *const u8, b: *mut u8, lr: usize, quant:
             ptr::copy_nonoverlapping(qsrc.add(32), b.add(35), 16);
             *b.add(51) = (e >> 24) as u8;
             ptr::copy_nonoverlapping(qsrc.add(48), b.add(52), 16);
+        }
+        QuantFormat::NVFP4 => {
+            let d = read_u64_u(tile.add(lr * 8));
+            let qsrc = tile.add(256 + lr * 64);
+            write_u32_u(b, d as u32);
+            ptr::copy_nonoverlapping(qsrc, b.add(4), 32);
+            write_u32_u(b.add(36), (d >> 32) as u32);
+            ptr::copy_nonoverlapping(qsrc.add(32), b.add(40), 32);
         }
         QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::FP8E4M3 => {
             unreachable!()
@@ -2763,6 +2794,14 @@ mod tests {
             QuantFormat::MXFP4 => {
                 for blk in raw.as_chunks_mut::<17>().0 {
                     blk[0] = 126;
+                }
+            }
+            QuantFormat::NVFP4 => {
+                for blk in raw.as_chunks_mut::<36>().0 {
+                    blk[0] = f32_to_fp8_e4m3(0.5);
+                    blk[1] = f32_to_fp8_e4m3(1.0);
+                    blk[2] = f32_to_fp8_e4m3(1.5);
+                    blk[3] = f32_to_fp8_e4m3(2.0);
                 }
             }
             QuantFormat::Q4K => {

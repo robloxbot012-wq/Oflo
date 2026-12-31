@@ -1336,9 +1336,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void oflo_flash_attn_prefill_sm1
 //    Grid:  (n_splits, n_head, q_len)
 //    Block: (head_dim.clamp(32, 256)) — 256 threads (8 warps) for Qwen4 head_dim=256
 // ---------------------------------------------------------------------------
-extern "C" __global__ void oflo_flash_attn_decode_splitkv_sm120(OfloFlashAttnDesc desc) {
-    __shared__ DecodeSmemRing4 smem;
-
+static __device__ __forceinline__ void decode_splitkv_core(
+    DecodeSmemRing4& smem,
+    OfloFlashAttnDesc desc) {
     const uint32_t qi = blockIdx.z;
     if (qi >= desc.q_len || blockIdx.x >= desc.n_splits || blockIdx.y >= desc.n_head) return;
 
@@ -1466,6 +1466,25 @@ extern "C" __global__ void oflo_flash_attn_decode_splitkv_sm120(OfloFlashAttnDes
         part_lse[partial_head_idx * 2u + 0u] = (l_run > 0.0f) ? (m_run * kInvLog2E) : -1e30f;
         part_lse[partial_head_idx * 2u + 1u] = l_run;
     }
+}
+
+extern "C" __global__ void oflo_flash_attn_decode_splitkv_sm120(OfloFlashAttnDesc desc) {
+    __shared__ DecodeSmemRing4 smem;
+    decode_splitkv_core(smem, desc);
+}
+
+// Device-indirect pos_dev variant: reads current decode token position from GPU memory so
+// GQA split-KV decode captures directly inside per-layer CUDA Graphs (0 host param updates).
+extern "C" __global__ void oflo_flash_attn_decode_splitkv_posdev_sm120(
+    OfloFlashAttnDesc desc,
+    const uint32_t* __restrict__ pos_dev) {
+    __shared__ DecodeSmemRing4 smem;
+    if (pos_dev != nullptr) {
+        const uint32_t cur_pos = __ldg(pos_dev);
+        desc.start_pos = cur_pos;
+        desc.kv_len    = cur_pos + desc.q_len;
+    }
+    decode_splitkv_core(smem, desc);
 }
 
 // ---------------------------------------------------------------------------

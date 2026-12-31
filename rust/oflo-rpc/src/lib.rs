@@ -5,17 +5,30 @@
 //! `O(1)` remote `KvRollback` + CoW DeltaNet `CheckpointSsm`.
 
 pub mod client;
+pub mod failover;
+pub mod pipeline;
 pub mod protocol;
 pub mod server;
 
-pub use client::OfloRpcClient;
+pub use client::{MicroBatchStageReq, OfloRpcClient, OfloRpcClientConfig, OfloRpcClientStats};
+pub use failover::{
+    FailoverAction, PeerFailoverConfig, PeerFailoverSnapshot, PeerFailoverStateMachine,
+    PeerHealthState,
+};
 pub use oflo_kv::{KvDtype, SeqId};
 pub use oflo_tensor::{ArchFamily, DeviceCaps};
+pub use pipeline::{
+    PipelinedStageTransport, PipelinedTransportConfig, DEFAULT_PIPELINE_DEPTH,
+    DEFAULT_PREFILL_MICRO_BATCH_TOKENS,
+};
 pub use protocol::{
-    configure_ofrp_socket, decode_activations, encode_activations, flags, CheckpointSsmPayload,
-    ErrorPayload, KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload,
-    ProtocolError, RpcErrorCode, RpcStageFrameHeader, WireDtype, OFRP_HEADER_BYTES, OFRP_MAGIC,
-    OFRP_PROTOCOL_VER,
+    configure_ofrp_socket, decode_activations, decode_activations_for_header,
+    decode_activations_for_header_into, decode_scaled_fp8_e4m3_into, encode_activations,
+    encode_scaled_fp8_e4m3_into, flags, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload,
+    HeartbeatPayload, KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse,
+    NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload,
+    ProtocolError, RpcErrorCode, RpcStageFrameHeader, WireDtype, OFRP_FLAG_SCALED_FP8,
+    OFRP_HEADER_BYTES, OFRP_MAGIC, OFRP_PROTOCOL_VER, OFRP_PROTOCOL_VER_V1,
 };
 pub use server::{
     spawn_rpc_server, PassthroughStageExecutor, RpcServerConfig, RpcServerHandle, RpcServerMetrics,

@@ -404,6 +404,30 @@ __device__ __forceinline__ bool load_dequant_tile128_fast_bf16(
             sB_row[swiz4(row_idx, 3u)] = make_uint4(hi2.x, hi2.y, hi3.x, hi3.y);
             return true;
         }
+        case OFLO_QUANT_NVFP4: {
+            const uint32_t k_tiles = cols >> 7;
+            const auto* t = reinterpret_cast<const Tile128Nvfp4*>(w_ptr)
+                          + static_cast<size_t>(tile_r) * k_tiles + (kt >> 2);
+            const uint32_t sub = kt & 3u;
+            const float d0 = fp8_e4m3_to_f32(__ldg(&t->d[lr][sub * 2u + 0u])) * 0.5f;
+            const float d1 = fp8_e4m3_to_f32(__ldg(&t->d[lr][sub * 2u + 1u])) * 0.5f;
+            const uint4 qv = ldg_nc_u128(t->qs[lr] + sub * 16u);
+            // Sub-block 0 (elems 0..15): qv.x, qv.y (lo -> 0..7, hi -> 8..15)
+            const uint2 s0_lo0 = deq_mxfp4_word_bf16x4(qv.x, false, d0);
+            const uint2 s0_lo1 = deq_mxfp4_word_bf16x4(qv.y, false, d0);
+            const uint2 s0_hi0 = deq_mxfp4_word_bf16x4(qv.x, true,  d0);
+            const uint2 s0_hi1 = deq_mxfp4_word_bf16x4(qv.y, true,  d0);
+            // Sub-block 1 (elems 16..31): qv.z, qv.w (lo -> 16..23, hi -> 24..31)
+            const uint2 s1_lo0 = deq_mxfp4_word_bf16x4(qv.z, false, d1);
+            const uint2 s1_lo1 = deq_mxfp4_word_bf16x4(qv.w, false, d1);
+            const uint2 s1_hi0 = deq_mxfp4_word_bf16x4(qv.z, true,  d1);
+            const uint2 s1_hi1 = deq_mxfp4_word_bf16x4(qv.w, true,  d1);
+            sB_row[swiz4(row_idx, 0u)] = make_uint4(s0_lo0.x, s0_lo0.y, s0_lo1.x, s0_lo1.y);
+            sB_row[swiz4(row_idx, 1u)] = make_uint4(s0_hi0.x, s0_hi0.y, s0_hi1.x, s0_hi1.y);
+            sB_row[swiz4(row_idx, 2u)] = make_uint4(s1_lo0.x, s1_lo0.y, s1_lo1.x, s1_lo1.y);
+            sB_row[swiz4(row_idx, 3u)] = make_uint4(s1_hi0.x, s1_hi0.y, s1_hi1.x, s1_hi1.y);
+            return true;
+        }
         case OFLO_QUANT_IQ3_S: {
             const uint32_t k_tiles = cols >> 8;
             const auto* t = reinterpret_cast<const Tile128IQ3S*>(w_ptr)
@@ -1704,4 +1728,163 @@ extern "C" __global__ __launch_bounds__(32, 16) void oflo_gemm_mxfp4_native_mma_
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Native sm_120a / sm_121a Block-Scaled NVFP4 MMA (UE4M3 + E2M1, scale_vec::4X)
+//    Uses `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X`
+//    `.f32.e2m1.e2m1.f32.ue4m3` on sm_120a/sm_121a (strictly guarded on
+//    OFLO_HAS_SM120A_MXFP4 so compute_120 PTX stays valid via FP32 fallback).
+//    Input: RawNvfp4 [M, K/64] x RawNvfp4 [N, K/64] -> c_out [M, N] FP32.
+//    Grid: (ceil(N/8), ceil(M/16), 1), Block: (32, 1, 1) — 1 warp per 16x8 tile.
+// ---------------------------------------------------------------------------
+#if OFLO_HAS_SM120A_MXFP4
+template <uint16_t ByteIdA, uint16_t ThreadIdA, uint16_t ByteIdB, uint16_t ThreadIdB>
+static __device__ __forceinline__ void mma_m16n8k64_nvfp4_ue4m3_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3,
+    uint32_t scale_a, uint32_t scale_b) {
+    uint16_t ba = ByteIdA;
+    uint16_t ta = ThreadIdA;
+    uint16_t bb = ByteIdB;
+    uint16_t tb = ThreadIdB;
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X"
+        ".f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "%14, {%15, %16}, "
+        "%17, {%18, %19};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3),
+          "r"(scale_a), "h"(ba), "h"(ta),
+          "r"(scale_b), "h"(bb), "h"(tb)
+    );
+}
+#endif
+
+extern "C" __global__ __launch_bounds__(32, 16) void oflo_gemm_nvfp4_native_mma_sm120(
+    const RawNvfp4* __restrict__ a_blocks,
+    const RawNvfp4* __restrict__ w_blocks,
+    float* __restrict__ c_out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K) {
+    const uint32_t tile_n = blockIdx.x * 8u;
+    const uint32_t tile_m = blockIdx.y * 16u;
+    if (tile_m >= M || tile_n >= N || K == 0u) return;
+
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t gid    = lane >> 2; // 0..7
+    const uint32_t tgrp   = lane & 3u; // 0..3
+    const uint32_t n_blk64 = K >> 6;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+#if OFLO_HAS_SM120A_MXFP4
+    auto pack_nvfp4_8 = [] __device__ (const RawNvfp4& blk, uint32_t elem_off) -> uint32_t {
+        // RawNvfp4 has 4x 16-elem sub-blocks; sub-block s occupies qs[s*8..s*8+7]
+        // with lo nibbles = elems 0..7 and hi nibbles = elems 8..15.
+        const uint32_t sub16 = elem_off >> 4;
+        const bool hi_half   = ((elem_off & 8u) != 0u);
+        const uint8_t* p     = blk.qs + sub16 * 8u;
+        uint32_t packed = 0u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t nib = hi_half ? (p[i] >> 4) : (p[i] & 0x0Fu);
+            packed |= (nib << (4u * i));
+        }
+        return packed;
+    };
+
+    const uint32_t r0 = tile_m + gid;
+    const uint32_t r1 = r0 + 8u;
+    const uint32_t c0 = tile_n + gid;
+
+    for (uint32_t kb = 0u; kb < n_blk64; ++kb) {
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        uint32_t b0 = 0u, b1 = 0u;
+        uint32_t sa = 0u, sb = 0u;
+
+        if (r0 < M) {
+            const RawNvfp4& ab0 = a_blocks[static_cast<size_t>(r0) * n_blk64 + kb];
+            a0 = pack_nvfp4_8(ab0, tgrp * 8u);
+            a2 = pack_nvfp4_8(ab0, 32u + tgrp * 8u);
+            if (tgrp == 0u) {
+                sa = static_cast<uint32_t>(ab0.d[0])
+                   | (static_cast<uint32_t>(ab0.d[1]) << 8)
+                   | (static_cast<uint32_t>(ab0.d[2]) << 16)
+                   | (static_cast<uint32_t>(ab0.d[3]) << 24);
+            }
+        }
+        if (r1 < M) {
+            const RawNvfp4& ab1 = a_blocks[static_cast<size_t>(r1) * n_blk64 + kb];
+            a1 = pack_nvfp4_8(ab1, tgrp * 8u);
+            a3 = pack_nvfp4_8(ab1, 32u + tgrp * 8u);
+            if (tgrp == 1u) {
+                sa = static_cast<uint32_t>(ab1.d[0])
+                   | (static_cast<uint32_t>(ab1.d[1]) << 8)
+                   | (static_cast<uint32_t>(ab1.d[2]) << 16)
+                   | (static_cast<uint32_t>(ab1.d[3]) << 24);
+            }
+        }
+        if (c0 < N) {
+            const RawNvfp4& wb = w_blocks[static_cast<size_t>(c0) * n_blk64 + kb];
+            b0 = pack_nvfp4_8(wb, tgrp * 8u);
+            b1 = pack_nvfp4_8(wb, 32u + tgrp * 8u);
+            if (tgrp == 0u) {
+                sb = static_cast<uint32_t>(wb.d[0])
+                   | (static_cast<uint32_t>(wb.d[1]) << 8)
+                   | (static_cast<uint32_t>(wb.d[2]) << 16)
+                   | (static_cast<uint32_t>(wb.d[3]) << 24);
+            }
+        }
+
+        mma_m16n8k64_nvfp4_ue4m3_f32<0u, 0u, 0u, 0u>(
+            d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3, sa, sb);
+    }
+#else
+    auto dot_nvfp4_row = [&](uint32_t m_idx, uint32_t n_idx) -> float {
+        if (m_idx >= M || n_idx >= N) return 0.0f;
+        float sum = 0.0f;
+        for (uint32_t kb = 0u; kb < n_blk64; ++kb) {
+            const RawNvfp4& ab = a_blocks[static_cast<size_t>(m_idx) * n_blk64 + kb];
+            const RawNvfp4& wb = w_blocks[static_cast<size_t>(n_idx) * n_blk64 + kb];
+            float av0[32], av1[32], wv0[32], wv1[32];
+            dequant_nvfp4_sub32(ab.d[0], ab.d[1], ab.qs,        av0);
+            dequant_nvfp4_sub32(ab.d[2], ab.d[3], ab.qs + 16u,  av1);
+            dequant_nvfp4_sub32(wb.d[0], wb.d[1], wb.qs,        wv0);
+            dequant_nvfp4_sub32(wb.d[2], wb.d[3], wb.qs + 16u,  wv1);
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                sum = fmaf(av0[j], wv0[j], sum);
+                sum = fmaf(av1[j], wv1[j], sum);
+            }
+        }
+        return sum;
+    };
+    const uint32_t r0 = tile_m + gid;
+    const uint32_t r1 = r0 + 8u;
+    const uint32_t n0 = tile_n + tgrp * 2u;
+    const uint32_t n1 = n0 + 1u;
+    d0 = dot_nvfp4_row(r0, n0);
+    d1 = dot_nvfp4_row(r0, n1);
+    d2 = dot_nvfp4_row(r1, n0);
+    d3 = dot_nvfp4_row(r1, n1);
+#endif
+
+    const uint32_t gm0 = tile_m + gid;
+    const uint32_t gm1 = gm0 + 8u;
+    const uint32_t gn0 = tile_n + tgrp * 2u;
+    const uint32_t gn1 = gn0 + 1u;
+    if (gm0 < M && gn0 < N) c_out[static_cast<size_t>(gm0) * N + gn0] = d0;
+    if (gm0 < M && gn1 < N) c_out[static_cast<size_t>(gm0) * N + gn1] = d1;
+    if (gm1 < M && gn0 < N) c_out[static_cast<size_t>(gm1) * N + gn0] = d2;
+    if (gm1 < M && gn1 < N) c_out[static_cast<size_t>(gm1) * N + gn1] = d3;
 }

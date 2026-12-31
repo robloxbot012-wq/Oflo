@@ -1383,6 +1383,54 @@ extern "C" __global__ __launch_bounds__(128, 8) void oflo_gemv_sm120(OfloGemvDes
                     acc3 = __fadd_rn(acc3, eval_mxfp4_word(a3, x0, x1, d3));
                 }
             }
+        } else if (desc.quant_format == OFLO_QUANT_NVFP4 && (desc.cols & 127u) == 0u) {
+            // NVFP4 (type 40): Tile128Nvfp4 (K=128 = 8 sub-blocks of 16 elems, 8 E4M3FN scales + 64B nibbles)
+            const uint32_t k_tiles = desc.cols >> 7;
+            const uint32_t t_off   = lane >> 4;        // 0..1 (2 tiles = 256 elems/iter)
+            const uint32_t sub16   = (lane >> 1) & 7u; // 0..7
+            const uint32_t half_w  = lane & 1u;        // 0..1 (4B = 8 elems)
+            const uint32_t qs_off  = sub16 * 8u + half_w * 4u;
+            const uint32_t x_lo_o  = t_off * 128u + sub16 * 16u + half_w * 4u;
+            const uint32_t x_hi_o  = x_lo_o + 8u;
+            const auto* tiles = reinterpret_cast<const Tile128Nvfp4*>(w_ptr) + static_cast<size_t>(tile_r) * k_tiles;
+
+            uint32_t kt = 0u;
+            for (; kt + 1u < k_tiles; kt += 2u) {
+                const Tile128Nvfp4* t0 = tiles + kt + t_off;
+                const uint32_t a0 = ldg_cs_u32(t0->qs[lr + 0u] + qs_off);
+                const uint32_t a1 = ldg_cs_u32(t0->qs[lr + 1u] + qs_off);
+                const uint32_t a2 = ldg_cs_u32(t0->qs[lr + 2u] + qs_off);
+                const uint32_t a3 = ldg_cs_u32(t0->qs[lr + 3u] + qs_off);
+                const float d0 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 0u][sub16])) * 0.5f;
+                const float d1 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 1u][sub16])) * 0.5f;
+                const float d2 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 2u][sub16])) * 0.5f;
+                const float d3 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 3u][sub16])) * 0.5f;
+                const float* xb = xf + kt * 128u;
+                const float4 x0 = ldg_nc_f4(xb + x_lo_o);
+                const float4 x1 = ldg_nc_f4(xb + x_hi_o);
+                acc0 = __fadd_rn(acc0, eval_mxfp4_word(a0, x0, x1, d0));
+                acc1 = __fadd_rn(acc1, eval_mxfp4_word(a1, x0, x1, d1));
+                acc2 = __fadd_rn(acc2, eval_mxfp4_word(a2, x0, x1, d2));
+                acc3 = __fadd_rn(acc3, eval_mxfp4_word(a3, x0, x1, d3));
+            }
+            if (kt < k_tiles && t_off == 0u) {
+                const Tile128Nvfp4* t0 = tiles + kt;
+                const uint32_t a0 = ldg_cs_u32(t0->qs[lr + 0u] + qs_off);
+                const uint32_t a1 = ldg_cs_u32(t0->qs[lr + 1u] + qs_off);
+                const uint32_t a2 = ldg_cs_u32(t0->qs[lr + 2u] + qs_off);
+                const uint32_t a3 = ldg_cs_u32(t0->qs[lr + 3u] + qs_off);
+                const float d0 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 0u][sub16])) * 0.5f;
+                const float d1 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 1u][sub16])) * 0.5f;
+                const float d2 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 2u][sub16])) * 0.5f;
+                const float d3 = fp8_e4m3_to_f32(ldg_cs_u8(&t0->d[lr + 3u][sub16])) * 0.5f;
+                const float* xb = xf + kt * 128u;
+                const float4 x0 = ldg_nc_f4(xb + sub16 * 16u + half_w * 4u);
+                const float4 x1 = ldg_nc_f4(xb + sub16 * 16u + half_w * 4u + 8u);
+                acc0 = __fadd_rn(acc0, eval_mxfp4_word(a0, x0, x1, d0));
+                acc1 = __fadd_rn(acc1, eval_mxfp4_word(a1, x0, x1, d1));
+                acc2 = __fadd_rn(acc2, eval_mxfp4_word(a2, x0, x1, d2));
+                acc3 = __fadd_rn(acc3, eval_mxfp4_word(a3, x0, x1, d3));
+            }
         } else if (desc.quant_format == OFLO_QUANT_IQ4_XS && (desc.cols & 255u) == 0u) {
             const uint32_t k_tiles = desc.cols >> 8;
             const uint32_t sub     = lane >> 2;
@@ -2034,11 +2082,157 @@ extern "C" __global__ __launch_bounds__(128, 5) void oflo_gemv_batch_sm120(OfloG
         if (handled) return;
     }
 
-    // Cold __noinline__ bit-exact fallback covering all 18 quant formats & Raw GGUF
+    // Cold __noinline__ bit-exact fallback covering all 19 quant formats & Raw GGUF
     const uint32_t row_in_warp = lane >> 3;
     const uint32_t sub_lane    = lane & 7u;
     gemv_batch_generic_fallback_sm120(
         w_ptr, a_ptr, c_ptr, M, desc.n, desc.k, row0 + row_in_warp, sub_lane,
         pack_meta(desc.quant_format, desc.weight_layout, desc.a_dtype, desc.c_dtype, desc.accumulate),
         desc.alpha, desc.beta);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fused Dual-Projection Gate+Up+SiLU Decode GEMV (M = 1) on sm_120a / sm_121a
+//    Computes y[r] = silu(dot(w_gate[r], x)) * dot(w_up[r], x) * scale
+//    reading x ONCE across both projections (cuts 2 launches + 1 intermediate buf).
+//    Grid: (ceil(rows / 4), 1, 1), Block: (128, 1, 1) — 4 warps/CTA, 1 warp/row.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(128, 8) void oflo_gemv_fused2_sm120(
+    const void*  __restrict__ w_gate_ptr,
+    const void*  __restrict__ w_up_ptr,
+    const float* __restrict__ x_ptr,
+    float*       __restrict__ y_ptr,
+    uint32_t                  rows,
+    uint32_t                  cols,
+    uint16_t                  quant_format,
+    uint8_t                   weight_layout,
+    float                     scale) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t row     = blockIdx.x * (blockDim.x >> 5) + warp_id;
+    if (row >= rows || cols == 0u) return;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    const bool aligned_t128 =
+        (weight_layout == OFLO_LAYOUT_TILE128_SOA) &&
+        ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u);
+
+    if (aligned_t128 && quant_format == OFLO_QUANT_Q4_K && (cols & 255u) == 0u) {
+        const uint32_t k_tiles = cols >> 8;
+        const uint32_t tile_r  = row >> 5;
+        const uint32_t lr      = row & 31u;
+        const uint32_t g       = lane >> 3;
+        const uint32_t w       = lane & 7u;
+        const uint32_t qs_off  = lane * 4u;
+        const uint32_t x_lo_o  = g * 64u + w * 4u;
+        const uint32_t x_hi_o  = x_lo_o + 32u;
+        const auto* tg = reinterpret_cast<const Tile128Q4K*>(w_gate_ptr) + static_cast<size_t>(tile_r) * k_tiles;
+        const auto* tu = reinterpret_cast<const Tile128Q4K*>(w_up_ptr)   + static_cast<size_t>(tile_r) * k_tiles;
+
+        for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+            const float* xb = x_ptr + kt * 256u;
+            const float4 x0 = ldg_nc_f4(xb + x_lo_o);
+            const float4 x1 = ldg_nc_f4(xb + x_hi_o);
+            const float sx0 = f4_sum(x0);
+            const float sx1 = f4_sum(x1);
+
+            const Tile128Q4K* g_t = tg + kt;
+            const uint32_t qg = ldg_cs_u32(g_t->qs[lr] + qs_off);
+            const uint16_t dg_h = ldg_cs_u16(&g_t->d[lr]);
+            const uint16_t mg_h = ldg_cs_u16(&g_t->dmin[lr]);
+            const uint32_t sg0 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(g_t->scales[lr]) + 0u);
+            const uint32_t sg1 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(g_t->scales[lr]) + 1u);
+            const uint32_t sg2 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(g_t->scales[lr]) + 2u);
+            uint8_t sc_g[12];
+            *reinterpret_cast<uint32_t*>(sc_g + 0) = sg0;
+            *reinterpret_cast<uint32_t*>(sc_g + 4) = sg1;
+            *reinterpret_cast<uint32_t*>(sc_g + 8) = sg2;
+            uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
+            get_scale_min_k4(g * 2u + 0u, sc_g, sc_lo, mn_lo);
+            get_scale_min_k4(g * 2u + 1u, sc_g, sc_hi, mn_hi);
+            const float dg = fp16_bits_to_f32(dg_h);
+            const float mg = fp16_bits_to_f32(mg_h);
+            acc_g = __fadd_rn(acc_g, eval_q4k_word(qg, x0, x1, sx0, sx1, dg * sc_lo, dg * sc_hi, mg * mn_lo, mg * mn_hi));
+
+            const Tile128Q4K* u_t = tu + kt;
+            const uint32_t qu = ldg_cs_u32(u_t->qs[lr] + qs_off);
+            const uint16_t du_h = ldg_cs_u16(&u_t->d[lr]);
+            const uint16_t mu_h = ldg_cs_u16(&u_t->dmin[lr]);
+            const uint32_t su0 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(u_t->scales[lr]) + 0u);
+            const uint32_t su1 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(u_t->scales[lr]) + 1u);
+            const uint32_t su2 = ldg_cs_u32(reinterpret_cast<const uint32_t*>(u_t->scales[lr]) + 2u);
+            uint8_t sc_u[12];
+            *reinterpret_cast<uint32_t*>(sc_u + 0) = su0;
+            *reinterpret_cast<uint32_t*>(sc_u + 4) = su1;
+            *reinterpret_cast<uint32_t*>(sc_u + 8) = su2;
+            get_scale_min_k4(g * 2u + 0u, sc_u, sc_lo, mn_lo);
+            get_scale_min_k4(g * 2u + 1u, sc_u, sc_hi, mn_hi);
+            const float du = fp16_bits_to_f32(du_h);
+            const float mu = fp16_bits_to_f32(mu_h);
+            acc_u = __fadd_rn(acc_u, eval_q4k_word(qu, x0, x1, sx0, sx1, du * sc_lo, du * sc_hi, mu * mn_lo, mu * mn_hi));
+        }
+    } else if (aligned_t128 && quant_format == OFLO_QUANT_NVFP4 && (cols & 127u) == 0u) {
+        const uint32_t k_tiles = cols >> 7;
+        const uint32_t tile_r  = row >> 5;
+        const uint32_t lr      = row & 31u;
+        const uint32_t t_off   = lane >> 4;
+        const uint32_t sub16   = (lane >> 1) & 7u;
+        const uint32_t half_w  = lane & 1u;
+        const uint32_t qs_off  = sub16 * 8u + half_w * 4u;
+        const uint32_t x_lo_o  = t_off * 128u + sub16 * 16u + half_w * 4u;
+        const uint32_t x_hi_o  = x_lo_o + 8u;
+        const auto* tg = reinterpret_cast<const Tile128Nvfp4*>(w_gate_ptr) + static_cast<size_t>(tile_r) * k_tiles;
+        const auto* tu = reinterpret_cast<const Tile128Nvfp4*>(w_up_ptr)   + static_cast<size_t>(tile_r) * k_tiles;
+
+        uint32_t kt = 0u;
+        for (; kt + 1u < k_tiles; kt += 2u) {
+            const float* xb = x_ptr + kt * 128u;
+            const float4 x0 = ldg_nc_f4(xb + x_lo_o);
+            const float4 x1 = ldg_nc_f4(xb + x_hi_o);
+            const Tile128Nvfp4* g_t = tg + kt + t_off;
+            const Tile128Nvfp4* u_t = tu + kt + t_off;
+            const float dg = fp8_e4m3_to_f32(ldg_cs_u8(&g_t->d[lr][sub16])) * 0.5f;
+            const float du = fp8_e4m3_to_f32(ldg_cs_u8(&u_t->d[lr][sub16])) * 0.5f;
+            acc_g = __fadd_rn(acc_g, eval_mxfp4_word(ldg_cs_u32(g_t->qs[lr] + qs_off), x0, x1, dg));
+            acc_u = __fadd_rn(acc_u, eval_mxfp4_word(ldg_cs_u32(u_t->qs[lr] + qs_off), x0, x1, du));
+        }
+        if (kt < k_tiles && t_off == 0u) {
+            const float* xb = x_ptr + kt * 128u;
+            const float4 x0 = ldg_nc_f4(xb + sub16 * 16u + half_w * 4u);
+            const float4 x1 = ldg_nc_f4(xb + sub16 * 16u + half_w * 4u + 8u);
+            const Tile128Nvfp4* g_t = tg + kt;
+            const Tile128Nvfp4* u_t = tu + kt;
+            const float dg = fp8_e4m3_to_f32(ldg_cs_u8(&g_t->d[lr][sub16])) * 0.5f;
+            const float du = fp8_e4m3_to_f32(ldg_cs_u8(&u_t->d[lr][sub16])) * 0.5f;
+            acc_g = __fadd_rn(acc_g, eval_mxfp4_word(ldg_cs_u32(g_t->qs[lr] + qs_off), x0, x1, dg));
+            acc_u = __fadd_rn(acc_u, eval_mxfp4_word(ldg_cs_u32(u_t->qs[lr] + qs_off), x0, x1, du));
+        }
+    } else {
+        // Bit-exact universal fallback across all 19 quant formats & Raw GGUF / Tile128
+        const uint32_t n_sub32 = (cols + 31u) >> 5;
+        for (uint32_t sub = lane; sub < n_sub32; sub += 32u) {
+            const uint32_t k_base = sub << 5;
+            const uint32_t rem    = min(32u, cols - k_base);
+            float vg[32], vu[32];
+            load_dequant_sub32(w_gate_ptr, row, sub, cols, quant_format, weight_layout, vg);
+            load_dequant_sub32(w_up_ptr,   row, sub, cols, quant_format, weight_layout, vu);
+            #pragma unroll
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                if (j < rem) {
+                    const float xv = __ldg(x_ptr + k_base + j);
+                    acc_g = fmaf(vg[j], xv, acc_g);
+                    acc_u = fmaf(vu[j], xv, acc_u);
+                }
+            }
+        }
+    }
+
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0u) {
+        const float silu_g = acc_g / (1.0f + expf(-acc_g));
+        y_ptr[row] = (silu_g * acc_u) * scale;
+    }
 }

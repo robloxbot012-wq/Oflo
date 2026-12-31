@@ -34,7 +34,7 @@ pub const TOKENIZER_CANARY_PHRASES: [&str; 16] = [
     "Math: sum_{i=1}^n (1 - alpha^k) / (1 - alpha) >= 2.0",
     "Unicode: cafe\u{0301} 日本語 한국어 🚀 αβγ",
     "https://192.168.1.20:11438/oflo/cluster/status?epoch=42",
-    "C:\\Users\\alice\\local-aide\\state\\oflo-config.json",
+    "%USERPROFILE%\\local-aide\\state\\oflo-config.json",
     "```python\ndef fib(n: int) -> int:\n    return n if n < 2 else fib(n-1) + fib(n-2)\n```",
     "0123456789 9876543210 0xDEADBEEF 1e-9",
     "camelCase snake_case kebab-case PascalCase SCREAMING_SNAKE",

@@ -757,6 +757,138 @@ pub struct NodeServerModeStatusDto {
     pub recent_swept_processes: Vec<SweptProcessEntryDto>,
 }
 
+/// Strictly additive GPU execution capability summary exposed on `GET /oflo/node/status` (`:11438`)
+/// so any coordinator can discover peer GPU SM track, free VRAM, and precision support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeGpuCapabilitiesDto {
+    pub sm_major: u32,
+    pub sm_minor: u32,
+    /// Execution track identifier (`"sm120"`, `"sm100"`, `"sm8x"`, or `"cpu"`).
+    pub sm_track: String,
+    pub device_name: String,
+    pub total_vram_mb: u64,
+    pub free_vram_mb: u64,
+    pub supports_bf16: bool,
+    pub supports_fp8: bool,
+    pub supports_nvfp4: bool,
+    pub cpu_fallback: bool,
+}
+
+impl NodeGpuCapabilitiesDto {
+    /// Derives GPU SM capability metadata from a probed `GpuDeviceSpec` (or CPU fallback if `None`),
+    /// using cached `nvidia-smi --query-gpu=compute_cap` when available with GPU-name inference fallback.
+    pub fn from_gpu_spec(gpu: Option<&GpuDeviceSpec>) -> Self {
+        let Some(g) = gpu else {
+            return Self {
+                sm_major: 0,
+                sm_minor: 0,
+                sm_track: "cpu".to_string(),
+                device_name: "CPU".to_string(),
+                total_vram_mb: 0,
+                free_vram_mb: 0,
+                supports_bf16: false,
+                supports_fp8: false,
+                supports_nvfp4: false,
+                cpu_fallback: true,
+            };
+        };
+
+        let (sm_major, sm_minor) = infer_gpu_compute_cap(&g.name);
+        let sm_track = if sm_major >= 12 {
+            "sm120"
+        } else if sm_major == 10 {
+            "sm100"
+        } else if sm_major == 8 || sm_major == 9 {
+            "sm8x"
+        } else {
+            "cpu"
+        };
+        let supports_bf16 = sm_major >= 8;
+        let supports_fp8 = (sm_major == 8 && sm_minor >= 9) || sm_major >= 9;
+        let supports_nvfp4 = sm_major >= 10;
+        Self {
+            sm_major,
+            sm_minor,
+            sm_track: sm_track.to_string(),
+            device_name: g.name.clone(),
+            total_vram_mb: g.vram_total_mb,
+            free_vram_mb: g.vram_free_mb,
+            supports_bf16,
+            supports_fp8,
+            supports_nvfp4,
+            cpu_fallback: sm_track == "cpu",
+        }
+    }
+}
+
+fn infer_gpu_compute_cap(device_name: &str) -> (u32, u32) {
+    static CACHED_CAP: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    if let Some((maj, min)) = *CACHED_CAP.get_or_init(query_primary_nvidia_compute_cap) {
+        return (maj, min);
+    }
+    let lower = device_name.to_ascii_lowercase();
+    if lower.contains("5090")
+        || lower.contains("5080")
+        || lower.contains("5070")
+        || lower.contains("5060")
+        || lower.contains("rtx pro 6000")
+        || lower.contains("gb10")
+    {
+        (12, 0)
+    } else if lower.contains("b300")
+        || lower.contains("b200")
+        || lower.contains("b100")
+        || lower.contains("gb200")
+    {
+        (10, 0)
+    } else if lower.contains("h100") || lower.contains("h200") {
+        (9, 0)
+    } else if lower.contains("4090")
+        || lower.contains("4080")
+        || lower.contains("4070")
+        || lower.contains("4060")
+        || lower.contains("4050")
+        || lower.contains("l40")
+        || lower.contains("ada")
+    {
+        (8, 9)
+    } else if lower.contains("3090")
+        || lower.contains("3080")
+        || lower.contains("3070")
+        || lower.contains("3060")
+        || lower.contains("3050")
+        || lower.contains("a100")
+        || lower.contains("a6000")
+        || lower.contains("a40")
+        || lower.contains("a10")
+    {
+        (8, 6)
+    } else {
+        (0, 0)
+    }
+}
+
+fn query_primary_nvidia_compute_cap() -> Option<(u32, u32)> {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=compute_cap", "--format=csv,noheader"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next()?.trim();
+    let (maj_s, min_s) = first.split_once('.')?;
+    let maj = maj_s.trim().parse::<u32>().ok()?;
+    let min = min_s.trim().parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeApplianceStatusDto {
@@ -822,6 +954,12 @@ pub struct NodeApplianceStatusDto {
     pub consecutive_heartbeat_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_self_heal_action: Option<String>,
+    /// Strictly additive GPU SM track, free VRAM, and precision capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_capabilities: Option<NodeGpuCapabilitiesDto>,
+    /// Strictly additive advertisement of OFRP v2 stage RPC support.
+    #[serde(default)]
+    pub ofrp_v2: bool,
     pub status_message: String,
     pub updated_utc: String,
 }
@@ -1232,6 +1370,52 @@ impl ClusterSupervisorState {
         out
     }
 
+    /// Returns `true` when `raw_ip_or_url` resolves to this daemon's own listening socket
+    /// (same port AND loopback or one of this machine's bound/local NIC IPs).
+    /// Used on non-server Host/Worker nodes to prevent self-failover split-brain.
+    pub fn is_self_endpoint(&self, raw_ip_or_url: &str, default_port: u16) -> bool {
+        let trimmed = raw_ip_or_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let local_port = {
+            let bp = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+            if bp > 0 { bp } else { DEFAULT_CLUSTER_DAEMON_PORT }
+        };
+        let without_scheme = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+        let (host_str, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            (h, p.parse::<u16>().unwrap_or(default_port))
+        } else {
+            (authority, default_port)
+        };
+        if port != local_port {
+            return false;
+        }
+        let Ok(ip) = host_str.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() else {
+            return host_str.eq_ignore_ascii_case("localhost");
+        };
+        let norm = lan_policy::normalize_ip(ip);
+        if lan_policy::is_loopback(norm) {
+            return true;
+        }
+        if self
+            .bound_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| lan_policy::normalize_ip(m.local_ip) == norm)
+        {
+            return true;
+        }
+        lan_policy::get_local_cluster_interfaces(ClusterTransportMode::EthernetDirect, None)
+            .iter()
+            .any(|iface| IpAddr::V4(iface.iface.address) == norm)
+    }
+
     /// Retargets an active `WorkerAgent` or lazily spawns one via `worker_spawn_factory`
     /// with the full ordered multi-NIC endpoint list (`primary` + `backups`), fresh token,
     /// and transport mode so Ethernet/Wi-Fi failover is active immediately without restarts.
@@ -1242,6 +1426,7 @@ impl ClusterSupervisorState {
         auth_token: &str,
         transport_mode: Option<ClusterTransportMode>,
     ) -> bool {
+        let is_server = self.config_store.load().cluster.effective_node_mode().is_server();
         let default_port = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
         let target_port = if default_port > 0 {
             default_port
@@ -1253,6 +1438,9 @@ impl ClusterSupervisorState {
             if trimmed.is_empty() {
                 return None;
             }
+            if !is_server && self.is_self_endpoint(trimmed, target_port) {
+                return None;
+            }
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 Some(trimmed.to_string())
             } else {
@@ -1260,19 +1448,19 @@ impl ClusterSupervisorState {
             }
         };
 
-        let Some(primary_url) = to_url(primary_ip_or_url) else {
-            return false;
-        };
-        let mut backups = Vec::new();
-        for raw in extra_ips_or_urls {
+        let mut ordered = Vec::new();
+        for raw in std::iter::once(primary_ip_or_url).chain(extra_ips_or_urls.iter().map(|s| s.as_str())) {
             if let Some(u) = to_url(raw) {
-                if !u.eq_ignore_ascii_case(&primary_url)
-                    && !backups.iter().any(|b: &String| b.eq_ignore_ascii_case(&u))
-                {
-                    backups.push(u);
+                if !ordered.iter().any(|b: &String| b.eq_ignore_ascii_case(&u)) {
+                    ordered.push(u);
                 }
             }
         }
+        if ordered.is_empty() {
+            return false;
+        }
+        let primary_url = ordered.remove(0);
+        let backups = ordered;
 
         let existing_wc = self
             .worker_control
@@ -4861,6 +5049,7 @@ impl ClusterSupervisorState {
         }
         .to_string();
 
+        let gpu_capabilities = Some(NodeGpuCapabilitiesDto::from_gpu_spec(local.gpus.first()));
         let gpu_dto = if let Some(g) = local.gpus.first() {
             NodeGpuMetricsDto {
                 available: true,
@@ -5004,6 +5193,8 @@ impl ClusterSupervisorState {
             known_coordinator_endpoints: node_known_coord_eps,
             consecutive_heartbeat_failures: node_consec_failures,
             last_self_heal_action: node_self_heal_action,
+            gpu_capabilities,
+            ofrp_v2: true,
             status_message: match node_conn_state {
                 PeerConnectionState::Connected => {
                     format!("Connected to Main Server PC ({coord_ip_label})")
@@ -6867,6 +7058,17 @@ async fn handle_cluster_heartbeat(
         cap.preferred_ip = observed_peer_ip.to_string();
     }
     let cfg_now = st.config_store.load();
+    if !cfg_now.cluster.effective_node_mode().is_server() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "not_coordinator",
+                "message": "This node is not the Cluster Server coordinator."
+            })),
+        )
+            .into_response();
+    }
     let default_bound_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
     let fallback_port = if default_bound_port > 0 {
         default_bound_port
@@ -7277,20 +7479,35 @@ async fn handle_cluster_config_patch(
             cfg.cluster.set_transport_mode(mode);
             requested_transport_mode = Some(mode);
         }
+        let is_server_now = cfg.cluster.effective_node_mode().is_server();
+        let bound_port_now = {
+            let bp = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+            if bp > 0 { bp } else { DEFAULT_CLUSTER_DAEMON_PORT }
+        };
+        if !is_server_now {
+            cfg.cluster
+                .manual_peer_ips
+                .retain(|existing| !st.is_self_endpoint(existing, bound_port_now));
+        }
         if let Some(ref ip) = req.coordinator_ip {
             let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
             if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
-                cfg.cluster
-                    .manual_peer_ips
-                    .retain(|existing| !existing.eq_ignore_ascii_case(&clean));
-                cfg.cluster.manual_peer_ips.insert(0, clean);
-                retarget_requested = true;
+                if is_server_now || !st.is_self_endpoint(&clean, bound_port_now) {
+                    cfg.cluster
+                        .manual_peer_ips
+                        .retain(|existing| !existing.eq_ignore_ascii_case(&clean));
+                    cfg.cluster.manual_peer_ips.insert(0, clean);
+                    retarget_requested = true;
+                }
             }
         }
         if let Some(ref extra_ips) = req.coordinator_ips {
             let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
             for raw in extra_ips {
                 if let Ok(clean) = lan_policy::validate_cluster_peer_ip(raw, allow_ll) {
+                    if !is_server_now && st.is_self_endpoint(&clean, bound_port_now) {
+                        continue;
+                    }
                     if !cfg
                         .cluster
                         .manual_peer_ips

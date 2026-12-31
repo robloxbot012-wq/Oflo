@@ -879,12 +879,12 @@ public partial class EngineSettingsPanel : UserControl
         if (s.PredictedDecodeTps > 0)
         {
             string tps = s.PredictedMtpTps > s.PredictedDecodeTps + 0.2
-                ? $"~{s.PredictedDecodeTps:0.1}->{s.PredictedMtpTps:0.1} t/s"
-                : $"~{s.PredictedDecodeTps:0.1} t/s";
+                ? $"~{s.PredictedDecodeTps:0.0}->{s.PredictedMtpTps:0.0} t/s"
+                : $"~{s.PredictedDecodeTps:0.0} t/s";
             parts.Add(tps);
         }
         if (s.MeasuredNvmeDioGbps is > 0.1)
-            parts.Add($"DIO {s.MeasuredNvmeDioGbps.Value:0.1} GB/s");
+            parts.Add($"DIO {s.MeasuredNvmeDioGbps.Value:0.0} GB/s");
         if (s.DioQueueDepth is >= 4)
             parts.Add($"QD{s.DioQueueDepth.Value}");
         if (!string.IsNullOrWhiteSpace(s.SpecType) && !s.SpecType.Equals("none", StringComparison.OrdinalIgnoreCase))

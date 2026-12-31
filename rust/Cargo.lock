@@ -914,6 +914,7 @@ dependencies = [
 name = "oflo-cpu"
 version = "0.1.0"
 dependencies = [
+ "oflo-gguf",
  "oflo-tensor",
 ]
 
@@ -924,6 +925,7 @@ dependencies = [
  "libloading",
  "oflo-tensor",
  "parking_lot",
+ "serde",
  "thiserror",
  "tracing",
 ]
@@ -936,6 +938,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "oflo-bw",
+ "oflo-core",
  "oflo-cpu",
  "oflo-cuda",
  "oflo-gguf",

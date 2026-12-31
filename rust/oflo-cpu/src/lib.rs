@@ -49,7 +49,8 @@ pub enum QuantFormat {
     IQ1M = 29,
     BF16 = 30,
     MXFP4 = 39,
-    FP8E4M3 = 40,
+    NVFP4 = 40,
+    FP8E4M3 = 43,
 }
 
 impl QuantFormat {
@@ -73,6 +74,7 @@ impl QuantFormat {
         QuantFormat::IQ1S,
         QuantFormat::IQ1M,
         QuantFormat::MXFP4,
+        QuantFormat::NVFP4,
     ];
 
     /// Raw GGUF block element count (`1` for dense, `32` for Q8_0/IQ4_NL/MXFP4, `256` for K/IQ).
@@ -81,6 +83,7 @@ impl QuantFormat {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
             Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            Self::NVFP4 => 64,
             _ => 256,
         }
     }
@@ -95,6 +98,7 @@ impl QuantFormat {
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::MXFP4 => 17,
+            Self::NVFP4 => 36,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -113,7 +117,7 @@ impl QuantFormat {
     #[inline]
     pub const fn tile128_k(self) -> usize {
         match self {
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 128,
+            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 | Self::NVFP4 => 128,
             _ => 256,
         }
     }
@@ -136,6 +140,7 @@ impl QuantFormat {
             Self::Q8_0 => 4352,
             Self::IQ4NL => 2304,
             Self::MXFP4 => 2176,
+            Self::NVFP4 => 2304,
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
         }
     }
@@ -185,6 +190,7 @@ impl From<oflo_tensor::QuantFormat> for QuantFormat {
             oflo_tensor::QuantFormat::IQ1M => Self::IQ1M,
             oflo_tensor::QuantFormat::BF16 => Self::BF16,
             oflo_tensor::QuantFormat::MXFP4 => Self::MXFP4,
+            oflo_tensor::QuantFormat::NVFP4 => Self::NVFP4,
             oflo_tensor::QuantFormat::FP8E4M3 => Self::FP8E4M3,
         }
     }
@@ -211,6 +217,7 @@ impl From<QuantFormat> for oflo_tensor::QuantFormat {
             QuantFormat::IQ1M => Self::IQ1M,
             QuantFormat::BF16 => Self::BF16,
             QuantFormat::MXFP4 => Self::MXFP4,
+            QuantFormat::NVFP4 => Self::NVFP4,
             QuantFormat::FP8E4M3 => Self::FP8E4M3,
         }
     }
@@ -525,6 +532,16 @@ pub fn repack_raw_gguf_to_tile128(
                                 .copy_from_slice(&b[1..17]);
                         }
                     }
+                    QuantFormat::NVFP4 => {
+                        // 2 x RawNvfp4 (36B) -> Tile128Nvfp4: d[32][8](256B), qs[32][64](2048B)
+                        for blk in 0..2 {
+                            let b = &rptr[(kt * 2 + blk) * 36..(kt * 2 + blk + 1) * 36];
+                            tile[lr * 8 + blk * 4..lr * 8 + (blk + 1) * 4]
+                                .copy_from_slice(&b[0..4]);
+                            tile[256 + lr * 64 + blk * 32..256 + lr * 64 + (blk + 1) * 32]
+                                .copy_from_slice(&b[4..36]);
+                        }
+                    }
                     QuantFormat::F32
                     | QuantFormat::F16
                     | QuantFormat::BF16
@@ -635,7 +652,8 @@ pub fn gemv_tile128_row_strip(
                 | QuantFormat::IQ4XS
                 | QuantFormat::IQ4NL
                 | QuantFormat::Q8_0
-                | QuantFormat::MXFP4 => {
+                | QuantFormat::MXFP4
+                | QuantFormat::NVFP4 => {
                     unsafe {
                         avx512_tile128::gemv_tile128_strip_avx512(tile_strip, x, y_out, cols, quant);
                     }
@@ -743,6 +761,17 @@ mod tests {
                         // E8M0 exponent around 120..128 (scales ~2^-7..2^1)
                         blk[0] = 120 + (next_u8() & 7);
                         for byte in &mut blk[1..17] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::NVFP4 => {
+                        // Valid positive OCP E4M3FN scales (exp in 1..=7, non-NaN)
+                        for s in &mut blk[0..4] {
+                            let exp = (1 + (next_u8() % 7)) << 3;
+                            let mant = next_u8() & 0x07;
+                            *s = exp | mant;
+                        }
+                        for byte in &mut blk[4..36] {
                             *byte = next_u8();
                         }
                     }
@@ -987,5 +1016,160 @@ mod tests {
         let gbps = ((tiled.len() * iters) as f64) / elapsed / 1e9;
         assert!(y.iter().all(|v| v.is_finite()));
         assert!(gbps > 0.1, "unexpectedly low throughput: {gbps:.2} GB/s");
+    }
+
+    #[test]
+    fn nvfp4_and_fp8_e4m3_ref_dequant_parity_avx512_avx2_scalar() {
+        let feat = detect_cpu_features();
+        let rows = 37usize;
+        let cols = 512usize;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.041).cos() * 0.5)
+            .collect();
+
+        for quant in [QuantFormat::NVFP4, QuantFormat::FP8E4M3] {
+            let raw = generate_raw_gguf_matrix(rows, cols, quant);
+            let mut ref_w = vec![0.0f32; rows * cols];
+            oflo_gguf::ref_dequant::dequant_matrix_raw_gguf(
+                &raw,
+                rows,
+                cols,
+                quant.into(),
+                &mut ref_w,
+            )
+            .expect("ref_dequant");
+
+            let ref_y: Vec<f32> = (0..rows)
+                .map(|r| {
+                    ref_w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x.iter())
+                        .map(|(&w, &xv)| w * xv)
+                        .sum::<f32>()
+                })
+                .collect();
+
+            // 1. Scalar raw dot parity against oflo-gguf ref_dequant
+            let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+            for r in 0..rows {
+                let got = avx2_fallback::dot_raw_row_scalar(
+                    &raw[r * row_bytes..(r + 1) * row_bytes],
+                    &x,
+                    quant,
+                );
+                assert!(
+                    (got - ref_y[r]).abs() <= 1e-4,
+                    "{quant:?} scalar raw dot row {r}: got {got}, ref {}",
+                    ref_y[r]
+                );
+            }
+
+            // 2. Tile128 / Dense AVX2 + AVX-512 parity against oflo-gguf ref_dequant
+            if quant.is_dense() {
+                let mut y_avx2 = vec![0.0f32; rows];
+                let mut y_avx512 = vec![0.0f32; rows];
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx2_fma() {
+                    for r in 0..rows {
+                        y_avx2[r] = unsafe {
+                            avx2_fallback::dot_dense_avx2(
+                                &raw[r * row_bytes..(r + 1) * row_bytes],
+                                &x,
+                                quant,
+                            )
+                        };
+                    }
+                    let err = ref_y
+                        .iter()
+                        .zip(y_avx2.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(err <= 1e-4, "{quant:?} AVX2 vs ref_dequant err {err}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx512_tile128() {
+                    for r in 0..rows {
+                        y_avx512[r] = unsafe {
+                            avx512_tile128::dot_dense_avx512(
+                                &raw[r * row_bytes..(r + 1) * row_bytes],
+                                &x,
+                                quant,
+                            )
+                        };
+                    }
+                    let err = ref_y
+                        .iter()
+                        .zip(y_avx512.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(err <= 1e-4, "{quant:?} AVX-512 vs ref_dequant err {err}");
+                }
+            } else {
+                let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, quant);
+                let mut y_scalar = vec![0.0f32; rows];
+                let mut y_avx2 = vec![0.0f32; rows];
+                let mut y_avx512 = vec![0.0f32; rows];
+                let strip_bytes = (cols / quant.tile128_k()) * quant.tile128_bytes();
+                for (s, strip) in tiled.chunks_exact(strip_bytes).enumerate() {
+                    let r0 = s * OFLO_TILE_ROWS;
+                    let r1 = (r0 + OFLO_TILE_ROWS).min(rows);
+                    avx2_fallback::gemv_tile128_strip_scalar(
+                        strip,
+                        &x,
+                        &mut y_scalar[r0..r1],
+                        cols,
+                        quant,
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if feat.has_avx2_fma() {
+                        unsafe {
+                            avx2_fallback::gemv_tile128_strip_avx2(
+                                strip,
+                                &x,
+                                &mut y_avx2[r0..r1],
+                                cols,
+                                quant,
+                            );
+                        }
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if feat.has_avx512_tile128() {
+                        unsafe {
+                            avx512_tile128::gemv_tile128_strip_avx512(
+                                strip,
+                                &x,
+                                &mut y_avx512[r0..r1],
+                                cols,
+                                quant,
+                            );
+                        }
+                    }
+                }
+                let err_s = ref_y
+                    .iter()
+                    .zip(y_scalar.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(err_s <= 1e-4, "{quant:?} Tile128 scalar vs ref_dequant err {err_s}");
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx2_fma() {
+                    let err_2 = ref_y
+                        .iter()
+                        .zip(y_avx2.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(err_2 <= 1e-4, "{quant:?} Tile128 AVX2 vs ref_dequant err {err_2}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if feat.has_avx512_tile128() {
+                    let err_512 = ref_y
+                        .iter()
+                        .zip(y_avx512.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(err_512 <= 1e-4, "{quant:?} Tile128 AVX-512 vs ref_dequant err {err_512}");
+                }
+            }
+        }
     }
 }

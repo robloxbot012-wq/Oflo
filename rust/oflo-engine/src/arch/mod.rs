@@ -36,10 +36,11 @@ impl ModelArchKind {
     pub fn from_gguf_arch(arch: &str) -> Result<Self, String> {
         match arch.to_ascii_lowercase().as_str() {
             "qwen4exp" | "qwen4" => Ok(Self::Qwen4Exp),
-            "qwen3" => Ok(Self::Qwen3),
+            "qwen3" | "muse-glimmer" | "muse_glimmer" | "museglimmer" | "gemma" | "gemma2"
+            | "gemma3" => Ok(Self::Qwen3),
             "qwen3moe" => Ok(Self::Qwen3Moe),
             "qwen35" | "qwen3_5" | "qwen35moe" => Ok(Self::Qwen35),
-            "llama" | "qwen2" | "qwen2moe" => Ok(Self::Llama),
+            "llama" | "qwen2" | "qwen2moe" | "mistral" => Ok(Self::Llama),
             "llama4" => Ok(Self::Llama4),
             "deepseek2" | "deepseek3" | "deepseek4" | "deepseek" => Ok(Self::DeepSeek),
             "glm4" | "chatglm" => Ok(Self::Glm4),

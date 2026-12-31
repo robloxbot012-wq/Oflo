@@ -18,6 +18,7 @@ path = "src/bin/oflo_bench.rs"
 
 [dependencies]
 oflo-bw = { path = "../oflo-bw" }
+oflo-core = { path = "../oflo-core" }
 oflo-cpu = { path = "../oflo-cpu" }
 oflo-cuda = { path = "../oflo-cuda" }
 oflo-gguf = { path = "../oflo-gguf" }

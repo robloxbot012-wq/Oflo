@@ -6,6 +6,7 @@
 
 pub mod abi;
 pub mod allocator;
+pub mod caps;
 pub mod dispatch;
 pub mod driver;
 pub mod graph;
@@ -22,6 +23,7 @@ pub use allocator::{
     clear_stream_l2_window, set_stream_l2_persisting_window, CudaDeviceBuffer, PinnedHostBuffer,
     ScratchArena,
 };
+pub use caps::{detect_host_cpu_track, DxgiVramHeadroom, ExecutionTrack, OfloGpuCapabilities};
 pub use dispatch::KernelDispatcher;
 pub use driver::{CudaContext, CudaDeviceProps, CudaDriver, CudaError, CudaResult};
 pub use graph::{CapturedGraph, CudaGraphBucketCache, GraphBucketKey};
@@ -2030,6 +2032,204 @@ mod tests {
         assert!(st_rec_vs_ref <= 1e-5, "rec vs b13642 ref state err={st_rec_vs_ref}");
         println!(
             "[oflo-cuda] Qwen4 b13642 DeltaNet (Hk=16, Hv=32, D=128, T=73, mod-broadcast + 1/sqrt(D)) PASSED (wy_vs_ref={wy_vs_ref:.2e}, wy_vs_rec={wy_vs_rec:.2e}, st_err={st_wy_vs_ref:.2e})"
+        );
+    }
+
+    #[test]
+    fn test_gpu_capabilities_probe_and_cpu_override() {
+        let caps_cpu = OfloGpuCapabilities::probe_with_override(0, Some(ExecutionTrack::CpuAvx2));
+        assert_eq!(caps_cpu.track, ExecutionTrack::CpuAvx2);
+        assert!(caps_cpu.track.is_cpu());
+        assert_eq!(caps_cpu.device_ordinal, None);
+        assert_eq!(caps_cpu.total_vram_bytes, 0);
+
+        let caps_live = OfloGpuCapabilities::probe();
+        assert!(!caps_live.device_name.is_empty());
+        if caps_live.track.is_gpu() {
+            assert!(caps_live.total_vram_bytes > 0);
+            assert!(caps_live.sm_count > 0);
+        }
+        println!(
+            "[oflo-cuda] OfloGpuCapabilities::probe() -> track={:?}, name={}, vram_mib={}, dxgi={:?}",
+            caps_live.track,
+            caps_live.device_name,
+            caps_live.total_vram_bytes / (1024 * 1024),
+            caps_live.dxgi_headroom
+        );
+    }
+
+    #[test]
+    fn test_v81_argmax_prefill_bucket_fused2_and_nvfp4_parity() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            return;
+        };
+
+        // 1. Deterministic 2-pass argmax_f32 (248,320 vocab + exact lowest-token_id tie-break)
+        let vocab = 248_320usize;
+        let mut logits = vec![-1.5f32; vocab];
+        logits[123_456] = 9.75;
+        logits[200_000] = 9.75; // exact tie at higher token_id -> 123_456 MUST win
+        logits[50_000] = f32::NAN; // NaN must never beat finite values
+        let d_logits = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &logits).unwrap();
+        let d_out_idx = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 4).unwrap();
+        let d_out_val = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 4).unwrap();
+        let d_s_vals = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 256 * 4).unwrap();
+        let d_s_idxs = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 256 * 4).unwrap();
+        unsafe {
+            disp.argmax_f32(
+                stream.raw(),
+                d_logits.dev_ptr(),
+                vocab as u32,
+                d_out_idx.dev_ptr(),
+                d_out_val.dev_ptr(),
+                d_s_vals.dev_ptr(),
+                d_s_idxs.dev_ptr(),
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let got_idx: Vec<u32> = d_out_idx.copy_to_vec_sync(1).unwrap();
+        let got_val: Vec<f32> = d_out_val.copy_to_vec_sync(1).unwrap();
+        assert_eq!(got_idx[0], 123_456, "argmax tie-break must pick lowest token_id");
+        assert!((got_val[0] - 9.75).abs() < 1e-6);
+
+        // 2. GPU-side MoE prefill bucketing (oflo_moe_prefill_bucket_gpu)
+        let m_tok = 16usize;
+        let n_exp = 64usize;
+        let top_k = 4usize;
+        let mut r_logits = vec![0.0f32; m_tok * n_exp];
+        for t in 0..m_tok {
+            for e in 0..n_exp {
+                r_logits[t * n_exp + e] = ((t * 17 + e * 13) % 97) as f32 * 0.05 - 2.0;
+            }
+        }
+        let d_rlogits = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &r_logits).unwrap();
+        let d_eids = CudaDeviceBuffer::alloc(Arc::clone(&ctx), m_tok * top_k * 4).unwrap();
+        let d_wts = CudaDeviceBuffer::alloc(Arc::clone(&ctx), m_tok * top_k * 4).unwrap();
+        let d_offs = CudaDeviceBuffer::alloc(Arc::clone(&ctx), (n_exp + 1) * 4).unwrap();
+        let d_btoks = CudaDeviceBuffer::alloc(Arc::clone(&ctx), m_tok * top_k * 4).unwrap();
+        let d_bwts = CudaDeviceBuffer::alloc(Arc::clone(&ctx), m_tok * top_k * 4).unwrap();
+        let d_mask = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8).unwrap();
+        unsafe {
+            disp.moe_prefill_bucket_gpu(
+                stream.raw(),
+                d_rlogits.dev_ptr(),
+                CudaDevicePtr::null(),
+                d_eids.dev_ptr(),
+                d_wts.dev_ptr(),
+                d_offs.dev_ptr(),
+                d_btoks.dev_ptr(),
+                d_bwts.dev_ptr(),
+                d_mask.dev_ptr(),
+                m_tok as u32,
+                n_exp as u32,
+                top_k as u32,
+                0,
+                1,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let offs: Vec<u32> = d_offs.copy_to_vec_sync(n_exp + 1).unwrap();
+        let mask: Vec<u64> = d_mask.copy_to_vec_sync(1).unwrap();
+        assert_eq!(offs[0], 0);
+        assert_eq!(offs[n_exp], (m_tok * top_k) as u32);
+        for e in 0..n_exp {
+            let active = offs[e + 1] > offs[e];
+            assert_eq!(((mask[0] >> e) & 1) != 0, active);
+        }
+
+        // 3. Fused Gate+Up+SiLU GEMV (oflo_gemv_fused2_sm120) on F32 weights
+        if disp.library().table().gemv_fused2.is_some() {
+            let rows = 32usize;
+            let cols = 128usize;
+            let wg: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+            let wu: Vec<f32> = (0..rows * cols).map(|i| ((i % 31) as f32 - 15.0) * 0.025).collect();
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+            let d_wg = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &wg).unwrap();
+            let d_wu = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &wu).unwrap();
+            let d_x = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &x).unwrap();
+            let d_y = CudaDeviceBuffer::alloc(Arc::clone(&ctx), rows * 4).unwrap();
+            unsafe {
+                disp.gemv_fused2_sm120(
+                    stream.raw(),
+                    d_wg.dev_ptr(),
+                    d_wu.dev_ptr(),
+                    d_x.dev_ptr(),
+                    d_y.dev_ptr(),
+                    rows as u32,
+                    cols as u32,
+                    OfloQuantFormat::F32 as u16,
+                    OfloWeightLayout::RawGguf as u8,
+                    1.0,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got_y: Vec<f32> = d_y.copy_to_vec_sync(rows).unwrap();
+            for r in 0..rows {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..cols {
+                    g += wg[r * cols + c] * x[c];
+                    u += wu[r * cols + c] * x[c];
+                }
+                let ref_y = (g / (1.0 + (-g).exp())) * u;
+                assert!(
+                    (got_y[r] - ref_y).abs() < 1e-4,
+                    "gemv_fused2 row {r}: got={} ref={ref_y}",
+                    got_y[r]
+                );
+            }
+        }
+
+        // 4. Native NVFP4 MMA (oflo_gemm_nvfp4_native_mma_sm120) smoke & parity
+        if disp.library().table().gemm_nvfp4_native_mma.is_some() {
+            let m = 16usize;
+            let n = 8usize;
+            let k = 64usize;
+            // RawNvfp4: 4 bytes E4M3FN scale (0x38 = 1.0) + 32 bytes nibbles (0x22 = +1.0, +1.0)
+            // Every element = 1.0 -> dot product over K=64 == 64.0!
+            let mut blk = [0u8; 36];
+            blk[0..4].copy_from_slice(&[0x38, 0x38, 0x38, 0x38]);
+            blk[4..36].fill(0x22);
+            let a_bytes: Vec<u8> = (0..m).flat_map(|_| blk).collect();
+            let w_bytes: Vec<u8> = (0..n).flat_map(|_| blk).collect();
+            let d_a = CudaDeviceBuffer::from_bytes_sync(Arc::clone(&ctx), &a_bytes).unwrap();
+            let d_w = CudaDeviceBuffer::from_bytes_sync(Arc::clone(&ctx), &w_bytes).unwrap();
+            let d_c = CudaDeviceBuffer::alloc(Arc::clone(&ctx), m * n * 4).unwrap();
+            unsafe {
+                disp.gemm_nvfp4_native_mma(
+                    stream.raw(),
+                    d_a.dev_ptr(),
+                    d_w.dev_ptr(),
+                    d_c.dev_ptr(),
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got_c: Vec<f32> = d_c.copy_to_vec_sync(m * n).unwrap();
+            for (idx, &v) in got_c.iter().enumerate() {
+                assert!(
+                    (v - 64.0).abs() < 1e-3,
+                    "nvfp4_native_mma idx={idx}: got={v}, expected=64.0"
+                );
+            }
+        }
+
+        // 5. Advisory l2_warm_persist returns Ok(())
+        let d_dummy = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 256).unwrap();
+        unsafe {
+            disp.l2_warm_persist(stream.raw(), d_dummy.dev_ptr(), 256, CudaDevicePtr::null())
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        println!(
+            "[oflo-cuda] v8.1 argmax_f32 + moe_prefill_bucket_gpu + gemv_fused2_sm120 + nvfp4_native_mma PASSED!"
         );
     }
 }

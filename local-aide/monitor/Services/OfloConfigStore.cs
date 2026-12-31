@@ -1325,10 +1325,11 @@ public sealed class OfloConfigStore
         };
         var rawCluster = cfg.Cluster ?? ClusterConfigDto.Default;
         bool allowDirectLinkLocal = effectiveTransportMode.AllowsWiredLinkLocal();
+        bool isClusterServer = rawCluster.EffectiveIsServer();
         var cleanManualPeers = (rawCluster.ManualPeerIps ?? new List<string>())
             .Where(ip => !string.IsNullOrWhiteSpace(ip))
             .Select(ip => LanAddressPolicy.TryValidateClusterLanIp(ip, allowDirectLinkLocal, out var norm, out _) ? norm : "")
-            .Where(ip => !string.IsNullOrEmpty(ip))
+            .Where(ip => !string.IsNullOrEmpty(ip) && (isClusterServer || !LanAddressPolicy.IsLocalSelfIp(ip)))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var cleanDrivePolicy = rawCluster.FastestDrivePolicy ?? FastestDrivePolicyDto.AutoPolicy;

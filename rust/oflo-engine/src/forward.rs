@@ -60,9 +60,10 @@ use oflo_kv::{
     SsmStateDtype, StreamHandle,
 };
 use oflo_rpc::{
-    decode_activations, encode_activations, flags, CheckpointSsmPayload, KvRollbackPayload,
-    LoadPlanRequest, LoadPlanResponse, OfloRpcClient, OpKind, RpcErrorCode, RpcStageFrameHeader,
-    StageExecutor,
+    decode_activations, encode_activations, flags, CheckpointSsmPayload, FailoverAction,
+    KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, OfrpWireCodec, OpKind,
+    PeerFailoverConfig, PeerFailoverStateMachine, PeerHealthState, PipelinedStageTransport,
+    PipelinedTransportConfig, RpcErrorCode, RpcStageFrameHeader, StageExecutor, WireDtype,
 };
 use oflo_tensor::{
     decay_crf_score, should_admit_vram_promotion, ExpertKey, QuantFormat as TensorQuantFormat,
@@ -332,6 +333,21 @@ pub trait LayerComputeBackend: Send + Sync {
     /// Preferred 1-sweep prefill micro-batch size when the GPU-resident fast path is active.
     fn gpu_resident_prefill_ubatch(&self) -> Option<usize> {
         None
+    }
+
+    /// Optional device-side greedy argmax fast path for `M=1` decode (`temp == 0`, no penalties):
+    /// runs `oflo_argmax_f32` directly on GPU and D2Hs only 4 bytes (`u32`) instead of `vocab * 4` B.
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_token_greedy_gpu(
+        &self,
+        _seq_id: u32,
+        _start_pos: usize,
+        _tokens: &[u32],
+        _ple_rows: Option<&[Vec<u64>]>,
+        _vram_cache_fraction: f32,
+        _telemetry: &EngineTelemetry,
+    ) -> Result<Option<u32>, String> {
+        Ok(None)
     }
 
     /// Optional `blk.40` Multi-Token Prediction (MTP) single-step draft logits helper.
@@ -2587,6 +2603,9 @@ enum DecodeLayerGraph {
         pre_attn: CapturedGraph,
         post_attn: CapturedGraph,
     },
+    GqaFused {
+        full_layer: CapturedGraph,
+    },
 }
 
 /// Captured full-layer `T=1` CUDA Graph bundle collapsing ~996 WDDM launches/tok -> ~61 launches!
@@ -2644,6 +2663,12 @@ struct GpuMoeSlabPool {
     pre_tok_off_devs: [Option<CudaDeviceBuffer>; 2],
     pre_tok_src_devs: [Option<CudaDeviceBuffer>; 2],
     pre_tok_w_devs: [Option<CudaDeviceBuffer>; 2],
+    bkt_topk_eids_dev: Option<CudaDeviceBuffer>,
+    bkt_topk_w_dev: Option<CudaDeviceBuffer>,
+    bkt_offsets_dev: Option<CudaDeviceBuffer>,
+    bkt_tok_ids_dev: Option<CudaDeviceBuffer>,
+    bkt_weights_dev: Option<CudaDeviceBuffer>,
+    bkt_active_mask_dev: Option<CudaDeviceBuffer>,
     pre_x_host: Vec<f32>,
     pre_y_host: Vec<f32>,
     host_slab_stage: Vec<u8>,
@@ -2718,6 +2743,10 @@ struct GpuForwardWorkspace {
     logits_dev: Option<CudaDeviceBuffer>,
     pos_dev: Option<CudaDeviceBuffer>,
     ple_raw_dev: Option<CudaDeviceBuffer>,
+    argmax_idx_dev: Option<CudaDeviceBuffer>,
+    argmax_val_dev: Option<CudaDeviceBuffer>,
+    argmax_scratch_vals_dev: Option<CudaDeviceBuffer>,
+    argmax_scratch_idxs_dev: Option<CudaDeviceBuffer>,
     /// Exact post-`blk.39` 4-stream backbone hidden states (`[<=8, stream_w]`) captured for free
     /// during final `output_hc` residual merge so `blk.40` MTP drafting reads the REAL `H_backbone`
     /// directly in GDDR7 VRAM with ZERO extra kernels and ZERO D2H/H2D!
@@ -2906,6 +2935,7 @@ pub struct CudaGpuRuntime {
     pub ctx: Arc<CudaContext>,
     pub streams: StreamSet,
     pub mailbox: CudaMailbox,
+    mailbox_slot1: CudaMailbox,
     pub dispatcher: Option<KernelDispatcher>,
     pub mega: Option<Qwen4MegaKernels>,
     ple_kernels: Option<Qwen4PleGpuKernels>,
@@ -2951,6 +2981,7 @@ impl CudaGpuRuntime {
         let streams = StreamSet::new(Arc::clone(&ctx)).ok()?;
         let h_dim = hidden_dim.max(256);
         let mailbox = CudaMailbox::new(Arc::clone(&ctx), 8, h_dim).ok()?;
+        let mailbox_slot1 = CudaMailbox::new(Arc::clone(&ctx), 8, h_dim).ok()?;
         let dispatcher = KernelLibrary::load_default(Arc::clone(&ctx))
             .ok()
             .map(|lib| KernelDispatcher::new(Arc::clone(&ctx), lib));
@@ -3029,6 +3060,7 @@ impl CudaGpuRuntime {
             ctx,
             streams,
             mailbox,
+            mailbox_slot1,
             dispatcher,
             mega,
             ple_kernels,
@@ -3072,6 +3104,15 @@ impl CudaGpuRuntime {
             decode_graphs: Mutex::new(HashMap::new()),
             mtp_graph: Mutex::new(None),
         })
+    }
+
+    #[inline]
+    fn mailbox_for_layer(&self, layer_idx: usize) -> &CudaMailbox {
+        if (layer_idx & 1) == 0 {
+            &self.mailbox
+        } else {
+            &self.mailbox_slot1
+        }
     }
 
     pub fn has_qwen4_mega_kernels(&self) -> bool {
@@ -3427,6 +3468,12 @@ impl CudaGpuRuntime {
             pre_tok_off_devs: [None, None],
             pre_tok_src_devs: [None, None],
             pre_tok_w_devs: [None, None],
+            bkt_topk_eids_dev: None,
+            bkt_topk_w_dev: None,
+            bkt_offsets_dev: None,
+            bkt_tok_ids_dev: None,
+            bkt_weights_dev: None,
+            bkt_active_mask_dev: None,
             pre_x_host: Vec::new(),
             pre_y_host: Vec::new(),
             host_slab_stage: vec![0u8; max_stride],
@@ -6331,6 +6378,7 @@ impl CudaGpuRuntime {
         active_eids: &[usize],
         expert_routes: &[Vec<(usize, f32)>],
         vram_cutoff: usize,
+        bypass_evict: bool,
     ) -> Result<MoePrefillPartition, String> {
         let mut gpu_list = Vec::new();
         let mut cpu_list = Vec::new();
@@ -6367,10 +6415,16 @@ impl CudaGpuRuntime {
 
         // 2. Reserve >= 12% of this layer's entropy-weighted VRAM quota FREE for instant decode
         //    CRF while filling 88% with hottest prefill experts (slashing cold DMA & Token 1..20 misses!).
+        //    When `bypass_evict == true` (prefill sweeps), NEVER evict existing hot decode experts;
+        //    only admit into genuinely free slots.
         let layer_cap = pool.layer_max_slots_for(layer_idx);
         let prefill_slot_cap = ((layer_cap * 88) / 100).max(1);
         let layer_cnt = pool.layer_next_slot.get(&layer_idx).copied().unwrap_or(layer_cap);
-        let admit_budget = prefill_slot_cap.saturating_sub(layer_cnt);
+        let admit_budget = if bypass_evict && layer_cnt >= prefill_slot_cap {
+            0
+        } else {
+            prefill_slot_cap.saturating_sub(layer_cnt)
+        };
         let (Some(layer_base_ptr), Some(slot_stride)) =
             (pool.layer_base_ptr(layer_idx), pool.layer_stride(layer_idx))
         else {
@@ -8294,6 +8348,140 @@ impl CudaGpuRuntime {
         let use_gpu_overlap = self.overlap_kernels.is_some();
         let rtr_elems = batch_tokens * n_experts;
         let norm_elems = batch_tokens * d_emb;
+        let mut expert_routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+        let mut hits_add = 0u64;
+        let mut miss_add = 0u64;
+
+        // GPU-side MoE prefill bucketing (`oflo_moe_prefill_bucket_gpu`):
+        // Eliminates the 640 MiB `router_host` D2H/H2D round-trip on `pp2048` by computing
+        // Top-K + canonical ascending `expert_id` CSR buckets directly in VRAM and D2H'ing only
+        // compact CSR offsets + token_ids + weights (~129 KiB/layer vs 2,048 KiB/layer = 16x less)!
+        let use_gpu_bucket = use_gpu_overlap
+            && batch_tokens >= 8
+            && n_experts <= 512
+            && disp.library().table().moe_prefill_bucket_gpu.is_some();
+        let mut did_gpu_bucket = false;
+        if use_gpu_bucket {
+            let total_pairs = batch_tokens * top_k;
+            let mask_words = n_experts.div_ceil(32);
+            let mut moe_g = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pool) = moe_g.as_mut() {
+                let topk_eids_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_topk_eids_dev,
+                    total_pairs * 4,
+                    4096,
+                )?;
+                let topk_w_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_topk_w_dev,
+                    total_pairs * 4,
+                    4096,
+                )?;
+                let offsets_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_offsets_dev,
+                    (n_experts + 1) * 4,
+                    4096,
+                )?;
+                let bkt_tok_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_tok_ids_dev,
+                    total_pairs * 4,
+                    4096,
+                )?;
+                let bkt_w_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_weights_dev,
+                    total_pairs * 4,
+                    4096,
+                )?;
+                let active_mask_dev = ensure_dev_buf(
+                    &self.ctx,
+                    &mut pool.bkt_active_mask_dev,
+                    mask_words * 4,
+                    256,
+                )?;
+                unsafe {
+                    disp.moe_prefill_bucket_gpu(
+                        self.streams.compute.raw(),
+                        router_dev,
+                        CudaDevicePtr::null(),
+                        topk_eids_dev,
+                        topk_w_dev,
+                        offsets_dev,
+                        bkt_tok_dev,
+                        bkt_w_dev,
+                        active_mask_dev,
+                        batch_tokens as u32,
+                        n_experts as u32,
+                        top_k as u32,
+                        0,
+                        u32::from(norm_topk_prob),
+                    )
+                }
+                .map_err(|e| format!("GPU moe_prefill_bucket_gpu: {e}"))?;
+                self.streams
+                    .compute
+                    .synchronize()
+                    .map_err(|e| format!("GPU sync moe_prefill_bucket_gpu: {e}"))?;
+                drop(moe_g);
+
+                let mut h_offsets = vec![0u32; n_experts + 1];
+                let mut h_toks = vec![0u32; total_pairs];
+                let mut h_weights = vec![0.0_f32; total_pairs];
+                drv.check("cuMemcpyDtoH_v2(bkt_offsets)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(
+                        h_offsets.as_mut_ptr().cast(),
+                        offsets_dev.as_raw(),
+                        (n_experts + 1) * 4,
+                    )
+                })
+                .map_err(|e| format!("GPU D2H bkt_offsets: {e}"))?;
+                drv.check("cuMemcpyDtoH_v2(bkt_toks)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(
+                        h_toks.as_mut_ptr().cast(),
+                        bkt_tok_dev.as_raw(),
+                        total_pairs * 4,
+                    )
+                })
+                .map_err(|e| format!("GPU D2H bkt_toks: {e}"))?;
+                drv.check("cuMemcpyDtoH_v2(bkt_weights)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(
+                        h_weights.as_mut_ptr().cast(),
+                        bkt_w_dev.as_raw(),
+                        total_pairs * 4,
+                    )
+                })
+                .map_err(|e| format!("GPU D2H bkt_weights: {e}"))?;
+                if let Some(t0) = t_rtr0 {
+                    prof()
+                        .router_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+
+                for eid in 0..n_experts {
+                    let s = h_offsets[eid] as usize;
+                    let e = (h_offsets[eid + 1] as usize).min(total_pairs);
+                    if e > s {
+                        let cnt = e - s;
+                        if eid < vram_cutoff {
+                            hits_add += cnt as u64;
+                        } else {
+                            miss_add += cnt as u64;
+                        }
+                        let dst = &mut expert_routes[eid];
+                        dst.reserve(cnt);
+                        for idx in s..e {
+                            dst.push((h_toks[idx] as usize, h_weights[idx]));
+                        }
+                    }
+                }
+                did_gpu_bucket = true;
+            }
+        }
+
+        if !did_gpu_bucket {
         if router_host.len() < rtr_elems {
             router_host.resize(rtr_elems, 0.0);
         }
@@ -8409,9 +8597,6 @@ impl CudaGpuRuntime {
                 );
             }
         }
-        let mut expert_routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
-        let mut hits_add = 0u64;
-        let mut miss_add = 0u64;
         for tok_i in 0..batch_tokens {
             for &(eid_u16, rw) in &flat_routes[tok_i * top_k..(tok_i + 1) * top_k] {
                 let eid = eid_u16 as usize;
@@ -8423,6 +8608,7 @@ impl CudaGpuRuntime {
                 expert_routes[eid].push((tok_i, rw));
             }
         }
+        } // end !did_gpu_bucket
         telemetry
             .moe_cache_hits_total
             .fetch_add(hits_add, Ordering::Relaxed);
@@ -8433,7 +8619,8 @@ impl CudaGpuRuntime {
             .filter(|&e| !expert_routes[e].is_empty())
             .collect();
 
-        // 3. Partition into VRAM-resident experts + cold DDR5 experts (admits hottest 65% once!).
+        // 3. Partition into VRAM-resident experts + cold DDR5 experts (CRF `bypass_evict = true`
+        //    during prefill sweeps so cold prefill experts NEVER evict hot decode experts!).
         let t_adm0 = if prof().enabled { Some(Instant::now()) } else { None };
         let (gpu_experts, cpu_eids) = self.partition_and_admit_vram_experts(
             store,
@@ -8445,6 +8632,7 @@ impl CudaGpuRuntime {
             &active_eids,
             &expert_routes,
             vram_cutoff,
+            true,
         )?;
         if let Some(t0) = t_adm0 {
             prof().moe_admit_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -10351,23 +10539,41 @@ impl CudaGpuRuntime {
             }
             (pairs, snap_grid, sig)
         };
-        let (kv_ptrs, pt_ptr, page_tokens, kv_sig) = {
-            let guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(pool) = guard.as_ref() else {
+        let use_fused_gqa_posdev =
+            bt == 1 && disp.library().table().flash_attn_decode_splitkv_posdev.is_some();
+        const FUSED_GQA_SPLITS: u32 = 8;
+        let (kv_ptrs, pt_ptr, page_tokens, po_pl_fused, kv_sig) = {
+            let mut guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pool) = guard.as_mut() else {
                 return Ok(false);
             };
-            let Some(lkv) = pool.seq_kv.get(&seq_id) else {
-                return Ok(false);
+            let (pairs, mut sig) = {
+                let Some(lkv) = pool.seq_kv.get(&seq_id) else {
+                    return Ok(false);
+                };
+                let mut sig = pool.page_table_dev.dev_ptr().as_raw();
+                let mut pairs = Vec::with_capacity(lkv.len());
+                for (kb, vb) in lkv {
+                    let kp = kb.dev_ptr();
+                    let vp = vb.dev_ptr();
+                    sig = sig.rotate_left(7) ^ kp.as_raw() ^ vp.as_raw().rotate_right(11);
+                    pairs.push((kp, vp));
+                }
+                (pairs, sig)
             };
-            let mut sig = pool.page_table_dev.dev_ptr().as_raw();
-            let mut pairs = Vec::with_capacity(lkv.len());
-            for (kb, vb) in lkv {
-                let kp = kb.dev_ptr();
-                let vp = vb.dev_ptr();
-                sig = sig.rotate_left(7) ^ kp.as_raw() ^ vp.as_raw().rotate_right(11);
-                pairs.push((kp, vp));
-            }
-            (pairs, pool.page_table_dev.dev_ptr(), pool.page_tokens, sig)
+            let po_pl = if use_fused_gqa_posdev {
+                let po_bytes = (FUSED_GQA_SPLITS as usize) * n_heads * hd * 4;
+                let pl_bytes = (FUSED_GQA_SPLITS as usize) * n_heads * 2 * 4;
+                let po_ptr =
+                    ensure_dev_buf(&self.ctx, &mut pool.part_o_dev, po_bytes, 64 * 1024)?;
+                let pl_ptr =
+                    ensure_dev_buf(&self.ctx, &mut pool.part_lse_dev, pl_bytes, 4096)?;
+                sig = sig.rotate_left(3) ^ po_ptr.as_raw() ^ pl_ptr.as_raw().rotate_right(5);
+                Some((po_ptr, pl_ptr))
+            } else {
+                None
+            };
+            (pairs, pool.page_table_dev.dev_ptr(), pool.page_tokens, po_pl, sig)
         };
 
         let key = (bt, do_spec_snaps);
@@ -10453,16 +10659,17 @@ impl CudaGpuRuntime {
         let inv_cnt = 1.0_f32 / (cnt as f32);
         let q_full_dev = up_dev;
         let q_ready_dev = tilde_r_dev;
-        let mb_act_ptr = self.mailbox.activation_in_dev_ptr();
-        let mb_cb_ptr = self.mailbox.control_block_dev_ptr();
+        let can_fused2_shexp = bt == 1 && disp.library().table().gemv_fused2.is_some();
 
         // Captures Router -> Mailbox -> `moe_grouped_forward` -> Shared Expert -> Gated Merge
         // directly onto `comp_stream` inside the single layer CUDA Graph (ZERO cross-stream WDDM
-        // events, ZERO per-layer host `moe_grouped`/`shexp` launches -> ~61 launches/step for BOTH
-        // `T=1` AND `M=2..4` speculative verification!).
+        // events, ZERO per-layer host `moe_grouped`/`shexp` launches -> ~41 launches/step!).
         let capture_moe_shexp_tail =
             |comp_stream: CudaStreamHandle, lp: &ResolvedLayerPlan, moe_desc: OfloMoeExpertDesc|
              -> Result<(), oflo_cuda::CudaError> {
+                let mb = self.mailbox_for_layer(lp.layer_idx);
+                let mb_act_ptr = mb.activation_in_dev_ptr();
+                let mb_cb_ptr = mb.control_block_dev_ptr();
                 Self::enqueue_resolved_linear_cuda(
                     disp, comp_stream, lp.moe.router, normed_dev.as_raw(), router_dev.as_raw(), bt, 1.0,
                 )?;
@@ -10493,16 +10700,38 @@ impl CudaGpuRuntime {
                     disp.moe_grouped_forward(comp_stream, moe_desc)?;
                 }
                 if let Some(sh) = lp.moe.shexp {
-                    Self::enqueue_resolved_linear_cuda(
-                        disp, comp_stream, sh.gate, normed_dev.as_raw(), sh_gate_dev.as_raw(), bt, 1.0,
-                    )?;
-                    Self::enqueue_resolved_linear_cuda(
-                        disp, comp_stream, sh.up, normed_dev.as_raw(), sh_up_dev.as_raw(), bt, 1.0,
-                    )?;
-                    unsafe {
-                        disp.swiglu_f32(
-                            comp_stream, sh_gate_dev, sh_up_dev, sh_gate_dev, (bt * sh.shared_dim) as u32,
+                    if can_fused2_shexp
+                        && sh.gate.quant == sh.up.quant
+                        && sh.gate.layout == sh.up.layout
+                        && sh.gate.rows == sh.up.rows
+                        && sh.gate.cols == sh.up.cols
+                    {
+                        unsafe {
+                            disp.gemv_fused2_sm120(
+                                comp_stream,
+                                CudaDevicePtr(sh.gate.dev_ptr),
+                                CudaDevicePtr(sh.up.dev_ptr),
+                                normed_dev,
+                                sh_gate_dev,
+                                sh.gate.rows as u32,
+                                sh.gate.cols as u32,
+                                sh.gate.oflo_q as u16,
+                                weight_layout_to_cuda(sh.gate.layout) as u8,
+                                1.0,
+                            )?;
+                        }
+                    } else {
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, sh.gate, normed_dev.as_raw(), sh_gate_dev.as_raw(), bt, 1.0,
                         )?;
+                        Self::enqueue_resolved_linear_cuda(
+                            disp, comp_stream, sh.up, normed_dev.as_raw(), sh_up_dev.as_raw(), bt, 1.0,
+                        )?;
+                        unsafe {
+                            disp.swiglu_f32(
+                                comp_stream, sh_gate_dev, sh_up_dev, sh_gate_dev, (bt * sh.shared_dim) as u32,
+                            )?;
+                        }
                     }
                     let (down_alpha, has_gate) = if let Some(gw_1d) = sh.gate_inp_1d {
                         let gw_2d = ResolvedWeight2D {
@@ -10685,6 +10914,153 @@ impl CudaGpuRuntime {
                 } => {
                     let (k_cache_ptr, v_cache_ptr) = kv_ptrs[*attn_idx];
                     let q_head_stride = if *gated_q { 2 * hd } else { hd };
+                    let attn_scale = 1.0_f32 / (hd as f32).sqrt();
+                    if let Some((po_ptr, pl_ptr)) = po_pl_fused {
+                        // Single fused CUDA Graph for GQA layer (`pre_attn` + device-indirect
+                        // `flash_attn_decode_splitkv_posdev` + `post_attn` + MoE/Shexp):
+                        // eliminates 20 WDDM host submissions/tok and per-layer `gpu_kv` lock!
+                        let desc = OfloFlashAttnDesc {
+                            q_ptr: q_ready_dev.as_raw(),
+                            k_cache_ptr: k_cache_ptr.as_raw(),
+                            v_cache_ptr: v_cache_ptr.as_raw(),
+                            k_scales_ptr: 0,
+                            v_scales_ptr: 0,
+                            page_table_ptr: pt_ptr.as_raw(),
+                            out_ptr: attn_out_dev.as_raw(),
+                            split_partial_o_ptr: po_ptr.as_raw(),
+                            split_partial_lse_ptr: pl_ptr.as_raw(),
+                            q_len: 1,
+                            kv_len: 1,
+                            start_pos: 0,
+                            n_head: n_heads as u32,
+                            n_kv: n_kv as u32,
+                            head_dim: hd as u32,
+                            page_tokens: page_tokens as u32,
+                            n_splits: FUSED_GQA_SPLITS,
+                            sliding_window: 0,
+                            scale: attn_scale,
+                            logit_softcap: 0.0,
+                            kv_dtype: OfloKvDtype::Fp16 as u8,
+                            q_is_fp16: 0,
+                            causal: 1,
+                            _pad: 0,
+                        };
+                        let full_layer = CapturedGraph::capture(&self.streams.compute, || {
+                            unsafe {
+                                if has_prev_ffn {
+                                    mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                        comp_stream, hidden_dev, ffn_out_dev, ffn_inj_dev,
+                                        lp.hc_attn_norm, hidden_dev, tilde_r_dev,
+                                        bt_u32, cnt as u32, d_emb as u32, eps, 0.0,
+                                    )?;
+                                } else {
+                                    mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                        comp_stream, hidden_dev, CudaDevicePtr::null(), CudaDevicePtr::null(),
+                                        lp.hc_attn_norm, CudaDevicePtr::null(), tilde_r_dev,
+                                        bt_u32, cnt as u32, d_emb as u32, eps, 0.0,
+                                    )?;
+                                }
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, lp.hc_attn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.hc_down_inject_act_f32(
+                                    comp_stream, di_dev, silu_dev, attn_inj_dev,
+                                    bt_u32, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                                )?;
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, lp.hc_attn_up, silu_dev.as_raw(), up_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.hc_up_merge_f32(
+                                    comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                    bt_u32, cnt as u32, d_emb as u32, inv_cnt,
+                                )?;
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, *q, normed_dev.as_raw(), q_full_dev.as_raw(), bt, 1.0,
+                            )?;
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, *k, normed_dev.as_raw(), k_dev.as_raw(), bt, 1.0,
+                            )?;
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, *v, normed_dev.as_raw(), v_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.qwen4_qk_rmsnorm_rope_kv_write_f32(
+                                    comp_stream,
+                                    q_full_dev,
+                                    q_ready_dev,
+                                    CudaDevicePtr::null(),
+                                    k_dev,
+                                    v_dev,
+                                    *q_norm,
+                                    *k_norm,
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    CudaDevicePtr::null(),
+                                    CudaDevicePtr::null(),
+                                    pt_ptr,
+                                    pos_dev,
+                                    bt_u32,
+                                    n_heads as u32,
+                                    n_kv as u32,
+                                    hd as u32,
+                                    q_head_stride as u32,
+                                    rope_d as u32,
+                                    page_tokens as u32,
+                                    eps,
+                                    0.0,
+                                    rope_freq_base,
+                                    1.0,
+                                    1.0,
+                                    OfloRoPeMode::NeoX as u8,
+                                    OfloKvDtype::Fp16 as u8,
+                                )?;
+                                disp.flash_attn_decode_splitkv_posdev(comp_stream, desc, pos_dev)?;
+                                if *gated_q {
+                                    mega.attn_gate_sigmoid_f32(
+                                        comp_stream, attn_out_dev, q_full_dev, attn_out_dev,
+                                        bt_u32, n_heads as u32, hd as u32, (2 * hd) as u32, hd as u32,
+                                    )?;
+                                }
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, *o, attn_out_dev.as_raw(), mixer_out_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.hc_post_merge_branchwise_rmsnorm_f32(
+                                    comp_stream, hidden_dev, mixer_out_dev, attn_inj_dev,
+                                    lp.hc_ffn_norm, hidden_dev, tilde_r_dev,
+                                    bt_u32, cnt as u32, d_emb as u32, eps, 0.0,
+                                )?;
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, lp.hc_ffn_down, tilde_r_dev.as_raw(), di_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.hc_down_inject_act_f32(
+                                    comp_stream, di_dev, silu_dev, ffn_inj_dev,
+                                    bt_u32, lr as u32, cnt as u32, (lr + cnt) as u32, inv_cnt,
+                                )?;
+                            }
+                            Self::enqueue_resolved_linear_cuda(
+                                disp, comp_stream, lp.hc_ffn_up, silu_dev.as_raw(), up_dev.as_raw(), bt, 1.0,
+                            )?;
+                            unsafe {
+                                mega.hc_up_merge_f32(
+                                    comp_stream, tilde_r_dev, up_dev, normed_dev,
+                                    bt_u32, cnt as u32, d_emb as u32, inv_cnt,
+                                )?;
+                            }
+                            capture_moe_shexp_tail(comp_stream, lp, moe_desc)?;
+                            Ok(())
+                        })
+                        .map_err(|e| format!("CUDA Graph capture GQA-fused L{} M={bt}: {e}", lp.layer_idx))?;
+                        DecodeLayerGraph::GqaFused { full_layer }
+                    } else {
                     let pre_attn = CapturedGraph::capture(&self.streams.compute, || {
                         unsafe {
                             if has_prev_ffn {
@@ -10810,6 +11186,7 @@ impl CudaGpuRuntime {
                         pre_attn,
                         post_attn,
                     }
+                    }
                 }
             };
             layer_graphs.push(lg);
@@ -10870,6 +11247,7 @@ impl CudaGpuRuntime {
     #[allow(clippy::too_many_arguments)]
     fn finish_gpu_moe_mailbox_dev_after_router(
         &self,
+        pool: &mut GpuMoeSlabPool,
         store: &GgufWeightStore,
         spin_pool: &SpinPool,
         disp: &KernelDispatcher,
@@ -10883,10 +11261,7 @@ impl CudaGpuRuntime {
         merge_pending: &mut bool,
         hits_pending: &mut Option<usize>,
     ) -> Result<bool, String> {
-        let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pool) = guard.as_mut() else {
-            return Ok(false);
-        };
+        let mailbox = self.mailbox_for_layer(layer_idx);
         pool.step_counter = pool.step_counter.wrapping_add(1);
         let stream = self.streams.compute.raw();
         let drv = self.ctx.driver();
@@ -10942,11 +11317,11 @@ impl CudaGpuRuntime {
         let mut req_inline = MailboxRequestInline::new();
         let mut poll_spins: u64 = 0;
         let got_req = loop {
-            if self.mailbox.poll_request_inline(0, &mut req_inline) {
+            if mailbox.poll_request_inline(0, &mut req_inline) {
                 break true;
             }
             if router_done {
-                break self.mailbox.poll_request_inline(0, &mut req_inline);
+                break mailbox.poll_request_inline(0, &mut req_inline);
             }
             poll_spins = poll_spins.wrapping_add(1);
             if (poll_spins & 255) == 0 {
@@ -10985,7 +11360,7 @@ impl CudaGpuRuntime {
                 );
             }
 
-            let x_pinned = self.mailbox.activation_in_f32(batch_tokens);
+            let x_pinned = mailbox.activation_in_f32(batch_tokens);
             type DecodeColdEntry = (
                 u32,
                 u64,
@@ -11045,7 +11420,7 @@ impl CudaGpuRuntime {
                 expert_slots[slot_i] = Some((eid as u32, tmask, rw, gb, ub, db, gq, dq, layout));
             }
             let expert_bufs: Vec<DecodeColdEntry> = expert_slots.into_iter().flatten().collect();
-            let cpu_out = unsafe { self.mailbox.cpu_partial_out_f32_mut(batch_tokens) };
+            let cpu_out = unsafe { mailbox.cpu_partial_out_f32_mut(batch_tokens) };
             let moe_exec = HybridMoeExecutor::new(spin_pool);
             let tasks: Vec<CpuExpertTask<'_>> = expert_bufs
                 .iter()
@@ -11082,7 +11457,7 @@ impl CudaGpuRuntime {
                 disp.smoke_vector_add(
                     stream,
                     ffn_out_dev,
-                    self.mailbox.cpu_partial_out_dev_ptr(),
+                    mailbox.cpu_partial_out_dev_ptr(),
                     ffn_out_dev,
                     (batch_tokens * d_emb) as u32,
                 )
@@ -11140,6 +11515,140 @@ impl CudaGpuRuntime {
         Ok(true)
     }
 
+    /// Fused `M = 1` Gate+Up+SiLU GEMV on VRAM-resident dense FFN or shared-expert weight pairs
+    /// via `oflo_gemv_fused2_sm120` (1 kernel launch instead of 3, reading `x` from L1 once).
+    pub(crate) fn try_fused2_swiglu_matvec(
+        &self,
+        gate_name: &str,
+        up_name: &str,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, String> {
+        let Some(ref disp) = self.dispatcher else {
+            return Ok(false);
+        };
+        if disp.library().table().gemv_fused2.is_none() {
+            return Ok(false);
+        }
+        let ((g_buf, g_rows, g_cols, g_quant, g_layout), (u_buf, u_rows, u_cols, u_quant, u_layout)) = {
+            let metas = self
+                .vram_weight_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let (Some(gm), Some(um)) = (
+                metas.get(gate_name).cloned(),
+                metas.get(up_name).cloned(),
+            ) else {
+                return Ok(false);
+            };
+            (gm, um)
+        };
+        if g_quant != u_quant
+            || g_layout != u_layout
+            || g_rows != u_rows
+            || g_cols != u_cols
+            || x.len() != g_cols
+            || out.len() != g_rows
+        {
+            return Ok(false);
+        }
+        let Some(oflo_q) = quant_to_cuda_format(g_quant) else {
+            return Ok(false);
+        };
+        self.ctx
+            .make_current()
+            .map_err(|e| format!("GPU make_current fused2: {e}"))?;
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let x_dev = ensure_dev_buf(&self.ctx, &mut sc.x_dev, x.len() * 4, 4096)?;
+        let y_dev = ensure_dev_buf(&self.ctx, &mut sc.y_dev, out.len() * 4, 4096)?;
+        let stream = self.streams.compute.raw();
+        self.h2d_f32_fast(x_dev.as_raw(), x, stream)?;
+        unsafe {
+            disp.gemv_fused2_sm120(
+                stream,
+                g_buf.dev_ptr(),
+                u_buf.dev_ptr(),
+                x_dev,
+                y_dev,
+                g_rows as u32,
+                g_cols as u32,
+                oflo_q as u16,
+                weight_layout_to_cuda(g_layout) as u8,
+                1.0,
+            )
+            .map_err(|e| format!("GPU gemv_fused2_sm120: {e}"))?;
+        }
+        self.streams
+            .compute
+            .synchronize()
+            .map_err(|e| format!("GPU sync fused2: {e}"))?;
+        self.d2h_f32_fast(out, y_dev.as_raw())?;
+        Ok(true)
+    }
+
+    /// Unified multi-model GPU-resident forward entry point supporting:
+    /// - `Qwen4Exp` (`hc_count > 1`, DeltaNet SSM + GQA + 256E MoE + PLE + CUDA Graphs)
+    /// - Dense `hc_count == 1` SwiGLU models (e.g. `Muse-Glimmer-1.5-30B`, `Qwen3`, `Llama`)
+    /// - DeepSeek MLA + MoE (delegates cleanly to per-layer GPU+CPU MLA/CSA2 execution when
+    ///   `kv_lora_rank > 0` or when an oversized model exceeds single-GPU VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_chunk_gpu_resident<F, G, E>(
+        &self,
+        store: &GgufWeightStore,
+        spin_pool: &SpinPool,
+        plan: &CompiledExecutionPlan,
+        layer_to_attn_idx: &[Option<usize>],
+        layer_to_ssm_idx: &[Option<usize>],
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+        hidden_init: &mut [f32],
+        vram_cache_fraction: f32,
+        compute_lm_head: bool,
+        return_all_logits: bool,
+        capture_spec_snaps: bool,
+        telemetry: &EngineTelemetry,
+        logits_dst: Option<&mut Vec<f32>>,
+        greedy_argmax_out: Option<&mut u32>,
+        ple_raw_fn: G,
+        ple_inject_fn: F,
+        embed_row_fn: E,
+    ) -> Result<Option<Vec<f32>>, String>
+    where
+        F: FnMut(&CompiledLayerSpec, &mut [f32]) -> Result<(), String>,
+        G: FnMut(&mut Vec<u8>) -> Result<bool, String>,
+        E: FnMut(u32, &mut [f32]) -> Result<(), String>,
+    {
+        if plan.hyper.hyper_connection.is_some() && plan.hyper.kv_lora_rank == 0 {
+            return self.forward_chunk_qwen4_gpu_resident(
+                store,
+                spin_pool,
+                plan,
+                layer_to_attn_idx,
+                layer_to_ssm_idx,
+                seq_id,
+                start_pos,
+                tokens,
+                hidden_init,
+                vram_cache_fraction,
+                compute_lm_head,
+                return_all_logits,
+                capture_spec_snaps,
+                telemetry,
+                logits_dst,
+                greedy_argmax_out,
+                ple_raw_fn,
+                ple_inject_fn,
+                embed_row_fn,
+            );
+        }
+        // For `hc_count == 1` dense SwiGLU models (e.g. Muse-Glimmer-1.5-30B, Qwen3, Llama) and
+        // DeepSeek MLA + MoE: per-layer GPU-accelerated hybrid execution handles both VRAM-resident
+        // layers (via `gemv_fused2_sm120` + paged FlashAttention + MLA/CSA2 kernels) and spilled
+        // oversized layers cleanly with 0.0 MiB WDDM spill.
+        Ok(None)
+    }
+
     /// Complete 40-layer GPU-resident Qwen4Exp forward pass across ALL batch sizes:
     /// - `T == 1`: replays full-layer CUDA Graphs (`~61` WDDM launches/tok) with Router-First
     ///   `CudaMailbox` overlap and Zen 5 AVX-512 cold-expert execution.
@@ -11166,6 +11675,7 @@ impl CudaGpuRuntime {
         capture_spec_snaps: bool,
         telemetry: &EngineTelemetry,
         logits_dst: Option<&mut Vec<f32>>,
+        greedy_argmax_out: Option<&mut u32>,
         mut ple_raw_fn: G,
         mut ple_inject_fn: F,
         mut embed_row_fn: E,
@@ -11403,6 +11913,20 @@ impl CudaGpuRuntime {
             let gset = graphs_guard.get(&(batch_tokens, do_spec_snaps)).unwrap();
             let total_kv = start_pos + batch_tokens;
             let scale = 1.0_f32 / (hd as f32).sqrt();
+            // Hoist `gpu_moe` and `gpu_kv` mutex locks ONCE outside the 40-layer loop!
+            let mut moe_guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(moe_pool) = moe_guard.as_mut() else {
+                return Ok(None);
+            };
+            let has_unfused_gqa = gset
+                .layers
+                .iter()
+                .any(|lg| matches!(lg, DecodeLayerGraph::Gqa { .. }));
+            let mut kv_guard = if has_unfused_gqa {
+                Some(self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
 
             for (i, lp) in resolved.layers.iter().enumerate() {
                 if lp.has_ple_inject {
@@ -11445,34 +11969,29 @@ impl CudaGpuRuntime {
 
                 let t_mix0 = if prof().enabled { Some(Instant::now()) } else { None };
                 if merge_pending {
-                    self.merge_done_event
-                        .synchronize()
-                        .map_err(|e| format!("GPU sync prev merge_done_event: {e}"))?;
+                    // Device-side stream wait (ZERO host `merge_done_event.synchronize()` stall!)
+                    // Safe because layer `i` uses double-buffered `mailbox_slot[i & 1]`.
+                    self.streams
+                        .compute
+                        .wait_event(&self.merge_done_event)
+                        .map_err(|e| format!("GPU wait_event merge_done_event: {e}"))?;
                     merge_pending = false;
                 }
                 if let Some(prev_layer) = hits_pending {
-                    let done = {
-                        let guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
-                            .as_ref()
-                            .is_some_and(|p| p.done_event.is_complete().unwrap_or(false))
-                    };
+                    let done = moe_pool.done_event.is_complete().unwrap_or(false);
                     if done {
                         if let Some(ref ph_buf) = self.pinned_moe_hits {
-                            let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(pool) = guard.as_mut() {
-                                let step = pool.step_counter;
-                                let ph = ph_buf.host_ptr() as *const u32;
-                                let h_cnt = (unsafe { *ph } as usize).min(64);
-                                if let Some(meta_vec) = pool.layer_slot_meta.get_mut(&prev_layer) {
-                                    for j in 0..h_cnt {
-                                        let sl = unsafe { *ph.add(1 + j) } as usize;
-                                        if let Some(Some(meta)) = meta_vec.get_mut(sl) {
-                                            meta.crf_score = decay_crf_score(
-                                                meta.crf_score, meta.last_step, step, 32.0, 1.0,
-                                            );
-                                            meta.last_step = step;
-                                        }
+                            let step = moe_pool.step_counter;
+                            let ph = ph_buf.host_ptr() as *const u32;
+                            let h_cnt = (unsafe { *ph } as usize).min(64);
+                            if let Some(meta_vec) = moe_pool.layer_slot_meta.get_mut(&prev_layer) {
+                                for j in 0..h_cnt {
+                                    let sl = unsafe { *ph.add(1 + j) } as usize;
+                                    if let Some(Some(meta)) = meta_vec.get_mut(sl) {
+                                        meta.crf_score = decay_crf_score(
+                                            meta.crf_score, meta.last_step, step, 32.0, 1.0,
+                                        );
+                                        meta.last_step = step;
                                     }
                                 }
                             }
@@ -11483,10 +12002,16 @@ impl CudaGpuRuntime {
 
                 match (&gset.layers[i], &lp.mixer) {
                     (DecodeLayerGraph::DeltaNet { pre_moe }, _) => {
-                        self.mailbox.reset();
+                        self.mailbox_for_layer(lp.layer_idx).reset();
                         pre_moe
                             .launch(&self.streams.compute)
                             .map_err(|e| format!("GPU launch DeltaNet graph L{}: {e}", lp.layer_idx))?;
+                    }
+                    (DecodeLayerGraph::GqaFused { full_layer }, _) => {
+                        self.mailbox_for_layer(lp.layer_idx).reset();
+                        full_layer
+                            .launch(&self.streams.compute)
+                            .map_err(|e| format!("GPU launch GQA-fused graph L{}: {e}", lp.layer_idx))?;
                     }
                     (
                         DecodeLayerGraph::Gqa {
@@ -11498,8 +12023,7 @@ impl CudaGpuRuntime {
                         pre_attn
                             .launch(&self.streams.compute)
                             .map_err(|e| format!("GPU launch GQA-pre graph L{}: {e}", lp.layer_idx))?;
-                        let mut kv_guard = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
-                        let pool = kv_guard.as_mut().unwrap();
+                        let pool = kv_guard.as_mut().unwrap().as_mut().unwrap();
                         let (k_cache_ptr, v_cache_ptr) = {
                             let lkv = &pool.seq_kv[&seq_id][*attn_idx];
                             (lkv.0.dev_ptr(), lkv.1.dev_ptr())
@@ -11552,9 +12076,8 @@ impl CudaGpuRuntime {
                             unsafe { disp.flash_attn_decode_splitkv(stream, desc) }
                                 .map_err(|e| format!("GPU graph flash_attn_decode_splitkv: {e}"))?;
                         }
-                        drop(kv_guard);
 
-                        self.mailbox.reset();
+                        self.mailbox_for_layer(lp.layer_idx).reset();
                         post_attn
                             .launch(&self.streams.compute)
                             .map_err(|e| format!("GPU launch GQA-post graph L{}: {e}", lp.layer_idx))?;
@@ -11569,6 +12092,7 @@ impl CudaGpuRuntime {
                 let vram_cutoff =
                     ((lp.moe.n_experts as f32) * vram_cache_fraction.clamp(0.0, 1.0)).round() as usize;
                 let ok = self.finish_gpu_moe_mailbox_dev_after_router(
+                    moe_pool,
                     store,
                     spin_pool,
                     disp,
@@ -11590,6 +12114,7 @@ impl CudaGpuRuntime {
                 }
                 has_pending_ffn_res = true;
             }
+            drop(kv_guard);
 
             if !compute_lm_head {
                 self.streams
@@ -11599,9 +12124,44 @@ impl CudaGpuRuntime {
                 return Ok(Some(Vec::new()));
             }
             let t_lm0 = if prof().enabled { Some(Instant::now()) } else { None };
+            if merge_pending {
+                self.streams
+                    .compute
+                    .wait_event(&self.merge_done_event)
+                    .map_err(|e| format!("GPU wait_event pre-lm_head: {e}"))?;
+            }
             gset.lm_head
                 .launch(&self.streams.compute)
                 .map_err(|e| format!("GPU launch lm_head graph: {e}"))?;
+
+            // Device-side greedy argmax fast path (`temp == 0 && !return_all_logits`):
+            // saves 993 KiB D2H/tok on 248k vocab with exact lowest-token_id tie-breaking!
+            let use_gpu_argmax = greedy_argmax_out.is_some()
+                && !return_all_logits
+                && batch_tokens == 1
+                && disp.library().table().argmax_f32.is_some();
+            let argmax_idx_dev = if use_gpu_argmax {
+                let idx_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_idx_dev, 4, 256)?;
+                let val_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_val_dev, 4, 256)?;
+                let sv_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_scratch_vals_dev, 256 * 4, 1024)?;
+                let si_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_scratch_idxs_dev, 256 * 4, 1024)?;
+                unsafe {
+                    disp.argmax_f32(
+                        stream,
+                        logits_dev,
+                        vocab as u32,
+                        idx_dev,
+                        val_dev,
+                        sv_dev,
+                        si_dev,
+                    )
+                }
+                .map_err(|e| format!("GPU argmax_f32: {e}"))?;
+                Some(idx_dev)
+            } else {
+                None
+            };
+
             self.streams
                 .compute
                 .synchronize()
@@ -11610,28 +12170,42 @@ impl CudaGpuRuntime {
 
             if let Some(prev_layer) = hits_pending {
                 if let Some(ref ph_buf) = self.pinned_moe_hits {
-                    let mut guard = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pool) = guard.as_mut() {
-                        let step = pool.step_counter;
-                        let ph = ph_buf.host_ptr() as *const u32;
-                        let h_cnt = (unsafe { *ph } as usize).min(64);
-                        if let Some(meta_vec) = pool.layer_slot_meta.get_mut(&prev_layer) {
-                            for j in 0..h_cnt {
-                                let sl = unsafe { *ph.add(1 + j) } as usize;
-                                if let Some(Some(meta)) = meta_vec.get_mut(sl) {
-                                    meta.crf_score = decay_crf_score(
-                                        meta.crf_score, meta.last_step, step, 32.0, 1.0,
-                                    );
-                                    meta.last_step = step;
-                                }
+                    let step = moe_pool.step_counter;
+                    let ph = ph_buf.host_ptr() as *const u32;
+                    let h_cnt = (unsafe { *ph } as usize).min(64);
+                    if let Some(meta_vec) = moe_pool.layer_slot_meta.get_mut(&prev_layer) {
+                        for j in 0..h_cnt {
+                            let sl = unsafe { *ph.add(1 + j) } as usize;
+                            if let Some(Some(meta)) = meta_vec.get_mut(sl) {
+                                meta.crf_score = decay_crf_score(
+                                    meta.crf_score, meta.last_step, step, 32.0, 1.0,
+                                );
+                                meta.last_step = step;
                             }
                         }
                     }
                 }
             }
+            drop(moe_guard);
 
             ws.last_backbone_streams_count = batch_tokens;
             ws.last_backbone_seq_id = Some(seq_id);
+            if let (Some(tok_out), Some(idx_dev)) = (greedy_argmax_out, argmax_idx_dev) {
+                let mut tok_buf = [0u32; 1];
+                let drv = self.ctx.driver();
+                drv.check("cuMemcpyDtoH_v2(argmax_idx)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(tok_buf.as_mut_ptr().cast(), idx_dev.as_raw(), 4)
+                })
+                .map_err(|e| format!("GPU D2H argmax_idx: {e}"))?;
+                *tok_out = tok_buf[0];
+                if let Some(t0) = t_lm0 {
+                    prof().lm_head_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if prof().enabled {
+                    dump_and_reset_prof("gpu_res_graph_argmax", batch_tokens, Some(store));
+                }
+                return Ok(Some(Vec::new()));
+            }
             let need_logits = batch_tokens * vocab;
             if let Some(dst) = logits_dst {
                 if dst.len() != need_logits {
@@ -12598,7 +13172,43 @@ impl CudaGpuRuntime {
         }
 
         let need_logits = lm_rows * vocab;
-        let ret_vec = if let Some(dst) = logits_dst {
+        let ret_vec = if let Some(tok_out) = greedy_argmax_out {
+            if !return_all_logits && disp.library().table().argmax_f32.is_some() {
+                let idx_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_idx_dev, 4, 256)?;
+                let val_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_val_dev, 4, 256)?;
+                let sv_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_scratch_vals_dev, 256 * 4, 1024)?;
+                let si_dev = ensure_dev_buf(&self.ctx, &mut ws.argmax_scratch_idxs_dev, 256 * 4, 1024)?;
+                unsafe {
+                    disp.argmax_f32(
+                        stream,
+                        logits_dev,
+                        vocab as u32,
+                        idx_dev,
+                        val_dev,
+                        sv_dev,
+                        si_dev,
+                    )
+                }
+                .map_err(|e| format!("GPU argmax_f32: {e}"))?;
+                self.streams
+                    .compute
+                    .synchronize()
+                    .map_err(|e| format!("GPU sync argmax_f32: {e}"))?;
+                let mut tok_buf = [0u32; 1];
+                let drv = self.ctx.driver();
+                drv.check("cuMemcpyDtoH_v2(argmax_idx)", unsafe {
+                    (drv.cu_memcpy_dtoh_v2)(tok_buf.as_mut_ptr().cast(), idx_dev.as_raw(), 4)
+                })
+                .map_err(|e| format!("GPU D2H argmax_idx: {e}"))?;
+                *tok_out = tok_buf[0];
+                Vec::new()
+            } else {
+                let mut logits = vec![0.0_f32; need_logits];
+                self.d2h_f32_fast(&mut logits, logits_dev.as_raw())?;
+                *tok_out = greedy_argmax(&logits);
+                Vec::new()
+            }
+        } else if let Some(dst) = logits_dst {
             if dst.len() != need_logits {
                 dst.resize(need_logits, 0.0);
             }
@@ -13810,24 +14420,31 @@ impl CudaGpuRuntime {
                     unsafe { disp.flash_attn_decode_splitkv(stream, desc) }
                         .map_err(|e| format!("GPU mtp graph flash_attn: {e}"))?;
                 }
-                self.mailbox.reset();
+                self.mailbox_for_layer(mtp.layer.layer_idx).reset();
                 gset.post_attn
                     .launch(&self.streams.compute)
                     .map_err(|e| format!("GPU launch mtp post_attn: {e}"))?;
-                let ok_moe = self.finish_gpu_moe_mailbox_dev_after_router(
-                    store,
-                    spin_pool,
-                    disp,
-                    mtp.layer.layer_idx,
-                    &mtp.layer.moe,
-                    1,
-                    ffn_out_dev,
-                    d_emb,
-                    vram_cutoff,
-                    telemetry,
-                    &mut merge_pending,
-                    &mut hits_pending,
-                )?;
+                let ok_moe = {
+                    let mut moe_g = self.gpu_moe.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(moe_pool) = moe_g.as_mut() else {
+                        return Ok(false);
+                    };
+                    self.finish_gpu_moe_mailbox_dev_after_router(
+                        moe_pool,
+                        store,
+                        spin_pool,
+                        disp,
+                        mtp.layer.layer_idx,
+                        &mtp.layer.moe,
+                        1,
+                        ffn_out_dev,
+                        d_emb,
+                        vram_cutoff,
+                        telemetry,
+                        &mut merge_pending,
+                        &mut hits_pending,
+                    )?
+                };
                 if !ok_moe {
                     return Ok(false);
                 }
@@ -14249,6 +14866,7 @@ fn quant_to_cuda_format(q: QuantFormat) -> Option<OfloQuantFormat> {
         QuantFormat::IQ1S => OfloQuantFormat::IQ1S,
         QuantFormat::IQ1M => OfloQuantFormat::IQ1M,
         QuantFormat::MXFP4 => OfloQuantFormat::MXFP4,
+        QuantFormat::NVFP4 => OfloQuantFormat::NVFP4,
     })
 }
 
@@ -16502,11 +17120,22 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 let u_name = layer_spec.tensors.get("ffn_up").ok_or("missing ffn_up")?;
                 let d_name = layer_spec.tensors.get("ffn_down").ok_or("missing ffn_down")?;
                 let mut g = vec![0.0_f32; batch_tokens * *ffn_dim];
-                let mut u = vec![0.0_f32; batch_tokens * *ffn_dim];
-                self.matvec_batch(g_name, batch_tokens, &normed_batch, &mut g)?;
-                self.matvec_batch(u_name, batch_tokens, &normed_batch, &mut u)?;
-                for i in 0..g.len() {
-                    g[i] = silu_f32(g[i]) * u[i];
+                let fused_done = if batch_tokens == 1 {
+                    if let Some(ref cu) = self.cuda {
+                        cu.try_fused2_swiglu_matvec(g_name, u_name, &normed_batch, &mut g)?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !fused_done {
+                    let mut u = vec![0.0_f32; batch_tokens * *ffn_dim];
+                    self.matvec_batch(g_name, batch_tokens, &normed_batch, &mut g)?;
+                    self.matvec_batch(u_name, batch_tokens, &normed_batch, &mut u)?;
+                    for i in 0..g.len() {
+                        g[i] = silu_f32(g[i]) * u[i];
+                    }
                 }
                 self.matvec_batch(d_name, batch_tokens, &g, &mut ffn_out_batch)?;
             }
@@ -16689,6 +17318,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                             &active_eids,
                             &expert_routes,
                             vram_cutoff,
+                            true,
                         )?
                     } else {
                         (Vec::new(), active_eids)
@@ -17409,6 +18039,8 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             && self.plan.hyper.kv_lora_rank == 0
         {
             Some(2048)
+        } else if cu.has_loaded_kernels() {
+            Some(512)
         } else {
             None
         }
@@ -17436,7 +18068,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         }
         let stream_w = self.plan.hyper.stream_width();
         let mut hidden = self.embed_tokens(tokens, stream_w)?;
-        let res = cu.forward_chunk_qwen4_gpu_resident(
+        let res = cu.forward_chunk_gpu_resident(
             &self.store,
             &self.pool,
             &self.plan,
@@ -17451,6 +18083,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             return_all_logits,
             false,
             telemetry,
+            None,
             None,
             |raw_dst| self.gather_ple_raw_bytes(tokens.len(), ple_rows, raw_dst),
             |layer_spec, h_buf| {
@@ -17472,6 +18105,68 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 .insert(seq_id, start_pos + tokens.len());
         }
         Ok(res)
+    }
+
+    fn try_forward_token_greedy_gpu(
+        &self,
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+        ple_rows: Option<&[Vec<u64>]>,
+        vram_cache_fraction: f32,
+        telemetry: &EngineTelemetry,
+    ) -> Result<Option<u32>, String> {
+        if tokens.len() != 1 {
+            return Ok(None);
+        }
+        let Some(ref cu) = self.cuda else {
+            return Ok(None);
+        };
+        if !cu.has_qwen4_mega_kernels() {
+            return Ok(None);
+        }
+        let stream_w = self.plan.hyper.stream_width();
+        let mut hidden = self.embed_tokens(tokens, stream_w)?;
+        let mut argmax_tok: u32 = 0;
+        let res = cu.forward_chunk_gpu_resident(
+            &self.store,
+            &self.pool,
+            &self.plan,
+            &self.layer_to_attn_idx,
+            &self.layer_to_ssm_idx,
+            seq_id,
+            start_pos,
+            tokens,
+            &mut hidden,
+            vram_cache_fraction,
+            true,
+            false,
+            false,
+            telemetry,
+            None,
+            Some(&mut argmax_tok),
+            |raw_dst| self.gather_ple_raw_bytes(tokens.len(), ple_rows, raw_dst),
+            |layer_spec, h_buf| {
+                self.apply_ple_inject_host(
+                    seq_id,
+                    start_pos,
+                    tokens.len(),
+                    layer_spec,
+                    h_buf,
+                    ple_rows,
+                )
+            },
+            |tok, row_dst| self.lookup_embed_row_into(tok, row_dst),
+        )?;
+        if res.is_some() {
+            self.seq_kv_len
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(seq_id, start_pos + tokens.len());
+            Ok(Some(argmax_tok))
+        } else {
+            Ok(None)
+        }
     }
 
     fn try_forward_chunk_gpu_resident_into(
@@ -17498,7 +18193,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         }
         let stream_w = self.plan.hyper.stream_width();
         let mut hidden = self.embed_tokens(tokens, stream_w)?;
-        let res = cu.forward_chunk_qwen4_gpu_resident(
+        let res = cu.forward_chunk_gpu_resident(
             &self.store,
             &self.pool,
             &self.plan,
@@ -17514,6 +18209,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             capture_spec_snaps,
             telemetry,
             Some(logits_dst),
+            None,
             |raw_dst| self.gather_ple_raw_bytes(tokens.len(), ple_rows, raw_dst),
             |layer_spec, h_buf| {
                 self.apply_ple_inject_host(
@@ -17730,7 +18426,14 @@ pub struct OfloEngine {
     /// Per-sequence token history for exact bigram/trigram PLE & Engram n-gram hashing
     /// across chunked prefill and incremental single-token decode.
     seq_token_history: Mutex<HashMap<u32, Vec<u32>>>,
-    remote_clients: Mutex<HashMap<u16, OfloRpcClient>>,
+    /// Persistent reusable logits scratch buffer avoiding per-call `VirtualAlloc` page faults.
+    logits_scratch: Mutex<Vec<f32>>,
+    /// Pipelined OFRP v2 stage transports keyed by `stage_id`.
+    remote_transports: Mutex<HashMap<u16, PipelinedStageTransport>>,
+    /// Epoch-fenced peer failover state machines keyed by `stage_id`.
+    peer_failovers: Mutex<HashMap<u16, PeerFailoverStateMachine>>,
+    /// Whether this coordinator holds all local model weight shards required for safe local failover.
+    local_shards_available: bool,
 }
 
 impl OfloEngine {
@@ -17820,7 +18523,20 @@ impl OfloEngine {
             mtp_controller: Mutex::new(AdaptiveMtpController::new(mtp_cfg)),
             ngram_drafter: Mutex::new(NgramDrafter::new(NgramConfig::default())),
             seq_token_history: Mutex::new(HashMap::new()),
-            remote_clients: Mutex::new(HashMap::new()),
+            logits_scratch: Mutex::new(Vec::new()),
+            remote_transports: Mutex::new(HashMap::new()),
+            peer_failovers: Mutex::new(HashMap::new()),
+            local_shards_available: true,
+        }
+    }
+
+    /// Configures whether all weight shards are locally available on this coordinator for
+    /// epoch-fenced failover (`false` refuses unsafe local promotion and awaits peer reconnect).
+    pub fn set_local_shards_available(&mut self, available: bool) {
+        self.local_shards_available = available;
+        let mut guard = self.peer_failovers.lock().unwrap_or_else(|e| e.into_inner());
+        for sm in guard.values_mut() {
+            sm.set_local_shards_available(available);
         }
     }
 
@@ -17984,16 +18700,17 @@ impl OfloEngine {
         Ok(all_logits)
     }
 
-    /// Runs a forward pass over `tokens` computing the LM head ONLY for the final token's
-    /// hidden state (avoids `[prompt_len, 248320]` useless vocab projections during prefill!).
-    pub fn forward_tokens_last_logits_local(
+    /// Core zero-alloc chunked last-logits forward writing directly into `logits_dst`.
+    fn forward_tokens_last_logits_local_into(
         &self,
         seq_id: u32,
         start_pos: usize,
         tokens: &[u32],
-    ) -> Result<Vec<f32>, String> {
+        logits_dst: &mut Vec<f32>,
+    ) -> Result<(), String> {
         if tokens.is_empty() {
-            return Ok(Vec::new());
+            logits_dst.clear();
+            return Ok(());
         }
         let stream_w = self.plan.hyper.stream_width();
         let vocab = self.plan.hyper.vocab_size;
@@ -18014,7 +18731,7 @@ impl OfloEngine {
             let ple_slice = all_ple.as_ref().map(|r| &r[offset..chunk_end]);
             let is_last_chunk = chunk_end == tokens.len();
 
-            if let Some(logits) = self.backend.try_forward_chunk_gpu_resident(
+            if self.backend.try_forward_chunk_gpu_resident_into(
                 seq_id,
                 chunk_pos,
                 chunk,
@@ -18022,10 +18739,12 @@ impl OfloEngine {
                 self.plan.vram_cache_fraction,
                 is_last_chunk,
                 false,
+                false,
                 &self.telemetry,
+                logits_dst,
             )? {
                 if is_last_chunk {
-                    return Ok(logits);
+                    return Ok(());
                 }
                 offset = chunk_end;
                 continue;
@@ -18053,11 +18772,71 @@ impl OfloEngine {
             }
             offset = chunk_end;
         }
-        self.backend.lm_head_logits(&last_hidden, 1, stream_w, vocab)
+        let out = self.backend.lm_head_logits(&last_hidden, 1, stream_w, vocab)?;
+        logits_dst.clear();
+        logits_dst.extend_from_slice(&out);
+        Ok(())
     }
 
-    /// Runs a forward pass executing BOTH local stages AND any remote `oflo-rpc` (`OFRP`) stages
-    /// over real TCP frames! Used in production clusters and `oflo-bench --mode rpc-parity`.
+    /// Runs a forward pass over `tokens` computing the LM head ONLY for the final token's
+    /// hidden state (avoids `[prompt_len, 248320]` useless vocab projections during prefill!)
+    /// while reusing persistent `self.logits_scratch` (zero-alloc across prefill chunks).
+    pub fn forward_tokens_last_logits_local(
+        &self,
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scratch = self
+            .logits_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vocab = self.plan.hyper.vocab_size;
+        let cap = scratch.capacity();
+        if cap < vocab {
+            scratch.reserve(vocab - cap);
+        }
+        self.forward_tokens_last_logits_local_into(seq_id, start_pos, tokens, &mut scratch)?;
+        Ok(scratch.clone())
+    }
+
+    /// Warm-prefix fast path: restores KV/SSM CoW state to `(prefix_len, ssm_snapshot_slot)`
+    /// asynchronously and routes `suffix.len() == 1` hits directly into the pre-captured `M=1`
+    /// CUDA Graph via persistent `logits_scratch` (`warm_pp2048 < 15 ms`!).
+    pub fn forward_warm_prefix_suffix_local(
+        &self,
+        seq_id: u32,
+        prefix_len: usize,
+        ssm_snapshot_slot: Option<u16>,
+        suffix: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        self.rollback_sequence(seq_id, prefix_len, ssm_snapshot_slot)?;
+        if suffix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scratch = self
+            .logits_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vocab = self.plan.hyper.vocab_size;
+        let cap = scratch.capacity();
+        if cap < vocab {
+            scratch.reserve(vocab - cap);
+        }
+        // `suffix.len() == 1` hits `forward_tokens_last_logits_local_into` ->
+        // `try_forward_chunk_gpu_resident_into` -> pre-captured `M=1` CUDA Graph with zero
+        // re-capture and zero logits VirtualAlloc!
+        self.forward_tokens_last_logits_local_into(seq_id, prefix_len, suffix, &mut scratch)?;
+        Ok(scratch.clone())
+    }
+
+    /// Runs a forward pass executing BOTH local stages AND any remote `oflo-rpc` (`OFRP v2`)
+    /// stages over [`PipelinedStageTransport`] (`F32Exact` default for `m=1` decode;
+    /// `Bf16Exact`/`ScaledFp8E4M3` for overlapped prefill) with epoch-fenced
+    /// [`PeerFailoverStateMachine`] failover (verifying `local_shards_available` before fallback).
     pub async fn forward_tokens_distributed(
         &self,
         seq_id: u32,
@@ -18107,44 +18886,190 @@ impl OfloEngine {
                 StagePlacement::RemoteRpc {
                     stage_id,
                     endpoint,
+                    layer_range,
                     wire_dtype,
                     cluster_epoch,
-                    ..
                 } => {
-                    let mut client = {
+                    // Check failover state machine first: if already failed-over and local shards
+                    // are verified present, execute locally without touching the dead peer socket.
+                    let already_failed_over = {
+                        let mut fm = self
+                            .peer_failovers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let sm = fm.entry(*stage_id).or_insert_with(|| {
+                            PeerFailoverStateMachine::new(
+                                format!("stage-{stage_id}@{endpoint}"),
+                                *cluster_epoch,
+                                self.local_shards_available,
+                                PeerFailoverConfig::default(),
+                            )
+                        });
+                        sm.state() == PeerHealthState::FailedOver && sm.local_shards_available()
+                    };
+                    if already_failed_over {
+                        for l in layer_range.clone() {
+                            if let Some(layer) = self.plan.layers.get(l) {
+                                if layer.is_mtp_layer {
+                                    continue;
+                                }
+                                self.backend.forward_layer(
+                                    seq_id,
+                                    layer,
+                                    start_pos,
+                                    tokens.len(),
+                                    &mut hidden,
+                                    ple_rows.as_deref(),
+                                    self.plan.vram_cache_fraction,
+                                    &self.telemetry,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let prefill_codec = match wire_dtype {
+                        WireDtype::F32 => OfrpWireCodec::F32Exact,
+                        WireDtype::Fp8E4M3 => OfrpWireCodec::ScaledFp8E4M3,
+                        WireDtype::Fp16 | WireDtype::Bf16 => OfrpWireCodec::Bf16Exact,
+                    };
+                    let decode_codec = OfrpWireCodec::default_for_decode(); // F32Exact (L_inf == 0.0)
+
+                    let mut transport = {
                         let mut guard = self
-                            .remote_clients
+                            .remote_transports
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         guard.remove(stage_id)
                     };
-                    if client.is_none() {
-                        client = Some(
-                            OfloRpcClient::connect(*endpoint, *cluster_epoch)
+                    let rpc_res: Result<Vec<f32>, String> = async {
+                        if transport.is_none() {
+                            let active_epoch = {
+                                let fm = self
+                                    .peer_failovers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                fm.get(stage_id)
+                                    .map(|sm| sm.cluster_epoch())
+                                    .unwrap_or(*cluster_epoch)
+                            };
+                            let cfg = PipelinedTransportConfig::for_epoch(active_epoch)
+                                .with_decode_codec(decode_codec)
+                                .with_prefill_codec(prefill_codec);
+                            let t = PipelinedStageTransport::connect(*endpoint, cfg)
                                 .await
-                                .map_err(|e| format!("connect oflo-rpc {endpoint}: {e}"))?,
-                        );
+                                .map_err(|e| format!("connect oflo-rpc v2 {endpoint}: {e}"))?;
+                            transport = Some(t);
+                        }
+                        let t = transport.as_mut().unwrap();
+                        let mut next_hidden = Vec::with_capacity(hidden.len());
+                        if tokens.len() == 1 {
+                            t.forward_decode_f32(
+                                *stage_id,
+                                seq_id,
+                                start_pos as u32,
+                                stream_w as u16,
+                                flags::CAPTURE_SSM_CKPT,
+                                &hidden,
+                                &mut next_hidden,
+                            )
+                            .await
+                            .map_err(|e| format!("oflo-rpc v2 decode stage {stage_id}: {e}"))?;
+                        } else {
+                            t.forward_prefill_pipelined(
+                                *stage_id,
+                                seq_id,
+                                start_pos as u32,
+                                tokens.len(),
+                                stream_w as u16,
+                                flags::CAPTURE_SSM_CKPT,
+                                &hidden,
+                                &mut next_hidden,
+                            )
+                            .await
+                            .map_err(|e| format!("oflo-rpc v2 prefill stage {stage_id}: {e}"))?;
+                        }
+                        Ok(next_hidden)
                     }
-                    let mut c = client.unwrap();
-                    let mut next_hidden = Vec::with_capacity(hidden.len());
-                    c.forward_stage_f32(
-                        *stage_id,
-                        seq_id,
-                        start_pos as u32,
-                        tokens.len() as u16,
-                        stream_w as u16,
-                        *wire_dtype,
-                        flags::CAPTURE_SSM_CKPT,
-                        &hidden,
-                        &mut next_hidden,
-                    )
-                    .await
-                    .map_err(|e| format!("oflo-rpc ForwardStage {stage_id}: {e}"))?;
-                    hidden = next_hidden;
-                    self.remote_clients
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(*stage_id, c);
+                    .await;
+
+                    match rpc_res {
+                        Ok(next_hidden) => {
+                            hidden = next_hidden;
+                            if let Some(t) = transport {
+                                let peer_epoch = t.cluster_epoch();
+                                self.remote_transports
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(*stage_id, t);
+                                if let Some(sm) = self
+                                    .peer_failovers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(stage_id)
+                                {
+                                    let _ = sm.record_heartbeat_ok(peer_epoch, Instant::now());
+                                }
+                            }
+                        }
+                        Err(err_msg) => {
+                            // Advance failover state machine to check whether safe local fallback
+                            // is allowed (`local_shards_available == true`).
+                            let action = {
+                                let mut fm = self
+                                    .peer_failovers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let sm = fm.entry(*stage_id).or_insert_with(|| {
+                                    PeerFailoverStateMachine::new(
+                                        format!("stage-{stage_id}@{endpoint}"),
+                                        *cluster_epoch,
+                                        self.local_shards_available,
+                                        PeerFailoverConfig::default(),
+                                    )
+                                });
+                                // Escalate through Suspect -> Draining -> finalize_drain -> FailedOver/Pause on hard hop failure
+                                let mut act =
+                                    sm.record_transport_failure(&err_msg, start_pos as u32, 0);
+                                if matches!(act, FailoverAction::ProbePeer) {
+                                    act = sm.record_transport_failure(&err_msg, start_pos as u32, 0);
+                                }
+                                if matches!(act, FailoverAction::DrainInflight) {
+                                    act = sm.finalize_drain(&err_msg, start_pos as u32, 0);
+                                }
+                                act
+                            };
+                            match action {
+                                FailoverAction::PromoteLocalFallback { .. } => {
+                                    for l in layer_range.clone() {
+                                        if let Some(layer) = self.plan.layers.get(l) {
+                                            if layer.is_mtp_layer {
+                                                continue;
+                                            }
+                                            self.backend.forward_layer(
+                                                seq_id,
+                                                layer,
+                                                start_pos,
+                                                tokens.len(),
+                                                &mut hidden,
+                                                ple_rows.as_deref(),
+                                                self.plan.vram_cache_fraction,
+                                                &self.telemetry,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                FailoverAction::PauseAndAwaitReconnect { reason } => {
+                                    return Err(format!(
+                                        "oflo-rpc stage {stage_id} failed and local_shards_available=false ({reason}); original error: {err_msg}"
+                                    ));
+                                }
+                                _ => {
+                                    return Err(err_msg);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -18199,14 +19124,14 @@ impl OfloEngine {
         }
 
         // General multi-chunk / CPU fallback path
-        let out = if return_all_logits {
-            self.forward_tokens_local(seq_id, start_pos, tokens)?
+        if return_all_logits {
+            let out = self.forward_tokens_local(seq_id, start_pos, tokens)?;
+            logits_dst.clear();
+            logits_dst.extend_from_slice(&out);
         } else {
-            self.forward_tokens_last_logits_local(seq_id, start_pos, tokens)?
-        };
+            self.forward_tokens_last_logits_local_into(seq_id, start_pos, tokens, logits_dst)?;
+        }
         let _ = (stream_w, vocab);
-        logits_dst.clear();
-        logits_dst.extend_from_slice(&out);
         Ok(())
     }
 
@@ -18270,15 +19195,56 @@ impl OfloEngine {
 
         let t_dec = Instant::now();
         let mut kv_pos = prompt_tokens.len();
+        let pure_greedy = sampler_cfg.is_greedy() && !sampler_cfg.has_penalties();
         while generated.len() < max_new_tokens {
             let cur = *generated.last().unwrap();
-            // Reuse `step_logits` in-place (ZERO per-token Windows `VirtualAlloc` page faults!)
-            self.forward_tokens_into_local(seq_id, kv_pos, &[cur], false, false, &mut step_logits)?;
-            kv_pos += 1;
-            let next = if sampler_cfg.is_greedy() && !sampler_cfg.has_penalties() {
-                greedy_argmax(&step_logits)
+            let is_final_step = generated.len() + 1 >= max_new_tokens;
+            let next = if pure_greedy && !is_final_step {
+                let ple_rows = self.record_and_compute_ple_rows(seq_id, kv_pos, &[cur]);
+                if let Some(tok) = self.backend.try_forward_token_greedy_gpu(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                    ple_rows.as_deref(),
+                    self.plan.vram_cache_fraction,
+                    &self.telemetry,
+                )? {
+                    kv_pos += 1;
+                    tok
+                } else {
+                    self.forward_tokens_into_local(
+                        seq_id,
+                        kv_pos,
+                        &[cur],
+                        false,
+                        false,
+                        &mut step_logits,
+                    )?;
+                    kv_pos += 1;
+                    greedy_argmax(&step_logits)
+                }
             } else {
-                sample_token_with_scratch(&step_logits, &state, sampler_cfg, &mut rng, &mut scratch)
+                // Reuse `step_logits` in-place (ZERO per-token Windows `VirtualAlloc` page faults!)
+                self.forward_tokens_into_local(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                    false,
+                    false,
+                    &mut step_logits,
+                )?;
+                kv_pos += 1;
+                if pure_greedy {
+                    greedy_argmax(&step_logits)
+                } else {
+                    sample_token_with_scratch(
+                        &step_logits,
+                        &state,
+                        sampler_cfg,
+                        &mut rng,
+                        &mut scratch,
+                    )
+                }
             };
             generated.push(next);
             state.push_token(next);

@@ -894,7 +894,7 @@ impl KernelDispatcher {
         scale: f32,
         cache_is_f32: u32,
     ) -> CudaResult<()> {
-        let f = require(self.lib.table().mla_decode, "oflo_mla_decode_sm120")?;
+        let f = require(self.lib.table().mla_decode, "oflo_mla_decode")?;
         let mut q_nope_absorbed = q_nope_absorbed.as_raw();
         let mut q_pe = q_pe.as_raw();
         let mut ckv_cache = ckv_cache.as_raw();
@@ -948,7 +948,7 @@ impl KernelDispatcher {
         n_idx_heads: u32,
         idx_dim: u32,
     ) -> CudaResult<()> {
-        let f = require(self.lib.table().csa2_indexer_score, "oflo_csa2_indexer_score_sm120")?;
+        let f = require(self.lib.table().csa2_indexer_score, "oflo_csa2_indexer_score")?;
         let mut q_idx = q_idx.as_raw();
         let mut q_weights = q_weights.as_raw();
         let mut k_idx_cache = k_idx_cache.as_raw();
@@ -1054,6 +1054,8 @@ impl KernelDispatcher {
         f.launch(&self.ctx, (batch_tokens, 1, 1), (256, 1, 1), 0, stream, &mut params)
     }
 
+    /// Advisory L2 persisting-window warmup: no-op on tracks without `oflo_l2_warm_persist`
+    /// (`sm8x` / `sm100`).
     pub unsafe fn l2_warm_persist(
         &self,
         stream: CudaStreamHandle,
@@ -1061,7 +1063,9 @@ impl KernelDispatcher {
         num_bytes: u64,
         sink_out: CudaDevicePtr,
     ) -> CudaResult<()> {
-        let f = require(self.lib.table().l2_warm_persist, "oflo_l2_warm_persist_sm120")?;
+        let Some(f) = self.lib.table().l2_warm_persist else {
+            return Ok(());
+        };
         let mut ptr = ptr.as_raw();
         let mut num_bytes = num_bytes;
         let mut sink_out = sink_out.as_raw();
@@ -1084,7 +1088,7 @@ impl KernelDispatcher {
         dst: CudaDevicePtr,
         num_bytes: u64,
     ) -> CudaResult<()> {
-        let f = require(self.lib.table().d2d_copy_u128, "oflo_d2d_copy_u128_sm120")?;
+        let f = require(self.lib.table().d2d_copy_u128, "oflo_d2d_copy_u128")?;
         let mut src = src.as_raw();
         let mut dst = dst.as_raw();
         let mut num_bytes = num_bytes;
@@ -1092,5 +1096,248 @@ impl KernelDispatcher {
         let vecs = num_bytes.div_ceil(16) as u32;
         let grid = div_ceil(vecs.max(1), 256).min(256);
         f.launch(&self.ctx, (grid, 1, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Deterministic warp-reduced FP32 argmax with exact lowest-`token_id` tie-breaking.
+    /// Uses 2-pass reduction when `n > 4096` and `scratch_vals`/`scratch_idxs` (at least
+    /// `256` entries each) are non-null; falls back to single-CTA `oflo_argmax_f32` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn argmax_f32(
+        &self,
+        stream: CudaStreamHandle,
+        logits: CudaDevicePtr,
+        n: u32,
+        out_idx: CudaDevicePtr,
+        out_val: CudaDevicePtr,
+        scratch_vals: CudaDevicePtr,
+        scratch_idxs: CudaDevicePtr,
+    ) -> CudaResult<()> {
+        if n > 4096 && !scratch_vals.is_null() && !scratch_idxs.is_null() {
+            if let (Some(p1), Some(p2)) = (
+                self.lib.table().argmax_f32_pass1,
+                self.lib.table().argmax_f32_pass2,
+            ) {
+                let num_blocks = div_ceil(n, 1024).clamp(1, 256);
+                let mut logits_raw = logits.as_raw();
+                let mut bv_raw = scratch_vals.as_raw();
+                let mut bi_raw = scratch_idxs.as_raw();
+                let mut n_val = n;
+                let mut params1 = [
+                    ptr_arg(&mut logits_raw),
+                    ptr_arg(&mut bv_raw),
+                    ptr_arg(&mut bi_raw),
+                    ptr_arg(&mut n_val),
+                ];
+                p1.launch(
+                    &self.ctx,
+                    (num_blocks, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut params1,
+                )?;
+
+                let mut nb_val = num_blocks;
+                let mut oi_raw = out_idx.as_raw();
+                let mut ov_raw = out_val.as_raw();
+                let mut params2 = [
+                    ptr_arg(&mut bv_raw),
+                    ptr_arg(&mut bi_raw),
+                    ptr_arg(&mut nb_val),
+                    ptr_arg(&mut oi_raw),
+                    ptr_arg(&mut ov_raw),
+                ];
+                return p2.launch(&self.ctx, (1, 1, 1), (256, 1, 1), 0, stream, &mut params2);
+            }
+        }
+
+        let f = require(self.lib.table().argmax_f32, "oflo_argmax_f32")?;
+        let mut logits_raw = logits.as_raw();
+        let mut n_val = n;
+        let mut oi_raw = out_idx.as_raw();
+        let mut ov_raw = out_val.as_raw();
+        let mut params = [
+            ptr_arg(&mut logits_raw),
+            ptr_arg(&mut n_val),
+            ptr_arg(&mut oi_raw),
+            ptr_arg(&mut ov_raw),
+        ];
+        f.launch(&self.ctx, (1, 1, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    /// GPU-side MoE prefill Top-K + canonical ascending `expert_id` CSR bucket permutation
+    /// + active-expert bitmask (avoids host D2H/H2D router round-trips).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_prefill_bucket_gpu(
+        &self,
+        stream: CudaStreamHandle,
+        router_logits: CudaDevicePtr,
+        router_bias: CudaDevicePtr,
+        topk_eids_out: CudaDevicePtr,
+        topk_weights_out: CudaDevicePtr,
+        expert_offsets: CudaDevicePtr,
+        bucket_token_ids: CudaDevicePtr,
+        bucket_weights: CudaDevicePtr,
+        active_mask_out: CudaDevicePtr,
+        batch_tokens: u32,
+        n_experts: u32,
+        top_k: u32,
+        use_sigmoid: u32,
+        norm_topk: u32,
+    ) -> CudaResult<()> {
+        let f = require(
+            self.lib.table().moe_prefill_bucket_gpu,
+            "oflo_moe_prefill_bucket_gpu",
+        )?;
+        let mut router_logits = router_logits.as_raw();
+        let mut router_bias = router_bias.as_raw();
+        let mut topk_eids_out = topk_eids_out.as_raw();
+        let mut topk_weights_out = topk_weights_out.as_raw();
+        let mut expert_offsets = expert_offsets.as_raw();
+        let mut bucket_token_ids = bucket_token_ids.as_raw();
+        let mut bucket_weights = bucket_weights.as_raw();
+        let mut active_mask_out = active_mask_out.as_raw();
+        let mut batch_tokens = batch_tokens;
+        let mut n_experts = n_experts;
+        let mut top_k = top_k;
+        let mut use_sigmoid = use_sigmoid;
+        let mut norm_topk = norm_topk;
+        let mut params = [
+            ptr_arg(&mut router_logits),
+            ptr_arg(&mut router_bias),
+            ptr_arg(&mut topk_eids_out),
+            ptr_arg(&mut topk_weights_out),
+            ptr_arg(&mut expert_offsets),
+            ptr_arg(&mut bucket_token_ids),
+            ptr_arg(&mut bucket_weights),
+            ptr_arg(&mut active_mask_out),
+            ptr_arg(&mut batch_tokens),
+            ptr_arg(&mut n_experts),
+            ptr_arg(&mut top_k),
+            ptr_arg(&mut use_sigmoid),
+            ptr_arg(&mut norm_topk),
+        ];
+        f.launch(&self.ctx, (1, 1, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Fused dual-projection Gate+Up+SiLU decode GEMV (`M = 1`) on `sm_120a`/`sm_121a`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_fused2_sm120(
+        &self,
+        stream: CudaStreamHandle,
+        w_gate: CudaDevicePtr,
+        w_up: CudaDevicePtr,
+        x: CudaDevicePtr,
+        y: CudaDevicePtr,
+        rows: u32,
+        cols: u32,
+        quant_format: u16,
+        weight_layout: u8,
+        scale: f32,
+    ) -> CudaResult<()> {
+        let f = require(self.lib.table().gemv_fused2, "oflo_gemv_fused2_sm120")?;
+        let mut w_gate = w_gate.as_raw();
+        let mut w_up = w_up.as_raw();
+        let mut x = x.as_raw();
+        let mut y = y.as_raw();
+        let mut rows = rows;
+        let mut cols = cols;
+        let mut quant_format = quant_format;
+        let mut weight_layout = weight_layout;
+        let mut scale = scale;
+        let mut params = [
+            ptr_arg(&mut w_gate),
+            ptr_arg(&mut w_up),
+            ptr_arg(&mut x),
+            ptr_arg(&mut y),
+            ptr_arg(&mut rows),
+            ptr_arg(&mut cols),
+            ptr_arg(&mut quant_format),
+            ptr_arg(&mut weight_layout),
+            ptr_arg(&mut scale),
+        ];
+        let grid_x = div_ceil(rows, 4).max(1);
+        f.launch(&self.ctx, (grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Native `sm_120a`/`sm_121a` NVFP4 (`scale_vec::4X.ue4m3`) MMA GEMM.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_nvfp4_native_mma(
+        &self,
+        stream: CudaStreamHandle,
+        a_blocks: CudaDevicePtr,
+        w_blocks: CudaDevicePtr,
+        c_out: CudaDevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> CudaResult<()> {
+        let f = require(
+            self.lib.table().gemm_nvfp4_native_mma,
+            "oflo_gemm_nvfp4_native_mma_sm120",
+        )?;
+        let mut a_blocks = a_blocks.as_raw();
+        let mut w_blocks = w_blocks.as_raw();
+        let mut c_out = c_out.as_raw();
+        let mut m = m;
+        let mut n = n;
+        let mut k = k;
+        let mut params = [
+            ptr_arg(&mut a_blocks),
+            ptr_arg(&mut w_blocks),
+            ptr_arg(&mut c_out),
+            ptr_arg(&mut m),
+            ptr_arg(&mut n),
+            ptr_arg(&mut k),
+        ];
+        f.launch(
+            &self.ctx,
+            (div_ceil(n, 8).max(1), div_ceil(m, 16).max(1), 1),
+            (32, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Device-indirect `pos_dev` Split-KV FlashAttention decode (CUDA Graph capturable).
+    pub unsafe fn flash_attn_decode_splitkv_posdev(
+        &self,
+        stream: CudaStreamHandle,
+        mut desc: OfloFlashAttnDesc,
+        pos_dev: CudaDevicePtr,
+    ) -> CudaResult<()> {
+        let f_sp = require(
+            self.lib.table().flash_attn_decode_splitkv_posdev,
+            "oflo_flash_attn_decode_splitkv_posdev_sm120",
+        )?;
+        let f_rd = require(
+            self.lib.table().flash_attn_splitkv_reduce,
+            "oflo_flash_attn_splitkv_reduce",
+        )?;
+        let n_splits = desc.n_splits.max(1);
+        desc.n_splits = n_splits;
+        let block_d = desc.head_dim.clamp(32, 256);
+
+        let mut pos_dev_raw = pos_dev.as_raw();
+        let mut p1 = [ptr_arg(&mut desc), ptr_arg(&mut pos_dev_raw)];
+        f_sp.launch(
+            &self.ctx,
+            (n_splits, desc.n_head, desc.q_len),
+            (block_d, 1, 1),
+            0,
+            stream,
+            &mut p1,
+        )?;
+
+        let mut p2 = [ptr_arg(&mut desc)];
+        f_rd.launch(
+            &self.ctx,
+            (desc.q_len, desc.n_head, 1),
+            (block_d, 1, 1),
+            0,
+            stream,
+            &mut p2,
+        )
     }
 }

@@ -101,12 +101,13 @@ function(oflo_add_fatbin TRACK SRC_REL GENCODE_LIST)
     set(OFLO_ALL_FATBINS "${OFLO_ALL_FATBINS};${OUT_FATBIN}" PARENT_SCOPE)
 endfunction()
 
-# Common kernels (5)
+# Common kernels (6)
 oflo_add_fatbin(common kernels/common/norms_rope_hc.cu      GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/deltanet_ssm.cu       GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/moe_router_mailbox.cu GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/mailbox_epilogue.cu   GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/ple_engram_inject.cu  GENCODE_COMMON)
+oflo_add_fatbin(common kernels/common/util_dequant_common.cu GENCODE_COMMON)
 
 # Consumer/Workstation Blackwell sm_120a / sm_121a kernels (8) — ZERO tcgen05/TMEM!
 oflo_add_fatbin(sm120 kernels/sm120/gemv_repack_sm120.cu    GENCODE_SM120)
@@ -123,9 +124,10 @@ oflo_add_fatbin(sm100 kernels/sm100/gemm_tcgen05_sm100.cu   GENCODE_SM100)
 oflo_add_fatbin(sm100 kernels/sm100/moe_grouped_sm100.cu    GENCODE_SM100)
 oflo_add_fatbin(sm100 kernels/sm100/flash_attn_sm100.cu     GENCODE_SM100)
 
-# Ampere / Ada sm_86 / sm_89 LAN cluster fallback kernels (3)
+# Ampere / Ada sm_86 / sm_89 LAN cluster fallback kernels (4)
 oflo_add_fatbin(sm8x  kernels/sm8x/gemv_gemm_sm8x.cu        GENCODE_SM8X)
 oflo_add_fatbin(sm8x  kernels/sm8x/moe_grouped_sm8x.cu      GENCODE_SM8X)
 oflo_add_fatbin(sm8x  kernels/sm8x/flash_attn_sm8x.cu       GENCODE_SM8X)
+oflo_add_fatbin(sm8x  kernels/sm8x/mla_csa2_sm8x.cu         GENCODE_SM8X)
 
 add_custom_target(oflo_kernels ALL DEPENDS ${OFLO_ALL_FATBINS})

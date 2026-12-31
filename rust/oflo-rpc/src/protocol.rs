@@ -23,8 +23,11 @@ use tokio::net::{TcpSocket, TcpStream};
 /// Magic header bytes identifying Oflo v8 Stage Activation RPC frames.
 pub const OFRP_MAGIC: [u8; 4] = *b"OFRP";
 
-/// Wire protocol version.
-pub const OFRP_PROTOCOL_VER: u16 = 1;
+/// Legacy OFRP v1 wire protocol version (still accepted on decode for backward compatibility).
+pub const OFRP_PROTOCOL_VER_V1: u16 = 1;
+
+/// Wire protocol version (`OFRP v2`: adds `NegotiateCaps`, `Heartbeat`, and `OFRP_FLAG_SCALED_FP8`).
+pub const OFRP_PROTOCOL_VER: u16 = 2;
 
 /// Fixed little-endian header size in bytes (4-byte aligned so tensor payloads start aligned).
 pub const OFRP_HEADER_BYTES: usize = 36;
@@ -59,9 +62,15 @@ pub mod flags {
     pub const MTP_VERIFY: u8 = 1 << 1;
     /// Request final vocabulary logits instead of intermediate hidden states.
     pub const FINAL_LOGITS: u8 = 1 << 2;
+    /// Signals per-row FP32 absmax scales prefixed to `WireDtype::Fp8E4M3` payloads
+    /// (`[batch_tokens * 4 B scales | batch_tokens * hidden_dim B E4M3]`) inside the existing 36-byte header.
+    pub const SCALED_FP8: u8 = 1 << 3;
     /// Marks a frame as a response from server to coordinator.
     pub const IS_RESPONSE: u8 = 1 << 7;
 }
+
+/// Top-level alias for `flags::SCALED_FP8` (`1 << 3`).
+pub const OFRP_FLAG_SCALED_FP8: u8 = flags::SCALED_FP8;
 
 /// RPC operation discriminant encoded as little-endian `u16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,6 +81,8 @@ pub enum OpKind {
     CheckpointSsm = 3,
     Ping = 4,
     LoadPlan = 5,
+    NegotiateCaps = 6,
+    Heartbeat = 7,
     ResponseOk = 0x8000,
     ResponseErr = 0x8001,
 }
@@ -85,6 +96,8 @@ impl OpKind {
             3 => Ok(Self::CheckpointSsm),
             4 => Ok(Self::Ping),
             5 => Ok(Self::LoadPlan),
+            6 => Ok(Self::NegotiateCaps),
+            7 => Ok(Self::Heartbeat),
             0x8000 => Ok(Self::ResponseOk),
             0x8001 => Ok(Self::ResponseErr),
             other => Err(ProtocolError::UnknownOpKind(other)),
@@ -228,7 +241,7 @@ impl RpcStageFrameHeader {
             return Err(ProtocolError::BadMagic(magic));
         }
         let protocol_ver = u16::from_le_bytes([buf[4], buf[5]]);
-        if protocol_ver != OFRP_PROTOCOL_VER {
+        if protocol_ver != OFRP_PROTOCOL_VER && protocol_ver != OFRP_PROTOCOL_VER_V1 {
             return Err(ProtocolError::UnsupportedVersion(protocol_ver));
         }
         let op_kind = OpKind::from_u16(u16::from_le_bytes([buf[6], buf[7]]))?;
@@ -280,20 +293,37 @@ impl RpcStageFrameHeader {
         Self::decode(hdr_src)
     }
 
+    /// Returns `true` when this frame carries per-row FP32 absmax scaled E4M3 activations.
+    #[inline]
+    pub const fn is_scaled_fp8(&self) -> bool {
+        self.wire_dtype as u8 == WireDtype::Fp8E4M3 as u8
+            && (self.flags & OFRP_FLAG_SCALED_FP8) != 0
+    }
+
+    /// Returns the effective [`OfrpWireCodec`] encoded by `(wire_dtype, flags)`.
+    #[inline]
+    pub const fn wire_codec(&self) -> OfrpWireCodec {
+        OfrpWireCodec::from_header(self)
+    }
+
     /// Checked expected activation tensor byte size for a `ForwardStage` frame.
     #[inline]
     pub fn checked_expected_activation_bytes(&self) -> Option<usize> {
-        (self.batch_tokens as usize)
-            .checked_mul(self.hidden_dim as usize)?
-            .checked_mul(self.wire_dtype.elem_bytes())
+        if self.is_scaled_fp8() {
+            OfrpWireCodec::ScaledFp8E4M3
+                .payload_bytes(self.batch_tokens as usize, self.hidden_dim as usize)
+        } else {
+            (self.batch_tokens as usize)
+                .checked_mul(self.hidden_dim as usize)?
+                .checked_mul(self.wire_dtype.elem_bytes())
+        }
     }
 
     /// Expected activation tensor byte size for a `ForwardStage` frame.
     #[inline]
     pub fn expected_activation_bytes(&self) -> usize {
-        (self.batch_tokens as usize)
-            .saturating_mul(self.hidden_dim as usize)
-            .saturating_mul(self.wire_dtype.elem_bytes())
+        self.checked_expected_activation_bytes()
+            .unwrap_or(usize::MAX)
     }
 
     /// Validates that `payload_bytes` matches `batch_tokens * hidden_dim * wire_dtype.elem_bytes()`.
@@ -719,8 +749,8 @@ impl AlignedFrameBuffer {
                 header.hidden_dim
             )));
         }
-        let payload_bytes = expected_elems
-            .checked_mul(header.wire_dtype.elem_bytes())
+        let payload_bytes = header
+            .checked_expected_activation_bytes()
             .ok_or_else(|| ProtocolError::InvalidPayload("activation byte size overflow".into()))?;
         if payload_bytes > OFRP_MAX_PAYLOAD_BYTES as usize {
             return Err(ProtocolError::PayloadTooLarge {
@@ -733,7 +763,16 @@ impl AlignedFrameBuffer {
         let total = OFRP_HEADER_BYTES + payload_bytes;
         let buf = self.resize_reuse(total);
         hdr.encode_into_slice(&mut buf[..OFRP_HEADER_BYTES])?;
-        encode_activations_into(input_f32, hdr.wire_dtype, &mut buf[OFRP_HEADER_BYTES..])?;
+        if hdr.is_scaled_fp8() {
+            encode_scaled_fp8_e4m3_into(
+                input_f32,
+                hdr.batch_tokens as usize,
+                hdr.hidden_dim as usize,
+                &mut buf[OFRP_HEADER_BYTES..],
+            )?;
+        } else {
+            encode_activations_into(input_f32, hdr.wire_dtype, &mut buf[OFRP_HEADER_BYTES..])?;
+        }
         Ok(self.as_slice())
     }
 }
@@ -902,6 +941,335 @@ pub struct PingPayload {
     pub server_epoch: u64,
     pub protocol_ver: u16,
     pub device: String,
+    pub free_vram_mb: u64,
+}
+
+/// OFRP v2 activation wire codec selection.
+///
+/// Keeps exact IEEE-754 `F32Exact` (`L_inf == 0.0`) as the strict-lossless `m=1` decode default,
+/// with `Bf16Exact` and per-row FP32 absmax `ScaledFp8E4M3` (signaled via `OFRP_FLAG_SCALED_FP8`
+/// inside the existing 36-byte header) available for prefill chunks and opt-in constrained links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OfrpWireCodec {
+    /// Strict-lossless exact IEEE-754 binary32 (`L_inf == 0.0`). Default for `m=1` decode.
+    #[default]
+    F32Exact,
+    /// Brain float16 exact exponent alignment (`2x` wire reduction for prefill/opt-in links).
+    Bf16Exact,
+    /// Per-row FP32 absmax scaled OCP E4M3FN (`4x` wire reduction for prefill/opt-in links).
+    /// Payload layout: `[batch_tokens * 4 B little-endian f32 row scales | batch_tokens * hidden_dim B E4M3]`.
+    ScaledFp8E4M3,
+    /// Legacy IEEE-754 binary16.
+    Fp16,
+}
+
+impl OfrpWireCodec {
+    /// Strict-lossless default codec for `m=1` decode hops (`L_inf == 0.0`).
+    #[inline]
+    pub const fn default_for_decode() -> Self {
+        Self::F32Exact
+    }
+
+    #[inline]
+    pub const fn wire_dtype(self) -> WireDtype {
+        match self {
+            Self::F32Exact => WireDtype::F32,
+            Self::Bf16Exact => WireDtype::Bf16,
+            Self::ScaledFp8E4M3 => WireDtype::Fp8E4M3,
+            Self::Fp16 => WireDtype::Fp16,
+        }
+    }
+
+    #[inline]
+    pub const fn extra_flags(self) -> u8 {
+        match self {
+            Self::ScaledFp8E4M3 => OFRP_FLAG_SCALED_FP8,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn from_header(hdr: &RpcStageFrameHeader) -> Self {
+        match hdr.wire_dtype {
+            WireDtype::F32 => Self::F32Exact,
+            WireDtype::Bf16 => Self::Bf16Exact,
+            WireDtype::Fp8E4M3 if (hdr.flags & OFRP_FLAG_SCALED_FP8) != 0 => Self::ScaledFp8E4M3,
+            WireDtype::Fp8E4M3 => Self::Fp16, // handled as raw unscaled fp8 via WireDtype path below
+            WireDtype::Fp16 => Self::Fp16,
+        }
+    }
+
+    #[inline]
+    pub fn payload_bytes(self, batch_tokens: usize, hidden_dim: usize) -> Option<usize> {
+        let elems = batch_tokens.checked_mul(hidden_dim)?;
+        match self {
+            Self::F32Exact => elems.checked_mul(4),
+            Self::Bf16Exact | Self::Fp16 => elems.checked_mul(2),
+            Self::ScaledFp8E4M3 => {
+                let scale_bytes = batch_tokens.checked_mul(4)?;
+                scale_bytes.checked_add(elems)
+            }
+        }
+    }
+
+    /// Encodes `batch_tokens x hidden_dim` FP32 activations into `dst` using this codec.
+    pub fn encode_into(
+        self,
+        input_f32: &[f32],
+        batch_tokens: usize,
+        hidden_dim: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        let elems = batch_tokens
+            .checked_mul(hidden_dim)
+            .ok_or_else(|| ProtocolError::InvalidPayload("activation shape overflow".into()))?;
+        if input_f32.len() != elems {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "encode_into input len {} != {}x{}",
+                input_f32.len(),
+                batch_tokens,
+                hidden_dim
+            )));
+        }
+        match self {
+            Self::F32Exact => {
+                let bytes = elems
+                    .checked_mul(4)
+                    .ok_or_else(|| ProtocolError::InvalidPayload("f32 byte size overflow".into()))?;
+                encode_activations_into(input_f32, WireDtype::F32, &mut dst[..bytes])?;
+                Ok(bytes)
+            }
+            Self::Bf16Exact => {
+                let bytes = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| ProtocolError::InvalidPayload("bf16 byte size overflow".into()))?;
+                encode_activations_into(input_f32, WireDtype::Bf16, &mut dst[..bytes])?;
+                Ok(bytes)
+            }
+            Self::Fp16 => {
+                let bytes = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| ProtocolError::InvalidPayload("fp16 byte size overflow".into()))?;
+                encode_activations_into(input_f32, WireDtype::Fp16, &mut dst[..bytes])?;
+                Ok(bytes)
+            }
+            Self::ScaledFp8E4M3 => {
+                encode_scaled_fp8_e4m3_into(input_f32, batch_tokens, hidden_dim, dst)
+            }
+        }
+    }
+
+    /// Decodes a wire payload back into pre-sized `out_f32` (`batch_tokens * hidden_dim`).
+    pub fn decode_into(
+        self,
+        payload: &[u8],
+        batch_tokens: usize,
+        hidden_dim: usize,
+        out_f32: &mut [f32],
+    ) -> Result<(), ProtocolError> {
+        match self {
+            Self::F32Exact => decode_activations_into(payload, WireDtype::F32, out_f32),
+            Self::Bf16Exact => decode_activations_into(payload, WireDtype::Bf16, out_f32),
+            Self::Fp16 => decode_activations_into(payload, WireDtype::Fp16, out_f32),
+            Self::ScaledFp8E4M3 => {
+                decode_scaled_fp8_e4m3_into(payload, batch_tokens, hidden_dim, out_f32)
+            }
+        }
+    }
+
+    /// Decodes a wire payload into `out_f32` (resizing `out_f32` to `batch_tokens * hidden_dim`).
+    pub fn decode_vec(
+        self,
+        payload: &[u8],
+        batch_tokens: usize,
+        hidden_dim: usize,
+        out_f32: &mut Vec<f32>,
+    ) -> Result<(), ProtocolError> {
+        let elems = batch_tokens
+            .checked_mul(hidden_dim)
+            .ok_or_else(|| ProtocolError::InvalidPayload("activation shape overflow".into()))?;
+        out_f32.resize(elems, 0.0);
+        self.decode_into(payload, batch_tokens, hidden_dim, out_f32)
+    }
+}
+
+/// OCP E4M3FN maximum finite representable magnitude (`448.0`).
+const FP8_E4M3_MAX_FINITE: f32 = 448.0;
+
+/// Encodes `[batch_tokens, hidden_dim]` FP32 rows into per-row FP32 absmax scaled E4M3FN:
+/// `[batch_tokens * 4 B LE f32 scales | batch_tokens * hidden_dim B E4M3FN]`.
+pub fn encode_scaled_fp8_e4m3_into(
+    input_f32: &[f32],
+    batch_tokens: usize,
+    hidden_dim: usize,
+    dst: &mut [u8],
+) -> Result<usize, ProtocolError> {
+    let scale_bytes = batch_tokens
+        .checked_mul(4)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 scale_bytes overflow".into()))?;
+    let elems = batch_tokens
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 elems overflow".into()))?;
+    let needed = scale_bytes
+        .checked_add(elems)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 payload overflow".into()))?;
+    if input_f32.len() != elems {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "scaled fp8 input len {} != {}x{}",
+            input_f32.len(),
+            batch_tokens,
+            hidden_dim
+        )));
+    }
+    if dst.len() < needed {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "scaled fp8 dst len {} < needed {needed}",
+            dst.len()
+        )));
+    }
+
+    let (scales_dst, data_dst) = dst[..needed].split_at_mut(scale_bytes);
+    for row in 0..batch_tokens {
+        let row_src = &input_f32[row * hidden_dim..(row + 1) * hidden_dim];
+        let mut absmax = 0.0f32;
+        for &v in row_src {
+            let a = v.abs();
+            if a.is_finite() && a > absmax {
+                absmax = a;
+            }
+        }
+        let scale = if absmax > 0.0 {
+            absmax / FP8_E4M3_MAX_FINITE
+        } else {
+            1.0
+        };
+        let inv_scale = 1.0 / scale;
+        scales_dst[row * 4..(row + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+        let row_dst = &mut data_dst[row * hidden_dim..(row + 1) * hidden_dim];
+        for (s, d) in row_src.iter().zip(row_dst.iter_mut()) {
+            *d = f32_to_fp8_e4m3(*s * inv_scale);
+        }
+    }
+    Ok(needed)
+}
+
+/// Decodes per-row FP32 absmax scaled E4M3FN payload back into `out_f32`.
+pub fn decode_scaled_fp8_e4m3_into(
+    payload: &[u8],
+    batch_tokens: usize,
+    hidden_dim: usize,
+    out_f32: &mut [f32],
+) -> Result<(), ProtocolError> {
+    let scale_bytes = batch_tokens
+        .checked_mul(4)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 scale_bytes overflow".into()))?;
+    let elems = batch_tokens
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 elems overflow".into()))?;
+    let expected = scale_bytes
+        .checked_add(elems)
+        .ok_or_else(|| ProtocolError::InvalidPayload("scaled fp8 payload overflow".into()))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "scaled fp8 payload len {} != expected {expected} ({batch_tokens}x{hidden_dim})",
+            payload.len()
+        )));
+    }
+    if out_f32.len() != elems {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "scaled fp8 output len {} != expected {elems}",
+            out_f32.len()
+        )));
+    }
+
+    let (scales_src, data_src) = payload.split_at(scale_bytes);
+    for row in 0..batch_tokens {
+        let scale = f32::from_le_bytes([
+            scales_src[row * 4],
+            scales_src[row * 4 + 1],
+            scales_src[row * 4 + 2],
+            scales_src[row * 4 + 3],
+        ]);
+        let row_src = &data_src[row * hidden_dim..(row + 1) * hidden_dim];
+        let row_dst = &mut out_f32[row * hidden_dim..(row + 1) * hidden_dim];
+        for (&b, d) in row_src.iter().zip(row_dst.iter_mut()) {
+            *d = fp8_e4m3_to_f32(b) * scale;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a `ForwardStage` activation payload respecting both `wire_dtype` and
+/// `OFRP_FLAG_SCALED_FP8` in `header`.
+pub fn decode_activations_for_header(
+    header: &RpcStageFrameHeader,
+    payload: &[u8],
+    out_f32: &mut Vec<f32>,
+) -> Result<(), ProtocolError> {
+    if header.is_scaled_fp8() {
+        OfrpWireCodec::ScaledFp8E4M3.decode_vec(
+            payload,
+            header.batch_tokens as usize,
+            header.hidden_dim as usize,
+            out_f32,
+        )
+    } else {
+        decode_activations(payload, header.wire_dtype, out_f32)
+    }
+}
+
+/// Zero-allocation decode of a `ForwardStage` activation payload respecting both `wire_dtype`
+/// and `OFRP_FLAG_SCALED_FP8` in `header`.
+pub fn decode_activations_for_header_into(
+    header: &RpcStageFrameHeader,
+    payload: &[u8],
+    out_f32: &mut [f32],
+) -> Result<(), ProtocolError> {
+    if header.is_scaled_fp8() {
+        decode_scaled_fp8_e4m3_into(
+            payload,
+            header.batch_tokens as usize,
+            header.hidden_dim as usize,
+            out_f32,
+        )
+    } else {
+        decode_activations_into(payload, header.wire_dtype, out_f32)
+    }
+}
+
+/// JSON request payload for `OpKind::NegotiateCaps` (OFRP v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NegotiateCapsRequest {
+    pub client_protocol_ver: u16,
+    pub requested_decode_codec: OfrpWireCodec,
+    pub requested_prefill_codec: OfrpWireCodec,
+    pub pipeline_depth: u16,
+}
+
+/// JSON response payload for `OpKind::NegotiateCaps` (OFRP v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NegotiateCapsResponse {
+    pub server_protocol_ver: u16,
+    pub server_epoch: u64,
+    pub device: String,
+    pub free_vram_mb: u64,
+    pub negotiated_decode_codec: OfrpWireCodec,
+    pub negotiated_prefill_codec: OfrpWireCodec,
+    pub supports_scaled_fp8: bool,
+    pub max_pipeline_depth: u16,
+}
+
+/// JSON payload for `OpKind::Heartbeat` (OFRP v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatPayload {
+    pub seq_num: u64,
+    pub client_ts_us: u64,
+    pub server_ts_us: u64,
+    pub server_epoch: u64,
     pub free_vram_mb: u64,
 }
 
@@ -2086,5 +2454,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ofrp_v2_backward_compat_v1_decode_new_ops_and_wire_codecs() {
+        // 1. OFRP v2 default version & backward-compatible v1 decode
+        assert_eq!(OFRP_PROTOCOL_VER, 2);
+        let mut h_v1 = RpcStageFrameHeader::new(OpKind::Ping, 42);
+        h_v1.protocol_ver = OFRP_PROTOCOL_VER_V1;
+        let bytes_v1 = h_v1.encode();
+        let decoded_v1 = RpcStageFrameHeader::decode(&bytes_v1).expect("v1 header must decode");
+        assert_eq!(decoded_v1.protocol_ver, 1);
+        assert_eq!(decoded_v1.op_kind, OpKind::Ping);
+
+        // Unsupported version 99 must fail
+        let mut h_bad = h_v1;
+        h_bad.protocol_ver = 99;
+        assert!(matches!(
+            RpcStageFrameHeader::decode(&h_bad.encode()),
+            Err(ProtocolError::UnsupportedVersion(99))
+        ));
+
+        // 2. OpKind::NegotiateCaps = 6, OpKind::Heartbeat = 7
+        assert_eq!(OpKind::from_u16(6).unwrap(), OpKind::NegotiateCaps);
+        assert_eq!(OpKind::from_u16(7).unwrap(), OpKind::Heartbeat);
+
+        // 3. OfrpWireCodec default is strict-lossless F32Exact (L_inf == 0.0)
+        assert_eq!(OfrpWireCodec::default(), OfrpWireCodec::F32Exact);
+        assert_eq!(OfrpWireCodec::default_for_decode(), OfrpWireCodec::F32Exact);
+
+        let input: Vec<f32> = vec![-1200.0, -3.25, 0.0, 0.5, 42.125, 800.0, -0.001, 1500.0];
+        let mut buf = vec![0u8; 64];
+        let n = OfrpWireCodec::F32Exact
+            .encode_into(&input, 2, 4, &mut buf)
+            .unwrap();
+        let mut out_f32 = vec![0.0f32; 8];
+        OfrpWireCodec::F32Exact
+            .decode_into(&buf[..n], 2, 4, &mut out_f32)
+            .unwrap();
+        assert_eq!(out_f32, input);
+
+        // 4. ScaledFp8E4M3 preserves large dynamic range (> 448.0) via per-row FP32 absmax scales
+        let n_fp8 = OfrpWireCodec::ScaledFp8E4M3
+            .encode_into(&input, 2, 4, &mut buf)
+            .unwrap();
+        assert_eq!(n_fp8, 2 * 4 + 8);
+        let mut out_fp8 = Vec::new();
+        OfrpWireCodec::ScaledFp8E4M3
+            .decode_vec(&buf[..n_fp8], 2, 4, &mut out_fp8)
+            .unwrap();
+        assert_eq!(out_fp8.len(), 8);
+        // Row 0 peak = -1200.0, Row 1 peak = 1500.0 (unscaled FP8 clips at 448.0!)
+        assert!((out_fp8[0] - (-1200.0)).abs() < 40.0);
+        assert!((out_fp8[7] - 1500.0).abs() < 60.0);
     }
 }

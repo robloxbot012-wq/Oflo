@@ -1023,6 +1023,7 @@ __device__ __forceinline__ void write_act_f32(void* ptr, uint32_t idx, uint8_t d
 struct RawQ8_0   { uint16_t d; int8_t qs[32]; };
 struct RawIQ4NL  { uint16_t d; uint8_t qs[16]; };
 struct RawMxfp4  { uint8_t e; uint8_t qs[16]; };
+struct RawNvfp4  { uint8_t d[4]; uint8_t qs[32]; };
 struct RawQ4K    { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
 struct RawQ5K    { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
 struct RawQ6K    { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
@@ -1040,6 +1041,7 @@ struct RawIQ1M   { uint8_t qs[32]; uint8_t qh[16]; uint8_t scales[8]; };
 static_assert(sizeof(RawQ8_0)   == 34,  "RawQ8_0 size");
 static_assert(sizeof(RawIQ4NL)  == 18,  "RawIQ4NL size");
 static_assert(sizeof(RawMxfp4)  == 17,  "RawMxfp4 size");
+static_assert(sizeof(RawNvfp4)  == 36,  "RawNvfp4 size");
 static_assert(sizeof(RawQ4K)    == 144, "RawQ4K size");
 static_assert(sizeof(RawQ5K)    == 176, "RawQ5K size");
 static_assert(sizeof(RawQ6K)    == 210, "RawQ6K size");
@@ -1144,6 +1146,11 @@ struct alignas(64) Tile128Mxfp4 {
     uint8_t  qs[32][64];
 };
 
+struct alignas(64) Tile128Nvfp4 {
+    uint8_t  d[32][8];
+    uint8_t  qs[32][64];
+};
+
 static_assert(sizeof(Tile128Q4K)    == OFLO_TILE128_BYTES_Q4_K,    "Tile128Q4K size");
 static_assert(sizeof(Tile128Q5K)    == OFLO_TILE128_BYTES_Q5_K,    "Tile128Q5K size");
 static_assert(sizeof(Tile128Q6K)    == OFLO_TILE128_BYTES_Q6_K,    "Tile128Q6K size");
@@ -1158,6 +1165,7 @@ static_assert(sizeof(Tile128IQ1M)   == OFLO_TILE128_BYTES_IQ1_M,   "Tile128IQ1M 
 static_assert(sizeof(Tile128Q8_0)   == OFLO_TILE128_BYTES_Q8_0,    "Tile128Q8_0 size");
 static_assert(sizeof(Tile128IQ4NL)  == OFLO_TILE128_BYTES_IQ4_NL,  "Tile128IQ4NL size");
 static_assert(sizeof(Tile128Mxfp4)  == OFLO_TILE128_BYTES_MXFP4,   "Tile128Mxfp4 size");
+static_assert(sizeof(Tile128Nvfp4)  == OFLO_TILE128_BYTES_NVFP4,   "Tile128Nvfp4 size");
 
 // ---------------------------------------------------------------------------
 // Quant Format Geometry Helpers
@@ -1174,6 +1182,8 @@ __host__ __device__ __forceinline__ uint32_t quant_block_elems(uint16_t q) {
         case OFLO_QUANT_IQ4_NL:
         case OFLO_QUANT_MXFP4:
             return 32u;
+        case OFLO_QUANT_NVFP4:
+            return 64u;
         default:
             return 256u;
     }
@@ -1188,6 +1198,7 @@ __host__ __device__ __forceinline__ uint32_t quant_raw_block_bytes(uint16_t q) {
         case OFLO_QUANT_Q8_0:     return sizeof(RawQ8_0);
         case OFLO_QUANT_IQ4_NL:   return sizeof(RawIQ4NL);
         case OFLO_QUANT_MXFP4:    return sizeof(RawMxfp4);
+        case OFLO_QUANT_NVFP4:    return sizeof(RawNvfp4);
         case OFLO_QUANT_Q4_K:     return sizeof(RawQ4K);
         case OFLO_QUANT_Q5_K:     return sizeof(RawQ5K);
         case OFLO_QUANT_Q6_K:     return sizeof(RawQ6K);
@@ -1208,6 +1219,7 @@ __host__ __device__ __forceinline__ uint32_t quant_tile128_k(uint16_t q) {
         case OFLO_QUANT_Q8_0:
         case OFLO_QUANT_IQ4_NL:
         case OFLO_QUANT_MXFP4:
+        case OFLO_QUANT_NVFP4:
             return 128u;
         default:
             return 256u;
@@ -1230,6 +1242,7 @@ __host__ __device__ __forceinline__ uint32_t quant_tile128_bytes(uint16_t q) {
         case OFLO_QUANT_Q8_0:     return OFLO_TILE128_BYTES_Q8_0;
         case OFLO_QUANT_IQ4_NL:   return OFLO_TILE128_BYTES_IQ4_NL;
         case OFLO_QUANT_MXFP4:    return OFLO_TILE128_BYTES_MXFP4;
+        case OFLO_QUANT_NVFP4:    return OFLO_TILE128_BYTES_NVFP4;
         default:                  return 0u;
     }
 }
@@ -1523,6 +1536,22 @@ __device__ __forceinline__ void dequant_mxfp4_sub32(uint8_t e, const uint8_t* qs
     }
 }
 
+// NVFP4: 32 elements = 2 consecutive 16-element sub-blocks (2x OCP E4M3FN scales + 16B E2M1 nibbles)
+__device__ __forceinline__ void dequant_nvfp4_sub32(
+    uint8_t d0_fp8, uint8_t d1_fp8, const uint8_t* qs16, float out[32]) {
+    const float d0 = fp8_e4m3_to_f32(d0_fp8) * 0.5f;
+    const float d1 = fp8_e4m3_to_f32(d1_fp8) * 0.5f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t b0 = qs16[j];
+        out[j + 0]  = d0 * static_cast<float>(mxfp4_val_reg(b0 & 0x0Fu));
+        out[j + 8]  = d0 * static_cast<float>(mxfp4_val_reg(b0 >> 4));
+        uint8_t b1 = qs16[j + 8];
+        out[j + 16] = d1 * static_cast<float>(mxfp4_val_reg(b1 & 0x0Fu));
+        out[j + 24] = d1 * static_cast<float>(mxfp4_val_reg(b1 >> 4));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified Sub-Block (32-element) Fetch & Dequant Dispatcher
 // Supports BOTH OFLO_LAYOUT_RAW_GGUF and OFLO_LAYOUT_TILE128_SOA seamlessly!
@@ -1591,6 +1620,15 @@ __device__ __forceinline__ void load_dequant_sub32(
                 case OFLO_QUANT_MXFP4: {
                     const auto* t = reinterpret_cast<const Tile128Mxfp4*>(tptr);
                     dequant_mxfp4_sub32(t->e[lr][sub], &t->qs[lr][sub * 16u], out);
+                    return;
+                }
+                case OFLO_QUANT_NVFP4: {
+                    const auto* t = reinterpret_cast<const Tile128Nvfp4*>(tptr);
+                    dequant_nvfp4_sub32(
+                        t->d[lr][sub * 2u],
+                        t->d[lr][sub * 2u + 1u],
+                        &t->qs[lr][sub * 16u],
+                        out);
                     return;
                 }
                 default: break;
@@ -1682,6 +1720,22 @@ __device__ __forceinline__ void load_dequant_sub32(
             case OFLO_QUANT_MXFP4: {
                 const auto* b = reinterpret_cast<const RawMxfp4*>(bptr);
                 dequant_mxfp4_sub32(b->e, b->qs, out);
+                return;
+            }
+            default: break;
+        }
+    } else if (qk == 64u) {
+        const uint32_t blk = k_sub32 >> 1;
+        const uint32_t half = k_sub32 & 1u;
+        const uint8_t* bptr = row_ptr + static_cast<size_t>(blk) * bbytes;
+        switch (quant_format) {
+            case OFLO_QUANT_NVFP4: {
+                const auto* b = reinterpret_cast<const RawNvfp4*>(bptr);
+                dequant_nvfp4_sub32(
+                    b->d[half * 2u],
+                    b->d[half * 2u + 1u],
+                    &b->qs[half * 16u],
+                    out);
                 return;
             }
             default: break;

@@ -44,7 +44,8 @@ typedef enum OfloQuantFormat {
     OFLO_QUANT_IQ1_M    = 29,
     OFLO_QUANT_BF16     = 30,
     OFLO_QUANT_MXFP4    = 39,
-    OFLO_QUANT_FP8_E4M3 = 40
+    OFLO_QUANT_NVFP4    = 40,
+    OFLO_QUANT_FP8_E4M3 = 43
 } OfloQuantFormat;
 
 typedef enum OfloWeightLayout {
@@ -97,6 +98,7 @@ typedef enum OfloRoPeMode {
 #define OFLO_TILE128_BYTES_Q8_0    4352u  // 32 * 4 * 34 (K=128)
 #define OFLO_TILE128_BYTES_IQ4_NL  2304u  // 32 * 4 * 18 (K=128)
 #define OFLO_TILE128_BYTES_MXFP4   2176u  // 32 * 4 * 17 (K=128)
+#define OFLO_TILE128_BYTES_NVFP4   2304u  // 32 * 2 * 36 (K=128)
 
 // ---------------------------------------------------------------------------
 // Cached Zero-Copy Bidirectional CUDA Mailbox (2944 bytes, 64B aligned)

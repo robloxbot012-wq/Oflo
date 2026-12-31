@@ -108,6 +108,11 @@ impl CudaDeviceBuffer {
                 src.as_ptr() as *const c_void,
                 src.len(),
             )
+        })?;
+        // Sync ONLY legacy stream 0 so staging DMA finishes before CU_STREAM_NON_BLOCKING reads,
+        // without draining other non-blocking compute/DMA streams via cuCtxSynchronize.
+        self.ctx.driver().check("cuStreamSynchronize(0)", unsafe {
+            (self.ctx.driver().cu_stream_synchronize)(std::ptr::null_mut())
         })
     }
 

@@ -1054,7 +1054,25 @@ impl OfloBwCache {
                 return Ok(opened);
             }
         }
-        Self::build_from_gguf(model, cfg, &target)
+        let built = Self::build_from_gguf(model, cfg, &target)?;
+        // Best-effort cleanup of superseded v1 cache sibling for the same (sha, track).
+        if OFLO_BW_VERSION > 1 {
+            let mut hex = String::with_capacity(16);
+            for &b in &gguf_sha[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            for old_ver in 1..OFLO_BW_VERSION {
+                let stale = cfg.cache_dir.join(format!(
+                    "{hex}_{}_v{old_ver}.oflo-bw",
+                    cfg.target_track.as_tag()
+                ));
+                if stale.exists() {
+                    let _ = fs::remove_file(&stale);
+                }
+            }
+        }
+        Ok(built)
     }
 
     /// Builds an `.oflo-bw` file atomically from a multi-shard `GgufModel` using a single
@@ -2664,5 +2682,88 @@ mod tests {
             "10,240-expert warm validation {} us >= 5 ms",
             report.validation_us
         );
+    }
+
+    #[test]
+    fn test_stale_v1_cache_triggers_atomic_rebuild_to_v2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf_path = dir.path().join("tiny-nvfp4.gguf");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Build a minimal valid GGUF v3 file with 1 NVFP4 [128, 32] tensor (2304 bytes)
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        gguf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // 0 kv pairs
+        let name = b"blk.0.attn_q.weight";
+        gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        gguf.extend_from_slice(name);
+        gguf.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+        gguf.extend_from_slice(&128u64.to_le_bytes()); // cols = 128
+        gguf.extend_from_slice(&32u64.to_le_bytes()); // rows = 32
+        gguf.extend_from_slice(&40u32.to_le_bytes()); // GGML_TYPE_NVFP4 = 40
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // data offset 0
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        let mut payload = vec![0u8; 2304];
+        for blk in payload.as_chunks_mut::<36>().0 {
+            blk[0] = 0x38; // 1.0 in E4M3FN
+            blk[1] = 0x38;
+            blk[2] = 0x38;
+            blk[3] = 0x38;
+            for (i, b) in blk[4..36].iter_mut().enumerate() {
+                *b = ((i as u8) & 0x0F) | ((((i + 3) as u8) & 0x0F) << 4);
+            }
+        }
+        gguf.extend_from_slice(&payload);
+        fs::write(&gguf_path, &gguf).unwrap();
+
+        let model = GgufModel::open(&gguf_path).expect("open tiny nvfp4 gguf");
+        let mut cfg = OfloBwCacheConfig::new(cache_dir.clone(), TargetSmTrack::Sm120GeForce);
+        cfg.num_threads = 2;
+
+        // 1. Place a stale v1 header right at the v2 target path AND a stale *_v1.oflo-bw sibling
+        let target_v2 = OfloBwCache::cache_path(&cfg, &model.gguf_sha256);
+        assert!(target_v2.to_string_lossy().ends_with("_v2.oflo-bw"));
+        let mut stale_hdr = vec![0u8; OFLO_BW_HEADER_SECTOR_BYTES as usize];
+        stale_hdr[0..8].copy_from_slice(&OFLO_BW_MAGIC);
+        stale_hdr[8..12].copy_from_slice(&1u32.to_le_bytes()); // version = 1 (stale!)
+        fs::write(&target_v2, &stale_hdr).unwrap();
+
+        // Direct open MUST reject v1 with UnsupportedVersion(1)
+        assert!(matches!(
+            OfloBwFile::open(&target_v2),
+            Err(BwError::UnsupportedVersion(1))
+        ));
+
+        let mut hex = String::new();
+        for &b in &model.gguf_sha256[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let stale_v1_sibling = cache_dir.join(format!("{hex}_sm120_v1.oflo-bw"));
+        fs::write(&stale_v1_sibling, &stale_hdr).unwrap();
+        assert!(stale_v1_sibling.exists());
+
+        // 2. open_or_build MUST cleanly rebuild atomically to v2 and prune the stale v1 sibling
+        let rebuilt = OfloBwCache::open_or_build(&model, &cfg).expect("atomic rebuild from stale v1");
+        assert_eq!(rebuilt.header().version, OFLO_BW_VERSION);
+        assert_eq!(rebuilt.header().version, 2);
+        assert!(!stale_v1_sibling.exists(), "stale v1 sibling must be cleaned up");
+        let t = rebuilt.tensor("blk.0.attn_q.weight").expect("nvfp4 tensor");
+        assert_eq!(t.quant, QuantFormat::NVFP4);
+        assert_eq!(t.layout, RepackLayout::Tile128Soa);
+        assert_eq!(t.byte_len, 2304);
+
+        // No leftover .tmp.* files
+        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

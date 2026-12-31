@@ -224,3 +224,52 @@ fn llama_server_args_normalizes_bare_rpc_tensor_override_and_drops_in_solo() {
         "Solo mode must drop stale RPC0 overrides: {solo_args:?}"
     );
 }
+
+#[test]
+fn prefer_v8_default_is_true_and_host_cluster_modes_bind_lan_wildcard() {
+    const _: () = assert!(DEFAULT_PREFER_V8_ENGINE);
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine_dir = tmp.path().join("engine");
+    fs::create_dir_all(&engine_dir).unwrap();
+    let v8_name = if cfg!(windows) {
+        "oflo-engine.exe"
+    } else {
+        "oflo-engine"
+    };
+    let v8_path = engine_dir.join(v8_name);
+    fs::write(&v8_path, b"mock-v8").unwrap();
+
+    let (resolved, is_v8) = resolve_default_engine_exe(&engine_dir);
+    assert!(is_v8);
+    assert_eq!(resolved, v8_path);
+
+    let host_cfg = OfloConfig {
+        role: OfloRole::Host,
+        ..OfloConfig::default()
+    };
+    assert_eq!(
+        effective_router_bind_host(&host_cfg, Some("127.0.0.1")),
+        "0.0.0.0"
+    );
+    assert_eq!(
+        effective_router_bind_host(&host_cfg, Some("localhost")),
+        "0.0.0.0"
+    );
+
+    let mut cluster_cfg = OfloConfig {
+        role: OfloRole::Standalone,
+        ..OfloConfig::default()
+    };
+    cluster_cfg.cluster.enabled = true;
+    assert_eq!(
+        effective_router_bind_host(&cluster_cfg, Some("127.0.0.1")),
+        "0.0.0.0"
+    );
+
+    let standalone_cfg = OfloConfig::default();
+    assert_eq!(
+        effective_router_bind_host(&standalone_cfg, Some("127.0.0.1")),
+        "127.0.0.1"
+    );
+}

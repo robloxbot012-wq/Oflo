@@ -3,11 +3,12 @@
 //! `cluster_epoch` fencing for 1GbE / 2.5GbE / 10GbE / `EthernetDirect` clusters.
 
 use crate::protocol::{
-    configure_ofrp_pre_connect_socket, configure_ofrp_socket_with_profile, decode_activations,
-    decode_activations_into, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload,
-    KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload,
-    ProtocolError, RpcErrorCode, RpcStageFrameHeader, SocketTuningReport, WireDtype,
-    OFRP_DEFAULT_FRAME_CAPACITY, OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
+    configure_ofrp_pre_connect_socket, configure_ofrp_socket_with_profile,
+    decode_activations_for_header, decode_activations_for_header_into, AlignedFrameBuffer,
+    CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload, LanLinkProfile,
+    LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec,
+    OpKind, PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, SocketTuningReport,
+    WireDtype, OFRP_DEFAULT_FRAME_CAPACITY, OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -524,6 +525,72 @@ impl OfloRpcClient {
             .map_err(|e| ProtocolError::InvalidPayload(format!("parse Ping response: {e}")))
     }
 
+    /// Negotiates OFRP v2 capabilities (`OpKind::NegotiateCaps`) with the remote stage worker.
+    pub async fn negotiate_caps(
+        &mut self,
+        req: &NegotiateCapsRequest,
+    ) -> Result<NegotiateCapsResponse, ProtocolError> {
+        let payload = serde_json::to_vec(req)
+            .map_err(|e| ProtocolError::InvalidPayload(format!("serialize NegotiateCaps: {e}")))?;
+        let mut hdr = RpcStageFrameHeader::new(OpKind::NegotiateCaps, self.cluster_epoch);
+        hdr.payload_bytes = payload.len() as u32;
+        self.roundtrip_raw(&hdr, &payload).await?;
+        serde_json::from_slice::<NegotiateCapsResponse>(self.rx_stream.last_payload()).map_err(
+            |e| ProtocolError::InvalidPayload(format!("parse NegotiateCaps response: {e}")),
+        )
+    }
+
+    /// Sends an OFRP v2 liveness `OpKind::Heartbeat` frame and returns the server's epoch & VRAM ack.
+    pub async fn heartbeat(&mut self, seq_num: u64) -> Result<HeartbeatPayload, ProtocolError> {
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let req = HeartbeatPayload {
+            seq_num,
+            client_ts_us: now_us,
+            server_ts_us: 0,
+            server_epoch: self.cluster_epoch,
+            free_vram_mb: 0,
+        };
+        let payload = serde_json::to_vec(&req)
+            .map_err(|e| ProtocolError::InvalidPayload(format!("serialize Heartbeat: {e}")))?;
+        let mut hdr = RpcStageFrameHeader::new(OpKind::Heartbeat, self.cluster_epoch);
+        hdr.payload_bytes = payload.len() as u32;
+        self.roundtrip_raw(&hdr, &payload).await?;
+        serde_json::from_slice::<HeartbeatPayload>(self.rx_stream.last_payload())
+            .map_err(|e| ProtocolError::InvalidPayload(format!("parse Heartbeat response: {e}")))
+    }
+
+    /// Executes one `ForwardStage` hop using an [`OfrpWireCodec`] (`F32Exact` default for `m=1`,
+    /// `Bf16Exact`, `ScaledFp8E4M3` with `OFRP_FLAG_SCALED_FP8`, or `Fp16`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_stage_with_codec(
+        &mut self,
+        stage_id: u16,
+        seq_id: u32,
+        start_pos: u32,
+        batch_tokens: u16,
+        hidden_dim: u16,
+        codec: OfrpWireCodec,
+        frame_flags: u8,
+        input_f32: &[f32],
+        out_f32: &mut Vec<f32>,
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        self.forward_stage_f32(
+            stage_id,
+            seq_id,
+            start_pos,
+            batch_tokens,
+            hidden_dim,
+            codec.wire_dtype(),
+            frame_flags | codec.extra_flags(),
+            input_f32,
+            out_f32,
+        )
+        .await
+    }
+
     /// Instructs the worker to load a contiguous layer range for `stage_id`.
     pub async fn load_plan(
         &mut self,
@@ -601,7 +668,7 @@ impl OfloRpcClient {
         let resp_hdr = self.roundtrip_prepared_slot(slot).await?;
 
         let tf_dec = Instant::now();
-        decode_activations(self.rx_stream.last_payload(), resp_hdr.wire_dtype, out_f32)?;
+        decode_activations_for_header(&resp_hdr, self.rx_stream.last_payload(), out_f32)?;
         let dec_ns = tf_dec.elapsed().as_nanos() as u64;
         self.record_framing_ns(enc_ns.saturating_add(dec_ns));
         Ok(resp_hdr)
@@ -641,7 +708,7 @@ impl OfloRpcClient {
         let resp_hdr = self.roundtrip_prepared_slot(slot).await?;
 
         let tf_dec = Instant::now();
-        decode_activations_into(self.rx_stream.last_payload(), resp_hdr.wire_dtype, out_f32)?;
+        decode_activations_for_header_into(&resp_hdr, self.rx_stream.last_payload(), out_f32)?;
         let dec_ns = tf_dec.elapsed().as_nanos() as u64;
         self.record_framing_ns(enc_ns.saturating_add(dec_ns));
         Ok(resp_hdr)
@@ -797,9 +864,11 @@ impl OfloRpcClient {
                 ) {
                     Ok(valid_hdr) => {
                         let tf_dec = Instant::now();
-                        if let Err(e) =
-                            decode_activations(payload, valid_hdr.wire_dtype, &mut outputs[idx])
-                        {
+                        if let Err(e) = decode_activations_for_header(
+                            &valid_hdr,
+                            payload,
+                            &mut outputs[idx],
+                        ) {
                             abort_tx_reader.store(true, Ordering::Release);
                             first_err = Some(e);
                             continue;

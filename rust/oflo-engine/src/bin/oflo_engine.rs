@@ -27,6 +27,7 @@ struct EngineCliArgs {
     rpc_peers: Vec<SocketAddr>,
     wire_dtype: WireDtype,
     cluster_epoch: u64,
+    force_track: Option<oflo_cuda::ExecutionTrack>,
     print_caps: bool,
     print_help: bool,
     print_version: bool,
@@ -45,8 +46,9 @@ impl Default for EngineCliArgs {
                 .unwrap_or(8),
             vram_cache_frac: 1.0,
             rpc_peers: Vec::new(),
-            wire_dtype: WireDtype::Fp16,
+            wire_dtype: WireDtype::F32,
             cluster_epoch: 1,
+            force_track: None,
             print_caps: false,
             print_help: false,
             print_version: false,
@@ -150,6 +152,13 @@ where
                     .map_err(|e| format!("invalid --cluster-epoch '{v}': {e}"))?;
                 i += 2;
             }
+            "--force-track" => {
+                let v = raw.get(i + 1).ok_or("missing value for --force-track")?;
+                let parsed = oflo_cuda::ExecutionTrack::parse(v)
+                    .ok_or_else(|| format!("invalid --force-track '{v}'"))?;
+                args.force_track = Some(parsed);
+                i += 2;
+            }
             // Drop-in llama-server flag compatibility (accepted cleanly without error).
             "-b" | "--batch-size" | "-np" | "--parallel" | "-ngl" | "--n-gpu-layers"
             | "--cache-type-k" | "--cache-type-v" | "--spec-type" | "--draft-max"
@@ -193,24 +202,34 @@ async fn main() {
         return;
     }
     if args.print_version {
-        println!("oflo-engine 8.0.0 (Oflo v8 Clean-Slate Blackwell Runtime)");
+        println!("oflo-engine 8.1.0 (Oflo v8.1 Clean-Slate Heterogeneous Runtime)");
         return;
     }
     if args.print_caps {
-        let hw = HardwareBudgetSpec::detect_local();
+        let gpu_caps = match args.force_track {
+            Some(ft) => oflo_cuda::OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+            None => oflo_cuda::OfloGpuCapabilities::probe(),
+        };
+        let hw = HardwareBudgetSpec::from_gpu_caps(&gpu_caps);
         let caps = serde_json::json!({
             "engine": "oflo-engine",
-            "version": "8.0.0",
+            "version": "8.1.0",
             "zeroLlamaCpp": true,
             "zeroCudart": true,
             "device": hw.device_name,
             "hasCuda": hw.has_cuda,
             "hasAvx512": hw.has_avx512,
             "totalVramMiB": hw.total_vram_bytes / (1024 * 1024),
-            "architectures": ["qwen4exp", "qwen3", "qwen3moe", "qwen35", "llama", "llama4", "deepseek", "glm4", "glm4moe", "mixtral"],
+            "executionTrack": gpu_caps.track.as_str(),
+            "nativeTrack": gpu_caps.native_track.as_str(),
+            "gpuCapabilities": gpu_caps,
+            "architectures": ["qwen4exp", "qwen3", "qwen3moe", "qwen35", "muse-glimmer", "llama", "llama4", "deepseek", "glm4", "glm4moe", "mixtral"],
             "features": [
-                "oflo_tile128",
-                "ofrp_rpc_v1",
+                "oflo_tile128_v2",
+                "nvfp4_quant_abi_40",
+                "fp8_e4m3_abi_43",
+                "heterogeneous_sm_dispatch",
+                "ofrp_rpc_v2",
                 "radix_prefix_tree",
                 "cow_deltanet_ssm_rollback",
                 "ttft_chunked_prefill",
@@ -228,7 +247,11 @@ async fn main() {
         std::process::exit(2);
     };
 
-    let mut budget = HardwareBudgetSpec::detect_local();
+    let gpu_caps = match args.force_track {
+        Some(ft) => oflo_cuda::OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+        None => oflo_cuda::OfloGpuCapabilities::probe(),
+    };
+    let mut budget = HardwareBudgetSpec::from_gpu_caps(&gpu_caps);
     budget.cpu_physical_cores = args.threads;
     budget.vram_cache_fraction = args.vram_cache_frac;
     budget.prefill_ubatch_tokens = args.ubatch_size;

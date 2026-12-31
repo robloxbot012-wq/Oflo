@@ -159,10 +159,10 @@ public sealed class SpringSolverTests
 
         var frame1 = SpringSolver.Step(0.0, 0.0, 160.0, firstDt, SpringSpec.LiquidGlass);
         Assert.False(frame1.IsSettled);
-        Assert.True(frame1.Position < 25.0, $"Frame 1 should launch smoothly rather than teleporting, got {frame1.Position:0.1}px");
+        Assert.True(frame1.Position < 25.0, $"Frame 1 should launch smoothly rather than teleporting, got {frame1.Position:0.0}px");
 
         var frame2 = SpringSolver.Step(frame1.Position, frame1.Velocity, 160.0, stalledDt, SpringSpec.LiquidGlass);
         Assert.False(frame2.IsSettled);
-        Assert.True(frame2.Position < 75.0, $"Frame 2 after a layout stall should stay mid-glide, got {frame2.Position:0.1}px");
+        Assert.True(frame2.Position < 75.0, $"Frame 2 after a layout stall should stay mid-glide, got {frame2.Position:0.0}px");
     }
 }

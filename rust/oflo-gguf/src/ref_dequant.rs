@@ -152,6 +152,24 @@ pub fn dequant_row_raw_gguf(
                 }
             }
         }
+        QuantFormat::NVFP4 => {
+            // GGML block_nvfp4 (type 40): 64 elems / 36 B = 4x OCP E4M3FN sub-block scales + 32 B E2M1 nibbles
+            for (b, blk) in raw.as_chunks::<36>().0.iter().enumerate() {
+                let scales = &blk[0..4];
+                let qs = &blk[4..36];
+                let out = &mut dst[b * 64..(b + 1) * 64];
+                for sb in 0..4 {
+                    let d = fp8_e4m3_to_f32(scales[sb]) * 0.5;
+                    let q = &qs[sb * 8..(sb + 1) * 8];
+                    let sub_out = &mut out[sb * 16..(sb + 1) * 16];
+                    for j in 0..8 {
+                        let byte = q[j];
+                        sub_out[j] = d * MXFP4_KVALUES[(byte & 0x0F) as usize] as f32;
+                        sub_out[j + 8] = d * MXFP4_KVALUES[(byte >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
         QuantFormat::Q4K => {
             for (b, blk) in raw.as_chunks::<144>().0.iter().enumerate() {
                 let d = f16_to_f32(u16_le(blk, 0));
@@ -1376,6 +1394,15 @@ mod tests {
                         blk[0] = 126;
                     }
                 }
+                QuantFormat::NVFP4 => {
+                    for blk in raw.as_chunks_mut::<36>().0 {
+                        // Valid OCP E4M3FN non-NaN positive scales (0.5, 1.0, 1.5, 2.0)
+                        blk[0] = f32_to_fp8_e4m3(0.5);
+                        blk[1] = f32_to_fp8_e4m3(1.0);
+                        blk[2] = f32_to_fp8_e4m3(1.5);
+                        blk[3] = f32_to_fp8_e4m3(2.0);
+                    }
+                }
                 QuantFormat::Q4K => {
                     for blk in raw.as_chunks_mut::<144>().0 {
                         blk[0..2].copy_from_slice(&half_scale);
@@ -1448,6 +1475,57 @@ mod tests {
                 out.iter().any(|&v| v != 0.0),
                 "unexpected all-zero dequant for {q:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_nvfp4_and_iq1_s_iq1_m_ref_dequant_exact_0ulp() {
+        // 1. NVFP4 exact 0-ULP check over 1 block (64 elements, 36 bytes)
+        let mut nvfp4_blk = [0u8; 36];
+        let scale_vals = [0.5f32, 1.0f32, 2.0f32, 4.0f32];
+        for (sb, &sv) in scale_vals.iter().enumerate() {
+            nvfp4_blk[sb] = f32_to_fp8_e4m3(sv);
+        }
+        for i in 0..32 {
+            // Pair low nibble (i % 16) with high nibble ((i + 7) % 16)
+            let lo = (i as u8) & 0x0F;
+            let hi = ((i + 7) as u8) & 0x0F;
+            nvfp4_blk[4 + i] = lo | (hi << 4);
+        }
+        let mut nvfp4_out = [0.0f32; 64];
+        dequant_row_raw_gguf(&nvfp4_blk, 64, QuantFormat::NVFP4, &mut nvfp4_out).unwrap();
+        for sb in 0..4 {
+            let d = fp8_e4m3_to_f32(nvfp4_blk[sb]) * 0.5;
+            for j in 0..8 {
+                let b = nvfp4_blk[4 + sb * 8 + j];
+                let exp_lo = d * MXFP4_KVALUES[(b & 0x0F) as usize] as f32;
+                let exp_hi = d * MXFP4_KVALUES[(b >> 4) as usize] as f32;
+                assert_eq!(nvfp4_out[sb * 16 + j].to_bits(), exp_lo.to_bits());
+                assert_eq!(nvfp4_out[sb * 16 + j + 8].to_bits(), exp_hi.to_bits());
+            }
+        }
+
+        // 2. IQ1_S exact 0-ULP check (256 elements, 50 bytes)
+        let mut iq1s_blk = [0u8; 50];
+        iq1s_blk[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        let mut iq1s_out = [0.0f32; 256];
+        dequant_row_raw_gguf(&iq1s_blk, 256, QuantFormat::IQ1S, &mut iq1s_out).unwrap();
+        let mut expected8 = [0.0f32; 8];
+        unpack_iq1s_8(IQ1S_GRID_GPU[0], 1.0f32, IQ1S_DELTA, &mut expected8);
+        for l in 0..8 {
+            assert_eq!(iq1s_out[l].to_bits(), expected8[l].to_bits());
+        }
+
+        // 3. IQ1_M exact 0-ULP check (256 elements, 56 bytes)
+        let mut iq1m_blk = [0u8; 56];
+        // Set f16 scale bits in scales[0..8] high nibbles to 0x3C00 (f16 = 1.0)
+        // sc2 = 0xC000 -> (sc2 >> 4) & 0x0F00 = 0x0C00; sc3 = 0x3000 -> sc3 & 0xF000 = 0x3000
+        iq1m_blk[53] = 0xC0;
+        iq1m_blk[55] = 0x30;
+        let mut iq1m_out = [0.0f32; 256];
+        dequant_row_raw_gguf(&iq1m_blk, 256, QuantFormat::IQ1M, &mut iq1m_out).unwrap();
+        for l in 0..8 {
+            assert_eq!(iq1m_out[l].to_bits(), expected8[l].to_bits());
         }
     }
 }

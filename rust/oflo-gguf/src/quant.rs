@@ -20,7 +20,7 @@ pub fn ggml_type_to_quant(ggml_type: u32) -> Result<QuantFormat, GgufError> {
 }
 
 /// Computes the exact byte length of a GGUF tensor given its dimensions (`ne[0]` innermost)
-/// and raw `ggml_type` ID (handling all 18 `QuantFormat` types plus standard integer/legacy types).
+/// and raw `ggml_type` ID (handling all 19 `QuantFormat` types plus standard integer/legacy types).
 pub fn calc_tensor_byte_len(dims: &[u64], ggml_type: u32) -> Result<u64, GgufError> {
     if dims.is_empty() {
         return Ok(0);
@@ -237,4 +237,53 @@ pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
         return sign | 0x7E;
     }
     sign | ((ef as u8) << 3) | (mf as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nvfp4_and_fp8_ggml_type_byte_len() {
+        assert_eq!(ggml_type_to_quant(40).unwrap(), QuantFormat::NVFP4);
+        assert_eq!(ggml_type_to_quant(43).unwrap(), QuantFormat::FP8E4M3);
+        assert!(ggml_type_to_quant(41).is_err());
+        assert!(ggml_type_to_quant(42).is_err());
+
+        // NVFP4 (40): 64 elems -> 36 bytes per block; [128, 32] -> 2 * 36 * 32 = 2304 bytes
+        assert_eq!(calc_tensor_byte_len(&[128, 32], 40).unwrap(), 2304);
+        assert_eq!(calc_tensor_byte_len(&[64], 40).unwrap(), 36);
+        assert!(calc_tensor_byte_len(&[32], 40).is_err());
+
+        // FP8_E4M3 (43): 1 elem -> 1 byte; [128, 32] -> 4096 bytes
+        assert_eq!(calc_tensor_byte_len(&[128, 32], 43).unwrap(), 4096);
+    }
+
+    #[test]
+    fn test_ocp_fp8_e4m3fn_spec_0ulp() {
+        // Exact OCP E4M3FN boundaries: +/-448.0, 0x7f/0xff = NaN, +/-0.0, subnormals, 1.0
+        assert_eq!(fp8_e4m3_to_f32(0x00).to_bits(), 0.0f32.to_bits());
+        assert_eq!(fp8_e4m3_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fp8_e4m3_to_f32(0x01), 1.0f32 / 512.0f32);
+        assert_eq!(fp8_e4m3_to_f32(0x07), 7.0f32 / 512.0f32);
+        assert_eq!(fp8_e4m3_to_f32(0x38), 1.0f32);
+        assert_eq!(fp8_e4m3_to_f32(0x7E), 448.0f32);
+        assert_eq!(fp8_e4m3_to_f32(0xFE), -448.0f32);
+        assert!(fp8_e4m3_to_f32(0x7F).is_nan());
+        assert!(fp8_e4m3_to_f32(0xFF).is_nan());
+
+        // Round-trip every finite non-NaN code at 0 ULP
+        for code in 0u8..=255 {
+            if code == 0x7F || code == 0xFF {
+                continue;
+            }
+            let v = fp8_e4m3_to_f32(code);
+            assert!(v.is_finite() && v.abs() <= 448.0);
+            assert_eq!(f32_to_fp8_e4m3(v), code, "roundtrip mismatch for 0x{code:02X}");
+        }
+        // Saturation & NaN encoding
+        assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3(-1000.0), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3(f32::NAN), 0x7F);
+    }
 }

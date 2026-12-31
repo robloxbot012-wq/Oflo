@@ -768,3 +768,184 @@ extern "C" __global__ __launch_bounds__(256) void oflo_moe_router_mailbox_f32(
         st_release_sys_u64(&mailbox->req_seq, next_req_seq);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 2. GPU-Side MoE Prefill Top-K + Canonical Ascending-Expert CSR Bucketing
+//    Eliminates 80-640 MiB router_host D2H/H2D round-trips on prefill chunks!
+//    Grid: (1, 1, 1), Block: (256, 1, 1) — 8 warps, ~20 KiB SMEM, SM86..SM121.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(CTA_THREADS, 2) void oflo_moe_prefill_bucket_gpu(
+    const float* __restrict__ router_logits,
+    const float* __restrict__ router_bias,
+    uint32_t*    __restrict__ topk_eids_out,
+    float*       __restrict__ topk_weights_out,
+    uint32_t*    __restrict__ expert_offsets,
+    uint32_t*    __restrict__ bucket_token_ids,
+    float*       __restrict__ bucket_weights,
+    uint64_t*    __restrict__ active_mask_out,
+    uint32_t                  M,
+    uint32_t                  n_experts,
+    uint32_t                  top_k,
+    uint32_t                  use_sigmoid,
+    uint32_t                  norm_topk) {
+    if (blockIdx.x != 0u) return;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t E       = (n_experts < MAX_EXPERTS) ? n_experts : MAX_EXPERTS;
+    const uint32_t K       = (top_k < MAX_K) ? ((top_k < E) ? top_k : E) : ((MAX_K < E) ? MAX_K : E);
+
+    __shared__ uint32_t s_counts[MAX_EXPERTS];
+    __shared__ uint32_t s_offsets[MAX_EXPERTS + 1u];
+    __shared__ float    s_probs[8][MAX_EXPERTS];
+
+    for (uint32_t e = tid; e < E; e += CTA_THREADS) {
+        s_counts[e] = 0u;
+    }
+    __syncthreads();
+
+    if (M == 0u || E == 0u || K == 0u ||
+        router_logits == nullptr || topk_eids_out == nullptr || topk_weights_out == nullptr) {
+        for (uint32_t e = tid; e <= E; e += CTA_THREADS) {
+            if (expert_offsets != nullptr) expert_offsets[e] = 0u;
+        }
+        const uint32_t mask_words = (E + 63u) >> 6;
+        if (active_mask_out != nullptr && tid < mask_words) {
+            active_mask_out[tid] = 0ULL;
+        }
+        return;
+    }
+
+    // Pass 1: 8 warps compute exact Warp-Bitonic Top-K across all M tokens
+    float* s_row = s_probs[warp_id];
+    for (uint32_t tok = warp_id; tok < M; tok += 8u) {
+        const float* row = router_logits + static_cast<size_t>(tok) * n_experts;
+        float scale_p = 1.0f;
+
+        if (use_sigmoid != 0u) {
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                s_row[e] = 1.0f / (1.0f + expf(-__ldg(row + e)));
+            }
+        } else {
+            float local_max = -3.402823466e38f;
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                const float v = __ldg(row + e);
+                s_row[e] = v;
+                local_max = fmaxf(local_max, v);
+            }
+            const float row_max = warp_reduce_max(local_max);
+
+            float local_sum = 0.0f;
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                const float ex = expf(s_row[e] - row_max);
+                s_row[e] = ex;
+                local_sum += ex;
+            }
+            const float row_sum = warp_reduce_sum(local_sum);
+            scale_p = 1.0f / fmaxf(row_sum, 1e-12f);
+        }
+
+        WarpTop16 wt;
+        {
+            const uint32_t e0 = lane;
+            uint64_t k0 = 0ULL;
+            if (e0 < E) {
+                const float p  = s_row[e0] * scale_p;
+                const float sc = (router_bias != nullptr) ? (p + __ldg(router_bias + e0)) : p;
+                k0 = pack_score_id(sc, e0);
+            }
+            wt.init_chunk0(k0, lane, K);
+        }
+        #pragma unroll 1
+        for (uint32_t base = 32u; base < E; base += 32u) {
+            const uint32_t e = base + lane;
+            uint64_t kc = 0ULL;
+            if (e < E) {
+                const float p  = s_row[e] * scale_p;
+                const float sc = (router_bias != nullptr) ? (p + __ldg(router_bias + e)) : p;
+                kc = pack_score_id(sc, e);
+            }
+            wt.push_chunk(kc, lane);
+        }
+        const uint64_t top_desc = wt.finalize(lane);
+
+        // Extract selected top-K and sort ascending by expert_id for canonical order
+        const uint32_t eid_sel = (lane < K) ? unpack_expert_id(top_desc) : 0xFFFFFFFFu;
+        const float raw_w = (lane < K && eid_sel < E) ? (s_row[eid_sel] * scale_p) : 0.0f;
+        const float sum_w = warp_reduce_sum(raw_w);
+        const float inv_w = (norm_topk != 0u && sum_w > 1e-12f) ? (1.0f / sum_w) : 1.0f;
+        const float norm_w = raw_w * inv_w;
+
+        // Pack (eid_sel, norm_w) to sort ascending by expert_id in lanes 0..15
+        const uint64_t sort_key = (lane < K)
+            ? ((static_cast<uint64_t>(eid_sel) << 32) | static_cast<uint64_t>(__float_as_uint(norm_w)))
+            : 0xFFFFFFFF00000000ULL;
+        const uint64_t sorted_asc = warp_bitonic_sort_16<false>(sort_key, lane);
+
+        if (lane < K) {
+            const uint32_t e_out = static_cast<uint32_t>(sorted_asc >> 32);
+            const float    w_out = __uint_as_float(static_cast<uint32_t>(sorted_asc & 0xFFFFFFFFu));
+            const size_t   idx   = static_cast<size_t>(tok) * K + lane;
+            topk_eids_out[idx]    = e_out;
+            topk_weights_out[idx] = w_out;
+            if (e_out < E) {
+                atomicAdd(&s_counts[e_out], 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: Canonical ascending expert_id exclusive prefix sum + active-expert bitmask
+    if (tid == 0u) {
+        uint32_t running = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            s_offsets[e] = running;
+            const uint32_t c = s_counts[e];
+            running += c;
+            s_counts[e] = s_offsets[e]; // reuse s_counts as write cursor for Pass 3
+        }
+        s_offsets[E] = running;
+    }
+    __syncthreads();
+
+    if (expert_offsets != nullptr) {
+        for (uint32_t e = tid; e <= E; e += CTA_THREADS) {
+            expert_offsets[e] = s_offsets[e];
+        }
+    }
+
+    if (active_mask_out != nullptr) {
+        const uint32_t mask_words = (E + 63u) >> 6;
+        if (tid < mask_words) {
+            uint64_t bits = 0ULL;
+            const uint32_t e_base = tid << 6;
+            const uint32_t e_end  = min(E, e_base + 64u);
+            for (uint32_t e = e_base; e < e_end; ++e) {
+                if (s_offsets[e + 1u] > s_offsets[e]) {
+                    bits |= (1ULL << (e - e_base));
+                }
+            }
+            active_mask_out[tid] = bits;
+        }
+    }
+    __syncthreads();
+
+    // Pass 3: Parallel bucket permutation scatter into [expert_offsets[e]..expert_offsets[e+1])
+    if (bucket_token_ids != nullptr && bucket_weights != nullptr) {
+        const uint32_t total_pairs = M * K;
+        for (uint32_t p = tid; p < total_pairs; p += CTA_THREADS) {
+            const uint32_t tok = p / K;
+            const uint32_t eid = topk_eids_out[p];
+            const float    w   = topk_weights_out[p];
+            if (eid < E) {
+                const uint32_t dst = atomicAdd(&s_counts[eid], 1u);
+                bucket_token_ids[dst] = tok;
+                bucket_weights[dst]   = w;
+            }
+        }
+    }
+}

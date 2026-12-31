@@ -25,6 +25,8 @@ pub const DEFAULT_ENGINE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ENGINE_PORT: u16 = 11436;
 pub const DEFAULT_ROUTER_HOST: &str = "0.0.0.0";
 pub const DEFAULT_ROUTER_PORT: u16 = 11434;
+/// Default preference for native Oflo v8 (`oflo-engine[.exe]`) when staged.
+pub const DEFAULT_PREFER_V8_ENGINE: bool = true;
 
 /// Optional overrides for `build_engine_plan_with_options` (dry-run, custom directories, VRAM override).
 #[derive(Debug, Clone, Default)]
@@ -38,6 +40,8 @@ pub struct EnginePlanOptions {
     pub manual_context_tokens_override: Option<i32>,
     pub slot_mode_override: Option<SlotAllocationMode>,
     pub strata_mode_override: Option<crate::strata::StrataMode>,
+    /// Override for native v8 `oflo-engine` preference (`None` defaults to `DEFAULT_PREFER_V8_ENGINE = true`).
+    pub prefer_v8: Option<bool>,
     pub dry_run: bool,
 }
 
@@ -367,41 +371,72 @@ pub fn build_engine_plan_with_options(
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    let engine_host = eng_obj
-        .get("engineHost")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_ENGINE_HOST)
-        .to_string();
+    let serve_lan_peers = matches!(config.role, OfloRole::Host) || config.cluster.enabled;
     let engine_port = eng_obj
         .get("enginePort")
         .and_then(Value::as_u64)
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
         .unwrap_or(DEFAULT_ENGINE_PORT as u64) as u16;
-    let router_host = eng_obj
-        .get("routerHost")
+    let raw_engine_host = eng_obj
+        .get("engineHost")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_ROUTER_HOST)
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ENGINE_HOST);
+    // Never bind :11434 to 127.0.0.1-only when serving LAN peers in Host/Cluster Server modes.
+    let engine_host = if serve_lan_peers
+        && engine_port == DEFAULT_ROUTER_PORT
+        && matches!(raw_engine_host, "127.0.0.1" | "localhost" | "::1")
+    {
+        DEFAULT_ROUTER_HOST.to_string()
+    } else {
+        raw_engine_host.to_string()
+    };
+    let router_host = effective_router_bind_host(
+        config,
+        eng_obj.get("routerHost").and_then(Value::as_str),
+    );
     let router_port = eng_obj
         .get("routerPort")
         .and_then(Value::as_u64)
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
         .unwrap_or(DEFAULT_ROUTER_PORT as u64) as u16;
 
-    // Always prefer `<engine_dir>/strata/llama-server.exe` when staged; fall back to configured/stock exe.
-    let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
-    let engine_exe = if resolved_strata_or_stock.is_file() {
-        resolved_strata_or_stock
+    // Default to native Oflo v8 (`oflo-engine[.exe]`) when staged (`prefer_v8` defaults to `true`),
+    // falling back cleanly to `<engine_dir>/strata/llama-server.exe` or stock `llama-server.exe`.
+    let prefer_v8 = opts.prefer_v8.unwrap_or(DEFAULT_PREFER_V8_ENGINE);
+    let (engine_exe, using_v8_engine) = if prefer_v8 {
+        if let Some(v8_exe) = resolve_oflo_engine_exe(&engine_dir) {
+            (v8_exe, true)
+        } else {
+            let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
+            let fallback = if resolved_strata_or_stock.is_file() {
+                resolved_strata_or_stock
+            } else {
+                eng_obj
+                    .get("engineExe")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
+            };
+            (fallback, false)
+        }
     } else {
-        eng_obj
-            .get("engineExe")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
+        let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
+        let fallback = if resolved_strata_or_stock.is_file() {
+            resolved_strata_or_stock
+        } else {
+            eng_obj
+                .get("engineExe")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
+        };
+        (fallback, false)
     };
     let state_dir_guess = engine_dir
         .parent()
@@ -414,10 +449,12 @@ pub fn build_engine_plan_with_options(
         opts.repo_root_override.as_deref(),
     );
 
-    let engine_mode = if capabilities.can_stage_for_llama_server {
-        "llama-server".to_string()
-    } else {
+    let engine_mode = if !capabilities.can_stage_for_llama_server {
         "ollama".to_string()
+    } else if using_v8_engine {
+        ENGINE_MODE_OFLO_ENGINE.to_string()
+    } else {
+        "llama-server".to_string()
     };
 
     // Solve native generalized Strata 3-tier MoE / dense-FFN plan for any GGUF.
@@ -2037,6 +2074,7 @@ pub async fn start_engine_stack(
     let mut r_cmd = Command::new(&router_bin);
     r_cmd
         .env("LOCAL_AIDE_ENGINE_CONFIG", &plan.engine_config_path)
+        .env("LOCAL_AIDE_ROUTER_HOST", &plan.router_host)
         .stdin(Stdio::null())
         .stdout(Stdio::from(r_stdout))
         .stderr(Stdio::from(r_stderr));
@@ -2827,6 +2865,7 @@ async fn ensure_jstack_router_running_with_hold(
     let mut r_cmd = Command::new(&router_bin);
     r_cmd
         .env("LOCAL_AIDE_ENGINE_CONFIG", config_path)
+        .env("LOCAL_AIDE_ROUTER_HOST", DEFAULT_ROUTER_HOST)
         .stdin(Stdio::null())
         .stdout(Stdio::from(r_stdout))
         .stderr(Stdio::from(r_stderr));
@@ -3575,8 +3614,25 @@ pub fn run_doctor_with_options(
 // ============================================================================
 
 /// Canonical engine mode identifiers for native Oflo v8 execution.
+pub const ENGINE_MODE_OFLO_ENGINE: &str = "oflo-engine";
 pub const ENGINE_MODE_IN_PROCESS_V8: &str = "in-process-v8";
 pub const ENGINE_MODE_OFLO_V8_BINARY: &str = "oflo-engine-v8";
+
+/// Computes the effective `:11434` router bind host. In Host or Cluster Server modes
+/// (`config.role == OfloRole::Host || config.cluster.enabled`), loopback-only overrides
+/// (`127.0.0.1`, `localhost`, `::1`) are promoted to `0.0.0.0` so LAN peers can always connect.
+pub fn effective_router_bind_host(config: &OfloConfig, configured_host: Option<&str>) -> String {
+    let serve_lan_peers = matches!(config.role, OfloRole::Host) || config.cluster.enabled;
+    let raw = configured_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ROUTER_HOST);
+    if serve_lan_peers && matches!(raw, "127.0.0.1" | "localhost" | "::1") {
+        DEFAULT_ROUTER_HOST.to_string()
+    } else {
+        raw.to_string()
+    }
+}
 
 /// Resolves native clean-slate `oflo-engine[.exe]` when staged in `engine_dir`, `v8/`, `bin/`,
 /// env override `OFLO_V8_ENGINE_EXE`, or `PATH`. Returns `None` when not yet staged so callers
@@ -3598,7 +3654,13 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
         engine_dir.join(exe_name),
         engine_dir.join("bin").join(exe_name),
     ];
+    if let Ok(cur_exe) = env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            candidates.push(exe_dir.join(exe_name));
+        }
+    }
     if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("local-aide").join("bin").join(exe_name));
         candidates.push(home.join("local-aide").join("engine").join("v8").join(exe_name));
         candidates.push(home.join("local-aide").join("engine").join(exe_name));
     }
@@ -3610,8 +3672,15 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
     find_in_path(exe_name)
 }
 
+/// Default backend resolver (`prefer_v8 = DEFAULT_PREFER_V8_ENGINE = true`): returns
+/// `(oflo-engine.exe, true)` when staged, otherwise falls back to `(resolve_llama_server_exe, false)`.
+pub fn resolve_default_engine_exe(engine_dir: &Path) -> (PathBuf, bool) {
+    resolve_preferred_engine_exe(engine_dir, DEFAULT_PREFER_V8_ENGINE)
+}
+
 /// Non-destructive backend resolver: returns `(oflo-engine.exe, true)` when `prefer_v8` is set
-/// and native `oflo-engine` is staged, otherwise falls back to `(resolve_llama_server_exe, false)`.
+/// (default `true` via [`DEFAULT_PREFER_V8_ENGINE`]) and native `oflo-engine` is staged,
+/// otherwise falls back to `(resolve_llama_server_exe, false)`.
 pub fn resolve_preferred_engine_exe(engine_dir: &Path, prefer_v8: bool) -> (PathBuf, bool) {
     if prefer_v8 {
         if let Some(v8_exe) = resolve_oflo_engine_exe(engine_dir) {
@@ -3753,13 +3822,21 @@ pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
     } else {
         ["oflo-rpc", "ggml-rpc-server", "rpc-server"]
     };
-    let search_dirs = [
+    let mut search_dirs = vec![
         engine_dir.join("v8"),
         engine_dir.join("strata"),
         engine_dir.join("strata").join("bin"),
         engine_dir.join("bin"),
         engine_dir.to_path_buf(),
     ];
+    if let Ok(cur_exe) = env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            search_dirs.push(exe_dir.to_path_buf());
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join("local-aide").join("bin"));
+    }
     for dir in &search_dirs {
         for exe_name in names {
             let c = dir.join(exe_name);

@@ -125,6 +125,25 @@ pub fn dot_raw_row_scalar(row: &[u8], x: &[f32], quant: QuantFormat) -> f32 {
             }
             sum
         }
+        QuantFormat::NVFP4 => {
+            let mut sum = 0.0f32;
+            for (b, blk) in row.as_chunks::<36>().0.iter().enumerate() {
+                let scales = &blk[0..4];
+                let qs = &blk[4..36];
+                let xb = &x[b * 64..(b + 1) * 64];
+                for sb in 0..4 {
+                    let d = fp8_e4m3_to_f32(scales[sb]) * 0.5;
+                    let q = &qs[sb * 8..(sb + 1) * 8];
+                    let xs = &xb[sb * 16..(sb + 1) * 16];
+                    for j in 0..8 {
+                        let byte = q[j];
+                        sum += (d * MXFP4_KVALUES[(byte & 0x0F) as usize] as f32) * xs[j];
+                        sum += (d * MXFP4_KVALUES[(byte >> 4) as usize] as f32) * xs[j + 8];
+                    }
+                }
+            }
+            sum
+        }
         QuantFormat::Q4K => {
             let mut sum = 0.0f32;
             for (b, blk) in row.as_chunks::<144>().0.iter().enumerate() {
@@ -753,6 +772,21 @@ pub fn gemv_tile128_strip_scalar(
                     }
                     acc
                 }
+                QuantFormat::NVFP4 => {
+                    let mut acc = 0.0f32;
+                    for sb in 0..8 {
+                        let d = fp8_e4m3_to_f32(tile[lr * 8 + sb]) * 0.5;
+                        let qs = &tile[256 + lr * 64 + sb * 8..256 + lr * 64 + (sb + 1) * 8];
+                        for j in 0..8 {
+                            let b = qs[j];
+                            acc += (d * MXFP4_KVALUES[(b & 0x0F) as usize] as f32)
+                                * xt[sb * 16 + j];
+                            acc += (d * MXFP4_KVALUES[(b >> 4) as usize] as f32)
+                                * xt[sb * 16 + j + 8];
+                        }
+                    }
+                    acc
+                }
                 _ => 0.0,
             };
             *y_slot += val;
@@ -942,6 +976,7 @@ pub unsafe fn gemv_tile128_strip_avx2(
         QuantFormat::Q8_0 => gemv_q8_0_tile128_avx2(tile_strip, x, y, cols),
         QuantFormat::IQ4NL => gemv_iq4nl_tile128_avx2(tile_strip, x, y, cols),
         QuantFormat::MXFP4 => gemv_mxfp4_tile128_avx2(tile_strip, x, y, cols),
+        QuantFormat::NVFP4 => gemv_nvfp4_tile128_avx2(tile_strip, x, y, cols),
         QuantFormat::Q4K => gemv_q4k_tile128_avx2(tile_strip, x, y, cols),
         QuantFormat::Q5K => gemv_q5k_tile128_avx2(tile_strip, x, y, cols),
         QuantFormat::Q6K => gemv_q6k_tile128_avx2(tile_strip, x, y, cols),
@@ -1190,6 +1225,69 @@ unsafe fn gemv_mxfp4_tile128_avx2(tile_strip: &[u8], x: &[f32], y: &mut [f32], c
                 let p0 = dot_i8x16_f32_avx2(lo, x_ptr.add(sub * 32));
                 let p1 = dot_i8x16_f32_avx2(hi, x_ptr.add(sub * 32 + 16));
                 acc = _mm256_fmadd_ps(dv, _mm256_add_ps(p0, p1), acc);
+            }
+            y[lr] += hsum256_ps(acc);
+            lr += 1;
+        }
+    }
+}
+
+/// 2-row-unrolled AVX2/FMA `NVFP4` Tile128 GEMV with OCP E4M3FN sub-block scales & register LUT.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_nvfp4_tile128_avx2(tile_strip: &[u8], x: &[f32], y: &mut [f32], cols: usize) {
+    use std::arch::x86_64::*;
+    let valid_rows = y.len();
+    let k_tiles = cols / 128;
+    const TBYTES: usize = 2304;
+    let lut = _mm_loadu_si128(MXFP4_KVALUES.as_ptr() as *const __m128i);
+    let mask_lo = _mm_set1_epi8(0x0F);
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * TBYTES);
+        if kt + 1 < k_tiles {
+            let next = tile.add(TBYTES);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+        }
+        let x_ptr = x.as_ptr().add(kt * 128);
+        let qs_base = tile.add(256);
+
+        let mut lr = 0usize;
+        while lr + 2 <= valid_rows {
+            let mut acc_a = _mm256_setzero_ps();
+            let mut acc_b = _mm256_setzero_ps();
+            for sb in 0..8 {
+                let da = _mm256_set1_ps(fp8_e4m3_to_f32(*tile.add(lr * 8 + sb)) * 0.5);
+                let db = _mm256_set1_ps(fp8_e4m3_to_f32(*tile.add((lr + 1) * 8 + sb)) * 0.5);
+                let ra = _mm_loadl_epi64(qs_base.add(lr * 64 + sb * 8) as *const __m128i);
+                let rb = _mm_loadl_epi64(qs_base.add((lr + 1) * 64 + sb * 8) as *const __m128i);
+
+                let la = _mm_shuffle_epi8(lut, _mm_and_si128(ra, mask_lo));
+                let ha = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(ra, 4), mask_lo));
+                let wa = _mm_unpacklo_epi64(la, ha);
+
+                let lb = _mm_shuffle_epi8(lut, _mm_and_si128(rb, mask_lo));
+                let hb = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(rb, 4), mask_lo));
+                let wb = _mm_unpacklo_epi64(lb, hb);
+
+                let xp = x_ptr.add(sb * 16);
+                acc_a = _mm256_fmadd_ps(da, dot_i8x16_f32_avx2(wa, xp), acc_a);
+                acc_b = _mm256_fmadd_ps(db, dot_i8x16_f32_avx2(wb, xp), acc_b);
+            }
+            y[lr] += hsum256_ps(acc_a);
+            y[lr + 1] += hsum256_ps(acc_b);
+            lr += 2;
+        }
+        while lr < valid_rows {
+            let mut acc = _mm256_setzero_ps();
+            for sb in 0..8 {
+                let dv = _mm256_set1_ps(fp8_e4m3_to_f32(*tile.add(lr * 8 + sb)) * 0.5);
+                let raw = _mm_loadl_epi64(qs_base.add(lr * 64 + sb * 8) as *const __m128i);
+                let lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
+                let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+                let w16 = _mm_unpacklo_epi64(lo, hi);
+                acc = _mm256_fmadd_ps(dv, dot_i8x16_f32_avx2(w16, x_ptr.add(sb * 16)), acc);
             }
             y[lr] += hsum256_ps(acc);
             lr += 1;
@@ -1522,6 +1620,7 @@ unsafe fn gemm_tile128_strip_avx2_ptrs<const M: usize>(
         QuantFormat::Q8_0 => gemm_q8_0_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
         QuantFormat::IQ4NL => gemm_iq4nl_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
         QuantFormat::MXFP4 => gemm_mxfp4_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
+        QuantFormat::NVFP4 => gemm_nvfp4_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
         QuantFormat::Q4K => gemm_q4k_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
         QuantFormat::Q5K => gemm_q5k_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
         QuantFormat::Q6K => gemm_q6k_tile128_avx2_m::<M>(tile_strip, x_ptrs, y_ptrs, valid_rows, cols),
@@ -1740,6 +1839,51 @@ unsafe fn gemm_mxfp4_tile128_avx2_m<const M: usize>(
                 let mut sub_acc = [_mm256_setzero_ps(); M];
                 fma_i8x16_batch_avx2::<M>(lo, xt, sub * 32, &mut sub_acc);
                 fma_i8x16_batch_avx2::<M>(hi, xt, sub * 32 + 16, &mut sub_acc);
+                for m in 0..M {
+                    acc[m] = _mm256_fmadd_ps(dv, sub_acc[m], acc[m]);
+                }
+            }
+            for m in 0..M {
+                *y_ptrs[m].add(lr) += hsum256_ps(acc[m]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_nvfp4_tile128_avx2_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: [*const f32; M],
+    y_ptrs: [*mut f32; M],
+    valid_rows: usize,
+    cols: usize,
+) {
+    use std::arch::x86_64::*;
+    let k_tiles = cols / 128;
+    const TBYTES: usize = 2304;
+    let lut = _mm_loadu_si128(MXFP4_KVALUES.as_ptr() as *const __m128i);
+    let mask_lo = _mm_set1_epi8(0x0F);
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * TBYTES);
+        if kt + 1 < k_tiles {
+            _mm_prefetch(tile.add(TBYTES) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(tile.add(TBYTES + 256) as *const i8, _MM_HINT_T0);
+        }
+        let xt: [*const f32; M] = std::array::from_fn(|m| x_ptrs[m].add(kt * 128));
+        let qs_base = tile.add(256);
+
+        for lr in 0..valid_rows {
+            let mut acc = [_mm256_setzero_ps(); M];
+            for sb in 0..8 {
+                let dv = _mm256_set1_ps(fp8_e4m3_to_f32(*tile.add(lr * 8 + sb)) * 0.5);
+                let raw = _mm_loadl_epi64(qs_base.add(lr * 64 + sb * 8) as *const __m128i);
+                let lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
+                let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+                let w16 = _mm_unpacklo_epi64(lo, hi);
+                let mut sub_acc = [_mm256_setzero_ps(); M];
+                fma_i8x16_batch_avx2::<M>(w16, xt, sb * 16, &mut sub_acc);
                 for m in 0..M {
                     acc[m] = _mm256_fmadd_ps(dv, sub_acc[m], acc[m]);
                 }
@@ -3392,6 +3536,16 @@ mod tests {
                     QuantFormat::MXFP4 => {
                         blk[0] = 120 + (next_u8() & 7);
                         for byte in &mut blk[1..17] {
+                            *byte = next_u8();
+                        }
+                    }
+                    QuantFormat::NVFP4 => {
+                        for s in &mut blk[0..4] {
+                            let exp = (1 + (next_u8() % 7)) << 3;
+                            let mant = next_u8() & 0x07;
+                            *s = exp | mant;
+                        }
+                        for byte in &mut blk[4..36] {
                             *byte = next_u8();
                         }
                     }

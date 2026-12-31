@@ -1202,7 +1202,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             );
             for extra_ip in &cfg.cluster.manual_peer_ips {
                 let trimmed = extra_ip.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !sup_spawn.is_self_endpoint(trimmed, port) {
                     let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
                     if !cand.eq_ignore_ascii_case(&url)
                         && !wcfg
@@ -1216,7 +1216,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             }
             for h in [&cfg.lan_host, &cfg.last_known_lan_host].into_iter().flatten() {
                 let trimmed = h.ip.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !sup_spawn.is_self_endpoint(trimmed, port) {
                     let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
                     if !cand.eq_ignore_ascii_case(&url)
                         && !wcfg
@@ -1279,16 +1279,17 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                     .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
             })
             .or_else(|| {
-                cfg.cluster
-                    .manual_peer_ips
-                    .first()
-                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
-            })
-            .or_else(|| {
                 cfg.lan_host
                     .as_ref()
-                    .filter(|h| !h.ip.trim().is_empty())
+                    .filter(|h| !h.ip.trim().is_empty() && !sup.is_self_endpoint(h.ip.trim(), port))
                     .map(|h| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", h.ip.trim()))
+            })
+            .or_else(|| {
+                cfg.cluster
+                    .manual_peer_ips
+                    .iter()
+                    .find(|ip| !ip.trim().is_empty() && !sup.is_self_endpoint(ip.trim(), port))
+                    .map(|ip| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", ip.trim()))
             });
         if let Some(url) = coord_url {
             let token = pairing

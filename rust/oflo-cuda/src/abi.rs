@@ -131,7 +131,8 @@ pub enum OfloQuantFormat {
     IQ1M = 29,
     BF16 = 30,
     MXFP4 = 39,
-    FP8E4M3 = 40,
+    NVFP4 = 40,
+    FP8E4M3 = 43,
 }
 
 impl OfloQuantFormat {
@@ -139,6 +140,7 @@ impl OfloQuantFormat {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
             Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            Self::NVFP4 => 64,
             _ => 256,
         }
     }
@@ -151,6 +153,7 @@ impl OfloQuantFormat {
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::MXFP4 => 17,
+            Self::NVFP4 => 36,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -167,7 +170,7 @@ impl OfloQuantFormat {
 
     pub const fn tile128_k(self) -> u32 {
         match self {
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => OFLO_TILE_K_128,
+            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 | Self::NVFP4 => OFLO_TILE_K_128,
             _ => OFLO_TILE_K_256,
         }
     }
@@ -188,6 +191,7 @@ impl OfloQuantFormat {
             Self::Q8_0 => 4352,
             Self::IQ4NL => 2304,
             Self::MXFP4 => 2176,
+            Self::NVFP4 => 2304,
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
         }
     }
@@ -401,6 +405,13 @@ const _: () = {
     assert!(offset_of!(CudaMailboxControlBlock, ack_seq) == 2624);
     assert!(offset_of!(CudaMailboxControlBlock, staged_vram_slots) == 2688);
     assert!(size_of::<CuStreamAttrValue>() == 64);
+    assert!(OfloQuantFormat::NVFP4 as u16 == 40);
+    assert!(OfloQuantFormat::FP8E4M3 as u16 == 43);
+    assert!(OfloQuantFormat::NVFP4.raw_block_elems() == 64);
+    assert!(OfloQuantFormat::NVFP4.raw_block_bytes() == 36);
+    assert!(OfloQuantFormat::NVFP4.tile128_bytes() == 2304);
+    assert!(OfloQuantFormat::NVFP4 as u16 == QuantFormat::NVFP4 as u16);
+    assert!(OfloQuantFormat::FP8E4M3 as u16 == QuantFormat::FP8E4M3 as u16);
 };
 
 // Zero-cost conversions with oflo-tensor domain enums (strictly identical discriminants)
@@ -457,6 +468,7 @@ impl From<QuantFormat> for OfloQuantFormat {
             QuantFormat::IQ1M => Self::IQ1M,
             QuantFormat::BF16 => Self::BF16,
             QuantFormat::MXFP4 => Self::MXFP4,
+            QuantFormat::NVFP4 => Self::NVFP4,
             QuantFormat::FP8E4M3 => Self::FP8E4M3,
         }
     }

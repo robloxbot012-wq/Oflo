@@ -192,7 +192,7 @@ public static class StrataPlanClient
             return new SlotConfig(
                 mode, clampedManual, slots, ctx, slots * ctx,
                 requestedKv, fit,
-                $"{badge}: {modelMb / 1024.0:0.1} GiB model on {gpuTotalVramMb / 1024.0:0.1} GiB VRAM ({slots} slot x {ctx / 1024}K {kv}).",
+                $"{badge}: {modelMb / 1024.0:0.0} GiB model on {gpuTotalVramMb / 1024.0:0.0} GiB VRAM ({slots} slot x {ctx / 1024}K {kv}).",
                 ResolvedKvCacheType: kv,
                 ContextMode: contextMode,
                 ManualContextTokens: contextMode == ContextWindowMode.Manual ? ctx : null,

@@ -10,6 +10,7 @@ pub mod rpc_guard;
 pub mod slot_guard;
 pub mod staging;
 pub mod supervisor;
+pub mod target_spec;
 pub mod train_coordinator;
 pub mod worker_agent;
 
@@ -138,8 +139,13 @@ pub use supervisor::{
     build_cluster_router, check_cluster_auth, check_cluster_lan_boundary, start_cluster_daemon,
     start_cluster_daemon_multi_bind, ClusterActionResponse, ClusterPeerSummary, ClusterPlanRequest,
     ClusterRebalanceRequest, ClusterRoleUpdateRequest, ClusterStatusSnapshot,
-    ClusterSupervisorState, NodeApplianceStatusDto, NodeCommandResultDto, WorkerLeaseRequest,
-    WorkerLeaseResponse, ZeroZombieChildGuard,
+    ClusterSupervisorState, NodeApplianceStatusDto, NodeCommandResultDto, NodeGpuCapabilitiesDto,
+    WorkerLeaseRequest, WorkerLeaseResponse, ZeroZombieChildGuard,
+};
+pub use target_spec::{
+    ClusterTargetOverrides, ClusterTargetSpec, EndpointSource, NodeEndpointSpec,
+    DEFAULT_NODE_MONITOR_PORT, DEFAULT_NODE_ROUTER_PORT, DEFAULT_UDP_BEACON_TIMEOUT_MS,
+    ENV_OFLO_CONFIG, ENV_OFLO_MODEL_DIR, ENV_OFLO_PEER_URLS,
 };
 pub use train_coordinator::{
     is_valid_zstd_magic, AsyncCommitTelemetry, BarrierStatusResponse, BeginRoundRequest,

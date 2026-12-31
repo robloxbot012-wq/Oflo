@@ -71,7 +71,20 @@ mod tests {
         assert_eq!(QuantFormat::IQ1M as u16, 29);
         assert_eq!(QuantFormat::BF16 as u16, 30);
         assert_eq!(QuantFormat::MXFP4 as u16, 39);
-        assert_eq!(QuantFormat::FP8E4M3 as u16, 40);
+        assert_eq!(QuantFormat::NVFP4 as u16, 40);
+        assert_eq!(QuantFormat::FP8E4M3 as u16, 43);
+        assert_eq!(QuantFormat::from_ggml_type(40), Some(QuantFormat::NVFP4));
+        assert_eq!(QuantFormat::from_ggml_type(43), Some(QuantFormat::FP8E4M3));
+        assert_eq!(QuantFormat::from_ggml_type(41), None);
+        assert_eq!(QuantFormat::from_ggml_type(42), None);
+        assert_eq!(QuantFormat::NVFP4.block_elems(), 64);
+        assert_eq!(QuantFormat::NVFP4.block_bytes(), 36);
+        assert_eq!(QuantFormat::NVFP4.tile128_k(), 128);
+        assert_eq!(QuantFormat::NVFP4.tile128_bytes(), 2304);
+        assert_eq!(QuantFormat::FP8E4M3.block_elems(), 1);
+        assert_eq!(QuantFormat::FP8E4M3.block_bytes(), 1);
+        assert!(!QuantFormat::FP8E4M3.is_quantized());
+        assert!(QuantFormat::NVFP4.is_quantized());
 
         // Verify 0.0% byte bloat for every quantized format at 32-row aligned shapes
         for &q in QuantFormat::ALL {

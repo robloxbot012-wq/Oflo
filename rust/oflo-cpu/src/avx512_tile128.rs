@@ -788,6 +788,9 @@ pub unsafe fn gemv_tile128_strip_avx512(
         QuantFormat::MXFP4 => {
             gemv_mxfp4_tile128_avx512(tile_strip, x, &mut y_out[..valid_rows], cols)
         }
+        QuantFormat::NVFP4 => {
+            gemv_nvfp4_tile128_avx512(tile_strip, x, &mut y_out[..valid_rows], cols)
+        }
         _ => unreachable!("quant {quant:?} handled by avx512_lowbit or dense path"),
     }
 }
@@ -878,6 +881,9 @@ unsafe fn gemm_tile128_dispatch_m<const M: usize>(
         }
         QuantFormat::MXFP4 => {
             gemm_mxfp4_tile128_m::<M>(tile_strip, &x_ptrs, &mut y_acc, valid_rows, cols)
+        }
+        QuantFormat::NVFP4 => {
+            gemm_nvfp4_tile128_m::<M>(tile_strip, &x_ptrs, &mut y_acc, valid_rows, cols)
         }
         _ => unreachable!("quant {quant:?} handled by avx512_lowbit or dense path"),
     }
@@ -2912,6 +2918,200 @@ unsafe fn gemm_mxfp4_tile128_m<const M: usize>(
 }
 
 // ============================================================================
+// NVFP4 — 4-Row Zero-Spill GEMV + L1D x-Packed Zero-Spill M=2..8 Batched GEMM
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+#[inline]
+unsafe fn decode_nvfp4_sub16_avx512(
+    q8_ptr: *const u8,
+    lut_f32: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let q8 = _mm_loadl_epi64(q8_ptr as *const __m128i);
+    let lo8 = _mm256_cvtepu8_epi32(q8);
+    let hi8 = _mm256_srli_epi32(lo8, 4);
+    let idx16 = _mm512_inserti64x4(_mm512_castsi256_si512(lo8), hi8, 1);
+    _mm512_permutexvar_ps(idx16, lut_f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+#[inline(never)]
+unsafe fn gemv_nvfp4_tile128_avx512(tile_strip: &[u8], x: &[f32], y_out: &mut [f32], cols: usize) {
+    use std::arch::x86_64::*;
+
+    let valid_rows = y_out.len();
+    let mut y_acc = [0.0f32; 32];
+    let k_tiles = cols / 128;
+    let tbytes = 2304usize;
+    let lut_f32 = _mm512_loadu_ps(MXFP4_KVALUES_F32.as_ptr());
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * tbytes);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+        }
+        let xp = x.as_ptr().add(kt * 128);
+        let qs_base = tile.add(256);
+
+        let mut lr = 0usize;
+        while lr + 4 <= valid_rows {
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let d0 = tile.add(lr * 8);
+            let d1 = tile.add((lr + 1) * 8);
+            let d2 = tile.add((lr + 2) * 8);
+            let d3 = tile.add((lr + 3) * 8);
+            let q0 = qs_base.add(lr * 64);
+            let q1 = qs_base.add((lr + 1) * 64);
+            let q2 = qs_base.add((lr + 2) * 64);
+            let q3 = qs_base.add((lr + 3) * 64);
+
+            for sb in 0..8usize {
+                let xv = _mm512_loadu_ps(xp.add(sb * 16));
+                let off = sb * 8;
+                let s0 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d0.add(sb)) * 0.5);
+                let s1 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d1.add(sb)) * 0.5);
+                let s2 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d2.add(sb)) * 0.5);
+                let s3 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d3.add(sb)) * 0.5);
+                a0 = _mm512_fmadd_ps(_mm512_mul_ps(s0, decode_nvfp4_sub16_avx512(q0.add(off), lut_f32)), xv, a0);
+                a1 = _mm512_fmadd_ps(_mm512_mul_ps(s1, decode_nvfp4_sub16_avx512(q1.add(off), lut_f32)), xv, a1);
+                a2 = _mm512_fmadd_ps(_mm512_mul_ps(s2, decode_nvfp4_sub16_avx512(q2.add(off), lut_f32)), xv, a2);
+                a3 = _mm512_fmadd_ps(_mm512_mul_ps(s3, decode_nvfp4_sub16_avx512(q3.add(off), lut_f32)), xv, a3);
+            }
+            let cur = _mm_loadu_ps(y_acc.as_ptr().add(lr));
+            _mm_storeu_ps(y_acc.as_mut_ptr().add(lr), _mm_add_ps(cur, hsum4_zmm_ps(a0, a1, a2, a3)));
+            lr += 4;
+        }
+        while lr < valid_rows {
+            let mut acc = _mm512_setzero_ps();
+            let drow = tile.add(lr * 8);
+            let qrow = qs_base.add(lr * 64);
+            for sb in 0..8usize {
+                let xv = _mm512_loadu_ps(xp.add(sb * 16));
+                let sv = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*drow.add(sb)) * 0.5);
+                acc = _mm512_fmadd_ps(_mm512_mul_ps(sv, decode_nvfp4_sub16_avx512(qrow.add(sb * 8), lut_f32)), xv, acc);
+            }
+            y_acc[lr] += _mm512_reduce_add_ps(acc);
+            lr += 1;
+        }
+    }
+    y_out.copy_from_slice(&y_acc[..valid_rows]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+#[inline(never)]
+unsafe fn gemm_nvfp4_tile128_m<const M: usize>(
+    tile_strip: &[u8],
+    x_ptrs: &[*const f32; M],
+    y_acc: &mut [[f32; 32]; M],
+    valid_rows: usize,
+    cols: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let valid_rows = valid_rows.min(OFLO_TILE_ROWS);
+    let k_tiles = cols / 128;
+    let tbytes = 2304usize;
+    let lut_f32 = _mm512_loadu_ps(MXFP4_KVALUES_F32.as_ptr());
+    let mut x_panel = AlignedXPanel128::<M>::uninit();
+
+    for kt in 0..k_tiles {
+        let tile = tile_strip.as_ptr().add(kt * tbytes);
+        if kt + 1 < k_tiles {
+            let next = tile.add(tbytes);
+            _mm_prefetch(next as *const i8, _MM_HINT_T0);
+            _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+        }
+        pack_x128::<M>(x_ptrs, kt * 128, &mut x_panel);
+        let qs_base = tile.add(256);
+
+        let mut lr = 0usize;
+        if M <= 4 {
+            while lr + 4 <= valid_rows {
+                let mut a0 = [_mm512_setzero_ps(); M];
+                let mut a1 = [_mm512_setzero_ps(); M];
+                let mut a2 = [_mm512_setzero_ps(); M];
+                let mut a3 = [_mm512_setzero_ps(); M];
+                let d0 = tile.add(lr * 8);
+                let d1 = tile.add((lr + 1) * 8);
+                let d2 = tile.add((lr + 2) * 8);
+                let d3 = tile.add((lr + 3) * 8);
+                let q0 = qs_base.add(lr * 64);
+                let q1 = qs_base.add((lr + 1) * 64);
+                let q2 = qs_base.add((lr + 2) * 64);
+                let q3 = qs_base.add((lr + 3) * 64);
+                for sb in 0..8usize {
+                    let off = sb * 8;
+                    let s0 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d0.add(sb)) * 0.5);
+                    let s1 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d1.add(sb)) * 0.5);
+                    let s2 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d2.add(sb)) * 0.5);
+                    let s3 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d3.add(sb)) * 0.5);
+                    fma4_panel::<M>(
+                        &mut a0, &mut a1, &mut a2, &mut a3,
+                        _mm512_mul_ps(s0, decode_nvfp4_sub16_avx512(q0.add(off), lut_f32)),
+                        _mm512_mul_ps(s1, decode_nvfp4_sub16_avx512(q1.add(off), lut_f32)),
+                        _mm512_mul_ps(s2, decode_nvfp4_sub16_avx512(q2.add(off), lut_f32)),
+                        _mm512_mul_ps(s3, decode_nvfp4_sub16_avx512(q3.add(off), lut_f32)),
+                        x_panel.k16_ptr(sb),
+                    );
+                }
+                reduce_and_accum_m::<M>(a0, y_acc, lr);
+                reduce_and_accum_m::<M>(a1, y_acc, lr + 1);
+                reduce_and_accum_m::<M>(a2, y_acc, lr + 2);
+                reduce_and_accum_m::<M>(a3, y_acc, lr + 3);
+                lr += 4;
+            }
+        } else {
+            while lr + 2 <= valid_rows {
+                let mut a0 = [_mm512_setzero_ps(); M];
+                let mut a1 = [_mm512_setzero_ps(); M];
+                let d0 = tile.add(lr * 8);
+                let d1 = tile.add((lr + 1) * 8);
+                let q0 = qs_base.add(lr * 64);
+                let q1 = qs_base.add((lr + 1) * 64);
+                for sb in 0..8usize {
+                    let off = sb * 8;
+                    let s0 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d0.add(sb)) * 0.5);
+                    let s1 = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*d1.add(sb)) * 0.5);
+                    fma2_panel::<M>(
+                        &mut a0, &mut a1,
+                        _mm512_mul_ps(s0, decode_nvfp4_sub16_avx512(q0.add(off), lut_f32)),
+                        _mm512_mul_ps(s1, decode_nvfp4_sub16_avx512(q1.add(off), lut_f32)),
+                        x_panel.k16_ptr(sb),
+                    );
+                }
+                reduce_and_accum_m::<M>(a0, y_acc, lr);
+                reduce_and_accum_m::<M>(a1, y_acc, lr + 1);
+                lr += 2;
+            }
+        }
+        while lr < valid_rows {
+            let mut acc = [_mm512_setzero_ps(); M];
+            let drow = tile.add(lr * 8);
+            let qrow = qs_base.add(lr * 64);
+            for sb in 0..8usize {
+                let sv = _mm512_set1_ps(crate::fp8_e4m3_to_f32(*drow.add(sb)) * 0.5);
+                fma1_panel::<M>(
+                    &mut acc,
+                    _mm512_mul_ps(sv, decode_nvfp4_sub16_avx512(qrow.add(sb * 8), lut_f32)),
+                    x_panel.k16_ptr(sb),
+                );
+            }
+            reduce_and_accum_m::<M>(acc, y_acc, lr);
+            lr += 1;
+        }
+    }
+}
+
+// ============================================================================
 // Q8_0 — 2x kt-Paired 4-Row GEMV + L1D x-Packed Zero-Spill M=2..8 Batched GEMM
 // ============================================================================
 
@@ -4089,6 +4289,16 @@ mod tests {
                             *byte = next_u8();
                         }
                     }
+                    QuantFormat::NVFP4 => {
+                        for s in &mut blk[0..4] {
+                            let exp = (1 + (next_u8() % 7)) << 3;
+                            let mant = next_u8() & 0x07;
+                            *s = exp | mant;
+                        }
+                        for byte in &mut blk[4..36] {
+                            *byte = next_u8();
+                        }
+                    }
                     QuantFormat::Q4K => {
                         let d = f32_to_f16(0.0005 + 0.0001 * (r % 5) as f32);
                         let dmin = f32_to_f16(0.0003 + 0.00005 * (b % 5) as f32);
@@ -4196,6 +4406,7 @@ mod tests {
             QuantFormat::IQ4NL,
             QuantFormat::Q8_0,
             QuantFormat::MXFP4,
+            QuantFormat::NVFP4,
         ];
         let dense_quants = [
             QuantFormat::F32,

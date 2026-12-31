@@ -61,9 +61,16 @@ impl Default for HardwareBudgetSpec {
 }
 
 impl HardwareBudgetSpec {
-    /// Probes the live local host hardware via `oflo-cuda` (`nvcuda.dll` Driver API, zero
-    /// `cudart`) and `oflo-cpu` CPUID detection (Zen 5 AVX-512 / AVX2).
+    /// Probes the live local host hardware via `oflo_cuda::OfloGpuCapabilities::probe()`
+    /// (honoring `OFLO_FORCE_TRACK`, Driver API, live DXGI WDDM headroom, and graceful CPU
+    /// AVX-512/AVX2 fallback) and `oflo-cpu` CPUID detection.
     pub fn detect_local() -> Self {
+        Self::from_gpu_caps(&oflo_cuda::OfloGpuCapabilities::probe())
+    }
+
+    /// Builds a [`HardwareBudgetSpec`] from an explicit [`oflo_cuda::OfloGpuCapabilities`]
+    /// snapshot (allowing `--force-track` and deterministic CPU fallback testing).
+    pub fn from_gpu_caps(caps: &oflo_cuda::OfloGpuCapabilities) -> Self {
         let cpu = oflo_cpu::detect_cpu_features();
         let mut spec = Self {
             has_avx512: cpu.has_avx512_tile128(),
@@ -73,19 +80,31 @@ impl HardwareBudgetSpec {
             ..Self::default()
         };
 
-        if let Ok(ctx) = oflo_cuda::CudaContext::new(0) {
-            let props = ctx.props();
+        if caps.track.is_gpu() && caps.total_vram_bytes > 0 {
             spec.has_cuda = true;
             spec.device_name = format!(
-                "{} (sm_{}{}, {} SMs)",
-                props.name, props.cc_major, props.cc_minor, props.sm_count
+                "{} (sm_{}{}, {} SMs, track={})",
+                caps.device_name,
+                caps.compute_major,
+                caps.compute_minor,
+                caps.sm_count,
+                caps.track.as_str()
             );
-            spec.total_vram_bytes = props.total_vram_bytes;
-            // Windows WDDM safety headroom: 6% + 384 MiB (min 1,403 MiB on 16 GB RTX 5080).
+            spec.total_vram_bytes = caps.total_vram_bytes;
+            // Windows WDDM safety headroom: 6% + 384 MiB (min 1,403 MiB on 16 GB RTX 5080),
+            // clamped against live DXGI headroom when reported.
             let six_pct = spec.total_vram_bytes * 6 / 100;
-            spec.wddm_headroom_bytes = (six_pct + 384 * 1024 * 1024).max(1403 * 1024 * 1024);
+            let base_floor = (six_pct + 384 * 1024 * 1024).max(1403 * 1024 * 1024);
+            let dxgi_reserved = caps
+                .dxgi_headroom
+                .map(|d| d.current_usage_bytes.saturating_add(384 * 1024 * 1024))
+                .unwrap_or(0);
+            spec.wddm_headroom_bytes = base_floor
+                .max(dxgi_reserved)
+                .min(spec.total_vram_bytes.saturating_sub(256 * 1024 * 1024));
         } else {
-            spec.device_name = format!("CPU ({:?})", cpu.tier);
+            spec.has_cuda = false;
+            spec.device_name = format!("CPU ({}, {:?})", caps.track.as_str(), cpu.tier);
         }
         spec
     }

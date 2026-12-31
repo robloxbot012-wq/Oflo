@@ -10,3 +10,6 @@ path = "src/lib.rs"
 
 [dependencies]
 oflo-tensor = { path = "../oflo-tensor" }
+
+[dev-dependencies]
+oflo-gguf = { path = "../oflo-gguf" }

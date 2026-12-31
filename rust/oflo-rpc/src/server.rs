@@ -8,8 +8,9 @@
 //! buffers so steady-state `ForwardStage` hops perform zero heap allocations.
 
 use crate::protocol::{
-    configure_ofrp_socket, flags, CheckpointSsmPayload, ErrorPayload, KvRollbackPayload,
-    LoadPlanRequest, LoadPlanResponse, OpKind, PingPayload, ProtocolError, RpcErrorCode,
+    configure_ofrp_socket, flags, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload,
+    KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest,
+    NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload, ProtocolError, RpcErrorCode,
     RpcStageFrameHeader, OFRP_HEADER_BYTES, OFRP_MAX_PAYLOAD_BYTES, OFRP_PROTOCOL_VER,
     OFRP_SOCKET_BUF_BYTES,
 };
@@ -1419,6 +1420,58 @@ async fn handle_connection(
                         .await?;
                     }
                 }
+            }
+            OpKind::NegotiateCaps => {
+                let req = serde_json::from_slice::<NegotiateCapsRequest>(req_payload).unwrap_or(
+                    NegotiateCapsRequest {
+                        client_protocol_ver: header.protocol_ver,
+                        requested_decode_codec: OfrpWireCodec::F32Exact,
+                        requested_prefill_codec: OfrpWireCodec::Bf16Exact,
+                        pipeline_depth: 2,
+                    },
+                );
+                let resp = NegotiateCapsResponse {
+                    server_protocol_ver: OFRP_PROTOCOL_VER,
+                    server_epoch: active_epoch,
+                    device: executor.device_name(),
+                    free_vram_mb: executor.free_vram_mb(),
+                    negotiated_decode_codec: req.requested_decode_codec,
+                    negotiated_prefill_codec: req.requested_prefill_codec,
+                    supports_scaled_fp8: true,
+                    max_pipeline_depth: req.pipeline_depth.clamp(1, 16),
+                };
+                legacy_scratch.clear();
+                let _ = serde_json::to_writer(&mut *legacy_scratch, &resp);
+                tx_buf.write_payload(legacy_scratch)?;
+                let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                rh.flags = flags::IS_RESPONSE;
+                rh.payload_bytes = tx_buf.payload_len() as u32;
+                write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
+            }
+            OpKind::Heartbeat => {
+                let req = serde_json::from_slice::<HeartbeatPayload>(req_payload).unwrap_or(
+                    HeartbeatPayload {
+                        seq_num: 0,
+                        client_ts_us: 0,
+                        server_ts_us: 0,
+                        server_epoch: active_epoch,
+                        free_vram_mb: 0,
+                    },
+                );
+                let resp = HeartbeatPayload {
+                    seq_num: req.seq_num,
+                    client_ts_us: req.client_ts_us,
+                    server_ts_us: unix_now_us(),
+                    server_epoch: active_epoch,
+                    free_vram_mb: executor.free_vram_mb(),
+                };
+                legacy_scratch.clear();
+                let _ = serde_json::to_writer(&mut *legacy_scratch, &resp);
+                tx_buf.write_payload(legacy_scratch)?;
+                let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                rh.flags = flags::IS_RESPONSE;
+                rh.payload_bytes = tx_buf.payload_len() as u32;
+                write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
             }
             OpKind::ResponseOk | OpKind::ResponseErr => {
                 write_error_frame(

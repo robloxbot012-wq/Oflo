@@ -1627,6 +1627,38 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
             }),
         );
     }
+    if let Some(ref embedded) = state.embedded_engine {
+        let info = read_active_model_info(&state);
+        let meta = state.effective_model_meta();
+        return json_response(
+            if lock.locked { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK },
+            json!({
+                "ok": !lock.locked,
+                "engine": "oflo-engine-in-process-v8",
+                "router": "rust",
+                "role": role,
+                "routingMode": routing_mode.as_str(),
+                "model": meta.tag,
+                "arch": embedded.engine().plan.hyper.raw_arch_name,
+                "upstream": "in-process-v8",
+                "digest": meta.digest,
+                "version": info.version,
+                "freeSlots": free_slots,
+                "totalSlots": total_slots,
+                "slotCtxCap": state.slot_ctx_cap,
+                "locked": lock.locked,
+                "lockReason": lock.reason,
+                "trainingPid": lock.training_pid,
+                "trainingPidAlive": lock.training_pid_alive,
+                "cacheHits": cache_hits,
+                "cacheMisses": cache_misses,
+                "cacheEntries": cache_entries,
+                "cacheBytes": cache_bytes,
+                "clusterActive": false,
+                "cluster": cluster_json
+            }),
+        );
+    }
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
             let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
