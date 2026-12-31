@@ -9,7 +9,6 @@ members = [
     "oflo-gguf",
     "oflo-kv",
     "oflo-mcp",
-    "oflo-node",
     "oflo-rpc",
     "oflo-tensor",
     "oflo-tier",

@@ -153,7 +153,7 @@ try {
     Get-CimInstance Win32_Process -Filter "Name='oflo-mcp.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match '\b(cluster-daemon|worker)\b' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    foreach ($pn in @('jstack-router', 'oflo-node', 'oflo-verifyd', 'oflo-engine', 'oflo-rpc')) {
+    foreach ($pn in @('jstack-router', 'oflo-verifyd', 'oflo-engine', 'oflo-rpc')) {
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Milliseconds 300
@@ -164,7 +164,6 @@ $cliBins = @(
     'jstack-fast.exe',
     'jstack-router.exe',
     'oflo-verifyd.exe',
-    'oflo-node.exe',
     'oflo-engine.exe',
     'oflo-rpc.exe',
     'oflo-bench.exe'

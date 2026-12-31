@@ -23,7 +23,17 @@ if (-not $SourceRoot) { $SourceRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $SourceRoot 'lib\ServerMode.Core.psm1') -Force -DisableNameChecking
 
 $taskFolder = '\LocalAideServerMode\'
-$taskNames = @('Apply-Safe', 'Apply-DedicatedAI', 'Restore-Live', 'Restore-Full', 'Reconcile')
+$taskNames = @(
+    'Apply-Low',
+    'Apply-Medium',
+    'Apply-Aggressive',
+    'Apply-ClusterAppliance',
+    'Apply-Safe',
+    'Apply-DedicatedAI',
+    'Restore-Live',
+    'Restore-Full',
+    'Reconcile'
+)
 
 if (-not (Test-ServerModeAdmin) -and -not $DryRun) {
     return [ordered]@{ status = 'Failed'; summary = 'Administrator privileges required to install tray helper.'; errors = @('Not Administrator') }
@@ -108,12 +118,16 @@ foreach ($d in @($InstallRoot, $binDir, (Join-Path $binDir 'lib'), (Join-Path $b
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 
-# Deploy verified toolkit scripts into Admin-ACL'd bin/
+# Deploy verified toolkit scripts into Admin-ACL'd bin/ (non-recursive in lib/ and scripts/ to prevent nested duplicates)
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'server-mode.ps1') -Destination (Join-Path $binDir 'server-mode.ps1') -Force
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'restore-server-mode.ps1') -Destination (Join-Path $binDir 'restore-server-mode.ps1') -Force
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'setup-server-mode.ps1') -Destination (Join-Path $binDir 'setup-server-mode.ps1') -Force
-Copy-Item -Path (Join-Path $SourceRoot 'lib\*') -Destination (Join-Path $binDir 'lib') -Recurse -Force
-Copy-Item -Path (Join-Path $SourceRoot 'scripts\*') -Destination (Join-Path $binDir 'scripts') -Recurse -Force
+Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'lib') -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $binDir 'lib') $_.Name) -Force
+}
+Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'scripts') -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $binDir 'scripts') $_.Name) -Force
+}
 
 # Copy local config if supplied or present in SourceRoot
 $srcConfig = if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath)) {
@@ -139,7 +153,7 @@ $taskSpecs = @(
     @{ Name = 'Apply-Low';              Args = "$baseArgs -Action Apply -Level Low";        Logon = $false },
     @{ Name = 'Apply-Medium';           Args = "$baseArgs -Action Apply -Level Medium";     Logon = $false },
     @{ Name = 'Apply-Aggressive';       Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
-    @{ Name = 'Apply-ClusterAppliance'; Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
+    @{ Name = 'Apply-ClusterAppliance'; Args = "$baseArgs -Action Apply -Level Aggressive -ClusterAppliance"; Logon = $false },
     @{ Name = 'Apply-Safe';             Args = "$baseArgs -Action Apply -Level Medium";     Logon = $false },
     @{ Name = 'Apply-DedicatedAI';      Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
     @{ Name = 'Restore-Live';           Args = "$baseArgs -Action Restore -Scope All";      Logon = $false },

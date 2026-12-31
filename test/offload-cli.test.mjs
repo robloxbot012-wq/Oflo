@@ -331,7 +331,7 @@ test("npm pack --dry-run succeeds and includes bin/offload.mjs", () => {
   const packedPaths = pkg.files.map((f) => f.path);
   assert.ok(packedPaths.includes("bin/offload.mjs"), `bin/offload.mjs missing from pack: ${packedPaths.join(", ")}`);
   assert.ok(packedPaths.includes("harnesses.json"), "harnesses.json missing from pack");
-  assert.ok(packedPaths.includes("scripts/build-oflo-node.ps1"), "scripts/build-oflo-node.ps1 missing from pack");
+  assert.ok(packedPaths.includes("scripts/build-oflo.ps1"), "scripts/build-oflo.ps1 missing from pack");
   assert.ok(packedPaths.includes("package.json"), "package.json missing from pack");
 });
 
@@ -470,40 +470,27 @@ test("--node and --role node --dry-run produce dedicated OfloNode appliance plan
   });
 });
 
-test("scripts/build-oflo-node.ps1 and --help advertise OfloNode appliance build & installer", async () => {
-  const { buildNodeWindowsRegistrationSpec, NODE_APP_DISPLAY_NAME, NODE_APP_USER_MODEL_ID } =
-    await import("../bin/offload.mjs");
-
+test("scripts/build-oflo.ps1 and --help advertise unified Oflo build & installer", async () => {
   const help = runCli(["--help"]);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /--node/);
-  assert.match(help.stdout, /build-oflo-node\.ps1/);
+  assert.match(help.stdout, /install/i);
 
-  const buildNodePs = readFileSync(join(REPO_ROOT, "scripts", "build-oflo-node.ps1"), "utf8");
-  assert.match(buildNodePs, /\[switch\]\$StageOnly/);
-  assert.match(buildNodePs, /\[switch\]\$SkipRustBuild/);
-  assert.match(buildNodePs, /--self-test/);
-  assert.match(buildNodePs, /dist-node/);
-  assert.match(buildNodePs, /OfloNode\.exe/);
-  assert.match(buildNodePs, /oflo-node\.exe/);
-  assert.match(buildNodePs, /server-mode/);
-
-  withTempDir((tmp) => {
-    const exePath = join(tmp, "OfloNode.exe");
-    const spec = buildNodeWindowsRegistrationSpec(exePath);
-    assert.equal(spec.displayName, NODE_APP_DISPLAY_NAME);
-    assert.equal(spec.appUserModelId, NODE_APP_USER_MODEL_ID);
-    assert.match(spec.startMenuShortcut, /OfloNode\.lnk$/i);
-    assert.equal(spec.startupRunKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\OfloNode");
-    assert.equal(spec.uninstallKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OfloNode");
-  });
+  const buildOfloPs = readFileSync(join(REPO_ROOT, "scripts", "build-oflo.ps1"), "utf8");
+  assert.match(buildOfloPs, /\[switch\]\$StageOnly/);
+  assert.match(buildOfloPs, /\[switch\]\$SkipRustBuild/);
+  assert.match(buildOfloPs, /--self-test/);
+  assert.match(buildOfloPs, /Oflo\.exe/);
+  assert.match(buildOfloPs, /oflo-engine\.exe/);
+  assert.match(buildOfloPs, /oflo-rpc\.exe/);
 });
 
-test("update --overwrite targets taskbar-pinned Oflo/OfloNode installs and bundles all cluster Rust binaries", async () => {
+test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cluster Rust binaries", async () => {
   const { RUST_BIN_NAMES, resolveInstallDirFromShortcutTarget } = await import("../bin/offload.mjs");
 
   assert.ok(RUST_BIN_NAMES.includes("oflo-verifyd.exe"), "RUST_BIN_NAMES must include oflo-verifyd.exe");
-  assert.ok(RUST_BIN_NAMES.includes("oflo-node.exe"), "RUST_BIN_NAMES must include oflo-node.exe");
+  assert.ok(RUST_BIN_NAMES.includes("oflo-engine.exe"), "RUST_BIN_NAMES must include oflo-engine.exe");
+  assert.ok(RUST_BIN_NAMES.includes("oflo-rpc.exe"), "RUST_BIN_NAMES must include oflo-rpc.exe");
+  assert.ok(!RUST_BIN_NAMES.includes("oflo-node.exe"), "RUST_BIN_NAMES must not include retired oflo-node.exe");
 
   const stdDist = resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\CustomOflo\\dist\\Oflo.exe", "oflo");
   assert.equal(stdDist?.installDir, resolve("C:\\Users\\alice\\CustomOflo"));
@@ -539,7 +526,8 @@ test("update --overwrite targets taskbar-pinned Oflo/OfloNode installs and bundl
     assert.equal(plan.detectedFrom, "env-override");
     assert.equal(plan.flags.overwrite, true);
     assert.ok(plan.steps[0].targets.binaries.includes("oflo-verifyd.exe"));
-    assert.ok(plan.steps[0].targets.binaries.includes("oflo-node.exe"));
+    assert.ok(plan.steps[0].targets.binaries.includes("oflo-engine.exe"));
+    assert.ok(plan.steps[0].targets.binaries.includes("oflo-rpc.exe"));
 
     // Explicit --dir overrides taskbar pin detection
     const explicit = runCli(["update", "--overwrite", "--dir", explicitDir, "--dry-run"], {
@@ -569,7 +557,6 @@ test("update --overwrite targets taskbar-pinned Oflo/OfloNode installs and bundl
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
   assert.equal(pkg.version, PKG_VERSION);
   assert.match(pkg.scripts.update, /offload\.mjs update --overwrite/);
-  assert.match(pkg.scripts["update:node"], /offload\.mjs update --node --overwrite/);
   assert.match(pkg.scripts["update:source"], /offload\.mjs update --from-source --overwrite/);
 });
 
@@ -690,21 +677,18 @@ test("offload train <up|join|status|stop|doctor|export> forwards verbatim args t
   });
 });
 
-test("build-oflo.ps1 and build-oflo-node.ps1 pass PowerShell 5.1 AST parse and stage training-cluster/", () => {
+test("build-oflo.ps1 passes PowerShell 5.1 AST parse and stages training-cluster/", () => {
   const buildOflo = readFileSync(join(REPO_ROOT, "scripts", "build-oflo.ps1"), "utf8");
-  const buildNode = readFileSync(join(REPO_ROOT, "scripts", "build-oflo-node.ps1"), "utf8");
-  for (const [name, txt] of [["build-oflo.ps1", buildOflo], ["build-oflo-node.ps1", buildNode]]) {
-    assert.match(txt, /Copy-CleanTrainingClusterBundle/, `${name} must define Copy-CleanTrainingClusterBundle`);
-    assert.match(txt, /training-cluster/, `${name} must stage training-cluster/`);
-    assert.doesNotMatch(txt, /&&|\|\|/, `${name} must remain strict PowerShell 5.1 (no && or ||)`);
-  }
+  assert.match(buildOflo, /Copy-CleanTrainingClusterBundle/, "build-oflo.ps1 must define Copy-CleanTrainingClusterBundle");
+  assert.match(buildOflo, /training-cluster/, "build-oflo.ps1 must stage training-cluster/");
+  assert.doesNotMatch(buildOflo, /&&|\|\|/, "build-oflo.ps1 must remain strict PowerShell 5.1 (no && or ||)");
 
   const psAst = spawnSync(
     "powershell.exe",
     [
       "-NoProfile",
       "-Command",
-      "$errs = @(); foreach ($f in @('scripts\\build-oflo.ps1','scripts\\build-oflo-node.ps1')) { $tokens=$null; $parseErr=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:REPO_ROOT $f), [ref]$tokens, [ref]$parseErr); if ($parseErr -and $parseErr.Count -gt 0) { $errs += \"$f : $($parseErr[0].Message)\" } }; if ($errs.Count -gt 0) { Write-Error ($errs -join '; '); exit 1 }",
+      "$errs = @(); foreach ($f in @('scripts\\build-oflo.ps1','scripts\\package-github-release.ps1')) { $tokens=$null; $parseErr=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:REPO_ROOT $f), [ref]$tokens, [ref]$parseErr); if ($parseErr -and $parseErr.Count -gt 0) { $errs += \"$f : $($parseErr[0].Message)\" } }; if ($errs.Count -gt 0) { Write-Error ($errs -join '; '); exit 1 }",
     ],
     { encoding: "utf8", env: { ...process.env, REPO_ROOT } }
   );

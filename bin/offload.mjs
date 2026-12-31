@@ -54,7 +54,6 @@ const RUST_BIN_NAMES = Object.freeze([
   "jstack-router.exe",
   "jstack-fast.exe",
   "oflo-verifyd.exe",
-  "oflo-node.exe",
   "oflo-engine.exe",
   "oflo-rpc.exe",
   "oflo-bench.exe",

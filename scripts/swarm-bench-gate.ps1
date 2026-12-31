@@ -56,7 +56,6 @@ $ofloRpcExe = Join-Path $binDir 'oflo-rpc.exe'
 $ofloBenchExe = Join-Path $binDir 'oflo-bench.exe'
 $ofloVerifydExe = Join-Path $binDir 'oflo-verifyd.exe'
 $jstackRouterExe = Join-Path $binDir 'jstack-router.exe'
-$ofloNodeExe = Join-Path $binDir 'oflo-node.exe'
 
 $gateFailures = New-Object 'System.Collections.Generic.List[string]'
 $metrics = [ordered]@{
@@ -275,8 +274,7 @@ function Test-PurityGate {
     $okBench   = Test-SingleBinaryPurity -ExePath $ofloBenchExe   -DumpbinExe $dumpbin -SmokeMode 'help'
     $okVerifyd = Test-SingleBinaryPurity -ExePath $ofloVerifydExe -DumpbinExe $dumpbin -SmokeMode 'help'
     $okRouter  = Test-SingleBinaryPurity -ExePath $jstackRouterExe -DumpbinExe $dumpbin -SmokeMode 'daemon'
-    $okNode    = Test-SingleBinaryPurity -ExePath $ofloNodeExe    -DumpbinExe $dumpbin -SmokeMode 'help'
-    return ($okEngine -and $okRpc -and $okBench -and $okVerifyd -and $okRouter -and $okNode)
+    return ($okEngine -and $okRpc -and $okBench -and $okVerifyd -and $okRouter)
 }
 
 function Test-RepackGate {

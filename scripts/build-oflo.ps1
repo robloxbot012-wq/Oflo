@@ -17,13 +17,14 @@ $AssetIcon             = Join-Path $MonitorDir 'Assets\app.ico'
 $RustEngineDll         = Join-Path $MonitorDir 'rust-engine\target\release\jstack_graph_engine.dll'
 $RustBinDir            = Join-Path $RepoRoot 'rust\bin'
 $McpExe                = Join-Path $RustBinDir 'oflo-mcp.exe'
-$NodeExe               = Join-Path $RustBinDir 'oflo-node.exe'
 $RequiredRustBins      = @(
     'oflo-mcp.exe',
     'jstack-fast.exe',
     'jstack-router.exe',
     'oflo-verifyd.exe',
-    'oflo-node.exe'
+    'oflo-engine.exe',
+    'oflo-rpc.exe',
+    'oflo-bench.exe'
 )
 $DistDir               = Join-Path $RepoRoot 'dist'
 $DistExe               = Join-Path $DistDir 'Oflo.exe'
@@ -119,7 +120,7 @@ if ($stagedTrainingCluster) {
     Write-Host "      Staged clean training-cluster\ bundle into $StageTrainingCluster." -ForegroundColor Green
 }
 
-Write-Host '[3/4] Running isolated standalone --self-test (Oflo.exe, rust/bin/oflo-mcp.exe, and rust/bin/oflo-node.exe)...' -ForegroundColor Cyan
+Write-Host '[3/4] Running isolated standalone --self-test (Oflo.exe and rust/bin/oflo-mcp.exe)...' -ForegroundColor Cyan
 foreach ($binName in $RequiredRustBins) {
     $binPath = Join-Path $RustBinDir $binName
     if (-not (Test-Path -LiteralPath $binPath)) {
@@ -144,11 +145,6 @@ try {
     if ($mcpProc.ExitCode -ne 0) {
         throw "rust/bin/oflo-mcp.exe --self-test failed (exit $($mcpProc.ExitCode))"
     }
-
-    $nodeProc = Start-Process -FilePath $NodeExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -Wait -PassThru -NoNewWindow
-    if ($nodeProc.ExitCode -ne 0) {
-        throw "rust/bin/oflo-node.exe --self-test failed (exit $($nodeProc.ExitCode))"
-    }
 } finally {
     Remove-Item -LiteralPath $isolatedDir -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -156,7 +152,7 @@ try {
 if ($StageOnly) {
     $sizeMb = [Math]::Round((Get-Item -LiteralPath $StageExe).Length / 1MB, 2)
     $tcNote = if ($stagedTrainingCluster) { ', training-cluster\ staged' } else { '' }
-    Write-Host "StageOnly complete: verified standalone $StageExe ($sizeMb MB)$tcNote, all 5 rust\bin binaries (oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node), and Oflo.exe / oflo-mcp.exe / oflo-node.exe --self-test exit 0. Running tray process and dist/ untouched." -ForegroundColor Green
+    Write-Host "StageOnly complete: verified standalone $StageExe ($sizeMb MB)$tcNote, all 7 rust\bin binaries (oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-engine, oflo-rpc, oflo-bench), and Oflo.exe / oflo-mcp.exe --self-test exit 0. Running tray process and dist/ untouched." -ForegroundColor Green
     exit 0
 }
 

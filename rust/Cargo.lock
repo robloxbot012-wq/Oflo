@@ -995,20 +995,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oflo-node"
-version = "2.1.0"
-dependencies = [
- "axum",
- "chrono",
- "oflo-core",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "oflo-rpc"
 version = "0.1.0"
 dependencies = [

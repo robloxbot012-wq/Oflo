@@ -36,6 +36,50 @@ $baselineDirty = $false
 $changes = 0
 $warnings = @()
 $errors = @()
+$portSquatters = @()
+$verified = $true
+
+function Get-ServerModePortSquatters {
+    param([int[]]$CheckPorts)
+    $found = New-Object System.Collections.ArrayList
+    $ofloProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+    $procNames = @{}
+    try {
+        foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+            if ($null -ne $p) { $procNames[[int]$p.Id] = [string]$p.ProcessName }
+        }
+    } catch {}
+
+    $tcpCheck = @($CheckPorts | Where-Object { $_ -ne 11437 })
+    $udpCheck = @($CheckPorts | Where-Object { $_ -eq 11437 })
+    try {
+        $seenTcp = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($c in @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $tcpCheck -contains [int]$_.LocalPort })) {
+            $ownerPid = [int]$c.OwningProcess
+            if ($ownerPid -le 4) { continue }
+            $pName = if ($procNames.ContainsKey($ownerPid)) { $procNames[$ownerPid] } else { "PID-$ownerPid" }
+            if ($pName -match $ofloProcRx) { continue }
+            if ($seenTcp.Add("$($c.LocalPort):$ownerPid")) {
+                [void]$found.Add([ordered]@{ protocol = 'TCP'; port = [int]$c.LocalPort; pid = $ownerPid; process = $pName; address = [string]$c.LocalAddress })
+            }
+        }
+    } catch {}
+    if ($udpCheck.Count -gt 0) {
+        try {
+            $seenUdp = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($u in @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $udpCheck -contains [int]$_.LocalPort })) {
+                $ownerPid = [int]$u.OwningProcess
+                if ($ownerPid -le 4) { continue }
+                $pName = if ($procNames.ContainsKey($ownerPid)) { $procNames[$ownerPid] } else { "PID-$ownerPid" }
+                if ($pName -match $ofloProcRx) { continue }
+                if ($seenUdp.Add("$($u.LocalPort):$ownerPid")) {
+                    [void]$found.Add([ordered]@{ protocol = 'UDP'; port = [int]$u.LocalPort; pid = $ownerPid; process = $pName; address = [string]$u.LocalAddress })
+                }
+            }
+        } catch {}
+    }
+    return @($found.ToArray())
+}
 
 if ($Remove) {
     $tracked = @($baseline['firewallRulesAdded'])
@@ -109,8 +153,26 @@ if ($Remove) {
                 if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
                 $changes++
             } else {
-                Set-NetFirewallRule -DisplayName $ruleName -Profile Any -Action Allow -ErrorAction Stop | Out-Null
-                $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+                try {
+                    Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                    $existing | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction Stop | Out-Null
+                } catch {
+                    # Self-heal corrupt or mismatched existing rule by removing and recreating cleanly
+                    Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+                    New-NetFirewallRule `
+                        -DisplayName $ruleName `
+                        -Direction Inbound `
+                        -Protocol $proto `
+                        -LocalPort $port `
+                        -RemoteAddress $clusterPrivateSubnets `
+                        -Action Allow `
+                        -Profile Any `
+                        -Description "Offload Cluster private-subnet LAN/direct-Ethernet access for $proto/$port" `
+                        -ErrorAction Stop | Out-Null
+                    if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
+                    $changes++
+                    $warnings += "Self-healed firewall rule $ruleName via recreate."
+                }
             }
         } catch {
             $errors += "Could not configure rule ${ruleName}: $_"
@@ -139,8 +201,25 @@ if ($Remove) {
                 if ($addedList -notcontains $trainRangeRule) { [void]$addedList.Add($trainRangeRule); $baselineDirty = $true }
                 $changes++
             } else {
-                Set-NetFirewallRule -DisplayName $trainRangeRule -Profile Any -Action Allow -ErrorAction Stop | Out-Null
-                $existingTrainRange | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+                try {
+                    Set-NetFirewallRule -DisplayName $trainRangeRule -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                    $existingTrainRange | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction Stop | Out-Null
+                } catch {
+                    Remove-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue
+                    New-NetFirewallRule `
+                        -DisplayName $trainRangeRule `
+                        -Direction Inbound `
+                        -Protocol TCP `
+                        -LocalPort '29500-29520' `
+                        -RemoteAddress $clusterPrivateSubnets `
+                        -Action Allow `
+                        -Profile Any `
+                        -Description "Offload Cluster distributed training TCP ports 29500-29520" `
+                        -ErrorAction Stop | Out-Null
+                    if ($addedList -notcontains $trainRangeRule) { [void]$addedList.Add($trainRangeRule); $baselineDirty = $true }
+                    $changes++
+                    $warnings += "Self-healed firewall rule $trainRangeRule via recreate."
+                }
             }
         } catch {
             $errors += "Could not configure rule ${trainRangeRule}: $_"
@@ -186,7 +265,7 @@ if ($Remove) {
                 if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
                 $changes++
             } else {
-                Set-NetFirewallRule -DisplayName $ruleName -Program $progPath -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Program $progPath -Profile Any -Action Allow -ErrorAction Stop | Out-Null
                 $existingProg | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
             }
         } catch {
@@ -194,6 +273,29 @@ if ($Remove) {
         }
     }
     $baseline['firewallRulesAdded'] = @($addedList.ToArray())
+
+    # Detect non-Oflo port squatters on required cluster ports
+    $portSquatters = @(Get-ServerModePortSquatters -CheckPorts @($effectivePorts.ToArray()))
+    foreach ($sq in $portSquatters) {
+        $warnings += "Port squatter detected on $($sq['protocol'])/$($sq['port']): $($sq['process']) (PID $($sq['pid']), $($sq['address']))"
+    }
+
+    # Post-apply rule state verification (non-DryRun)
+    if (-not $simOnly) {
+        foreach ($port in $effectivePorts) {
+            $ruleName = "$RulePrefix-$port"
+            $chk = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $chk -or $chk.Enabled -ne 'True' -or $chk.Action -ne 'Allow' -or $chk.Profile -ne 'Any') {
+                $verified = $false
+                $errors += "Post-apply verification failed for firewall rule $ruleName."
+            }
+        }
+        $chkTrain = Get-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $chkTrain -or $chkTrain.Enabled -ne 'True' -or $chkTrain.Action -ne 'Allow' -or $chkTrain.Profile -ne 'Any') {
+            $verified = $false
+            $errors += "Post-apply verification failed for firewall rule $trainRangeRule."
+        }
+    }
 }
 
 if ($baselineDirty -and -not $simOnly) {
@@ -202,8 +304,10 @@ if ($baselineDirty -and -not $simOnly) {
 
 $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
 return [ordered]@{
-    status   = $status
-    changes  = $changes
-    warnings = $warnings
-    errors   = $errors
+    status        = $status
+    changes       = $changes
+    verified      = $verified
+    portSquatters = $portSquatters
+    warnings      = $warnings
+    errors        = $errors
 }

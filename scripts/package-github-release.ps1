@@ -115,16 +115,8 @@ function Write-Manifest {
 
 # Verify built executables exist
 $ofloExe = if (-not [string]::IsNullOrWhiteSpace($OfloExePath)) { $OfloExePath } else { Join-Path $RepoRoot "dist\Oflo.exe" }
-$ofloNodeExe = if (-not [string]::IsNullOrWhiteSpace($OfloNodeExePath)) { $OfloNodeExePath } else { Join-Path $RepoRoot "dist-node\OfloNode.exe" }
-$ofloNodeDaemonExe = if (-not [string]::IsNullOrWhiteSpace($OfloNodeDaemonExePath)) { $OfloNodeDaemonExePath } else { Join-Path $RepoRoot "dist-node\oflo-node.exe" }
 if (-not (Test-Path -LiteralPath $ofloExe)) {
     throw "Oflo.exe not found at $ofloExe. Run scripts\build-oflo.ps1 first."
-}
-if (-not (Test-Path -LiteralPath $ofloNodeExe)) {
-    throw "OfloNode.exe not found at $ofloNodeExe. Run scripts\build-oflo-node.ps1 first."
-}
-if (-not (Test-Path -LiteralPath $ofloNodeDaemonExe)) {
-    throw "oflo-node.exe not found at $ofloNodeDaemonExe. Run scripts\build-oflo-node.ps1 first."
 }
 
 $graphDll = @(
@@ -135,11 +127,10 @@ $graphDll = @(
 
 if (Test-Path -LiteralPath $OutputDir) { Remove-Item -LiteralPath $OutputDir -Recurse -Force }
 $stageOflo = Join-Path $OutputDir "_stage_oflo"
-$stageNode = Join-Path $OutputDir "_stage_node"
-New-Item -ItemType Directory -Path $stageOflo, $stageNode -Force | Out-Null
+New-Item -ItemType Directory -Path $stageOflo -Force | Out-Null
 
 # =========================================================================
-# 1. Stage offload-win-x64.zip (Full Oflo Desktop + ALL Dependencies)
+# 1. Stage offload-win-x64.zip (Full Unified Oflo Desktop + ALL Dependencies)
 # =========================================================================
 Write-Host "[package] Staging offload-win-x64 (v$Version)..." -ForegroundColor Cyan
 
@@ -148,8 +139,8 @@ Write-Host "[package] Staging offload-win-x64 (v$Version)..." -ForegroundColor C
 $appIcon = @((Join-Path $RepoRoot "dist\app.ico"), (Join-Path $RepoRoot "local-aide\monitor\Assets\app.ico")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageOflo "app.ico")) }
 
-# ALL 8 Rust binaries (including v8 Blackwell engine + RPC + bench) + native graph engine DLL
-foreach ($rb in @("oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe", "oflo-verifyd.exe", "oflo-node.exe", "oflo-engine.exe", "oflo-rpc.exe", "oflo-bench.exe")) {
+# ALL 7 Rust binaries (including v8 Blackwell engine + RPC + bench) + native graph engine DLL
+foreach ($rb in @("oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe", "oflo-verifyd.exe", "oflo-engine.exe", "oflo-rpc.exe", "oflo-bench.exe")) {
     $srcRb = Join-Path $RepoRoot "rust\bin\$rb"
     if (-not (Test-Path -LiteralPath $srcRb)) {
         throw "Required Rust binary missing: $srcRb"
@@ -197,74 +188,25 @@ foreach ($gf in @("pyproject.toml", "LICENSE", "LICENSE-MIT", "NOTICE", "README.
 foreach ($rf in @("package.json", "harnesses.json", "LICENSE", "README.md", "DEPENDENCIES.md", "Install-Oflo-Dependencies.bat")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot $rf) (Join-Path $stageOflo $rf))
 }
-foreach ($sf in @("install-dependencies.ps1", "ensure-oflo-firewall.ps1", "register-startup.ps1", "reset-server-backend.ps1", "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1", "package-github-release.ps1")) {
+foreach ($sf in @("install-dependencies.ps1", "ensure-oflo-firewall.ps1", "register-startup.ps1", "reset-server-backend.ps1", "build-oflo.ps1", "build-rust.ps1", "package-github-release.ps1")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\$sf") (Join-Path $stageOflo "scripts\$sf"))
 }
 
 Write-Manifest -StageDir $stageOflo -ProductName "Oflo" -Ver $Version
 
 # =========================================================================
-# 2. Stage oflo-node-win-x64.zip (Dedicated Cluster Node Appliance + Deps)
-# =========================================================================
-Write-Host "[package] Staging oflo-node-win-x64 (v$Version)..." -ForegroundColor Cyan
-
-[void](Copy-FileSafe $ofloNodeExe (Join-Path $stageNode "OfloNode.exe"))
-[void](Copy-FileSafe $ofloNodeDaemonExe (Join-Path $stageNode "oflo-node.exe"))
-[void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-verifyd.exe") (Join-Path $stageNode "oflo-verifyd.exe"))
-[void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-engine.exe") (Join-Path $stageNode "oflo-engine.exe"))
-[void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-rpc.exe") (Join-Path $stageNode "oflo-rpc.exe"))
-if ($fatbinsSrcDir) {
-    Copy-TreeFiltered -SrcDir $fatbinsSrcDir -DstDir (Join-Path $stageNode "fatbins") -ExcludeDirs @() -ExcludeFilePatterns @()
-}
-if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageNode "app.ico")) }
-
-Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path $stageNode "server-mode")
-
-# Worker training scripts so OfloNode can join DiLoCo multi-GPU cluster training out of the box
-$nodeTrainFiles = @(
-    "TrainingEnv.ps1",
-    "cluster_client.py", "cluster_worker_runner.py", "pipeline_parallel_runner.py",
-    "cluster_trainer.py", "continuous_trainer.py", "train_lora.py",
-    "async_diloco_merge.py", "background_uploader.py", "wire_codec.py",
-    "run-training.ps1", "setup-venv.ps1", "cleanup-storage.ps1",
-    "status_writer.py", "adapter_state.py", "dataset_cursor.py", "dataset_stream.py",
-    "dataset_packs.py", "prepare_dataset.py", "distill.py", "grpo_rewards.py",
-    "fit_control.py", "method_runners.py", "training_advisor.py",
-    "eval_metrics.py", "eval_and_promote.py", "export_adapter.py",
-    "aa_intelligence_eval.py", "probe_grader.py", "config.json", "gold.jsonl",
-    "training-packs.json", "requirements-training.txt"
-)
-foreach ($ntf in $nodeTrainFiles) {
-    [void](Copy-FileSafe (Join-Path $RepoRoot "local-aide\training-staging\$ntf") (Join-Path $stageNode "local-aide\training-staging\$ntf"))
-}
-if (Test-Path -LiteralPath (Join-Path $RepoRoot "training-cluster")) {
-    Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "training-cluster") -DstDir (Join-Path $stageNode "training-cluster") -ExcludeDirs @(".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build")
-}
-[void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") (Join-Path $stageNode "scripts\install-dependencies.ps1"))
-[void](Copy-FileSafe (Join-Path $RepoRoot "scripts\ensure-oflo-firewall.ps1") (Join-Path $stageNode "scripts\ensure-oflo-firewall.ps1"))
-foreach ($rf in @("Install-Oflo-Dependencies.bat", "DEPENDENCIES.md", "LICENSE")) {
-    [void](Copy-FileSafe (Join-Path $RepoRoot $rf) (Join-Path $stageNode $rf))
-}
-
-Write-Manifest -StageDir $stageNode -ProductName "OfloNode" -Ver $Version
-
-# =========================================================================
-# 3. Compress archives + copy standalone bootstrapper + write SHA256SUMS.txt
+# 2. Compress archive + copy standalone bootstrapper + write SHA256SUMS.txt
 # =========================================================================
 $zipOflo = Join-Path $OutputDir "offload-win-x64.zip"
-$zipNode = Join-Path $OutputDir "oflo-node-win-x64.zip"
 $standaloneDeps = Join-Path $OutputDir "install-dependencies.ps1"
 
 Write-Host "[package] Compressing offload-win-x64.zip..." -ForegroundColor Cyan
 Compress-Archive -Path (Join-Path $stageOflo "*") -DestinationPath $zipOflo -Force
-Write-Host "[package] Compressing oflo-node-win-x64.zip..." -ForegroundColor Cyan
-Compress-Archive -Path (Join-Path $stageNode "*") -DestinationPath $zipNode -Force
 [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") $standaloneDeps)
 
 $sumLines = New-Object 'System.Collections.Generic.List[string]'
 $releaseAssets = New-Object 'System.Collections.Generic.List[string]'
 $releaseAssets.Add($zipOflo) | Out-Null
-$releaseAssets.Add($zipNode) | Out-Null
 $releaseAssets.Add($standaloneDeps) | Out-Null
 
 # Optional CI-built Strata C++/CUDA drop-in companion archive (`strata-win-cuda12.zip`)
@@ -294,12 +236,11 @@ foreach ($asset in $releaseAssets) {
 $shaFile = Join-Path $OutputDir "SHA256SUMS.txt"
 $sumLines | Set-Content -LiteralPath $shaFile -Encoding ASCII
 
-# Clean staging dirs
-Remove-Item -LiteralPath $stageOflo, $stageNode -Recurse -Force -ErrorAction SilentlyContinue
+# Clean staging dir
+Remove-Item -LiteralPath $stageOflo -Recurse -Force -ErrorAction SilentlyContinue
 
 $ofloMb = [math]::Round((Get-Item -LiteralPath $zipOflo).Length / 1MB, 2)
-$nodeMb = [math]::Round((Get-Item -LiteralPath $zipNode).Length / 1MB, 2)
 $strataNote = if (Test-Path -LiteralPath $strataOutZip) {
     ", strata-win-cuda12.zip=$([math]::Round((Get-Item -LiteralPath $strataOutZip).Length / 1MB, 2))MB"
 } else { "" }
-Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB, oflo-node-win-x64.zip=${nodeMb}MB$strataNote, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green
+Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB$strataNote, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green

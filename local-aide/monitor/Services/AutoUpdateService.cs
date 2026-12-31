@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.2.0";
+        return "8.2.1";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -1384,7 +1384,7 @@ public sealed class AutoUpdateService : IDisposable
                 string[] rustBins =
                 {
                     "oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe",
-                    "oflo-verifyd.exe", "oflo-node.exe", "oflo-engine.exe",
+                    "oflo-verifyd.exe", "oflo-engine.exe",
                     "oflo-rpc.exe", "oflo-bench.exe", "jstack_graph_engine.dll"
                 };
                 foreach (string bn in rustBins)
@@ -1407,7 +1407,7 @@ public sealed class AutoUpdateService : IDisposable
                 // 5. Core scripts & 1-click dependency installer
                 string[] scriptNames =
                 {
-                    "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1",
+                    "build-oflo.ps1", "build-rust.ps1",
                     "register-startup.ps1", "reset-server-backend.ps1",
                     "install-dependencies.ps1", "package-github-release.ps1"
                 };
@@ -2502,7 +2502,7 @@ try {{
     }}
     Start-Sleep -Milliseconds 300
 }} catch {{ }}
-$rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','oflo-engine.exe','oflo-rpc.exe','oflo-bench.exe','jstack_graph_engine.dll')
+$rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-engine.exe','oflo-rpc.exe','oflo-bench.exe','jstack_graph_engine.dll')
 $rustBinDirs = New-Object System.Collections.Generic.List[string]
 foreach ($d in @((Join-Path $primaryRoot 'rust\bin'), $localAideBinDir)) {{
     if (-not [string]::IsNullOrWhiteSpace($d) -and -not $rustBinDirs.Contains($d)) {{ [void]$rustBinDirs.Add($d) }}
@@ -2560,7 +2560,7 @@ if ($fatbinsSrc) {{
 $harnesses = Get-ChildItem -LiteralPath $extractDir -Filter 'harnesses.json' -Recurse -File | Select-Object -First 1
 if ($harnesses) {{ [void](Copy-WithRetry $harnesses.FullName (Join-Path $primaryRoot 'harnesses.json')) }}
 
-foreach ($sn in @('build-oflo.ps1','build-oflo-node.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1','install-dependencies.ps1','package-github-release.ps1')) {{
+foreach ($sn in @('build-oflo.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1','install-dependencies.ps1','package-github-release.ps1')) {{
     $sf = Get-ChildItem -LiteralPath $extractDir -Filter $sn -Recurse -File | Select-Object -First 1
     if ($sf) {{ [void](Copy-WithRetry $sf.FullName (Join-Path $primaryRoot (Join-Path 'scripts' $sn))) }}
 }}
