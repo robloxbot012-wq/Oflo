@@ -45,7 +45,7 @@ public static class NodeSelfTestRunner
         {
             Ok = dtoOk && uiOk,
             App = "OfloNode",
-            Version = string.IsNullOrWhiteSpace(resolvedVersion) ? "8.1.1" : resolvedVersion,
+            Version = string.IsNullOrWhiteSpace(resolvedVersion) ? "8.2.0" : resolvedVersion,
             ServerModeDefault = defaultStatus.ServerMode.Level,
             ClusterApplianceDefault = defaultStatus.ServerMode.ClusterAppliance,
             TransportDefault = defaultStatus.Network.TransportMode.ToString(),

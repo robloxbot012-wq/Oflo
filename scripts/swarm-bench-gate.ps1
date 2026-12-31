@@ -230,7 +230,7 @@ function Test-SingleBinaryPurity {
                 if ($proc.HasExited) { break }
                 if (Test-Path $tmpOut) {
                     $outText = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
-                    if ($outText -and $outText -match 'listening on http://127\.0\.0\.1:') {
+                    if ($outText -and $outText -match 'listening on http://(127\.0\.0\.1|0\.0\.0\.0):') {
                         $ready = $true
                         break
                     }
