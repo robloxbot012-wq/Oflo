@@ -2999,7 +2999,11 @@ public sealed class ClusterUiAndProxyTests
 
         string autoUpdateSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs"));
         Assert.Contains("ensure-oflo-firewall.ps1", autoUpdateSrc);
-        Assert.Contains("-Verb RunAs", autoUpdateSrc);
+        Assert.DoesNotContain("-Verb RunAs -Wait", autoUpdateSrc);
+
+        string fwHelperSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "FirewallHelper.cs"));
+        Assert.Contains("ensure-oflo-firewall.ps1", fwHelperSrc);
+        Assert.Contains("\"runas\"", fwHelperSrc);
 
         string ensureFwSrc = File.ReadAllText(Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"));
         Assert.Contains("11436", ensureFwSrc);

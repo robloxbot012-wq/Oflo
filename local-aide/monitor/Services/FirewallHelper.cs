@@ -92,10 +92,11 @@ public static class FirewallHelper
                 Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -ElevateIfNeeded{rootArg}",
                 UseShellExecute = true,
                 Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden
+                WindowStyle = ProcessWindowStyle.Minimized
             };
             using var proc = Process.Start(psi);
-            proc?.WaitForExit(30_000);
+            // Fire-and-forget bounded wait; never block app startup or update applier on UAC.
+            proc?.WaitForExit(15_000);
         }
         catch
         {

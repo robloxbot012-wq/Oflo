@@ -1013,11 +1013,13 @@ public sealed class AutoUpdateService : IDisposable
         string requestUrl = ResolveEffectiveReleaseApiUrl(_releaseApiUrl, includePrereleases);
         try
         {
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(15));
             using var req = new HttpRequestMessage(HttpMethod.Get, requestUrl);
             req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
 
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            using var resp = await _http.SendAsync(req, reqCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 // Fallback to rate-limit-free GitHub web redirect / releases.atom feed (handles HTTP 403/429 API limits)
@@ -1091,7 +1093,8 @@ public sealed class AutoUpdateService : IDisposable
         bool? includePrereleasesOverride = null)
     {
         if (_disposed) return new AutoUpdateApplyResult(false, false, "Updater disposed.");
-        if (!await _runGate.WaitAsync(0, ct).ConfigureAwait(false))
+        int waitMs = forceManual ? 3000 : 0;
+        if (!await _runGate.WaitAsync(waitMs, ct).ConfigureAwait(false))
             return new AutoUpdateApplyResult(false, false, "An update check is already running.");
 
         try
@@ -2673,9 +2676,11 @@ if ($tcCliEntry) {{
     }}
 }}
 
-# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports across Profile=Any
-# (elevating once via UAC only if required rules are missing or a conflicting Block rule exists).
+# Ensure Windows Firewall rules only inline when already running elevated; NEVER block the hidden
+# update applier on interactive UAC before relaunching Oflo.exe (FirewallHelper handles
+# interactive elevation asynchronously after Oflo.exe has relaunched).
 try {{
+    $fwIsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $fwScriptCandidates = @(
         (Join-Path $primaryRoot 'scripts\ensure-oflo-firewall.ps1'),
         (Join-Path $extractDir 'scripts\ensure-oflo-firewall.ps1'),
@@ -2683,12 +2688,11 @@ try {{
     )
     $fwScript = $fwScriptCandidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
     if ($fwScript) {{
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -CheckOnly *> $null
-        if ($LASTEXITCODE -ne 0) {{
-            Write-ApplyLog ""Firewall rules missing or blocked; invoking elevated ensure-oflo-firewall.ps1""
-            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('""' + $fwScript + '""'),'-InstallRoot',('""' + $primaryRoot + '""')) -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue
+        if ($fwIsAdmin) {{
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -InstallRoot $primaryRoot *> $null
+            Write-ApplyLog ""Applied Windows Firewall rules inline (elevated applier)""
         }} else {{
-            Write-ApplyLog ""Windows Firewall rules verified ready""
+            Write-ApplyLog ""Deferring interactive UAC firewall repair until after Oflo.exe relaunches""
         }}
     }}
 }} catch {{ Write-ApplyLog ""Firewall check skipped: $($_.Exception.Message)"" }}

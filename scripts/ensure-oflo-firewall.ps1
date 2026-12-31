@@ -137,6 +137,19 @@ function Test-OfloFirewallReady {
 $squatters = @(Get-OfloPortSquatters)
 
 if ($CheckOnly) {
+    # Guard against legacy v8.1.1 apply-oflo-update.ps1 hanging forever on -Verb RunAs -Wait before relaunching Oflo.exe;
+    # v8.2.0+ Oflo.exe runs FirewallHelper asynchronously right after launch.
+    try {
+        $selfProc = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+        if ($selfProc -and $selfProc.ParentProcessId) {
+            $parentProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($selfProc.ParentProcessId)" -ErrorAction SilentlyContinue
+            if ($parentProc -and $parentProc.CommandLine -match 'apply-oflo-update\.ps1') {
+                Write-Output "OFLO_FIREWALL_DEFERRED_TO_POST_RELAUNCH=True"
+                exit 0
+            }
+        }
+    } catch {}
+
     Write-PortSquatterDiagnostics -Squatters $squatters
     if (Test-OfloFirewallReady) {
         Write-Output "OFLO_FIREWALL_READY=True"
