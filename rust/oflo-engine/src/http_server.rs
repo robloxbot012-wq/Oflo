@@ -593,7 +593,7 @@ impl HttpServerState {
 
         let mut health_buf = BytesMut::with_capacity(model_id_json.len() + 96);
         health_buf
-            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2-test.1","model":"#);
+            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2-test.2","model":"#);
         health_buf.extend_from_slice(&model_id_json);
         health_buf.put_u8(b'}');
         let health_ok_body = health_buf.freeze();

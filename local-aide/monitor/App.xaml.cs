@@ -237,6 +237,7 @@ public partial class App : System.Windows.Application
         _lanDiscovery = new LanDiscoveryService();
         _pairingManager = new LanPairingManager(_ofloStore);
         _harnessRegistry = new HarnessRegistryService(_ofloStore);
+        _ = Task.Run(() => _harnessRegistry.SyncConnectedHarnessesFromDisk());
         _clusterDaemonService = new ClusterDaemonService(_ofloStore);
 
         _store = new TelemetryStore(stateDir);

@@ -96,6 +96,72 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         };
     }
 
+    private volatile IReadOnlyList<ChatTabDescriptor>? _lastDiscoveredTabs;
+
+    private static IReadOnlyList<ChatTabDescriptor> DiscoverActiveAntigravityChats(string? brainDir)
+    {
+        if (string.IsNullOrWhiteSpace(brainDir) || !Directory.Exists(brainDir))
+            return Array.Empty<ChatTabDescriptor>();
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var cutoff = nowUtc.AddHours(-24);
+        var activeCutoff = nowUtc.AddSeconds(-180);
+        var candidates = new List<(string Id, string TranscriptPath, DateTimeOffset Mtime)>();
+
+        try
+        {
+            foreach (string convDir in Directory.EnumerateDirectories(brainDir))
+            {
+                string id = Path.GetFileName(convDir);
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                string transcript = Path.Combine(convDir, ".system_generated", "logs", "transcript.jsonl");
+                if (!File.Exists(transcript)) continue;
+                try
+                {
+                    var fi = new FileInfo(transcript);
+                    if (fi.Length < 64) continue;
+                    var mtime = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero);
+                    if (mtime < cutoff) continue;
+                    candidates.Add((id, transcript, mtime));
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        if (candidates.Count == 0)
+            return Array.Empty<ChatTabDescriptor>();
+
+        candidates.Sort((a, b) => b.Mtime.CompareTo(a.Mtime));
+        int limit = Math.Min(8, candidates.Count);
+        var result = new List<ChatTabDescriptor>(limit);
+        for (int i = 0; i < limit; i++)
+        {
+            var c = candidates[i];
+            string shortId = c.Id.Length > 8 ? c.Id[..8] : c.Id;
+            bool isActive = c.Mtime >= activeCutoff;
+            result.Add(new ChatTabDescriptor(
+                ChatId: c.Id,
+                Host: ChatHostKind.Antigravity,
+                HostBadge: "AGY",
+                Title: $"Antigravity {shortId}",
+                Preview: "",
+                WorkspaceRoot: "",
+                TranscriptPath: c.TranscriptPath,
+                ParentConversationId: "",
+                NestingDepth: 0,
+                StepCount: 0,
+                IsActive: isActive,
+                IsOpenPresence: isActive,
+                IsPinned: false,
+                LastModifiedUtc: c.Mtime,
+                AgentName: "Antigravity",
+                ChildSubagents: Array.Empty<ChildSubagentNode>(),
+                HarnessId: "antigravity"));
+        }
+        return result;
+    }
+
     public void SetWindowVisibility(bool visible) => _isVisible = visible;
 
     public bool IsGraphifyBuildInFlight(string? repoRoot = null)
@@ -169,12 +235,26 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
                 if (_telemetryHandle != null && !_telemetryHandle.IsInvalid)
                 {
+                    var discoveredChats = DiscoverActiveAntigravityChats(
+                        !string.IsNullOrWhiteSpace(settings.AntigravityBrainPath)
+                            ? settings.AntigravityBrainPath
+                            : _telemetryConfig.AntigravityBrainDir);
                     var req = new NativeTelemetryPollRequestDto
                     {
                         NowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Chats = new List<NativeActiveChatInputDto>()
+                        Chats = discoveredChats.Select(c => new NativeActiveChatInputDto
+                        {
+                            ChatId = c.ChatId,
+                            Host = "antigravity",
+                            Title = c.Title,
+                            WorkspaceRoot = c.WorkspaceRoot,
+                            TranscriptPath = c.TranscriptPath,
+                            IsActive = c.IsActive,
+                            LastModifiedMs = c.LastModifiedUtc.ToUnixTimeMilliseconds()
+                        }).ToList()
                     };
                     rollup = NativeGraphEngine.PollTelemetry(_telemetryHandle, req);
+                    _lastDiscoveredTabs = discoveredChats;
                 }
             }
             finally
@@ -188,6 +268,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 ScheduleAutoGraphifyBuildsForSessions(rollup.GraphifySessions);
             }
 
+            var liveTabs = _lastDiscoveredTabs ?? Array.Empty<ChatTabDescriptor>();
+            bool anyActiveChat = stats.ActiveSlots > 0 || liveTabs.Any(t => t.IsActive);
             var fleetTab = new ChatTabDescriptor(
                 ChatTabDescriptor.FleetChatId,
                 ChatHostKind.Fleet,
@@ -199,17 +281,24 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 "",
                 0,
                 0,
-                IsActive: stats.ActiveSlots > 0,
+                IsActive: anyActiveChat,
                 IsOpenPresence: true,
                 IsPinned: true,
                 LastModifiedUtc: DateTimeOffset.UtcNow,
                 AgentName: "",
                 ChildSubagents: Array.Empty<ChildSubagentNode>());
 
+            var allTabs = new List<ChatTabDescriptor>(1 + liveTabs.Count) { fleetTab };
+            allTabs.AddRange(liveTabs);
+
+            int connHarnessCount = ofloConfig.ConnectedHarnesses?.Count ?? 0;
+            if (connHarnessCount == 0 && liveTabs.Count > 0)
+                connHarnessCount = 1;
+
             var snap = BuildFleetSnapshot(
                 Interlocked.Increment(ref _revision),
                 stats,
-                new[] { fleetTab },
+                allTabs,
                 rollup,
                 NativeGraphEngine.IsAvailable,
                 NativeGraphEngine.LastLoadError,
@@ -217,7 +306,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 ofloConfig: ofloConfig,
                 graphifyBuilding: IsGraphifyBuildInFlight(),
                 discoveredTelemetry: null,
-                connectedHarnessesCount: ofloConfig.ConnectedHarnesses?.Count ?? 0);
+                connectedHarnessesCount: connHarnessCount);
 
             Latest = snap;
             SnapshotUpdated?.Invoke(snap);

@@ -4018,7 +4018,7 @@ public sealed partial class LanStatsServer : IDisposable
         else
         {
             _gpuMissStreak++;
-            _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 3) ? _lastValidGpu : queried;
+            _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 10) ? _lastValidGpu : queried;
         }
     }
 
@@ -4154,29 +4154,38 @@ public sealed partial class LanStatsServer : IDisposable
         private static extern int nvmlDeviceGetTemperature(IntPtr device, uint sensorType, out uint temp);
 
         private static readonly object _initLock = new();
-        private static int _state; // 0 = uninit, 1 = ready, -1 = unavailable
+        private static int _state; // 0 = uninit, 1 = ready
+        private static long _lastInitFailUtcTicks;
         private static IntPtr _device0;
         private static string _deviceName = "";
 
         private static bool EnsureInitialized()
         {
-            int cur = Volatile.Read(ref _state);
-            if (cur != 0) return cur == 1;
+            if (Volatile.Read(ref _state) == 1) return true;
+            long lastFail = Volatile.Read(ref _lastInitFailUtcTicks);
+            if (lastFail > 0 && (DateTime.UtcNow.Ticks - lastFail) < TimeSpan.FromSeconds(15).Ticks)
+                return false;
             lock (_initLock)
             {
-                if (_state != 0) return _state == 1;
+                if (_state == 1) return true;
                 try
                 {
+                    string sys32Nvml = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.System),
+                        "nvml.dll");
                     string nvsmiNvml = Path.Combine(
                         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                         "NVIDIA Corporation", "NVSMI", "nvml.dll");
-                    if (File.Exists(nvsmiNvml))
+                    foreach (var cand in new[] { sys32Nvml, nvsmiNvml })
                     {
-                        try { NativeLibrary.TryLoad(nvsmiNvml, out _); } catch { }
+                        if (File.Exists(cand))
+                        {
+                            try { if (NativeLibrary.TryLoad(cand, out _)) break; } catch { }
+                        }
                     }
                     if (nvmlInit_v2() != NVML_SUCCESS || nvmlDeviceGetHandleByIndex_v2(0, out var dev) != NVML_SUCCESS || dev == IntPtr.Zero)
                     {
-                        Volatile.Write(ref _state, -1);
+                        Volatile.Write(ref _lastInitFailUtcTicks, DateTime.UtcNow.Ticks);
                         return false;
                     }
                     _device0 = dev;
@@ -4186,12 +4195,13 @@ public sealed partial class LanStatsServer : IDisposable
                         int nul = Array.IndexOf(nameBuf, (byte)0);
                         _deviceName = Encoding.ASCII.GetString(nameBuf, 0, nul >= 0 ? nul : nameBuf.Length).Trim();
                     }
+                    Volatile.Write(ref _lastInitFailUtcTicks, 0);
                     Volatile.Write(ref _state, 1);
                     return true;
                 }
                 catch
                 {
-                    Volatile.Write(ref _state, -1);
+                    Volatile.Write(ref _lastInitFailUtcTicks, DateTime.UtcNow.Ticks);
                     return false;
                 }
             }
@@ -4238,9 +4248,16 @@ public sealed partial class LanStatsServer : IDisposable
 
         try
         {
+            string sys32Smi = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "nvidia-smi.exe");
+            string nvsmiExe = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe");
+            string smiPath = File.Exists(sys32Smi) ? sys32Smi : (File.Exists(nvsmiExe) ? nvsmiExe : "nvidia-smi");
             var psi = new ProcessStartInfo
             {
-                FileName = "nvidia-smi",
+                FileName = smiPath,
                 Arguments = "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -4251,7 +4268,7 @@ public sealed partial class LanStatsServer : IDisposable
             if (proc == null) return new GpuInfo();
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(2500))
+            if (!proc.WaitForExit(5000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { try { proc.Kill(); } catch { } }
                 return new GpuInfo();

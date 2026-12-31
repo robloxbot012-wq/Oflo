@@ -1017,6 +1017,9 @@ pub struct GgufWeightStore {
     shards: Vec<OpenShard>,
     tensors: HashMap<String, GgufTensorMeta>,
     static_cache: StaticMatrixCache,
+    static_cache_order: Mutex<VecDeque<String>>,
+    static_cache_bytes: AtomicUsize,
+    static_cache_cap_bytes: usize,
     f32_vec_cache: RwLock<HashMap<String, Arc<Vec<f32>>>>,
     /// Bounded host DDR5 cache strictly for Tier-2 (CPU) MoE expert slices `(tensor_name, expert_id)`.
     expert_cache: ExpertSliceCache,
@@ -1042,17 +1045,22 @@ impl GgufWeightStore {
                 data_offset: s.data_offset,
             });
         }
-        // Cap host DDR5 expert cache dynamically to <= 82% of live available physical RAM
-        // (clamped to [2 GiB, 14 GiB]) — strictly disjoint from GDDR7 VRAM experts so Windows
-        // NEVER spills into pagefile.sys while keeping all Tier-2 cold experts 100% DDR5-hot!
+        // Split live available physical RAM strictly across bounded static_cache (<= 35%, [1 GiB, 8 GiB])
+        // and bounded expert_cache (<= 40%, [512 MiB, 10 GiB]) so massive multi-shard models like
+        // DeepSeek-V4.1 (219B) on 32 GiB servers NEVER exhaust host RAM or thrash Windows pagefile.sys.
         let avail_ram = query_host_available_ram_bytes();
-        let cap_bytes = ((avail_ram.saturating_mul(82)) / 100)
-            .clamp(2 * 1024 * 1024 * 1024, 14 * 1024 * 1024 * 1024) as usize;
+        let static_cap_bytes = ((avail_ram.saturating_mul(35)) / 100)
+            .clamp(1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024) as usize;
+        let cap_bytes = ((avail_ram.saturating_mul(40)) / 100)
+            .clamp(512 * 1024 * 1024, 10 * 1024 * 1024 * 1024) as usize;
         let persist_slabs = PersistentSlabCache::try_open(discovered);
         Ok(Self {
             shards,
             tensors: discovered.tensor_index.clone(),
             static_cache: RwLock::new(HashMap::new()),
+            static_cache_order: Mutex::new(VecDeque::with_capacity(2048)),
+            static_cache_bytes: AtomicUsize::new(0),
+            static_cache_cap_bytes: static_cap_bytes,
             f32_vec_cache: RwLock::new(HashMap::new()),
             expert_cache: RwLock::new(HashMap::new()),
             expert_cache_order: Mutex::new(VecDeque::with_capacity(16384)),
@@ -1064,13 +1072,49 @@ impl GgufWeightStore {
         })
     }
 
+    /// Inserts a static matrix/3D tensor into `static_cache` while strictly enforcing
+    /// `static_cache_cap_bytes` via O(1) FIFO eviction (zero Windows pagefile thrashing).
+    fn insert_static_cache_bounded(&self, key: String, arc: Arc<Vec<u8>>, layout: WeightLayout) {
+        let len = arc.len();
+        if len == 0 || len > self.static_cache_cap_bytes {
+            return;
+        }
+        let mut order = self
+            .static_cache_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.static_cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(&key) {
+            return;
+        }
+        let mut cur_bytes = self.static_cache_bytes.load(Ordering::Relaxed);
+        while cur_bytes.saturating_add(len) > self.static_cache_cap_bytes {
+            let Some(victim_key) = order.pop_front() else {
+                break;
+            };
+            if let Some((evicted, _)) = guard.remove(&victim_key) {
+                cur_bytes = cur_bytes.saturating_sub(evicted.len());
+            }
+        }
+        guard.insert(key.clone(), (arc, layout));
+        order.push_back(key);
+        self.static_cache_bytes
+            .store(cur_bytes.saturating_add(len), Ordering::Relaxed);
+    }
+
     /// Evicts a static 2D tensor's host DDR5 copy after it is resident in GDDR7 VRAM
     /// (reclaims ~2.5 GiB of duplicate host RAM on 32 GiB workstations!).
     pub fn evict_static_host_copy(&self, name: &str) {
-        self.static_cache
+        if let Some((evicted, _)) = self
+            .static_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+            .remove(name)
+        {
+            let cur = self.static_cache_bytes.load(Ordering::Relaxed);
+            self.static_cache_bytes
+                .store(cur.saturating_sub(evicted.len()), Ordering::Relaxed);
+        }
     }
 
     /// Evicts a single MoE expert's `(gate, up, down)` host DDR5 slices once admitted into GDDR7
@@ -1178,16 +1222,8 @@ impl GgufWeightStore {
         } else {
             (raw, WeightLayout::RawGguf)
         };
-        let total_final = final_buf.len();
         let arc = Arc::new(final_buf);
-        // Cache hot static tensors (up to 2 GiB so large-vocab output.weight like
-        // Muse-Glimmer 202K (~849 MiB) and DeepSeek-V4.1 stays RAM-hot between tokens).
-        if total_final <= 2048 * 1024 * 1024 {
-            self.static_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(name.to_string(), (Arc::clone(&arc), layout));
-        }
+        self.insert_static_cache_bounded(name.to_string(), Arc::clone(&arc), layout);
         Ok((arc, rows, cols, quant, layout))
     }
 
@@ -1224,12 +1260,7 @@ impl GgufWeightStore {
         let mut raw = vec![0u8; total_bytes];
         self.read_slice_into(name, 0, &mut raw)?;
         let arc = Arc::new(raw);
-        if total_bytes <= 2048 * 1024 * 1024 {
-            self.static_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, (Arc::clone(&arc), WeightLayout::RawGguf));
-        }
+        self.insert_static_cache_bounded(cache_key, Arc::clone(&arc), WeightLayout::RawGguf);
         Ok((arc, ne0, ne1, ne2, slice_bytes, quant))
     }
 
@@ -19845,17 +19876,22 @@ impl OfloEngine {
     /// Streaming decode helper for HTTP SSE / NDJSON serving: emits each non-EOG token
     /// immediately via `on_token` (allowing true first-token streaming and early cancellation
     /// when `on_token` returns `false`) without ever leaking EOG stop tokens into output text.
-    fn generate_tokens_streaming_sync<F>(
+    fn generate_tokens_streaming_sync<F, C>(
         &self,
         seq_id: u32,
         prompt_tokens: &[u32],
         max_new_tokens: usize,
         sampler_cfg: &SamplerConfig,
         mut on_token: F,
+        should_cancel: C,
     ) -> Result<(usize, bool, f64, f64), String>
     where
         F: FnMut(u32) -> bool,
+        C: Fn() -> bool,
     {
+        if should_cancel() {
+            return Ok((0, true, 0.0, 0.0));
+        }
         let is_eog = |tok: u32| self.is_eog_token(tok) || sampler_cfg.eog_tokens.contains(&tok);
         let env_mtp_k: usize = std::env::var("OFLO_MTP_DRAFT_TOKENS")
             .ok()
@@ -19872,7 +19908,7 @@ impl OfloEngine {
             let mut emitted = 0usize;
             let mut hit_stop = false;
             for tok in toks {
-                if is_eog(tok) {
+                if is_eog(tok) || should_cancel() {
                     hit_stop = true;
                     break;
                 }
@@ -19915,6 +19951,27 @@ impl OfloEngine {
             } else {
                 step_logits = all_logits;
             }
+        } else if self.plan.hyper.arch == crate::arch::ModelArchKind::DeepSeek41
+            || self.plan.hyper.arch == crate::arch::ModelArchKind::DeepSeek
+        {
+            // Cooperative per-token cancellation during prefill on massive MLA/DeepSeek-V4.1
+            // models so timed-out or canceled Quick Test clicks release `http_gen_lock` promptly.
+            let mut pos = 0usize;
+            while pos < prompt_tokens.len() {
+                if should_cancel() {
+                    return Ok((0, true, t_pre.elapsed().as_secs_f64() * 1000.0, 0.0));
+                }
+                let is_last = pos + 1 == prompt_tokens.len();
+                self.forward_tokens_into_local(
+                    seq_id,
+                    pos,
+                    &prompt_tokens[pos..pos + 1],
+                    false,
+                    !is_last,
+                    &mut step_logits,
+                )?;
+                pos += 1;
+            }
         } else {
             self.forward_tokens_into_local(
                 seq_id,
@@ -19924,6 +19981,9 @@ impl OfloEngine {
                 false,
                 &mut step_logits,
             )?;
+        }
+        if should_cancel() {
+            return Ok((0, true, t_pre.elapsed().as_secs_f64() * 1000.0, 0.0));
         }
         let prefill_us = t_pre.elapsed().as_micros() as u64;
         self.telemetry
@@ -19950,6 +20010,11 @@ impl OfloEngine {
         let mut kv_pos = prompt_tokens.len();
         let mut hit_stop = false;
         while emitted < max_new_tokens {
+            if should_cancel() {
+                hit_stop = true;
+                break;
+            }
+            let t_step = Instant::now();
             let is_final_step = emitted + 1 >= max_new_tokens;
             let next = if has_remote {
                 step_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
@@ -20015,6 +20080,8 @@ impl OfloEngine {
                     )
                 }
             };
+            let step_us = t_step.elapsed().as_micros() as u64;
+            self.telemetry.record_decode(1, step_us.max(1));
             if is_eog(next) {
                 hit_stop = true;
                 break;
@@ -20028,7 +20095,6 @@ impl OfloEngine {
             }
         }
         let dec_us = t_dec.elapsed().as_micros() as u64;
-        self.telemetry.record_decode(emitted as u64, dec_us);
         Ok((emitted, hit_stop, prefill_ms, dec_us as f64 / 1000.0))
     }
 
@@ -20820,6 +20886,7 @@ impl HttpEngineBackend for OfloEngine {
                     pieces.push((id, s));
                     true
                 },
+                || false,
             )
         };
         let tail = detok.flush_lossy();
@@ -20888,6 +20955,7 @@ impl HttpEngineBackend for OfloEngine {
                     tx.blocking_send(GenerationEvent::Token { token_id, text })
                         .is_ok()
                 },
+                || tx.is_closed(),
             );
             match res {
                 Ok((emitted, hit_stop, prompt_ms, predicted_ms)) => {

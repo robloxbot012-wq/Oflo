@@ -1397,15 +1397,18 @@ public sealed class OllamaCatalogService
                 if (IsExcludedNonLlmFileName(fileName))
                     continue;
 
+                string stem = Path.GetFileNameWithoutExtension(fileName);
+                bool isNumberedShard = ShardSuffixRegex.IsMatch(stem);
+                long effectiveMinBytes = isNumberedShard ? 64L : minBytes;
+
                 var (canonicalTarget, byteLength, exists) = ResolveFileTargetAndLength(file);
-                if (!exists || byteLength < minBytes)
+                if (!exists || byteLength < effectiveMinBytes)
                     continue;
 
                 if (requireMagic && !HasGgufMagicHeader(file))
                     continue;
 
                 string dir = Path.GetDirectoryName(file) ?? "";
-                string stem = Path.GetFileNameWithoutExtension(fileName);
                 int shardIdx = 1;
                 int shardTotal = 1;
                 string baseStem = stem;

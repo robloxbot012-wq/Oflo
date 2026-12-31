@@ -110,6 +110,11 @@ pub struct MlaGpuRuntime {
     ctx: Arc<CudaContext>,
     mla_layers: Vec<Option<GpuMlaLayer>>,
     scratch: Option<GpuMlaScratch>,
+    gpu_static_2d: HashMap<TensorId, GpuMla2dWeight>,
+    d_vec_in: Option<CudaDeviceBuffer>,
+    d_vec_out: Option<CudaDeviceBuffer>,
+    vec_in_cap: usize,
+    vec_out_cap: usize,
     max_seq_len: usize,
     gpu_mla_layer_count: usize,
     cpu_states: HashMap<u32, CpuTypedState>,
@@ -368,11 +373,160 @@ impl MlaGpuRuntime {
             mla_layers.resize_with(contract.n_layer, || None);
         }
 
+        // Preload hot 2D quantized weights (lm_head + DeepSeek-V4.1 attention/mHC/shared-expert
+        // matrices) into GDDR7 VRAM inside WddmVramBudget (`0.0 MiB` spill!), freeing their host
+        // RAM copies immediately via `evict_host_2d`.
+        let mut gpu_static_2d: HashMap<TensorId, GpuMla2dWeight> = HashMap::new();
+        let mut d_vec_in: Option<CudaDeviceBuffer> = None;
+        let mut d_vec_out: Option<CudaDeviceBuffer> = None;
+        let mut vec_in_cap = 0usize;
+        let mut vec_out_cap = 0usize;
+        if is_dsv41 || gpu_mla_layer_count > 0 {
+            let mut max_in = d_emb.max(4 * d_emb);
+            let mut max_out = contract.vocab_size.max(5 * d_emb);
+            let mut candidates: Vec<TensorId> = Vec::with_capacity(contract.n_layer * 14 + 2);
+            candidates.push(contract.lm_head);
+            if is_dsv41 {
+                for l in &contract.layers {
+                    if let ValidatedMixer::DeepSeek41(ref d41) = l.mixer {
+                        max_in = max_in.max(d41.q_lora_rank).max(d41.o_group_count * d41.o_lora_rank);
+                        max_out = max_out
+                            .max(d41.n_head * d41.head_dim)
+                            .max(d41.indexer_n_head * d41.indexer_head_size);
+                        candidates.push(d41.wq_a);
+                        candidates.push(d41.wq_b);
+                        candidates.push(d41.wkv);
+                        candidates.push(d41.wo_b);
+                        candidates.push(d41.hc_attn_fn);
+                        candidates.push(d41.hc_ffn_fn);
+                        if let Some(id) = d41.comp_wkv {
+                            candidates.push(id);
+                        }
+                        if let Some(id) = d41.comp_wgate {
+                            candidates.push(id);
+                        }
+                        if let Some(id) = d41.indexer_attn_k {
+                            candidates.push(id);
+                        }
+                        if let Some(id) = d41.indexer_attn_q_b {
+                            candidates.push(id);
+                        }
+                        if let Some(id) = d41.indexer_proj {
+                            candidates.push(id);
+                        }
+                        if let Some(id) = d41.engram_kv {
+                            candidates.push(id);
+                        }
+                    }
+                    match &l.ffn {
+                        crate::contract::ValidatedFfn::Dense { binding, .. } => match *binding {
+                            crate::contract::DenseFfnBinding::Split {
+                                gate,
+                                up,
+                                down,
+                                ffn_dim,
+                            } => {
+                                max_in = max_in.max(ffn_dim);
+                                max_out = max_out.max(ffn_dim);
+                                candidates.push(gate);
+                                candidates.push(up);
+                                candidates.push(down);
+                            }
+                            crate::contract::DenseFfnBinding::FusedGateUp {
+                                gate_up,
+                                down,
+                                ffn_dim,
+                            } => {
+                                max_in = max_in.max(ffn_dim);
+                                max_out = max_out.max(2 * ffn_dim);
+                                candidates.push(gate_up);
+                                candidates.push(down);
+                            }
+                        },
+                        crate::contract::ValidatedFfn::Moe {
+                            router_w,
+                            n_experts,
+                            shared,
+                            ..
+                        } => {
+                            max_out = max_out.max(*n_experts);
+                            candidates.push(*router_w);
+                            if let Some(ref sh) = shared {
+                                max_in = max_in.max(sh.shared_dim);
+                                max_out = max_out.max(sh.shared_dim);
+                                candidates.push(sh.gate);
+                                candidates.push(sh.up);
+                                candidates.push(sh.down);
+                            }
+                        }
+                    }
+                }
+            }
+            let scratch_bytes = ((max_in + max_out) * 4) as u64;
+            if try_reserve_vram(scratch_bytes) {
+                if let (Ok(bi), Ok(bo)) = (
+                    CudaDeviceBuffer::alloc(Arc::clone(&ctx), max_in.max(1) * 4),
+                    CudaDeviceBuffer::alloc(Arc::clone(&ctx), max_out.max(1) * 4),
+                ) {
+                    d_vec_in = Some(bi);
+                    d_vec_out = Some(bo);
+                    vec_in_cap = max_in;
+                    vec_out_cap = max_out;
+                    let mut uploaded_bytes = 0u64;
+                    for id in candidates {
+                        if gpu_static_2d.contains_key(&id) {
+                            continue;
+                        }
+                        let Ok((bytes, rows, cols, quant, layout)) = source.load_2d_bytes(id) else {
+                            continue;
+                        };
+                        if !try_reserve_vram(bytes.len() as u64) {
+                            continue;
+                        }
+                        let Ok(buf) = CudaDeviceBuffer::alloc(Arc::clone(&ctx), bytes.len().max(4))
+                        else {
+                            break;
+                        };
+                        if buf.copy_from_host_sync(&bytes).is_err() {
+                            break;
+                        }
+                        source.evict_host_2d(id);
+                        uploaded_bytes += bytes.len() as u64;
+                        gpu_static_2d.insert(
+                            id,
+                            GpuMla2dWeight {
+                                buf,
+                                rows: rows as u32,
+                                cols: cols as u32,
+                                quant: OfloQuantFormat::from(quant),
+                                layout: match layout {
+                                    WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                                    WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
+                                },
+                            },
+                        );
+                    }
+                    if !gpu_static_2d.is_empty() {
+                        eprintln!(
+                            "[oflo-engine] MlaGpuRuntime: preloaded {} static 2D matrices ({:.1} MiB) into GDDR7 VRAM (0.0 MiB spill)",
+                            gpu_static_2d.len(),
+                            uploaded_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
+            }
+        }
+
         let cpu_scratch = CpuTypedScratch::new(contract, max_seq_len);
         Ok(Self {
             ctx,
             mla_layers,
             scratch,
+            gpu_static_2d,
+            d_vec_in,
+            d_vec_out,
+            vec_in_cap,
+            vec_out_cap,
             max_seq_len,
             gpu_mla_layer_count,
             cpu_states: HashMap::new(),
@@ -441,16 +595,52 @@ impl MlaGpuRuntime {
 
         if contract.dsv41_hc_mult.is_some() {
             // DeepSeek-V4.1: exact lagged 4-stream mHC Sinkhorn-20 + Engram + 512-dim K==V +
-            // offset-448 Normal/YaRN RoPE + derope + ratio-2 compressed KV + Lightning Indexer
-            forward_dsv41_trunk(
-                contract,
-                weights,
-                cpu_state,
-                &mut self.cpu_scratch,
-                token_id,
-                pos,
-                &mut tap,
-            )?;
+            // offset-448 Normal/YaRN RoPE + derope + ratio-2 compressed KV + Lightning Indexer,
+            // accelerated via GDDR7-resident 2D GEMV matrices when preloaded in `gpu_static_2d`.
+            if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
+                if !self.gpu_static_2d.is_empty() {
+                    let gpu_reader = Dsv41GpuWeightReader {
+                        inner: weights,
+                        ctx: &self.ctx,
+                        dispatcher,
+                        stream,
+                        gpu_2d: &self.gpu_static_2d,
+                        d_in,
+                        d_out,
+                        in_cap: self.vec_in_cap,
+                        out_cap: self.vec_out_cap,
+                    };
+                    forward_dsv41_trunk(
+                        contract,
+                        &gpu_reader,
+                        cpu_state,
+                        &mut self.cpu_scratch,
+                        token_id,
+                        pos,
+                        &mut tap,
+                    )?;
+                } else {
+                    forward_dsv41_trunk(
+                        contract,
+                        weights,
+                        cpu_state,
+                        &mut self.cpu_scratch,
+                        token_id,
+                        pos,
+                        &mut tap,
+                    )?;
+                }
+            } else {
+                forward_dsv41_trunk(
+                    contract,
+                    weights,
+                    cpu_state,
+                    &mut self.cpu_scratch,
+                    token_id,
+                    pos,
+                    &mut tap,
+                )?;
+            }
         } else {
             // DeepSeek-V2/V3: use GPU absorbed MLA kernel on VRAM-resident layers + CPU for FFN/MoE/overflow
             for il in 0..contract.n_layer {
@@ -516,7 +706,26 @@ impl MlaGpuRuntime {
             &mut self.cpu_scratch.normed[..d_emb],
         );
         let logits = &mut logits_out[..contract.vocab_size];
-        weights.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
+        if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
+            if self.gpu_static_2d.contains_key(&contract.lm_head) {
+                let gpu_reader = Dsv41GpuWeightReader {
+                    inner: weights,
+                    ctx: &self.ctx,
+                    dispatcher,
+                    stream,
+                    gpu_2d: &self.gpu_static_2d,
+                    d_in,
+                    d_out,
+                    in_cap: self.vec_in_cap,
+                    out_cap: self.vec_out_cap,
+                };
+                gpu_reader.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
+            } else {
+                weights.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
+            }
+        } else {
+            weights.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
+        }
         crate::arch::logit_scale_softcap_f32(
             logits,
             contract.logit_scale,
@@ -524,6 +733,117 @@ impl MlaGpuRuntime {
         );
         emit_parity_tap(&mut tap, ParityStage::T6Logits, None, "result_output", pos, logits);
         Ok(())
+    }
+}
+
+/// Transparent GDDR7-accelerated `CpuTypedWeightReader` overlay for DeepSeek-V4.1 & MLA static
+/// 2D projections (`output.weight`, `wq_a`, `wq_b`, `wkv`, `wo_b`, shared experts, routers),
+/// falling back seamlessly to `inner` on CPU for non-resident / routed MoE slices.
+struct Dsv41GpuWeightReader<'a, W: CpuTypedWeightReader> {
+    inner: &'a W,
+    ctx: &'a CudaContext,
+    dispatcher: &'a KernelDispatcher,
+    stream: CudaStreamHandle,
+    gpu_2d: &'a HashMap<TensorId, GpuMla2dWeight>,
+    d_in: &'a CudaDeviceBuffer,
+    d_out: &'a CudaDeviceBuffer,
+    in_cap: usize,
+    out_cap: usize,
+}
+
+impl<W: CpuTypedWeightReader> CpuTypedWeightReader for Dsv41GpuWeightReader<'_, W> {
+    fn read_1d_f32(&self, id: TensorId, dst: &mut [f32]) -> Result<(), String> {
+        self.inner.read_1d_f32(id, dst)
+    }
+
+    fn gather_row_f32(&self, id: TensorId, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        self.inner.gather_row_f32(id, row, dst)
+    }
+
+    fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String> {
+        if let Some(gw) = self.gpu_2d.get(&id) {
+            if x.len() == gw.cols as usize
+                && out.len() == gw.rows as usize
+                && x.len() <= self.in_cap
+                && out.len() <= self.out_cap
+            {
+                let x_bytes = unsafe {
+                    std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4)
+                };
+                self.d_in
+                    .copy_from_host_sync(x_bytes)
+                    .map_err(|e| format!("dsv41 gpu upload x: {e}"))?;
+                let desc = OfloGemvDesc {
+                    weight_ptr: gw.buf.dev_ptr().as_raw(),
+                    x_ptr: self.d_in.dev_ptr().as_raw(),
+                    y_ptr: self.d_out.dev_ptr().as_raw(),
+                    rows: gw.rows,
+                    cols: gw.cols,
+                    quant_format: gw.quant as u16,
+                    weight_layout: gw.layout as u8,
+                    x_dtype: OfloActivationDtype::F32 as u8,
+                    y_dtype: OfloActivationDtype::F32 as u8,
+                    accumulate: 0,
+                    _pad: 0,
+                    scale: 1.0,
+                    _pad2: 0,
+                };
+                unsafe { self.dispatcher.gemv(self.stream, desc) }
+                    .map_err(|e| format!("dsv41 gpu gemv: {e}"))?;
+                self.ctx
+                    .synchronize()
+                    .map_err(|e| format!("dsv41 gpu gemv sync: {e}"))?;
+                let out_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4)
+                };
+                self.d_out
+                    .copy_to_host_sync(out_bytes)
+                    .map_err(|e| format!("dsv41 gpu download y: {e}"))?;
+                return Ok(());
+            }
+        }
+        self.inner.matvec_2d(id, x, out)
+    }
+
+    fn matvec_2d_scaled_add(
+        &self,
+        id: TensorId,
+        x: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if self.gpu_2d.contains_key(&id) {
+            let mut tmp = vec![0.0_f32; out.len()];
+            self.matvec_2d(id, x, &mut tmp)?;
+            for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
+                *dst += scale * v;
+            }
+            return Ok(());
+        }
+        self.inner.matvec_2d_scaled_add(id, x, scale, out)
+    }
+
+    fn matvec_3d_slice(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        transposed: bool,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        self.inner.matvec_3d_slice(id, slice_idx, transposed, x, out)
+    }
+
+    fn matvec_3d_slice_scaled_add(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        x: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        self.inner
+            .matvec_3d_slice_scaled_add(id, slice_idx, x, scale, out)
     }
 }
 

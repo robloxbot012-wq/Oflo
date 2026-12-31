@@ -344,7 +344,15 @@ impl TelemetryEngine {
                 || model == "fast-direct"
                 || model == "triage-direct"
                 || slot == 0;
-            if model == "zero-llm-parser" || tier_field == "zero-llm" {
+            if model == "fast-direct" {
+                self.zero_llm.fast_direct_calls =
+                    self.zero_llm.fast_direct_calls.saturating_add(1);
+            } else if model == "triage-direct"
+                || (is_zero_llm && mode == "triage")
+            {
+                self.zero_llm.triage_direct_calls =
+                    self.zero_llm.triage_direct_calls.saturating_add(1);
+            } else if model == "zero-llm-parser" || tier_field == "zero-llm" {
                 self.zero_llm.parser_calls = self.zero_llm.parser_calls.saturating_add(1);
                 self.zero_llm.parser_tokens_saved = self
                     .zero_llm
@@ -364,14 +372,8 @@ impl TelemetryEngine {
                     }
                     _ => {}
                 }
-            } else if model == "fast-direct" {
-                self.zero_llm.fast_direct_calls =
-                    self.zero_llm.fast_direct_calls.saturating_add(1);
-            } else if model == "triage-direct" {
-                self.zero_llm.triage_direct_calls =
-                    self.zero_llm.triage_direct_calls.saturating_add(1);
             }
-            if mode == "post-compress" {
+            if mode == "post-compress" || mode == "compress" {
                 self.zero_llm.post_compress_calls =
                     self.zero_llm.post_compress_calls.saturating_add(1);
             }
