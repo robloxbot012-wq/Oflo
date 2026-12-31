@@ -1942,9 +1942,60 @@ pub fn compute_rpc_load_timeout(remote_bytes: u64, link_bytes_per_sec: u64) -> D
     Duration::from_secs(est_secs.round().clamp(90.0, 240.0) as u64)
 }
 
-/// Spawns `llama-server` with consistent CUDA environment (`GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`,
-/// `cuda_v13`/`cuda_v12` `PATH`, `current_dir`), log redirection (`llama-server-prod.log`),
-/// and PID tracking (`state_dir/llama-server.pid`).
+/// Returns true when `exe` points to the clean-slate native `oflo-engine[.exe]` binary.
+pub fn is_oflo_engine_exe(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("oflo-engine.exe") || n.eq_ignore_ascii_case("oflo-engine")
+        })
+}
+
+/// Builds clean native CLI arguments for `oflo-engine[.exe]` without any legacy `llama-server`
+/// flags (such as `--device CUDA0` which crashes on CPU-only nodes; `oflo-engine` auto-probes
+/// GPU SM capabilities and falls back to AVX-512/AVX2 automatically).
+pub fn build_oflo_engine_args(
+    cfg: &Value,
+    engine_host: &str,
+    engine_port: u16,
+    model_path: &str,
+) -> Vec<String> {
+    let ctx_size = cfg
+        .get("ctxSize")
+        .and_then(Value::as_u64)
+        .unwrap_or(65536);
+    let ubatch = cfg
+        .get("ubatchSize")
+        .and_then(Value::as_u64)
+        .unwrap_or(2048);
+    let mut a = vec![
+        "--model".to_string(),
+        model_path.to_string(),
+        "--host".to_string(),
+        engine_host.to_string(),
+        "--port".to_string(),
+        engine_port.to_string(),
+        "--ctx-size".to_string(),
+        ctx_size.to_string(),
+        "--ubatch-size".to_string(),
+        ubatch.to_string(),
+    ];
+    if let Some(rpc_eps) = cfg.get("rpcEndpoints").and_then(Value::as_array) {
+        let joined: Vec<String> = rpc_eps
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToString::to_string)
+            .collect();
+        if !joined.is_empty() {
+            a.push("--rpc".to_string());
+            a.push(joined.join(","));
+        }
+    }
+    a
+}
+
+/// Spawns `oflo-engine` (preferred v8 native engine) or legacy `llama-server` with consistent
+/// logging (`llama-server-prod.log`) and PID tracking (`state_dir/llama-server.pid`).
 pub fn spawn_llama_server_configured(
     state_dir: &Path,
     engine_exe: &Path,
@@ -1954,7 +2005,11 @@ pub fn spawn_llama_server_configured(
     model_path: &str,
 ) -> Result<u32, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
+    let ls_args = if is_oflo_engine_exe(engine_exe) {
+        build_oflo_engine_args(engine_cfg, engine_host, engine_port, model_path)
+    } else {
+        build_llama_server_args(engine_cfg, engine_host, engine_port, model_path)
+    };
     let ls_log_path = state_dir.join("llama-server-prod.log");
     let ls_stdout = OpenOptions::new()
         .create(true)
@@ -2831,7 +2886,7 @@ async fn ensure_matched_b13642_rpc_engine_if_needed(
 /// Preflight check ensuring `llama-server` has its companion RPC, CPU, and OpenMP backend DLLs
 /// co-located before attempting an RPC pool reload (preventing silent crashes or Windows DLL popups).
 fn verify_rpc_engine_completeness(llama_exe: &Path, has_rpc: bool) -> Result<(), String> {
-    if !has_rpc {
+    if !has_rpc || is_oflo_engine_exe(llama_exe) {
         return Ok(());
     }
     #[cfg(windows)]
@@ -3058,16 +3113,32 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     .get("rpcEndpoints")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
-                ensure_matched_b13642_rpc_engine_if_needed(&sd, &ed, has_rpc).await?;
-                let preferred_exe = crate::strata::resolve_strata_or_standard_exe(&ed);
-                let stock_exe = resolve_llama_server_exe(&ed);
-                let (mut llama_exe, mut effective_cfg) =
-                    if preferred_exe.is_file() && verify_rpc_engine_completeness(&preferred_exe, has_rpc).is_ok() {
-                        (preferred_exe, cfg_val.clone())
-                    } else if stock_exe.is_file() {
-                        (stock_exe.clone(), sanitize_cfg_for_stock_b13642(&cfg_val))
+                let (mut llama_exe, mut effective_cfg, stock_exe, engine_label) =
+                    if let Some(v8_exe) = resolve_oflo_engine_exe(&ed) {
+                        // Native v8 oflo-engine is self-contained (zero llama.cpp / ggml-rpc.dll
+                        // dependencies) and auto-falls back to CPU AVX-512/AVX2 when no CUDA GPU exists.
+                        (v8_exe.clone(), cfg_val.clone(), v8_exe, "oflo-engine")
                     } else {
-                        return Err(format!("llama-server not found at {}", preferred_exe.display()));
+                        ensure_matched_b13642_rpc_engine_if_needed(&sd, &ed, has_rpc).await?;
+                        let preferred_exe = crate::strata::resolve_strata_or_standard_exe(&ed);
+                        let stock = resolve_llama_server_exe(&ed);
+                        if preferred_exe.is_file()
+                            && verify_rpc_engine_completeness(&preferred_exe, has_rpc).is_ok()
+                        {
+                            (preferred_exe, cfg_val.clone(), stock, "llama-server")
+                        } else if stock.is_file() {
+                            (
+                                stock.clone(),
+                                sanitize_cfg_for_stock_b13642(&cfg_val),
+                                stock,
+                                "llama-server",
+                            )
+                        } else {
+                            return Err(format!(
+                                "oflo-engine not found (and no legacy fallback at {})",
+                                preferred_exe.display()
+                            ));
+                        }
                     };
                 verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
                 if !is_jstack_router_healthy(router_port).await {
@@ -3175,11 +3246,11 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                             }
                             if tail.is_empty() {
                                 return Err(format!(
-                                    "llama-server failed during RPC pool reconfigure (no new log output — possible mismatched CUDA/CPU DLL ABI or GPU OOM): {e}"
+                                    "{engine_label} failed during RPC pool reconfigure (no new log output): {e}"
                                 ));
                             }
                             return Err(format!(
-                                "llama-server failed during RPC pool reconfigure: {e} [log: {tail}]"
+                                "{engine_label} failed during RPC pool reconfigure: {e} [log: {tail}]"
                             ));
                         }
                     }

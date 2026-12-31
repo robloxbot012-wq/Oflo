@@ -299,3 +299,25 @@ fn canonical_multi_shard_gguf_stages_in_place_without_copying() {
         "canonical multi-shard GGUFs must open in place with zero copy onto engine_dir"
     );
 }
+
+#[test]
+fn oflo_engine_args_omit_legacy_cuda_device_and_skip_ggml_rpc_dll_checks() {
+    assert!(is_oflo_engine_exe(Path::new(r"C:\oflo\oflo-engine.exe")));
+    assert!(!is_oflo_engine_exe(Path::new(r"C:\oflo\llama-server.exe")));
+    assert!(verify_rpc_engine_completeness(Path::new(r"C:\oflo\oflo-engine.exe"), true).is_ok());
+
+    let cfg = json!({
+        "ctxSize": 32768,
+        "ubatchSize": 2048,
+        "device": "CUDA0",
+        "rpcEndpoints": ["192.168.0.49:50052"]
+    });
+    let args = build_oflo_engine_args(&cfg, "127.0.0.1", 11436, r"D:\models\model.gguf");
+    assert!(args.contains(&"--model".to_string()));
+    assert!(args.contains(&"--rpc".to_string()));
+    assert!(args.contains(&"192.168.0.49:50052".to_string()));
+    assert!(
+        !args.iter().any(|a| a == "--device" || a == "CUDA0"),
+        "oflo-engine auto-probes GPUs and falls back to CPU without --device CUDA0: {args:?}"
+    );
+}
