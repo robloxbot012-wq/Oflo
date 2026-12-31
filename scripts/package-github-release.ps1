@@ -190,7 +190,7 @@ foreach ($gf in @("pyproject.toml", "LICENSE", "LICENSE-MIT", "NOTICE", "README.
 foreach ($rf in @("package.json", "harnesses.json", "LICENSE", "README.md", "DEPENDENCIES.md", "Install-Oflo-Dependencies.bat")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot $rf) (Join-Path $stageOflo $rf))
 }
-foreach ($sf in @("install-dependencies.ps1", "register-startup.ps1", "reset-server-backend.ps1", "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1", "package-github-release.ps1")) {
+foreach ($sf in @("install-dependencies.ps1", "ensure-oflo-firewall.ps1", "register-startup.ps1", "reset-server-backend.ps1", "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1", "package-github-release.ps1")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\$sf") (Join-Path $stageOflo "scripts\$sf"))
 }
 
@@ -234,6 +234,7 @@ if (Test-Path -LiteralPath (Join-Path $RepoRoot "training-cluster")) {
     Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "training-cluster") -DstDir (Join-Path $stageNode "training-cluster") -ExcludeDirs @(".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build")
 }
 [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") (Join-Path $stageNode "scripts\install-dependencies.ps1"))
+[void](Copy-FileSafe (Join-Path $RepoRoot "scripts\ensure-oflo-firewall.ps1") (Join-Path $stageNode "scripts\ensure-oflo-firewall.ps1"))
 foreach ($rf in @("Install-Oflo-Dependencies.bat", "DEPENDENCIES.md", "LICENSE")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot $rf) (Join-Path $stageNode $rf))
 }

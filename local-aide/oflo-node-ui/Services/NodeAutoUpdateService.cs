@@ -165,7 +165,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "8.1.0";
+        return "8.1.1";
     }
 
     public static bool TryParseSemVerFull(string? raw, out NodeSemVer parsed, out string normalized)

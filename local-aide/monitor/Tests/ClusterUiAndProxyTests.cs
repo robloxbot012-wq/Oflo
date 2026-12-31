@@ -2979,8 +2979,8 @@ public sealed class ClusterUiAndProxyTests
         string[] files =
         {
             Path.Combine(repoRoot, "scripts", "install-dependencies.ps1"),
-            Path.Combine(repoRoot, "server-mode", "scripts", "configure-firewall.ps1"),
-            Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs")
+            Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"),
+            Path.Combine(repoRoot, "server-mode", "scripts", "configure-firewall.ps1")
         };
 
         foreach (string path in files)
@@ -2996,6 +2996,14 @@ public sealed class ClusterUiAndProxyTests
             Assert.Contains("169.254.0.0/16", src);
             Assert.Contains("-Profile Any", src);
         }
+
+        string autoUpdateSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs"));
+        Assert.Contains("ensure-oflo-firewall.ps1", autoUpdateSrc);
+        Assert.Contains("-Verb RunAs", autoUpdateSrc);
+
+        string ensureFwSrc = File.ReadAllText(Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"));
+        Assert.Contains("11436", ensureFwSrc);
+        Assert.Contains("-Action Block", ensureFwSrc);
     }
 
     [Fact]

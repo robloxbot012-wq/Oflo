@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.1.0";
+        return "8.1.1";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -2673,48 +2673,25 @@ if ($tcCliEntry) {{
     }}
 }}
 
-# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports
-# scoped strictly to RFC1918 + RFC3927 link-local subnets across -Profile Any (public internet IPs stay blocked).
+# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports across Profile=Any
+# (elevating once via UAC only if required rules are missing or a conflicting Block rule exists).
 try {{
-    $clusterSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterFwRules = @(
-        @{{ Name = 'Oflo Router API (11434)'; Port = 11434; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Monitor Control (11435)'; Port = 11435; Proto = 'TCP' }},
-        @{{ Name = 'Oflo LAN Discovery (11437 UDP)'; Port = 11437; Proto = 'UDP' }},
-        @{{ Name = 'Oflo Cluster Control Plane (11438)'; Port = 11438; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Cluster Helper Draft (11440)'; Port = 11440; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Cluster Slot Guard (11442)'; Port = 11442; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Pipeline Rendezvous (29500)'; Port = 29500; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Container Tensor Plane (29510)'; Port = 29510; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Container Telemetry (29520)'; Port = 29520; Proto = 'TCP' }},
-        @{{ Name = 'Oflo Cluster RPC Guard (50052)'; Port = 50052; Proto = 'TCP' }}
+    $fwScriptCandidates = @(
+        (Join-Path $primaryRoot 'scripts\ensure-oflo-firewall.ps1'),
+        (Join-Path $extractDir 'scripts\ensure-oflo-firewall.ps1'),
+        (Join-Path $env:USERPROFILE 'local-aide\scripts\ensure-oflo-firewall.ps1')
     )
-    foreach ($cRule in $clusterFwRules) {{
-        $existingFw = Get-NetFirewallRule -DisplayName $cRule.Name -ErrorAction SilentlyContinue
-        if (-not $existingFw) {{
-            New-NetFirewallRule -DisplayName $cRule.Name -Direction Inbound -Action Allow -Protocol $cRule.Proto -LocalPort $cRule.Port -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    $fwScript = $fwScriptCandidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
+    if ($fwScript) {{
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -CheckOnly *> $null
+        if ($LASTEXITCODE -ne 0) {{
+            Write-ApplyLog ""Firewall rules missing or blocked; invoking elevated ensure-oflo-firewall.ps1""
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('""' + $fwScript + '""'),'-InstallRoot',('""' + $primaryRoot + '""')) -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue
         }} else {{
-            Set-NetFirewallRule -DisplayName $cRule.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-            $existingFw | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
+            Write-ApplyLog ""Windows Firewall rules verified ready""
         }}
     }}
-    $progFwSpecs = @(
-        @{{ Name = 'Oflo Program Allow - jstack-router.exe (11434)'; Paths = @((Join-Path $localAideBinDir 'jstack-router.exe'), (Join-Path $primaryRoot 'rust\bin\jstack-router.exe')); Ports = @('11434') }},
-        @{{ Name = 'Oflo Program Allow - oflo-engine.exe (11434)'; Paths = @((Join-Path $localAideBinDir 'oflo-engine.exe'), (Join-Path $primaryRoot 'rust\bin\oflo-engine.exe')); Ports = @('11434','11436') }},
-        @{{ Name = 'Oflo Program Allow - oflo-rpc.exe (50052)'; Paths = @((Join-Path $localAideBinDir 'oflo-rpc.exe'), (Join-Path $primaryRoot 'rust\bin\oflo-rpc.exe')); Ports = @('50052') }}
-    )
-    foreach ($pf in $progFwSpecs) {{
-        $pfExe = $pf.Paths | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
-        if (-not $pfExe) {{ continue }}
-        $existingPf = Get-NetFirewallRule -DisplayName $pf.Name -ErrorAction SilentlyContinue
-        if (-not $existingPf) {{
-            New-NetFirewallRule -DisplayName $pf.Name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $pf.Ports -Program $pfExe -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
-        }} else {{
-            Set-NetFirewallRule -DisplayName $pf.Name -Program $pfExe -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-            $existingPf | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
-        }}
-    }}
-}} catch {{ }}
+}} catch {{ Write-ApplyLog ""Firewall check skipped: $($_.Exception.Message)"" }}
 
 # 5. Refresh Windows Taskbar pin, Start Menu, Run key, App Paths, and Uninstall DisplayVersion in place
 $primaryDir = Split-Path -Parent $primaryExe

@@ -40,7 +40,7 @@ public static class NodeSelfTestRunner
         {
             Ok = dtoOk && uiOk,
             App = "OfloNode",
-            Version = "8.1.0",
+            Version = "8.1.1",
             ServerModeDefault = defaultStatus.ServerMode.Level,
             ClusterApplianceDefault = defaultStatus.ServerMode.ClusterAppliance,
             TransportDefault = defaultStatus.Network.TransportMode.ToString(),
@@ -121,6 +121,8 @@ public partial class App : Application
         _autoUpdater = new NodeAutoUpdateService(
             requestShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApplication)));
         _autoUpdater.StartBackgroundLoop();
+
+        _ = System.Threading.Tasks.Task.Run(() => EnsureNodeFirewallOnce());
 
         if (!startMinimized)
         {
@@ -268,6 +270,53 @@ public partial class App : Application
         {
             DestroyIcon(hIcon);
         }
+    }
+
+    private static void EnsureNodeFirewallOnce()
+    {
+        try
+        {
+            string? exeDir = System.IO.Path.GetDirectoryName(Environment.ProcessPath);
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] candidates =
+            {
+                string.IsNullOrWhiteSpace(exeDir) ? "" : System.IO.Path.Combine(exeDir, "scripts", "ensure-oflo-firewall.ps1"),
+                string.IsNullOrWhiteSpace(exeDir) ? "" : System.IO.Path.Combine(exeDir, "ensure-oflo-firewall.ps1"),
+                System.IO.Path.Combine(home, "local-aide", "scripts", "ensure-oflo-firewall.ps1"),
+            };
+            string? scriptPath = null;
+            foreach (string c in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c) && System.IO.File.Exists(c)) { scriptPath = c; break; }
+            }
+            if (string.IsNullOrWhiteSpace(scriptPath)) return;
+
+            var checkPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -CheckOnly",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var checkProc = System.Diagnostics.Process.Start(checkPsi))
+            {
+                if (checkProc != null && checkProc.WaitForExit(10_000) && checkProc.ExitCode == 0)
+                    return;
+            }
+
+            string rootArg = string.IsNullOrWhiteSpace(exeDir) ? "" : $" -InstallRoot \"{exeDir}\"";
+            var elevPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -ElevateIfNeeded{rootArg}",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+            };
+            using var elevProc = System.Diagnostics.Process.Start(elevPsi);
+            elevProc?.WaitForExit(30_000);
+        }
+        catch { }
     }
 
     internal bool IsExiting => _isExiting;

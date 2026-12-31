@@ -489,10 +489,10 @@ public sealed class NodeApplianceTests
         Assert.DoesNotContain("zstd", wiredLine);
         Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
 
-        // Version 8.1.0 metadata check
+        // Version 8.1.1 metadata check
         var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
-        Assert.Equal("8.1.0", report.Version);
-        Assert.Equal("8.1.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
+        Assert.Equal("8.1.1", report.Version);
+        Assert.Equal("8.1.1", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 
     [Fact]

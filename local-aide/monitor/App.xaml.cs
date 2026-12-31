@@ -272,6 +272,10 @@ public partial class App : System.Windows.Application
         var initialCfg = _ofloStore.Load();
         SyncLanDiscoveryForRole(initialCfg);
         SyncClusterDaemonForRole(initialCfg);
+        if (initialCfg.Role == OfloRole.Host || initialCfg.Role == OfloRole.Cluster || initialCfg.Cluster?.Enabled == true)
+        {
+            _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+        }
 
         _settingsStore = new SettingsStore(stateDir);
         var settings = _settingsStore.LoadSettings();

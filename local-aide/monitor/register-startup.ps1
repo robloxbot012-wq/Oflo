@@ -16,20 +16,8 @@ if (Get-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction Silentl
 Set-ItemProperty -Path $runKey -Name 'Oflo' -Value "`"$exePath`" --minimized"
 Write-Host "Registered Windows Startup: Oflo -> `"$exePath`" --minimized"
 
-# Add LAN inbound firewall rules when elevated (used in Oflo Host PC mode)
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($isAdmin) {
-    $rules = @(
-        @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
-        @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
-        @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 }
-    )
-    foreach ($r in $rules) {
-        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -Action Allow -Profile Private,Domain | Out-Null
-            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (Private/Domain)."
-        }
-    }
-} else {
-    Write-Host "Note: When running this PC as an Oflo Host PC, run this script once as Administrator (or allow inbound TCP 11434/11435 and UDP 11437 on Private networks) so LAN Client PCs can connect."
+# Ensure LAN inbound firewall rules across ALL profiles (Private, Public, Domain) scoped to RFC1918 + link-local
+$fwScript = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\ensure-oflo-firewall.ps1'
+if (Test-Path -LiteralPath $fwScript) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -ElevateIfNeeded -InstallRoot $distDir
 }
