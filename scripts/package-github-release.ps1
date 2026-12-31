@@ -141,8 +141,8 @@ Write-Host "[package] Staging offload-win-x64 (v$Version)..." -ForegroundColor C
 $appIcon = @((Join-Path $RepoRoot "dist\app.ico"), (Join-Path $RepoRoot "local-aide\monitor\Assets\app.ico")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageOflo "app.ico")) }
 
-# ALL 5 Rust binaries + native graph engine DLL
-foreach ($rb in @("oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe", "oflo-verifyd.exe", "oflo-node.exe")) {
+# ALL 8 Rust binaries (including v8 Blackwell engine + RPC + bench) + native graph engine DLL
+foreach ($rb in @("oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe", "oflo-verifyd.exe", "oflo-node.exe", "oflo-engine.exe", "oflo-rpc.exe", "oflo-bench.exe")) {
     $srcRb = Join-Path $RepoRoot "rust\bin\$rb"
     if (-not (Test-Path -LiteralPath $srcRb)) {
         throw "Required Rust binary missing: $srcRb"
@@ -195,6 +195,8 @@ Write-Host "[package] Staging oflo-node-win-x64 (v$Version)..." -ForegroundColor
 [void](Copy-FileSafe $ofloNodeExe (Join-Path $stageNode "OfloNode.exe"))
 [void](Copy-FileSafe $ofloNodeDaemonExe (Join-Path $stageNode "oflo-node.exe"))
 [void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-verifyd.exe") (Join-Path $stageNode "oflo-verifyd.exe"))
+[void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-engine.exe") (Join-Path $stageNode "oflo-engine.exe"))
+[void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-rpc.exe") (Join-Path $stageNode "oflo-rpc.exe"))
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageNode "app.ico")) }
 
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path $stageNode "server-mode")
