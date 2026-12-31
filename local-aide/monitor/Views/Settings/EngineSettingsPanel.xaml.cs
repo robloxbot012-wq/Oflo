@@ -21,16 +21,30 @@ public partial class EngineSettingsPanel : UserControl
     private static readonly string[] KvOptions = { "auto", "q8_0", "q4_0", "f16" };
     private static readonly int?[] ContextOptions = { null, 8192, 16384, 32768, 65536, 131072 };
 
-    private sealed class ModelChoiceItem
+    internal sealed class ModelChoiceItem
     {
         public OllamaModelDescriptor Descriptor { get; }
+        public string SourceLabel { get; }
         public string DisplayLabel { get; }
 
         public ModelChoiceItem(OllamaModelDescriptor descriptor)
         {
             Descriptor = descriptor;
-            double gb = descriptor.SizeBytes / (1024.0 * 1024.0 * 1024.0);
-            DisplayLabel = $"{descriptor.Tag}   ·   {gb:0.0} GB";
+            SourceLabel = OllamaCatalogService.ResolveModelSource(descriptor);
+            string sizeText = FormatModelSizeLabel(descriptor.SizeBytes);
+            string shardSuffix = descriptor.ShardPaths != null && descriptor.ShardPaths.Length > 1
+                ? $" ({descriptor.ShardPaths.Length} shards)"
+                : "";
+            DisplayLabel = $"{descriptor.Tag}   ·   {sizeText}   ·   {SourceLabel}{shardSuffix}";
+        }
+
+        private static string FormatModelSizeLabel(long sizeBytes)
+        {
+            if (sizeBytes <= 0) return "0.0 GB";
+            double gb = sizeBytes / (1024.0 * 1024.0 * 1024.0);
+            if (gb >= 0.1) return string.Format(CultureInfo.InvariantCulture, "{0:0.0} GB", gb);
+            double mb = sizeBytes / (1024.0 * 1024.0);
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} MB", mb);
         }
 
         public override string ToString() => DisplayLabel;
@@ -59,6 +73,11 @@ public partial class EngineSettingsPanel : UserControl
     private string _selectedRoutingMode = "medium";
     private bool _suppressUiEvents;
     private int _loadModelsGeneration;
+    private IReadOnlyList<OllamaModelDescriptor> _lastRemoteModels = Array.Empty<OllamaModelDescriptor>();
+    private OfloRole? _lastObservedRole;
+    private string? _lastObservedLanHostIp;
+    private string? _lastObservedOllamaModelsDir;
+    private string? _lastObservedActiveModelTag;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? GoToConnectRequested;
@@ -197,6 +216,25 @@ public partial class EngineSettingsPanel : UserControl
         {
             if (!IsInitialized) return;
             ApplyRoutingPolicyToUi(cfg.Routing);
+
+            string lanIp = cfg.LanHost?.Ip ?? "";
+            string ollamaDir = cfg.OllamaModelsDir ?? "";
+            string activeTag = cfg.ActiveModel?.Tag ?? "";
+            bool structuralChange = (_lastObservedRole.HasValue && _lastObservedRole.Value != cfg.Role)
+                || (_lastObservedLanHostIp != null && !string.Equals(_lastObservedLanHostIp, lanIp, StringComparison.OrdinalIgnoreCase))
+                || (_lastObservedOllamaModelsDir != null && !string.Equals(_lastObservedOllamaModelsDir, ollamaDir, StringComparison.OrdinalIgnoreCase));
+
+            _lastObservedRole = cfg.Role;
+            _lastObservedLanHostIp = lanIp;
+            _lastObservedOllamaModelsDir = ollamaDir;
+
+            if (structuralChange)
+            {
+                _lastObservedActiveModelTag = activeTag;
+                RefreshView();
+                return;
+            }
+
             if (!_suppressUiEvents && cfg.Slots != null)
             {
                 _suppressUiEvents = true;
@@ -218,6 +256,29 @@ public partial class EngineSettingsPanel : UserControl
                     KvTypeSegmented.SelectIndex(kvIdx >= 0 ? kvIdx : 0, raiseEvent: false);
                 }
                 finally { _suppressUiEvents = false; }
+
+                if (!string.Equals(_lastObservedActiveModelTag, activeTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastObservedActiveModelTag = activeTag;
+                    if (!string.IsNullOrWhiteSpace(activeTag))
+                    {
+                        bool inCombo = false;
+                        for (int i = 0; i < ModelComboBox.Items.Count; i++)
+                        {
+                            if (ModelComboBox.Items[i] is ModelChoiceItem item
+                                && item.Descriptor.Tag.Equals(activeTag, StringComparison.OrdinalIgnoreCase))
+                            {
+                                inCombo = true;
+                                break;
+                            }
+                        }
+                        if (inCombo)
+                            SyncSelectedModelInCombo(activeTag);
+                        else
+                            _ = LoadModelsAsync(forceRefresh: false);
+                    }
+                }
+
                 UpdateManualRowState();
                 RecalculateVramPreview();
             }
@@ -446,6 +507,10 @@ public partial class EngineSettingsPanel : UserControl
 
         UpdateManualRowState();
         UpdateTargetBadge(cfg, targetMode);
+        _lastObservedRole = cfg.Role;
+        _lastObservedLanHostIp = cfg.LanHost?.Ip ?? "";
+        _lastObservedOllamaModelsDir = cfg.OllamaModelsDir ?? "";
+        _lastObservedActiveModelTag = cfg.ActiveModel?.Tag ?? "";
         _ = LoadModelsAsync();
 
         // Surface any already-running local pull cleanly on tab entry
@@ -531,6 +596,158 @@ public partial class EngineSettingsPanel : UserControl
         ManualSlotsLabel.Text = manual ? "Manual Slot Count (1..8)" : "Manual Slot Count (click to override Auto)";
     }
 
+    /// <summary>
+    /// Merges and deduplicates model descriptors across Host / Cluster / Ollama / Hugging Face / Local GGUF
+    /// sources without dropping standalone <c>gguf/</c> models or active selections.
+    /// </summary>
+    internal static IReadOnlyList<OllamaModelDescriptor> MergeModelListsForDisplay(
+        IReadOnlyList<OllamaModelDescriptor>? primaryModels,
+        IReadOnlyList<OllamaModelDescriptor>? supplementalModels,
+        ActiveModelSelection? activeModel,
+        long gpuTotalVramMb = 0)
+    {
+        var byTag = new Dictionary<string, OllamaModelDescriptor>(StringComparer.OrdinalIgnoreCase);
+        var byShardSig = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        static string ComputeShardSignature(OllamaModelDescriptor d)
+        {
+            if (d.ShardPaths == null || d.ShardPaths.Length == 0) return "";
+            var norm = d.ShardPaths
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => p.Trim().Replace('/', '\\').ToLowerInvariant())
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            return norm.Length > 0 ? string.Join("|", norm) : "";
+        }
+
+        static int RichnessScore(OllamaModelDescriptor d)
+        {
+            int score = 0;
+            if (d.Gguf != null) score += 100;
+            if (d.ShardPaths != null && d.ShardPaths.Length > 0) score += 40;
+            if (d.SizeBytes > 0) score += 20;
+            if (!string.IsNullOrWhiteSpace(d.Family) && !d.Family.Equals("unknown", StringComparison.OrdinalIgnoreCase)) score += 10;
+            if (!string.IsNullOrWhiteSpace(d.Quant) && !d.Quant.Equals("GGUF", StringComparison.OrdinalIgnoreCase)) score += 10;
+            if (d.Capabilities != null && d.Capabilities.CanStageForLlamaServer) score += 15;
+            return score;
+        }
+
+        static OllamaModelDescriptor MergePair(OllamaModelDescriptor a, OllamaModelDescriptor b)
+        {
+            var preferred = RichnessScore(b) > RichnessScore(a) ? b : a;
+            var secondary = ReferenceEquals(preferred, a) ? b : a;
+            var gguf = preferred.Gguf ?? secondary.Gguf;
+            var shards = (preferred.ShardPaths != null && preferred.ShardPaths.Length > 0)
+                ? preferred.ShardPaths
+                : (secondary.ShardPaths ?? Array.Empty<string>());
+            var digests = (preferred.ShardDigests != null && preferred.ShardDigests.Length > 0)
+                ? preferred.ShardDigests
+                : (secondary.ShardDigests ?? Array.Empty<string>());
+            long sizeBytes = preferred.SizeBytes > 0 ? preferred.SizeBytes : secondary.SizeBytes;
+            string family = !string.IsNullOrWhiteSpace(preferred.Family) && !preferred.Family.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+                ? preferred.Family : secondary.Family;
+            string paramSize = !string.IsNullOrWhiteSpace(preferred.ParamSize) && !preferred.ParamSize.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+                ? preferred.ParamSize : secondary.ParamSize;
+            string quant = !string.IsNullOrWhiteSpace(preferred.Quant) && !preferred.Quant.Equals("GGUF", StringComparison.OrdinalIgnoreCase)
+                ? preferred.Quant : secondary.Quant;
+            int nativeCtx = preferred.NativeContextLength > 0 ? preferred.NativeContextLength : secondary.NativeContextLength;
+            return preferred with
+            {
+                Family = family,
+                ParamSize = paramSize,
+                Quant = quant,
+                SizeBytes = sizeBytes,
+                NativeContextLength = nativeCtx,
+                ShardPaths = shards,
+                ShardDigests = digests,
+                Gguf = gguf
+            };
+        }
+
+        void AddOrMerge(OllamaModelDescriptor? model)
+        {
+            if (model == null || string.IsNullOrWhiteSpace(model.Tag)) return;
+            string tag = model.Tag.Trim();
+            string shardSig = ComputeShardSignature(model);
+
+            if (byTag.TryGetValue(tag, out var existingByTag))
+            {
+                byTag[tag] = MergePair(existingByTag, model);
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(shardSig) && byShardSig.TryGetValue(shardSig, out string? existingTag)
+                && byTag.TryGetValue(existingTag, out var existingByShard))
+            {
+                byTag[existingTag] = MergePair(existingByShard, model);
+                return;
+            }
+
+            byTag[tag] = model;
+            if (!string.IsNullOrEmpty(shardSig))
+                byShardSig[shardSig] = tag;
+        }
+
+        if (primaryModels != null)
+        {
+            foreach (var m in primaryModels) AddOrMerge(m);
+        }
+        if (supplementalModels != null)
+        {
+            foreach (var m in supplementalModels) AddOrMerge(m);
+        }
+
+        // Preserve active model selection (including active standalone GGUF) if not already in the merged list
+        if (activeModel != null && !string.IsNullOrWhiteSpace(activeModel.Tag) && !byTag.ContainsKey(activeModel.Tag.Trim()))
+        {
+            var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
+                activeModel.SizeBytes,
+                activeModel.Gguf,
+                gpuTotalVramMb,
+                mode: SlotAllocationMode.Auto,
+                manualCount: 4,
+                kvCacheType: "auto");
+            var synthesized = new OllamaModelDescriptor(
+                Tag: activeModel.Tag.Trim(),
+                Digest: activeModel.Digest ?? "",
+                Family: string.IsNullOrWhiteSpace(activeModel.Family) ? "unknown" : activeModel.Family,
+                ParamSize: string.IsNullOrWhiteSpace(activeModel.ParamSize) ? "unknown" : activeModel.ParamSize,
+                Quant: string.IsNullOrWhiteSpace(activeModel.Quant) ? "GGUF" : activeModel.Quant,
+                SizeBytes: activeModel.SizeBytes,
+                NativeContextLength: activeModel.NativeContextLength > 0 ? activeModel.NativeContextLength : (activeModel.Gguf?.ContextLength ?? 32768),
+                ShardPaths: activeModel.GgufPaths ?? Array.Empty<string>(),
+                ShardDigests: string.IsNullOrWhiteSpace(activeModel.Digest) ? Array.Empty<string>() : new[] { activeModel.Digest },
+                Capabilities: activeModel.Capabilities ?? ModelCapabilityFlags.SafeDefault,
+                Gguf: activeModel.Gguf,
+                AutoSlotPreview: autoSlot);
+            AddOrMerge(synthesized);
+        }
+
+        string activeTag = activeModel?.Tag?.Trim() ?? "";
+        return byTag.Values
+            .OrderByDescending(m => !string.IsNullOrEmpty(activeTag) && m.Tag.Equals(activeTag, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(m => m.Tag, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    internal static string FormatModelCountSummary(IReadOnlyList<OllamaModelDescriptor> models)
+    {
+        if (models == null || models.Count == 0) return "";
+        int ollama = 0, hf = 0, localGguf = 0;
+        foreach (var m in models)
+        {
+            string src = OllamaCatalogService.ResolveModelSource(m);
+            if (src.Equals(OllamaCatalogService.SourceHuggingFace, StringComparison.OrdinalIgnoreCase)) hf++;
+            else if (src.Equals(OllamaCatalogService.SourceLocalGguf, StringComparison.OrdinalIgnoreCase)) localGguf++;
+            else ollama++;
+        }
+        var parts = new List<string>(3);
+        if (ollama > 0) parts.Add($"{ollama} Ollama");
+        if (hf > 0) parts.Add($"{hf} HuggingFace");
+        if (localGguf > 0) parts.Add($"{localGguf} Local GGUF");
+        return parts.Count > 0 ? $" ({string.Join(" · ", parts)})" : "";
+    }
+
     private async Task LoadModelsAsync(bool forceRefresh = false)
     {
         if (_configStore == null || _catalog == null) return;
@@ -540,6 +757,7 @@ public partial class EngineSettingsPanel : UserControl
             return;
 
         int gen = Interlocked.Increment(ref _loadModelsGeneration);
+        string? previouslySelectedTag = GetSelectedModel()?.Tag;
         RefreshModelsBtn.IsEnabled = false;
         try
         {
@@ -550,33 +768,44 @@ public partial class EngineSettingsPanel : UserControl
             {
                 bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
                 GpuVramHeaderText.Text = isClusterHost
-                    ? $"Fetching unified models from Main Server PC {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})..."
-                    : $"Fetching installed Ollama models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
+                    ? $"Scanning unified Ollama & Hugging Face models on Main Server PC {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})..."
+                    : $"Fetching Ollama & GGUF models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
                 if (_remoteFetchModelsAsync != null)
                 {
-                    models = await _remoteFetchModelsAsync(CancellationToken.None);
+                    var fetched = await _remoteFetchModelsAsync(CancellationToken.None);
                     long polledVram = App.Instance?.StatsPoller?.Latest?.Gpu is { Available: true, VramTotalMb: > 0 } lg ? lg.VramTotalMb : 0;
                     if (polledVram > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
                         _gpuTotalVramMb = polledVram;
+                    if (fetched.Count > 0) _lastRemoteModels = fetched;
+                    models = MergeModelListsForDisplay(fetched, fetched.Count == 0 ? _lastRemoteModels : null, cfg.ActiveModel, _gpuTotalVramMb);
                 }
                 else
                 {
                     var (remoteModels, remoteVramMb, fetchErr) = await DefaultRemoteFetchModelsAsync(cfg, forceRefresh, CancellationToken.None);
-                    models = remoteModels;
                     remoteFetchError = fetchErr;
                     if (remoteVramMb <= 0 && App.Instance?.StatsPoller?.Latest?.Gpu is { Available: true, VramTotalMb: > 0 } lg)
                         remoteVramMb = lg.VramTotalMb;
                     if (remoteVramMb > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
                         _gpuTotalVramMb = remoteVramMb;
+                    if (remoteModels.Count > 0) _lastRemoteModels = remoteModels;
+                    // On transient remote error keep last known server models so standalone GGUFs/Ollama models don't vanish
+                    var fallbackSupplemental = !string.IsNullOrWhiteSpace(fetchErr) && remoteModels.Count == 0
+                        ? _lastRemoteModels
+                        : null;
+                    models = MergeModelListsForDisplay(remoteModels, fallbackSupplemental, cfg.ActiveModel, _gpuTotalVramMb);
                 }
             }
             else if (!OfloConfigStore.UsesRemoteServerEngine(cfg))
             {
+                GpuVramHeaderText.Text = forceRefresh
+                    ? "Rescanning Ollama, Hugging Face, and local GGUF model folders..."
+                    : "Scanning local Ollama, Hugging Face, and GGUF models...";
                 long probedVram = await Task.Run(() =>
                     _gpuVramMbProvider != null ? _gpuVramMbProvider() : OllamaCatalogService.ProbeLocalGpuTotalVramMb());
                 if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
                 _gpuTotalVramMb = probedVram;
-                models = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb, modelsDirOverride: null, forceRefresh: forceRefresh));
+                var scanned = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb, modelsDirOverride: null, forceRefresh: forceRefresh));
+                models = MergeModelListsForDisplay(scanned, null, cfg.ActiveModel, _gpuTotalVramMb);
             }
             else
             {
@@ -587,11 +816,17 @@ public partial class EngineSettingsPanel : UserControl
 
             _suppressUiEvents = true;
             ModelComboBox.Items.Clear();
+            int prevIdx = -1;
             int activeIdx = -1;
             for (int i = 0; i < models.Count; i++)
             {
                 var item = new ModelChoiceItem(models[i]);
                 ModelComboBox.Items.Add(item);
+                if (!string.IsNullOrWhiteSpace(previouslySelectedTag)
+                    && models[i].Tag.Equals(previouslySelectedTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    prevIdx = i;
+                }
                 if (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag)
                     && models[i].Tag.Equals(cfg.ActiveModel.Tag, StringComparison.OrdinalIgnoreCase))
                 {
@@ -600,25 +835,30 @@ public partial class EngineSettingsPanel : UserControl
             }
             if (ModelComboBox.Items.Count > 0)
             {
-                ModelComboBox.SelectedIndex = activeIdx >= 0 ? activeIdx : 0;
+                ModelComboBox.SelectedIndex = prevIdx >= 0 ? prevIdx : (activeIdx >= 0 ? activeIdx : 0);
             }
             _suppressUiEvents = false;
 
             string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB VRAM" : "VRAM probe unavailable";
             string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
+            string breakdown = FormatModelCountSummary(models);
             if (!string.IsNullOrWhiteSpace(remoteFetchError) && models.Count == 0)
             {
                 GpuVramHeaderText.Text = $"Could not fetch models from {hostName}: {remoteFetchError}";
             }
+            else if (!string.IsNullOrWhiteSpace(remoteFetchError))
+            {
+                GpuVramHeaderText.Text = $"{models.Count} cached model{(models.Count == 1 ? "" : "s")}{breakdown} · {hostName} unreachable ({remoteFetchError})";
+            }
             else if (OfloConfigStore.IsClusterConsumerHost(cfg))
             {
-                GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")} · {vramLabel}";
+                GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")}{breakdown} · {vramLabel}";
             }
             else
             {
                 GpuVramHeaderText.Text = targetMode == EngineTargetMode.ClientPaired
-                    ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName} · {vramLabel}"
-                    : $"{models.Count} local model{(models.Count == 1 ? "" : "s")} · {vramLabel}";
+                    ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName}{breakdown} · {vramLabel}"
+                    : $"{models.Count} local model{(models.Count == 1 ? "" : "s")}{breakdown} · {vramLabel}";
             }
 
             RecalculateVramPreview();
@@ -792,17 +1032,22 @@ public partial class EngineSettingsPanel : UserControl
         var selected = GetSelectedModel();
         if (selected == null)
         {
-            SelectedModelTitle.Text = "No installed Ollama models detected";
+            SelectedModelTitle.Text = "No local Ollama or GGUF models detected";
             SelectedModelArchText.Text = "None";
             SelectedModelQuantText.Text = "—";
             SelectedModelContextText.Text = "—";
-            SelectedModelMeta.Text = "Pull a model below (e.g. qwen2.5-coder:14b) or verify Ollama Models Dir in General (Advanced).";
+            if (SelectedModelSourceText != null)
+            {
+                SelectedModelSourceText.Text = "";
+                SelectedModelSourceText.Visibility = Visibility.Collapsed;
+            }
+            SelectedModelMeta.Text = "Pull an Ollama model below, download a Hugging Face GGUF, or click Refresh after adding models.";
             ApplyFitBadgeStyle(SelectedModelFitBadge, SelectedModelFitText, VramFitStatus.UnknownHardware);
             ContextNativeLimitText.Text = "Auto · up to model max";
             VramSummaryHeaderText.Text = $"{_selectedManualSlots} slots · Pending model · {_selectedKvType.ToUpperInvariant()}";
             VramSummaryFitText.Text = "No Model";
             VramSummaryFitText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
-            VramEquationText.Text = "Install or select an Ollama model to compute exact GQA / hybrid-layer KV cache math.";
+            VramEquationText.Text = "Install or select an Ollama, Hugging Face, or local GGUF model to compute exact GQA / hybrid-layer KV cache math.";
             ContextTradeoffBanner.Content = OptionTradeoffCatalog.ForContextWindow(_selectedContextMode, _selectedManualContextTokens, 131072);
             KvTradeoffBanner.Content = OptionTradeoffCatalog.ForKvCacheType(_selectedKvType, "q8_0");
             SlotsTradeoffBanner.Content = OptionTradeoffCatalog.ForSlotAllocation(_selectedMode, _selectedManualSlots);
@@ -810,11 +1055,16 @@ public partial class EngineSettingsPanel : UserControl
         }
 
         double gb = selected.SizeBytes / (1024.0 * 1024.0 * 1024.0);
+        string sourceLabel = OllamaCatalogService.ResolveModelSource(selected);
+        string? generalName = OllamaCatalogService.ResolveGeneralName(selected);
         int nativeMax = Math.Max(4096, selected.NativeContextLength > 0 ? selected.NativeContextLength : (selected.Gguf?.ContextLength ?? 32768));
         var capTags = new List<string>
         {
-            selected.Capabilities.CanStageForLlamaServer ? "llama-server" : "ollama fallback"
+            sourceLabel,
+            selected.Capabilities.CanStageForLlamaServer ? "oflo-engine" : "ollama fallback"
         };
+        if (selected.ShardPaths != null && selected.ShardPaths.Length > 1)
+            capTags.Add($"{selected.ShardPaths.Length} shards");
         if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp");
         else if (selected.Capabilities.CanStageForLlamaServer) capTags.Add("ngram-simple");
         if (selected.Capabilities.IsMoe) capTags.Add("MoE");
@@ -829,6 +1079,19 @@ public partial class EngineSettingsPanel : UserControl
         SelectedModelContextText.Text = selected.Capabilities.IsMoe
             ? $"{nativeMax / 1024}K · MoE"
             : $"{nativeMax / 1024}K";
+        if (SelectedModelSourceText != null)
+        {
+            var srcParts = new List<string> { $"Source: {sourceLabel}" };
+            if (!string.IsNullOrWhiteSpace(generalName)
+                && !generalName.Equals(selected.Tag, StringComparison.OrdinalIgnoreCase))
+            {
+                srcParts.Add(generalName!);
+            }
+            if (selected.ShardPaths != null && selected.ShardPaths.Length > 1)
+                srcParts.Add($"{selected.ShardPaths.Length} shards");
+            SelectedModelSourceText.Text = string.Join(" · ", srcParts);
+            SelectedModelSourceText.Visibility = Visibility.Visible;
+        }
         SelectedModelMeta.Text = string.Join(" · ", capTags);
 
         var computed = StrataPlanClient.BuildPreviewSlotConfig(
@@ -1189,17 +1452,33 @@ public partial class EngineSettingsPanel : UserControl
 
         if (forceRefresh && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
         {
-            bool allowDirect = OfloConfigStore.IsClusterConsumerHost(cfg)
-                && (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
-            if (LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowDirect, out string safeIp, out _))
+            bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(cfg);
+            string? liveHost = App.Instance?.StatsPoller?.ActiveServerHost;
+            var candidateIps = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(liveHost)
+                && !string.Equals(liveHost.Trim(), "127.0.0.1", StringComparison.Ordinal)
+                && !string.Equals(liveHost.Trim(), "localhost", StringComparison.OrdinalIgnoreCase))
             {
+                candidateIps.Add(liveHost.Trim());
+            }
+            if (!candidateIps.Contains(cfg.LanHost.Ip.Trim(), StringComparer.OrdinalIgnoreCase))
+                candidateIps.Add(cfg.LanHost.Ip.Trim());
+
+            string token = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+            int monitorPort = cfg.LanHost.MonitorPort is >= 1 and <= 65535 ? cfg.LanHost.MonitorPort : LanStatsServer.DefaultPort;
+
+            foreach (string rawIp in candidateIps)
+            {
+                if (!LanAddressPolicy.TryValidateClusterLanIp(rawIp, allowDirect, out string safeIp, out _))
+                    continue;
                 try
                 {
-                    using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-                    string token = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+                    using var http = OfloHttpClients.CreateLanClient(
+                        timeout: TimeSpan.FromSeconds(20),
+                        connectTimeout: TimeSpan.FromSeconds(3));
                     using var req = new System.Net.Http.HttpRequestMessage(
                         System.Net.Http.HttpMethod.Get,
-                        $"http://{safeIp}:{cfg.LanHost.MonitorPort}/oflo/models?refresh=1");
+                        $"http://{safeIp}:{monitorPort}/oflo/models?refresh=1");
                     if (!string.IsNullOrWhiteSpace(token))
                         req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
                     using var resp = await http.SendAsync(req, ct);

@@ -218,6 +218,18 @@ pub fn is_valid_probe_datagram(
     sender_ip: IpAddr,
     allow_loopback_for_test: bool,
 ) -> bool {
+    is_valid_probe_datagram_with_policy(datagram, sender_ip, allow_loopback_for_test, false)
+}
+
+/// Cluster / Direct-Ethernet aware UDP `:11437` probe validator.
+/// Permits RFC1918 LAN plus `169.254.0.0/16` when `allow_wired_link_local == true`,
+/// while strictly rejecting Tailscale `100.64.0.0/10` and public IPs.
+pub fn is_valid_probe_datagram_with_policy(
+    datagram: &[u8],
+    sender_ip: IpAddr,
+    allow_loopback_for_test: bool,
+    allow_wired_link_local: bool,
+) -> bool {
     if datagram.is_empty() || datagram.len() > 512 {
         return false;
     }
@@ -226,6 +238,7 @@ pub fn is_valid_probe_datagram(
         return false;
     }
     let allowed = lan_policy::is_rfc1918_lan(sender)
+        || (allow_wired_link_local && lan_policy::is_rfc3927_link_local(sender))
         || (allow_loopback_for_test && lan_policy::is_loopback(sender));
     if !allowed {
         return false;
@@ -509,10 +522,12 @@ impl LanDiscoveryService {
                                     let (mode, pref_nic) = provider();
                                     let allow_ll = mode.allows_wired_link_local();
                                     let peer_ip = lan_policy::normalize_ip(peer.ip());
-                                    let probe_ok = is_valid_probe_datagram(&buf[..len], peer_ip, false)
-                                        || (allow_ll
-                                            && lan_policy::is_rfc3927_link_local(peer_ip)
-                                            && has_probe_protocol(&buf[..len]));
+                                    let probe_ok = is_valid_probe_datagram_with_policy(
+                                        &buf[..len],
+                                        peer_ip,
+                                        false,
+                                        allow_ll,
+                                    );
                                     if probe_ok {
                                         let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_nic.as_deref());
                                         if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
@@ -530,7 +545,23 @@ impl LanDiscoveryService {
                                                 Some(cluster_port),
                                                 chosen.iface.link_class,
                                             ) {
-                                                let _ = sock.send_to(&payload, peer).await;
+                                                // For direct-Ethernet 169.254/16 peers on multi-homed Windows hosts,
+                                                // send via an interface-bound socket so the reply exits the exact
+                                                // physical Ethernet NIC instead of being misrouted over Wi-Fi.
+                                                let sent_via_iface = if chosen.is_link_local {
+                                                    if let Ok(iface_sock) =
+                                                        bind_broadcast_udp_socket(chosen.iface.address)
+                                                    {
+                                                        iface_sock.send_to(&payload, peer).await.is_ok()
+                                                    } else {
+                                                        false
+                                                    }
+                                                } else {
+                                                    false
+                                                };
+                                                if !sent_via_iface {
+                                                    let _ = sock.send_to(&payload, peer).await;
+                                                }
                                             }
                                         }
                                     }
@@ -631,5 +662,20 @@ mod cluster_beacon_tests {
         let s2 = bind_shared_udp_listener(port)
             .expect("second shared UDP listener on same port must succeed with SO_REUSEADDR");
         assert_eq!(s2.local_addr().unwrap().port(), port);
+    }
+
+    #[test]
+    fn probe_validator_allows_wired_link_local_when_enabled_and_blocks_tailscale_public() {
+        let probe = format!(r#"{{"proto":"{PROBE_PROTOCOL}"}}"#).into_bytes();
+        let ll: IpAddr = "169.254.42.10".parse().unwrap();
+        let rfc: IpAddr = "192.168.1.20".parse().unwrap();
+        let ts: IpAddr = "100.64.0.1".parse().unwrap();
+        let pub_ip: IpAddr = "8.8.8.8".parse().unwrap();
+
+        assert!(is_valid_probe_datagram(&probe, rfc, false));
+        assert!(!is_valid_probe_datagram(&probe, ll, false));
+        assert!(is_valid_probe_datagram_with_policy(&probe, ll, false, true));
+        assert!(!is_valid_probe_datagram_with_policy(&probe, ts, false, true));
+        assert!(!is_valid_probe_datagram_with_policy(&probe, pub_ip, false, true));
     }
 }

@@ -32,6 +32,34 @@ public sealed record OfloHostInfo(
     [property: JsonPropertyName("nodeMode")] string NodeMode = ""
 );
 
+public sealed record OfloHostStatusResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("app")] string App,
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("role")] OfloRole Role,
+    [property: JsonPropertyName("nodeMode")] string NodeMode,
+    [property: JsonPropertyName("isCoordinator")] bool IsCoordinator,
+    [property: JsonPropertyName("boundAddress")] string BoundAddress,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("routerPort")] int RouterPort,
+    [property: JsonPropertyName("engineMode")] string EngineMode,
+    [property: JsonPropertyName("routerHealthy")] bool RouterHealthy,
+    [property: JsonPropertyName("inferenceLoading")] bool InferenceLoading,
+    [property: JsonPropertyName("serverOnline")] bool ServerOnline,
+    [property: JsonPropertyName("activeModel")] string ActiveModel,
+    [property: JsonPropertyName("slots")] int Slots,
+    [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
+    [property: JsonPropertyName("pairedClientsCount")] int PairedClientsCount,
+    [property: JsonPropertyName("lanIps")] string[] LanIps,
+    [property: JsonPropertyName("networkLinkMode")] ClusterNetworkLinkMode NetworkLinkMode,
+    [property: JsonPropertyName("transportMode")] ClusterTransportMode TransportMode,
+    [property: JsonPropertyName("allowWiredLinkLocal")] bool AllowWiredLinkLocal,
+    [property: JsonPropertyName("gpuName")] string GpuName,
+    [property: JsonPropertyName("vramTotalMb")] int VramTotalMb,
+    [property: JsonPropertyName("vramUsedMb")] int VramUsedMb,
+    [property: JsonPropertyName("configVersion")] long ConfigVersion
+);
+
 public sealed record OfloUpdateStatusResponse(
     [property: JsonPropertyName("ok")] bool Ok,
     [property: JsonPropertyName("appVersion")] string AppVersion,
@@ -209,9 +237,20 @@ public sealed class OfloControlClient : IDisposable
             connectTimeout: TimeSpan.FromSeconds(3));
 
     public static bool TryBuildValidatedBaseUri(string? hostIp, int monitorPort, out Uri? baseUri, out string error)
+        => TryBuildValidatedBaseUri(hostIp, monitorPort, allowEthernetDirectLinkLocal: false, out baseUri, out error);
+
+    public static bool TryBuildValidatedBaseUri(
+        string? hostIp,
+        int monitorPort,
+        bool allowEthernetDirectLinkLocal,
+        out Uri? baseUri,
+        out string error)
     {
         baseUri = null;
-        if (!LanAddressPolicy.TryValidateManualLanIp(hostIp, out string normalizedIp, out error))
+        bool valid = allowEthernetDirectLinkLocal
+            ? LanAddressPolicy.TryValidateClusterLanIp(hostIp, allowEthernetDirectLinkLocal: true, out string normalizedIp, out error)
+            : LanAddressPolicy.TryValidateManualLanIp(hostIp, out normalizedIp, out error);
+        if (!valid)
             return false;
 
         int port = monitorPort is >= 1 and <= 65535 ? monitorPort : LanStatsServer.DefaultPort;
@@ -223,7 +262,7 @@ public sealed class OfloControlClient : IDisposable
     {
         if (_configStore == null) return false;
         var cfg = _configStore.Load();
-        return OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        return LanDiscoveryService.ResolveLinkPolicy(cfg).AllowWiredLinkLocal;
     }
 
     private bool TryResolveTarget(
@@ -353,6 +392,24 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
+    public Task<OfloApiResult<OfloHostStatusResponse>> GetStatusAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonAsync<OfloHostStatusResponse>(
+            HttpMethod.Get,
+            "/oflo/status",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+    }
+
     public async Task<OfloApiResult<PairClaimResponse>> ClaimPairAsync(
         string hostIp,
         string pin,
@@ -408,14 +465,29 @@ public sealed class OfloControlClient : IDisposable
 
             bool keepCluster = preserveClusterRole || localCfg.Role == OfloRole.Cluster;
             var existingCluster = localCfg.Cluster ?? ClusterConfigDto.Default;
+            bool pairedViaDirectLinkLocal = IPAddress.TryParse(normalizedIp, out var pairedAddr)
+                && LanAddressPolicy.IsApipaLinkLocal(pairedAddr);
+            var effectiveLinkMode = pairedViaDirectLinkLocal
+                && (localCfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi
+                    || existingCluster.TransportMode is ClusterTransportMode.WifiLan or ClusterTransportMode.EthernetSwitch)
+                ? ClusterNetworkLinkMode.Ethernet
+                : localCfg.NetworkLinkMode;
+            var effectiveTransportMode = pairedViaDirectLinkLocal
+                && !existingCluster.TransportMode.AllowsWiredLinkLocal()
+                ? ClusterTransportMode.EthernetDirect
+                : existingCluster.TransportMode;
+
             var localWithBinding = keepCluster
                 ? localCfg with
                 {
                     Role = OfloRole.Cluster,
+                    NetworkLinkMode = effectiveLinkMode,
                     Cluster = existingCluster with
                     {
                         Enabled = true,
-                        NodeMode = ClusterMachineRole.Host
+                        NodeMode = ClusterMachineRole.Host,
+                        NetworkLinkMode = effectiveLinkMode,
+                        TransportMode = effectiveTransportMode
                     },
                     LanHost = binding,
                     LastKnownLanHost = binding
@@ -423,52 +495,80 @@ public sealed class OfloControlClient : IDisposable
                 : localCfg with
                 {
                     Role = OfloRole.Client,
+                    NetworkLinkMode = effectiveLinkMode,
+                    Cluster = existingCluster with
+                    {
+                        NetworkLinkMode = effectiveLinkMode,
+                        TransportMode = effectiveTransportMode
+                    },
                     LanHost = binding,
                     LastKnownLanHost = binding
                 };
 
             var updated = OfloConfigStore.MergeRemoteHostConfig(localWithBinding, remoteCfg);
+            bool effectiveAllowLl = allowEthernetDirectLinkLocal
+                || pairedViaDirectLinkLocal
+                || effectiveTransportMode.AllowsWiredLinkLocal();
+            var mergedClusterBase = updated.Cluster ?? ClusterConfigDto.Default;
+            var peerIps = new List<string> { normalizedIp };
+            if (claimed.LanIps is { Length: > 0 })
+            {
+                foreach (var extraRaw in claimed.LanIps)
+                {
+                    if (LanAddressPolicy.TryValidateClusterLanIp(
+                            extraRaw,
+                            allowEthernetDirectLinkLocal: effectiveAllowLl,
+                            out string cleanExtra,
+                            out _)
+                        && !peerIps.Exists(p => string.Equals(p, cleanExtra, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        peerIps.Add(cleanExtra);
+                    }
+                }
+            }
+            if (existingCluster.ManualPeerIps != null)
+            {
+                foreach (var oldIp in existingCluster.ManualPeerIps)
+                {
+                    if (LanAddressPolicy.TryValidateClusterLanIp(
+                            oldIp,
+                            allowEthernetDirectLinkLocal: effectiveAllowLl,
+                            out string cleanOld,
+                            out _)
+                        && !peerIps.Exists(p => string.Equals(p, cleanOld, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        peerIps.Add(cleanOld);
+                    }
+                }
+            }
+
             if (keepCluster)
             {
-                var mergedCluster = updated.Cluster ?? ClusterConfigDto.Default;
-                var peerIps = new List<string> { normalizedIp };
-                if (claimed.LanIps is { Length: > 0 })
-                {
-                    foreach (var extraRaw in claimed.LanIps)
-                    {
-                        if (LanAddressPolicy.TryValidateClusterLanIp(
-                                extraRaw,
-                                allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal || existingCluster.TransportMode.AllowsWiredLinkLocal(),
-                                out string cleanExtra,
-                                out _)
-                            && !peerIps.Exists(p => string.Equals(p, cleanExtra, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            peerIps.Add(cleanExtra);
-                        }
-                    }
-                }
-                if (existingCluster.ManualPeerIps != null)
-                {
-                    foreach (var oldIp in existingCluster.ManualPeerIps)
-                    {
-                        string trimmed = (oldIp ?? "").Trim();
-                        if (!string.IsNullOrEmpty(trimmed)
-                            && !peerIps.Exists(p => string.Equals(p, trimmed, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            peerIps.Add(trimmed);
-                        }
-                    }
-                }
                 updated = updated with
                 {
                     Role = OfloRole.Cluster,
-                    Cluster = mergedCluster with
+                    NetworkLinkMode = effectiveLinkMode,
+                    Cluster = mergedClusterBase with
                     {
                         Enabled = true,
                         NodeMode = ClusterMachineRole.Host,
                         ContributeHostHardware = existingCluster.ContributeHostHardware,
-                        NetworkLinkMode = existingCluster.NetworkLinkMode,
-                        TransportMode = existingCluster.TransportMode,
+                        NetworkLinkMode = effectiveLinkMode,
+                        TransportMode = effectiveTransportMode,
+                        ManualPeerIps = peerIps
+                    }
+                };
+            }
+            else
+            {
+                updated = updated with
+                {
+                    Role = OfloRole.Client,
+                    NetworkLinkMode = effectiveLinkMode,
+                    Cluster = mergedClusterBase with
+                    {
+                        NetworkLinkMode = effectiveLinkMode,
+                        TransportMode = effectiveTransportMode,
                         ManualPeerIps = peerIps
                     }
                 };
@@ -913,8 +1013,7 @@ public sealed class OfloControlClient : IDisposable
     {
         if (_configStore == null) return true;
         var cfg = _configStore.Load();
-        return OfloConfigStore.AllowsWiredLinkLocal(cfg)
-            || (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+        return LanDiscoveryService.ResolveLinkPolicy(cfg).AllowWiredLinkLocal;
     }
 
     public Task<OfloApiResult<ClusterStatusSnapshot>> GetClusterStatusAsync(
@@ -1645,7 +1744,7 @@ public sealed class OfloControlClient : IDisposable
         var client = httpOverride ?? RouterProbeHttp;
         string baseUrl = $"http://{hostIp.Trim()}:{port}";
 
-        foreach (string path in new[] { "/router/health", "/health" })
+        foreach (string path in new[] { "/router/health", "/health", "/api/tags" })
         {
             try
             {

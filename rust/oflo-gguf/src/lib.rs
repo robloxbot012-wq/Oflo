@@ -13,8 +13,8 @@ pub mod tokenizer;
 
 pub use chat_template::{format_chat_prompt, ChatMessage, ChatTemplateKind};
 pub use header::{
-    GgufHeader, GgufModelMeta, GgufTensorInfo, GgufValue, GgufValueType, GGUF_DEFAULT_ALIGNMENT,
-    GGUF_MAGIC,
+    arch_metadata_prefixes, GgufHeader, GgufModelMeta, GgufTensorInfo, GgufValue, GgufValueType,
+    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC,
 };
 pub use quant::{
     bf16_to_f32, calc_tensor_byte_len, e8m0_to_f32_half, f16_to_f32, f32_to_bf16, f32_to_f16,

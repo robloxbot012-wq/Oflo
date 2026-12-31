@@ -34,11 +34,16 @@ impl ChatTemplateKind {
                 return Self::Mistral;
             }
         }
-        let arch = header.get_str("general.architecture").unwrap_or("");
+        let arch = header
+            .get_str("general.architecture")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if arch.contains("qwen") || arch.contains("glm") {
             Self::ChatMl
         } else if arch.contains("deepseek") {
             Self::DeepSeek
+        } else if arch.contains("mistral") || arch.contains("mixtral") {
+            Self::Mistral
         } else if arch.contains("llama") {
             Self::Llama3
         } else {
@@ -163,5 +168,51 @@ mod tests {
         assert!(llama.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
         let ds = format_chat_prompt(ChatTemplateKind::DeepSeek, &msgs, true);
         assert!(ds.contains("<｜User｜>2+2?<｜Assistant｜>"));
+    }
+
+    #[test]
+    fn detects_chat_template_for_deepseek41_mistral_and_llama() {
+        use crate::header::{GgufHeader, GgufValue};
+        use rustc_hash::FxHashMap;
+
+        let make_hdr = |arch: &str| {
+            let mut metadata = FxHashMap::default();
+            metadata.insert(
+                "general.architecture".to_string(),
+                GgufValue::String(arch.to_string()),
+            );
+            GgufHeader {
+                version: 3,
+                alignment: 32,
+                data_offset: 32,
+                metadata,
+                tensors: Vec::new(),
+            }
+        };
+
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("deepseek41")),
+            ChatTemplateKind::DeepSeek
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("DeepSeek41")),
+            ChatTemplateKind::DeepSeek
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("mistral3")),
+            ChatTemplateKind::Mistral
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("mixtral")),
+            ChatTemplateKind::Mistral
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("llama4")),
+            ChatTemplateKind::Llama3
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_from_header(&make_hdr("qwen3moe")),
+            ChatTemplateKind::ChatMl
+        );
     }
 }

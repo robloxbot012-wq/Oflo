@@ -93,11 +93,13 @@ impl LanPairingManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         expire_pin_if_needed(&mut st, now);
         let cfg = self.config_store.load();
-        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
-            lan_policy::get_local_cluster_ips(
-                crate::cluster::models::ClusterTransportMode::Auto,
-                cfg.cluster.preferred_nic_name.as_deref(),
-            )
+        let lan_ips = if crate::config::allows_wired_link_local(&cfg) {
+            let eff_mode = if cfg.cluster.transport_mode.allows_wired_link_local() {
+                cfg.cluster.transport_mode
+            } else {
+                crate::cluster::models::ClusterTransportMode::Auto
+            };
+            lan_policy::get_local_cluster_ips(eff_mode, cfg.cluster.preferred_nic_name.as_deref())
         } else {
             lan_policy::get_local_lan_ips()
         };
@@ -142,11 +144,13 @@ impl LanPairingManager {
         }
 
         let cfg = self.config_store.load();
-        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
-            lan_policy::get_local_cluster_ips(
-                crate::cluster::models::ClusterTransportMode::Auto,
-                cfg.cluster.preferred_nic_name.as_deref(),
-            )
+        let lan_ips = if crate::config::allows_wired_link_local(&cfg) {
+            let eff_mode = if cfg.cluster.transport_mode.allows_wired_link_local() {
+                cfg.cluster.transport_mode
+            } else {
+                crate::cluster::models::ClusterTransportMode::Auto
+            };
+            lan_policy::get_local_cluster_ips(eff_mode, cfg.cluster.preferred_nic_name.as_deref())
         } else {
             lan_policy::get_local_lan_ips()
         };
@@ -197,9 +201,7 @@ impl LanPairingManager {
     ) -> PairClaimResult {
         let norm_ip = lan_policy::normalize_ip(remote_ip);
         let cfg_for_policy = self.config_store.load();
-        let allow_wired_ll = (cfg_for_policy.role == crate::models::OfloRole::Cluster
-            || cfg_for_policy.cluster.enabled)
-            && cfg_for_policy.cluster.transport_mode.allows_wired_link_local();
+        let allow_wired_ll = crate::config::allows_wired_link_local(&cfg_for_policy);
         let ip_allowed = lan_policy::is_trusted_lan_or_loopback(norm_ip)
             || (allow_wired_ll && lan_policy::is_trusted_cluster_peer_ip(norm_ip, true));
         if !ip_allowed {
@@ -532,5 +534,72 @@ fn resolve_host_lan_ip_for_client(client_ip: IpAddr) -> String {
         "127.0.0.1".to_string()
     } else {
         matched
+    }
+}
+
+#[cfg(test)]
+mod host_direct_ethernet_pairing_tests {
+    use super::*;
+    use crate::cluster::models::ClusterNetworkLinkMode;
+    use crate::models::OfloRole;
+
+    #[test]
+    fn host_role_allows_direct_ethernet_169_254_pairing_and_blocks_tailscale_public_wifi() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mut cfg = store.load();
+        cfg.role = OfloRole::Host;
+        cfg.network_link_mode = ClusterNetworkLinkMode::Ethernet;
+        store.save(cfg, false).unwrap();
+
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let started = mgr.start_pairing(11434, 11435);
+
+        // Tailscale and public IPs remain strictly blocked
+        let ts_res = mgr.claim_pin(
+            "100.64.5.1".parse().unwrap(),
+            &started.pin,
+            "TS",
+            11434,
+            11435,
+        );
+        assert_eq!(ts_res.outcome, PairClaimOutcome::ForbiddenIp);
+        assert_eq!(ts_res.status_code, 403);
+
+        let pub_res = mgr.claim_pin(
+            "8.8.8.8".parse().unwrap(),
+            &started.pin,
+            "Pub",
+            11434,
+            11435,
+        );
+        assert_eq!(pub_res.outcome, PairClaimOutcome::ForbiddenIp);
+        assert_eq!(pub_res.status_code, 403);
+
+        // Direct Ethernet 169.254.x.x succeeds cleanly in Host mode!
+        let ll_res = mgr.claim_pin(
+            "169.254.42.11".parse().unwrap(),
+            &started.pin,
+            "DirectEthClient",
+            11434,
+            11435,
+        );
+        assert_eq!(ll_res.outcome, PairClaimOutcome::Success);
+        assert_eq!(ll_res.status_code, 200);
+        assert!(ll_res.response.is_some());
+
+        // Switching Host to Wi-Fi-only blocks 169.254.x.x pairing claims
+        let mut wifi_cfg = store.load();
+        wifi_cfg.network_link_mode = ClusterNetworkLinkMode::Wifi;
+        store.save(wifi_cfg, false).unwrap();
+        let started2 = mgr.start_pairing(11434, 11435);
+        let ll_blocked = mgr.claim_pin(
+            "169.254.42.12".parse().unwrap(),
+            &started2.pin,
+            "WifiBlocked",
+            11434,
+            11435,
+        );
+        assert_eq!(ll_blocked.outcome, PairClaimOutcome::ForbiddenIp);
     }
 }

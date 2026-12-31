@@ -25,6 +25,7 @@ public sealed partial class StatsPoller : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly object _hostServerLock = new();
     private LanStatsServer? _hostServer;
+    internal Func<Task>? FirewallEnsureOverride { get; set; }
     private int _disposed;
     private readonly PeerCircuitBreaker _peerBreaker = new();
     private static readonly ThrottledTraceLogger StaticLog = new("StatsPoller");
@@ -790,7 +791,7 @@ public sealed partial class StatsPoller : IDisposable
 
             var ofloCfg = _ofloStore.Load();
             bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(ofloCfg);
-            bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
+            bool allowDirect = LanDiscoveryService.ResolveLinkPolicy(ofloCfg).AllowWiredLinkLocal;
 
             void AddLan(string? raw, bool allowClusterDirect)
             {
@@ -1652,6 +1653,8 @@ public sealed partial class StatsPoller : IDisposable
                     ollamaCatalog: _ollamaCatalog,
                     engineOrchestrator: _engineOrchestrator);
                 ApplyHostServicesToServer(srv);
+                if (FirewallEnsureOverride != null)
+                    srv.FirewallEnsureOverride = FirewallEnsureOverride;
                 srv.Start();
                 Interlocked.Exchange(ref _hostServer, srv);
             }
@@ -1936,13 +1939,25 @@ public sealed partial class StatsPoller : IDisposable
         var routerSnap = routerTask.Result;
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
+        await EvaluateConnectionHealthAndSelfHealAsync(snap, pollCfg);
         if (routerSnap != null && snap.SourceKind != SnapshotSourceKind.CachedFallback)
         {
-            snap.ServerOnline = true;
+            // Never mark ServerOnline=true solely from HTTP 200 /router/status when remote :11434 health probe
+            // failed (503 / firewalled) or when local host server already determined the inference backend is dead.
+            bool routerHealthAllowsOnline = OfloConfigStore.UsesRemoteServerEngine(pollCfg)
+                ? LatestConnectionHealth.RouterReachable
+                : (snap.ServerOnline || (!routerSnap.Locked && Volatile.Read(ref _hostServer) == null && routerSnap.Slots.Count > 0));
+            if (routerHealthAllowsOnline)
+                snap.ServerOnline = true;
             if (snap.CurrentTps <= 0.1 && routerSnap.Mtp != null && routerSnap.Mtp.StrataDecodeTps > 0.1)
                 snap.CurrentTps = routerSnap.Mtp.StrataDecodeTps;
         }
-        await EvaluateConnectionHealthAndSelfHealAsync(snap, pollCfg);
+        if (OfloConfigStore.UsesRemoteServerEngine(pollCfg)
+            && LatestConnectionHealth.MonitorReachable
+            && !LatestConnectionHealth.RouterReachable)
+        {
+            snap.ServerOnline = false;
+        }
         Latest = snap;
         SnapshotUpdated?.Invoke(snap);
     }
@@ -1991,7 +2006,9 @@ public sealed partial class StatsPoller : IDisposable
                 candidates.RemoveAll(h => string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
         }
 
-        int routerPort = cfg.LanHost?.RouterPort is >= 1 and <= 65535 ? cfg.LanHost.RouterPort : 11434;
+        int routerPort = (Volatile.Read(ref _hostServer) != null || !usesRemote)
+            ? 11434
+            : (cfg.LanHost?.RouterPort is >= 1 and <= 65535 ? cfg.LanHost.RouterPort : 11434);
         var (planned, allOpen) = SelectPeersWithCircuitBreaker(candidates, _ => routerPort);
         foreach (var (host, port) in planned)
         {
@@ -2566,6 +2583,12 @@ public sealed partial class StatsPoller : IDisposable
         if (_lastRemoteSnap != null && _consecutiveRemoteFailures < 3 && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 6)
         {
             return _lastRemoteSnap;
+        }
+
+        if (ofloCfg.Role == OfloRole.Client && ofloCfg.LanHost != null && !string.IsNullOrWhiteSpace(ofloCfg.LanHost.Ip))
+        {
+            // Paired Client PCs whose Main Server is unreachable must NOT fall back to local 127.0.0.1 Ollama.
+            return BuildDisconnectedClusterHostSnapshot(ofloCfg, $"Main Server PC unreachable ({ofloCfg.LanHost.Ip})");
         }
 
         // Fallback: Host monitor isn't reachable — poll local/LAN Ollama /api/ps directly + show local telemetry

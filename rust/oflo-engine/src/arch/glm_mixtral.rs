@@ -25,8 +25,8 @@ use std::collections::HashMap;
 pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
     let mut specs = Vec::with_capacity(hp.block_count);
     let is_glm = matches!(hp.arch, ModelArchKind::Glm4 | ModelArchKind::Glm4Moe);
-    let is_moe = hp.arch == ModelArchKind::Mixtral
-        || (hp.arch == ModelArchKind::Glm4Moe && hp.expert_count > 1);
+    let is_moe = matches!(hp.arch, ModelArchKind::Mixtral | ModelArchKind::Glm4Moe)
+        && hp.expert_count > 1;
 
     for l in 0..hp.block_count {
         let is_mtp = l >= hp.backbone_blocks;

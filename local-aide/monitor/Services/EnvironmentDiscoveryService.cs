@@ -6,11 +6,19 @@ using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
 
+internal sealed record LocalModelScanRoot(
+    string Path,
+    string DefaultSource,
+    int MaxDepth,
+    bool IsHuggingFaceHubRoot = false,
+    bool IsDownloads = false
+);
+
 /// <summary>
 /// Provider-neutral zero-config auto-detector &amp; verifier for all Oflo runtime paths:
 /// Claude Code, Codex CLI, Cursor, Antigravity, Graphify AST Engine (Default ON),
-/// Ollama Models Store, Ollama CLI, Training Directory, GPU Server Mode Toolkit,
-/// and all detected/connected harnesses.
+/// Ollama Models Store (plus Hugging Face / local GGUF model roots), Ollama CLI,
+/// Training Directory, GPU Server Mode Toolkit, and all detected/connected harnesses.
 /// </summary>
 public sealed class EnvironmentDiscoveryService
 {
@@ -19,6 +27,7 @@ public sealed class EnvironmentDiscoveryService
     private readonly ServerModeController _serverModeController;
 
     public Func<string, string?>? EnvVarOverride { get; set; }
+    internal Func<string[]>? FixedDriveRootsOverride { get; set; }
 
     public EnvironmentDiscoveryService(
         OfloConfigStore configStore,
@@ -30,12 +39,356 @@ public sealed class EnvironmentDiscoveryService
         _serverModeController = serverModeController ?? new ServerModeController();
     }
 
+    public IReadOnlyList<string> DiscoverOllamaModelRoots(OfloConfig? cfg = null)
+        => DiscoverOllamaModelRoots(cfg ?? _configStore.Load(), EnvVarOverride, FixedDriveRootsOverride);
+
+    public IReadOnlyList<string> DiscoverHuggingFaceAndGgufRoots(OfloConfig? cfg = null)
+        => DiscoverLocalGgufScanRoots(cfg ?? _configStore.Load(), EnvVarOverride, FixedDriveRootsOverride)
+            .Select(r => r.Path)
+            .ToList();
+
+    internal static IReadOnlyList<string> DiscoverOllamaModelRoots(
+        OfloConfig? cfg,
+        Func<string, string?>? envOverride,
+        Func<string[]>? fixedDrivesOverride)
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddOllamaRoot(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return;
+            try
+            {
+                string trimmed = rawPath.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(trimmed)) return;
+                string full = Path.GetFullPath(trimmed);
+                if (!Directory.Exists(full)) return;
+
+                string canonical = NormalizeDirKey(full);
+                if (seen.Add(canonical))
+                    roots.Add(full);
+
+                // Common misconfiguration: user sets OllamaModelsDir / OLLAMA_MODELS to <root>\ollama
+                // instead of <root>\ollama\models. Include the nested models\ directory if it holds manifests.
+                if (!HasOllamaManifestDir(full))
+                {
+                    string nested = Path.Combine(full, "models");
+                    if (Directory.Exists(nested) && HasOllamaManifestDir(nested))
+                    {
+                        string nestedKey = NormalizeDirKey(nested);
+                        if (seen.Add(nestedKey))
+                            roots.Add(nested);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // 1. OLLAMA_MODELS environment variable (supports single or PathSeparator-delimited entries)
+        string? envOllama = ReadEnv("OLLAMA_MODELS", envOverride);
+        if (!string.IsNullOrWhiteSpace(envOllama))
+        {
+            foreach (string part in envOllama.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                TryAddOllamaRoot(part);
+        }
+
+        // 2. Configured OllamaModelsDir
+        if (!string.IsNullOrWhiteSpace(cfg?.OllamaModelsDir))
+            TryAddOllamaRoot(cfg!.OllamaModelsDir);
+
+        // 3. %USERPROFILE%\.ollama\models
+        string? home = ResolveUserProfile(envOverride);
+        if (!string.IsNullOrWhiteSpace(home))
+            TryAddOllamaRoot(Path.Combine(home, ".ollama", "models"));
+
+        // 4. %LOCALAPPDATA%\Ollama\models
+        string? localAppData = ResolveLocalAppData(envOverride);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            TryAddOllamaRoot(Path.Combine(localAppData, "Ollama", "models"));
+
+        // 5. <Drive>:\ollama\models across all ready fixed local drives
+        foreach (string driveRoot in EnumerateReadyFixedDriveRoots(fixedDrivesOverride))
+        {
+            TryAddOllamaRoot(Path.Combine(driveRoot, "ollama", "models"));
+        }
+
+        return roots;
+    }
+
+    internal static IReadOnlyList<LocalModelScanRoot> DiscoverLocalGgufScanRoots(
+        OfloConfig? cfg,
+        Func<string, string?>? envOverride,
+        Func<string[]>? fixedDrivesOverride,
+        IEnumerable<string>? extraCustomRoots = null)
+    {
+        var roots = new List<LocalModelScanRoot>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddRoot(string? rawPath, string defaultSource, int maxDepth, bool isHfHub = false, bool isDownloads = false)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return;
+            try
+            {
+                string trimmed = rawPath.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(trimmed)) return;
+                string full = Path.GetFullPath(trimmed);
+                if (!Directory.Exists(full)) return;
+                string key = NormalizeDirKey(full);
+                if (seen.Add(key))
+                    roots.Add(new LocalModelScanRoot(full, defaultSource, maxDepth, isHfHub, isDownloads));
+            }
+            catch { }
+        }
+
+        void TryAddEnvList(string envName, string defaultSource, int maxDepth, bool isHfHub = false, bool includeHubChild = false)
+        {
+            string? val = ReadEnv(envName, envOverride);
+            if (string.IsNullOrWhiteSpace(val)) return;
+            foreach (string part in val.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string clean = part.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(clean)) continue;
+                if (includeHubChild)
+                    TryAddRoot(Path.Combine(clean, "hub"), defaultSource, maxDepth, isHfHub: true);
+                TryAddRoot(clean, defaultSource, includeHubChild ? Math.Min(maxDepth, 4) : maxDepth, isHfHub: isHfHub);
+            }
+        }
+
+        string? home = ResolveUserProfile(envOverride);
+        string? localAppData = ResolveLocalAppData(envOverride);
+        string? appData = ResolveAppData(envOverride);
+
+        // 1. Hugging Face Hub caches (HF_HOME, HUGGINGFACE_HUB_CACHE, ~/.cache/huggingface/hub)
+        TryAddEnvList("HUGGINGFACE_HUB_CACHE", OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+        TryAddEnvList("HF_HOME", OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: false, includeHubChild: true);
+        if (!string.IsNullOrWhiteSpace(home))
+            TryAddRoot(Path.Combine(home, ".cache", "huggingface", "hub"), OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            TryAddRoot(Path.Combine(localAppData, "huggingface", "hub"), OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+
+        // 2. Explicit custom dirs from env vars / config / caller overrides
+        TryAddEnvList("OFLO_MODELS_DIR", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        TryAddEnvList("OFLO_GGUF_DIRS", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        TryAddEnvList("OFLO_EXTRA_MODEL_DIRS", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+
+        if (extraCustomRoots != null)
+        {
+            foreach (string custom in extraCustomRoots)
+                TryAddRoot(custom, OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        }
+
+        string? fastestDrive = cfg?.Cluster?.FastestDrivePolicy?.DriveRoot;
+        if (!string.IsNullOrWhiteSpace(fastestDrive))
+        {
+            TryAddRoot(Path.Combine(fastestDrive, "OfloClusterWorker", "model-cache"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(fastestDrive, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        }
+
+        // Preserve directory of any currently active standalone GGUF model even if stored in a bespoke folder
+        if (cfg?.ActiveModel?.GgufPaths is { Length: > 0 } activePaths)
+        {
+            foreach (string p in activePaths)
+            {
+                if (string.IsNullOrWhiteSpace(p) || !p.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    string? parent = Path.GetDirectoryName(p);
+                    if (!string.IsNullOrWhiteSpace(parent)
+                        && !parent.EndsWith($"{Path.DirectorySeparatorChar}blobs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryAddRoot(parent, OllamaCatalogService.SourceLocalGguf, maxDepth: 2);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        // 3. Popular local LLM app caches (LM Studio, Jan, GPT4All, ~/models)
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            TryAddRoot(Path.Combine(home, ".cache", "lm-studio", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, ".lmstudio", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, "jan", "data", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, ".cache", "gpt4all"), OllamaCatalogService.SourceLocalGguf, maxDepth: 4);
+            TryAddRoot(Path.Combine(home, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        }
+        if (!string.IsNullOrWhiteSpace(appData))
+        {
+            TryAddRoot(Path.Combine(appData, "Jan", "data", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        }
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            TryAddRoot(Path.Combine(localAppData, "nomic.ai", "GPT4All"), OllamaCatalogService.SourceLocalGguf, maxDepth: 4);
+        }
+
+        // 4. Ready fixed local drives (<Drive>:\OfloClusterWorker\model-cache, \models, \AI\models, \LLMs)
+        foreach (string driveRoot in EnumerateReadyFixedDriveRoots(fixedDrivesOverride))
+        {
+            TryAddRoot(Path.Combine(driveRoot, "OfloClusterWorker", "model-cache"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "AI", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "LLMs"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        }
+
+        // 5. %USERPROFILE%\Downloads (bounded shallower depth; scanned after dedicated model roots so dedupe prefers dedicated stores)
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            TryAddRoot(Path.Combine(home, "Downloads"), OllamaCatalogService.SourceLocalGguf, maxDepth: 3, isDownloads: true);
+        }
+
+        return roots;
+    }
+
+    internal static bool HasOllamaManifestDir(string dir)
+    {
+        try
+        {
+            return Directory.Exists(Path.Combine(dir, "manifests"))
+                || Directory.Exists(Path.Combine(dir, "manifests-v2"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static IReadOnlyList<string> EnumerateReadyFixedDriveRoots(Func<string[]>? fixedDrivesOverride)
+    {
+        if (fixedDrivesOverride != null)
+        {
+            return fixedDrivesOverride()
+                .Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        var list = new List<string>();
+        try
+        {
+            foreach (var drv in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (drv.DriveType == DriveType.Fixed && drv.IsReady)
+                        list.Add(drv.RootDirectory.FullName);
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    internal static string? ReadEnv(string name, Func<string, string?>? envOverride)
+        => envOverride != null ? envOverride(name) : Environment.GetEnvironmentVariable(name);
+
+    internal static string? ResolveUserProfile(Func<string, string?>? envOverride)
+    {
+        if (envOverride != null) return envOverride("USERPROFILE");
+        return Environment.GetEnvironmentVariable("USERPROFILE")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    internal static string? ResolveLocalAppData(Func<string, string?>? envOverride)
+    {
+        if (envOverride != null) return envOverride("LOCALAPPDATA");
+        return Environment.GetEnvironmentVariable("LOCALAPPDATA")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    }
+
+    internal static string? ResolveAppData(Func<string, string?>? envOverride)
+    {
+        if (envOverride != null) return envOverride("APPDATA");
+        return Environment.GetEnvironmentVariable("APPDATA")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+    }
+
+    internal static string? TryResolveReparseTargetSafe(string path, bool isDirectory, int maxHops = 16)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            string current = Path.GetFullPath(path);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
+
+            for (int hop = 0; hop < maxHops; hop++)
+            {
+                FileSystemInfo info = isDirectory ? new DirectoryInfo(current) : new FileInfo(current);
+                if (!info.Exists) return null;
+                if (!info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    return current;
+
+                string? linkTarget = info.LinkTarget;
+                if (string.IsNullOrWhiteSpace(linkTarget))
+                {
+                    try
+                    {
+                        var resolved = info.ResolveLinkTarget(returnFinalTarget: false);
+                        linkTarget = resolved?.FullName;
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(linkTarget))
+                    return current; // Non-symlink reparse point (e.g. OneDrive/cloud placeholder)
+
+                string cleanTarget = linkTarget.Trim();
+                if (cleanTarget.StartsWith(@"\\?\", StringComparison.Ordinal) && cleanTarget.Length > 4)
+                    cleanTarget = cleanTarget[4..];
+                else if (cleanTarget.StartsWith(@"\??\", StringComparison.Ordinal) && cleanTarget.Length > 4)
+                    cleanTarget = cleanTarget[4..];
+
+                string next;
+                if (Path.IsPathRooted(cleanTarget))
+                {
+                    next = Path.GetFullPath(cleanTarget);
+                }
+                else
+                {
+                    string? parent = Path.GetDirectoryName(current);
+                    if (string.IsNullOrWhiteSpace(parent)) return null;
+                    next = Path.GetFullPath(Path.Combine(parent, cleanTarget));
+                }
+
+                if (!visited.Add(next))
+                    return null; // Circular symlink/junction loop detected
+
+                current = next;
+            }
+
+            return null; // Exceeded max hop depth
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string NormalizeDirKey(string dirPath)
+    {
+        try
+        {
+            string resolved = TryResolveReparseTargetSafe(dirPath, isDirectory: true)
+                ?? Path.GetFullPath(dirPath);
+            return resolved.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
     public EnvironmentDiscoveryReport Discover(AppSettings? settings = null)
     {
         var cfg = _configStore.Load();
         string repoRoot = _configStore.ResolveRepoRoot();
-        string home = GetEnv("USERPROFILE") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string appData = GetEnv("APPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string home = ResolveUserProfile(EnvVarOverride) ?? "";
+        string appData = ResolveAppData(EnvVarOverride) ?? "";
         var items = new List<DiscoveredPathItem>(9);
 
         // 1. Claude Code (~/.claude)
@@ -119,16 +472,56 @@ public sealed class EnvironmentDiscoveryService
                     ? $"Verified Graphify AST engine ({autoStateNote})"
                     : $"Python interpreter auto-detected ({autoStateNote})"));
 
-        // 6. Ollama Models Store
-        string ollamaModels = _configStore.ResolveDefaultOllamaModelsDir(cfg);
-        items.Add(ClassifyDirectory(
-            id: "ollama_models",
-            label: "Ollama Models Store",
-            path: ollamaModels,
-            verifyPredicate: d => Directory.Exists(Path.Combine(d, "manifests")),
-            verifiedDetail: "Verified manifests/ and blobs/ directories",
-            detectedDetail: "Directory exists (no models pulled yet)",
-            missingDetail: "Ollama models directory not found"));
+        // 6. Ollama Models Store (+ discovered Hugging Face / local GGUF model roots)
+        var discoveredOllamaRoots = DiscoverOllamaModelRoots(cfg);
+        var discoveredGgufRoots = DiscoverLocalGgufScanRoots(cfg, EnvVarOverride, FixedDriveRootsOverride)
+            .Where(r => !r.IsDownloads)
+            .ToList();
+        string? verifiedOllamaRoot = discoveredOllamaRoots.FirstOrDefault(HasOllamaManifestsWithFiles)
+            ?? discoveredOllamaRoots.FirstOrDefault(HasOllamaManifestDir);
+        string? existingOllamaRoot = verifiedOllamaRoot ?? discoveredOllamaRoots.FirstOrDefault();
+
+        int extraOllamaCount = Math.Max(0, discoveredOllamaRoots.Count - (existingOllamaRoot != null ? 1 : 0));
+        int ggufDirCount = discoveredGgufRoots.Count;
+        string extraNote = BuildModelStoreExtraNote(extraOllamaCount, ggufDirCount);
+
+        if (!string.IsNullOrWhiteSpace(verifiedOllamaRoot))
+        {
+            items.Add(new DiscoveredPathItem(
+                "ollama_models",
+                "Ollama Models Store",
+                verifiedOllamaRoot!,
+                DiscoveryStatus.Verified,
+                $"Verified manifests/ and blobs/ directories{extraNote}"));
+        }
+        else if (!string.IsNullOrWhiteSpace(existingOllamaRoot))
+        {
+            items.Add(new DiscoveredPathItem(
+                "ollama_models",
+                "Ollama Models Store",
+                existingOllamaRoot!,
+                DiscoveryStatus.AutoDetected,
+                $"Directory exists (no Ollama models pulled yet){extraNote}"));
+        }
+        else if (ggufDirCount > 0)
+        {
+            items.Add(new DiscoveredPathItem(
+                "ollama_models",
+                "Ollama Models Store",
+                discoveredGgufRoots[0].Path,
+                DiscoveryStatus.AutoDetected,
+                $"No Ollama store found; auto-detected {ggufDirCount} Hugging Face / local GGUF model dir{(ggufDirCount == 1 ? "" : "s")}"));
+        }
+        else
+        {
+            string defaultOllama = _configStore.ResolveDefaultOllamaModelsDir(cfg);
+            items.Add(new DiscoveredPathItem(
+                "ollama_models",
+                "Ollama Models Store",
+                defaultOllama,
+                DiscoveryStatus.NotFound,
+                "Ollama models directory not found"));
+        }
 
         // 7. Ollama CLI
         string? ollamaExe = OllamaCatalogService.ResolveValidatedOllamaExe();
@@ -228,6 +621,30 @@ public sealed class EnvironmentDiscoveryService
         }
         catch { }
         return new DiscoveredPathItem(id, label, path, DiscoveryStatus.NotFound, missingDetail);
+    }
+
+    private static bool HasOllamaManifestsWithFiles(string dir)
+    {
+        try
+        {
+            foreach (string sub in new[] { Path.Combine(dir, "manifests"), Path.Combine(dir, "manifests-v2") })
+            {
+                if (Directory.Exists(sub) && Directory.EnumerateFiles(sub, "*", SearchOption.AllDirectories).Any())
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static string BuildModelStoreExtraNote(int extraOllamaCount, int ggufDirCount)
+    {
+        var parts = new List<string>(2);
+        if (extraOllamaCount > 0)
+            parts.Add($"+{extraOllamaCount} extra Ollama store{(extraOllamaCount == 1 ? "" : "s")}");
+        if (ggufDirCount > 0)
+            parts.Add($"+{ggufDirCount} HF/GGUF model dir{(ggufDirCount == 1 ? "" : "s")}");
+        return parts.Count > 0 ? $" ({string.Join(", ", parts)})" : "";
     }
 
     private static bool HasAnyFile(string dir, string pattern)

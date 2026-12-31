@@ -1902,7 +1902,14 @@ fn classify_pre_tokenizer(pre: &str) -> PreTokenizerKind {
         || pre.eq_ignore_ascii_case("dbrx")
         || pre.eq_ignore_ascii_case("smaug-bpe")
         || pre.eq_ignore_ascii_case("deepseek-v3")
+        || pre.eq_ignore_ascii_case("deepseek-v3.1")
+        || pre.eq_ignore_ascii_case("deepseek-v3.2")
         || pre.eq_ignore_ascii_case("deepseek-v4")
+        || pre.eq_ignore_ascii_case("deepseek-v4.1")
+        || pre.eq_ignore_ascii_case("deepseek-v41")
+        || pre.eq_ignore_ascii_case("deepseek41")
+        || pre.eq_ignore_ascii_case("deepseek-llm")
+        || pre.eq_ignore_ascii_case("kimi-k2")
     {
         PreTokenizerKind::Llama3
     } else if pre.eq_ignore_ascii_case("gpt-2")

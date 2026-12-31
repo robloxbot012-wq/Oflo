@@ -279,6 +279,7 @@
                         <Button x:Name="RefreshModelsBtn"
                                 Grid.Column="2"
                                 Content="Refresh"
+                                ToolTip="Rescan Ollama, Hugging Face, LM Studio, and local GGUF model folders"
                                 Style="{DynamicResource AppleSecondaryButton}"
                                 Padding="12,5"
                                 MinHeight="28"
@@ -355,13 +356,21 @@
                                 </StackPanel>
                             </Grid>
 
+                            <TextBlock x:Name="SelectedModelSourceText"
+                                       Text=""
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       Margin="0,7,0,0"
+                                       TextTrimming="CharacterEllipsis"
+                                       Visibility="Collapsed"/>
+
                             <TextBlock x:Name="SelectedModelMeta"
                                        theming:SettingsDisclosure.IsAdvanced="True"
                                        Visibility="Collapsed"
                                        Text=""
                                        Style="{DynamicResource TypeCaption}"
                                        Foreground="{DynamicResource TextSecondary}"
-                                       Margin="0,8,0,0"
+                                       Margin="0,4,0,0"
                                        TextWrapping="Wrap"/>
                             <TextBlock x:Name="SelectedModelTitle" Visibility="Collapsed"/>
                         </StackPanel>

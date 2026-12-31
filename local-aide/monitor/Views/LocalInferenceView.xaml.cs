@@ -1,21 +1,31 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
 using LocalAideMonitor.Theming;
+using LocalAideMonitor.Views.Settings;
 
 namespace LocalAideMonitor.Views;
 
 public partial class LocalInferenceView : UserControl
 {
+    private static readonly HttpClient SharedPromptHttp = ClusterPromptStreamingClient.CreateStreamingHttpClient();
+
     private StatsSnapshot _lastSnap = new();
     private string _lastActiveTasksFingerprint = "";
     private string _lastRecentJobsFingerprint = "";
@@ -23,19 +33,122 @@ public partial class LocalInferenceView : UserControl
     private string _lastWorkerCardsFingerprint = "";
     private ClusterGpuLayoutMode? _lastChartsLayoutMode;
 
+    private OfloConfigStore? _promptConfigStore;
+    private OfloConfigStore? _subscribedConfigStore;
+    private HttpClient? _promptHttpOverride;
+    private ClusterPromptEndpoint _promptEndpoint = ClusterPromptRouter.ResolveEndpoint(null);
+    private CancellationTokenSource? _promptActiveCts;
+    private CancellationTokenSource? _promptProbeCts;
+    private long _promptRequestSeq;
+    private long _promptProbeSeq;
+    private string _promptPrefixHash = Guid.NewGuid().ToString("N")[..16];
+    private readonly List<Dictionary<string, string>> _promptHistory = new();
+    private string _promptHistoryModel = "";
+    private string _selectedPromptModel = "";
+    private string _lastPromptAutoModel = "";
+    private string _lastPromptRefreshFingerprint = "";
+    private DateTime _lastPromptProbeUtc = DateTime.MinValue;
+    private bool _suppressModelPickerSync;
+
     public event Action<string, int>? StopJobRequested;
     public event Action? StopAllJobsRequested;
 
     public LocalInferenceView()
     {
         InitializeComponent();
-        Loaded += (_, _) => ThemeManager.Instance.ThemeChanged += OnThemeChanged;
-        Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+        Loaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
+            AttachPromptConfigStore();
+            RefreshPromptEndpointFromConfig(triggerProbe: true);
+        };
+        Unloaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            DetachPromptConfigStore();
+            CancelActivePrompt();
+        };
         IsVisibleChanged += (_, _) =>
         {
             if (IsVisible)
+            {
                 DrawCharts(_lastSnap, includeGpuCharts: true);
+                RefreshPromptEndpointFromConfig(triggerProbe: (DateTime.UtcNow - _lastPromptProbeUtc).TotalSeconds >= 15.0);
+            }
         };
+    }
+
+    public void ConfigurePromptServices(OfloConfigStore? configStore, HttpClient? httpOverride = null)
+    {
+        DetachPromptConfigStore();
+        _promptConfigStore = configStore;
+        _promptHttpOverride = httpOverride;
+        AttachPromptConfigStore();
+        RefreshPromptEndpointFromConfig(triggerProbe: true);
+    }
+
+    public ClusterPromptEndpoint ResolveClusterPromptEndpoint()
+    {
+        var store = _promptConfigStore ?? App.Instance?.OfloConfigStore;
+        return ClusterPromptRouter.ResolveLiveEndpoint(store);
+    }
+
+    public void CancelActivePrompt()
+    {
+        Interlocked.Increment(ref _promptRequestSeq);
+        try { _promptActiveCts?.Cancel(); } catch { }
+        try { _promptProbeCts?.Cancel(); } catch { }
+    }
+
+    public static string ResolveDisplayedActiveModel(StatsSnapshot s, OfloConfig? cfg = null)
+    {
+        string? loaded = s?.LoadedModels?.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m?.Name))?.Name?.Trim();
+        if (!string.IsNullOrWhiteSpace(loaded))
+            return loaded;
+
+        string? recentModel = s?.RecentJobs?.FirstOrDefault(j => !string.IsNullOrWhiteSpace(j?.Model))?.Model?.Trim();
+        if (!string.IsNullOrWhiteSpace(recentModel)
+            && !recentModel.Equals("auto", StringComparison.OrdinalIgnoreCase)
+            && !recentModel.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            return recentModel;
+        }
+
+        string? cfgModel = cfg?.ActiveModel?.Tag?.Trim();
+        if (!string.IsNullOrWhiteSpace(cfgModel))
+            return cfgModel;
+
+        string? trainBase = s?.TrainingStatus?.BaseModelTag?.Trim();
+        if (!string.IsNullOrWhiteSpace(trainBase))
+            return trainBase;
+
+        return "No model in VRAM";
+    }
+
+    private void AttachPromptConfigStore()
+    {
+        var store = _promptConfigStore ?? App.Instance?.OfloConfigStore;
+        if (ReferenceEquals(_subscribedConfigStore, store)) return;
+        DetachPromptConfigStore();
+        if (store != null)
+        {
+            _subscribedConfigStore = store;
+            _subscribedConfigStore.ConfigChanged += OnPromptConfigChanged;
+        }
+    }
+
+    private void DetachPromptConfigStore()
+    {
+        if (_subscribedConfigStore != null)
+        {
+            _subscribedConfigStore.ConfigChanged -= OnPromptConfigChanged;
+            _subscribedConfigStore = null;
+        }
+    }
+
+    private void OnPromptConfigChanged(OfloConfig cfg)
+    {
+        _ = Dispatcher.BeginInvoke(new Action(() => RefreshPromptEndpointFromConfig(triggerProbe: true)));
     }
 
     private void OnThemeChanged(AppAppearance _)
@@ -53,8 +166,9 @@ public partial class LocalInferenceView : UserControl
         SetText(KpiTps, $"{s.CurrentTps:0.0}");
         double lastJobTps = s.RecentJobs.FirstOrDefault(r => r.TokensPerSec > 0.1)?.TokensPerSec ?? 0;
         SetText(KpiTpsSub, $"Last {lastJobTps:0.0} • Avg {s.AvgTps:0.0} • Peak {s.PeakTps:0.0}");
+        var activeCfg = (_promptConfigStore ?? App.Instance?.OfloConfigStore)?.Load();
         SetText(KpiSlots, $"{s.ActiveSlots} / {s.MaxSlots}");
-        SetText(KpiModelSub, s.LoadedModels.FirstOrDefault()?.Name ?? "No model in VRAM");
+        SetText(KpiModelSub, ResolveDisplayedActiveModel(s, activeCfg));
         SetText(KpiSaved, Formatters.FormatCount(s.TotalTokensSaved));
         SetText(KpiSavedSub, $"Today: {Formatters.FormatCount(s.TodayTokensSaved)} • {s.TotalCalls} calls");
 
@@ -100,6 +214,14 @@ public partial class LocalInferenceView : UserControl
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
         RenderRecentJobs(s.RecentJobs);
+
+        string promptFp = $"{s.ServerHost}|{s.ServerOnline}|{s.RouterStatus?.Engine}|{s.LoadedModels.FirstOrDefault()?.Name}";
+        if (!string.Equals(promptFp, _lastPromptRefreshFingerprint, StringComparison.Ordinal))
+        {
+            _lastPromptRefreshFingerprint = promptFp;
+            bool shouldProbe = IsVisible && (DateTime.UtcNow - _lastPromptProbeUtc).TotalSeconds >= 12.0;
+            RefreshPromptEndpointFromConfig(triggerProbe: shouldProbe);
+        }
     }
 
     private void ApplyChartsLayoutMode(ClusterGpuLayoutMode mode)
@@ -494,9 +616,24 @@ public partial class LocalInferenceView : UserControl
                 contribNodes,
                 !string.IsNullOrWhiteSpace(cluster?.DegradedReason) ? new[] { cluster!.DegradedReason! } : null,
                 excludeDomain: "training");
+
+            if (string.IsNullOrEmpty(errBanner))
+            {
+                var connHealth = App.Instance?.StatsPoller?.LatestConnectionHealth;
+                if (connHealth != null)
+                {
+                    if (connHealth.State == ClusterConnectionState.AuthRejected)
+                        errBanner = "[OFLO_ERR_AUTH_INVALID] Pairing token rejected by Main Server — re-pair in Settings → Network & Cluster.";
+                    else if (connHealth.State == ClusterConnectionState.Degraded && !connHealth.RouterReachable)
+                        errBanner = $"[OFLO_ERR_ENGINE_UNAVAILABLE] Control reachable ({connHealth.ActiveServerIp}), but inference port :{connHealth.ActiveRouterPort} is unreachable — check firewall or trigger Self-Heal.";
+                    else if (connHealth.State == ClusterConnectionState.Disconnected && !string.IsNullOrWhiteSpace(connHealth.ActiveServerIp))
+                        errBanner = $"[OFLO_ERR_RPC_DISCONNECTED] Main Server {connHealth.ActiveServerIp} unreachable — check LAN/Ethernet link.";
+                }
+            }
+
             if (!string.IsNullOrEmpty(errBanner))
             {
-                SetText(ClusterInferenceErrorText, $"Cluster Worker Error: {errBanner}");
+                SetText(ClusterInferenceErrorText, errBanner.StartsWith("[OFLO_ERR_", StringComparison.Ordinal) ? errBanner : $"Cluster Worker Error: {errBanner}");
                 ClusterInferenceErrorBanner.Visibility = Visibility.Visible;
             }
             else
@@ -959,5 +1096,459 @@ public partial class LocalInferenceView : UserControl
     private static void SetText(TextBox tb, string value)
     {
         if (!string.Equals(tb.Text, value, StringComparison.Ordinal)) tb.Text = value;
+    }
+
+    // ── Interactive Cluster Prompt Execution (Shared Dual-Protocol Client) ─────
+
+    private HttpClient ResolvePromptHttp() => _promptHttpOverride ?? SharedPromptHttp;
+
+    private void RefreshPromptEndpointFromConfig(bool triggerProbe)
+    {
+        if (!IsInitialized) return;
+        var store = _promptConfigStore ?? App.Instance?.OfloConfigStore;
+        var cfg = store?.Load();
+        _promptEndpoint = ClusterPromptRouter.ResolveLiveEndpoint(store);
+
+        if (LocalPromptSendBtn != null)
+            LocalPromptSendBtn.IsEnabled = _promptActiveCts == null && _promptEndpoint.CanSendPrompts;
+
+        if (_promptEndpoint.BlockDiagnostic != null)
+        {
+            if (LocalPromptEndpointText != null)
+                LocalPromptEndpointText.Text = $"{_promptEndpoint.RoleLabel} · {_promptEndpoint.BlockDiagnostic.Summary}";
+            if (LocalPromptMetricsText != null)
+                LocalPromptMetricsText.Text = _promptEndpoint.IsUnpaired ? "Unpaired" : "Blocked";
+            ShowPromptDiagnostic(_promptEndpoint.BlockDiagnostic, showSelfHeal: false);
+            return;
+        }
+
+        string cfgModel = ResolveDisplayedActiveModel(_lastSnap, cfg);
+        if (!string.IsNullOrWhiteSpace(cfgModel) && !cfgModel.Equals("No model in VRAM", StringComparison.OrdinalIgnoreCase))
+            EnsureModelPresentInPicker(cfgModel);
+
+        if (triggerProbe)
+            _ = RefreshPromptCatalogAsync();
+        else if (LocalPromptEndpointText != null && string.IsNullOrWhiteSpace(LocalPromptEndpointText.Text))
+            LocalPromptEndpointText.Text = $"{_promptEndpoint.RoleLabel} · {_promptEndpoint.PrimaryInferenceUrl}";
+    }
+
+    private void EnsureModelPresentInPicker(string modelTag)
+    {
+        if (LocalModelPickerCombo == null || string.IsNullOrWhiteSpace(modelTag)) return;
+        _suppressModelPickerSync = true;
+        try
+        {
+            bool found = false;
+            for (int i = 0; i < LocalModelPickerCombo.Items.Count; i++)
+            {
+                if (string.Equals(LocalModelPickerCombo.Items[i]?.ToString(), modelTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    found = true;
+                    if (string.IsNullOrWhiteSpace(_selectedPromptModel)
+                        || string.Equals(_selectedPromptModel, _lastPromptAutoModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        LocalModelPickerCombo.SelectedIndex = i;
+                        _selectedPromptModel = modelTag;
+                        _lastPromptAutoModel = modelTag;
+                    }
+                    break;
+                }
+            }
+            if (!found)
+            {
+                LocalModelPickerCombo.Items.Insert(0, modelTag);
+                if (string.IsNullOrWhiteSpace(_selectedPromptModel)
+                    || string.Equals(_selectedPromptModel, _lastPromptAutoModel, StringComparison.OrdinalIgnoreCase))
+                {
+                    LocalModelPickerCombo.SelectedIndex = 0;
+                    _selectedPromptModel = modelTag;
+                    _lastPromptAutoModel = modelTag;
+                }
+            }
+        }
+        finally
+        {
+            _suppressModelPickerSync = false;
+        }
+    }
+
+    private void PopulateLocalPromptPicker(IReadOnlyList<string> models, string activeModel)
+    {
+        if (LocalModelPickerCombo == null) return;
+        _suppressModelPickerSync = true;
+        try
+        {
+            LocalModelPickerCombo.Items.Clear();
+            foreach (var m in models)
+                LocalModelPickerCombo.Items.Add(m);
+
+            string target = !string.IsNullOrWhiteSpace(_selectedPromptModel)
+                && !string.Equals(_selectedPromptModel, _lastPromptAutoModel, StringComparison.OrdinalIgnoreCase)
+                ? _selectedPromptModel
+                : (!string.IsNullOrWhiteSpace(activeModel) ? activeModel : (models.Count > 0 ? models[0] : ""));
+
+            if (!string.IsNullOrWhiteSpace(target))
+            {
+                int idx = -1;
+                for (int i = 0; i < LocalModelPickerCombo.Items.Count; i++)
+                {
+                    if (string.Equals(LocalModelPickerCombo.Items[i]?.ToString(), target, StringComparison.OrdinalIgnoreCase))
+                    {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (idx >= 0)
+                {
+                    LocalModelPickerCombo.SelectedIndex = idx;
+                }
+                else
+                {
+                    LocalModelPickerCombo.Items.Insert(0, target);
+                    LocalModelPickerCombo.SelectedIndex = 0;
+                }
+                _selectedPromptModel = target;
+                _lastPromptAutoModel = activeModel;
+            }
+        }
+        finally
+        {
+            _suppressModelPickerSync = false;
+        }
+    }
+
+    private void ShowPromptDiagnostic(OfloPromptDiagnostic diag, bool showSelfHeal)
+    {
+        if (LocalPromptDiagBanner != null && LocalPromptDiagText != null)
+        {
+            SetText(LocalPromptDiagText, diag.FormatSingleLine());
+            LocalPromptDiagBanner.Visibility = Visibility.Visible;
+        }
+        if (LocalPromptSelfHealBtn != null)
+            LocalPromptSelfHealBtn.Visibility = showSelfHeal ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void HidePromptDiagnostic()
+    {
+        if (LocalPromptDiagBanner != null)
+            LocalPromptDiagBanner.Visibility = Visibility.Collapsed;
+        if (LocalPromptSelfHealBtn != null)
+            LocalPromptSelfHealBtn.Visibility = Visibility.Collapsed;
+    }
+
+    public async Task<ClusterModelProbeResult?> RefreshPromptCatalogAsync(CancellationToken ct = default)
+    {
+        _lastPromptProbeUtc = DateTime.UtcNow;
+        var store = _promptConfigStore ?? App.Instance?.OfloConfigStore;
+        var cfg = store?.Load();
+        _promptEndpoint = ClusterPromptRouter.ResolveLiveEndpoint(store);
+        if (!_promptEndpoint.CanSendPrompts) return null;
+
+        long seq = Interlocked.Increment(ref _promptProbeSeq);
+        try { _promptProbeCts?.Cancel(); } catch { }
+        try { _promptProbeCts?.Dispose(); } catch { }
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        _promptProbeCts = cts;
+
+        var endpoint = _promptEndpoint;
+        Func<IReadOnlyList<string>>? localCatalog = !endpoint.IsRemote && store != null
+            ? () => new OllamaCatalogService(store).ScanInstalledModels().Select(m => m.Tag).ToList()
+            : null;
+
+        ClusterModelProbeResult probe;
+        try
+        {
+            probe = await ClusterModelCatalogReconciler.ProbeEndpointAndCatalogAsync(
+                endpoint, cfg, ResolvePromptHttp(), localCatalog, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        if (seq != Interlocked.Read(ref _promptProbeSeq)) return probe;
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (seq != Interlocked.Read(ref _promptProbeSeq)) return;
+            PopulateLocalPromptPicker(probe.Models, probe.ActiveModel);
+            string poolSuffix = !string.IsNullOrWhiteSpace(probe.PoolMode) ? $" · {probe.PoolMode}" : "";
+            if (LocalPromptEndpointText != null)
+            {
+                LocalPromptEndpointText.Text = probe.EngineHealthy
+                    ? $"Connected ({endpoint.RoleLabel}) · {probe.ResolvedBaseUrl}{(string.IsNullOrWhiteSpace(probe.ActiveModel) ? "" : $" · {probe.ActiveModel}")}{poolSuffix}"
+                    : (probe.RpcReconfiguring
+                        ? $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · RPC pool reconfiguring..."
+                        : $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · {(probe.RouterReachable ? "Engine starting/offline" : "Unreachable")}");
+            }
+            if (probe.Diagnostic != null && !probe.EngineHealthy)
+                ShowPromptDiagnostic(probe.Diagnostic, showSelfHeal: probe.Diagnostic.Retryable);
+            else if (probe.Diagnostic != null)
+                ShowPromptDiagnostic(probe.Diagnostic, showSelfHeal: false);
+            else
+                HidePromptDiagnostic();
+        });
+
+        return probe;
+    }
+
+    public async Task<ClusterPromptStreamResult> ExecuteClusterPromptAsync(
+        string prompt,
+        string? modelOverride = null,
+        int maxTokens = 512,
+        Action<string>? onToken = null,
+        CancellationToken ct = default)
+    {
+        var store = _promptConfigStore ?? App.Instance?.OfloConfigStore;
+        var endpoint = ClusterPromptRouter.ResolveLiveEndpoint(store);
+        string model = !string.IsNullOrWhiteSpace(modelOverride)
+            ? modelOverride.Trim()
+            : (!string.IsNullOrWhiteSpace(_selectedPromptModel)
+                ? _selectedPromptModel
+                : ResolveDisplayedActiveModel(_lastSnap, store?.Load()));
+        if (string.IsNullOrWhiteSpace(model) || model.Equals("No model in VRAM", StringComparison.OrdinalIgnoreCase))
+            model = "default";
+
+        var msgs = new List<Dictionary<string, string>>
+        {
+            new() { ["role"] = "user", ["content"] = (prompt ?? "").Trim() }
+        };
+        return await ClusterPromptStreamingClient.StreamChatAsync(
+            endpoint: endpoint,
+            model: model,
+            messages: msgs,
+            maxTokens: maxTokens,
+            prefixHash: _promptPrefixHash,
+            http: ResolvePromptHttp(),
+            onToken: (piece, _) => onToken?.Invoke(piece),
+            ct: ct).ConfigureAwait(false);
+    }
+
+    private void LocalModelPickerCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressModelPickerSync) return;
+        if (LocalModelPickerCombo?.SelectedItem is string s && !string.IsNullOrWhiteSpace(s))
+            _selectedPromptModel = s.Trim();
+    }
+
+    private void LocalPromptRefreshBtn_Click(object sender, RoutedEventArgs e)
+        => RefreshPromptEndpointFromConfig(triggerProbe: true);
+
+    private async void LocalPromptSelfHealBtn_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshPromptEndpointFromConfig(triggerProbe: false);
+        if (!_promptEndpoint.CanSendPrompts) return;
+        if (LocalPromptSelfHealBtn != null) LocalPromptSelfHealBtn.IsEnabled = false;
+        if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = "Self-healing...";
+        try
+        {
+            var (ok, msg) = await ClusterPromptStreamingClient.TrySelfHealEndpointAsync(_promptEndpoint, ResolvePromptHttp(), CancellationToken.None);
+            if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = ok ? "Self-healed" : "Heal failed";
+            if (!ok)
+            {
+                ShowPromptDiagnostic(
+                    new OfloPromptDiagnostic("OFLO_ERR_ENGINE_UNAVAILABLE", $"Self-heal failed: {msg}", "Verify monitor :11435 is reachable and paired token is valid.", Retryable: true),
+                    showSelfHeal: true);
+            }
+            await RefreshPromptCatalogAsync();
+        }
+        finally
+        {
+            if (LocalPromptSelfHealBtn != null) LocalPromptSelfHealBtn.IsEnabled = true;
+        }
+    }
+
+    private void LocalPromptClearBtn_Click(object sender, RoutedEventArgs e)
+    {
+        CancelActivePrompt();
+        _promptHistory.Clear();
+        _promptPrefixHash = Guid.NewGuid().ToString("N")[..16];
+        if (LocalPromptOutputBox != null) LocalPromptOutputBox.Text = "";
+        if (LocalPromptOutputBorder != null) LocalPromptOutputBorder.Visibility = Visibility.Collapsed;
+        if (LocalPromptClearBtn != null) LocalPromptClearBtn.Visibility = Visibility.Collapsed;
+        if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = "Ready";
+    }
+
+    private void LocalPromptBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+        {
+            e.Handled = true;
+            if (_promptActiveCts == null && _promptEndpoint.CanSendPrompts)
+                _ = SendInteractivePromptFromUiAsync();
+        }
+    }
+
+    private void LocalPromptSendBtn_Click(object sender, RoutedEventArgs e)
+        => _ = SendInteractivePromptFromUiAsync();
+
+    private void LocalPromptStopBtn_Click(object sender, RoutedEventArgs e)
+        => _promptActiveCts?.Cancel();
+
+    private async Task SendInteractivePromptFromUiAsync()
+    {
+        string prompt = (LocalPromptBox?.Text ?? "").Trim();
+        if (string.IsNullOrEmpty(prompt) || _promptActiveCts != null) return;
+
+        RefreshPromptEndpointFromConfig(triggerProbe: false);
+        if (!_promptEndpoint.CanSendPrompts) return;
+
+        string model = LocalModelPickerCombo?.SelectedItem?.ToString()?.Trim()
+            ?? (!string.IsNullOrWhiteSpace(_selectedPromptModel) ? _selectedPromptModel : "default");
+        if (!string.IsNullOrEmpty(_promptHistoryModel) && !string.Equals(_promptHistoryModel, model, StringComparison.OrdinalIgnoreCase))
+        {
+            _promptHistory.Clear();
+            _promptPrefixHash = Guid.NewGuid().ToString("N")[..16];
+        }
+        _promptHistoryModel = model;
+
+        if (LocalPromptBox != null) LocalPromptBox.Text = "";
+        var userTurn = new Dictionary<string, string> { ["role"] = "user", ["content"] = prompt };
+        _promptHistory.Add(userTurn);
+        while (_promptHistory.Count > 12) _promptHistory.RemoveAt(0);
+
+        if (LocalPromptOutputBorder != null) LocalPromptOutputBorder.Visibility = Visibility.Visible;
+        if (LocalPromptClearBtn != null) LocalPromptClearBtn.Visibility = Visibility.Visible;
+        if (LocalPromptOutputBox != null)
+        {
+            var sb = new StringBuilder(LocalPromptOutputBox.Text ?? "");
+            if (sb.Length > 0) sb.AppendLine().AppendLine();
+            sb.AppendLine($"YOU: {prompt}").Append("MODEL: ");
+            LocalPromptOutputBox.Text = sb.ToString();
+            LocalPromptOutputBox.ScrollToEnd();
+        }
+
+        long reqId = Interlocked.Increment(ref _promptRequestSeq);
+        if (LocalPromptSendBtn != null) LocalPromptSendBtn.IsEnabled = false;
+        if (LocalPromptStopBtn != null) LocalPromptStopBtn.Visibility = Visibility.Visible;
+        if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = "Connecting...";
+        HidePromptDiagnostic();
+
+        var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        _promptActiveCts = cts;
+
+        var pendingUi = new StringBuilder();
+        var uiSw = Stopwatch.StartNew();
+        long lastFlushMs = 0;
+        bool flushedFirst = false;
+        var endpoint = _promptEndpoint;
+        var historySnapshot = new List<Dictionary<string, string>>(_promptHistory);
+
+        void FlushUi(bool force, ClusterPromptMetrics? metrics)
+        {
+            string delta;
+            lock (pendingUi)
+            {
+                if (!force && pendingUi.Length == 0) return;
+                delta = pendingUi.ToString();
+                pendingUi.Clear();
+            }
+            var prio = !flushedFirst
+                ? System.Windows.Threading.DispatcherPriority.Render
+                : System.Windows.Threading.DispatcherPriority.Background;
+            flushedFirst = true;
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (reqId != Interlocked.Read(ref _promptRequestSeq)) return;
+                if (!string.IsNullOrEmpty(delta) && LocalPromptOutputBox != null)
+                {
+                    LocalPromptOutputBox.AppendText(delta);
+                    LocalPromptOutputBox.ScrollToEnd();
+                }
+                if (metrics != null && LocalPromptMetricsText != null)
+                    LocalPromptMetricsText.Text = metrics.FormatBadge();
+            }), prio);
+        }
+
+        try
+        {
+            var result = await ClusterPromptStreamingClient.StreamChatAsync(
+                endpoint: endpoint,
+                model: model,
+                messages: historySnapshot,
+                maxTokens: 1024,
+                prefixHash: _promptPrefixHash,
+                http: ResolvePromptHttp(),
+                onToken: (piece, m) =>
+                {
+                    lock (pendingUi) pendingUi.Append(piece);
+                    long nowMs = uiSw.ElapsedMilliseconds;
+                    if (!flushedFirst || nowMs - lastFlushMs >= 33)
+                    {
+                        lastFlushMs = nowMs;
+                        FlushUi(false, m);
+                    }
+                },
+                onStatus: st =>
+                {
+                    _ = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (reqId == Interlocked.Read(ref _promptRequestSeq) && LocalPromptMetricsText != null)
+                            LocalPromptMetricsText.Text = st;
+                    }));
+                },
+                ct: cts.Token).ConfigureAwait(false);
+
+            FlushUi(true, result.Metrics);
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (reqId != Interlocked.Read(ref _promptRequestSeq)) return;
+                if (result.Canceled)
+                {
+                    if (string.IsNullOrEmpty(result.AnswerText) && _promptHistory.Count > 0 && ReferenceEquals(_promptHistory[^1], userTurn))
+                        _promptHistory.RemoveAt(_promptHistory.Count - 1);
+                    LocalPromptOutputBox?.AppendText(" [stopped]");
+                    if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = "Stopped";
+                    return;
+                }
+                if (result.Error != null)
+                {
+                    if (_promptHistory.Count > 0 && ReferenceEquals(_promptHistory[^1], userTurn))
+                        _promptHistory.RemoveAt(_promptHistory.Count - 1);
+                    LocalPromptOutputBox?.AppendText($"\n{result.Error.FormatTranscriptBlock()}");
+                    LocalPromptOutputBox?.ScrollToEnd();
+                    if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = result.Error.ErrorCode;
+                    ShowPromptDiagnostic(result.Error, showSelfHeal: result.Error.Retryable);
+                    return;
+                }
+                string finalAssistant = !string.IsNullOrEmpty(result.AnswerText) ? result.AnswerText : result.ThinkingText;
+                _promptHistory.Add(new Dictionary<string, string> { ["role"] = "assistant", ["content"] = finalAssistant });
+                if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = result.Metrics.FormatBadge();
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (reqId != Interlocked.Read(ref _promptRequestSeq)) return;
+                LocalPromptOutputBox?.AppendText(" [stopped]");
+                if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = "Stopped";
+            });
+        }
+        catch (Exception ex)
+        {
+            var diag = ClusterPromptDiagnostics.ParseOrClassify(null, null, ex, endpoint.PrimaryInferenceUrl, endpoint.IsRemote);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (reqId != Interlocked.Read(ref _promptRequestSeq)) return;
+                LocalPromptOutputBox?.AppendText($"\n{diag.FormatTranscriptBlock()}");
+                LocalPromptOutputBox?.ScrollToEnd();
+                if (LocalPromptMetricsText != null) LocalPromptMetricsText.Text = diag.ErrorCode;
+                ShowPromptDiagnostic(diag, showSelfHeal: diag.Retryable);
+            });
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ReferenceEquals(_promptActiveCts, cts))
+                    _promptActiveCts = null;
+                cts.Dispose();
+                if (LocalPromptSendBtn != null) LocalPromptSendBtn.IsEnabled = _promptEndpoint.CanSendPrompts;
+                if (LocalPromptStopBtn != null) LocalPromptStopBtn.Visibility = Visibility.Collapsed;
+            });
+        }
     }
 }

@@ -283,7 +283,7 @@ public sealed class NodeAutoUpdateService : IDisposable
         }
 
         if (root.ValueKind == JsonValueKind.Object)
-            return ExtractOne(root, allowPre: true);
+            return ExtractOne(root, allowPre: includePrereleases);
 
         if (root.ValueKind == JsonValueKind.Array)
         {

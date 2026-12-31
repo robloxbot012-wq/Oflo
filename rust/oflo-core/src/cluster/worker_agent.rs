@@ -3794,30 +3794,27 @@ impl WorkerAgent {
             return false;
         }
 
-        // Allow ALL compatible multi-NIC coordinator IPs (filtered against bind_link_class so
-        // dual-homed 169.254/16 + Wi-Fi never triggers PermissionDenied crash-relaunch churn).
+        // Allow ALL compatible multi-NIC coordinator IPs (resolving bind_link_class across
+        // coord_ip + endpoint_pool + local wired NICs so dual-homed 169.254/16 + Wi-Fi never
+        // falsely downgrades to LinkClass::Wifi and triggers PermissionDenied crash-relaunch churn).
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rpc_guard_port);
         let active_ep = self.endpoint_pool.current();
-        let bind_link_class = Self::resolve_active_link_class_for_endpoint(cfg, &active_ep);
-        let mut allowed_coord_ips: Vec<IpAddr> = Vec::new();
-        let norm_primary = lan_policy::normalize_ip(coord_ip);
-        if lan_policy::is_trusted_cluster_lan_ip(norm_primary, bind_link_class) {
-            allowed_coord_ips.push(norm_primary);
-        }
-        for ep in self.endpoint_pool.all_endpoints() {
-            if let Some(ip) = parse_endpoint_ip(&ep) {
-                let norm = lan_policy::normalize_ip(ip);
-                if lan_policy::is_trusted_cluster_lan_ip(norm, bind_link_class)
-                    && !allowed_coord_ips.contains(&norm)
-                {
-                    allowed_coord_ips.push(norm);
-                }
-            }
-        }
-        if allowed_coord_ips.is_empty() {
-            allowed_coord_ips.push(norm_primary);
-        }
-        let effective_primary_coord = allowed_coord_ips[0];
+        let all_eps = self.endpoint_pool.all_endpoints();
+        let local_ifaces = lan_policy::get_local_cluster_interfaces(
+            cfg.transport_mode,
+            cfg.preferred_nic_name.as_deref(),
+        );
+        let (bind_link_class, allowed_coord_ips) = resolve_guard_link_class_and_allowlist(
+            coord_ip,
+            &active_ep,
+            &all_eps,
+            &local_ifaces,
+            cfg.transport_mode,
+        );
+        let effective_primary_coord = allowed_coord_ips
+            .first()
+            .copied()
+            .unwrap_or_else(|| lan_policy::normalize_ip(coord_ip));
         let rg = match start_rpc_guard(RpcGuardConfig {
             listen_addr: bind_addr,
             backend_addr,
@@ -4005,23 +4002,29 @@ impl WorkerAgent {
             return false;
         }
 
-        let mut allowed_coord_ips = vec![lan_policy::normalize_ip(coord_ip)];
-        for ep in self.endpoint_pool.all_endpoints() {
-            if let Some(ip) = parse_endpoint_ip(&ep) {
-                let norm = lan_policy::normalize_ip(ip);
-                if !allowed_coord_ips.contains(&norm) {
-                    allowed_coord_ips.push(norm);
-                }
-            }
-        }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), slot_guard_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_llama_port);
         let active_ep = self.endpoint_pool.current();
-        let coord_link_class = Self::resolve_active_link_class_for_endpoint(cfg, &active_ep);
+        let all_eps = self.endpoint_pool.all_endpoints();
+        let local_ifaces = lan_policy::get_local_cluster_interfaces(
+            cfg.transport_mode,
+            cfg.preferred_nic_name.as_deref(),
+        );
+        let (coord_link_class, allowed_coord_ips) = resolve_guard_link_class_and_allowlist(
+            coord_ip,
+            &active_ep,
+            &all_eps,
+            &local_ifaces,
+            cfg.transport_mode,
+        );
+        let effective_primary_coord = allowed_coord_ips
+            .first()
+            .copied()
+            .unwrap_or_else(|| lan_policy::normalize_ip(coord_ip));
         match start_slot_guard(SlotGuardConfig {
             bind_addr,
             backend_addr,
-            coordinator_ip: coord_ip,
+            coordinator_ip: effective_primary_coord,
             coordinator_ips: allowed_coord_ips,
             coordinator_link_class: coord_link_class,
             auth_token: cfg.auth_token.clone(),
@@ -5400,6 +5403,70 @@ impl WorkerAgent {
             }
         }
     }
+}
+
+pub(crate) fn resolve_guard_link_class_and_allowlist(
+    coord_ip: IpAddr,
+    active_endpoint: &str,
+    all_endpoints: &[String],
+    local_ifaces: &[lan_policy::ClusterLanInterface],
+    transport_mode: ClusterTransportMode,
+) -> (LinkClass, Vec<IpAddr>) {
+    let norm_primary = lan_policy::normalize_ip(coord_ip);
+    let mut candidates: Vec<IpAddr> = vec![norm_primary];
+    for ep in all_endpoints {
+        if let Some(ip) = parse_endpoint_ip(ep) {
+            let norm = lan_policy::normalize_ip(ip);
+            if !candidates.contains(&norm) {
+                candidates.push(norm);
+            }
+        }
+    }
+
+    let has_wired_nic = local_ifaces
+        .iter()
+        .any(|c| c.iface.link_class == LinkClass::WiredEthernet);
+    let any_candidate_link_local = candidates
+        .iter()
+        .any(|&ip| lan_policy::is_rfc3927_link_local(ip));
+
+    // On dual-homed Ethernet + Wi-Fi workers, if any Coordinator candidate uses Direct-Ethernet
+    // 169.254.0.0/16 and transport_mode permits wired link-local on a host with a physical wired
+    // Ethernet NIC, promote guard bind_link_class to WiredEthernet so wired RPC/slot traffic is
+    // accepted alongside RFC1918 while Wi-Fi-only machines still strictly reject 169.254.x.x.
+    let bind_link_class = if any_candidate_link_local
+        && transport_mode.allows_wired_link_local()
+        && has_wired_nic
+    {
+        LinkClass::WiredEthernet
+    } else if let Some(remote_ip) = parse_endpoint_ip(active_endpoint)
+        .filter(|&ip| !lan_policy::is_loopback(ip))
+    {
+        lan_policy::select_matching_local_cluster_iface_from(
+            local_ifaces,
+            Some(remote_ip),
+            transport_mode,
+        )
+        .map(|c| c.iface.link_class)
+        .or_else(|| local_ifaces.first().map(|c| c.iface.link_class))
+        .unwrap_or(LinkClass::Unknown)
+    } else if candidates.iter().all(|&ip| lan_policy::is_loopback(ip)) {
+        LinkClass::Loopback
+    } else {
+        local_ifaces
+            .first()
+            .map(|c| c.iface.link_class)
+            .unwrap_or(LinkClass::Unknown)
+    };
+
+    let mut allowed: Vec<IpAddr> = candidates
+        .into_iter()
+        .filter(|&ip| lan_policy::is_trusted_cluster_lan_ip(ip, bind_link_class))
+        .collect();
+    if allowed.is_empty() {
+        allowed.push(norm_primary);
+    }
+    (bind_link_class, allowed)
 }
 
 pub fn spawn_worker_agent(

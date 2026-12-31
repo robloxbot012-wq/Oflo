@@ -24,11 +24,13 @@ pub use pipeline::{
 pub use protocol::{
     configure_ofrp_socket, decode_activations, decode_activations_for_header,
     decode_activations_for_header_into, decode_scaled_fp8_e4m3_into, encode_activations,
-    encode_scaled_fp8_e4m3_into, flags, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload,
-    HeartbeatPayload, KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse,
-    NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload,
-    ProtocolError, RpcErrorCode, RpcStageFrameHeader, WireDtype, OFRP_FLAG_SCALED_FP8,
-    OFRP_HEADER_BYTES, OFRP_MAGIC, OFRP_PROTOCOL_VER, OFRP_PROTOCOL_VER_V1,
+    encode_scaled_fp8_e4m3_into, flags, is_direct_ethernet_link_local_ip, is_rfc1918_ip,
+    is_tailscale_cgnat_ip, is_trusted_rpc_peer_ip, normalize_rpc_ip, validate_rpc_bind_ip,
+    validate_rpc_peer_ip, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload,
+    KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest,
+    NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload, ProtocolError, RpcErrorCode,
+    RpcStageFrameHeader, WireDtype, OFRP_FLAG_SCALED_FP8, OFRP_HEADER_BYTES, OFRP_MAGIC,
+    OFRP_PROTOCOL_VER, OFRP_PROTOCOL_VER_V1,
 };
 pub use server::{
     spawn_rpc_server, PassthroughStageExecutor, RpcServerConfig, RpcServerHandle, RpcServerMetrics,
@@ -131,5 +133,78 @@ mod tests {
         ));
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rpc_ip_boundary_allows_direct_ethernet_169_254_and_rfc1918_while_blocking_tailscale_and_public() {
+        use std::net::IpAddr;
+
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.10.4",
+            "169.254.42.10",
+            "::ffff:169.254.42.10",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                validate_rpc_peer_ip(ip).is_ok(),
+                "expected RPC peer {allowed} to be allowed"
+            );
+            assert!(
+                validate_rpc_bind_ip(ip).is_ok(),
+                "expected RPC bind {allowed} to be allowed"
+            );
+        }
+        assert!(validate_rpc_bind_ip("0.0.0.0".parse().unwrap()).is_ok());
+
+        for blocked in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "::ffff:100.64.10.20",
+            "8.8.8.8",
+            "1.1.1.1",
+            "169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                validate_rpc_peer_ip(ip).is_err(),
+                "expected RPC peer {blocked} to be rejected"
+            );
+            assert!(
+                validate_rpc_bind_ip(ip).is_err(),
+                "expected RPC bind {blocked} to be rejected"
+            );
+        }
+
+        // Client connect must refuse Tailscale & public IPs immediately with PermissionDenied
+        // BEFORE touching the network.
+        for blocked_addr in ["100.64.0.5:50052", "8.8.8.8:50052", "169.254.169.254:50052"] {
+            let addr: SocketAddr = blocked_addr.parse().unwrap();
+            let err = match OfloRpcClient::connect(addr, 1).await {
+                Ok(_) => panic!("expected connect to {blocked_addr} to be blocked"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, ProtocolError::Io(ref io_e) if io_e.kind() == std::io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied for {blocked_addr}, got {err:?}"
+            );
+        }
+
+        // Server spawn must refuse Tailscale & public bind IPs immediately with PermissionDenied.
+        let exec = Arc::new(PassthroughStageExecutor::new("CPU"));
+        for blocked_bind in ["100.64.0.5:0", "8.8.8.8:0"] {
+            let cfg = RpcServerConfig {
+                bind_addr: blocked_bind.parse().unwrap(),
+                ..RpcServerConfig::default()
+            };
+            let err = match spawn_rpc_server(cfg, exec.clone()).await {
+                Ok(_) => panic!("expected bind {blocked_bind} to be blocked"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
     }
 }

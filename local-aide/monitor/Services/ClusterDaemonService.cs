@@ -63,7 +63,9 @@ public sealed class ClusterDaemonService : IDisposable
     public ClusterDaemonService(OfloConfigStore configStore)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        _http = OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromSeconds(2),
+            connectTimeout: TimeSpan.FromSeconds(2));
     }
 
     public string? ResolveRustMcpExe()
@@ -424,17 +426,19 @@ public sealed class ClusterDaemonService : IDisposable
                 // When running as a Cluster Host PC, also forward cluster-wide inference policy
                 // (forcePipelinePool, draftModelTag, draftModelPath) across ALL candidate Server PC IPs
                 // so toggling Settings -> CLUSTER succeeds seamlessly over Ethernet, LAN, or Wi-Fi failover.
-                if (!cluster.EffectiveIsServer())
+                if (OfloConfigStore.IsClusterConsumerHost(cfg))
                 {
+                    var (allowLl, _, _) = LanDiscoveryService.ResolveLinkPolicy(cfg);
                     var remoteTargets = new List<string>();
                     void AddRemote(string? raw)
                     {
                         string t = (raw ?? "").Trim();
                         if (!string.IsNullOrEmpty(t)
-                            && !Domain.LanAddressPolicy.IsLocalSelfIp(t)
-                            && !remoteTargets.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
+                            && Domain.LanAddressPolicy.TryValidateClusterLanIp(t, allowEthernetDirectLinkLocal: allowLl, out string norm, out _)
+                            && !Domain.LanAddressPolicy.IsLocalSelfIp(norm)
+                            && !remoteTargets.Exists(x => string.Equals(x, norm, StringComparison.OrdinalIgnoreCase)))
                         {
-                            remoteTargets.Add(t);
+                            remoteTargets.Add(norm);
                         }
                     }
                     if (extraCoordinatorIps != null)
@@ -527,6 +531,7 @@ public sealed class ClusterDaemonService : IDisposable
         IReadOnlyList<string>? extraCoordinatorIps = null)
     {
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        var (allowLl, _, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
         string? coordIp = null;
         List<string>? coordIps = null;
         if (!cluster.EffectiveIsServer())
@@ -536,10 +541,11 @@ public sealed class ClusterDaemonService : IDisposable
             {
                 string t = (raw ?? "").Trim();
                 if (!string.IsNullOrEmpty(t)
-                    && !Domain.LanAddressPolicy.IsLocalSelfIp(t)
-                    && !ips.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase)))
+                    && Domain.LanAddressPolicy.TryValidateClusterLanIp(t, allowEthernetDirectLinkLocal: allowLl, out string norm, out _)
+                    && !Domain.LanAddressPolicy.IsLocalSelfIp(norm)
+                    && !ips.Exists(x => string.Equals(x, norm, StringComparison.OrdinalIgnoreCase)))
                 {
-                    ips.Add(t);
+                    ips.Add(norm);
                 }
             }
             if (extraCoordinatorIps != null)
@@ -557,6 +563,9 @@ public sealed class ClusterDaemonService : IDisposable
                 coordIps = ips;
             }
         }
+        int effectiveLeaseTtlSec = wifiOnly
+            ? ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", cluster.LeaseTtlSec)
+            : ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec);
         return new ClusterLocalConfigPushDto
         {
             ContributeHostHardware = cluster.EffectiveIsServer() || cluster.ContributeHostHardware,
@@ -564,7 +573,7 @@ public sealed class ClusterDaemonService : IDisposable
             DraftModelTag = string.IsNullOrWhiteSpace(cluster.DraftModelTag) ? null : cluster.DraftModelTag.Trim(),
             DraftModelPath = string.IsNullOrWhiteSpace(cluster.DraftModelPath) ? null : cluster.DraftModelPath.Trim(),
             ModelCacheCapGb = cluster.ModelCacheCapGb,
-            LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec),
+            LeaseTtlSec = effectiveLeaseTtlSec,
             TransportMode = cluster.TransportMode,
             CoordinatorIp = coordIp,
             CoordinatorIps = coordIps

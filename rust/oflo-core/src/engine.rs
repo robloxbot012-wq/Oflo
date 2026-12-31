@@ -371,7 +371,9 @@ pub fn build_engine_plan_with_options(
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    let serve_lan_peers = matches!(config.role, OfloRole::Host) || config.cluster.enabled;
+    let serve_lan_peers = matches!(config.role, OfloRole::Host)
+        || config.cluster.enabled
+        || crate::config::is_cluster_server(config);
     let engine_port = eng_obj
         .get("enginePort")
         .and_then(Value::as_u64)
@@ -3634,7 +3636,15 @@ pub fn run_doctor_with_options(
 
     // 2. LAN Policy check
     let target_mode = resolve_engine_target_mode(config);
-    let lan_ips = lan_policy::get_local_lan_ips();
+    let allow_ll = crate::config::allows_wired_link_local(config);
+    let lan_ips = if allow_ll {
+        lan_policy::get_local_cluster_ips(
+            config.cluster.transport_mode,
+            config.cluster.preferred_nic_name.as_deref(),
+        )
+    } else {
+        lan_policy::get_local_lan_ips()
+    };
     let (lan_status, lan_detail) = match target_mode {
         EngineTargetMode::ClientUnpaired => (
             DoctorStatus::Warn,
@@ -3669,10 +3679,17 @@ pub fn run_doctor_with_options(
         }
         EngineTargetMode::Local => (
             DoctorStatus::Ok,
-            format!(
-                "Strict RFC1918 LAN policy active (Tailscale 100.64.0.0/10 blocked; {} local LAN IP(s)).",
-                lan_ips.len()
-            ),
+            if allow_ll {
+                format!(
+                    "Strict LAN + Direct-Ethernet policy active (Tailscale 100.64.0.0/10 blocked; {} local LAN/wired link-local IP(s)).",
+                    lan_ips.len()
+                )
+            } else {
+                format!(
+                    "Strict RFC1918 LAN policy active (Tailscale 100.64.0.0/10 blocked; {} local LAN IP(s)).",
+                    lan_ips.len()
+                )
+            },
         ),
     };
     checks.push(DoctorCheck {
@@ -3861,10 +3878,13 @@ pub const ENGINE_MODE_IN_PROCESS_V8: &str = "in-process-v8";
 pub const ENGINE_MODE_OFLO_V8_BINARY: &str = "oflo-engine-v8";
 
 /// Computes the effective `:11434` router bind host. In Host or Cluster Server modes
-/// (`config.role == OfloRole::Host || config.cluster.enabled`), loopback-only overrides
-/// (`127.0.0.1`, `localhost`, `::1`) are promoted to `0.0.0.0` so LAN peers can always connect.
+/// (`config.role == OfloRole::Host || config.cluster.enabled || is_cluster_server(config)`),
+/// loopback-only overrides (`127.0.0.1`, `localhost`, `::1`) are promoted to `0.0.0.0` so LAN
+/// and Direct-Ethernet peers can always connect.
 pub fn effective_router_bind_host(config: &OfloConfig, configured_host: Option<&str>) -> String {
-    let serve_lan_peers = matches!(config.role, OfloRole::Host) || config.cluster.enabled;
+    let serve_lan_peers = matches!(config.role, OfloRole::Host)
+        || config.cluster.enabled
+        || crate::config::is_cluster_server(config);
     let raw = configured_host
         .map(str::trim)
         .filter(|s| !s.is_empty())

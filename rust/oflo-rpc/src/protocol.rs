@@ -1502,6 +1502,93 @@ impl LanLinkProfile {
     }
 }
 
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into plain `IpAddr::V4`.
+#[inline]
+pub fn normalize_rpc_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Returns `true` if `ip` is inside Tailscale / RFC 6598 CGNAT (`100.64.0.0/10`),
+/// which is strictly forbidden for high-bandwidth OFRP stage RPC.
+#[inline]
+pub fn is_tailscale_cgnat_ip(ip: std::net::IpAddr) -> bool {
+    match normalize_rpc_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Returns `true` if `ip` is an RFC 1918 private LAN IPv4 address (`10/8`, `172.16/12`, `192.168/16`).
+#[inline]
+pub fn is_rfc1918_ip(ip: std::net::IpAddr) -> bool {
+    match normalize_rpc_ip(ip) {
+        std::net::IpAddr::V4(v4) => v4.is_private(),
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Returns `true` if `ip` is an RFC 3927 Direct-Ethernet link-local IPv4 address (`169.254.0.0/16`)
+/// excluding cloud instance metadata (`169.254.169.254`).
+#[inline]
+pub fn is_direct_ethernet_link_local_ip(ip: std::net::IpAddr) -> bool {
+    match normalize_rpc_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local() && v4 != std::net::Ipv4Addr::new(169, 254, 169, 254)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Returns `true` if `ip` is permitted as an OFRP RPC peer: loopback, RFC 1918 private LAN,
+/// or Direct-Ethernet `169.254.0.0/16` (excluding cloud metadata `169.254.169.254`).
+/// Strictly rejects Tailscale `100.64.0.0/10`, public IPs, and unspecified addresses.
+#[inline]
+pub fn is_trusted_rpc_peer_ip(ip: std::net::IpAddr) -> bool {
+    let norm = normalize_rpc_ip(ip);
+    if norm.is_unspecified() || is_tailscale_cgnat_ip(norm) {
+        return false;
+    }
+    norm.is_loopback() || is_rfc1918_ip(norm) || is_direct_ethernet_link_local_ip(norm)
+}
+
+/// Validates an outbound/inbound OFRP RPC peer IP against the private LAN + Direct-Ethernet boundary.
+pub fn validate_rpc_peer_ip(ip: std::net::IpAddr) -> Result<std::net::IpAddr, String> {
+    let norm = normalize_rpc_ip(ip);
+    if is_tailscale_cgnat_ip(norm) {
+        return Err(format!(
+            "Tailscale / CGNAT IP {norm} (100.64.0.0/10) is strictly forbidden for OFRP RPC"
+        ));
+    }
+    if norm == std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
+        return Err("Cloud metadata IP 169.254.169.254 is strictly forbidden for OFRP RPC".into());
+    }
+    if !is_trusted_rpc_peer_ip(norm) {
+        return Err(format!(
+            "Public or non-private IP {norm} is forbidden for OFRP RPC (only loopback, RFC1918, and Direct-Ethernet 169.254.0.0/16 are permitted)"
+        ));
+    }
+    Ok(norm)
+}
+
+/// Validates an OFRP server bind IP (permits `0.0.0.0` / `::` wildcard bind plus all trusted
+/// loopback, RFC 1918, and Direct-Ethernet `169.254.0.0/16` addresses; rejects Tailscale & public IPs).
+pub fn validate_rpc_bind_ip(ip: std::net::IpAddr) -> Result<std::net::IpAddr, String> {
+    let norm = normalize_rpc_ip(ip);
+    if norm.is_unspecified() {
+        return Ok(norm);
+    }
+    validate_rpc_peer_ip(norm)
+}
+
 /// Verified socket tuning outcome captured during `OFRP` connection setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketTuningReport {

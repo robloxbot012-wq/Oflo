@@ -458,11 +458,13 @@ impl LanServerState {
             models.first().map(|m| m.name.clone()).unwrap_or_default()
         };
 
-        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
-            lan_policy::get_local_cluster_ips(
-                crate::cluster::models::ClusterTransportMode::Auto,
-                cfg.cluster.preferred_nic_name.as_deref(),
-            )
+        let lan_ips = if crate::config::allows_wired_link_local(&cfg) {
+            let eff_mode = if cfg.cluster.transport_mode.allows_wired_link_local() {
+                cfg.cluster.transport_mode
+            } else {
+                crate::cluster::models::ClusterTransportMode::Auto
+            };
+            lan_policy::get_local_cluster_ips(eff_mode, cfg.cluster.preferred_nic_name.as_deref())
         } else {
             lan_policy::get_local_lan_ips()
         };
@@ -792,8 +794,7 @@ fn check_lan_or_cluster_pairing_boundary(st: &LanServerState, remote_ip: IpAddr)
             .into_response());
     }
     let cfg = st.config_store.load();
-    if (cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled)
-        && cfg.cluster.transport_mode.allows_wired_link_local()
+    if crate::config::allows_wired_link_local(&cfg)
         && st.cluster_supervisor.has_physical_wired_link_local_nic()
         && lan_policy::is_trusted_cluster_lan_ip(norm, crate::cluster::models::LinkClass::WiredEthernet)
     {
@@ -2278,5 +2279,52 @@ mod container_route_tests {
         assert!(check_lan_or_cluster_pairing_boundary(&st, "100.64.12.34".parse().unwrap()).is_err());
         assert!(check_lan_or_cluster_pairing_boundary(&st, "100.127.255.1".parse().unwrap()).is_err());
         assert!(check_lan_or_cluster_pairing_boundary(&st, "8.8.8.8".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn host_mode_direct_ethernet_169_254_boundary_allows_wired_and_blocks_tailscale_public_wifi() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = cfg_store.load();
+        cfg.role = crate::models::OfloRole::Host;
+        cfg.network_link_mode = crate::cluster::models::ClusterNetworkLinkMode::Ethernet;
+        cfg_store.save(cfg, false).unwrap();
+
+        let mut st = LanServerState::new(
+            Arc::new(TelemetryStore::new(&state_dir, None)),
+            Arc::clone(&cfg_store),
+            Arc::new(LanPairingManager::new(Arc::clone(&cfg_store))),
+            Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store))),
+            Arc::new(ServerModeController::new(None, Some(state_dir))),
+        );
+        let ll_peer: IpAddr = "169.254.42.11".parse().unwrap();
+        let ts_peer: IpAddr = "100.64.0.1".parse().unwrap();
+        let pub_peer: IpAddr = "8.8.8.8".parse().unwrap();
+
+        // Physical wired link-local NIC present -> Host mode MUST allow 169.254.x.x
+        Arc::get_mut(&mut st.cluster_supervisor)
+            .unwrap()
+            .wired_link_local_nic_override = Some(true);
+        assert!(check_lan_or_cluster_pairing_boundary(&st, ll_peer).is_ok());
+        // Tailscale and public IPs stay strictly rejected even in Host + Ethernet Direct mode
+        assert!(check_lan_or_cluster_pairing_boundary(&st, ts_peer).is_err());
+        assert!(check_lan_or_cluster_pairing_boundary(&st, pub_peer).is_err());
+
+        // Without a physical wired link-local NIC -> 169.254.x.x is rejected
+        Arc::get_mut(&mut st.cluster_supervisor)
+            .unwrap()
+            .wired_link_local_nic_override = Some(false);
+        assert!(check_lan_or_cluster_pairing_boundary(&st, ll_peer).is_err());
+
+        // Switch Host to WifiLan -> 169.254.x.x rejected even if wired NIC override is true
+        Arc::get_mut(&mut st.cluster_supervisor)
+            .unwrap()
+            .wired_link_local_nic_override = Some(true);
+        let mut wifi_cfg = cfg_store.load();
+        wifi_cfg.network_link_mode = crate::cluster::models::ClusterNetworkLinkMode::Wifi;
+        cfg_store.save(wifi_cfg, false).unwrap();
+        assert!(check_lan_or_cluster_pairing_boundary(&st, ll_peer).is_err());
     }
 }

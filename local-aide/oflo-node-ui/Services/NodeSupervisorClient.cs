@@ -10,6 +10,14 @@ using OfloNode.Models;
 
 namespace OfloNode.Services;
 
+public sealed record LocalNicCandidate(
+    NetworkInterfaceType InterfaceType,
+    string Name,
+    string Description,
+    string IpAddress,
+    double SpeedMbps,
+    bool IsUp = true);
+
 public sealed class NodeSupervisorClient : IDisposable
 {
     public const string DefaultBaseUrl = "http://127.0.0.1:11438";
@@ -17,9 +25,10 @@ public sealed class NodeSupervisorClient : IDisposable
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
+    private readonly bool _hasCustomHandler;
     private readonly string _baseUrl;
-    private ClusterTransportMode _preferredTransport = ClusterTransportMode.Auto;
-    private bool _daemonLaunchAttempted;
+    private int _preferredTransport = (int)ClusterTransportMode.Auto;
+    private int _daemonLaunchAttempted;
 
     public string BaseUrl => _baseUrl;
     public string StatusEndpointUrl => $"{_baseUrl}{StatusEndpointPath}";
@@ -27,7 +36,24 @@ public sealed class NodeSupervisorClient : IDisposable
 
     public NodeSupervisorClient(string? baseUrl = null, HttpMessageHandler? handler = null)
     {
-        _baseUrl = (string.IsNullOrWhiteSpace(baseUrl) ? DefaultBaseUrl : baseUrl).TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            _baseUrl = DefaultBaseUrl;
+        }
+        else
+        {
+            if (!NodeApplianceFormatting.TryValidateSupervisorEndpoint(
+                baseUrl,
+                ClusterTransportMode.Auto,
+                out string validatedBaseUrl,
+                out string validationError))
+            {
+                throw new ArgumentException(validationError, nameof(baseUrl));
+            }
+            _baseUrl = validatedBaseUrl;
+        }
+
+        _hasCustomHandler = handler != null;
         if (handler != null)
         {
             _http = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
@@ -135,6 +161,8 @@ public sealed class NodeSupervisorClient : IDisposable
         {
             candidates.Add(Path.Combine(userProfile, "OfloNode", "oflo-rpc.exe"));
             candidates.Add(Path.Combine(userProfile, "local-aide", "bin", "oflo-rpc.exe"));
+            candidates.Add(Path.Combine(userProfile, "local-aide", "engine", "strata", "oflo-rpc.exe"));
+            candidates.Add(Path.Combine(userProfile, "local-aide", "engine", "oflo-rpc.exe"));
         }
 
         foreach (string c in candidates)
@@ -170,8 +198,7 @@ public sealed class NodeSupervisorClient : IDisposable
 
     public bool TryEnsureDaemonRunning()
     {
-        if (_daemonLaunchAttempted) return false;
-        _daemonLaunchAttempted = true;
+        if (Interlocked.Exchange(ref _daemonLaunchAttempted, 1) != 0) return false;
         return TryStartDaemonProcess().Ok;
     }
 
@@ -250,7 +277,98 @@ public sealed class NodeSupervisorClient : IDisposable
         }
     }
 
-    public static NodeNetworkInfo DetectLocalNetworkSnapshot(ClusterTransportMode preferredMode = ClusterTransportMode.Auto)
+    /// <summary>
+    /// Classifies a network adapter identically to Rust <c>lan_policy::classify_adapter_link_class</c>
+    /// and Oflo Monitor's <c>LanAddressPolicy</c>: filters VPN/tunnel/virtual non-physical adapters first,
+    /// checks wireless indicators BEFORE Ethernet so NDIS Wi-Fi/hotspot adapters are never misclassified as
+    /// physical wired Ethernet (preventing Wi-Fi <c>169.254.0.0/16</c> leakage), and recognizes USB-C /
+    /// Thunderbolt / 2.5GbE / 10GbE wired adapters even when Windows reports <see cref="NetworkInterfaceType.Unknown"/>.
+    /// </summary>
+    public static (NodeLinkClass LinkClass, bool IsVpnOrVirtual) ClassifyAdapterLinkClass(
+        NetworkInterfaceType nicType,
+        string? description,
+        string? name)
+    {
+        if (nicType == NetworkInterfaceType.Loopback)
+            return (NodeLinkClass.Loopback, false);
+        if (nicType == NetworkInterfaceType.Tunnel)
+            return (NodeLinkClass.Unknown, true);
+
+        string combined = ((description ?? string.Empty) + " " + (name ?? string.Empty)).ToLowerInvariant();
+        if (combined.Contains("tailscale")
+            || combined.Contains("wireguard")
+            || combined.Contains("zerotier")
+            || combined.Contains("openvpn")
+            || combined.Contains("wintun")
+            || combined.Contains("nordlynx")
+            || combined.Contains("tap-windows")
+            || combined.Contains("cloudflare warp")
+            || combined.Contains("mullvad")
+            || combined.Contains("anyconnect")
+            || combined.Contains("hamachi")
+            || combined.Contains("radmin")
+            || combined.Contains("vpn"))
+        {
+            return (NodeLinkClass.Unknown, true);
+        }
+
+        if (combined.Contains("bluetooth")
+            || combined.Contains("hyper-v")
+            || combined.Contains("vethernet")
+            || combined.Contains("wsl")
+            || combined.Contains("docker")
+            || combined.Contains("vmware")
+            || combined.Contains("virtualbox")
+            || combined.Contains("virtual")
+            || combined.Contains("npcap")
+            || combined.Contains("teredo")
+            || combined.Contains("isatap")
+            || combined.Contains("6to4")
+            || combined.Contains("km-test"))
+        {
+            return (NodeLinkClass.Unknown, true);
+        }
+
+        bool looksWireless = nicType == NetworkInterfaceType.Wireless80211
+            || combined.Contains("wi-fi")
+            || combined.Contains("wifi")
+            || combined.Contains("wireless")
+            || combined.Contains("802.11")
+            || combined.Contains("wlan");
+        if (looksWireless)
+            return (NodeLinkClass.Wifi, false);
+
+        if (nicType is NetworkInterfaceType.Ethernet
+            or NetworkInterfaceType.GigabitEthernet
+            or NetworkInterfaceType.FastEthernetT
+            or NetworkInterfaceType.FastEthernetFx
+            or NetworkInterfaceType.Ethernet3Megabit
+            || combined.Contains("ethernet")
+            || combined.Contains("gbe")
+            || combined.Contains("lan controller")
+            || combined.Contains("thunderbolt")
+            || combined.Contains("rtl815")
+            || combined.Contains("ax88179")
+            || combined.Contains("asix")
+            || combined.Contains("usbgbe")
+            || combined.Contains("realtek pcie")
+            || combined.Contains("i225")
+            || combined.Contains("i226")
+            || combined.Contains("i219")
+            || combined.Contains("marvell")
+            || combined.Contains("aquantia")
+            || combined.Contains("mellanox")
+            || combined.Contains("connectx"))
+        {
+            return (NodeLinkClass.WiredEthernet, false);
+        }
+
+        return (NodeLinkClass.Unknown, false);
+    }
+
+    public static NodeNetworkInfo SelectBestLocalNetwork(
+        IEnumerable<LocalNicCandidate> candidates,
+        ClusterTransportMode preferredMode = ClusterTransportMode.Auto)
     {
         var fallback = new NodeNetworkInfo
         {
@@ -261,87 +379,110 @@ public sealed class NodeSupervisorClient : IDisposable
             LinkSpeedMbps = 0
         };
 
+        var scored = new List<(NodeLinkClass Link, string Name, string Ip, double SpeedMbps, int Score)>();
+        foreach (var cand in candidates)
+        {
+            if (!cand.IsUp) continue;
+            var (linkClass, isVpnOrVirtual) = ClassifyAdapterLinkClass(cand.InterfaceType, cand.Description, cand.Name);
+            if (isVpnOrVirtual || linkClass is NodeLinkClass.Unknown or NodeLinkClass.Loopback) continue;
+
+            if (preferredMode == ClusterTransportMode.WifiLan && linkClass != NodeLinkClass.Wifi) continue;
+            if (preferredMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
+                && linkClass != NodeLinkClass.WiredEthernet) continue;
+
+            string ip = (cand.IpAddress ?? string.Empty).Trim();
+            if (!NodeApplianceFormatting.IsTrustedClusterLanIp(ip, linkClass)) continue;
+            if (preferredMode == ClusterTransportMode.WifiLan && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip)) continue;
+
+            bool isApipa = linkClass == NodeLinkClass.WiredEthernet && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip);
+            bool isIcs = linkClass == NodeLinkClass.WiredEthernet && NodeApplianceFormatting.IsIcsDirectEthernetIp(ip);
+            bool isRfc1918 = NodeApplianceFormatting.IsRfc1918Ip(ip);
+
+            int score;
+            if (preferredMode == ClusterTransportMode.WifiLan)
+            {
+                score = 1000;
+            }
+            else if (preferredMode == ClusterTransportMode.EthernetDirect)
+            {
+                score = isApipa ? 1600 : (isIcs ? 1550 : 1200);
+            }
+            else if (preferredMode == ClusterTransportMode.EthernetSwitch)
+            {
+                // Switched wired RFC1918 (non-ICS) outranks APIPA 169.254/16 when user explicitly chooses EthernetSwitch
+                score = (isRfc1918 && !isIcs) ? 1600 : (isIcs ? 1350 : 1100);
+            }
+            else
+            {
+                // Auto / MixedLan: prefer physical wired direct (169.254/16 or ICS) > wired RFC1918 > Wi-Fi RFC1918
+                score = linkClass == NodeLinkClass.WiredEthernet
+                    ? (isApipa ? 1550 : (isIcs ? 1500 : 1250))
+                    : 300;
+            }
+
+            double speedMbps = double.IsFinite(cand.SpeedMbps) && cand.SpeedMbps > 0 ? cand.SpeedMbps : 0;
+            score += (int)Math.Min(speedMbps / 100.0, 200.0);
+            string adapterLabel = string.IsNullOrWhiteSpace(cand.Name) ? (cand.Description ?? "LAN") : cand.Name;
+            scored.Add((linkClass, adapterLabel, ip, speedMbps, score));
+        }
+
+        if (scored.Count == 0) return fallback;
+
+        var best = scored
+            .OrderByDescending(c => c.Score)
+            .ThenByDescending(c => c.SpeedMbps)
+            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(c => c.Ip, StringComparer.Ordinal)
+            .First();
+
+        return new NodeNetworkInfo
+        {
+            TransportMode = preferredMode,
+            LinkClass = best.Link,
+            AdapterName = best.Name,
+            LocalIp = best.Ip,
+            LinkSpeedMbps = best.SpeedMbps
+        };
+    }
+
+    public static NodeNetworkInfo DetectLocalNetworkSnapshot(ClusterTransportMode preferredMode = ClusterTransportMode.Auto)
+    {
         try
         {
-            var candidates = new List<(NodeLinkClass Link, string Name, string Ip, double SpeedMbps, int Score)>();
+            var candidates = new List<LocalNicCandidate>();
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
-                {
-                    continue;
-                }
-                string desc = (nic.Description + " " + nic.Name).ToLowerInvariant();
-                if (desc.Contains("vpn") || desc.Contains("wireguard") || desc.Contains("virtual") ||
-                    desc.Contains("hyper-v") || desc.Contains("vethernet") || desc.Contains("bluetooth") ||
-                    desc.Contains("docker") || desc.Contains("wsl") || desc.Contains("vmware") ||
-                    desc.Contains("virtualbox") || desc.Contains("tailscale") || desc.Contains("zerotier") ||
-                    desc.Contains("wintun") || desc.Contains("openvpn") || desc.Contains("npcap"))
-                {
-                    continue;
-                }
-
-                NodeLinkClass linkClass = nic.NetworkInterfaceType switch
-                {
-                    NetworkInterfaceType.Ethernet or
-                    NetworkInterfaceType.GigabitEthernet or
-                    NetworkInterfaceType.FastEthernetT or
-                    NetworkInterfaceType.FastEthernetFx => NodeLinkClass.WiredEthernet,
-                    NetworkInterfaceType.Wireless80211 => NodeLinkClass.Wifi,
-                    _ => (desc.Contains("ethernet") || desc.Contains("gbe") || desc.Contains("thunderbolt") || desc.Contains("rtl815") || desc.Contains("ax88179"))
-                        ? NodeLinkClass.WiredEthernet
-                        : NodeLinkClass.Unknown
-                };
-                if (linkClass == NodeLinkClass.Unknown) continue;
-                if (preferredMode == ClusterTransportMode.WifiLan && linkClass != NodeLinkClass.Wifi) continue;
-                if (preferredMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
-                    && linkClass != NodeLinkClass.WiredEthernet) continue;
+                IPInterfaceProperties props;
+                try { props = nic.GetIPProperties(); }
+                catch { continue; }
 
                 double speedMbps = nic.Speed > 0 ? Math.Round(nic.Speed / 1_000_000.0, 1) : 0;
-                foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
+                foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    string ip = ua.Address.ToString();
-                    if (!NodeApplianceFormatting.IsTrustedClusterLanIp(ip, linkClass)) continue;
-                    if (preferredMode == ClusterTransportMode.WifiLan && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip)) continue;
-
-                    int score = preferredMode == ClusterTransportMode.WifiLan
-                        ? 1000
-                        : (linkClass == NodeLinkClass.WiredEthernet ? 1000 : 100);
-                    if (preferredMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch or ClusterTransportMode.Auto or ClusterTransportMode.MixedLan
-                        && linkClass == NodeLinkClass.WiredEthernet
-                        && NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(ip))
-                    {
-                        score += 500;
-                    }
-                    else if (NodeApplianceFormatting.IsRfc1918Ip(ip))
-                    {
-                        score += 200;
-                    }
-                    score += (int)Math.Min(speedMbps / 100.0, 200.0);
-                    candidates.Add((linkClass, nic.Name, ip, speedMbps, score));
+                    candidates.Add(new LocalNicCandidate(
+                        nic.NetworkInterfaceType,
+                        nic.Name ?? string.Empty,
+                        nic.Description ?? string.Empty,
+                        ua.Address.ToString(),
+                        speedMbps,
+                        IsUp: true));
                 }
             }
-
-            if (candidates.Count > 0)
-            {
-                var best = candidates.OrderByDescending(c => c.Score).First();
-                return new NodeNetworkInfo
-                {
-                    TransportMode = preferredMode,
-                    LinkClass = best.Link,
-                    AdapterName = best.Name,
-                    LocalIp = best.Ip,
-                    LinkSpeedMbps = best.SpeedMbps
-                };
-            }
+            return SelectBestLocalNetwork(candidates, preferredMode);
         }
         catch
         {
-            // Keep clean standby snapshot if OS network probe fails.
+            return new NodeNetworkInfo
+            {
+                TransportMode = preferredMode,
+                LinkClass = NodeLinkClass.Unknown,
+                AdapterName = "No active LAN adapter",
+                LocalIp = string.Empty,
+                LinkSpeedMbps = 0
+            };
         }
-        return fallback;
     }
 
     public async Task<NodeApplianceStatus> GetStatusAsync(CancellationToken ct = default)
@@ -358,8 +499,8 @@ public sealed class NodeSupervisorClient : IDisposable
                 if (parsed != null)
                 {
                     parsed.DaemonOnline = true;
-                    parsed.DaemonUrl = _baseUrl;
-                    _preferredTransport = parsed.Network.TransportMode;
+                    NodeApplianceFormatting.NormalizeParsedStatus(parsed, _baseUrl);
+                    Volatile.Write(ref _preferredTransport, (int)parsed.Network.TransportMode);
                     LastError = string.Empty;
                     return parsed;
                 }
@@ -375,13 +516,369 @@ public sealed class NodeSupervisorClient : IDisposable
             Trace.WriteLine($"[NodeSupervisorClient] GetStatusAsync failed: {ex.Message}");
         }
 
-        var localNet = DetectLocalNetworkSnapshot(_preferredTransport);
+        var prefMode = (ClusterTransportMode)Volatile.Read(ref _preferredTransport);
+        var localNet = DetectLocalNetworkSnapshot(prefMode);
         string? daemonPath = ResolveNodeDaemonPath();
         string standbyMsg = daemonPath != null
             ? $"oflo-node standby ({Path.GetFileName(daemonPath)} staged) — waiting for local daemon on {_baseUrl}"
             : $"oflo-node daemon offline — standby ready on {_baseUrl}";
 
-        return NodeApplianceStatus.CreateDefaultStandby(_baseUrl, localNet, standbyMsg);
+        var standby = NodeApplianceStatus.CreateDefaultStandby(_baseUrl, localNet, standbyMsg);
+        NodeApplianceFormatting.NormalizeParsedStatus(standby, _baseUrl);
+        return standby;
+    }
+
+    /// <summary>
+    /// Fetches <c>/oflo/node/status</c> and best-effort enriches missing live GPU utilization/temperature,
+    /// cluster role/model telemetry (<c>/oflo/backend/telemetry</c>, <c>/oflo/cluster/status</c>), and local
+    /// standalone <c>oflo-engine</c> / <c>oflo-config.json</c> active model metadata.
+    /// </summary>
+    public async Task<NodeApplianceStatus> GetEnrichedStatusAsync(CancellationToken ct = default)
+    {
+        var status = await GetStatusAsync(ct).ConfigureAwait(false);
+        if (_hasCustomHandler)
+            return status;
+
+        if (status.DaemonOnline)
+        {
+            if (!status.Gpu.TempC.HasValue || !status.Gpu.UtilPct.HasValue)
+            {
+                string? telemetryJson = await TryGetStringAsync($"{_baseUrl}/oflo/backend/telemetry", TimeSpan.FromMilliseconds(900), ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(telemetryJson))
+                    MergeBackendTelemetryJson(status, telemetryJson);
+            }
+
+            var resolvedModel = NodeApplianceFormatting.ResolveActiveModelTelemetry(status);
+            if (string.IsNullOrEmpty(resolvedModel.ModelTag)
+                || !resolvedModel.TokensPerSec.HasValue
+                || string.IsNullOrWhiteSpace(status.AssignedInferenceRole)
+                || string.IsNullOrWhiteSpace(status.NodeMode))
+            {
+                string? clusterJson = await TryGetStringAsync($"{_baseUrl}/oflo/cluster/status", TimeSpan.FromMilliseconds(900), ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(clusterJson))
+                    MergeClusterStatusJson(status, clusterJson);
+            }
+        }
+
+        // Best-effort Host / standalone local oflo-engine + oflo-config.json reconciliation (loopback only)
+        var currentModel = NodeApplianceFormatting.ResolveActiveModelTelemetry(status);
+        if (string.IsNullOrEmpty(currentModel.ModelTag) || currentModel.LoadState != NodeModelLoadState.Loaded)
+        {
+            string? routerJson = await TryGetStringAsync("http://127.0.0.1:11434/router/status", TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(routerJson))
+                MergeRouterStatusJson(status, routerJson);
+
+            TryMergeLocalConfigFile(status);
+        }
+
+        NodeApplianceFormatting.NormalizeParsedStatus(status, _baseUrl);
+        return status;
+    }
+
+    private async Task<string?> TryGetStringAsync(string url, TimeSpan timeout, CancellationToken ct)
+    {
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            using var resp = await _http.GetAsync(url, timeoutCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            return await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TryMergeLocalConfigFile(NodeApplianceStatus status)
+    {
+        try
+        {
+            string cfgPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "local-aide", "state", "oflo-config.json");
+            if (!File.Exists(cfgPath)) return;
+            string raw = File.ReadAllText(cfgPath, Encoding.UTF8).TrimStart('\uFEFF');
+            if (!string.IsNullOrWhiteSpace(raw))
+                MergeLocalConfigJson(status, raw);
+        }
+        catch { }
+    }
+
+    public static void MergeBackendTelemetryJson(NodeApplianceStatus status, string json)
+    {
+        if (status == null || string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            if (root.TryGetProperty("gpus", out var gpusEl) && gpusEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var g in gpusEl.EnumerateArray())
+                {
+                    if (g.ValueKind != JsonValueKind.Object) continue;
+                    if (TryGetDoubleProp(g, "utilizationPct", "utilization_pct", "utilPct", out double util) && double.IsFinite(util))
+                        status.Gpu.UtilPct = util;
+                    if (TryGetDoubleProp(g, "tempC", "temp_c", "temperatureC", out double temp) && double.IsFinite(temp))
+                        status.Gpu.TempC = temp;
+                    if (TryGetDoubleProp(g, "vramTotalMb", "vram_total_mb", out double vt) && double.IsFinite(vt) && vt > 0)
+                    {
+                        status.Gpu.Available = true;
+                        status.Gpu.VramTotalMb = vt;
+                    }
+                    if (TryGetDoubleProp(g, "vramUsedMb", "vram_used_mb", out double vu) && double.IsFinite(vu) && vu >= 0)
+                        status.Gpu.VramUsedMb = vu;
+                    if (TryGetDoubleProp(g, "vramFreeMb", "vram_free_mb", out double vf) && double.IsFinite(vf) && vf >= 0)
+                        status.Gpu.VramFreeMb = vf;
+                    if (string.IsNullOrWhiteSpace(status.Gpu.Name) && TryGetStringProp(g, "name", out string gname))
+                        status.Gpu.Name = gname;
+                    break;
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void MergeClusterStatusJson(NodeApplianceStatus status, string json)
+    {
+        if (status == null || string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            if (string.IsNullOrWhiteSpace(status.NodeMode) && TryGetStringProp(root, "nodeMode", "node_mode", out string nm))
+                status.NodeMode = nm;
+
+            if (!status.MeasuredTokPerSec.HasValue && TryGetDoubleProp(root, "measuredTokPerSec", "measured_tok_per_sec", out double mtps) && double.IsFinite(mtps) && mtps > 0)
+                status.MeasuredTokPerSec = mtps;
+
+            if (root.TryGetProperty("activePlan", out var planEl) && planEl.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetStringProp(planEl, "modelId", "model_id", out string planModel))
+                {
+                    string canon = NodeApplianceFormatting.CanonicalizeModelTag(planModel);
+                    if (!string.IsNullOrEmpty(canon) && string.IsNullOrWhiteSpace(status.ActiveModelTag))
+                        status.ActiveModelTag = canon;
+                }
+            }
+
+            if (root.TryGetProperty("localWorkerWorkUnit", out var wuEl) && wuEl.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetStringProp(wuEl, "kind", out string kind))
+                {
+                    string normKind = kind.Trim().ToLowerInvariant();
+                    if (string.IsNullOrWhiteSpace(status.AssignedInferenceRole))
+                    {
+                        status.AssignedInferenceRole = normKind switch
+                        {
+                            "rpcbackbone" => "rpc_backend",
+                            "slotworker" => "slot_worker",
+                            "drafthelper" => "draft_helper",
+                            _ => status.AssignedInferenceRole
+                        };
+                    }
+                }
+                if (TryGetStringProp(wuEl, "modelTag", "model_tag", "draftModelTag", "draft_model_tag", out string wuModel))
+                {
+                    string canon = NodeApplianceFormatting.CanonicalizeModelTag(wuModel);
+                    if (!string.IsNullOrEmpty(canon))
+                        status.ActiveModelTag = canon;
+                }
+            }
+
+            if (root.TryGetProperty("leases", out var leasesEl) && leasesEl.ValueKind == JsonValueKind.Array
+                && !string.IsNullOrWhiteSpace(status.NodeId))
+            {
+                foreach (var leaseEl in leasesEl.EnumerateArray())
+                {
+                    if (leaseEl.ValueKind != JsonValueKind.Object) continue;
+                    if (!TryGetStringProp(leaseEl, "nodeId", "node_id", out string nid)
+                        || !nid.Equals(status.NodeId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (string.IsNullOrWhiteSpace(status.AssignedInferenceRole)
+                        && TryGetStringProp(leaseEl, "assignedInferenceRole", "assigned_inference_role", out string air))
+                        status.AssignedInferenceRole = air;
+
+                    if (string.IsNullOrWhiteSpace(status.AssignedTrainingTier)
+                        && TryGetStringProp(leaseEl, "assignedTrainingTier", "assigned_training_tier", out string att))
+                        status.AssignedTrainingTier = att;
+                    break;
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void MergeRouterStatusJson(NodeApplianceStatus status, string json)
+    {
+        if (status == null || string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            string? rawModel = null;
+            if (TryGetStringProp(root, "activeModel", "active_model", "model", "modelTag", "model_tag", out string rm))
+                rawModel = rm;
+            string canon = NodeApplianceFormatting.CanonicalizeModelTag(rawModel);
+
+            bool hasLoaded = TryGetBoolProp(root, "loaded", "modelLoaded", "ready", "healthy", out bool loadedVal);
+            string rawEngine = TryGetStringProp(root, "engineMode", "engine_mode", "engine", out string re) ? re : string.Empty;
+            bool hasTps = TryGetDoubleProp(root, "tokPerSec", "tokensPerSec", "measuredTokPerSec", "decodeTps", out double tpsVal) && double.IsFinite(tpsVal) && tpsVal > 0;
+
+            if (!string.IsNullOrEmpty(canon) || hasLoaded || !string.IsNullOrEmpty(rawEngine) || hasTps)
+            {
+                status.ActiveModel ??= new NodeActiveModelTelemetry();
+                if (!string.IsNullOrEmpty(canon))
+                {
+                    if (string.IsNullOrEmpty(NodeApplianceFormatting.CanonicalizeModelTag(status.ActiveModel.Tag)))
+                        status.ActiveModel.Tag = canon;
+                    if (string.IsNullOrEmpty(NodeApplianceFormatting.CanonicalizeModelTag(status.ActiveModelTag)))
+                        status.ActiveModelTag = canon;
+                }
+                if (hasLoaded && !status.ActiveModel.Loaded.HasValue)
+                    status.ActiveModel.Loaded = loadedVal;
+                if (!string.IsNullOrEmpty(rawEngine))
+                    status.ActiveModel.EngineMode = NodeApplianceFormatting.NormalizeEngineMode(rawEngine, status.ActiveModel.Tag);
+                if (hasTps && (!status.ActiveModel.TokensPerSec.HasValue || status.ActiveModel.TokensPerSec.Value <= 0))
+                    status.ActiveModel.TokensPerSec = tpsVal;
+            }
+        }
+        catch { }
+    }
+
+    public static void MergeLocalConfigJson(NodeApplianceStatus status, string json)
+    {
+        if (status == null || string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            if (string.IsNullOrWhiteSpace(status.NodeMode))
+            {
+                if (root.TryGetProperty("cluster", out var clusterEl) && clusterEl.ValueKind == JsonValueKind.Object
+                    && TryGetStringProp(clusterEl, "nodeMode", "node_mode", out string cnm))
+                {
+                    status.NodeMode = cnm;
+                }
+                else if (TryGetStringProp(root, "role", out string topRole))
+                {
+                    status.NodeMode = topRole;
+                }
+            }
+
+            if (root.TryGetProperty("activeModel", out var amEl) && amEl.ValueKind == JsonValueKind.Object)
+            {
+                string rawTag = TryGetStringProp(amEl, "tag", "modelTag", out string t) ? t : string.Empty;
+                string canon = NodeApplianceFormatting.CanonicalizeModelTag(rawTag);
+                string rawEngine = TryGetStringProp(amEl, "engineMode", "engine_mode", out string em) ? em : string.Empty;
+
+                if (!string.IsNullOrEmpty(canon))
+                {
+                    status.ActiveModel ??= new NodeActiveModelTelemetry();
+                    if (string.IsNullOrEmpty(NodeApplianceFormatting.CanonicalizeModelTag(status.ActiveModel.Tag)))
+                        status.ActiveModel.Tag = canon;
+                    if (string.IsNullOrEmpty(NodeApplianceFormatting.CanonicalizeModelTag(status.ActiveModelTag)))
+                        status.ActiveModelTag = canon;
+                    status.ActiveModel.EngineMode = NodeApplianceFormatting.NormalizeEngineMode(rawEngine, status.ActiveModel.Tag);
+                    if (string.IsNullOrWhiteSpace(status.EngineMode))
+                        status.EngineMode = status.ActiveModel.EngineMode;
+                    if (string.IsNullOrWhiteSpace(status.ActiveModel.Quant) && TryGetStringProp(amEl, "quant", out string q))
+                        status.ActiveModel.Quant = q;
+                    if (string.IsNullOrWhiteSpace(status.ActiveModel.ParamSize) && TryGetStringProp(amEl, "paramSize", out string ps))
+                        status.ActiveModel.ParamSize = ps;
+                }
+                else if (!string.IsNullOrEmpty(rawEngine) && string.IsNullOrWhiteSpace(status.EngineMode))
+                {
+                    status.EngineMode = NodeApplianceFormatting.NormalizeEngineMode(rawEngine, status.ActiveModelTag);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static bool TryGetStringProp(JsonElement obj, params string[] names)
+    {
+        return TryGetStringProp(obj, names, out _);
+    }
+
+    private static bool TryGetStringProp(JsonElement obj, string n1, out string value)
+        => TryGetStringProp(obj, new[] { n1 }, out value);
+
+    private static bool TryGetStringProp(JsonElement obj, string n1, string n2, out string value)
+        => TryGetStringProp(obj, new[] { n1, n2 }, out value);
+
+    private static bool TryGetStringProp(JsonElement obj, string n1, string n2, string n3, out string value)
+        => TryGetStringProp(obj, new[] { n1, n2, n3 }, out value);
+
+    private static bool TryGetStringProp(JsonElement obj, string n1, string n2, string n3, string n4, out string value)
+        => TryGetStringProp(obj, new[] { n1, n2, n3, n4 }, out value);
+
+    private static bool TryGetStringProp(JsonElement obj, string n1, string n2, string n3, string n4, string n5, out string value)
+        => TryGetStringProp(obj, new[] { n1, n2, n3, n4, n5 }, out value);
+
+    private static bool TryGetStringProp(JsonElement obj, string[] names, out string value)
+    {
+        value = string.Empty;
+        foreach (string n in names)
+        {
+            if (obj.TryGetProperty(n, out var el) && el.ValueKind == JsonValueKind.String)
+            {
+                string s = (el.GetString() ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(s))
+                {
+                    value = s;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetDoubleProp(JsonElement obj, string n1, string n2, out double value)
+        => TryGetDoubleProp(obj, new[] { n1, n2 }, out value);
+
+    private static bool TryGetDoubleProp(JsonElement obj, string n1, string n2, string n3, out double value)
+        => TryGetDoubleProp(obj, new[] { n1, n2, n3 }, out value);
+
+    private static bool TryGetDoubleProp(JsonElement obj, string n1, string n2, string n3, string n4, out double value)
+        => TryGetDoubleProp(obj, new[] { n1, n2, n3, n4 }, out value);
+
+    private static bool TryGetDoubleProp(JsonElement obj, string[] names, out double value)
+    {
+        value = 0;
+        foreach (string n in names)
+        {
+            if (obj.TryGetProperty(n, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double d))
+            {
+                value = d;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetBoolProp(JsonElement obj, string n1, string n2, string n3, string n4, out bool value)
+    {
+        value = false;
+        foreach (string n in new[] { n1, n2, n3, n4 })
+        {
+            if (obj.TryGetProperty(n, out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                value = el.GetBoolean();
+                return true;
+            }
+        }
+        return false;
     }
 
     public async Task<NodeCommandResult> JoinCoordinatorAsync(
@@ -391,24 +888,20 @@ public sealed class NodeSupervisorClient : IDisposable
         bool autoRejoin = true,
         CancellationToken ct = default)
     {
-        string cleanIp = (coordinatorIp ?? string.Empty).Trim();
         string cleanPin = new string((pin ?? string.Empty).Where(char.IsDigit).ToArray());
 
-        NodeLinkClass effectiveLink = transportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
-            ? NodeLinkClass.WiredEthernet
-            : DetectLocalNetworkSnapshot(transportMode).LinkClass;
-        if (effectiveLink == NodeLinkClass.Unknown)
-        {
-            effectiveLink = NodeLinkClass.WiredEthernet;
-        }
-
-        if (!NodeApplianceFormatting.IsTrustedClusterLanIp(cleanIp, effectiveLink))
+        if (!NodeApplianceFormatting.TryValidateCoordinatorJoinIp(
+            coordinatorIp,
+            transportMode,
+            out string cleanIp,
+            out int? monitorPort,
+            out string validationErr))
         {
             return new NodeCommandResult
             {
                 Ok = false,
                 ExitCode = 403,
-                Message = $"Rejected Coordinator IP '{cleanIp}'. Must be RFC1918 private LAN or wired Ethernet Direct 169.254.0.0/16 (public/CGNAT rejected)."
+                Message = validationErr
             };
         }
 
@@ -427,7 +920,8 @@ public sealed class NodeSupervisorClient : IDisposable
             Ip = cleanIp,
             Pin = cleanPin,
             TransportMode = transportMode,
-            AutoRejoin = autoRejoin
+            AutoRejoin = autoRejoin,
+            MonitorPort = monitorPort
         };
         return await PostCommandAsync("/oflo/node/join", payload, "Coordinator join request sent.", ct, TimeSpan.FromSeconds(60))
             .ConfigureAwait(false);
@@ -435,7 +929,7 @@ public sealed class NodeSupervisorClient : IDisposable
 
     public async Task<NodeCommandResult> SetTransportModeAsync(ClusterTransportMode mode, CancellationToken ct = default)
     {
-        _preferredTransport = mode;
+        Volatile.Write(ref _preferredTransport, (int)mode);
         var res = await PostCommandAsync(
             "/oflo/node/transport",
             new TransportModeRequest { TransportMode = mode },
@@ -541,6 +1035,11 @@ public sealed class NodeSupervisorClient : IDisposable
                     var parsed = JsonSerializer.Deserialize<NodeCommandResult>(raw, NodeJson.Options);
                     if (parsed != null)
                     {
+                        if (parsed.UpdatedStatus != null)
+                        {
+                            parsed.UpdatedStatus.DaemonOnline = true;
+                            NodeApplianceFormatting.NormalizeParsedStatus(parsed.UpdatedStatus, _baseUrl);
+                        }
                         if (string.IsNullOrWhiteSpace(parsed.Message))
                             parsed.Message = resp.IsSuccessStatusCode ? defaultSuccessMsg : $"HTTP {(int)resp.StatusCode}";
                         return parsed;

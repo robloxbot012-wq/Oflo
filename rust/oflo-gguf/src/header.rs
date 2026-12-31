@@ -134,6 +134,174 @@ impl GgufValue {
             _ => None,
         }
     }
+
+    /// Returns scalar `u64` value, or the maximum non-negative integer element when stored as a
+    /// per-layer GGUF integer array (e.g., Nemotron `attention.head_count_kv` or
+    /// `feed_forward_length`).
+    pub fn as_u64_or_max(&self) -> Option<u64> {
+        if let Some(v) = self.as_u64() {
+            return Some(v);
+        }
+        let arr = self.as_array()?;
+        arr.iter().filter_map(Self::as_u64).max()
+    }
+
+    /// Returns scalar `u32` value, or the maximum non-negative integer element of a per-layer
+    /// GGUF integer array.
+    pub fn as_u32_or_max(&self) -> Option<u32> {
+        self.as_u64_or_max().and_then(|v| u32::try_from(v).ok())
+    }
+}
+
+/// Returns ordered GGUF metadata key prefixes to probe for `general.architecture`.
+///
+/// Always checks the exact `arch` string first (and its ASCII lowercase form if distinct),
+/// followed by canonical family fallbacks (for example, `deepseek41` resolves
+/// `["deepseek41", "deepseek2", "deepseek"]`).
+pub fn arch_metadata_prefixes(arch: &str) -> Vec<String> {
+    let trimmed = arch.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(4);
+    let mut push_unique = |s: &str| {
+        if !s.is_empty() && !out.iter().any(|existing: &String| existing == s) {
+            out.push(s.to_string());
+        }
+    };
+
+    push_unique(trimmed);
+    push_unique(&lower);
+
+    if lower.starts_with("deepseek") || lower.contains("deepseek") {
+        push_unique("deepseek2");
+        push_unique("deepseek");
+    } else if lower.starts_with("qwen4") {
+        push_unique("qwen4exp");
+        push_unique("qwen4");
+    } else if lower.starts_with("qwen35")
+        || lower.starts_with("qwen3_5")
+        || lower.starts_with("qwen3.5")
+        || lower.starts_with("qwen3-5")
+        || lower.starts_with("qwen3next")
+        || lower.starts_with("qwen3_next")
+        || lower.starts_with("qwen3-next")
+    {
+        push_unique("qwen35");
+        push_unique("qwen35moe");
+        push_unique("qwen3");
+    } else if lower.starts_with("qwen3") {
+        if lower.contains("moe") {
+            push_unique("qwen3moe");
+        }
+        push_unique("qwen3");
+        push_unique("qwen2");
+    } else if lower.starts_with("qwen2") {
+        if lower.contains("moe") {
+            push_unique("qwen2moe");
+        }
+        push_unique("qwen2");
+    } else if lower.starts_with("qwen") {
+        push_unique("qwen2");
+        push_unique("qwen");
+    } else if lower.starts_with("glm") || lower.starts_with("chatglm") {
+        if lower.contains("moe")
+            || lower.contains("45")
+            || lower.contains("4_5")
+            || lower.contains("4.5")
+            || lower.contains("4-5")
+        {
+            push_unique("glm4moe");
+        }
+        push_unique("glm4");
+        push_unique("chatglm");
+    } else if lower.starts_with("llama4")
+        || lower.starts_with("llama-4")
+        || lower.starts_with("llama_4")
+    {
+        push_unique("llama4");
+        push_unique("llama");
+    } else if lower.starts_with("llama") {
+        push_unique("llama");
+    } else if lower.starts_with("mixtral") {
+        push_unique("llama");
+        push_unique("mixtral");
+        push_unique("mistral");
+    } else if lower.starts_with("mistral")
+        || lower.starts_with("pixtral")
+        || lower.starts_with("ministral")
+        || lower.starts_with("codestral")
+        || lower.starts_with("devstral")
+    {
+        push_unique("mistral3");
+        push_unique("mistral");
+        push_unique("llama");
+    } else if lower.starts_with("muse") {
+        push_unique("qwen3");
+        push_unique("llama");
+    } else if lower.starts_with("gemma") {
+        push_unique("gemma3");
+        push_unique("gemma2");
+        push_unique("gemma");
+    } else if lower.starts_with("phi") {
+        push_unique("phi3");
+        push_unique("phi2");
+        push_unique("phi");
+    } else if lower.starts_with("command") || lower.starts_with("cohere") {
+        push_unique("command-r");
+        push_unique("cohere2");
+    } else if lower.starts_with("granite") {
+        if lower.contains("moe") {
+            push_unique("granitemoe");
+        }
+        push_unique("granite");
+        push_unique("granitehybrid");
+    } else if lower.starts_with("internlm") {
+        push_unique("internlm2");
+        push_unique("internlm");
+    } else if lower == "yi"
+        || lower.starts_with("yi-")
+        || lower.starts_with("yi_")
+        || (lower.starts_with("yi") && lower.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
+    {
+        push_unique("llama");
+        push_unique("yi");
+    } else if lower.starts_with("olmo") {
+        if lower.contains("moe") {
+            push_unique("olmoe");
+        }
+        push_unique("olmo2");
+        push_unique("olmo");
+    } else if lower.starts_with("falcon") {
+        push_unique("falcon");
+        push_unique("falcon-h1");
+    } else if lower.starts_with("starcoder") {
+        push_unique("starcoder2");
+        push_unique("starcoder");
+    } else if lower.starts_with("baichuan") {
+        push_unique("baichuan");
+    } else if lower.starts_with("nemotron") {
+        if lower.contains("moe") {
+            push_unique("nemotron_h_moe");
+        }
+        push_unique("nemotron_h");
+        push_unique("nemotron");
+    } else if lower.starts_with("gpt_oss")
+        || lower.starts_with("gpt-oss")
+        || lower.starts_with("gptoss")
+    {
+        push_unique("gpt-oss");
+        push_unique("gpt_oss");
+    } else if lower.starts_with("minimax") {
+        push_unique("minimax-m2");
+        push_unique("minimax_m2");
+        push_unique("minimax");
+    } else if lower.starts_with("kimi") {
+        push_unique("kimi-linear");
+        push_unique("kimi");
+        push_unique("deepseek2");
+        push_unique("deepseek");
+    }
+
+    out
 }
 
 /// One tensor entry parsed from a GGUF shard header.
@@ -165,10 +333,16 @@ pub struct GgufModelMeta {
     pub head_count_kv: u32,
     pub key_length: u32,
     pub value_length: u32,
+    pub key_length_mla: u32,
+    pub value_length_mla: u32,
+    pub feed_forward_length: u32,
+    pub rope_dim: u32,
     pub expert_count: u32,
     pub expert_used_count: u32,
     pub expert_ffn_length: u32,
     pub shared_ffn_length: u32,
+    pub expert_shared_count: u32,
+    pub leading_dense_block_count: u32,
     pub nextn_predict_layers: u32,
     pub full_attention_interval: u32,
     pub ssm_inner_size: u32,
@@ -316,41 +490,169 @@ impl GgufHeader {
         self.metadata.get(key).and_then(GgufValue::as_bool)
     }
 
-    /// Extracts standard architecture hyperparameters (supports `qwen4exp`, `qwen3*`,
-    /// `deepseek*`, `llama`, `glm*`, `mixtral`).
+    /// Resolves `{prefix}.{suffix}` across [`arch_metadata_prefixes(arch)`], checking exact
+    /// `{arch}.{suffix}` first before family fallbacks (e.g., `deepseek2.*`, `deepseek.*`).
+    pub fn get_arch_value(&self, arch: &str, suffix: &str) -> Option<&GgufValue> {
+        for pfx in arch_metadata_prefixes(arch) {
+            if let Some(v) = self.metadata.get(&format!("{pfx}.{suffix}")) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn get_arch_u32(&self, arch: &str, suffix: &str) -> Option<u32> {
+        self.get_arch_value(arch, suffix).and_then(GgufValue::as_u32)
+    }
+
+    pub fn get_arch_u32_or_max(&self, arch: &str, suffix: &str) -> Option<u32> {
+        self.get_arch_value(arch, suffix)
+            .and_then(GgufValue::as_u32_or_max)
+    }
+
+    pub fn get_arch_u64(&self, arch: &str, suffix: &str) -> Option<u64> {
+        self.get_arch_value(arch, suffix).and_then(GgufValue::as_u64)
+    }
+
+    pub fn get_arch_f32(&self, arch: &str, suffix: &str) -> Option<f32> {
+        self.get_arch_value(arch, suffix).and_then(GgufValue::as_f32)
+    }
+
+    /// Returns `true` when this header carries the standard transformer geometry keys
+    /// (`{arch}.block_count`, `{arch}.embedding_length`, `{arch}.attention.head_count` > 0).
+    pub fn has_standard_arch_keys(&self, arch: &str) -> bool {
+        self.get_arch_u32(arch, "block_count").unwrap_or(0) > 0
+            && self.get_arch_u32(arch, "embedding_length").unwrap_or(0) > 0
+            && self.get_arch_u32(arch, "attention.head_count").unwrap_or(0) > 0
+    }
+
+    /// Extracts architecture hyperparameters across all standard Hugging Face / Ollama GGUF
+    /// families (`qwen*`, `deepseek*`, `llama*`, `glm*`, `gemma*`, `mistral*`, `mixtral*`,
+    /// `phi*`, `command*`, `granite*`, `internlm*`, `yi*`, `olmo*`, `falcon*`, `starcoder*`,
+    /// `baichuan*`, `nemotron*`, `gpt_oss*`, `minimax*`, `kimi*`, and arbitrary generic arches).
+    ///
+    /// Probes `{arch}.*` keys first, falling back to canonical family prefixes (e.g.
+    /// `deepseek41.*` -> `deepseek2.*` -> `deepseek.*`) and MLA key aliases
+    /// (`attention.key_length_mla`, `attention.value_length_mla`).
     pub fn model_meta(&self) -> GgufModelMeta {
         let arch = self
             .get_str("general.architecture")
             .unwrap_or("")
+            .trim()
             .to_string();
-        let k = |suffix: &str| format!("{arch}.{suffix}");
+        let prefixes = arch_metadata_prefixes(&arch);
+        let get_first_u32 = |suffixes: &[&str]| -> Option<u32> {
+            for pfx in &prefixes {
+                for &suffix in suffixes {
+                    if let Some(v) = self
+                        .metadata
+                        .get(&format!("{pfx}.{suffix}"))
+                        .and_then(GgufValue::as_u32_or_max)
+                    {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        };
+        let get_u32 = |suffix: &str| -> Option<u32> {
+            for pfx in &prefixes {
+                if let Some(v) = self
+                    .metadata
+                    .get(&format!("{pfx}.{suffix}"))
+                    .and_then(GgufValue::as_u32_or_max)
+                {
+                    return Some(v);
+                }
+            }
+            None
+        };
+
+        let rope_dim = get_u32("rope.dimension_count").unwrap_or(0);
+        let key_length_mla = get_u32("attention.key_length_mla").unwrap_or(0);
+        let value_length_mla = get_u32("attention.value_length_mla").unwrap_or(0);
+        let key_length = get_u32("attention.key_length")
+            .filter(|&v| v > 0)
+            .unwrap_or(key_length_mla);
+        let value_length = get_u32("attention.value_length")
+            .filter(|&v| v > 0)
+            .unwrap_or(value_length_mla);
+        let raw_kv_lora = get_u32("attention.kv_lora_rank").unwrap_or(0);
+        let kv_lora_rank = if raw_kv_lora > 0 {
+            raw_kv_lora
+        } else if value_length_mla > 0 {
+            value_length_mla
+        } else if key_length_mla > 0 {
+            if rope_dim > 0 && key_length_mla > rope_dim {
+                key_length_mla - rope_dim
+            } else if key_length_mla > 64 {
+                key_length_mla - 64
+            } else {
+                key_length_mla
+            }
+        } else {
+            0
+        };
+
+        let feed_forward_length = get_u32("feed_forward_length").unwrap_or(0);
+        let expert_ffn_length = get_u32("expert_feed_forward_length").unwrap_or(0);
+        let expert_shared_count = get_first_u32(&[
+            "expert_shared_count",
+            "shared_expert_count",
+            "num_shared_experts",
+        ])
+        .unwrap_or(0);
+        let shared_ffn_length = get_u32("expert_shared_feed_forward_length")
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                if expert_shared_count > 0 {
+                    let unit = if expert_ffn_length > 0 {
+                        expert_ffn_length
+                    } else {
+                        feed_forward_length
+                    };
+                    expert_shared_count.saturating_mul(unit)
+                } else {
+                    0
+                }
+            });
 
         GgufModelMeta {
-            architecture: arch.clone(),
+            architecture: arch,
             name: self.get_str("general.name").map(ToString::to_string),
             file_type: self.get_u32("general.file_type"),
-            block_count: self.get_u32(&k("block_count")).unwrap_or(0),
-            embedding_length: self.get_u32(&k("embedding_length")).unwrap_or(0),
-            context_length: self.get_u32(&k("context_length")).unwrap_or(0),
-            head_count: self.get_u32(&k("attention.head_count")).unwrap_or(0),
-            head_count_kv: self.get_u32(&k("attention.head_count_kv")).unwrap_or(0),
-            key_length: self.get_u32(&k("attention.key_length")).unwrap_or(0),
-            value_length: self.get_u32(&k("attention.value_length")).unwrap_or(0),
-            expert_count: self.get_u32(&k("expert_count")).unwrap_or(0),
-            expert_used_count: self.get_u32(&k("expert_used_count")).unwrap_or(0),
-            expert_ffn_length: self.get_u32(&k("expert_feed_forward_length")).unwrap_or(0),
-            shared_ffn_length: self
-                .get_u32(&k("expert_shared_feed_forward_length"))
-                .unwrap_or(0),
-            nextn_predict_layers: self.get_u32(&k("nextn_predict_layers")).unwrap_or(0),
-            full_attention_interval: self.get_u32(&k("full_attention_interval")).unwrap_or(0),
-            ssm_inner_size: self.get_u32(&k("ssm.inner_size")).unwrap_or(0),
-            ssm_state_size: self.get_u32(&k("ssm.state_size")).unwrap_or(0),
-            ssm_conv_kernel: self.get_u32(&k("ssm.conv_kernel")).unwrap_or(0),
-            ssm_group_count: self.get_u32(&k("ssm.group_count")).unwrap_or(0),
-            hyper_connection_count: self.get_u32(&k("hyper_connection.count")).unwrap_or(0),
-            kv_lora_rank: self.get_u32(&k("attention.kv_lora_rank")).unwrap_or(0),
-            q_lora_rank: self.get_u32(&k("attention.q_lora_rank")).unwrap_or(0),
+            block_count: get_u32("block_count").unwrap_or(0),
+            embedding_length: get_u32("embedding_length").unwrap_or(0),
+            context_length: get_u32("context_length").unwrap_or(0),
+            head_count: get_u32("attention.head_count").unwrap_or(0),
+            head_count_kv: get_u32("attention.head_count_kv").unwrap_or(0),
+            key_length,
+            value_length,
+            key_length_mla,
+            value_length_mla,
+            feed_forward_length,
+            rope_dim,
+            expert_count: get_u32("expert_count").unwrap_or(0),
+            expert_used_count: get_u32("expert_used_count").unwrap_or(0),
+            expert_ffn_length,
+            shared_ffn_length,
+            expert_shared_count,
+            leading_dense_block_count: get_u32("leading_dense_block_count").unwrap_or(0),
+            nextn_predict_layers: get_first_u32(&[
+                "nextn_predict_layers",
+                "num_nextn_predict_layers",
+                "mtp_layers",
+                "mtp_num_hidden_layers",
+            ])
+            .unwrap_or(0),
+            full_attention_interval: get_u32("full_attention_interval").unwrap_or(0),
+            ssm_inner_size: get_u32("ssm.inner_size").unwrap_or(0),
+            ssm_state_size: get_u32("ssm.state_size").unwrap_or(0),
+            ssm_conv_kernel: get_u32("ssm.conv_kernel").unwrap_or(0),
+            ssm_group_count: get_u32("ssm.group_count").unwrap_or(0),
+            hyper_connection_count: get_u32("hyper_connection.count").unwrap_or(0),
+            kv_lora_rank,
+            q_lora_rank: get_u32("attention.q_lora_rank").unwrap_or(0),
             split_no: self.get_u32("split.no").unwrap_or(0) as u16,
             split_count: self.get_u32("split.count").unwrap_or(1) as u16,
         }
@@ -501,5 +803,170 @@ mod tests {
         bad_off.extend_from_slice(&u64::MAX.to_le_bytes()); // relative_offset overflow
         let err = GgufHeader::from_reader(&mut Cursor::new(&bad_off)).unwrap_err();
         assert!(matches!(err, GgufError::InvalidShape(_)));
+    }
+
+    fn write_test_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        write_test_str(buf, key);
+        buf.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        write_test_str(buf, val);
+    }
+
+    fn write_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        write_test_str(buf, key);
+        buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_kv_u32_array(buf: &mut Vec<u8>, key: &str, vals: &[u32]) {
+        write_test_str(buf, key);
+        buf.extend_from_slice(&(GgufValueType::Array as u32).to_le_bytes());
+        buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn build_header_from_kvs(kv_count: u64, kv_payload: &[u8]) -> GgufHeader {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+        buf.extend_from_slice(kv_payload);
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        GgufHeader::from_reader(&mut Cursor::new(&buf)).expect("valid synthetic GGUF header")
+    }
+
+    #[test]
+    fn deepseek41_metadata_resolves_native_keys_and_deepseek2_fallbacks() {
+        assert_eq!(
+            arch_metadata_prefixes("deepseek41"),
+            vec!["deepseek41", "deepseek2", "deepseek"]
+        );
+
+        // Full native `deepseek41.*` keys (MLA + 384E MoE + shared expert + leading dense + MTP).
+        let mut kvs = Vec::new();
+        write_kv_str(&mut kvs, "general.architecture", "deepseek41");
+        write_kv_str(&mut kvs, "general.name", "DeepSeek-V4.1-Flash-1214");
+        write_kv_u32(&mut kvs, "deepseek41.block_count", 62);
+        write_kv_u32(&mut kvs, "deepseek41.embedding_length", 7168);
+        write_kv_u32(&mut kvs, "deepseek41.context_length", 163_840);
+        write_kv_u32(&mut kvs, "deepseek41.feed_forward_length", 18_432);
+        write_kv_u32(&mut kvs, "deepseek41.attention.head_count", 128);
+        write_kv_u32(&mut kvs, "deepseek41.attention.head_count_kv", 128);
+        write_kv_u32(&mut kvs, "deepseek41.attention.key_length", 192);
+        write_kv_u32(&mut kvs, "deepseek41.attention.value_length", 128);
+        write_kv_u32(&mut kvs, "deepseek41.attention.key_length_mla", 576);
+        write_kv_u32(&mut kvs, "deepseek41.attention.value_length_mla", 512);
+        write_kv_u32(&mut kvs, "deepseek41.attention.kv_lora_rank", 512);
+        write_kv_u32(&mut kvs, "deepseek41.attention.q_lora_rank", 1536);
+        write_kv_u32(&mut kvs, "deepseek41.rope.dimension_count", 64);
+        write_kv_u32(&mut kvs, "deepseek41.expert_count", 384);
+        write_kv_u32(&mut kvs, "deepseek41.expert_used_count", 8);
+        write_kv_u32(&mut kvs, "deepseek41.expert_feed_forward_length", 2048);
+        write_kv_u32(&mut kvs, "deepseek41.expert_shared_count", 1);
+        write_kv_u32(&mut kvs, "deepseek41.leading_dense_block_count", 3);
+        write_kv_u32(&mut kvs, "deepseek41.nextn_predict_layers", 1);
+
+        let hdr = build_header_from_kvs(21, &kvs);
+        assert!(hdr.has_standard_arch_keys("deepseek41"));
+        let meta = hdr.model_meta();
+        assert_eq!(meta.architecture, "deepseek41");
+        assert_eq!(meta.block_count, 62);
+        assert_eq!(meta.embedding_length, 7168);
+        assert_eq!(meta.head_count, 128);
+        assert_eq!(meta.head_count_kv, 128);
+        assert_eq!(meta.key_length, 192);
+        assert_eq!(meta.value_length, 128);
+        assert_eq!(meta.key_length_mla, 576);
+        assert_eq!(meta.value_length_mla, 512);
+        assert_eq!(meta.kv_lora_rank, 512);
+        assert_eq!(meta.q_lora_rank, 1536);
+        assert_eq!(meta.rope_dim, 64);
+        assert_eq!(meta.expert_count, 384);
+        assert_eq!(meta.expert_used_count, 8);
+        assert_eq!(meta.expert_ffn_length, 2048);
+        assert_eq!(meta.expert_shared_count, 1);
+        assert_eq!(meta.shared_ffn_length, 2048);
+        assert_eq!(meta.leading_dense_block_count, 3);
+        assert_eq!(meta.nextn_predict_layers, 1);
+
+        // Mixed prefix test: `deepseek41.*` wins over `deepseek2.*`, while missing keys fall back
+        // to `deepseek2.*` / `deepseek.*` and `kv_lora_rank` derives from `key_length_mla - rope_dim`.
+        let mut fallback_kvs = Vec::new();
+        write_kv_str(&mut fallback_kvs, "general.architecture", "deepseek41");
+        write_kv_u32(&mut fallback_kvs, "deepseek41.block_count", 48);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.block_count", 61);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.embedding_length", 5120);
+        write_kv_u32(&mut fallback_kvs, "deepseek.attention.head_count", 64);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.attention.key_length_mla", 576);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.rope.dimension_count", 64);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.expert_count", 256);
+        write_kv_u32(&mut fallback_kvs, "deepseek2.leading_dense_block_count", 2);
+
+        let fb_hdr = build_header_from_kvs(9, &fallback_kvs);
+        let fb_meta = fb_hdr.model_meta();
+        assert_eq!(fb_meta.block_count, 48, "native deepseek41.* must override deepseek2.*");
+        assert_eq!(fb_meta.embedding_length, 5120);
+        assert_eq!(fb_meta.head_count, 64);
+        assert_eq!(fb_meta.key_length_mla, 576);
+        assert_eq!(fb_meta.kv_lora_rank, 512);
+        assert_eq!(fb_meta.expert_count, 256);
+        assert_eq!(fb_meta.leading_dense_block_count, 2);
+    }
+
+    #[test]
+    fn generic_unknown_gguf_headers_extract_dense_moe_and_array_metadata() {
+        // Unknown dense HF arch with per-layer array `attention.head_count_kv`
+        let mut dense_kvs = Vec::new();
+        write_kv_str(&mut dense_kvs, "general.architecture", "custom_hf_dense_2027");
+        write_kv_u32(&mut dense_kvs, "custom_hf_dense_2027.block_count", 24);
+        write_kv_u32(&mut dense_kvs, "custom_hf_dense_2027.embedding_length", 3072);
+        write_kv_u32(&mut dense_kvs, "custom_hf_dense_2027.attention.head_count", 24);
+        write_kv_u32_array(
+            &mut dense_kvs,
+            "custom_hf_dense_2027.attention.head_count_kv",
+            &[0, 8, 0, 8],
+        );
+
+        let dense_hdr = build_header_from_kvs(5, &dense_kvs);
+        assert!(dense_hdr.has_standard_arch_keys("custom_hf_dense_2027"));
+        let dense_meta = dense_hdr.model_meta();
+        assert_eq!(dense_meta.architecture, "custom_hf_dense_2027");
+        assert_eq!(dense_meta.block_count, 24);
+        assert_eq!(dense_meta.embedding_length, 3072);
+        assert_eq!(dense_meta.head_count, 24);
+        assert_eq!(dense_meta.head_count_kv, 8);
+        assert_eq!(dense_meta.expert_count, 0);
+        assert_eq!(dense_meta.kv_lora_rank, 0);
+
+        // Unknown MoE HF arch
+        let mut moe_kvs = Vec::new();
+        write_kv_str(&mut moe_kvs, "general.architecture", "mystery_moe_v9");
+        write_kv_u32(&mut moe_kvs, "mystery_moe_v9.block_count", 32);
+        write_kv_u32(&mut moe_kvs, "mystery_moe_v9.embedding_length", 4096);
+        write_kv_u32(&mut moe_kvs, "mystery_moe_v9.attention.head_count", 32);
+        write_kv_u32(&mut moe_kvs, "mystery_moe_v9.expert_count", 16);
+        write_kv_u32(&mut moe_kvs, "mystery_moe_v9.expert_used_count", 2);
+        let moe_hdr = build_header_from_kvs(6, &moe_kvs);
+        assert!(moe_hdr.has_standard_arch_keys("mystery_moe_v9"));
+        let moe_meta = moe_hdr.model_meta();
+        assert_eq!(moe_meta.expert_count, 16);
+        assert_eq!(moe_meta.expert_used_count, 2);
+
+        // Incomplete unknown header (missing attention.head_count) -> has_standard_arch_keys == false
+        let mut incomplete_kvs = Vec::new();
+        write_kv_str(&mut incomplete_kvs, "general.architecture", "broken_arch");
+        write_kv_u32(&mut incomplete_kvs, "broken_arch.block_count", 4);
+        let inc_hdr = build_header_from_kvs(2, &incomplete_kvs);
+        assert!(!inc_hdr.has_standard_arch_keys("broken_arch"));
     }
 }

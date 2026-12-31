@@ -69,6 +69,8 @@ public partial class NetworkClusterSettingsPanel : UserControl
     private int? _selectedClusterManualCtx;
     private ClusterStatusSnapshot? _lastStatus;
     private List<StorageDriveProfileDto> _knownDrives = new();
+    private long _statusPollSeq;
+    private bool _isUnloaded;
 
     /// <summary>
     /// Optional test hook overriding the interactive modal when promoting a Wi-Fi peer to Backbone.
@@ -100,7 +102,19 @@ public partial class NetworkClusterSettingsPanel : UserControl
         SelectTransportModeInCombo(ClusterTransportMode.Auto);
         _pinTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _pinTimer.Tick += (_, _) => UpdateClusterPinCountdown();
-        Unloaded += (_, _) => StopTimers();
+        Loaded += (_, _) =>
+        {
+            _isUnloaded = false;
+            if (_configStore != null && _subscribedConfigStore == null)
+                SubscribeLiveEvents();
+        };
+        Unloaded += (_, _) =>
+        {
+            _isUnloaded = true;
+            Interlocked.Increment(ref _statusPollSeq);
+            StopTimers();
+            UnsubscribeLiveEvents();
+        };
         _suppressUiEvents = false;
     }
 
@@ -185,9 +199,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void OnConnectionHealthChanged(ConnectionHealthSnapshot health)
     {
+        if (_isUnloaded) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (_configStore == null) return;
+            if (_isUnloaded || _configStore == null) return;
             var cfg = _configStore.Load();
             ApplyPairedServerBanner(cfg, health);
         });
@@ -271,8 +286,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void OnPairingStateChanged()
     {
+        if (_isUnloaded) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_isUnloaded) return;
             RefreshClusterActivePin();
             RefreshClusterPairedClientsList();
             try { App.Instance?.StatsPoller?.RequestSync(forceRefresh: true); } catch { }
@@ -281,9 +298,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void OnExternalConfigChanged(OfloConfig cfg)
     {
+        if (_isUnloaded) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (_suppressUiEvents) return;
+            if (_isUnloaded || _suppressUiEvents) return;
             var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
             var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
             bool hasPairedPeers = cfg.LanHost != null
@@ -295,6 +313,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             try
             {
                 SyncContextWindowFromConfig(cfg);
+                SyncLeaseTtlBoxFromConfig(cfg);
                 UpdateRoleAndLinkToggleVisuals(cfg, cluster);
                 UpdateClusterTrainingSummaryPill(cfg, cluster);
                 if (ContainerTrainingEngineBox != null)
@@ -307,19 +326,270 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 UpdateTradeoffBanners(cfg);
             }
             finally { _suppressUiEvents = false; }
+            RefreshLocalNicReadout(cluster.TransportMode);
+            RenderManualPeerIps(cfg);
             RefreshClusterPairCard(cfg, cluster);
         });
     }
 
     private void OnRemotePairingRevoked(string serverIp, string reason)
     {
+        if (_isUnloaded) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_isUnloaded) return;
             RefreshView();
             SetPairFeedback(
                 $"Unpaired by Main Server PC ({serverIp}). Generate a new 6-digit PIN on the Main Server PC to reconnect.",
                 isError: true);
         });
+    }
+
+    /// <summary>
+    /// Filters local cluster network interfaces strictly according to the selected link mode and transport policy:
+    /// Ethernet-only never leaks Wi-Fi NICs; Wi-Fi-only never leaks wired or link-local NICs;
+    /// EthernetSwitch excludes RFC 3927 169.254.0.0/16 link-local addresses.
+    /// </summary>
+    public static IReadOnlyList<LocalClusterInterfaceInfo> FilterInterfacesForLinkMode(
+        IReadOnlyList<LocalClusterInterfaceInfo>? interfaces,
+        string linkKey,
+        ClusterTransportMode transportMode)
+    {
+        if (interfaces == null || interfaces.Count == 0)
+            return Array.Empty<LocalClusterInterfaceInfo>();
+
+        string key = (linkKey ?? "auto").Trim().ToLowerInvariant();
+        if (key == "wifi" || transportMode == ClusterTransportMode.WifiLan)
+        {
+            return interfaces
+                .Where(i => i.LinkClass == ClusterLinkClass.Wifi && !i.IsLinkLocal)
+                .ToList();
+        }
+        if (key == "ethernet" || transportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch)
+        {
+            bool allowLl = transportMode != ClusterTransportMode.EthernetSwitch;
+            return interfaces
+                .Where(i => i.LinkClass == ClusterLinkClass.WiredEthernet && (allowLl || !i.IsLinkLocal))
+                .ToList();
+        }
+        // Auto / Mixed LAN: wired Ethernet (including 169.254.x.x direct cable) + RFC1918 Wi-Fi
+        return interfaces
+            .Where(i => !i.IsLinkLocal || i.LinkClass == ClusterLinkClass.WiredEthernet)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Returns the effective lease TTL displayed for the active link mode:
+    /// 25s in Wi-Fi mode (matching Rust lease.rs jitter-tolerant lease) vs 6–15s (default 12s) on wired Ethernet/Auto/Mixed.
+    /// </summary>
+    public static int ResolveDisplayedLeaseTtlSec(ClusterConfigDto cluster, ClusterNetworkLinkMode networkLinkMode)
+    {
+        bool isWifi = cluster.TransportMode == ClusterTransportMode.WifiLan
+            || networkLinkMode == ClusterNetworkLinkMode.Wifi;
+        return isWifi
+            ? ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", cluster.LeaseTtlSec)
+            : ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec);
+    }
+
+    /// <summary>
+    /// Validates, deduplicates, and adds a manual peer IP using the exact <c>allowLinkLocal</c> policy
+    /// of <paramref name="cfg"/> (blocks Tailscale, public, loopback, local self-IPs, and 169.254.x.x in Wi-Fi/Switch modes).
+    /// </summary>
+    public static bool TryAddManualPeerIp(
+        OfloConfig cfg,
+        string? rawIp,
+        out OfloConfig updated,
+        out string normalizedIp,
+        out string error)
+    {
+        updated = cfg;
+        normalizedIp = "";
+        error = "";
+
+        var (allowLl, _, _) = LanDiscoveryService.ResolveLinkPolicy(cfg);
+        if (!LanAddressPolicy.TryValidateClusterLanIp(rawIp, allowEthernetDirectLinkLocal: allowLl, out normalizedIp, out error))
+            return false;
+
+        if (System.Net.IPAddress.TryParse(normalizedIp, out var parsed) && LanAddressPolicy.IsLoopback(parsed))
+        {
+            error = "Loopback addresses (127.0.0.1) cannot be added as remote manual peer IPs.";
+            return false;
+        }
+        if (LanAddressPolicy.IsLocalSelfIp(normalizedIp))
+        {
+            error = $"'{normalizedIp}' belongs to this PC and cannot be added as a remote peer IP.";
+            return false;
+        }
+
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        var list = (cluster.ManualPeerIps ?? new List<string>())
+            .Where(ip => !string.IsNullOrWhiteSpace(ip))
+            .Select(ip => ip.Trim())
+            .ToList();
+        string candidate = normalizedIp;
+        if (list.Any(ip => string.Equals(ip, candidate, StringComparison.OrdinalIgnoreCase)))
+        {
+            error = $"Peer IP {candidate} is already in the list.";
+            return false;
+        }
+        list.Add(candidate);
+        updated = cfg with { Cluster = cluster with { ManualPeerIps = list } };
+        return true;
+    }
+
+    /// <summary>
+    /// Removes a manual peer IP from <see cref="ClusterConfigDto.ManualPeerIps"/> (case-insensitive).
+    /// </summary>
+    public static OfloConfig RemoveManualPeerIp(OfloConfig cfg, string? ipToRemove)
+    {
+        string target = (ipToRemove ?? "").Trim();
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        var next = (cluster.ManualPeerIps ?? new List<string>())
+            .Where(ip => !string.IsNullOrWhiteSpace(ip)
+                && !string.Equals(ip.Trim(), target, StringComparison.OrdinalIgnoreCase))
+            .Select(ip => ip.Trim())
+            .ToList();
+        return cfg with { Cluster = cluster with { ManualPeerIps = next } };
+    }
+
+    private void SyncLeaseTtlBoxFromConfig(OfloConfig cfg)
+    {
+        if (LeaseTtlSecBox == null) return;
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool isWifi = cluster.TransportMode == ClusterTransportMode.WifiLan
+            || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+        LeaseTtlSecBox.Text = ResolveDisplayedLeaseTtlSec(cluster, cfg.NetworkLinkMode).ToString(CultureInfo.InvariantCulture);
+        LeaseTtlSecBox.IsReadOnly = isWifi;
+        LeaseTtlSecBox.ToolTip = isWifi
+            ? "Wi-Fi mode automatically uses a 25s jitter-tolerant lease (wired Ethernet lease setting is preserved when switching back)."
+            : "Wired Ethernet failover TTL (6–15s, default 12s). Wi-Fi peers automatically use a 25s lease.";
+    }
+
+    private void RenderManualPeerIps(OfloConfig cfg)
+    {
+        if (ManualPeerIpsPanel == null) return;
+        ManualPeerIpsPanel.Children.Clear();
+        var ips = (cfg.Cluster?.ManualPeerIps ?? new List<string>())
+            .Where(ip => !string.IsNullOrWhiteSpace(ip))
+            .Select(ip => ip.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (ips.Count == 0)
+        {
+            var empty = new TextBlock { Text = "No manual peer IPs configured.", FontSize = 10.5 };
+            empty.SetResourceReference(StyleProperty, "TypeCaption");
+            ManualPeerIpsPanel.Children.Add(empty);
+            return;
+        }
+        foreach (var ip in ips)
+        {
+            string captured = ip;
+            var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+            var removeBtn = new Button
+            {
+                Content = "Remove",
+                Padding = new Thickness(8, 2, 8, 2),
+                MinHeight = 22,
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            removeBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
+            removeBtn.Click += (_, _) => RemoveManualPeerIpRow(captured);
+            DockPanel.SetDock(removeBtn, Dock.Right);
+            row.Children.Add(removeBtn);
+
+            var label = new TextBlock
+            {
+                Text = captured,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            label.SetResourceReference(StyleProperty, "TypeMonoCaption");
+            label.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            row.Children.Add(label);
+            ManualPeerIpsPanel.Children.Add(row);
+        }
+    }
+
+    private void AddManualPeerIp_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null || ManualPeerIpInputBox == null) return;
+        var cur = _configStore.Load();
+        if (!TryAddManualPeerIp(cur, ManualPeerIpInputBox.Text, out var updated, out string normIp, out string err))
+        {
+            SetFeedback(err, isError: true);
+            return;
+        }
+        var (saved, _) = _configStore.SaveConfig(updated, projectCompatFiles: true);
+        ManualPeerIpInputBox.Text = "";
+        RenderManualPeerIps(saved);
+        if (_daemonService != null)
+            _ = Task.Run(() => _daemonService.PushLocalConfigAsync(saved));
+        App.Instance?.StatsPoller?.RequestSync(forceRefresh: false);
+        ConfigUpdated?.Invoke(saved);
+        SetFeedback($"Added manual peer IP {normIp}.", isError: false);
+    }
+
+    private void RemoveManualPeerIpRow(string ip)
+    {
+        if (_configStore == null) return;
+        var cur = _configStore.Load();
+        var updated = RemoveManualPeerIp(cur, ip);
+        var (saved, _) = _configStore.SaveConfig(updated, projectCompatFiles: true);
+        RenderManualPeerIps(saved);
+        if (_daemonService != null)
+            _ = Task.Run(() => _daemonService.PushLocalConfigAsync(saved));
+        App.Instance?.StatsPoller?.RequestSync(forceRefresh: false);
+        ConfigUpdated?.Invoke(saved);
+        SetFeedback($"Removed manual peer IP {ip}.", isError: false);
+    }
+
+    internal void ClearStaleTransientUiState(OfloConfig nextCfg)
+    {
+        Interlocked.Increment(ref _statusPollSeq);
+        _lastStatus = null;
+
+        if (ClusterErrorsBanner != null && ClusterErrorsBannerText != null)
+        {
+            ClusterErrorsBanner.Visibility = Visibility.Collapsed;
+            ClusterErrorsBannerText.Text = "";
+        }
+        if (ClusterWorkerLeasesPanel != null)
+        {
+            ClusterWorkerLeasesPanel.Children.Clear();
+            ClusterWorkerLeasesPanel.Visibility = Visibility.Collapsed;
+        }
+        if (ContributingPoolSummaryBanner != null && ContributingPoolSummaryText != null)
+        {
+            ContributingPoolSummaryBanner.Visibility = Visibility.Collapsed;
+            ContributingPoolSummaryText.Text = "";
+        }
+        if (BoundEndpointsBanner != null && BoundEndpointsText != null)
+        {
+            BoundEndpointsBanner.Visibility = Visibility.Collapsed;
+            BoundEndpointsText.Text = "";
+        }
+        if (ClusterDiscoveredServersPanel != null && ClusterDiscoveredServersBorder != null)
+        {
+            ClusterDiscoveredServersPanel.Children.Clear();
+            ClusterDiscoveredServersBorder.Visibility = Visibility.Collapsed;
+        }
+        if (PeerListPanel != null && (nextCfg.Role != OfloRole.Cluster || !nextCfg.Cluster.Enabled))
+        {
+            PeerListPanel.Children.Clear();
+            if (PeerSummaryCountText != null) PeerSummaryCountText.Text = "0 peer(s)";
+        }
+        if (ClusterPairFeedbackBanner != null && ClusterPairFeedbackText != null
+            && (nextCfg.Role == OfloRole.Standalone || NetworkClusterViewState.ResolveMachineMode(nextCfg) == BasicMachineMode.MainServer))
+        {
+            ClusterPairFeedbackBanner.Visibility = Visibility.Collapsed;
+            ClusterPairFeedbackText.Text = "";
+        }
+        if (NetworkClusterViewState.ResolveMachineMode(nextCfg) != BasicMachineMode.MainServer)
+        {
+            _activePinExpiresUtc = null;
+            _pinTimer.Stop();
+        }
     }
 
     /// <summary>
@@ -476,8 +746,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 ModelCacheCapBox.Text = cluster.ModelCacheCapGb.HasValue
                     ? cluster.ModelCacheCapGb.Value.ToString("0.#", CultureInfo.InvariantCulture)
                     : "";
-            if (LeaseTtlSecBox != null)
-                LeaseTtlSecBox.Text = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec).ToString(CultureInfo.InvariantCulture);
+            SyncLeaseTtlBoxFromConfig(cfg);
             WifiOverrideAdvisoryBanner.Visibility = cluster.AllowWifiBackboneOverride
                 || cluster.PeerOverrides.Any(p => p.ManualWifiOverride)
                 ? Visibility.Visible
@@ -491,6 +760,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
         }
 
         RefreshLocalNicReadout(cluster.TransportMode);
+        RenderManualPeerIps(cfg);
         RefreshClusterPairCard(cfg, cluster);
         PopulateLocalDrivesFallback(cluster, cfg.ActiveModel?.SizeBytes ?? 0);
         _ = EnsureActiveAndPollStatusAsync();
@@ -671,7 +941,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
             }
         }
         int parsedLeaseTtlSec = curCluster.LeaseTtlSec;
-        if (LeaseTtlSecBox != null && !string.IsNullOrWhiteSpace(LeaseTtlSecBox.Text)
+        bool isWifiTransport = mode == ClusterTransportMode.WifiLan;
+        if (!isWifiTransport
+            && LeaseTtlSecBox != null
+            && !string.IsNullOrWhiteSpace(LeaseTtlSecBox.Text)
             && int.TryParse(LeaseTtlSecBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ttlVal))
         {
             parsedLeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(ttlVal);
@@ -721,9 +994,13 @@ public partial class NetworkClusterSettingsPanel : UserControl
             _ = Task.Run(async () =>
             {
                 var (ok, errMsg) = await _daemonService.PushLocalConfigAsync(cfgToPush).ConfigureAwait(false);
-                if (!ok && !string.IsNullOrWhiteSpace(errMsg))
+                if (!ok && !string.IsNullOrWhiteSpace(errMsg) && !_isUnloaded)
                 {
-                    _ = Dispatcher.BeginInvoke(() => UpdateClusterErrorsBanner(_lastStatus, errMsg));
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_isUnloaded)
+                            UpdateClusterErrorsBanner(_lastStatus, errMsg);
+                    });
                 }
             });
         }
@@ -770,15 +1047,15 @@ public partial class NetworkClusterSettingsPanel : UserControl
                     ModelCacheCapBox.Text = saved.Cluster.ModelCacheCapGb.HasValue
                         ? saved.Cluster.ModelCacheCapGb.Value.ToString("0.#", CultureInfo.InvariantCulture)
                         : "";
-                if (LeaseTtlSecBox != null)
-                    LeaseTtlSecBox.Text = saved.Cluster.LeaseTtlSec.ToString(CultureInfo.InvariantCulture);
+                SyncLeaseTtlBoxFromConfig(saved);
             }
             finally { _suppressUiEvents = false; }
             ConfigUpdated?.Invoke(saved);
             string capLabel = saved.Cluster.ModelCacheCapGb.HasValue
                 ? $"{saved.Cluster.ModelCacheCapGb.Value:0.#} GB"
                 : "Auto";
-            SetFeedback($"Cluster storage & lease settings saved (Model Cache Cap: {capLabel}, Lease TTL: {saved.Cluster.LeaseTtlSec}s).", isError: false);
+            int dispLease = ResolveDisplayedLeaseTtlSec(saved.Cluster, saved.NetworkLinkMode);
+            SetFeedback($"Cluster storage & lease settings saved (Model Cache Cap: {capLabel}, Lease TTL: {dispLease}s).", isError: false);
         }
     }
 
@@ -1668,18 +1945,26 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void ApplySavedRoleChange(OfloConfig saved, string feedbackMessage)
     {
+        ClearStaleTransientUiState(saved);
         _nodeMode = saved.Cluster.NodeMode;
         _contributeHostHardware = saved.Cluster.ContributeHostHardware;
         _suppressUiEvents = true;
         try
         {
+            SyncLeaseTtlBoxFromConfig(saved);
             UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
             UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
             ApplyViewState(saved);
             UpdateTradeoffBanners(saved);
         }
         finally { _suppressUiEvents = false; }
+        RefreshLocalNicReadout(saved.Cluster.TransportMode);
+        RenderManualPeerIps(saved);
         RefreshClusterPairCard(saved, saved.Cluster);
+        if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
+        {
+            _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+        }
         PushHostContributionAndRefreshPoller(saved);
         if (_daemonService != null)
         {
@@ -1710,13 +1995,21 @@ public partial class NetworkClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
+                SyncLeaseTtlBoxFromConfig(saved);
                 UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
                 UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
                 ApplyViewState(saved);
                 UpdateTradeoffBanners(saved);
             }
             finally { _suppressUiEvents = false; }
+            RefreshLocalNicReadout(saved.Cluster.TransportMode);
+            RenderManualPeerIps(saved);
             RefreshClusterPairCard(saved, saved.Cluster);
+
+            if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
+            {
+                _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+            }
 
             if (_daemonService != null)
             {
@@ -1787,18 +2080,20 @@ public partial class NetworkClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
+                SyncLeaseTtlBoxFromConfig(saved);
                 UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
                 UpdateTradeoffBanners(saved);
             }
             finally { _suppressUiEvents = false; }
             RefreshClusterPairCard(saved, saved.Cluster);
             ConfigUpdated?.Invoke(saved);
+            int dispLease = ResolveDisplayedLeaseTtlSec(saved.Cluster, saved.NetworkLinkMode);
             string label = linkKey switch
             {
-                "ethernet" => "Ethernet",
-                "mixed" => "Mixed LAN",
-                "wifi" => "Wi-Fi",
-                _ => "Auto"
+                "ethernet" => $"Ethernet ({dispLease}s lease)",
+                "mixed" => $"Mixed LAN ({dispLease}s wired / 25s Wi-Fi lease)",
+                "wifi" => $"Wi-Fi ({dispLease}s lease)",
+                _ => $"Auto ({dispLease}s wired / 25s Wi-Fi lease)"
             };
             SetFeedback($"Network link mode set to {label}.", isError: false);
         }
@@ -1930,29 +2225,46 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void RefreshLocalNicReadout(ClusterTransportMode mode)
     {
-        var ifaces = LanAddressPolicy.GetLocalClusterInterfaces();
-        if (ifaces.Count == 0)
+        if (NicReadoutText == null) return;
+        var allIfaces = LanAddressPolicy.GetLocalClusterInterfaces();
+        string linkKey = mode switch
         {
-            NicReadoutText.Text = "LOOPBACK ONLY (127.0.0.1)";
+            ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch => "ethernet",
+            ClusterTransportMode.WifiLan => "wifi",
+            ClusterTransportMode.MixedLan => "mixed",
+            _ => "auto"
+        };
+        var filtered = FilterInterfacesForLinkMode(allIfaces, linkKey, mode);
+        if (filtered.Count == 0)
+        {
+            NicReadoutText.Text = mode switch
+            {
+                ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch => "NO ACTIVE ETHERNET NIC",
+                ClusterTransportMode.WifiLan => "NO ACTIVE WI-FI NIC",
+                _ => "LOOPBACK ONLY (127.0.0.1)"
+            };
+            NicReadoutText.ToolTip = NicReadoutText.Text;
             NicReadoutText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-            return;
+        }
+        else
+        {
+            var preferred = mode == ClusterTransportMode.WifiLan
+                ? (filtered.FirstOrDefault(i => i.LinkClass == ClusterLinkClass.Wifi && !i.IsLinkLocal) ?? filtered[0])
+                : filtered[0];
+            string linkTag = preferred.LinkClass == ClusterLinkClass.WiredEthernet
+                ? (preferred.IsLinkLocal ? "DIRECT ETH" : "WIRED ETH")
+                : "WI-FI";
+            string speed = preferred.SpeedMbps >= 1000
+                ? $"{preferred.SpeedMbps / 1000.0:0.#} Gbps"
+                : (preferred.SpeedMbps > 0 ? $"{preferred.SpeedMbps} Mbps" : "LAN");
+            NicReadoutText.Text = $"{linkTag} · {speed} · {preferred.Address}";
+            NicReadoutText.ToolTip = $"{linkTag} · {preferred.NicName} ({speed}) · {preferred.Address}";
+            NicReadoutText.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                (preferred.LinkClass == ClusterLinkClass.WiredEthernet || mode == ClusterTransportMode.WifiLan) ? "SignalLocal" : "SignalWarning");
         }
 
-        var preferred = mode == ClusterTransportMode.WifiLan
-            ? (ifaces.FirstOrDefault(i => i.LinkClass == ClusterLinkClass.Wifi && !i.IsLinkLocal) ?? ifaces[0])
-            : ifaces[0];
-        string linkTag = preferred.LinkClass == ClusterLinkClass.WiredEthernet
-            ? (preferred.IsLinkLocal ? "DIRECT ETH" : "WIRED ETH")
-            : "WI-FI";
-        string speed = preferred.SpeedMbps >= 1000
-            ? $"{preferred.SpeedMbps / 1000.0:0.#} Gbps"
-            : (preferred.SpeedMbps > 0 ? $"{preferred.SpeedMbps} Mbps" : "LAN");
-        NicReadoutText.Text = $"{linkTag} · {speed} · {preferred.Address}";
-        NicReadoutText.ToolTip = $"{linkTag} · {preferred.NicName} ({speed}) · {preferred.Address}";
-        NicReadoutText.SetResourceReference(
-            TextBlock.ForegroundProperty,
-            (preferred.LinkClass == ClusterLinkClass.WiredEthernet || mode == ClusterTransportMode.WifiLan) ? "SignalLocal" : "SignalWarning");
-
+        if (TransportHintText == null) return;
         TransportHintText.Text = mode switch
         {
             ClusterTransportMode.EthernetDirect =>
@@ -2056,7 +2368,8 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private async Task EnsureActiveAndPollStatusAsync()
     {
-        if (_configStore == null) return;
+        if (_isUnloaded || _configStore == null) return;
+        long pollSeq = Interlocked.Increment(ref _statusPollSeq);
         var cfg = _configStore.Load();
         bool clusterActive = cfg.Role == OfloRole.Cluster && cfg.Cluster?.Enabled == true;
         if (!clusterActive)
@@ -2068,7 +2381,8 @@ public partial class NetworkClusterSettingsPanel : UserControl
         {
             try { await _daemonService.EnsureClusterActiveAsync(cfg); } catch { }
         }
-        await PollLiveClusterStatusAsync();
+        if (_isUnloaded || pollSeq != Volatile.Read(ref _statusPollSeq)) return;
+        await PollLiveClusterStatusAsync(pollSeq);
     }
 
     private void RenderNonClusterStatus(OfloConfig cfg)
@@ -2094,14 +2408,22 @@ public partial class NetworkClusterSettingsPanel : UserControl
         }
     }
 
-    private async Task PollLiveClusterStatusAsync()
+    private async Task PollLiveClusterStatusAsync(long? expectedSeq = null)
     {
-        if (_configStore == null) return;
+        if (_isUnloaded || _configStore == null) return;
+        long pollSeq = expectedSeq ?? Interlocked.Increment(ref _statusPollSeq);
         OfloControlClient? owned = null;
         try
         {
             var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
             var res = await client.GetClusterStatusAsync(ct: CancellationToken.None);
+            if (_isUnloaded || pollSeq != Volatile.Read(ref _statusPollSeq)) return;
+            var latestCfg = _configStore.Load();
+            if (latestCfg.Role != OfloRole.Cluster || latestCfg.Cluster?.Enabled != true)
+            {
+                RenderNonClusterStatus(latestCfg);
+                return;
+            }
             if (res.Ok && res.Data != null)
             {
                 _lastStatus = res.Data;
@@ -2114,6 +2436,13 @@ public partial class NetworkClusterSettingsPanel : UserControl
         }
         catch (Exception ex)
         {
+            if (_isUnloaded || pollSeq != Volatile.Read(ref _statusPollSeq)) return;
+            var latestCfg = _configStore.Load();
+            if (latestCfg.Role != OfloRole.Cluster || latestCfg.Cluster?.Enabled != true)
+            {
+                RenderNonClusterStatus(latestCfg);
+                return;
+            }
             RenderOfflineStatus(ex.Message);
         }
         finally
@@ -2124,13 +2453,17 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void RenderOfflineStatus(string detail)
     {
+        if (ClusterStatusPillText == null || ClusterStatusPill == null || ClusterStatusDot == null) return;
         ClusterStatusPillText.Text = "Starting...";
         ClusterStatusPill.Background = Brushes.Transparent;
         ClusterStatusPill.BorderBrush = Brushes.Transparent;
         ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
-        RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
-            ? "Cluster daemon (:11438) starting automatically..."
-            : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
+        if (RooflineBottleneckText != null)
+        {
+            RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
+                ? "Cluster daemon (:11438) starting automatically..."
+                : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
+        }
         UpdateClusterErrorsBanner(null, !string.IsNullOrWhiteSpace(_daemonService?.LastError) ? _daemonService!.LastError : detail);
     }
 
@@ -2497,6 +2830,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
+                SyncLeaseTtlBoxFromConfig(saved);
                 UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
                 UpdateTradeoffBanners(saved);
             }
@@ -2711,6 +3045,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private void SetFeedback(string message, bool isError)
     {
+        if (ClusterFeedbackText == null) return;
         ClusterFeedbackText.Text = message;
         ClusterFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "SignalDanger" : "SignalLocal");
     }

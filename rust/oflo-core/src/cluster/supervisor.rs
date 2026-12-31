@@ -2593,23 +2593,21 @@ impl ClusterSupervisorState {
         if let Some(ov) = self.wired_link_local_nic_override {
             return ov;
         }
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
-            std::sync::OnceLock::new();
-        let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(guard) = lock.lock() {
-            if let Some((ts, cached)) = *guard {
-                if ts.elapsed() < Duration::from_secs(2) {
-                    return cached;
-                }
-            }
-        }
-        let val = lan_policy::get_local_cluster_interfaces(ClusterTransportMode::EthernetDirect, None)
+        if self
+            .bound_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet);
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some((std::time::Instant::now(), val));
+            .any(|ep| ep.is_link_local && ep.link_class == LinkClass::WiredEthernet)
+        {
+            return true;
         }
-        val
+        // Delegate directly to `lan_policy::get_local_cluster_interfaces` so
+        // `lan_policy::invalidate_interface_cache()` on `/oflo/cluster/network/refresh`
+        // immediately picks up hot-plugged Direct-Ethernet cables without stale local caching.
+        lan_policy::get_local_cluster_interfaces(ClusterTransportMode::EthernetDirect, None)
+            .iter()
+            .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet)
     }
 
     pub fn evaluate_training_lock(&self) -> TrainingLockState {
@@ -2724,7 +2722,8 @@ impl ClusterSupervisorState {
         now: DateTime<Utc>,
     ) -> Result<(String, bool), (StatusCode, String)> {
         let cfg = self.config_store.load();
-        let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local()
+        let allow_ll = (crate::config::allows_wired_link_local(&cfg)
+            || cfg.cluster.transport_mode.allows_wired_link_local())
             && self.has_physical_wired_link_local_nic();
         let clean_lan_ip = if report.lan_ip.trim().is_empty() {
             lan_policy::normalize_ip(remote_ip).to_string()
@@ -5336,7 +5335,8 @@ fn guard_cluster_req_scoped(
         return Ok(());
     }
     let cfg = state.config_store.load();
-    let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+    let allow_ll = crate::config::allows_wired_link_local(&cfg)
+        || cfg.cluster.transport_mode.allows_wired_link_local();
     let has_ll = if allow_ll && lan_policy::is_rfc3927_link_local(norm_ip) {
         state.has_physical_wired_link_local_nic()
     } else {
@@ -5638,13 +5638,22 @@ fn build_bound_listener_meta(
             };
         }
     }
+    let is_link_local = lan_policy::is_rfc3927_link_local(ip);
+    // Bound 169.254.x.x listeners are only ever opened on verified physical wired Ethernet NICs,
+    // so classify them conservatively as WiredEthernet / EthernetDirect instead of downgrading
+    // Direct-Ethernet heartbeats to LanWifi if the OS adapter list races during cable hot-plug.
+    let (fallback_link_class, fallback_wire_class) = if is_link_local {
+        (LinkClass::WiredEthernet, WireLinkClass::EthernetDirect)
+    } else {
+        (LinkClass::Unknown, WireLinkClass::LanWifi)
+    };
     BoundListenerMeta {
         local_ip: ip,
         port: local_addr.port(),
-        link_class: LinkClass::Unknown,
-        wire_link_class: WireLinkClass::LanWifi,
+        link_class: fallback_link_class,
+        wire_link_class: fallback_wire_class,
         adapter_name: String::new(),
-        is_link_local: lan_policy::is_rfc3927_link_local(ip),
+        is_link_local,
     }
 }
 
@@ -6228,7 +6237,8 @@ async fn handle_cluster_role(
     }
     let mut cfg = st.config_store.load();
     let role_norm = req.preferred_role.trim().to_ascii_lowercase();
-    let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+    let allow_ll = crate::config::allows_wired_link_local(&cfg)
+        || cfg.cluster.transport_mode.allows_wired_link_local();
     if !req.lan_ip.trim().is_empty()
         && lan_policy::validate_cluster_peer_ip(&req.lan_ip, allow_ll).is_err()
     {
@@ -6346,7 +6356,8 @@ async fn handle_worker_lease(
 
     // Validate coordinator_ip against cluster LAN policy
     let cfg = st.config_store.load();
-    let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+    let allow_ll = crate::config::allows_wired_link_local(&cfg)
+        || cfg.cluster.transport_mode.allows_wired_link_local();
     if lan_policy::validate_cluster_peer_ip(&req.coordinator_ip, allow_ll).is_err() {
         return (
             StatusCode::FORBIDDEN,
@@ -7539,7 +7550,8 @@ async fn handle_cluster_config_patch(
                 .retain(|existing| !st.is_self_endpoint(existing, bound_port_now));
         }
         if let Some(ref ip) = req.coordinator_ip {
-            let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+            let allow_ll = crate::config::allows_wired_link_local(&cfg)
+                || cfg.cluster.transport_mode.allows_wired_link_local();
             if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
                 if is_server_now || !st.is_self_endpoint(&clean, bound_port_now) {
                     cfg.cluster
@@ -7551,7 +7563,8 @@ async fn handle_cluster_config_patch(
             }
         }
         if let Some(ref extra_ips) = req.coordinator_ips {
-            let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+            let allow_ll = crate::config::allows_wired_link_local(&cfg)
+                || cfg.cluster.transport_mode.allows_wired_link_local();
             for raw in extra_ips {
                 if let Ok(clean) = lan_policy::validate_cluster_peer_ip(raw, allow_ll) {
                     if !is_server_now && st.is_self_endpoint(&clean, bound_port_now) {
@@ -9805,7 +9818,7 @@ async fn handle_node_join(
 
     // Persist transport mode before claim so Cluster EthernetDirect 169.254/16 lan_host sanitizes cleanly.
     let mut pre_cfg: OfloConfig = st.config_store.load();
-    pre_cfg.cluster.transport_mode = mode;
+    pre_cfg.cluster.set_transport_mode(mode);
     let machine_name = pre_cfg.machine_name.clone();
     let _ = st.config_store.save(pre_cfg, false);
 

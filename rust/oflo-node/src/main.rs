@@ -754,9 +754,15 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     let beacon_vram_mb = beacon_profile.total_vram_mb().min(i32::MAX as u64) as i32;
     let node_port = cli.port;
 
-    discovery.start_cluster_beacon(
-        effective_transport,
-        cfg_now.cluster.preferred_nic_name.clone(),
+    let store_for_beacon = Arc::clone(&store);
+    discovery.start_cluster_beacon_with_mode_provider(
+        move || {
+            let c = store_for_beacon.load();
+            (
+                c.cluster.transport_mode,
+                c.cluster.preferred_nic_name.clone(),
+            )
+        },
         node_port,
         move |ip_str| LanBeaconPacket {
             proto: BEACON_PROTOCOL.to_string(),

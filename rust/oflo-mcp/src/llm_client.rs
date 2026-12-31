@@ -171,6 +171,8 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
         });
 
     let mut out = Vec::new();
+    let allow_link_local =
+        allows_wired_link_local(&cfg) || cfg.cluster.transport_mode.allows_wired_link_local();
 
     // 1. Explicit LOCAL_AIDE_URL override (for tests or direct targeting; still LAN/loopback checked!)
     if let Ok(explicit_url) = env::var("LOCAL_AIDE_URL") {
@@ -181,7 +183,14 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
                     .ok()
                     .and_then(|s| s.parse::<u16>().ok())
                     .unwrap_or(DEFAULT_MONITOR_PORT);
-                push_resolved_endpoint(&mut out, &h, p, mon_port, default_token.clone());
+                push_resolved_endpoint_with_policy(
+                    &mut out,
+                    &h,
+                    p,
+                    mon_port,
+                    default_token.clone(),
+                    allow_link_local,
+                );
                 return out;
             }
         }
@@ -195,8 +204,6 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_MONITOR_PORT);
-
-    let allow_link_local = allows_wired_link_local(&cfg);
 
     // 2. Explicit LOCAL_AIDE_HOSTS env override (filtered strictly through lan_policy;
     //    never fall through to config/loopback if explicitly set and all hosts fail validation)

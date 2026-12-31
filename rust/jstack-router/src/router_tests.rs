@@ -2720,3 +2720,290 @@ async fn router_unavailable_errors_include_structured_oflo_err_code_hint_and_wat
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn router_bind_host_promotes_loopback_to_0_0_0_0_in_host_and_cluster_server_modes() {
+    let host_cfg = oflo_core::OfloConfig {
+        role: OfloRole::Host,
+        ..oflo_core::OfloConfig::default()
+    };
+    assert_eq!(resolve_router_bind_host(&host_cfg, None, "127.0.0.1"), "0.0.0.0");
+    assert_eq!(
+        resolve_router_bind_host(&host_cfg, Some("localhost"), "127.0.0.1"),
+        "0.0.0.0"
+    );
+
+    let mut cluster_server_cfg = oflo_core::OfloConfig {
+        role: OfloRole::Cluster,
+        ..oflo_core::OfloConfig::default()
+    };
+    cluster_server_cfg.cluster.enabled = true;
+    cluster_server_cfg
+        .cluster
+        .set_node_mode(oflo_core::ClusterMachineRole::Server);
+    assert_eq!(
+        resolve_router_bind_host(&cluster_server_cfg, None, "127.0.0.1"),
+        "0.0.0.0"
+    );
+
+    let standalone_cfg = oflo_core::OfloConfig {
+        role: OfloRole::Standalone,
+        ..oflo_core::OfloConfig::default()
+    };
+    assert_eq!(
+        resolve_router_bind_host(&standalone_cfg, None, "127.0.0.1"),
+        "127.0.0.1"
+    );
+}
+
+#[tokio::test]
+async fn router_routes_all_inference_and_catalog_endpoints_for_ollama_and_multishard_gguf_in_clustered_mode() {
+    use axum::routing::{get, post};
+
+    // Mock upstream engine serving OpenAI chat, models, and health (using `{"ok": true}` format).
+    let mock_upstream = Router::new()
+        .route("/health", get(|| async { axum::Json(json!({ "ok": true })) }))
+        .route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(json!({
+                    "object": "list",
+                    "data": [{ "id": "qwen4-35b-a3b:iq4xs", "object": "model" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|axum::Json(req): axum::Json<Value>| async move {
+                let model = req
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                axum::Json(json!({
+                    "id": "chatcmpl-cluster-test",
+                    "object": "chat.completion",
+                    "created": 1700000000u64,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": format!("ok:{model}") },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6 }
+                }))
+            }),
+        );
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    let up_task = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_upstream).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "jstack-router-clustered-gguf-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let state = test_state(
+        EngineConfig {
+            model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            ..EngineConfig::default()
+        },
+        up_port,
+        tmp.clone(),
+    );
+
+    // Put the multi-node pool into clustered WiredRpc mode so /router/health reports clusterActive=true.
+    let reconf_payload = crate::multi_node_pool::ClusterBackendsUpdate {
+        cluster_epoch: 1,
+        pool_mode: crate::multi_node_pool::PoolMode::WiredRpc,
+        rpc_reconfiguring: false,
+        rpc_reconfig_hold_timeout_ms: None,
+        primary: crate::multi_node_pool::BackendSpec {
+            node_id: "primary".into(),
+            base_url: format!("http://127.0.0.1:{up_port}"),
+            max_slots: 4,
+            weight: 1.0,
+            auth_token: None,
+            link_class: "wired_ethernet".into(),
+        },
+        workers: Vec::new(),
+    };
+    state
+        .multi_node_pool
+        .update_backends(reconf_payload)
+        .expect("pool update to WiredRpc");
+
+    // 1. Ollama tag mode: /router/health, /v1/models, /api/tags, /v1/chat/completions, /api/chat, /api/generate
+    let mut oflo_cfg = oflo_core::OfloConfig {
+        role: OfloRole::Cluster,
+        ..oflo_core::OfloConfig::default()
+    };
+    oflo_cfg.cluster.enabled = true;
+    oflo_cfg
+        .cluster
+        .set_node_mode(oflo_core::ClusterMachineRole::Server);
+    oflo_cfg.active_model.tag = "qwen4-35b-a3b:iq4xs".into();
+    oflo_cfg.active_model.digest = "sha256:aaaa1111".into();
+    oflo_cfg.active_model.family = "qwen4exp".into();
+    oflo_cfg.active_model.quant = "IQ4_XS".into();
+    oflo_cfg.active_model.size_bytes = 19_000_000_000;
+    state.oflo_store.save(oflo_cfg.clone(), false).unwrap();
+
+    let h1 = handle_router_health(State(Arc::clone(&state))).await;
+    assert_eq!(h1.status(), StatusCode::OK);
+    let h1_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(h1.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(h1_json["ok"], true);
+    assert_eq!(h1_json["clusterActive"], true);
+    assert_eq!(h1_json["model"], "qwen4-35b-a3b:iq4xs");
+
+    let chat1 = handle_openai_chat(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Bytes::from(
+            json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "ping" }],
+                "stream": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(chat1.status(), StatusCode::OK);
+    let chat1_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(chat1.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        chat1_json["choices"][0]["message"]["content"],
+        "ok:qwen4-35b-a3b:iq4xs"
+    );
+
+    // 2. Switch active model to multi-shard gguf/... model -> verify /v1/models, /api/tags,
+    //    /router/health, /v1/chat/completions (auto model fallback), /api/chat, and /api/generate
+    //    all reflect the gguf/... tag, combined size, digest, and fresh uncached routing!
+    oflo_cfg.active_model.tag = "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S".into();
+    oflo_cfg.active_model.digest = "sha256:bbbb2222".into();
+    oflo_cfg.active_model.family = "deepseek41".into();
+    oflo_cfg.active_model.quant = "IQ1_S".into();
+    oflo_cfg.active_model.size_bytes = 52_000_000_000;
+    state.oflo_store.save(oflo_cfg, false).unwrap();
+
+    let models_resp = handle_openai_models(State(Arc::clone(&state)), HeaderMap::new()).await;
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(models_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        models_json["data"][0]["id"],
+        "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
+    );
+
+    let tags_resp = handle_api_tags(State(Arc::clone(&state)), HeaderMap::new()).await;
+    assert_eq!(tags_resp.status(), StatusCode::OK);
+    let tags_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tags_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tags_json["models"][0]["name"],
+        "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
+    );
+    assert_eq!(tags_json["models"][0]["size"], 52_000_000_000u64);
+    assert_eq!(tags_json["models"][0]["digest"], "bbbb2222");
+
+    // /v1/chat/completions with empty model falls back to live gguf/... active model
+    let chat2 = handle_openai_chat(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Bytes::from(
+            json!({
+                "model": "",
+                "messages": [{ "role": "user", "content": "ping" }],
+                "stream": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(chat2.status(), StatusCode::OK);
+    let chat2_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(chat2.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        chat2_json["choices"][0]["message"]["content"],
+        "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
+    );
+
+    // /api/chat non-streaming with gguf/... model
+    let o_chat = handle_ollama_chat(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Bytes::from(
+            json!({
+                "model": "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
+                "messages": [{ "role": "user", "content": "hello cluster" }],
+                "stream": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(o_chat.status(), StatusCode::OK);
+    let o_chat_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(o_chat.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        o_chat_json["message"]["content"],
+        "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
+    );
+
+    // /api/generate non-streaming with auto model fallback
+    let o_gen = handle_ollama_generate(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Bytes::from(
+            json!({
+                "model": "auto",
+                "prompt": "hello generate",
+                "stream": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(o_gen.status(), StatusCode::OK);
+    let o_gen_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(o_gen.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        o_gen_json["response"],
+        "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
+    );
+
+    up_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}

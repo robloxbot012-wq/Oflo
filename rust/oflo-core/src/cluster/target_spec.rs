@@ -345,7 +345,8 @@ impl ClusterTargetSpec {
         overrides: &ClusterTargetOverrides,
     ) -> Self {
         let transport_mode = cfg.cluster.transport_mode;
-        let allow_ll = transport_mode.allows_wired_link_local();
+        let allow_ll = crate::config::allows_wired_link_local(cfg)
+            || transport_mode.allows_wired_link_local();
         let default_status_port = if cfg.cluster.coordinator_port > 0 {
             cfg.cluster.coordinator_port
         } else {
@@ -639,6 +640,65 @@ mod tests {
             EndpointSource::CliOverride,
         )
         .is_err());
+        // Direct-Ethernet 169.254.x.x allowed when wired link-local is permitted, while
+        // Tailscale & public IPs remain blocked even when allow_wired_link_local=true.
+        let direct = NodeEndpointSpec::parse_url_or_host(
+            "http://169.254.42.10:11438",
+            11438,
+            50052,
+            true,
+            EndpointSource::CliOverride,
+        )
+        .expect("169.254.42.10 should be accepted when wired link-local is enabled");
+        assert_eq!(direct.ip, "169.254.42.10");
+        assert!(NodeEndpointSpec::parse_url_or_host(
+            "http://100.64.1.5:11438",
+            11438,
+            50052,
+            true,
+            EndpointSource::CliOverride,
+        )
+        .is_err());
+        assert!(NodeEndpointSpec::parse_url_or_host(
+            "http://8.8.8.8:11438",
+            11438,
+            50052,
+            true,
+            EndpointSource::CliOverride,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn host_role_direct_ethernet_target_spec_keeps_169_254_peer_and_blocks_tailscale() {
+        let tmp = TempDir::new().unwrap();
+        let store = OfloConfigStore::new(tmp.path(), None);
+        let cfg = OfloConfig {
+            role: crate::models::OfloRole::Host,
+            network_link_mode: crate::cluster::models::ClusterNetworkLinkMode::Ethernet,
+            lan_host: Some(LanHostBinding {
+                ip: "169.254.42.10".into(),
+                host_name: "DIRECT-HOST".into(),
+                router_port: 11434,
+                monitor_port: 11435,
+                paired_at_utc: Utc::now(),
+            }),
+            ..OfloConfig::default()
+        };
+        store.save(cfg, false).unwrap();
+
+        let overrides = ClusterTargetOverrides {
+            peer_urls: vec![
+                "http://169.254.42.11:11438".into(),
+                "http://100.64.0.1:11438".into(),
+                "http://8.8.8.8:11438".into(),
+            ],
+            ..ClusterTargetOverrides::default()
+        };
+        let spec = ClusterTargetSpec::from_store(&store, &overrides);
+        assert_eq!(spec.peers.len(), 2);
+        assert_eq!(spec.peers[0].ip, "169.254.42.11");
+        assert_eq!(spec.peers[1].ip, "169.254.42.10");
     }
 
     #[test]

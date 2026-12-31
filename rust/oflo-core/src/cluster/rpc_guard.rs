@@ -513,6 +513,23 @@ mod tests {
             is_peer_allowed(coord, coord, LinkClass::WiredEthernet, expired, now),
             Err("lease_expired")
         );
+
+        // Dual-homed Coordinator allowlist (RFC1918 + Direct-Ethernet 169.254.x.x)
+        let dual_coords = vec![coord, ll_coord];
+        assert!(is_peer_allowed_any(coord, &dual_coords, LinkClass::WiredEthernet, valid_exp, now).is_ok());
+        assert!(is_peer_allowed_any(ll_coord, &dual_coords, LinkClass::WiredEthernet, valid_exp, now).is_ok());
+        assert_eq!(
+            is_peer_allowed_any(ll_coord, &dual_coords, LinkClass::Wifi, valid_exp, now),
+            Err("untrusted_ip")
+        );
+        assert_eq!(
+            is_peer_allowed_any(ts, &dual_coords, LinkClass::WiredEthernet, valid_exp, now),
+            Err("untrusted_ip")
+        );
+        assert_eq!(
+            is_peer_allowed_any(pub_ip, &dual_coords, LinkClass::WiredEthernet, valid_exp, now),
+            Err("untrusted_ip")
+        );
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ public sealed class NodeSelfHealSupervisor : IDisposable
         public DateTimeOffset NextAllowedAttemptUtc = DateTimeOffset.MinValue;
         public DateTimeOffset CircuitOpenUntilUtc = DateTimeOffset.MinValue;
         public bool HalfOpenProbeInFlight;
+        public bool HealInFlight;
         public string LastError = "";
 
         public TargetRuntime(NodeSelfHealTarget def) => Definition = def;
@@ -87,6 +88,7 @@ public sealed class NodeSelfHealSupervisor : IDisposable
     private readonly TimeSpan _circuitCooldown;
     private readonly TimeSpan _pollInterval;
     private CancellationTokenSource? _cts;
+    private int _started;
     private int _disposed;
 
     public NodeSelfHealSupervisor(
@@ -116,7 +118,8 @@ public sealed class NodeSelfHealSupervisor : IDisposable
 
     public void Start()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _cts != null) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0) return;
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _ = Task.Run(async () =>
@@ -213,6 +216,9 @@ public sealed class NodeSelfHealSupervisor : IDisposable
         bool isHalfOpen = false;
         lock (runtime.Gate)
         {
+            if (runtime.HealInFlight)
+                return false;
+
             if (runtime.State == NodeSelfHealState.CircuitOpen)
             {
                 if (now < runtime.CircuitOpenUntilUtc || runtime.HalfOpenProbeInFlight)
@@ -234,6 +240,7 @@ public sealed class NodeSelfHealSupervisor : IDisposable
                     return false;
                 }
             }
+            runtime.HealInFlight = true;
             runtime.TotalHealAttempts++;
         }
 
@@ -247,7 +254,11 @@ public sealed class NodeSelfHealSupervisor : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            lock (runtime.Gate) { runtime.HalfOpenProbeInFlight = false; }
+            lock (runtime.Gate)
+            {
+                runtime.HalfOpenProbeInFlight = false;
+                runtime.HealInFlight = false;
+            }
             return false;
         }
         catch (Exception ex)
@@ -261,6 +272,7 @@ public sealed class NodeSelfHealSupervisor : IDisposable
         lock (runtime.Gate)
         {
             runtime.HalfOpenProbeInFlight = false;
+            runtime.HealInFlight = false;
             if (healOk)
             {
                 runtime.State = NodeSelfHealState.Healthy;
@@ -314,7 +326,10 @@ public sealed class NodeSelfHealSupervisor : IDisposable
 
     public string FormatActiveAlertBanner()
     {
-        foreach (var snap in GetAllSnapshots())
+        var ordered = GetAllSnapshots()
+            .OrderByDescending(s => s.State == NodeSelfHealState.CircuitOpen ? 2 : (s.State == NodeSelfHealState.Backoff ? 1 : 0))
+            .ThenBy(s => s.TargetName, StringComparer.OrdinalIgnoreCase);
+        foreach (var snap in ordered)
         {
             if (snap.State == NodeSelfHealState.CircuitOpen)
                 return $"SELF-HEAL PAUSED ({snap.TargetName}): circuit open until {snap.CircuitOpenUntilUtc:HH:mm:ss}Z";

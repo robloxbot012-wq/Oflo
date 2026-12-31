@@ -578,6 +578,15 @@ mod tests {
             "tok".into(),
         );
         assert_eq!(cfg.coordinator_ip, coord_v4);
+
+        // Dual-homed Direct-Ethernet 169.254.x.x + RFC1918 Coordinator allowlist
+        let ll_coord: IpAddr = "169.254.42.10".parse().unwrap();
+        let dual_coords = vec![coord_v4, ll_coord];
+        assert!(is_slot_peer_allowed_any(coord_v4, &dual_coords, LinkClass::WiredEthernet));
+        assert!(is_slot_peer_allowed_any(ll_coord, &dual_coords, LinkClass::WiredEthernet));
+        assert!(!is_slot_peer_allowed_any(ll_coord, &dual_coords, LinkClass::Wifi));
+        assert!(!is_slot_peer_allowed_any("100.64.0.1".parse().unwrap(), &dual_coords, LinkClass::WiredEthernet));
+        assert!(!is_slot_peer_allowed_any("8.8.8.8".parse().unwrap(), &dual_coords, LinkClass::WiredEthernet));
     }
 
     #[tokio::test]

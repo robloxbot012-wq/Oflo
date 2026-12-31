@@ -30,6 +30,20 @@ const TYPE_UINT64: u32 = 10;
 const TYPE_INT64: u32 = 11;
 const TYPE_FLOAT64: u32 = 12;
 
+/// Fast check confirming a file starts with valid GGUF v2/v3 magic (`"GGUF"` + version 2..=3).
+pub fn has_gguf_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    magic == GGUF_MAGIC && (2..=3).contains(&version)
+}
+
 /// Reads `(split.no, split.count)` from a GGUF v2/v3 header in <1 ms without scanning tensors.
 /// Returns `None` if the file is not a valid split GGUF shard.
 pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
@@ -58,7 +72,7 @@ pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
     let mut split_no: Option<u16> = None;
     let mut split_count: Option<u16> = None;
     for _ in 0..kv_count {
-        let key = read_gguf_string(&mut reader, 512).ok()?;
+        let key = read_gguf_string_bounded(&mut reader, 512, total_len).ok()?;
         let val_type = read_u32(&mut reader).ok()?;
         let key_lower = key.to_ascii_lowercase();
         if key_lower == "split.no" {
@@ -78,7 +92,7 @@ pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
                 continue;
             }
         }
-        skip_gguf_value(&mut reader, val_type).ok()?;
+        skip_gguf_value_bounded(&mut reader, val_type, total_len, 0).ok()?;
     }
     match (split_no, split_count) {
         (Some(no), Some(cnt)) if cnt > 1 => Some((no, cnt)),
@@ -165,7 +179,7 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     let mut int_kvs: FxHashMap<String, i64> = FxHashMap::default();
 
     for _ in 0..kv_count {
-        let key = read_gguf_string(reader, 512).ok()?;
+        let key = read_gguf_string_bounded(reader, 512, total_len).ok()?;
         let val_type = read_u32(reader).ok()?;
         let key_lower = key.to_ascii_lowercase();
 
@@ -173,18 +187,21 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             if key_lower == "tokenizer.chat_template" {
                 has_chat_template = true;
             }
-            skip_gguf_value(reader, val_type).ok()?;
+            skip_gguf_value_bounded(reader, val_type, total_len, 0).ok()?;
             continue;
         }
 
         if key_lower == "tokenizer.chat_template" {
             has_chat_template = true;
-            skip_gguf_value(reader, val_type).ok()?;
+            skip_gguf_value_bounded(reader, val_type, total_len, 0).ok()?;
             continue;
         }
 
         if key_lower == "general.architecture" && val_type == TYPE_STRING {
-            arch = read_gguf_string(reader, 128).ok()?.trim().to_string();
+            arch = read_gguf_string_bounded(reader, 128, total_len)
+                .ok()?
+                .trim()
+                .to_string();
             continue;
         }
 
@@ -192,7 +209,7 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             if let Some(ft) = try_read_scalar_i64(reader, val_type).ok()? {
                 file_type = ft.max(0) as u32;
             } else {
-                skip_gguf_value(reader, val_type).ok()?;
+                skip_gguf_value_bounded(reader, val_type, total_len, 0).ok()?;
             }
             continue;
         }
@@ -204,7 +221,7 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             }
         }
 
-        skip_gguf_value(reader, val_type).ok()?;
+        skip_gguf_value_bounded(reader, val_type, total_len, 0).ok()?;
     }
 
     // Read tensor info table to detect MTP tensors, Engram tables, routed/shared experts,
@@ -228,7 +245,7 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
         if cur_pos >= total_len {
             break;
         }
-        let name = read_gguf_string(reader, 256).ok()?;
+        let name = read_gguf_string_bounded(reader, 256, total_len).ok()?;
         let n_dims = read_u32(reader).ok()?;
         let name_bytes = name.len() as u64;
         cur_pos = cur_pos.saturating_add(8 + name_bytes + 4);
@@ -391,38 +408,42 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     } else {
         arch.to_ascii_lowercase()
     };
-    let block_count = get_int_kv(&int_kvs, &format!("{prefix}.block_count"), 32) as i32;
-    let head_count = get_int_kv(&int_kvs, &format!("{prefix}.attention.head_count"), 32) as i32;
-    let head_count_kv = get_int_kv(
+    let block_count = get_arch_first_int_kv(&int_kvs, &prefix, &["block_count"], 32) as i32;
+    let head_count = get_arch_first_int_kv(&int_kvs, &prefix, &["attention.head_count"], 32) as i32;
+    let head_count_kv = get_arch_first_int_kv(
         &int_kvs,
-        &format!("{prefix}.attention.head_count_kv"),
+        &prefix,
+        &["attention.head_count_kv"],
         head_count as i64,
     ) as i32;
-    let emb_len = get_int_kv(&int_kvs, &format!("{prefix}.embedding_length"), 4096) as i32;
+    let emb_len = get_arch_first_int_kv(&int_kvs, &prefix, &["embedding_length"], 4096) as i32;
     let fallback_head_dim = if head_count > 0 {
         (emb_len / head_count).max(64)
     } else {
         128
     };
-    let head_dim_k = get_int_kv(
+    let head_dim_k = get_arch_first_int_kv(
         &int_kvs,
-        &format!("{prefix}.attention.key_length"),
+        &prefix,
+        &["attention.key_length"],
         fallback_head_dim as i64,
     ) as i32;
-    let head_dim_v = get_int_kv(
+    let head_dim_v = get_arch_first_int_kv(
         &int_kvs,
-        &format!("{prefix}.attention.value_length"),
+        &prefix,
+        &["attention.value_length"],
         head_dim_k as i64,
     ) as i32;
-    let ctx_len = get_int_kv(&int_kvs, &format!("{prefix}.context_length"), 32768) as i32;
-    let expert_count = get_int_kv(&int_kvs, &format!("{prefix}.expert_count"), 0) as i32;
-    let expert_used = get_int_kv(&int_kvs, &format!("{prefix}.expert_used_count"), 0) as i32;
-    let raw_shared = get_first_int_kv(
+    let ctx_len = get_arch_first_int_kv(&int_kvs, &prefix, &["context_length"], 32768) as i32;
+    let expert_count = get_arch_first_int_kv(&int_kvs, &prefix, &["expert_count"], 0) as i32;
+    let expert_used = get_arch_first_int_kv(&int_kvs, &prefix, &["expert_used_count"], 0) as i32;
+    let raw_shared = get_arch_first_int_kv(
         &int_kvs,
+        &prefix,
         &[
-            &format!("{prefix}.expert_shared_count"),
-            &format!("{prefix}.shared_expert_count"),
-            &format!("{prefix}.num_shared_experts"),
+            "expert_shared_count",
+            "shared_expert_count",
+            "num_shared_experts",
         ],
         0,
     ) as i32;
@@ -433,22 +454,21 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     } else {
         0
     };
-    let encoder_block_count = get_first_int_kv(
+    let encoder_block_count = get_arch_first_int_kv(
         &int_kvs,
-        &[
-            &format!("{prefix}.encoder.block_count"),
-            &format!("{prefix}.encoder_block_count"),
-        ],
+        &prefix,
+        &["encoder.block_count", "encoder_block_count"],
         0,
     ) as i32;
 
-    let nextn_predict_layers = get_first_int_kv(
+    let nextn_predict_layers = get_arch_first_int_kv(
         &int_kvs,
+        &prefix,
         &[
-            &format!("{prefix}.nextn_predict_layers"),
-            &format!("{prefix}.num_nextn_predict_layers"),
-            &format!("{prefix}.mtp_layers"),
-            &format!("{prefix}.mtp_num_hidden_layers"),
+            "nextn_predict_layers",
+            "num_nextn_predict_layers",
+            "mtp_layers",
+            "mtp_num_hidden_layers",
         ],
         0,
     );
@@ -470,42 +490,27 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     let param_b = estimate_param_billions(total_len as i64, &quant);
     let has_engram_tensors = !engram_tensor_names.is_empty() || engram_bytes > 0;
     let has_ple_tensors = ple_bytes > 0;
-    let leading_dense_block_count = get_first_int_kv(
-        &int_kvs,
-        &[&format!("{prefix}.leading_dense_block_count")],
-        0,
-    ) as i32;
-    let rope_dim = get_first_int_kv(
-        &int_kvs,
-        &[&format!("{prefix}.rope.dimension_count")],
-        0,
-    ) as i32;
-    let raw_kv_lora = get_first_int_kv(
-        &int_kvs,
-        &[&format!("{prefix}.attention.kv_lora_rank")],
-        0,
-    ) as i32;
+    let leading_dense_block_count =
+        get_arch_first_int_kv(&int_kvs, &prefix, &["leading_dense_block_count"], 0) as i32;
+    let rope_dim =
+        get_arch_first_int_kv(&int_kvs, &prefix, &["rope.dimension_count"], 0) as i32;
+    let raw_kv_lora =
+        get_arch_first_int_kv(&int_kvs, &prefix, &["attention.kv_lora_rank"], 0) as i32;
     let kv_lora_rank = if raw_kv_lora > 0 {
         raw_kv_lora
     } else {
         // key_length_mla already includes rope_dim; subtract rope_dim so kv_bytes_per_token doesn't double-count.
-        let key_len_mla = get_first_int_kv(
-            &int_kvs,
-            &[&format!("{prefix}.attention.key_length_mla")],
-            0,
-        ) as i32;
+        let key_len_mla =
+            get_arch_first_int_kv(&int_kvs, &prefix, &["attention.key_length_mla"], 0) as i32;
         if key_len_mla > 0 {
             key_len_mla.saturating_sub(rope_dim.max(64)).max(64)
         } else {
             0
         }
     };
-    let has_sparse_attn = get_first_int_kv(
-        &int_kvs,
-        &[&format!("{prefix}.attention.sliding_window")],
-        0,
-    ) > 0
-        || kv_lora_rank > 0;
+    let has_sparse_attn =
+        get_arch_first_int_kv(&int_kvs, &prefix, &["attention.sliding_window"], 0) > 0
+            || kv_lora_rank > 0;
 
     Some((GgufHeaderInfo {
         gguf_version: version,
@@ -805,10 +810,16 @@ pub fn estimate_param_billions(size_bytes: i64, quant: &str) -> f64 {
         return 0.0;
     }
     let q = quant.to_ascii_uppercase();
-    let bpw = if q.contains("IQ2") || q.contains("Q2") {
+    let bpw = if q.contains("IQ1") || q.contains("TQ1") {
+        1.75
+    } else if q.contains("TQ2") {
+        2.2
+    } else if q.contains("IQ2") || q.contains("Q2") {
         2.5
     } else if q.contains("IQ3") || q.contains("Q3") {
         3.5
+    } else if q.contains("MXFP4") {
+        4.3
     } else if q.contains("IQ4") || q.contains("Q4") {
         4.6
     } else if q.contains("Q5") {
@@ -889,15 +900,140 @@ fn is_geometry_key(key_lower: &str) -> bool {
         || key_lower.ends_with(".mtp_num_hidden_layers")
 }
 
-fn get_first_int_kv(map: &FxHashMap<String, i64>, keys: &[&str], fallback: i64) -> i64 {
-    for k in keys {
-        if let Some(&v) = map.get(*k) {
-            if v > 0 {
-                return v;
+fn arch_kv_prefixes(prefix: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        let clean = p.trim();
+        if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+            out.push(clean.to_string());
+        }
+    };
+    push(prefix);
+    let underscored = prefix.replace('-', "_");
+    push(&underscored);
+    let hyphenated = prefix.replace('_', "-");
+    push(&hyphenated);
+    if prefix.starts_with("deepseek") {
+        push("deepseek2");
+        push("deepseek");
+    } else if prefix.starts_with("qwen4") {
+        push("qwen4");
+        push("qwen3moe");
+        push("qwen3");
+        push("qwen2");
+    } else if prefix.starts_with("qwen3") {
+        push("qwen3moe");
+        push("qwen3");
+        push("qwen2");
+    } else if prefix.starts_with("qwen") {
+        push("qwen2");
+    } else if prefix.starts_with("muse") {
+        push("muse");
+        push("llama");
+    }
+    out
+}
+
+fn get_arch_first_int_kv(
+    map: &FxHashMap<String, i64>,
+    prefix: &str,
+    suffixes: &[&str],
+    fallback: i64,
+) -> i64 {
+    let prefixes = arch_kv_prefixes(prefix);
+    for p in &prefixes {
+        for suffix in suffixes {
+            let key = format!("{p}.{suffix}");
+            if let Some(&v) = map.get(&key) {
+                if v > 0 {
+                    return v;
+                }
             }
         }
     }
+    // Generic architecture-agnostic fallback (`<arch>.<suffix>` with single-component `<arch>`)
+    // so novel GGUF architectures whose metadata prefix differs from `general.architecture` still
+    // resolve context length / layer count / expert count cleanly without matching nested keys.
+    for suffix in suffixes {
+        let dot_suffix = format!(".{suffix}");
+        let mut matched: Option<(&str, i64)> = None;
+        for (k, &v) in map {
+            if v <= 0 {
+                continue;
+            }
+            if let Some(key_prefix) = k.strip_suffix(&dot_suffix) {
+                if !key_prefix.is_empty()
+                    && !key_prefix.contains('.')
+                    && matched.is_none_or(|(best_k, _)| k.as_str() < best_k)
+                {
+                    matched = Some((k.as_str(), v));
+                }
+            }
+        }
+        if let Some((_, v)) = matched {
+            return v;
+        }
+    }
     fallback
+}
+
+/// Infers canonical GGUF quantization token (e.g. `IQ1_S`, `Q4_K_M`, `MXFP4`) from a model
+/// filename or directory stem when `general.file_type` is absent or generic (`"GGUF"`).
+pub fn infer_quant_from_filename(name: &str) -> Option<&'static str> {
+    const TOKENS: &[(&str, &str)] = &[
+        ("iq1_s", "IQ1_S"),
+        ("iq1_m", "IQ1_M"),
+        ("iq2_xxs", "IQ2_XXS"),
+        ("iq2_xs", "IQ2_XS"),
+        ("iq2_s", "IQ2_S"),
+        ("iq2_m", "IQ2_M"),
+        ("iq3_xxs", "IQ3_XXS"),
+        ("iq3_xs", "IQ3_XS"),
+        ("iq3_s", "IQ3_S"),
+        ("iq3_m", "IQ3_M"),
+        ("iq4_xs", "IQ4_XS"),
+        ("iq4_nl", "IQ4_NL"),
+        ("q2_k_s", "Q2_K_S"),
+        ("q2_k_xl", "Q2_K_XL"),
+        ("q2_k", "Q2_K"),
+        ("q3_k_xl", "Q3_K_XL"),
+        ("q3_k_l", "Q3_K_L"),
+        ("q3_k_m", "Q3_K_M"),
+        ("q3_k_s", "Q3_K_S"),
+        ("q4_k_xl", "Q4_K_XL"),
+        ("q4_k_m", "Q4_K_M"),
+        ("q4_k_s", "Q4_K_S"),
+        ("q4_0", "Q4_0"),
+        ("q4_1", "Q4_1"),
+        ("q5_k_xl", "Q5_K_XL"),
+        ("q5_k_m", "Q5_K_M"),
+        ("q5_k_s", "Q5_K_S"),
+        ("q5_0", "Q5_0"),
+        ("q5_1", "Q5_1"),
+        ("q6_k_xl", "Q6_K_XL"),
+        ("q6_k", "Q6_K"),
+        ("q8_k_xl", "Q8_K_XL"),
+        ("q8_0", "Q8_0"),
+        ("tq1_0", "TQ1_0"),
+        ("tq2_0", "TQ2_0"),
+        ("mxfp4", "MXFP4"),
+        ("bf16", "BF16"),
+        ("f16", "F16"),
+        ("f32", "F32"),
+    ];
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for &(needle, canonical) in TOKENS {
+        for (idx, _) in lower.match_indices(needle) {
+            let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let after = idx + needle.len();
+            let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return Some(canonical);
+            }
+        }
+    }
+    None
 }
 
 /// Computes exact tensor byte length from element count and `ggml_type` enum code.
@@ -963,13 +1099,27 @@ fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_gguf_string<R: Read + Seek>(r: &mut R, max_keep_bytes: usize) -> io::Result<String> {
+fn read_gguf_string_bounded<R: Read + Seek>(
+    r: &mut R,
+    max_keep_bytes: usize,
+    total_len: u64,
+) -> io::Result<String> {
     let len = read_u64(r)?;
     if len == 0 {
         return Ok(String::new());
     }
+    let pos = r.stream_position()?;
+    let remaining = total_len.saturating_sub(pos);
+    if len > remaining {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "GGUF string length exceeds file size",
+        ));
+    }
     if len > max_keep_bytes as u64 {
-        r.seek(SeekFrom::Current(len as i64))?;
+        let skip = i64::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GGUF string length overflow"))?;
+        r.seek(SeekFrom::Current(skip))?;
         return Ok(String::new());
     }
     let mut buf = vec![0u8; len as usize];
@@ -1025,28 +1175,81 @@ fn fixed_scalar_size(val_type: u32) -> Option<i64> {
     }
 }
 
-fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32) -> io::Result<()> {
+const MAX_GGUF_SKIP_DEPTH: usize = 8;
+const MAX_GGUF_ARRAY_ELEMS: u64 = 4_000_000;
+
+fn skip_gguf_value_bounded<R: Read + Seek>(
+    r: &mut R,
+    val_type: u32,
+    total_len: u64,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_GGUF_SKIP_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GGUF nested array exceeds maximum depth",
+        ));
+    }
+    let pos = r.stream_position()?;
+    let remaining = total_len.saturating_sub(pos);
     if let Some(sz) = fixed_scalar_size(val_type) {
+        if (sz as u64) > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "GGUF scalar exceeds file bounds",
+            ));
+        }
         r.seek(SeekFrom::Current(sz))?;
         return Ok(());
     }
     if val_type == TYPE_STRING {
         let len = read_u64(r)?;
-        r.seek(SeekFrom::Current(len as i64))?;
+        let pos_after = r.stream_position()?;
+        if len > total_len.saturating_sub(pos_after) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "GGUF string exceeds file bounds",
+            ));
+        }
+        let skip = i64::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GGUF string length overflow"))?;
+        r.seek(SeekFrom::Current(skip))?;
         return Ok(());
     }
     if val_type == TYPE_ARRAY {
         let elem_type = read_u32(r)?;
         let count = read_u64(r)?;
         if let Some(elem_sz) = fixed_scalar_size(elem_type) {
-            r.seek(SeekFrom::Current((count as i64).saturating_mul(elem_sz)))?;
+            let total_bytes = count
+                .checked_mul(elem_sz as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF array byte overflow"))?;
+            let pos_after = r.stream_position()?;
+            if total_bytes > total_len.saturating_sub(pos_after) {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "GGUF scalar array exceeds file bounds",
+                ));
+            }
+            let skip = i64::try_from(total_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GGUF array skip overflow"))?;
+            r.seek(SeekFrom::Current(skip))?;
         } else {
+            if count > MAX_GGUF_ARRAY_ELEMS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "GGUF nested/string array exceeds element cap",
+                ));
+            }
             for _ in 0..count {
-                skip_gguf_value(r, elem_type)?;
+                skip_gguf_value_bounded(r, elem_type, total_len, depth + 1)?;
             }
         }
+        return Ok(());
     }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Unknown GGUF metadata value type {val_type}"),
+    ))
 }
 
 fn map_gguf_file_type(ft: u32) -> &'static str {
@@ -1056,6 +1259,8 @@ fn map_gguf_file_type(ft: u32) -> &'static str {
         2 => "Q4_0",
         3 => "Q4_1",
         7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
         10 => "Q2_K",
         11 => "Q3_K_S",
         12 => "Q3_K_M",
@@ -1079,6 +1284,9 @@ fn map_gguf_file_type(ft: u32) -> &'static str {
         30 => "IQ4_XS",
         31 => "IQ1_M",
         32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4",
         _ => "GGUF",
     }
 }
@@ -1299,5 +1507,96 @@ mod tests {
         assert_eq!(geom.kv_lora_rank, 512);
         assert_eq!(geom.rope_dim, 64);
         assert!(geom.kv_bytes_per_token("q8_0") < 25_000.0, "MLA KV must be compressed");
+    }
+
+    #[test]
+    fn gguf_v2_and_v3_headers_parse_deepseek41_qwen4exp_muse_glimmer_and_reject_corrupt() {
+        // 1. deepseek41 GGUF v3 (including fallback from deepseek2.* keys + IQ1_S file_type)
+        let mut ds = Vec::new();
+        ds.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        ds.extend_from_slice(&3u32.to_le_bytes());
+        ds.extend_from_slice(&1u64.to_le_bytes());
+        ds.extend_from_slice(&6u64.to_le_bytes());
+        push_kv_str(&mut ds, "general.architecture", "deepseek41");
+        push_kv_u32(&mut ds, "general.file_type", 24); // IQ1_S
+        push_kv_u32(&mut ds, "deepseek2.block_count", 61);
+        push_kv_u32(&mut ds, "deepseek41.context_length", 131_072);
+        push_kv_u32(&mut ds, "deepseek41.attention.kv_lora_rank", 512);
+        push_kv_u32(&mut ds, "deepseek41.expert_count", 384);
+        push_tensor(&mut ds, "blk.0.attn_k.weight", &[256, 256], 1);
+        let ds_len = ds.len() as u64;
+        let ds_hdr = read_gguf_header(&mut Cursor::new(ds), ds_len).expect("deepseek41 v3 header");
+        assert_eq!(ds_hdr.gguf_version, 3);
+        assert_eq!(ds_hdr.architecture, "deepseek41");
+        assert_eq!(ds_hdr.quantization, "IQ1_S");
+        assert_eq!(ds_hdr.block_count, 61);
+        assert_eq!(ds_hdr.context_length, 131_072);
+        assert_eq!(ds_hdr.kv_lora_rank, 512);
+        assert_eq!(ds_hdr.expert_count, 384);
+
+        // 2. qwen4exp GGUF v2 header with Q4_K_M + 262144 context
+        let mut q4 = Vec::new();
+        q4.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        q4.extend_from_slice(&2u32.to_le_bytes()); // GGUF v2
+        q4.extend_from_slice(&2u64.to_le_bytes());
+        q4.extend_from_slice(&5u64.to_le_bytes());
+        push_kv_str(&mut q4, "general.architecture", "qwen4exp");
+        push_kv_u32(&mut q4, "general.file_type", 15); // Q4_K_M
+        push_kv_u32(&mut q4, "qwen4exp.block_count", 40);
+        push_kv_u32(&mut q4, "qwen4exp.context_length", 262_144);
+        push_kv_u32(&mut q4, "qwen4exp.nextn_predict_layers", 2);
+        push_tensor(&mut q4, "blk.0.ssm_a.weight", &[256, 64], 1);
+        push_tensor(&mut q4, "blk.1.attn_k.weight", &[256, 64], 1);
+        let q4_len = q4.len() as u64;
+        let q4_hdr = read_gguf_header(&mut Cursor::new(q4), q4_len).expect("qwen4exp v2 header");
+        assert_eq!(q4_hdr.gguf_version, 2);
+        assert_eq!(q4_hdr.architecture, "qwen4exp");
+        assert_eq!(q4_hdr.quantization, "Q4_K_M");
+        assert_eq!(q4_hdr.context_length, 262_144);
+        assert_eq!(q4_hdr.kv_layer_count, 1);
+        assert!(q4_hdr.has_mtp_tensors);
+
+        // 3. muse-glimmer GGUF v3 header with underscore KV prefix + MXFP4 file_type
+        let mut mg = Vec::new();
+        mg.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        mg.extend_from_slice(&3u32.to_le_bytes());
+        mg.extend_from_slice(&1u64.to_le_bytes());
+        mg.extend_from_slice(&5u64.to_le_bytes());
+        push_kv_str(&mut mg, "general.architecture", "muse-glimmer");
+        push_kv_u32(&mut mg, "general.file_type", 38); // MXFP4
+        push_kv_u32(&mut mg, "muse_glimmer.block_count", 48);
+        push_kv_u32(&mut mg, "muse_glimmer.context_length", 65_536);
+        push_kv_u32(&mut mg, "muse_glimmer.embedding_length", 5120);
+        push_tensor(&mut mg, "blk.0.attn_k.weight", &[256, 128], 39);
+        let mg_len = mg.len() as u64;
+        let mg_hdr = read_gguf_header(&mut Cursor::new(mg), mg_len).expect("muse-glimmer v3 header");
+        assert_eq!(mg_hdr.architecture, "muse-glimmer");
+        assert_eq!(mg_hdr.quantization, "MXFP4");
+        assert_eq!(mg_hdr.block_count, 48);
+        assert_eq!(mg_hdr.context_length, 65_536);
+        assert_eq!(mg_hdr.embedding_length, 5120);
+
+        // 4. Filename quant inference + IQ1 parameter estimation
+        assert_eq!(
+            infer_quant_from_filename("DeepSeek-V4.1-Flash-1214-UD-IQ1_S"),
+            Some("IQ1_S")
+        );
+        assert_eq!(
+            infer_quant_from_filename("muse-glimmer-Q4_K_M"),
+            Some("Q4_K_M")
+        );
+        assert!(estimate_param_billions(20_000_000_000, "IQ1_S") > 80.0);
+
+        // 5. Corrupt/truncated GGUF returns None safely without panicking
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        corrupt.extend_from_slice(&3u32.to_le_bytes());
+        corrupt.extend_from_slice(&0u64.to_le_bytes());
+        corrupt.extend_from_slice(&1u64.to_le_bytes());
+        push_gguf_str(&mut corrupt, "evil.key");
+        corrupt.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        corrupt.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // bogus oversized string length
+        let clen = corrupt.len() as u64;
+        assert!(read_gguf_header(&mut Cursor::new(corrupt), clen).is_none());
     }
 }

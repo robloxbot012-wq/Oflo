@@ -771,8 +771,10 @@ impl AppState {
         let mut size_bytes = info.size_bytes;
 
         if let Some(oflo) = self.load_live_oflo_config() {
-            if !oflo.active_model.tag.trim().is_empty() {
-                tag = oflo.active_model.tag.trim().to_string();
+            let live_tag = oflo.active_model.tag.trim();
+            if !live_tag.is_empty() {
+                let tag_changed = !live_tag.eq_ignore_ascii_case(&tag);
+                tag = live_tag.to_string();
                 if !oflo.active_model.family.trim().is_empty() {
                     family = oflo.active_model.family.trim().to_string();
                 }
@@ -782,15 +784,23 @@ impl AppState {
                 if !oflo.active_model.quant.trim().is_empty() {
                     quant = oflo.active_model.quant.trim().to_string();
                 }
-                if digest.is_empty() && !oflo.active_model.digest.trim().is_empty() {
-                    digest = oflo
-                        .active_model
-                        .digest
-                        .trim()
-                        .trim_start_matches("sha256:")
-                        .to_string();
+                let live_digest = oflo
+                    .active_model
+                    .digest
+                    .trim()
+                    .trim_start_matches("sha256:");
+                if !live_digest.is_empty()
+                    && (digest.is_empty()
+                        || tag_changed
+                        || live_tag.to_ascii_lowercase().starts_with("gguf/"))
+                {
+                    digest = live_digest.to_string();
                 }
-                if size_bytes == 0 && oflo.active_model.size_bytes > 0 {
+                if oflo.active_model.size_bytes > 0
+                    && (size_bytes == 0
+                        || tag_changed
+                        || live_tag.to_ascii_lowercase().starts_with("gguf/"))
+                {
                     size_bytes = oflo.active_model.size_bytes as u64;
                 }
             }
@@ -804,6 +814,28 @@ impl AppState {
             digest,
             size_bytes,
         }
+    }
+
+    fn effective_request_model(&self, body: &Value) -> String {
+        if let Some(req) = body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return req.to_string();
+        }
+        let meta = self.effective_model_meta();
+        if !meta.tag.trim().is_empty() {
+            meta.tag
+        } else {
+            self.cfg.model_tag.clone()
+        }
+    }
+
+    fn effective_cache_digest(&self) -> String {
+        let meta = self.effective_model_meta();
+        format!("{}:{}", meta.tag.to_ascii_lowercase(), meta.digest)
     }
 }
 
@@ -1209,11 +1241,7 @@ fn build_llama_payload_from_ollama_opt(
 ) -> Value {
     let opts = o_body.get("options").and_then(|v| v.as_object());
     let stream = o_body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let model = o_body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&state.cfg.model_tag);
+    let model = state.effective_request_model(o_body);
     let messages = o_body
         .get("messages")
         .and_then(|v| v.as_array())
@@ -1668,14 +1696,20 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
     }
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
-            let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
+            let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok")
+                || h.get("ok").and_then(|v| v.as_bool()) == Some(true);
             let info = read_active_model_info(&state);
             let meta = state.effective_model_meta();
+            let pool_stats = state.multi_node_pool.stats();
+            let pool_clustered = !matches!(
+                pool_stats.pool_mode,
+                crate::multi_node_pool::PoolMode::Solo
+            );
             json_response(
                 if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
                 json!({
                     "ok": ok,
-                    "engine": "llama-server",
+                    "engine": if pool_clustered { "oflo-cluster-pool" } else { "llama-server" },
                     "router": "rust",
                     "role": role,
                     "routingMode": routing_mode.as_str(),
@@ -1694,7 +1728,8 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "cacheMisses": cache_misses,
                     "cacheEntries": cache_entries,
                     "cacheBytes": cache_bytes,
-                    "clusterActive": false,
+                    "clusterActive": pool_clustered,
+                    "poolMode": pool_stats.pool_mode,
                     "cluster": cluster_json,
                     "watchdog": state.engine_watchdog.snapshot()
                 }),
@@ -2337,18 +2372,13 @@ async fn handle_ollama_common_inner(
         }
     };
 
-    let req_model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&state.cfg.model_tag)
-        .to_string();
+    let req_model = state.effective_request_model(&body);
 
     // Empty prewarm request on /api/generate
     if is_generate {
         let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         if prompt.is_empty() {
-            if state.embedded_engine.is_some() {
+            if state.embedded_engine.is_some() || state.cluster_bridge.is_active() {
                 return json_response(
                     StatusCode::OK,
                     json!({
@@ -2393,7 +2423,7 @@ async fn handle_ollama_common_inner(
     }
 
     let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let active_digest = read_active_model_info(&state).digest;
+    let active_digest = state.effective_cache_digest();
     let endpoint_tag = if is_generate { "ollama_generate" } else { "ollama_chat" };
     let cache_key = build_cache_key(endpoint_tag, &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {
@@ -2898,7 +2928,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
     let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let active_digest = read_active_model_info(&state).digest;
+    let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {
         if let Some(hit) = state.response_cache.get(ck) {
@@ -2923,12 +2953,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
         }
         let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
-        let req_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&state.cfg.model_tag)
-            .to_string();
+        let req_model = state.effective_request_model(&body);
         let cache_arc = Arc::clone(&state.response_cache);
         let cache_cb = cache_key.map(|ck| {
             move |ct: String, bytes: Bytes| {
@@ -2955,12 +2980,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
 
     if let Some(ref embedded) = state.embedded_engine {
         let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        let req_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&state.cfg.model_tag)
-            .to_string();
+        let req_model = state.effective_request_model(&body);
         return embedded
             .dispatch_openai(&body, true, want_stream, &req_model, max_tokens as usize)
             .await;
@@ -2968,6 +2988,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
 
     let has_sticky_prefix = prefix_hash.is_some();
     let slot_ctx_cap = state.slot_ctx_cap;
+    let resolved_model = state.effective_request_model(&body);
     let dispatch_res = state
         .multi_node_pool
         .dispatch_upstream(
@@ -2979,6 +3000,14 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
             |slot_id| {
                 let mut payload = body.clone();
                 if let Some(obj) = payload.as_object_mut() {
+                    if obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"))
+                    {
+                        obj.insert("model".to_string(), json!(resolved_model));
+                    }
                     obj.insert("cache_prompt".to_string(), json!(true));
                     if has_sticky_prefix && !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
                         obj.insert("id_slot".to_string(), json!(slot_id));
@@ -3032,7 +3061,7 @@ async fn handle_openai_completions_inner(
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let active_digest = read_active_model_info(&state).digest;
+    let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {
         if let Some(hit) = state.response_cache.get(ck) {
@@ -3053,12 +3082,7 @@ async fn handle_openai_completions_inner(
         }
         let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
-        let req_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&state.cfg.model_tag)
-            .to_string();
+        let req_model = state.effective_request_model(&body);
         let cache_arc = Arc::clone(&state.response_cache);
         let cache_cb = cache_key.map(|ck| {
             move |ct: String, bytes: Bytes| {
@@ -3085,18 +3109,14 @@ async fn handle_openai_completions_inner(
 
     if let Some(ref embedded) = state.embedded_engine {
         let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        let req_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&state.cfg.model_tag)
-            .to_string();
+        let req_model = state.effective_request_model(&body);
         return embedded
             .dispatch_openai(&body, false, want_stream, &req_model, max_tokens as usize)
             .await;
     }
 
     let has_sticky_prefix = prefix_hash.is_some();
+    let resolved_model = state.effective_request_model(&body);
     let dispatch_res = state
         .multi_node_pool
         .dispatch_upstream(
@@ -3108,6 +3128,14 @@ async fn handle_openai_completions_inner(
             |slot_id| {
                 let mut payload = body.clone();
                 if let Some(obj) = payload.as_object_mut() {
+                    if obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"))
+                    {
+                        obj.insert("model".to_string(), json!(resolved_model));
+                    }
                     obj.insert("cache_prompt".to_string(), json!(true));
                     if has_sticky_prefix && !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
                         obj.insert("id_slot".to_string(), json!(slot_id));
@@ -3255,9 +3283,23 @@ fn load_config() -> (EngineConfig, PathBuf) {
     (cfg, config_dir)
 }
 
+pub(crate) fn resolve_router_bind_host(
+    oflo_cfg: &oflo_core::OfloConfig,
+    env_host: Option<&str>,
+    engine_cfg_host: &str,
+) -> String {
+    let raw = env_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(engine_cfg_host);
+    oflo_core::engine::effective_router_bind_host(oflo_cfg, Some(raw))
+}
+
 #[tokio::main]
 async fn main() {
     let (cfg, config_dir) = load_config();
+    let oflo_store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
+    let live_oflo_cfg = oflo_store.load();
     let engine_host = env::var("LOCAL_AIDE_ENGINE_HOST")
         .ok()
         .filter(|s| !s.is_empty())
@@ -3266,10 +3308,12 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(cfg.engine_port);
-    let router_host = env::var("LOCAL_AIDE_ROUTER_HOST")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.router_host.clone());
+    let env_router_host = env::var("LOCAL_AIDE_ROUTER_HOST").ok();
+    let router_host = resolve_router_bind_host(
+        &live_oflo_cfg,
+        env_router_host.as_deref(),
+        &cfg.router_host,
+    );
     let router_port: u16 = env::var("LOCAL_AIDE_ROUTER_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -3283,7 +3327,6 @@ async fn main() {
         .kv_unified_per_slot
         .unwrap_or_else(|| (cfg.ctx_total / max_slots as u64).max(1024));
 
-    let oflo_store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     let client = build_upstream_client();
     let cluster_bridge = match cfg.cluster.as_ref() {
         Some(c_cfg) => ClusterRouterBridge::from_runtime_config(c_cfg)

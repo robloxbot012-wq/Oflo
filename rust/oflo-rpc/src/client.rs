@@ -4,11 +4,12 @@
 
 use crate::protocol::{
     configure_ofrp_pre_connect_socket, configure_ofrp_socket_with_profile,
-    decode_activations_for_header, decode_activations_for_header_into, AlignedFrameBuffer,
-    CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload, LanLinkProfile,
-    LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec,
-    OpKind, PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, SocketTuningReport,
-    WireDtype, OFRP_DEFAULT_FRAME_CAPACITY, OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
+    decode_activations_for_header, decode_activations_for_header_into, validate_rpc_peer_ip,
+    AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload,
+    LanLinkProfile, LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest,
+    NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload, ProtocolError, RpcErrorCode,
+    RpcStageFrameHeader, SocketTuningReport, WireDtype, OFRP_DEFAULT_FRAME_CAPACITY,
+    OFRP_HEADER_BYTES, OFRP_PROTOCOL_VER,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -298,6 +299,9 @@ impl OfloRpcClient {
         link_profile: LanLinkProfile,
         connect_timeout: Duration,
     ) -> Result<(TcpStream, SocketTuningReport), ProtocolError> {
+        validate_rpc_peer_ip(addr.ip()).map_err(|reason| {
+            ProtocolError::Io(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+        })?;
         let sock = if addr.is_ipv4() {
             TcpSocket::new_v4()?
         } else {

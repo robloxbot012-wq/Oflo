@@ -623,7 +623,9 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
                 .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
             let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
             let client = OfloControlClient::new(Some(Arc::clone(&store)));
-            let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+            let cfg_now = store.load();
+            let allow_ll = oflo_core::allows_wired_link_local(&cfg_now)
+                || cfg_now.cluster.transport_mode.allows_wired_link_local();
 
             match sub {
                 "status" => {
@@ -769,7 +771,9 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
         None,
     ));
     let client = OfloControlClient::new(Some(Arc::clone(&store)));
-    let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+    let cfg_now = store.load();
+    let allow_ll = oflo_core::allows_wired_link_local(&cfg_now)
+        || cfg_now.cluster.transport_mode.allows_wired_link_local();
 
     match sub {
         "status" => {
@@ -1046,7 +1050,9 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
 
     if is_worker {
         if let Some(join_ip) = flag_value(args, "--join") {
-            let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+            let cfg_now = store.load();
+            let allow_ll = oflo_core::allows_wired_link_local(&cfg_now)
+                || cfg_now.cluster.transport_mode.allows_wired_link_local();
             if let Err(err) = lan_policy::validate_cluster_peer_ip(&join_ip, allow_ll) {
                 eprintln!("Invalid --join Coordinator IP '{join_ip}': {err}");
                 return 2;

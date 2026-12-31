@@ -365,7 +365,8 @@ impl HarnessRegistryService {
             };
         };
         let host = parsed.host_str().unwrap_or("");
-        if let Err(err) = lan_policy::validate_manual_lan_ip(host) {
+        let allow_ll = crate::config::allows_wired_link_local(&self.config_store.load());
+        if let Err(err) = lan_policy::validate_cluster_peer_ip(host, allow_ll) {
             return OpenAiEndpointTestResult {
                 ok: false,
                 status_code: 403,

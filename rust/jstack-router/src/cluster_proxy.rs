@@ -642,6 +642,16 @@ fn validate_and_build_helpers(
         let link_class = if matches!(h.link_class, LinkClass::Unknown) {
             if ip.is_loopback() {
                 LinkClass::Loopback
+            } else if oflo_core::lan_policy::is_rfc3927_link_local(ip)
+                && ip != IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254))
+                && oflo_core::lan_policy::get_local_cluster_interfaces(
+                    oflo_core::ClusterTransportMode::EthernetDirect,
+                    None,
+                )
+                .iter()
+                .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet)
+            {
+                LinkClass::WiredEthernet
             } else {
                 LinkClass::Wifi
             }

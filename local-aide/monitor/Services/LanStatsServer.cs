@@ -61,6 +61,7 @@ public sealed partial class LanStatsServer : IDisposable
     internal string RouterStatusUrlOverride { get; set; } = "http://127.0.0.1:11434/router/status";
     internal string ClusterDaemonBaseUrlOverride { get; set; } = "http://127.0.0.1:11438";
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
+    internal Func<Task>? FirewallEnsureOverride { get; set; }
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
     internal Func<ClusterStatusSnapshot?>? ClusterStatusProviderOverride { get; set; }
     private readonly HttpClient _clusterProxyHttp = OfloHttpClients.CreateLanClient(Timeout.InfiniteTimeSpan, TimeSpan.FromSeconds(3));
@@ -376,6 +377,29 @@ public sealed partial class LanStatsServer : IDisposable
         {
             _ = Task.Run(() => HardwarePollLoopAsync(_cts.Token));
             _ = Task.Run(() => IdleResumeWatchdogLoopAsync(_cts.Token));
+        }
+        TriggerFirewallEnsureIfServerRole();
+    }
+
+    private void TriggerFirewallEnsureIfServerRole()
+    {
+        if (!_enableBackgroundServices && FirewallEnsureOverride == null)
+            return;
+        var cfg = OfloConfigStore?.Load();
+        if (cfg == null) return;
+        bool isLanServer = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
+        if (!isLanServer) return;
+
+        if (FirewallEnsureOverride != null)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await FirewallEnsureOverride().ConfigureAwait(false); } catch { }
+            });
+        }
+        else
+        {
+            _ = FirewallHelper.EnsureClusterFirewallOnceAsync(ct: _cts.Token);
         }
     }
 
@@ -971,8 +995,7 @@ public sealed partial class LanStatsServer : IDisposable
         string lanIp;
         if (!string.IsNullOrEmpty(rawReportIp))
         {
-            var clusterCfg = OfloConfigStore?.Load().Cluster ?? ClusterConfigDto.Default;
-            bool allowDirect = clusterCfg.TransportMode.AllowsWiredLinkLocal();
+            bool allowDirect = ResolveEffectiveAllowWiredLinkLocal(OfloConfigStore?.Load(), fallbackWhenNoStore: true);
             if (!LanAddressPolicy.TryValidateClusterLanIp(rawReportIp, allowDirect, out string normReportIp, out _))
                 return ("403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
 
@@ -1266,9 +1289,8 @@ public sealed partial class LanStatsServer : IDisposable
         snap.ConfiguredPendingNodes = pendingNodes;
         try
         {
-            bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(ofloCfg);
-            bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
-            var activeIps = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
+            var (allowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(ofloCfg);
+            var activeIps = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl, wifiOnly)
                 .Select(i => i.Address.ToString())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -3278,7 +3300,21 @@ public sealed partial class LanStatsServer : IDisposable
             }
         }
 
-        return _ollamaOnline;
+        if (_ollamaOnline)
+            return true;
+
+        // Truthful on-demand probe for Ollama fallback mode when background hardware poll hasn't marked online yet.
+        try
+        {
+            using var ollamaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ollamaCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            using var resp = await _livenessHttp.GetAsync("http://127.0.0.1:11434/api/tags", ollamaCts.Token);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal async Task<bool> RunInferenceWatchdogTickAsync(bool probeHealthy, CancellationToken ct = default)
@@ -3815,7 +3851,30 @@ public sealed partial class LanStatsServer : IDisposable
 
                 // Check llama-server (:11436) OR oflo-verifyd (:11441) directly for loaded model + loading state.
                 // Never claim online when jstack-router is alive but both local GPU backends are dead.
-                if (!string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Never trust HTTP 200 /router/status alone when router is in Ollama mode:
+                    // verify /router/health or /api/tags responds 2xx so dead Ollama is never false-green.
+                    bool ollamaHealthy = false;
+                    try
+                    {
+                        using var rhCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        rhCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                        using var rhResp = await _http.GetAsync(RouterHealthUrlOverride, rhCts.Token);
+                        if (rhResp.IsSuccessStatusCode)
+                        {
+                            ollamaHealthy = true;
+                        }
+                        else if (rhResp.StatusCode == HttpStatusCode.NotFound || rhResp.StatusCode == HttpStatusCode.MethodNotAllowed)
+                        {
+                            using var tagsResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", rhCts.Token);
+                            ollamaHealthy = tagsResp.IsSuccessStatusCode;
+                        }
+                    }
+                    catch { }
+                    onlineNow = ollamaHealthy;
+                }
+                else
                 {
                     bool engineAlive = false;
                     bool verifydActive = false;
@@ -4693,11 +4752,7 @@ public sealed partial class LanStatsServer : IDisposable
     internal OfloHostInfo BuildOfloHostInfo()
     {
         var cfg = OfloConfigStore?.Load();
-        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
-        bool wifiOnly = cfg != null
-            && ((cfg.Cluster?.TransportMode == ClusterTransportMode.WifiLan)
-                || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi);
-        bool allowLl = !wifiOnly && OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        var (allowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
         string[] lanIps = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl, wifiOnly)
             .Select(x => x.Address.ToString())
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -4730,15 +4785,62 @@ public sealed partial class LanStatsServer : IDisposable
             NodeMode: nodeMode);
     }
 
-    private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(IPAddress? remoteIp)
+    internal static bool ResolveEffectiveAllowWiredLinkLocal(OfloConfig? cfg, bool fallbackWhenNoStore = false)
+    {
+        if (cfg == null) return fallbackWhenNoStore;
+        return LanDiscoveryService.ResolveLinkPolicy(cfg).AllowWiredLinkLocal;
+    }
+
+    private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(
+        IPAddress? remoteIp,
+        bool fallbackWhenNoStore = false)
     {
         var cfg = OfloConfigStore?.Load();
-        bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        bool allowDirect = ResolveEffectiveAllowWiredLinkLocal(cfg, fallbackWhenNoStore);
         bool wired = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
             || (PhysicalWiredNicCheckOverride != null
                 ? PhysicalWiredNicCheckOverride(remoteIp)
                 : LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic());
         return (allowDirect, wired);
+    }
+
+    internal async Task<OfloHostStatusResponse> BuildOfloHostStatusAsync(CancellationToken ct)
+    {
+        var cfg = OfloConfigStore?.Load();
+        var info = BuildOfloHostInfo();
+        string engineMode = GetConfiguredEngineMode();
+        bool routerHealthy = await ProbeInferenceHealthAsync(engineMode, ct);
+        var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
+        bool allowLl = ResolveEffectiveAllowWiredLinkLocal(cfg);
+        var lockState = EvaluateTrainingLockState();
+        bool serverOnline = routerHealthy || _llamaLoading || lockState.ActiveLocked || IsClusterReconfiguringNow();
+
+        return new OfloHostStatusResponse(
+            Ok: true,
+            App: info.App,
+            HostName: info.HostName,
+            Role: info.Role,
+            NodeMode: info.NodeMode,
+            IsCoordinator: info.IsCoordinator ?? true,
+            BoundAddress: "0.0.0.0",
+            MonitorPort: info.MonitorPort,
+            RouterPort: info.RouterPort,
+            EngineMode: engineMode,
+            RouterHealthy: routerHealthy,
+            InferenceLoading: _llamaLoading,
+            ServerOnline: serverOnline,
+            ActiveModel: info.ActiveModel,
+            Slots: info.Slots,
+            PairingOpen: info.PairingOpen,
+            PairedClientsCount: PairingManager?.GetPairedClients().Count ?? 0,
+            LanIps: info.LanIps,
+            NetworkLinkMode: cfg?.NetworkLinkMode ?? ClusterNetworkLinkMode.Lan,
+            TransportMode: cluster.TransportMode,
+            AllowWiredLinkLocal: allowLl,
+            GpuName: info.GpuName,
+            VramTotalMb: info.VramTotalMb,
+            VramUsedMb: _latestGpu.Available ? _latestGpu.VramUsedMb : 0,
+            ConfigVersion: info.ConfigVersion);
     }
 
     private (string HttpStatus, string JsonBody, Dictionary<string, string>? ExtraHeaders) HandlePairClaimBody(
@@ -4800,6 +4902,12 @@ public sealed partial class LanStatsServer : IDisposable
         CancellationToken ct,
         string rawQuery = "")
     {
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/status")
+        {
+            var status = await BuildOfloHostStatusAsync(ct);
+            return ("200 OK", JsonSerializer.Serialize(status));
+        }
+
         if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/config")
         {
             if (OfloConfigStore == null)
@@ -5484,12 +5592,9 @@ public sealed partial class LanStatsServer : IDisposable
                 if (cleanPath.StartsWith("/oflo/cluster/", StringComparison.OrdinalIgnoreCase)
                     || cleanPath.StartsWith("/oflo/backend/", StringComparison.OrdinalIgnoreCase))
                 {
-                    var clusterCfg = OfloConfigStore?.Load().Cluster ?? ClusterConfigDto.Default;
-                    bool allowEthernetDirect = clusterCfg.TransportMode.AllowsWiredLinkLocal();
-                    bool onPhysicalWiredNic = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
-                        || (PhysicalWiredNicCheckOverride != null
-                            ? PhysicalWiredNicCheckOverride(remoteIp)
-                            : LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic());
+                    var (allowEthernetDirect, onPhysicalWiredNic) = ResolveClusterDirectEthernetContext(
+                        remoteIp,
+                        fallbackWhenNoStore: true);
 
                     var (clusterAllowed, clusterErrStatus, clusterErrJson) = AuthorizeClusterProxyRequest(
                         remoteIp,
@@ -5664,9 +5769,8 @@ public sealed partial class LanStatsServer : IDisposable
                         string[]? activeLanIps = null;
                         try
                         {
-                            bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(curCfg);
-                            bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(curCfg);
-                            var ips = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
+                            var (allowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(curCfg);
+                            var ips = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl, wifiOnly)
                                 .Select(i => i.Address.ToString())
                                 .Distinct(StringComparer.OrdinalIgnoreCase)
                                 .ToArray();

@@ -201,10 +201,20 @@ impl OfloConfigStore {
                 return PathBuf::from(trimmed);
             }
         }
-        dirs::home_dir()
+        let home_default = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".ollama")
-            .join("models")
+            .join("models");
+        if home_default.join("manifests").is_dir() || home_default.join("manifests-v2").is_dir() {
+            return home_default;
+        }
+        if let Some(discovered) = crate::ollama::default_ollama_model_roots(cfg)
+            .into_iter()
+            .find(|p| p.join("manifests").is_dir() || p.join("manifests-v2").is_dir())
+        {
+            return discovered;
+        }
+        home_default
     }
 
     pub fn resolve_training_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
@@ -533,8 +543,9 @@ impl OfloConfigStore {
                 );
             }
 
+            let allow_ll = allows_wired_link_local(cfg);
             let preserve_existing_hosts =
-                unpaired_client_guard && json_array_has_valid_rfc1918(obj.get("hosts"));
+                unpaired_client_guard && json_array_has_valid_lan_ip(obj.get("hosts"), allow_ll);
             if !preserve_existing_hosts {
                 let mut hosts = Vec::new();
                 if uses_remote_engine {
@@ -589,8 +600,9 @@ impl OfloConfigStore {
                             Value::String(cfg.active_model.tag.clone()),
                         );
                     }
+                    let allow_ll = allows_wired_link_local(cfg);
                     let preserve_existing =
-                        unpaired_client_guard && json_array_has_valid_rfc1918(la.get("lanHosts"));
+                        unpaired_client_guard && json_array_has_valid_lan_ip(la.get("lanHosts"), allow_ll);
                     if !preserve_existing {
                         let mut lan_hosts = Vec::new();
                         if uses_remote_engine {
@@ -1434,14 +1446,19 @@ fn canonicalize_json_in_place(v: &mut Value) {
     }
 }
 
-fn json_array_has_valid_rfc1918(val: Option<&Value>) -> bool {
+fn json_array_has_valid_lan_ip(val: Option<&Value>, allow_wired_link_local: bool) -> bool {
     let Some(Value::Array(arr)) = val else {
         return false;
     };
     arr.iter().any(|item| {
         item.as_str()
             .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-            .map(lan_policy::is_rfc1918_lan)
+            .map(|ip| {
+                let norm = lan_policy::normalize_ip(ip);
+                !lan_policy::is_tailscale_cgnat(norm)
+                    && (lan_policy::is_rfc1918_lan(norm)
+                        || (allow_wired_link_local && lan_policy::is_rfc3927_link_local(norm)))
+            })
             .unwrap_or(false)
     })
 }
@@ -1575,14 +1592,26 @@ fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Helper to create a validated `LanHostBinding`.
+/// Helper to create a validated `LanHostBinding` (strictly RFC1918 + loopback).
 pub fn build_lan_host_binding(
     ip: &str,
     host_name: &str,
     router_port: u16,
     monitor_port: u16,
 ) -> Result<LanHostBinding, String> {
-    let norm = lan_policy::validate_manual_lan_ip(ip)?;
+    build_lan_host_binding_with_policy(ip, host_name, router_port, monitor_port, false)
+}
+
+/// Helper to create a validated `LanHostBinding` with explicit direct-Ethernet (`169.254.0.0/16`)
+/// policy while always rejecting Tailscale `100.64.0.0/10` and public IPs.
+pub fn build_lan_host_binding_with_policy(
+    ip: &str,
+    host_name: &str,
+    router_port: u16,
+    monitor_port: u16,
+    allow_wired_link_local: bool,
+) -> Result<LanHostBinding, String> {
+    let norm = lan_policy::validate_cluster_peer_ip(ip, allow_wired_link_local)?;
     Ok(LanHostBinding {
         ip: norm.clone(),
         host_name: if host_name.trim().is_empty() {

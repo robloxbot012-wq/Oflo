@@ -48,8 +48,9 @@ pub use cluster::{
     RooflineEstimate, StorageDriveProfile, TensorOverrideRule, WorkerLease,
 };
 pub use config::{
-    allows_wired_link_local, compute_semantic_hash, merge_remote_host_config,
-    resolve_engine_target_mode, with_file_lock, write_atomic_file, OfloConfigStore,
+    allows_wired_link_local, build_lan_host_binding_with_policy, compute_semantic_hash,
+    merge_remote_host_config, resolve_engine_target_mode, with_file_lock, write_atomic_file,
+    OfloConfigStore,
 };
 pub use connectors::{
     contrast_ratio, dynamic_tier1_gap_px, parse_hex_rgb, relative_luminance,

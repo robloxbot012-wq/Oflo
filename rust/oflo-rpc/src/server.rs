@@ -8,11 +8,11 @@
 //! buffers so steady-state `ForwardStage` hops perform zero heap allocations.
 
 use crate::protocol::{
-    configure_ofrp_socket, flags, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload,
-    KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest,
-    NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload, ProtocolError, RpcErrorCode,
-    RpcStageFrameHeader, OFRP_HEADER_BYTES, OFRP_MAX_PAYLOAD_BYTES, OFRP_PROTOCOL_VER,
-    OFRP_SOCKET_BUF_BYTES,
+    configure_ofrp_socket, flags, is_trusted_rpc_peer_ip, validate_rpc_bind_ip,
+    CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload, LoadPlanRequest,
+    LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec, OpKind,
+    PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, OFRP_HEADER_BYTES,
+    OFRP_MAX_PAYLOAD_BYTES, OFRP_PROTOCOL_VER, OFRP_SOCKET_BUF_BYTES,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -1105,6 +1105,8 @@ pub async fn spawn_rpc_server(
     cfg: RpcServerConfig,
     executor: Arc<dyn StageExecutor>,
 ) -> io::Result<RpcServerHandle> {
+    validate_rpc_bind_ip(cfg.bind_addr.ip())
+        .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
     let listener = bind_tuned_listener(cfg.bind_addr)?;
     let local_addr = listener.local_addr()?;
     let epoch = Arc::new(AtomicU64::new(cfg.min_cluster_epoch));
@@ -1134,7 +1136,11 @@ pub async fn spawn_rpc_server(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _peer)) => {
+                        Ok((stream, peer)) => {
+                            if !is_trusted_rpc_peer_ip(peer.ip()) {
+                                drop(stream);
+                                continue;
+                            }
                             let _ = configure_ofrp_socket(&stream);
                             metrics_clone.connections_accepted.fetch_add(1, Ordering::Relaxed);
                             let exec = Arc::clone(&executor);

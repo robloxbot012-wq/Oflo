@@ -204,9 +204,36 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
+    internal static (bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly) ResolveLinkPolicy(OfloConfig? cfg)
+    {
+        if (cfg == null || cfg.Role == OfloRole.Standalone)
+            return (false, false, false);
+
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool wifiOnly = cluster.TransportMode == ClusterTransportMode.WifiLan
+            || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+        bool ethOnly = !wifiOnly && OfloConfigStore.IsEthernetOnlyMode(cfg);
+        bool allowLl = !wifiOnly
+            && cluster.TransportMode != ClusterTransportMode.EthernetSwitch
+            && OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        return (allowLl, ethOnly, wifiOnly);
+    }
+
     public void StartHostBeacon(
         Func<string, LanBeaconPacket> packetFactory,
         Func<(bool AllowWiredLinkLocal, bool EthernetOnly)>? linkPolicyProvider = null)
+    {
+        var basePolicy = linkPolicyProvider ?? (() => (false, false));
+        StartHostBeaconCore(packetFactory, () =>
+        {
+            var (ll, eth) = basePolicy();
+            return (ll, eth, false);
+        });
+    }
+
+    private void StartHostBeaconCore(
+        Func<string, LanBeaconPacket> packetFactory,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider)
     {
         if (packetFactory == null) throw new ArgumentNullException(nameof(packetFactory));
 
@@ -216,9 +243,8 @@ public sealed class LanDiscoveryService : IDisposable
             StopHostBeaconUnsafe();
             _hostCts = new CancellationTokenSource();
             var ct = _hostCts.Token;
-            var policy = linkPolicyProvider ?? (() => (false, false));
-            _ = Task.Run(() => HostBroadcastLoopAsync(packetFactory, policy, ct), ct);
-            _ = Task.Run(() => HostProbeResponderLoopAsync(packetFactory, policy, ct), ct);
+            _ = Task.Run(() => HostBroadcastLoopAsync(packetFactory, linkPolicyProvider, ct), ct);
+            _ = Task.Run(() => HostProbeResponderLoopAsync(packetFactory, linkPolicyProvider, ct), ct);
         }
     }
 
@@ -230,7 +256,7 @@ public sealed class LanDiscoveryService : IDisposable
     {
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
 
-        StartHostBeacon(
+        StartHostBeaconCore(
             lanIp =>
             {
                 var cfg = configStore.Load();
@@ -270,12 +296,11 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 try
                 {
-                    var cfg = configStore.Load();
-                    return (OfloConfigStore.AllowsWiredLinkLocal(cfg), OfloConfigStore.IsEthernetOnlyMode(cfg));
+                    return ResolveLinkPolicy(configStore.Load());
                 }
                 catch
                 {
-                    return (false, false);
+                    return (false, false, false);
                 }
             });
     }
@@ -351,14 +376,15 @@ public sealed class LanDiscoveryService : IDisposable
         var probeSockets = new List<UdpClient>();
         UdpClient? passiveListener = null;
 
-        bool includeLl = !wifiOnly && (allowWiredLinkLocal || ethernetOnly);
-        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly && !wifiOnly, includeLl, wifiOnly);
+        bool effectiveEthOnly = ethernetOnly && !wifiOnly;
+        bool includeLl = !wifiOnly && allowWiredLinkLocal;
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(effectiveEthOnly, includeLl, wifiOnly);
         var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
         int earlyFinishScheduled = 0;
 
         void RecordHost(DiscoveredLanHost host)
         {
-            if (ethernetOnly && !wifiOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+            if (effectiveEthOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
                 return;
             if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
                 return;
@@ -372,7 +398,7 @@ public sealed class LanDiscoveryService : IDisposable
         }
 
         // Gather ARP neighbors + wired direct .1/.2 + explicit hint IPs (e.g. LastKnownLanHost)
-        var neighborIps = LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, ethernetOnly).ToList();
+        var neighborIps = LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, effectiveEthOnly).ToList();
         var neighborSeen = new HashSet<string>(neighborIps.Select(i => i.ToString()), StringComparer.OrdinalIgnoreCase);
         if (hintIps != null)
         {
@@ -382,7 +408,9 @@ public sealed class LanDiscoveryService : IDisposable
                     continue;
                 if (!IPAddress.TryParse(normHint, out var hintIp) || LanAddressPolicy.IsLoopback(hintIp))
                     continue;
-                if (ethernetOnly && !LanAddressPolicy.IsPeerOnWiredInterfaces(hintIp, ifaces))
+                if (effectiveEthOnly && !LanAddressPolicy.IsPeerOnWiredInterfaces(hintIp, ifaces))
+                    continue;
+                if (wifiOnly && !LanAddressPolicy.IsPeerOnWifiInterfaces(hintIp, ifaces))
                     continue;
                 if (neighborSeen.Add(normHint))
                     neighborIps.Add(hintIp);
@@ -397,7 +425,7 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 tasks.Add(ReceiveBeaconsUntilCancelledAsync(
                     passiveListener,
-                    () => (includeLl, ethernetOnly),
+                    () => (includeLl, effectiveEthOnly, wifiOnly),
                     RecordHost,
                     scanCts.Token));
             }
@@ -428,7 +456,7 @@ public sealed class LanDiscoveryService : IDisposable
                     }
                     tasks.Add(ReceiveBeaconsUntilCancelledAsync(
                         probe,
-                        () => (includeLl, ethernetOnly),
+                        () => (includeLl, effectiveEthOnly, wifiOnly),
                         RecordHost,
                         scanCts.Token));
                 }
@@ -538,15 +566,16 @@ public sealed class LanDiscoveryService : IDisposable
 
     private async Task HostBroadcastLoopAsync(
         Func<string, LanBeaconPacket> packetFactory,
-        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                var (allowLl, ethOnly) = linkPolicyProvider();
-                var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl || ethOnly);
+                var (allowLl, ethOnly, wifiOnly) = linkPolicyProvider();
+                bool includeLl = !wifiOnly && allowLl;
+                var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly && !wifiOnly, includeLl, wifiOnly);
                 foreach (var iface in ifaces)
                 {
                     if (ct.IsCancellationRequested) break;
@@ -583,7 +612,7 @@ public sealed class LanDiscoveryService : IDisposable
 
     private async Task HostProbeResponderLoopAsync(
         Func<string, LanBeaconPacket> packetFactory,
-        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
         int bindBackoffMs = 250;
@@ -609,19 +638,26 @@ public sealed class LanDiscoveryService : IDisposable
                     backoffMs = 0;
                     consecutiveErrors = 0;
                     var remoteIp = result.RemoteEndPoint.Address;
-                    var (allowLl, ethOnly) = linkPolicyProvider();
-                    bool includeLl = allowLl || ethOnly;
+                    var (allowLl, ethOnly, wifiOnly) = linkPolicyProvider();
+                    bool effectiveEthOnly = ethOnly && !wifiOnly;
+                    bool includeLl = !wifiOnly && allowLl;
                     if (!IsValidProbeDatagram(result.Buffer, remoteIp, allowLoopbackForTest: false, allowWiredLinkLocal: includeLl))
                         continue;
 
-                    if (ethOnly)
+                    if (effectiveEthOnly)
                     {
-                        var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                        var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: includeLl);
                         if (!LanAddressPolicy.IsPeerOnWiredInterfaces(remoteIp, wired))
                             continue;
                     }
+                    else if (wifiOnly)
+                    {
+                        var wifi = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: false, wifiOnly: true);
+                        if (!LanAddressPolicy.IsPeerOnWifiInterfaces(remoteIp, wifi))
+                            continue;
+                    }
 
-                    string replyLanIp = SelectMatchingLocalLanIp(remoteIp, allowWiredLinkLocal: includeLl, ethernetOnly: ethOnly);
+                    string replyLanIp = SelectMatchingLocalLanIp(remoteIp, allowWiredLinkLocal: includeLl, ethernetOnly: effectiveEthOnly, wifiOnly: wifiOnly);
                     if (string.IsNullOrEmpty(replyLanIp))
                         continue;
 
@@ -680,7 +716,15 @@ public sealed class LanDiscoveryService : IDisposable
                 continue;
             }
             bindBackoffMs = 250;
-            await ReceiveBeaconsUntilCancelledAsync(listener, linkPolicyProvider, null, ct);
+            await ReceiveBeaconsUntilCancelledAsync(
+                listener,
+                () =>
+                {
+                    var (ll, eth) = linkPolicyProvider();
+                    return (ll, eth, false);
+                },
+                null,
+                ct);
             if (!ct.IsCancellationRequested)
             {
                 try { await Task.Delay(250, ct); }
@@ -691,7 +735,7 @@ public sealed class LanDiscoveryService : IDisposable
 
     private async Task ReceiveBeaconsUntilCancelledAsync(
         UdpClient socket,
-        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider,
         Action<DiscoveredLanHost>? onHost,
         CancellationToken ct)
     {
@@ -702,14 +746,16 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 var result = await socket.ReceiveAsync(ct);
                 backoffMs = 0;
-                var (allowLl, ethOnly) = linkPolicyProvider();
+                var (allowLl, ethOnly, wifiOnly) = linkPolicyProvider();
+                bool effectiveEthOnly = ethOnly && !wifiOnly;
+                bool includeLl = !wifiOnly && allowLl;
                 if (TryParseBeaconDatagram(
                         result.Buffer,
                         result.RemoteEndPoint.Address,
                         DateTimeOffset.UtcNow,
                         out var host,
                         allowLoopbackForTest: false,
-                        allowWiredLinkLocal: allowLl || ethOnly)
+                        allowWiredLinkLocal: includeLl)
                     && host != null)
                 {
                     if (onHost != null)
@@ -718,10 +764,16 @@ public sealed class LanDiscoveryService : IDisposable
                     }
                     else
                     {
-                        if (ethOnly && IPAddress.TryParse(host.LanIp, out var ip))
+                        if (effectiveEthOnly && IPAddress.TryParse(host.LanIp, out var ip))
                         {
-                            var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                            var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: includeLl);
                             if (!LanAddressPolicy.IsPeerOnWiredInterfaces(ip, wired))
+                                continue;
+                        }
+                        else if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip))
+                        {
+                            var wifi = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: false, wifiOnly: true);
+                            if (!LanAddressPolicy.IsPeerOnWifiInterfaces(wip, wifi))
                                 continue;
                         }
                         _discovered[host.LanIp] = host;
@@ -785,12 +837,16 @@ public sealed class LanDiscoveryService : IDisposable
     internal static string SelectMatchingLocalLanIp(
         IPAddress? remoteIp,
         bool allowWiredLinkLocal = false,
-        bool ethernetOnly = false)
+        bool ethernetOnly = false,
+        bool wifiOnly = false)
     {
-        bool includeLl = allowWiredLinkLocal || ethernetOnly || LanAddressPolicy.IsApipaLinkLocal(remoteIp);
-        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly, includeLl);
-        if (ifaces.Count == 0 && ethernetOnly)
-            ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: includeLl);
+        if (wifiOnly && LanAddressPolicy.IsApipaLinkLocal(remoteIp))
+            return "";
+        bool effectiveEthOnly = ethernetOnly && !wifiOnly;
+        bool includeLl = !wifiOnly && (allowWiredLinkLocal || LanAddressPolicy.IsApipaLinkLocal(remoteIp));
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(effectiveEthOnly, includeLl, wifiOnly);
+        if (ifaces.Count == 0 && effectiveEthOnly)
+            ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: includeLl, wifiOnly: false);
         if (ifaces.Count == 0) return "";
 
         if (remoteIp != null)

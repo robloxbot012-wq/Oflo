@@ -1917,3 +1917,67 @@ async fn faster_link_upgrade_rejects_401_and_promotes_only_on_200() {
     h1.abort();
     h2.abort();
 }
+
+#[test]
+fn resolve_guard_link_class_handles_dual_homed_direct_ethernet_and_blocks_wifi_ll_tailscale_public() {
+    use crate::lan_policy::{ClusterLanInterface, LocalLanInterface};
+
+    let wired_if = ClusterLanInterface {
+        iface: LocalLanInterface {
+            address: "169.254.42.20".parse().unwrap(),
+            broadcast: "169.254.255.255".parse().unwrap(),
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 2500,
+        },
+        adapter_name: "Ethernet 2".into(),
+        description: "Wired Ethernet".into(),
+        is_link_local: true,
+    };
+    let wifi_if = ClusterLanInterface {
+        iface: LocalLanInterface {
+            address: "192.168.1.20".parse().unwrap(),
+            broadcast: "192.168.1.255".parse().unwrap(),
+            link_class: LinkClass::Wifi,
+            link_speed_mbps: 600,
+        },
+        adapter_name: "Wi-Fi".into(),
+        description: "Wi-Fi".into(),
+        is_link_local: false,
+    };
+
+    // Dual-homed worker whose active heartbeat endpoint temporarily fell back to Wi-Fi,
+    // while coordinator_ip + endpoint pool also contains Direct-Ethernet 169.254.42.10,
+    // plus poisoned Tailscale & public endpoints that must be stripped.
+    let (cls, allow) = resolve_guard_link_class_and_allowlist(
+        "169.254.42.10".parse().unwrap(),
+        "http://192.168.1.10:11438",
+        &[
+            "http://192.168.1.10:11438".into(),
+            "http://169.254.42.10:11438".into(),
+            "http://100.64.0.1:11438".into(),
+            "http://8.8.8.8:11438".into(),
+        ],
+        &[wifi_if.clone(), wired_if],
+        ClusterTransportMode::Auto,
+    );
+    assert_eq!(cls, LinkClass::WiredEthernet);
+    assert!(allow.contains(&"169.254.42.10".parse::<IpAddr>().unwrap()));
+    assert!(allow.contains(&"192.168.1.10".parse::<IpAddr>().unwrap()));
+    assert!(!allow.contains(&"100.64.0.1".parse::<IpAddr>().unwrap()));
+    assert!(!allow.contains(&"8.8.8.8".parse::<IpAddr>().unwrap()));
+
+    // Wi-Fi-only worker MUST NOT promote to WiredEthernet and MUST drop 169.254.42.10.
+    let (wifi_cls, wifi_allow) = resolve_guard_link_class_and_allowlist(
+        "192.168.1.10".parse().unwrap(),
+        "http://192.168.1.10:11438",
+        &[
+            "http://192.168.1.10:11438".into(),
+            "http://169.254.42.10:11438".into(),
+            "http://100.64.0.1:11438".into(),
+        ],
+        &[wifi_if],
+        ClusterTransportMode::Auto,
+    );
+    assert_eq!(wifi_cls, LinkClass::Wifi);
+    assert_eq!(wifi_allow, vec!["192.168.1.10".parse::<IpAddr>().unwrap()]);
+}

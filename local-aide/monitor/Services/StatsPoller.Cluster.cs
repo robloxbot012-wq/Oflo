@@ -21,11 +21,7 @@ public sealed partial class StatsPoller
     {
         var list = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var transportMode = (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode;
-        bool wifiOnly = transportMode == ClusterTransportMode.WifiLan || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
-        bool ethernetOnly = transportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
-            || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        bool allowLinkLocal = !wifiOnly && OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        var (allowLinkLocal, ethernetOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
 
         void TryAdd(string? raw)
         {
@@ -151,12 +147,13 @@ public sealed partial class StatsPoller
         if (ips == null) return;
         bool addedAny = false;
         string signature = "";
+        bool allowLl = LanDiscoveryService.ResolveLinkPolicy(cfg).AllowWiredLinkLocal;
         lock (_discoveredServerIpsLock)
         {
             foreach (var raw in ips)
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
-                if (Domain.LanAddressPolicy.TryValidateClusterLanIp(raw.Trim(), allowEthernetDirectLinkLocal: true, out var norm, out _)
+                if (Domain.LanAddressPolicy.TryValidateClusterLanIp(raw.Trim(), allowEthernetDirectLinkLocal: allowLl, out var norm, out _)
                     && _discoveredServerLanIps.Add(norm))
                 {
                     addedAny = true;
@@ -697,9 +694,7 @@ public sealed partial class StatsPoller
             else
             {
                 using var disc = new LanDiscoveryService();
-                bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(cfg);
-                bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
-                bool wifiOnly = cfg.Cluster?.TransportMode == ClusterTransportMode.WifiLan;
+                var (allowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
                 var hints = ResolveServerCandidateIps(cfg);
                 found = await disc.ScanAsync(
                     timeout: TimeSpan.FromMilliseconds(1600),

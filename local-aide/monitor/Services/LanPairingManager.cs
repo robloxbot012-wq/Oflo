@@ -137,11 +137,16 @@ public sealed class LanPairingManager
             _pinExpiresAtUtc = expiresAt;
             _failedClaimCount = 0;
 
+            var cfg = _configStore.Load();
+            string hostName = !string.IsNullOrWhiteSpace(cfg.MachineName)
+                ? cfg.MachineName.Trim()
+                : Environment.MachineName;
+
             response = new PairStartResponse(
                 Pin: pin,
                 ExpiresAtUtc: expiresAt,
                 LanIps: GetLocalLanIps(),
-                HostName: Environment.MachineName,
+                HostName: hostName,
                 MonitorPort: monitorPort > 0 ? monitorPort : LanStatsServer.DefaultPort,
                 RouterPort: routerPort > 0 ? routerPort : 11434);
         }
@@ -585,10 +590,9 @@ public sealed class LanPairingManager
     private string[] GetLocalLanIps()
     {
         var cfg = _configStore.Load();
-        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
-        bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(cfg);
-        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl);
-        if (ifaces.Count == 0 && !ethOnly)
+        var (allowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl, wifiOnly);
+        if (ifaces.Count == 0 && !ethOnly && !wifiOnly)
         {
             return LanAddressPolicy.GetLocalRfc1918Interfaces()
                 .Select(x => x.Address.ToString())
@@ -610,9 +614,13 @@ public sealed class LanPairingManager
         }
 
         var cfg = _configStore.Load();
-        bool allowLl = LanAddressPolicy.IsApipaLinkLocal(clientIp) || OfloConfigStore.AllowsWiredLinkLocal(cfg);
-        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
-        string matched = LanDiscoveryService.SelectMatchingLocalLanIp(clientIp, allowWiredLinkLocal: allowLl, ethernetOnly: ethOnly);
+        var (cfgAllowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
+        bool allowLl = !wifiOnly && (LanAddressPolicy.IsApipaLinkLocal(clientIp) || cfgAllowLl);
+        string matched = LanDiscoveryService.SelectMatchingLocalLanIp(
+            clientIp,
+            allowWiredLinkLocal: allowLl,
+            ethernetOnly: ethOnly,
+            wifiOnly: wifiOnly);
         return string.IsNullOrWhiteSpace(matched) ? "127.0.0.1" : matched;
     }
 }

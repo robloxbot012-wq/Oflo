@@ -1612,6 +1612,33 @@ mod tests {
         let standalone_hosts: Vec<&str> = standalone_eps.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(standalone_hosts[0], "127.0.0.1");
         assert!(standalone_hosts.contains(&"192.168.50.99"));
+
+        // 3. Host and Client roles over Direct-Ethernet (169.254.0.0/16) resolve 169.254.42.10
+        //    cleanly while Tailscale (100.64/10) and public IPs remain strictly blocked.
+        let mut client_eth = OfloConfig {
+            role: OfloRole::Client,
+            network_link_mode: oflo_core::ClusterNetworkLinkMode::Ethernet,
+            lan_host: Some(
+                oflo_core::build_lan_host_binding_with_policy(
+                    "169.254.42.10",
+                    "DIRECT-HOST",
+                    11434,
+                    11435,
+                    true,
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        client_eth.cluster.set_transport_mode(oflo_core::ClusterTransportMode::EthernetDirect);
+        store.save(client_eth, false).unwrap();
+        let eth_eps = resolve_lan_endpoints(&store);
+        let eth_hosts: Vec<&str> = eth_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(eth_hosts[0], "169.254.42.10");
+        assert!(!eth_hosts.iter().any(|h| h.starts_with("100.")));
+        assert!(crate::llm_client::validate_lan_host_with_link_local("169.254.42.10", true).is_ok());
+        assert!(crate::llm_client::validate_lan_host_with_link_local("100.64.0.1", true).is_err());
+        assert!(crate::llm_client::validate_lan_host_with_link_local("8.8.8.8", true).is_err());
     }
 
     #[test]

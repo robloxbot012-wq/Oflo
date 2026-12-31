@@ -164,7 +164,23 @@ impl OfloControlClient {
         let allow_ll = self
             .config_store
             .as_ref()
-            .map(|s| allows_wired_link_local(&s.load()))
+            .map(|s| {
+                let cfg = s.load();
+                allows_wired_link_local(&cfg)
+                    || (cfg.role == OfloRole::Standalone
+                        && cfg.network_link_mode
+                            != crate::cluster::models::ClusterNetworkLinkMode::Wifi
+                        && lan_policy::get_local_cluster_interfaces(
+                            crate::cluster::models::ClusterTransportMode::EthernetDirect,
+                            None,
+                        )
+                        .iter()
+                        .any(|c| {
+                            c.is_link_local
+                                && c.iface.link_class
+                                    == crate::cluster::models::LinkClass::WiredEthernet
+                        }))
+            })
             .unwrap_or(false);
         let norm_ip = match if allow_ll {
             lan_policy::validate_cluster_peer_ip(host_ip, true)
@@ -185,16 +201,18 @@ impl OfloControlClient {
             pin: pin.trim().to_string(),
             client_name: cname,
         };
+        let port = if monitor_port > 0 { monitor_port } else { 11435 };
 
         let res: OfloApiResult<PairClaimResponse> = self
-            .send_json(
+            .send_cluster_json(
                 reqwest::Method::POST,
                 "/pair/claim",
                 Some(&req_payload),
                 false,
-                Some(&norm_ip),
-                Some(monitor_port),
+                &norm_ip,
+                port,
                 None,
+                allow_ll,
                 Duration::from_secs(8),
             )
             .await;
@@ -208,6 +226,18 @@ impl OfloControlClient {
                 let local = store.load();
                 let mut merged = merge_remote_host_config(&local, &claimed.config);
                 merged.role = OfloRole::Client;
+                if norm_ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(lan_policy::is_rfc3927_link_local)
+                {
+                    merged.network_link_mode =
+                        crate::cluster::models::ClusterNetworkLinkMode::Ethernet;
+                    if !merged.cluster.transport_mode.allows_wired_link_local() {
+                        merged.cluster.set_transport_mode(
+                            crate::cluster::models::ClusterTransportMode::EthernetDirect,
+                        );
+                    }
+                }
                 let binding = LanHostBinding {
                     ip: norm_ip.clone(),
                     host_name: if claimed.host_name.trim().is_empty() {
@@ -223,7 +253,7 @@ impl OfloControlClient {
                     monitor_port: if claimed.monitor_port > 0 {
                         claimed.monitor_port
                     } else {
-                        monitor_port
+                        port
                     },
                     paired_at_utc: claimed.paired_at_utc,
                 };
@@ -296,6 +326,18 @@ impl OfloControlClient {
                 merged.role = OfloRole::Cluster;
                 merged.cluster.enabled = true;
                 merged.cluster.set_node_mode(ClusterMachineRole::Host);
+                if norm_ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(lan_policy::is_rfc3927_link_local)
+                {
+                    merged.network_link_mode =
+                        crate::cluster::models::ClusterNetworkLinkMode::Ethernet;
+                    if !merged.cluster.transport_mode.allows_wired_link_local() {
+                        merged.cluster.set_transport_mode(
+                            crate::cluster::models::ClusterTransportMode::EthernetDirect,
+                        );
+                    }
+                }
                 let binding = LanHostBinding {
                     ip: norm_ip.clone(),
                     host_name: if claimed.host_name.trim().is_empty() {
@@ -1082,11 +1124,21 @@ mod tests {
         assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
         assert!(client.resolve_target(Some("192.168.1.10"), None, None).is_ok());
 
-        // 3. Regular Client role in Wifi mode strictly rejects 169.254.x.x
+        // 3. Regular Client role in Wifi mode strictly rejects 169.254.x.x, while
+        //    Host and Client roles in Ethernet mode allow Direct-Ethernet 169.254.x.x
+        //    and still strictly reject Tailscale & public IPs.
         let mut cl = OfloConfig::default();
         cl.role = OfloRole::Client;
         cl.network_link_mode = crate::cluster::models::ClusterNetworkLinkMode::Wifi;
         store.save(cl, false).unwrap();
         assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
+
+        let mut host_eth = OfloConfig::default();
+        host_eth.role = OfloRole::Host;
+        host_eth.network_link_mode = crate::cluster::models::ClusterNetworkLinkMode::Ethernet;
+        store.save(host_eth, false).unwrap();
+        assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_ok());
+        assert!(client.resolve_target(Some("100.64.0.1"), None, None).is_err());
+        assert!(client.resolve_target(Some("8.8.8.8"), None, None).is_err());
     }
 }

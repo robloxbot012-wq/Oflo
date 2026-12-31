@@ -24,7 +24,11 @@ public static class NodeSelfTestRunner
             && NodeApplianceFormatting.IsTrustedClusterLanIp("169.254.10.2", NodeLinkClass.WiredEthernet)
             && !NodeApplianceFormatting.IsTrustedClusterLanIp("169.254.10.2", NodeLinkClass.Wifi)
             && !NodeApplianceFormatting.IsTrustedClusterLanIp("100.64.0.1", NodeLinkClass.WiredEthernet)
-            && !NodeApplianceFormatting.IsTrustedClusterLanIp("8.8.8.8", NodeLinkClass.WiredEthernet);
+            && !NodeApplianceFormatting.IsTrustedClusterLanIp("8.8.8.8", NodeLinkClass.WiredEthernet)
+            && NodeApplianceFormatting.IsTrustedSupervisorEndpoint("http://169.254.42.10:11438")
+            && !NodeApplianceFormatting.IsTrustedSupervisorEndpoint("http://100.64.0.1:11438")
+            && !NodeApplianceFormatting.IsTrustedSupervisorEndpoint("http://8.8.8.8:11438")
+            && VerifyRustBoolOfrpAndSmTrackParity();
 
         bool uiOk = !includeWindowSmoke;
         if (includeWindowSmoke)
@@ -36,11 +40,12 @@ public static class NodeSelfTestRunner
             win.ForceCloseForSelfTest();
         }
 
+        string resolvedVersion = NodeAutoUpdateService.ResolveCurrentVersion();
         return new NodeSelfTestReport
         {
             Ok = dtoOk && uiOk,
             App = "OfloNode",
-            Version = "8.1.1",
+            Version = string.IsNullOrWhiteSpace(resolvedVersion) ? "8.1.1" : resolvedVersion,
             ServerModeDefault = defaultStatus.ServerMode.Level,
             ClusterApplianceDefault = defaultStatus.ServerMode.ClusterAppliance,
             TransportDefault = defaultStatus.Network.TransportMode.ToString(),
@@ -50,6 +55,20 @@ public static class NodeSelfTestRunner
             DtoParityVerified = dtoOk,
             CheckedAtUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         };
+    }
+
+    private static bool VerifyRustBoolOfrpAndSmTrackParity()
+    {
+        const string sample = @"{
+            ""daemonOnline"": true,
+            ""ofrpV2"": true,
+            ""gpuCapabilities"": { ""smMajor"": 12, ""smMinor"": 0, ""smTrack"": ""sm120"", ""deviceName"": ""RTX 5080"", ""totalVramMb"": 16303, ""freeVramMb"": 15000 }
+        }";
+        var parsed = JsonSerializer.Deserialize<NodeApplianceStatus>(sample, NodeJson.Options);
+        if (parsed == null) return false;
+        return parsed.OfrpV2?.Supported == true
+            && parsed.GpuCapabilities?.SmTrack == "sm120"
+            && NodeApplianceFormatting.ResolveGpuTrack(parsed).Track == "sm120";
     }
 }
 
@@ -207,13 +226,13 @@ public partial class App : Application
 
     private void UpdateTrayForStatus(NodeApplianceStatus status)
     {
-        if (_trayIcon == null) return;
-        bool active = status.DaemonOnline &&
-            status.OperatingState is NodeOperatingState.Ready or NodeOperatingState.ActiveBackbone or NodeOperatingState.ElasticHelper;
+        if (_isExiting || _trayIcon == null || status == null) return;
+        var roleInfo = NodeApplianceFormatting.ResolveClusterRole(status);
+        bool active = status.DaemonOnline && roleInfo.IsHealthyActive && !roleInfo.IsErrorOrOffline;
         _trayIcon.Icon = active ? _iconReady : _iconStandby;
 
         string banner = NodeApplianceFormatting.FormatHeaderBanner(status);
-        string tooltip = $"OfloNode — {banner}";
+        string tooltip = $"OfloNode ({roleInfo.BadgeText}) — {banner}";
         if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
         _trayIcon.Text = tooltip;
     }
@@ -309,10 +328,7 @@ public partial class App : Application
             {
                 if (_isExiting) return false;
                 var latest = _mainWindow?.LatestStatus;
-                if (latest == null || !latest.DaemonOnline) return false;
-                bool rpcExpected = (latest.ActiveLease != null && latest.ActiveLease.RpcPort > 0)
-                    || string.Equals(latest.WorkerPhase, "rpc_serving", StringComparison.OrdinalIgnoreCase);
-                return rpcExpected;
+                return NodeApplianceFormatting.IsRpcDaemonExpected(latest);
             },
             probeHealthyAsync: _ => Task.FromResult(NodeSupervisorClient.IsProcessRunning("oflo-rpc")),
             healAsync: async ct =>

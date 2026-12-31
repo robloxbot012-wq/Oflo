@@ -58,11 +58,13 @@ impl Default for RpcCliArgs {
 }
 
 fn parse_host_addr(val: &str) -> Result<IpAddr, String> {
-    if val.eq_ignore_ascii_case("localhost") {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-    val.parse::<IpAddr>()
-        .map_err(|e| format!("invalid --host '{val}': {e}"))
+    let ip = if val.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        val.parse::<IpAddr>()
+            .map_err(|e| format!("invalid --host '{val}': {e}"))?
+    };
+    oflo_rpc::validate_rpc_bind_ip(ip)
 }
 
 fn split_flag_eq(arg: &str) -> (&str, Option<&str>) {

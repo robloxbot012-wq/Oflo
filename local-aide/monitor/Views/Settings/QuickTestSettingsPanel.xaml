@@ -22,6 +22,14 @@
                                    TextWrapping="Wrap"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="SelfHealBtn"
+                                Content="Self-Heal"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Margin="0,0,8,0"
+                                Visibility="Collapsed"
+                                ToolTip="Trigger /oflo/engine/ensure self-heal on target router and re-probe models"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="SelfHealBtn_Click"/>
                         <Button x:Name="ProbeBtn"
                                 Content="Refresh"
                                 Style="{DynamicResource AppleSecondaryButton}"
@@ -36,23 +44,66 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Active Model & Metrics Strip -->
+                <!-- Actionable Structured Diagnostic Banner (OFLO_ERR_*) -->
+                <Border x:Name="DiagnosticBanner"
+                        Background="{DynamicResource TintDangerBg}"
+                        BorderBrush="{DynamicResource SignalDanger}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12,8"
+                        Margin="0,0,0,10"
+                        Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="DiagnosticBannerText"
+                                 Grid.Column="0"
+                                 Style="{DynamicResource SelectableReadOnlyText}"
+                                 FontSize="11.5"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource SignalDanger}"
+                                 TextWrapping="Wrap"
+                                 VerticalAlignment="Center"/>
+                        <Button x:Name="DiagnosticSelfHealBtn"
+                                Grid.Column="1"
+                                Content="Self-Heal"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="10,4"
+                                MinHeight="26"
+                                Margin="10,0,0,0"
+                                VerticalAlignment="Center"
+                                Click="SelfHealBtn_Click"/>
+                    </Grid>
+                </Border>
+
+                <!-- Clustered Model Picker, Custom Tag Override & Live Metrics Strip -->
                 <Grid Margin="0,0,0,10">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="1.25*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="1.0*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="ModelPickerCombo"
+                              Grid.Column="0"
+                              Style="{StaticResource TerminalComboBoxStyle}"
+                              FontFamily="{StaticResource MonoFontFamily}"
+                              FontSize="11.5"
+                              SelectionChanged="ModelPickerCombo_SelectionChanged"
+                              ToolTip="Reconciled models from ActiveModel, /v1/models, /api/tags, and synced host/cluster catalog (including standalone gguf/... models)"/>
                     <TextBox x:Name="ModelTagBox"
-                             Grid.Column="0"
+                             Grid.Column="2"
                              Style="{StaticResource TerminalInputStyle}"
                              FontFamily="{StaticResource MonoFontFamily}"
                              FontSize="12"
                              Foreground="{DynamicResource TextPrimary}"
                              CaretBrush="{DynamicResource TextPrimary}"
                              Padding="8,6"
-                             ToolTip="Model tag sent to /v1/chat/completions (auto-populated from Server PC or Local PC)"/>
+                             ToolTip="Model tag sent to /v1/chat/completions (or /api/chat fallback); auto-filled from picker or editable for custom tags"/>
                     <Border x:Name="MetricsBadge"
-                            Grid.Column="1"
+                            Grid.Column="3"
                             Background="{DynamicResource SurfaceControl}"
                             CornerRadius="8"
                             Padding="10,5"

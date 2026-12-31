@@ -247,7 +247,13 @@ async fn main() {
             "executionTrack": gpu_caps.track.as_str(),
             "nativeTrack": gpu_caps.native_track.as_str(),
             "gpuCapabilities": gpu_caps,
-            "architectures": ["qwen4exp", "qwen3", "qwen3moe", "qwen35", "muse-glimmer", "llama", "llama4", "deepseek", "glm4", "glm4moe", "mixtral"],
+            "architectures": [
+                "qwen4exp", "qwen3", "qwen3moe", "qwen35", "qwen2", "muse-glimmer",
+                "llama", "llama4", "deepseek", "deepseek2", "deepseek3", "deepseek4", "deepseek41",
+                "glm4", "glm4moe", "gemma", "mistral", "mixtral", "phi", "command-r",
+                "granite", "internlm", "yi", "olmo", "falcon", "starcoder", "baichuan",
+                "nemotron", "gpt-oss", "minimax", "kimi", "generic-gguf"
+            ],
             "features": [
                 "oflo_tile128_v2",
                 "nvfp4_quant_abi_40",

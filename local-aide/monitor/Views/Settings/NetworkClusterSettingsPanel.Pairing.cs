@@ -28,21 +28,33 @@ public partial class NetworkClusterSettingsPanel
         string linkKey = NetworkClusterViewState.ResolveBasicLinkModeKey(cfg);
         bool isEth = linkKey == "ethernet";
         bool isWifi = linkKey == "wifi";
+        bool isEthSwitch = cluster.TransportMode == ClusterTransportMode.EthernetSwitch;
 
         if (ClusterPairHeaderText != null)
             ClusterPairHeaderText.Text = "Connect & Pair";
         if (ClusterPairSubtitleText != null)
-            ClusterPairSubtitleText.Text = "Pair Main Server and Client or Host PCs over Ethernet or Wi-Fi — both work together automatically.";
+            ClusterPairSubtitleText.Text = isEth
+                ? (isEthSwitch
+                    ? "Pair over physical wired Ethernet switch NICs (RFC1918 only; link-local 169.254.x.x disabled)."
+                    : "Pair directly over physical wired Ethernet cable (169.254.x.x) or wired switch while Wi-Fi keeps serving internet.")
+                : (isWifi
+                    ? "Pair over private RFC1918 Wi-Fi LAN with 25s jitter-tolerant leases and lossless zstd compression."
+                    : "Pair Main Server and Client or Host PCs over Ethernet or Wi-Fi — both work together automatically.");
         if (ClusterPairModeBadgeText != null)
-            ClusterPairModeBadgeText.Text = "Ethernet + Wi-Fi";
+            ClusterPairModeBadgeText.Text = isEth
+                ? (isEthSwitch ? "Ethernet Switch" : "Ethernet · 12s Lease")
+                : (isWifi ? "Wi-Fi · 25s Lease" : (linkKey == "mixed" ? "Mixed LAN" : "Auto · Eth + Wi-Fi"));
 
         if (ClusterLocalIpsLabel != null)
-            ClusterLocalIpsLabel.Text = "Active Interfaces (Ethernet & Wi-Fi)";
+            ClusterLocalIpsLabel.Text = isEth
+                ? "Main Server Ethernet IPs"
+                : (isWifi ? "Main Server Wi-Fi LAN IPs" : "Active Interfaces (Ethernet & Wi-Fi)");
 
-        var discoveryIfaces = LanAddressPolicy.GetDiscoveryInterfaces(
+        var allDiscoveryIfaces = LanAddressPolicy.GetDiscoveryInterfaces(
             ethernetOnly: false,
             includeWiredLinkLocal: true,
             wifiOnly: false);
+        var discoveryIfaces = FilterInterfacesForLinkMode(allDiscoveryIfaces, linkKey, cluster.TransportMode);
 
         if (ClusterLocalIpsBox != null)
         {
@@ -60,7 +72,9 @@ public partial class NetworkClusterSettingsPanel
             else
             {
                 ClusterLocalIpsBox.Text = isEth
-                    ? "No active wired Ethernet NIC detected — plug in an Ethernet cable (direct PC-to-PC or switch)"
+                    ? (isEthSwitch
+                        ? "No active RFC1918 wired Ethernet NIC detected — connect to a wired switch/router or pick Direct Ethernet Cable"
+                        : "No active wired Ethernet NIC detected — plug in an Ethernet cable (direct PC-to-PC or switch)")
                     : (isWifi
                         ? "No active Wi-Fi NIC detected — connect this PC to your private Wi-Fi LAN router"
                         : "No active LAN / Ethernet interface found (127.0.0.1 loopback only)");
@@ -292,7 +306,7 @@ public partial class NetworkClusterSettingsPanel
             UpdateClusterPinCountdown();
 
             var cfg = _configStore?.Load() ?? OfloConfig.Default;
-            bool isEth = (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+            var (_, isEth, _) = LanDiscoveryService.ResolveLinkPolicy(cfg);
             RefreshClusterPairCard(cfg, cfg.Cluster ?? ClusterConfigDto.Default);
             SetFeedback(
                 isEth
@@ -358,15 +372,18 @@ public partial class NetworkClusterSettingsPanel
     {
         if (ClusterScanBtn == null) return;
         var cfg = _configStore?.Load() ?? OfloConfig.Default;
-        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool isWifi = cluster.TransportMode == ClusterTransportMode.WifiLan || cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
-        bool isEth = !isWifi && (cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet
-            || cluster.TransportMode is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch);
-        bool allowLl = !isWifi && (isEth || cluster.TransportMode.AllowsWiredLinkLocal());
+        var (allowLl, isEth, isWifi) = LanDiscoveryService.ResolveLinkPolicy(cfg);
 
         var hintIps = new List<string>();
         if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)) hintIps.Add(cfg.LanHost.Ip);
         if (cfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip)) hintIps.Add(cfg.LastKnownLanHost.Ip);
+        if (cfg.Cluster?.ManualPeerIps is { Count: > 0 })
+        {
+            foreach (var mip in cfg.Cluster.ManualPeerIps)
+            {
+                if (!string.IsNullOrWhiteSpace(mip)) hintIps.Add(mip);
+            }
+        }
         if (ClusterCoordIpBox != null && !string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text)) hintIps.Add(ClusterCoordIpBox.Text);
 
         ClusterScanBtn.IsEnabled = false;
@@ -436,9 +453,12 @@ public partial class NetworkClusterSettingsPanel
         {
             Action selectServer = () =>
             {
-                ClusterCoordIpBox.Text = h.LanIp;
-                ClusterCoordPinBox.Focus();
-                ClusterCoordPinBox.SelectAll();
+                if (ClusterCoordIpBox != null) ClusterCoordIpBox.Text = h.LanIp;
+                if (ClusterCoordPinBox != null)
+                {
+                    ClusterCoordPinBox.Focus();
+                    ClusterCoordPinBox.SelectAll();
+                }
                 SetFeedback($"Selected Main Server {h.HostName} ({h.LanIp}). Enter its 6-digit PIN and click Connect.", isError: false);
             };
 
@@ -507,9 +527,7 @@ public partial class NetworkClusterSettingsPanel
         var oldHost = cur.LanHost;
         var sec = _configStore.LoadSecrets();
         string oldToken = (sec.PairedHostToken ?? "").Trim();
-        var cluster = cur.Cluster ?? ClusterConfigDto.Default;
-        bool allowDirect = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet
-            || cluster.TransportMode.AllowsWiredLinkLocal();
+        var (allowDirect, _, _) = LanDiscoveryService.ResolveLinkPolicy(cur);
 
         // Notify the Main Server PC BEFORE clearing local credentials so it removes this PC
         // from its paired list and pooled GPU metrics immediately.
@@ -553,6 +571,15 @@ public partial class NetworkClusterSettingsPanel
         }
 
         var updated = _configStore.UnpairClient(projectCompatFiles: true);
+        if (oldHost != null && !string.IsNullOrWhiteSpace(oldHost.Ip))
+        {
+            var cleaned = RemoveManualPeerIp(updated, oldHost.Ip);
+            if (!ReferenceEquals(cleaned, updated))
+                (updated, _) = _configStore.SaveConfig(cleaned, projectCompatFiles: true);
+        }
+        ClearStaleTransientUiState(updated);
+        if (_daemonService != null)
+            _ = Task.Run(() => _daemonService.PushLocalConfigAsync(updated));
         var poller = App.Instance?.StatsPoller;
         poller?.RequestSync(forceRefresh: false);
         RefreshView();
@@ -562,11 +589,9 @@ public partial class NetworkClusterSettingsPanel
 
     private async void ClusterJoinNow_Click(object sender, RoutedEventArgs e)
     {
-        if (_configStore == null || ClusterJoinNowBtn == null) return;
+        if (_configStore == null || ClusterJoinNowBtn == null || ClusterCoordIpBox == null || ClusterCoordPinBox == null) return;
         var cur = _configStore.Load();
-        var cluster = cur.Cluster ?? ClusterConfigDto.Default;
-        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        bool allowDirect = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
+        var (allowDirect, isEth, _) = LanDiscoveryService.ResolveLinkPolicy(cur);
 
         LanAddressPolicy.ExtractIpAndOptionalPort(ClusterCoordIpBox.Text, out _, out int? parsedPort);
         int targetPort = parsedPort ?? 11435;

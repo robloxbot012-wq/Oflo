@@ -6,7 +6,9 @@
 //! content-addressed shard directories (`sha256-*` files with `split.no` / `split.count` KV
 //! entries, such as local 32.03 GB `Qwen4-35B-A3B`).
 
-use crate::arch::{EngramSpec, HyperConnSpec, ModelArchKind, ModelHyperParams, PleSpec};
+use crate::arch::{
+    EngramSpec, GgufArchHints, HyperConnSpec, ModelArchKind, ModelHyperParams, PleSpec,
+};
 use oflo_bw::cache::CacheValidationReport;
 use oflo_bw::{NvmeDirectReader, OfloBwCache, OfloBwCacheConfig, OfloBwFile, TargetSmTrack};
 use oflo_cuda::{
@@ -201,6 +203,20 @@ impl GgufVal {
         }
     }
 
+    /// Returns scalar `u64` or maximum non-negative element when stored as a per-layer array
+    /// (e.g., Nemotron `attention.head_count_kv` or `feed_forward_length`).
+    fn as_u64_or_max(&self) -> Option<u64> {
+        if let Some(v) = self.as_u64() {
+            return Some(v);
+        }
+        match self {
+            Self::ArrU32(v) => v.iter().copied().max().map(u64::from),
+            Self::ArrU64(v) => v.iter().copied().max(),
+            Self::ArrI32(v) => v.iter().copied().filter(|&x| x >= 0).max().map(|x| x as u64),
+            _ => None,
+        }
+    }
+
     fn as_f32(&self) -> Option<f32> {
         match *self {
             Self::F32(v) => Some(v),
@@ -235,12 +251,15 @@ const fn gguf_fixed_elem_size(vtype: u32) -> Option<u64> {
 fn is_hyper_array_key(key: &str) -> bool {
     key.ends_with(".attention.recurrent_layers")
         || key.ends_with(".attention.compress_ratios")
+        || key.ends_with(".attention.head_count_kv")
+        || key.ends_with(".feed_forward_length")
         || key.ends_with(".rope.dimension_sections")
         || key.ends_with(".ple.layers")
         || key.ends_with(".ple.layer_multipliers")
         || key.ends_with(".ple.head_offsets")
         || key.ends_with(".ple.head_vocab_sizes")
         || key.ends_with(".engram.layers")
+        || key.ends_with(".engram.vocab_primes")
 }
 
 #[inline]
@@ -990,12 +1009,33 @@ pub fn discover_and_parse_gguf(
         if first.shard.split_count > 1 {
             if let Some(parent) = input_path.parent() {
                 if let Ok(entries) = fs::read_dir(parent) {
+                    let fname = input_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let split_prefix = fname
+                        .rfind("-of-")
+                        .filter(|&pos| pos >= 6)
+                        .map(|pos| &fname[..pos - 6]);
+                    let mut all_siblings = Vec::new();
+                    let mut prefix_siblings = Vec::new();
                     for entry in entries.flatten() {
                         let p = entry.path();
                         if p != input_path && p.is_file() && is_gguf_file(&p) {
-                            candidate_paths.push(p);
+                            if let Some(pfx) = split_prefix {
+                                let ename = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                if ename.starts_with(pfx) && ename.contains("-of-") {
+                                    prefix_siblings.push(p.clone());
+                                }
+                            }
+                            all_siblings.push(p);
                         }
                     }
+                    candidate_paths = if !prefix_siblings.is_empty() {
+                        prefix_siblings
+                    } else {
+                        all_siblings
+                    };
                 }
             }
         }
@@ -1106,38 +1146,130 @@ pub fn discover_and_parse_gguf(
     let raw_arch = merged_kvs
         .get("general.architecture")
         .and_then(GgufVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("llama")
         .to_string();
-    let arch = ModelArchKind::from_gguf_arch(&raw_arch)?;
-    let prefix = raw_arch.as_str();
+    let prefixes = oflo_gguf::arch_metadata_prefixes(&raw_arch);
     let model_name = merged_kvs
         .get("general.name")
         .and_then(GgufVal::as_str)
         .unwrap_or(&raw_arch)
         .to_string();
 
+    let kv_val = |suffix: &str| -> Option<&GgufVal> {
+        for pfx in &prefixes {
+            if let Some(v) = merged_kvs.get(&format!("{pfx}.{suffix}")) {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let kv_u64_opt = |suffix: &str| -> Option<usize> {
+        kv_val(suffix)
+            .and_then(GgufVal::as_u64_or_max)
+            .map(|v| v as usize)
+    };
+    let kv_first_u64_opt = |suffixes: &[&str]| -> Option<usize> {
+        for pfx in &prefixes {
+            for &suffix in suffixes {
+                if let Some(v) = merged_kvs
+                    .get(&format!("{pfx}.{suffix}"))
+                    .and_then(GgufVal::as_u64_or_max)
+                {
+                    return Some(v as usize);
+                }
+            }
+        }
+        None
+    };
     let kv_u64 = |suffix: &str, default: u64| -> usize {
-        merged_kvs
-            .get(&format!("{prefix}.{suffix}"))
-            .and_then(GgufVal::as_u64)
-            .unwrap_or(default) as usize
+        kv_u64_opt(suffix).unwrap_or(default as usize)
     };
-    let kv_f32 = |suffix: &str, default: f32| -> f32 {
-        merged_kvs
-            .get(&format!("{prefix}.{suffix}"))
-            .and_then(GgufVal::as_f32)
-            .unwrap_or(default)
-    };
+    let kv_f32_opt = |suffix: &str| -> Option<f32> { kv_val(suffix).and_then(GgufVal::as_f32) };
+    let kv_f32 = |suffix: &str, default: f32| -> f32 { kv_f32_opt(suffix).unwrap_or(default) };
 
-    let block_count = kv_u64("block_count", 1);
-    let nextn = kv_u64("nextn_predict_layers", 0);
+    let explicit_block_count = kv_u64_opt("block_count").unwrap_or(0);
+    let explicit_embedding_length = kv_u64_opt("embedding_length").unwrap_or(0);
+    let explicit_head_count = kv_u64_opt("attention.head_count").unwrap_or(0);
+    let explicit_rope_dim = kv_u64_opt("rope.dimension_count").unwrap_or(0);
+    let key_length_mla = kv_u64_opt("attention.key_length_mla").unwrap_or(0);
+    let value_length_mla = kv_u64_opt("attention.value_length_mla").unwrap_or(0);
+    let raw_kv_lora_rank = kv_u64_opt("attention.kv_lora_rank").unwrap_or(0);
+    let kv_lora_rank = if raw_kv_lora_rank > 0 {
+        raw_kv_lora_rank
+    } else if value_length_mla > 0 {
+        value_length_mla
+    } else if key_length_mla > 0 {
+        if explicit_rope_dim > 0 && key_length_mla > explicit_rope_dim {
+            key_length_mla - explicit_rope_dim
+        } else if key_length_mla > 64 {
+            key_length_mla - 64
+        } else {
+            key_length_mla
+        }
+    } else {
+        0
+    };
+    let q_lora_rank = kv_u64_opt("attention.q_lora_rank").unwrap_or(0);
+    let expert_count = kv_u64_opt("expert_count").unwrap_or(0);
+
+    let recurrent_layers = match kv_val("attention.recurrent_layers") {
+        Some(GgufVal::ArrBool(v)) => v.clone(),
+        _ => Vec::new(),
+    };
+    let has_qk_norm_tensors = tensor_index
+        .keys()
+        .any(|k| k.ends_with(".attn_q_norm.weight") || k.ends_with(".attn_k_norm.weight"));
+
+    let arch = ModelArchKind::from_gguf_arch_with_hints(
+        &raw_arch,
+        GgufArchHints {
+            block_count: explicit_block_count,
+            embedding_length: explicit_embedding_length,
+            head_count: explicit_head_count,
+            expert_count,
+            kv_lora_rank,
+            has_recurrent_layers: recurrent_layers.iter().any(|&b| b),
+            has_qk_norm_tensors,
+        },
+    )?;
+
+    let block_count = if explicit_block_count > 0 {
+        explicit_block_count
+    } else {
+        1
+    };
+    let nextn = kv_first_u64_opt(&[
+        "nextn_predict_layers",
+        "num_nextn_predict_layers",
+        "mtp_layers",
+        "mtp_num_hidden_layers",
+    ])
+    .unwrap_or(0);
     let backbone_blocks = block_count.saturating_sub(nextn).max(1);
-    let embedding_length = kv_u64("embedding_length", 2048);
-    let head_count = kv_u64("attention.head_count", 16).max(1);
-    let head_count_kv = kv_u64("attention.head_count_kv", head_count as u64).max(1);
-    let default_hd = (embedding_length / head_count).max(1) as u64;
-    let key_length = kv_u64("attention.key_length", default_hd);
-    let value_length = kv_u64("attention.value_length", key_length as u64);
+    let embedding_length = if explicit_embedding_length > 0 {
+        explicit_embedding_length
+    } else {
+        2048
+    };
+    let head_count = if explicit_head_count > 0 {
+        explicit_head_count
+    } else {
+        16
+    };
+    let head_count_kv = kv_u64_opt("attention.head_count_kv")
+        .filter(|&v| v > 0)
+        .unwrap_or(head_count);
+    let default_hd = (embedding_length / head_count).max(1);
+    let key_length = kv_u64_opt("attention.key_length")
+        .filter(|&v| v > 0)
+        .or_else(|| (key_length_mla > 0).then_some(key_length_mla))
+        .unwrap_or(default_hd);
+    let value_length = kv_u64_opt("attention.value_length")
+        .filter(|&v| v > 0)
+        .or_else(|| (value_length_mla > 0).then_some(value_length_mla))
+        .unwrap_or(key_length);
 
     let vocab_size = if !vocab_tokens.is_empty() {
         vocab_tokens.len()
@@ -1156,23 +1288,17 @@ pub fn discover_and_parse_gguf(
         .and_then(GgufVal::as_u64)
         .unwrap_or(2) as u32;
 
-    let recurrent_layers = match merged_kvs.get(&format!("{prefix}.attention.recurrent_layers")) {
-        Some(GgufVal::ArrBool(v)) => v.clone(),
-        _ => Vec::new(),
-    };
-    let compress_ratios = match merged_kvs.get(&format!("{prefix}.attention.compress_ratios")) {
+    let compress_ratios = match kv_val("attention.compress_ratios") {
         Some(GgufVal::ArrU32(v)) => v.clone(),
         Some(GgufVal::ArrI32(v)) => v.iter().map(|&x| x.max(0) as u32).collect(),
         _ => Vec::new(),
     };
     let mut rope_sections = [0u32; 4];
-    if let Some(GgufVal::ArrI32(v)) = merged_kvs.get(&format!("{prefix}.rope.dimension_sections")) {
+    if let Some(GgufVal::ArrI32(v)) = kv_val("rope.dimension_sections") {
         for (i, &x) in v.iter().take(4).enumerate() {
             rope_sections[i] = x.max(0) as u32;
         }
-    } else if let Some(GgufVal::ArrU32(v)) =
-        merged_kvs.get(&format!("{prefix}.rope.dimension_sections"))
-    {
+    } else if let Some(GgufVal::ArrU32(v)) = kv_val("rope.dimension_sections") {
         for (i, &x) in v.iter().take(4).enumerate() {
             rope_sections[i] = x;
         }
@@ -1188,14 +1314,14 @@ pub fn discover_and_parse_gguf(
         None
     };
 
-    let ple_layers = match merged_kvs.get(&format!("{prefix}.ple.layers")) {
+    let ple_layers = match kv_val("ple.layers") {
         Some(GgufVal::ArrU32(v)) => v.clone(),
         Some(GgufVal::ArrI32(v)) => v.iter().map(|&x| x.max(0) as u32).collect(),
         _ => Vec::new(),
     };
     let ple = if !ple_layers.is_empty() {
-        let to_u64_vec = |key: &str| -> Vec<u64> {
-            match merged_kvs.get(key) {
+        let to_u64_vec = |suffix: &str| -> Vec<u64> {
+            match kv_val(suffix) {
                 Some(GgufVal::ArrU64(v)) => v.clone(),
                 Some(GgufVal::ArrU32(v)) => v.iter().map(|&x| x as u64).collect(),
                 Some(GgufVal::ArrI32(v)) => v.iter().map(|&x| x.max(0) as u64).collect(),
@@ -1210,30 +1336,75 @@ pub fn discover_and_parse_gguf(
             embd_dim: kv_u64("embedding_length_per_layer_input", 128) as u32,
             eos_token_id: kv_u64("ple.eos_token_id", eos_token_id as u64) as u32,
             image_token_id: kv_u64("ple.image_token_id", 0) as u32,
-            layer_multipliers: to_u64_vec(&format!("{prefix}.ple.layer_multipliers")),
-            head_offsets: to_u64_vec(&format!("{prefix}.ple.head_offsets")),
-            head_vocab_sizes: to_u64_vec(&format!("{prefix}.ple.head_vocab_sizes")),
+            layer_multipliers: to_u64_vec("ple.layer_multipliers"),
+            head_offsets: to_u64_vec("ple.head_offsets"),
+            head_vocab_sizes: to_u64_vec("ple.head_vocab_sizes"),
         })
     } else {
         None
     };
 
-    let engram_layers = match merged_kvs.get(&format!("{prefix}.engram.layers")) {
+    let engram_layers = match kv_val("engram.layers") {
         Some(GgufVal::ArrU32(v)) => v.clone(),
         Some(GgufVal::ArrI32(v)) => v.iter().map(|&x| x.max(0) as u32).collect(),
         _ => Vec::new(),
     };
     let engram = if !engram_layers.is_empty() {
+        let vocab_primes = match kv_val("engram.vocab_primes") {
+            Some(GgufVal::ArrU64(v)) => v.clone(),
+            Some(GgufVal::ArrU32(v)) => v.iter().map(|&x| x as u64).collect(),
+            Some(GgufVal::ArrI32(v)) => v.iter().map(|&x| x.max(0) as u64).collect(),
+            _ => Vec::new(),
+        };
         Some(EngramSpec {
             layers: engram_layers,
             ngram_size: kv_u64("engram.ngram_size", 3) as u32,
             num_heads: kv_u64("engram.num_heads", 8) as u32,
             table_dim: kv_u64("engram.dim", 128) as u32,
-            vocab_primes: Vec::new(),
+            vocab_primes,
         })
     } else {
         None
     };
+
+    let feed_forward_length = kv_u64("feed_forward_length", embedding_length as u64 * 4);
+    let expert_ffn_length = kv_u64("expert_feed_forward_length", 0);
+    let expert_shared_count = kv_first_u64_opt(&[
+        "expert_shared_count",
+        "shared_expert_count",
+        "num_shared_experts",
+    ])
+    .unwrap_or(0);
+    let shared_ffn_length = kv_u64_opt("expert_shared_feed_forward_length")
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            if expert_shared_count > 0 {
+                let unit = if expert_ffn_length > 0 {
+                    expert_ffn_length
+                } else {
+                    feed_forward_length
+                };
+                expert_shared_count.saturating_mul(unit)
+            } else {
+                0
+            }
+        });
+    let rope_dim = if explicit_rope_dim > 0 {
+        explicit_rope_dim
+    } else if kv_lora_rank > 0 && key_length_mla > kv_lora_rank {
+        key_length_mla - kv_lora_rank
+    } else {
+        key_length
+    };
+    let rms_eps = kv_f32_opt("attention.layer_norm_rms_epsilon")
+        .or_else(|| kv_f32_opt("attention.layer_norm_epsilon"))
+        .unwrap_or(1e-6);
+    let indexer_head_count =
+        kv_first_u64_opt(&["attention.indexer.head_count", "indexer.head_count"]).unwrap_or(0);
+    let indexer_key_length =
+        kv_first_u64_opt(&["attention.indexer.key_length", "indexer.key_length"]).unwrap_or(0);
+    let indexer_top_k =
+        kv_first_u64_opt(&["attention.indexer.top_k", "indexer.top_k"]).unwrap_or(0);
 
     let hyper = ModelHyperParams {
         arch,
@@ -1249,15 +1420,15 @@ pub fn discover_and_parse_gguf(
         head_count_kv,
         key_length,
         value_length,
-        feed_forward_length: kv_u64("feed_forward_length", embedding_length as u64 * 4),
-        expert_count: kv_u64("expert_count", 0),
+        feed_forward_length,
+        expert_count,
         expert_used_count: kv_u64("expert_used_count", 0),
-        expert_ffn_length: kv_u64("expert_feed_forward_length", 0),
-        shared_ffn_length: kv_u64("expert_shared_feed_forward_length", 0),
-        rope_dim: kv_u64("rope.dimension_count", key_length as u64),
+        expert_ffn_length,
+        shared_ffn_length,
+        rope_dim,
         rope_freq_base: kv_f32("rope.freq_base", 10_000.0),
         rope_sections,
-        rms_eps: kv_f32("attention.layer_norm_rms_epsilon", 1e-6),
+        rms_eps,
         ssm_conv_kernel: kv_u64("ssm.conv_kernel", 4),
         ssm_state_size: kv_u64("ssm.state_size", 128),
         ssm_group_count: kv_u64("ssm.group_count", 16),
@@ -1265,12 +1436,12 @@ pub fn discover_and_parse_gguf(
         ssm_inner_size: kv_u64("ssm.inner_size", 4096),
         recurrent_layers,
         full_attention_interval: kv_u64("full_attention_interval", 4),
-        indexer_head_count: kv_u64("attention.indexer.head_count", 0),
-        indexer_key_length: kv_u64("attention.indexer.key_length", 0),
-        indexer_top_k: kv_u64("attention.indexer.top_k", 0),
+        indexer_head_count,
+        indexer_key_length,
+        indexer_top_k,
         compress_ratios,
-        kv_lora_rank: kv_u64("attention.kv_lora_rank", 0),
-        q_lora_rank: kv_u64("attention.q_lora_rank", 0),
+        kv_lora_rank,
+        q_lora_rank,
         leading_dense_blocks: kv_u64("leading_dense_block_count", 0),
         hyper_connection,
         ple,
@@ -3183,6 +3354,340 @@ mod tests {
         assert_eq!(model.hyper.embedding_length, 256);
         assert!(model.tensor_index.contains_key("token_embd.weight"));
         assert!(model.tensor_index.contains_key("blk.3.ffn_down.weight"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_kv_str_raw(out: &mut Vec<u8>, key: &str, val: &str) {
+        write_gguf_str(out, key);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(out, val);
+    }
+
+    fn write_kv_u32_raw(out: &mut Vec<u8>, key: &str, val: u32) {
+        write_gguf_str(out, key);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_kv_u32_arr_raw(out: &mut Vec<u8>, key: &str, vals: &[u32]) {
+        write_gguf_str(out, key);
+        out.extend_from_slice(&9u32.to_le_bytes()); // array
+        out.extend_from_slice(&4u32.to_le_bytes()); // u32 elem
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn build_custom_gguf_bytes(kv_count: u64, kv_bytes: &[u8], tensor_names: &[&str]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+        buf.extend_from_slice(kv_bytes);
+        for (i, &tname) in tensor_names.iter().enumerate() {
+            write_gguf_str(&mut buf, tname);
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&64u64.to_le_bytes());
+            buf.extend_from_slice(&64u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&((i as u64) * 16_384).to_le_bytes());
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf
+    }
+
+    #[test]
+    fn discovers_deepseek41_multi_shard_mla_moe_and_deepseek2_fallback_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "oflo-engine-deepseek41-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Shard 1 of 2: full native `deepseek41.*` keys (MLA + 384E MoE + leading dense + MTP + CSA2)
+        let mut kv0 = Vec::new();
+        write_kv_u32_raw(&mut kv0, "split.no", 0);
+        write_kv_u32_raw(&mut kv0, "split.count", 2);
+        write_kv_str_raw(&mut kv0, "general.architecture", "deepseek41");
+        write_kv_str_raw(&mut kv0, "general.name", "DeepSeek-V4.1-Flash-1214-UD-IQ1_S");
+        write_kv_u32_raw(&mut kv0, "deepseek41.block_count", 62);
+        write_kv_u32_raw(&mut kv0, "deepseek41.embedding_length", 7168);
+        write_kv_u32_raw(&mut kv0, "deepseek41.context_length", 163_840);
+        write_kv_u32_raw(&mut kv0, "deepseek41.feed_forward_length", 18_432);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.head_count", 128);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.head_count_kv", 128);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.key_length", 192);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.value_length", 128);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.key_length_mla", 576);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.value_length_mla", 512);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.kv_lora_rank", 512);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.q_lora_rank", 1536);
+        write_kv_u32_raw(&mut kv0, "deepseek41.rope.dimension_count", 64);
+        write_kv_u32_raw(&mut kv0, "deepseek41.expert_count", 384);
+        write_kv_u32_raw(&mut kv0, "deepseek41.expert_used_count", 8);
+        write_kv_u32_raw(&mut kv0, "deepseek41.expert_feed_forward_length", 2048);
+        write_kv_u32_raw(&mut kv0, "deepseek41.expert_shared_count", 1);
+        write_kv_u32_raw(&mut kv0, "deepseek41.leading_dense_block_count", 3);
+        write_kv_u32_raw(&mut kv0, "deepseek41.nextn_predict_layers", 1);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.indexer.head_count", 4);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.indexer.key_length", 128);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.indexer.top_k", 2048);
+        let shard1_path = dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00002.gguf");
+        fs::write(
+            &shard1_path,
+            build_custom_gguf_bytes(26, &kv0, &["token_embd.weight", "blk.0.attn_kv_a_mqa.weight"]),
+        )
+        .unwrap();
+
+        // Shard 2 of 2
+        let mut kv1 = Vec::new();
+        write_kv_u32_raw(&mut kv1, "split.no", 1);
+        write_kv_u32_raw(&mut kv1, "split.count", 2);
+        let shard2_path = dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00002.gguf");
+        fs::write(
+            &shard2_path,
+            build_custom_gguf_bytes(2, &kv1, &["blk.61.nextn.eh_proj.weight", "output.weight"]),
+        )
+        .unwrap();
+
+        // Unrelated sibling GGUF in the same folder must NOT be pulled into DeepSeek split shards!
+        let mut unrelated_kv = Vec::new();
+        write_kv_str_raw(&mut unrelated_kv, "general.architecture", "llama");
+        write_kv_u32_raw(&mut unrelated_kv, "llama.block_count", 2);
+        fs::write(
+            dir.join("OtherModel.gguf"),
+            build_custom_gguf_bytes(2, &unrelated_kv, &["unrelated.tensor"]),
+        )
+        .unwrap();
+
+        let model = discover_and_parse_gguf(&shard1_path, false).expect("discover deepseek41");
+        assert_eq!(model.shards.len(), 2);
+        assert!(!model.tensor_index.contains_key("unrelated.tensor"));
+        assert!(model.tensor_index.contains_key("blk.61.nextn.eh_proj.weight"));
+        assert_eq!(model.hyper.arch, ModelArchKind::DeepSeek);
+        assert_eq!(model.hyper.raw_arch_name, "deepseek41");
+        assert_eq!(model.hyper.block_count, 62);
+        assert_eq!(model.hyper.backbone_blocks, 61);
+        assert_eq!(model.hyper.nextn_predict_layers, 1);
+        assert_eq!(model.hyper.embedding_length, 7168);
+        assert_eq!(model.hyper.head_count, 128);
+        assert_eq!(model.hyper.head_count_kv, 128);
+        assert_eq!(model.hyper.key_length, 192);
+        assert_eq!(model.hyper.value_length, 128);
+        assert_eq!(model.hyper.kv_lora_rank, 512);
+        assert_eq!(model.hyper.q_lora_rank, 1536);
+        assert_eq!(model.hyper.rope_dim, 64);
+        assert_eq!(model.hyper.expert_count, 384);
+        assert_eq!(model.hyper.expert_used_count, 8);
+        assert_eq!(model.hyper.expert_ffn_length, 2048);
+        assert_eq!(model.hyper.shared_ffn_length, 2048);
+        assert_eq!(model.hyper.leading_dense_blocks, 3);
+        assert_eq!(model.hyper.indexer_top_k, 2048);
+
+        let plan = crate::graph_compile::compile_execution_plan(
+            model.hyper,
+            &crate::graph_compile::HardwareBudgetSpec::default(),
+            &[],
+        );
+        assert_eq!(plan.layers.len(), 62);
+        assert!(plan.mtp_enabled);
+        assert!(matches!(
+            plan.layers[0].ffn,
+            crate::arch::LayerFfnKind::DenseSwiGlu { ffn_dim: 18_432 }
+        ));
+        assert!(matches!(
+            plan.layers[3].mixer,
+            crate::arch::LayerMixerKind::MlaAttention {
+                kv_lora_rank: 512,
+                q_lora_rank: 1536,
+                csa2_topk: 2048
+            }
+        ));
+        assert!(matches!(
+            plan.layers[3].ffn,
+            crate::arch::LayerFfnKind::RoutedMoe {
+                n_experts: 384,
+                top_k: 8,
+                expert_dim: 2048,
+                shared_dim: 2048,
+                ..
+            }
+        ));
+
+        // Mixed `deepseek41.*` + `deepseek2.*`/`deepseek.*` fallback keys with MLA derived from
+        // `key_length_mla` and `value_length_mla` (no explicit `kv_lora_rank`).
+        let mut fb_kv = Vec::new();
+        write_kv_str_raw(&mut fb_kv, "general.architecture", "deepseek41");
+        write_kv_u32_raw(&mut fb_kv, "deepseek41.block_count", 16);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.block_count", 61);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.embedding_length", 4096);
+        write_kv_u32_raw(&mut fb_kv, "deepseek.attention.head_count", 32);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.attention.key_length_mla", 576);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.attention.value_length_mla", 512);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.expert_count", 64);
+        write_kv_u32_raw(&mut fb_kv, "deepseek2.expert_used_count", 6);
+        write_kv_u32_raw(&mut fb_kv, "deepseek.leading_dense_block_count", 1);
+        let fb_path = dir.join("deepseek41-fallback.gguf");
+        fs::write(&fb_path, build_custom_gguf_bytes(10, &fb_kv, &["token_embd.weight"])).unwrap();
+        let fb_model = discover_and_parse_gguf(&fb_path, false).expect("discover fallback");
+        assert_eq!(fb_model.hyper.arch, ModelArchKind::DeepSeek);
+        assert_eq!(fb_model.hyper.block_count, 16);
+        assert_eq!(fb_model.hyper.embedding_length, 4096);
+        assert_eq!(fb_model.hyper.head_count, 32);
+        assert_eq!(fb_model.hyper.kv_lora_rank, 512);
+        assert_eq!(fb_model.hyper.rope_dim, 64);
+        assert_eq!(fb_model.hyper.expert_count, 64);
+        assert_eq!(fb_model.hyper.leading_dense_blocks, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_unknown_generic_dense_moe_mla_and_hf_ollama_gguf_families() {
+        let dir = std::env::temp_dir().join(format!(
+            "oflo-engine-universal-arch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Unknown generic dense GGUF -> Llama
+        let mut dense_kv = Vec::new();
+        write_kv_str_raw(&mut dense_kv, "general.architecture", "acme_custom_dense_v1");
+        write_kv_u32_raw(&mut dense_kv, "acme_custom_dense_v1.block_count", 12);
+        write_kv_u32_raw(&mut dense_kv, "acme_custom_dense_v1.embedding_length", 2048);
+        write_kv_u32_raw(&mut dense_kv, "acme_custom_dense_v1.attention.head_count", 16);
+        write_kv_u32_raw(&mut dense_kv, "acme_custom_dense_v1.attention.head_count_kv", 4);
+        let dense_p = dir.join("unknown-dense.gguf");
+        fs::write(&dense_p, build_custom_gguf_bytes(5, &dense_kv, &["token_embd.weight"])).unwrap();
+        let dense_m = discover_and_parse_gguf(&dense_p, false).expect("generic dense");
+        assert_eq!(dense_m.hyper.arch, ModelArchKind::Llama);
+        assert_eq!(dense_m.hyper.raw_arch_name, "acme_custom_dense_v1");
+        assert_eq!(dense_m.hyper.block_count, 12);
+        assert_eq!(dense_m.hyper.head_count_kv, 4);
+        let dense_specs = crate::arch::build_layer_specs(&dense_m.hyper);
+        assert_eq!(dense_specs.len(), 12);
+        assert!(matches!(
+            dense_specs[0].ffn,
+            crate::arch::LayerFfnKind::DenseSwiGlu { .. }
+        ));
+
+        // 2. Unknown generic MoE GGUF (no QK-norm -> Mixtral; with QK-norm -> Qwen3Moe)
+        let mut moe_kv = Vec::new();
+        write_kv_str_raw(&mut moe_kv, "general.architecture", "acme_custom_moe_v2");
+        write_kv_u32_raw(&mut moe_kv, "acme_custom_moe_v2.block_count", 8);
+        write_kv_u32_raw(&mut moe_kv, "acme_custom_moe_v2.embedding_length", 2048);
+        write_kv_u32_raw(&mut moe_kv, "acme_custom_moe_v2.attention.head_count", 16);
+        write_kv_u32_raw(&mut moe_kv, "acme_custom_moe_v2.expert_count", 16);
+        write_kv_u32_raw(&mut moe_kv, "acme_custom_moe_v2.expert_used_count", 2);
+        let moe_p = dir.join("unknown-moe.gguf");
+        fs::write(&moe_p, build_custom_gguf_bytes(6, &moe_kv, &["token_embd.weight"])).unwrap();
+        let moe_m = discover_and_parse_gguf(&moe_p, false).expect("generic moe");
+        assert_eq!(moe_m.hyper.arch, ModelArchKind::Mixtral);
+        let moe_specs = crate::arch::build_layer_specs(&moe_m.hyper);
+        assert!(matches!(
+            moe_specs[0].ffn,
+            crate::arch::LayerFfnKind::RoutedMoe {
+                n_experts: 16,
+                top_k: 2,
+                ..
+            }
+        ));
+
+        let moe_qk_p = dir.join("unknown-moe-qknorm.gguf");
+        fs::write(
+            &moe_qk_p,
+            build_custom_gguf_bytes(6, &moe_kv, &["token_embd.weight", "blk.0.attn_q_norm.weight"]),
+        )
+        .unwrap();
+        let moe_qk_m = discover_and_parse_gguf(&moe_qk_p, false).expect("generic moe qk-norm");
+        assert_eq!(moe_qk_m.hyper.arch, ModelArchKind::Qwen3Moe);
+
+        // 3. Unknown generic MLA GGUF -> DeepSeek
+        let mut mla_kv = Vec::new();
+        write_kv_str_raw(&mut mla_kv, "general.architecture", "acme_custom_mla_v3");
+        write_kv_u32_raw(&mut mla_kv, "acme_custom_mla_v3.block_count", 6);
+        write_kv_u32_raw(&mut mla_kv, "acme_custom_mla_v3.embedding_length", 1024);
+        write_kv_u32_raw(&mut mla_kv, "acme_custom_mla_v3.attention.head_count", 8);
+        write_kv_u32_raw(&mut mla_kv, "acme_custom_mla_v3.attention.kv_lora_rank", 256);
+        let mla_p = dir.join("unknown-mla.gguf");
+        fs::write(&mla_p, build_custom_gguf_bytes(5, &mla_kv, &["token_embd.weight"])).unwrap();
+        let mla_m = discover_and_parse_gguf(&mla_p, false).expect("generic mla");
+        assert_eq!(mla_m.hyper.arch, ModelArchKind::DeepSeek);
+        assert_eq!(mla_m.hyper.kv_lora_rank, 256);
+
+        // 4. Unknown GGUF missing standard keys -> rejected cleanly
+        let mut bad_kv = Vec::new();
+        write_kv_str_raw(&mut bad_kv, "general.architecture", "bogus_non_transformer");
+        write_kv_u32_raw(&mut bad_kv, "bogus_non_transformer.block_count", 4);
+        let bad_p = dir.join("unknown-incomplete.gguf");
+        fs::write(&bad_p, build_custom_gguf_bytes(2, &bad_kv, &["token_embd.weight"])).unwrap();
+        assert!(discover_and_parse_gguf(&bad_p, false).is_err());
+
+        // 5. Common HF / Ollama families including Nemotron per-layer array `head_count_kv`
+        let cases: &[(&str, u32, u32, ModelArchKind)] = &[
+            ("gemma3", 0, 0, ModelArchKind::Qwen3),
+            ("phi4", 0, 0, ModelArchKind::Llama),
+            ("command-r", 0, 0, ModelArchKind::Llama),
+            ("granite", 0, 0, ModelArchKind::Llama),
+            ("internlm2", 0, 0, ModelArchKind::Llama),
+            ("yi", 0, 0, ModelArchKind::Llama),
+            ("olmo2", 0, 0, ModelArchKind::Qwen3),
+            ("falcon3", 0, 0, ModelArchKind::Llama),
+            ("starcoder2", 0, 0, ModelArchKind::Llama),
+            ("baichuan", 0, 0, ModelArchKind::Llama),
+            ("gpt-oss", 32, 0, ModelArchKind::Mixtral),
+            ("minimax-m2", 32, 0, ModelArchKind::Mixtral),
+            ("kimi-k2", 384, 512, ModelArchKind::DeepSeek),
+        ];
+        for (idx, &(arch_name, experts, kv_lora, expected_kind)) in cases.iter().enumerate() {
+            let mut kvs = Vec::new();
+            let mut cnt = 4u64;
+            write_kv_str_raw(&mut kvs, "general.architecture", arch_name);
+            write_kv_u32_raw(&mut kvs, &format!("{arch_name}.block_count"), 4);
+            write_kv_u32_raw(&mut kvs, &format!("{arch_name}.embedding_length"), 512);
+            write_kv_u32_raw(&mut kvs, &format!("{arch_name}.attention.head_count"), 8);
+            if experts > 0 {
+                write_kv_u32_raw(&mut kvs, &format!("{arch_name}.expert_count"), experts);
+                write_kv_u32_raw(&mut kvs, &format!("{arch_name}.expert_used_count"), 2);
+                cnt += 2;
+            }
+            if kv_lora > 0 {
+                write_kv_u32_raw(&mut kvs, &format!("{arch_name}.attention.kv_lora_rank"), kv_lora);
+                cnt += 1;
+            }
+            let p = dir.join(format!("family-{idx}.gguf"));
+            fs::write(&p, build_custom_gguf_bytes(cnt, &kvs, &["token_embd.weight"])).unwrap();
+            let m = discover_and_parse_gguf(&p, false)
+                .unwrap_or_else(|e| panic!("failed to discover HF arch '{arch_name}': {e}"));
+            assert_eq!(m.hyper.arch, expected_kind, "arch mismatch for '{arch_name}'");
+        }
+
+        // Nemotron-H MoE with per-layer array `attention.head_count_kv`
+        let mut nem_kv = Vec::new();
+        write_kv_str_raw(&mut nem_kv, "general.architecture", "nemotron_h_moe");
+        write_kv_u32_raw(&mut nem_kv, "nemotron_h_moe.block_count", 4);
+        write_kv_u32_raw(&mut nem_kv, "nemotron_h_moe.embedding_length", 1024);
+        write_kv_u32_raw(&mut nem_kv, "nemotron_h_moe.attention.head_count", 16);
+        write_kv_u32_arr_raw(
+            &mut nem_kv,
+            "nemotron_h_moe.attention.head_count_kv",
+            &[0, 8, 0, 8],
+        );
+        write_kv_u32_raw(&mut nem_kv, "nemotron_h_moe.expert_count", 16);
+        write_kv_u32_raw(&mut nem_kv, "nemotron_h_moe.expert_used_count", 2);
+        let nem_p = dir.join("nemotron-h-moe.gguf");
+        fs::write(&nem_p, build_custom_gguf_bytes(7, &nem_kv, &["token_embd.weight"])).unwrap();
+        let nem_m = discover_and_parse_gguf(&nem_p, false).expect("nemotron_h_moe");
+        assert_eq!(nem_m.hyper.arch, ModelArchKind::Mixtral);
+        assert_eq!(nem_m.hyper.head_count_kv, 8);
+        assert_eq!(nem_m.hyper.expert_count, 16);
 
         let _ = fs::remove_dir_all(&dir);
     }

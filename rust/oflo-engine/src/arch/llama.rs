@@ -29,7 +29,8 @@ use std::ops::RangeInclusive;
 pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
     let mut specs = Vec::with_capacity(hp.block_count);
     let is_llama4 = hp.arch == ModelArchKind::Llama4;
-    let is_llama4_moe = is_llama4 && hp.expert_count > 1;
+    let is_moe = hp.expert_count > 1;
+    let is_llama4_moe = is_llama4 && is_moe;
     let nope_interval = if is_llama4 {
         if hp.full_attention_interval > 0 {
             hp.full_attention_interval
@@ -42,7 +43,7 @@ pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
 
     for l in 0..hp.block_count {
         let is_nope = nope_interval > 0 && (l + 1).is_multiple_of(nope_interval);
-        let is_dense = !is_llama4_moe || l < hp.leading_dense_blocks;
+        let is_dense = !is_moe || l < hp.leading_dense_blocks;
 
         let mut tensors = HashMap::new();
         tensors.insert("attn_norm".into(), format!("blk.{l}.attn_norm.weight"));

@@ -1,7 +1,7 @@
 use crate::cluster::profiler;
 use crate::config::OfloConfigStore;
 use crate::gguf;
-use crate::models::{ModelPullState, OllamaModelDescriptor, SlotAllocationMode};
+use crate::models::{ModelPullState, OfloConfig, OllamaModelDescriptor, SlotAllocationMode};
 use crate::strata;
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -178,13 +178,17 @@ impl OllamaCatalogService {
         models_dir_override: Option<&Path>,
     ) -> Vec<OllamaModelDescriptor> {
         let cfg = self.config_store.load();
-        let models_root = models_dir_override
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
-
-        let manifests_root = models_root.join("manifests");
-        let manifests_v2_root = models_root.join("manifests-v2");
-        let blobs_root = models_root.join("blobs");
+        let ollama_roots: Vec<PathBuf> = if let Some(ov) = models_dir_override {
+            vec![ov.to_path_buf()]
+        } else {
+            let mut roots = Vec::new();
+            let primary = self.config_store.resolve_default_ollama_models_dir(Some(&cfg));
+            push_unique_dir_unchecked(&mut roots, primary);
+            for r in default_ollama_model_roots(Some(&cfg)) {
+                push_unique_dir_unchecked(&mut roots, r);
+            }
+            roots
+        };
 
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
@@ -195,26 +199,15 @@ impl OllamaCatalogService {
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
             std::collections::BTreeMap::new();
 
-        for root_dir in [&manifests_root, &manifests_v2_root] {
-            if root_dir.is_dir() {
-                let mut files = Vec::new();
-                collect_files_recursive(root_dir, &mut files);
-                for manifest_path in files {
-                    if let Some(desc) =
-                        parse_manifest_file(root_dir, &blobs_root, &manifest_path, effective_vram)
-                    {
-                        if !is_invalid_model_tag(&desc.tag) {
-                            by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
-                        }
-                    }
-                }
-            }
+        for models_root in &ollama_roots {
+            scan_ollama_store_root(models_root, effective_vram, &mut by_tag);
         }
 
         // Union with standalone GGUF directories and persistent cache when not running an isolated test
         let allow_cache = models_dir_override.is_none() || self.cache_path_override.is_some();
         if allow_cache {
-            for standalone in scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), effective_vram) {
+            let gguf_roots = default_standalone_gguf_roots_for_config(Some(&cfg));
+            for standalone in scan_standalone_gguf_dirs(&gguf_roots, effective_vram) {
                 let key = standalone.tag.to_ascii_lowercase();
                 by_tag.entry(key).or_insert(standalone);
             }
@@ -246,13 +239,17 @@ impl OllamaCatalogService {
         force_refresh: bool,
     ) -> Vec<OllamaModelDescriptor> {
         let cfg = self.config_store.load();
-        let models_root = models_dir_override
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
-
-        let manifests_root = models_root.join("manifests");
-        let manifests_v2_root = models_root.join("manifests-v2");
-        let blobs_root = models_root.join("blobs");
+        let ollama_roots: Vec<PathBuf> = if let Some(ov) = models_dir_override {
+            vec![ov.to_path_buf()]
+        } else {
+            let mut roots = Vec::new();
+            let primary = self.config_store.resolve_default_ollama_models_dir(Some(&cfg));
+            push_unique_dir_unchecked(&mut roots, primary);
+            for r in default_ollama_model_roots(Some(&cfg)) {
+                push_unique_dir_unchecked(&mut roots, r);
+            }
+            roots
+        };
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
         } else {
@@ -261,20 +258,8 @@ impl OllamaCatalogService {
 
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
             std::collections::BTreeMap::new();
-        for root_dir in [&manifests_root, &manifests_v2_root] {
-            if root_dir.is_dir() {
-                let mut files = Vec::new();
-                collect_files_recursive(root_dir, &mut files);
-                for manifest_path in files {
-                    if let Some(desc) =
-                        parse_manifest_file(root_dir, &blobs_root, &manifest_path, effective_vram)
-                    {
-                        if !is_invalid_model_tag(&desc.tag) {
-                            by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
-                        }
-                    }
-                }
-            }
+        for models_root in &ollama_roots {
+            scan_ollama_store_root(models_root, effective_vram, &mut by_tag);
         }
 
         let allow_external = models_dir_override.is_none()
@@ -282,7 +267,8 @@ impl OllamaCatalogService {
             || self.cache_path_override.is_some();
 
         if allow_external {
-            for standalone in scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), effective_vram) {
+            let gguf_roots = default_standalone_gguf_roots_for_config(Some(&cfg));
+            for standalone in scan_standalone_gguf_dirs(&gguf_roots, effective_vram) {
                 let key = standalone.tag.to_ascii_lowercase();
                 by_tag.entry(key).or_insert(standalone);
             }
@@ -370,7 +356,11 @@ impl OllamaCatalogService {
             return Some(found);
         }
         if needle.to_ascii_lowercase().starts_with("gguf/") {
-            let standalone = scan_standalone_gguf_dirs(&default_standalone_gguf_roots(), gpu_total_vram_mb);
+            let cfg = self.config_store.load();
+            let standalone = scan_standalone_gguf_dirs(
+                &default_standalone_gguf_roots_for_config(Some(&cfg)),
+                gpu_total_vram_mb,
+            );
             if let Some(found) = standalone
                 .into_iter()
                 .find(|m| m.tag.eq_ignore_ascii_case(needle))
@@ -1299,6 +1289,179 @@ pub fn parse_manifest_file(
     })
 }
 
+fn scan_ollama_store_root(
+    models_root: &Path,
+    effective_vram: i64,
+    by_tag: &mut std::collections::BTreeMap<String, OllamaModelDescriptor>,
+) {
+    let manifests_root = models_root.join("manifests");
+    let manifests_v2_root = models_root.join("manifests-v2");
+    let blobs_root = models_root.join("blobs");
+    for root_dir in [&manifests_root, &manifests_v2_root] {
+        if root_dir.is_dir() {
+            let mut files = Vec::new();
+            collect_files_recursive(root_dir, &mut files);
+            for manifest_path in files {
+                if let Some(desc) =
+                    parse_manifest_file(root_dir, &blobs_root, &manifest_path, effective_vram)
+                {
+                    if !is_invalid_model_tag(&desc.tag) {
+                        let key = desc.tag.to_ascii_lowercase();
+                        by_tag.entry(key).or_insert(desc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_unique_dir_unchecked(roots: &mut Vec<PathBuf>, p: PathBuf) {
+    let norm = p.to_string_lossy().to_ascii_lowercase();
+    if !norm.trim().is_empty()
+        && !roots
+            .iter()
+            .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == norm)
+    {
+        roots.push(p);
+    }
+}
+
+fn push_unique_existing_dir(
+    roots: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    p: PathBuf,
+) {
+    if !p.is_dir() {
+        return;
+    }
+    let key = fs::canonicalize(&p)
+        .unwrap_or_else(|_| p.clone())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if seen.insert(key) {
+        roots.push(p);
+    }
+}
+
+/// Enumerates ready, mounted local fixed-drive roots without hardcoding any drive letters.
+/// On Windows, uses `GetLogicalDriveStringsW` + `GetDriveTypeW == DRIVE_FIXED` +
+/// `GetDiskFreeSpaceExW` so disconnected network shares, empty optical trays, and unready media
+/// are never touched.
+pub fn enumerate_ready_fixed_drive_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+        };
+        const DRIVE_FIXED_TYPE: u32 = 3;
+
+        let mut buf = vec![0u16; 256];
+        let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for slice in buf[..len].split(|&c| c == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let mut nul = Vec::with_capacity(slice.len() + 1);
+            nul.extend_from_slice(slice);
+            nul.push(0);
+            let drive_type = unsafe { GetDriveTypeW(nul.as_ptr()) };
+            if drive_type != DRIVE_FIXED_TYPE {
+                continue;
+            }
+            let mut free_avail: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut total_free: u64 = 0;
+            let ready = unsafe {
+                GetDiskFreeSpaceExW(
+                    nul.as_ptr(),
+                    &mut free_avail,
+                    &mut total_bytes,
+                    &mut total_free,
+                )
+            };
+            if ready != 0 && total_bytes > 0 {
+                let s = OsString::from_wide(slice);
+                out.push(PathBuf::from(s));
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        vec![PathBuf::from("/")]
+    }
+}
+
+/// Pure, testable resolver for all candidate Ollama model store roots (manifests + blobs).
+/// Checks configured `ollama_models_dir`, `OLLAMA_MODELS`, `<home>/.ollama/models`,
+/// `<local_app_data>/Ollama/models`, and `<ready fixed drive>\ollama\models`.
+pub fn collect_ollama_model_roots_from(
+    configured_dir: Option<&str>,
+    env_ollama_models: Option<&str>,
+    home_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    fixed_drive_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    if let Some(dir) = configured_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique_existing_dir(&mut candidates, &mut seen, PathBuf::from(dir));
+    }
+    if let Some(env_val) = env_ollama_models.map(str::trim).filter(|s| !s.is_empty()) {
+        for part in std::env::split_paths(env_val) {
+            push_unique_existing_dir(&mut candidates, &mut seen, part);
+        }
+    }
+    if let Some(home) = home_dir {
+        push_unique_existing_dir(&mut candidates, &mut seen, home.join(".ollama").join("models"));
+    }
+    if let Some(lad) = local_app_data {
+        push_unique_existing_dir(&mut candidates, &mut seen, lad.join("Ollama").join("models"));
+    }
+    for drive in fixed_drive_roots {
+        push_unique_existing_dir(&mut candidates, &mut seen, drive.join("ollama").join("models"));
+        push_unique_existing_dir(&mut candidates, &mut seen, drive.join("Ollama").join("models"));
+    }
+
+    // Prefer stores that actually contain manifests/ or manifests-v2/ first.
+    candidates.sort_by_key(|p| {
+        let has_manifests = p.join("manifests").is_dir() || p.join("manifests-v2").is_dir();
+        let has_blobs = p.join("blobs").is_dir();
+        match (has_manifests, has_blobs) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        }
+    });
+    candidates
+}
+
+/// Discovers all existing local Ollama model stores (works even when the Ollama daemon is stopped).
+pub fn default_ollama_model_roots(cfg: Option<&OfloConfig>) -> Vec<PathBuf> {
+    let configured = cfg
+        .map(|c| c.ollama_models_dir.trim())
+        .filter(|s| !s.is_empty());
+    let env_val = std::env::var("OLLAMA_MODELS").ok();
+    let home = dirs::home_dir();
+    let local_app = dirs::data_local_dir();
+    let drives = enumerate_ready_fixed_drive_roots();
+    collect_ollama_model_roots_from(
+        configured,
+        env_val.as_deref(),
+        home.as_deref(),
+        local_app.as_deref(),
+        &drives,
+    )
+}
+
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1322,91 +1485,240 @@ fn is_skipped_gguf_scan_dir(name: &str) -> bool {
             | "blobs"
             | "manifests"
             | "manifests-v2"
+            | "refs"
             | "tmp"
             | ".tmp"
             | "__pycache__"
             | "node_modules"
+            | "$recycle.bin"
+            | "system volume information"
     )
 }
 
-fn strip_gguf_shard_suffix(stem: &str) -> &str {
-    let bytes = stem.as_bytes();
-    if bytes.len() > 15 {
-        let tail = &stem[stem.len() - 15..];
-        let tb = tail.as_bytes();
-        if tb[0] == b'-'
-            && tb[1..6].iter().all(|b| b.is_ascii_digit())
-            && tb[6..10].eq_ignore_ascii_case(b"-of-")
-            && tb[10..15].iter().all(|b| b.is_ascii_digit())
+/// Parses an optional multi-shard GGUF filename suffix (`-00001-of-00005`, `-1-of-4`, etc.).
+/// Returns `(base_stem, Some((shard_no, shard_total)))` when valid, or `(stem, None)`.
+pub fn parse_gguf_shard_suffix(stem: &str) -> (&str, Option<(u32, u32)>) {
+    let lower = stem.to_ascii_lowercase();
+    if let Some(of_pos) = lower.rfind("-of-") {
+        let total_str = &stem[of_pos + 4..];
+        let before_of = &stem[..of_pos];
+        if !total_str.is_empty()
+            && total_str.len() <= 6
+            && total_str.bytes().all(|b| b.is_ascii_digit())
         {
-            return &stem[..stem.len() - 15];
+            if let Some(dash_pos) = before_of.rfind('-') {
+                let idx_str = &before_of[dash_pos + 1..];
+                let base = &before_of[..dash_pos];
+                if !base.is_empty()
+                    && !idx_str.is_empty()
+                    && idx_str.len() <= 6
+                    && idx_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let (Ok(idx), Ok(total)) = (idx_str.parse::<u32>(), total_str.parse::<u32>())
+                    {
+                        if idx >= 1 && total >= 2 && idx <= total {
+                            return (base, Some((idx, total)));
+                        }
+                    }
+                }
+            }
         }
     }
-    stem
+    (stem, None)
 }
 
-fn collect_gguf_files_bounded(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 3 {
+fn strip_gguf_shard_suffix(stem: &str) -> &str {
+    parse_gguf_shard_suffix(stem).0
+}
+
+fn is_ignored_gguf_filename(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return true;
+    }
+    if lower.starts_with('.') || lower.starts_with('~') {
+        return true;
+    }
+    if lower.contains(".part")
+        || lower.contains(".tmp")
+        || lower.contains(".incomplete")
+        || lower.contains(".partial")
+        || lower.contains(".download")
+        || lower.contains(".crdownload")
+    {
+        return true;
+    }
+    // Filter standalone multimodal projectors (mmproj*.gguf, *-mmproj*.gguf), LoRA adapters, and imatrix files.
+    lower.contains("mmproj")
+        || lower.contains("lora-f16")
+        || lower.contains("adapter-lora")
+        || lower.starts_with("lora-")
+        || lower.contains("-lora.")
+        || lower.contains("_lora.")
+        || lower.contains("imatrix")
+}
+
+const MAX_GGUF_SCAN_DEPTH: usize = 5;
+const MAX_GGUF_SCAN_FILES: usize = 4096;
+
+fn collect_gguf_files_bounded(
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_GGUF_SCAN_DEPTH || out.len() >= MAX_GGUF_SCAN_FILES {
+        return;
+    }
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canonical) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_GGUF_SCAN_FILES {
+            break;
+        }
         let p = entry.path();
-        if p.is_file() {
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            {
-                out.push(p);
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.is_file() {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if !is_ignored_gguf_filename(fname) {
+                    out.push(p);
+                }
             }
-        } else if p.is_dir() && depth < 3 {
+        } else if meta.is_dir() && depth < MAX_GGUF_SCAN_DEPTH {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if !is_skipped_gguf_scan_dir(name) {
-                    collect_gguf_files_bounded(&p, depth + 1, out);
+                    collect_gguf_files_bounded(&p, depth + 1, visited_dirs, out);
                 }
             }
         }
     }
 }
 
-pub fn default_standalone_gguf_roots() -> Vec<PathBuf> {
+/// Pure, testable universal GGUF root resolver covering Hugging Face Hub (`HF_HOME`,
+/// `HUGGINGFACE_HUB_CACHE`, `.cache/huggingface/hub`), LM Studio (`.cache/lm-studio/models`,
+/// `.lmstudio/models`), `OfloClusterWorker/model-cache`, configured directories (`OFLO_MODELS_DIR`,
+/// `OFLO_MODEL_DIR`, `OfloConfig`), and ready fixed-drive `\models` / `\AI\models` / `\LLMs` —
+/// with zero hardcoded PC paths, drive letters, or usernames.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_standalone_gguf_roots_from(
+    configured_dirs: &[PathBuf],
+    env_oflo_models_dirs: &[PathBuf],
+    hf_home: Option<&Path>,
+    hf_hub_cache: Option<&Path>,
+    home_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    fixed_drive_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut seen = std::collections::HashSet::<String>::new();
-    let mut push_unique = |p: PathBuf| {
-        if p.is_dir() {
-            let key = p.to_string_lossy().to_ascii_lowercase();
-            if seen.insert(key) {
-                roots.push(p);
-            }
-        }
-    };
 
-    if let Ok(env_dirs) = std::env::var("OFLO_MODELS_DIR") {
-        for part in std::env::split_paths(&env_dirs) {
-            push_unique(part);
-        }
+    for dir in env_oflo_models_dirs {
+        push_unique_existing_dir(&mut roots, &mut seen, dir.clone());
     }
-
-    #[cfg(windows)]
-    {
-        for drive in b'C'..=b'Z' {
-            let candidate = PathBuf::from(format!("{}:\\models", drive as char));
-            push_unique(candidate);
-        }
+    for dir in configured_dirs {
+        push_unique_existing_dir(&mut roots, &mut seen, dir.clone());
     }
-    #[cfg(not(windows))]
-    {
-        push_unique(PathBuf::from("/models"));
+    if let Some(hub) = hf_hub_cache {
+        push_unique_existing_dir(&mut roots, &mut seen, hub.to_path_buf());
     }
-
-    if let Some(home) = dirs::home_dir() {
-        push_unique(home.join("models"));
-        push_unique(home.join("qwen4-fit"));
+    if let Some(hf) = hf_home {
+        push_unique_existing_dir(&mut roots, &mut seen, hf.join("hub"));
+        push_unique_existing_dir(&mut roots, &mut seen, hf.to_path_buf());
+    }
+    if let Some(home) = home_dir {
+        push_unique_existing_dir(
+            &mut roots,
+            &mut seen,
+            home.join(".cache").join("huggingface").join("hub"),
+        );
+        push_unique_existing_dir(
+            &mut roots,
+            &mut seen,
+            home.join(".cache").join("lm-studio").join("models"),
+        );
+        push_unique_existing_dir(&mut roots, &mut seen, home.join(".lmstudio").join("models"));
+        push_unique_existing_dir(
+            &mut roots,
+            &mut seen,
+            home.join("OfloClusterWorker").join("model-cache"),
+        );
+        push_unique_existing_dir(&mut roots, &mut seen, home.join("models"));
+    }
+    if let Some(lad) = local_app_data {
+        push_unique_existing_dir(
+            &mut roots,
+            &mut seen,
+            lad.join("OfloClusterWorker").join("model-cache"),
+        );
+        push_unique_existing_dir(&mut roots, &mut seen, lad.join("LM-Studio").join("models"));
+    }
+    for drive in fixed_drive_roots {
+        push_unique_existing_dir(&mut roots, &mut seen, drive.join("models"));
+        push_unique_existing_dir(&mut roots, &mut seen, drive.join("AI").join("models"));
+        push_unique_existing_dir(&mut roots, &mut seen, drive.join("LLMs"));
+        push_unique_existing_dir(
+            &mut roots,
+            &mut seen,
+            drive.join("OfloClusterWorker").join("model-cache"),
+        );
+        push_unique_existing_dir(&mut roots, &mut seen, drive.join("oflo-models"));
     }
 
     roots
+}
+
+pub fn default_standalone_gguf_roots_for_config(cfg: Option<&OfloConfig>) -> Vec<PathBuf> {
+    let mut env_dirs: Vec<PathBuf> = Vec::new();
+    for var in ["OFLO_MODELS_DIR", "OFLO_MODEL_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            for part in std::env::split_paths(&val) {
+                if !part.as_os_str().is_empty() {
+                    env_dirs.push(part);
+                }
+            }
+        }
+    }
+    let mut configured_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(c) = cfg {
+        let od = c.ollama_models_dir.trim();
+        if !od.is_empty() {
+            configured_dirs.push(PathBuf::from(od));
+        }
+    }
+    let hf_home = std::env::var("HF_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let hf_hub_cache = std::env::var("HUGGINGFACE_HUB_CACHE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let home = dirs::home_dir();
+    let local_app = dirs::data_local_dir();
+    let drives = enumerate_ready_fixed_drive_roots();
+
+    collect_standalone_gguf_roots_from(
+        &configured_dirs,
+        &env_dirs,
+        hf_home.as_deref(),
+        hf_hub_cache.as_deref(),
+        home.as_deref(),
+        local_app.as_deref(),
+        &drives,
+    )
+}
+
+pub fn default_standalone_gguf_roots() -> Vec<PathBuf> {
+    default_standalone_gguf_roots_for_config(None)
 }
 
 pub fn scan_standalone_gguf_dirs(
@@ -1416,69 +1728,78 @@ pub fn scan_standalone_gguf_dirs(
     use sha2::{Digest, Sha256};
 
     let mut all_files = Vec::new();
+    let mut visited_dirs = std::collections::HashSet::<PathBuf>::new();
     for root in roots {
         if root.is_dir() {
-            collect_gguf_files_bounded(root, 0, &mut all_files);
+            collect_gguf_files_bounded(root, 0, &mut visited_dirs, &mut all_files);
         }
     }
     if all_files.is_empty() {
         return Vec::new();
     }
 
-    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+    let mut seen_canonical_files = std::collections::HashSet::<PathBuf>::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<(u32, PathBuf)>> =
         std::collections::BTreeMap::new();
     for path in all_files {
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if meta.len() == 0 {
+        if meta.len() < 24 {
             continue;
         }
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let lower = fname.to_ascii_lowercase();
-        if lower.contains("mmproj")
-            || lower.contains("lora-f16")
-            || lower.contains("adapter-lora")
-            || lower.starts_with("lora-")
-        {
+        if is_ignored_gguf_filename(fname) {
+            continue;
+        }
+        // Validate genuine GGUF v2/v3 magic bytes so corrupt/incomplete/non-GGUF files never leak in.
+        if !gguf::has_gguf_magic(&path) {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_canonical_files.insert(canonical) {
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let base_stem = strip_gguf_shard_suffix(stem);
+        let (base_stem, shard_meta) = parse_gguf_shard_suffix(stem);
         if base_stem.is_empty() {
             continue;
         }
+        let shard_order = shard_meta.map(|(idx, _)| idx).unwrap_or(0);
         let dir_str = path
             .parent()
             .map(|p| p.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let key = format!("{dir_str}|{}", base_stem.to_ascii_lowercase());
-        groups.entry(key).or_default().push(path);
+        groups.entry(key).or_default().push((shard_order, path));
     }
 
     let mut results = Vec::new();
+    let mut seen_tags = std::collections::HashSet::<String>::new();
     for (_key, mut shards) in groups {
-        shards.sort_by(|a, b| {
-            a.to_string_lossy()
-                .to_ascii_lowercase()
-                .cmp(&b.to_string_lossy().to_ascii_lowercase())
+        shards.sort_by(|(idx_a, a), (idx_b, b)| {
+            idx_a.cmp(idx_b).then_with(|| {
+                a.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.to_string_lossy().to_ascii_lowercase())
+            })
         });
-        let Some(first) = shards.first() else {
+        let Some((_, first)) = shards.first() else {
             continue;
         };
         let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let base_stem = strip_gguf_shard_suffix(stem);
         let tag = format!("gguf/{}", base_stem.replace('\\', "/").trim_matches('/'));
-        if is_invalid_model_tag(&tag) {
+        if is_invalid_model_tag(&tag) || !seen_tags.insert(tag.to_ascii_lowercase()) {
             continue;
         }
 
         let mut total_bytes: i64 = 0;
         let mut hasher = Sha256::new();
         let mut shard_paths = Vec::with_capacity(shards.len());
-        for s in &shards {
+        for (_, s) in &shards {
             let len = fs::metadata(s).map(|m| m.len() as i64).unwrap_or(0);
             total_bytes = total_bytes.saturating_add(len);
             let s_str = s.to_string_lossy().into_owned();
@@ -1490,7 +1811,9 @@ pub fn scan_standalone_gguf_dirs(
         }
         let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
 
-        let gguf_info = gguf::read_gguf_header_from_path(first);
+        let gguf_info = shards
+            .iter()
+            .find_map(|(_, p)| gguf::read_gguf_header_from_path(p));
         let caps = gguf::classify_model(&tag, gguf_info.as_ref(), true);
         let family = gguf_info
             .as_ref()
@@ -1501,7 +1824,8 @@ pub fn scan_standalone_gguf_dirs(
         let quant = gguf_info
             .as_ref()
             .map(|g| g.quantization.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("GGUF"))
+            .or_else(|| gguf::infer_quant_from_filename(base_stem))
             .unwrap_or("GGUF")
             .to_string();
         let param_b = gguf::parse_param_billions_from_tag(&tag, total_bytes, &quant);
@@ -1545,6 +1869,37 @@ pub fn scan_standalone_gguf_dirs(
 mod standalone_gguf_discovery_tests {
     use super::*;
 
+    fn build_minimal_gguf(
+        version: u32,
+        arch: &str,
+        file_type: u32,
+        ctx_len: u32,
+        pad_bytes: usize,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x4655_4747u32.to_le_bytes()); // "GGUF"
+        buf.extend_from_slice(&version.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&3u64.to_le_bytes()); // kv_count
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        push_str(&mut buf, arch);
+        push_str(&mut buf, "general.file_type");
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&file_type.to_le_bytes());
+        push_str(&mut buf, &format!("{arch}.context_length"));
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&ctx_len.to_le_bytes());
+        if buf.len() < pad_bytes {
+            buf.resize(pad_bytes, 0u8);
+        }
+        buf
+    }
+
     #[test]
     fn groups_multishard_gguf_and_ignores_mmproj_and_lora() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1554,16 +1909,169 @@ mod standalone_gguf_discovery_tests {
         let s1 = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00002.gguf");
         let mmproj = model_dir.join("mmproj-BF16.gguf");
         let lora = model_dir.join("adapter-lora-f16.gguf");
-        fs::write(&s2, vec![1u8; 64]).unwrap();
-        fs::write(&s1, vec![2u8; 128]).unwrap();
-        fs::write(&mmproj, vec![3u8; 32]).unwrap();
-        fs::write(&lora, vec![4u8; 32]).unwrap();
+        let part = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00003.gguf.part");
+        let tmp_f = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf.tmp");
+        let incomplete = model_dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf.incomplete");
+        let corrupt = model_dir.join("corrupt-fake.gguf");
+        fs::write(&s2, build_minimal_gguf(3, "deepseek41", 24, 131_072, 256)).unwrap();
+        fs::write(&s1, build_minimal_gguf(3, "deepseek41", 24, 131_072, 384)).unwrap();
+        fs::write(&mmproj, build_minimal_gguf(3, "clip", 32, 4096, 128)).unwrap();
+        fs::write(&lora, build_minimal_gguf(3, "llama", 1, 4096, 128)).unwrap();
+        fs::write(&part, build_minimal_gguf(3, "deepseek41", 24, 131_072, 128)).unwrap();
+        fs::write(&tmp_f, build_minimal_gguf(3, "deepseek41", 24, 131_072, 128)).unwrap();
+        fs::write(
+            &incomplete,
+            build_minimal_gguf(3, "deepseek41", 24, 131_072, 128),
+        )
+        .unwrap();
+        fs::write(&corrupt, b"NOT_A_GGUF_HEADER_AT_ALL_00000000").unwrap();
 
         let found = scan_standalone_gguf_dirs(&[tmp.path().to_path_buf()], 24576);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].tag, "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S");
         assert_eq!(found[0].shard_paths.len(), 2);
         assert!(found[0].shard_paths[0].ends_with("00001-of-00002.gguf"));
-        assert_eq!(found[0].size_bytes, 192);
+        assert_eq!(found[0].size_bytes, 640);
+        assert_eq!(found[0].family, "deepseek41");
+        assert_eq!(found[0].quant, "IQ1_S");
+        assert_eq!(found[0].native_context_length, 131_072);
+    }
+
+    #[test]
+    fn universal_discovery_scans_hf_snapshots_lmstudio_worker_cache_and_offline_ollama_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("home");
+        let fake_lad = tmp.path().join("localappdata");
+        let fake_drive = tmp.path().join("drive_x");
+        let hf_home = tmp.path().join("hf_home");
+        let custom_ollama = fake_drive.join("ollama").join("models");
+
+        // 1. Hugging Face snapshot nested 4 levels deep under HF_HOME/hub/models--*/snapshots/<rev>/Q4_K_M/
+        let hf_snap = hf_home
+            .join("hub")
+            .join("models--org--Qwen4-Exp")
+            .join("snapshots")
+            .join("abc123def")
+            .join("Q4_K_M");
+        fs::create_dir_all(&hf_snap).unwrap();
+        fs::write(
+            hf_snap.join("qwen4exp-00002-of-00003.gguf"),
+            build_minimal_gguf(2, "qwen4exp", 15, 262_144, 300),
+        )
+        .unwrap();
+        fs::write(
+            hf_snap.join("qwen4exp-00001-of-00003.gguf"),
+            build_minimal_gguf(2, "qwen4exp", 15, 262_144, 400),
+        )
+        .unwrap();
+        fs::write(
+            hf_snap.join("qwen4exp-00003-of-00003.gguf"),
+            build_minimal_gguf(2, "qwen4exp", 15, 262_144, 500),
+        )
+        .unwrap();
+        fs::write(
+            hf_snap.join("mmproj-qwen4exp-f16.gguf"),
+            build_minimal_gguf(3, "clip", 1, 4096, 128),
+        )
+        .unwrap();
+
+        // 2. LM Studio cache (~/.lmstudio/models)
+        let lms_dir = fake_home.join(".lmstudio").join("models").join("muse");
+        fs::create_dir_all(&lms_dir).unwrap();
+        fs::write(
+            lms_dir.join("muse-glimmer-MXFP4.gguf"),
+            build_minimal_gguf(3, "muse-glimmer", 38, 65_536, 512),
+        )
+        .unwrap();
+
+        // 3. OfloClusterWorker/model-cache on fixed drive
+        let worker_cache = fake_drive.join("OfloClusterWorker").join("model-cache");
+        fs::create_dir_all(&worker_cache).unwrap();
+        fs::write(
+            worker_cache.join("cached-worker-Q6_K.gguf"),
+            build_minimal_gguf(3, "llama", 18, 32_768, 256),
+        )
+        .unwrap();
+
+        // 4. Offline Ollama store on fixed drive (\ollama\models\manifests + blobs)
+        let ollama_manifest_dir = custom_ollama
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("deepseek-r1");
+        let ollama_blobs_dir = custom_ollama.join("blobs");
+        fs::create_dir_all(&ollama_manifest_dir).unwrap();
+        fs::create_dir_all(&ollama_blobs_dir).unwrap();
+        let blob_bytes = build_minimal_gguf(3, "deepseek41", 24, 131_072, 1024);
+        let blob_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        fs::write(
+            ollama_blobs_dir.join(blob_digest.replace(':', "-")),
+            &blob_bytes,
+        )
+        .unwrap();
+        let manifest_json = serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{
+                "mediaType": "application/vnd.ollama.image.model",
+                "digest": blob_digest,
+                "size": blob_bytes.len()
+            }]
+        });
+        fs::write(
+            ollama_manifest_dir.join("14b"),
+            serde_json::to_string(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let ollama_roots = collect_ollama_model_roots_from(
+            None,
+            None,
+            Some(&fake_home),
+            Some(&fake_lad),
+            std::slice::from_ref(&fake_drive),
+        );
+        assert_eq!(ollama_roots.len(), 1);
+        let mut by_tag = std::collections::BTreeMap::new();
+        scan_ollama_store_root(&ollama_roots[0], 24576, &mut by_tag);
+        assert!(by_tag.contains_key("deepseek-r1:14b"));
+        assert_eq!(by_tag["deepseek-r1:14b"].family, "deepseek41");
+        assert_eq!(by_tag["deepseek-r1:14b"].native_context_length, 131_072);
+
+        let gguf_roots = collect_standalone_gguf_roots_from(
+            &[],
+            &[],
+            Some(&hf_home),
+            None,
+            Some(&fake_home),
+            Some(&fake_lad),
+            std::slice::from_ref(&fake_drive),
+        );
+        let discovered = scan_standalone_gguf_dirs(&gguf_roots, 24576);
+        assert_eq!(discovered.len(), 3, "discovered={:?}", discovered.iter().map(|d| &d.tag).collect::<Vec<_>>());
+
+        let q4 = discovered
+            .iter()
+            .find(|m| m.tag == "gguf/qwen4exp")
+            .expect("HF snapshot multi-shard qwen4exp discovered");
+        assert_eq!(q4.shard_paths.len(), 3);
+        assert_eq!(q4.size_bytes, 1200);
+        assert_eq!(q4.family, "qwen4exp");
+        assert_eq!(q4.quant, "Q4_K_M");
+        assert_eq!(q4.native_context_length, 262_144);
+        assert!(q4.shard_paths[0].ends_with("00001-of-00003.gguf"));
+
+        let mg = discovered
+            .iter()
+            .find(|m| m.tag == "gguf/muse-glimmer-MXFP4")
+            .expect("LM Studio muse-glimmer discovered");
+        assert_eq!(mg.family, "muse-glimmer");
+        assert_eq!(mg.quant, "MXFP4");
+        assert_eq!(mg.native_context_length, 65_536);
+
+        let wc = discovered
+            .iter()
+            .find(|m| m.tag == "gguf/cached-worker-Q6_K")
+            .expect("OfloClusterWorker/model-cache GGUF discovered");
+        assert_eq!(wc.quant, "Q6_K");
     }
 }

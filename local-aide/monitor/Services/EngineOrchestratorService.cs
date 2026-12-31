@@ -36,11 +36,105 @@ public sealed class EngineOrchestratorService : IDisposable
         connectTimeout: TimeSpan.FromSeconds(3));
     private int _disposed;
 
-    // Injectable delegates for deterministic rollback & Rust resolver unit tests
+    // Injectable delegates for deterministic rollback, clustered RPC reconfigure & Rust resolver unit tests
     public Func<long>? EffectiveVramMbProvider { get; set; }
+    internal Func<long>? LocalSoloVramMbProviderOverride { get; set; }
     internal Func<string, string[], CancellationToken, Task<(int ExitCode, string Stderr)>>? SwitchRunnerOverride { get; set; }
     internal Func<int, string, CancellationToken, Task<bool>>? HealthProbeOverride { get; set; }
     internal Func<string?>? RustMcpExeResolverOverride { get; set; }
+    internal HttpClient? ClusterHttpClientOverride { get; set; }
+    internal int ClusterPipelinePollDelayMs { get; set; } = 1000;
+    internal int ClusterPipelineMaxPolls { get; set; } = 240;
+
+    internal static string NormalizeEngineMode(string? rawMode, string? modelTag = null)
+    {
+        if (!string.IsNullOrWhiteSpace(modelTag)
+            && modelTag.Trim().StartsWith("gguf/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "oflo-engine";
+        }
+        string clean = (rawMode ?? "").Trim().ToLowerInvariant();
+        return clean switch
+        {
+            "ollama" => "ollama",
+            _ => "oflo-engine"
+        };
+    }
+
+    internal static (int RouterPort, int EnginePort) ReadConfiguredEnginePorts(string? engineDir)
+    {
+        int routerPort = 11434;
+        int enginePort = 11436;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(engineDir))
+            {
+                string cfgPath = Path.Combine(engineDir, "engine-config.json");
+                if (File.Exists(cfgPath))
+                {
+                    string raw = File.ReadAllText(cfgPath).TrimStart('\uFEFF');
+                    using var doc = System.Text.Json.JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        if (doc.RootElement.TryGetProperty("routerPort", out var rp)
+                            && rp.ValueKind == System.Text.Json.JsonValueKind.Number
+                            && rp.TryGetInt32(out int rpVal)
+                            && rpVal is >= 1 and <= 65535)
+                        {
+                            routerPort = rpVal;
+                        }
+                        if (doc.RootElement.TryGetProperty("enginePort", out var ep)
+                            && ep.ValueKind == System.Text.Json.JsonValueKind.Number
+                            && ep.TryGetInt32(out int epVal)
+                            && epVal is >= 1 and <= 65535)
+                        {
+                            enginePort = epVal;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return (routerPort, enginePort);
+    }
+
+    internal static bool ModelTagsMatch(string? liveModel, string? targetTag)
+    {
+        string a = (liveModel ?? "").Trim();
+        string b = (targetTag ?? "").Trim();
+        if (string.IsNullOrEmpty(b)) return true;
+        if (string.IsNullOrEmpty(a)) return false;
+        if (a.Equals(b, StringComparison.OrdinalIgnoreCase)) return true;
+
+        static string StripGgufStem(string raw)
+        {
+            string s = raw.Trim().Replace('\\', '/');
+            if (s.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase))
+                s = s[5..];
+            int slash = s.LastIndexOf('/');
+            if (slash >= 0 && slash + 1 < s.Length)
+                s = s[(slash + 1)..];
+            if (s.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                s = s[..^5];
+            return s.Trim();
+        }
+
+        string sa = StripGgufStem(a);
+        string sb = StripGgufStem(b);
+        return !string.IsNullOrEmpty(sa) && sa.Equals(sb, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsReadyInferencePoolMode(string? poolMode)
+    {
+        string clean = (poolMode ?? "").Trim().Replace("-", "_").ToLowerInvariant();
+        return clean is "pipeline_split" or "pipelinesplit"
+            or "wired_rpc" or "wiredrpc"
+            or "wifi_rpc" or "wifirpc"
+            or "hybrid"
+            or "parallel_slots" or "parallelslots"
+            or "speculative_draft" or "speculativedraft"
+            or "solo";
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     private struct MEMORYSTATUSEX
@@ -203,6 +297,10 @@ public sealed class EngineOrchestratorService : IDisposable
             args.Add(modelsDir);
         }
 
+        // Always prefer native v8 oflo-engine over legacy llama-server
+        args.Add("--engine");
+        args.Add("oflo-engine");
+
         return args.ToArray();
     }
 
@@ -239,19 +337,24 @@ public sealed class EngineOrchestratorService : IDisposable
                 gpuVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
             long freeRamMb = ProbeAvailableSystemRamMb();
 
-            ActiveModelSelection targetModel = prevConfig.ActiveModel;
+            ActiveModelSelection targetModel = prevConfig.ActiveModel with
+            {
+                EngineMode = NormalizeEngineMode(prevConfig.ActiveModel.EngineMode, prevConfig.ActiveModel.Tag)
+            };
             GgufHeaderInfo? gguf = prevConfig.ActiveModel.Gguf;
             if (!string.IsNullOrWhiteSpace(modelTag))
             {
                 var found = _catalog.FindByTag(modelTag, gpuVramMb);
                 if (found == null)
                 {
-                    return new EngineApplyResult(false, $"Model '{modelTag}' not found in local Ollama store.", prevConfig, false, "model_not_found");
+                    return new EngineApplyResult(false, $"Model '{modelTag}' not found in local Ollama or GGUF model catalog.", prevConfig, false, "model_not_found");
                 }
-                string engineMode = found.Capabilities.CanStageForLlamaServer
+                bool isStandaloneGgufModel = found.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
+                bool canStageNativeEngine = isStandaloneGgufModel || found.Capabilities.CanStageForLlamaServer;
+                string engineMode = canStageNativeEngine
                     ? "oflo-engine"
                     : (allowOllamaFallback ? "ollama" : "oflo-engine");
-                if (!found.Capabilities.CanStageForLlamaServer && !allowOllamaFallback)
+                if (!canStageNativeEngine && !allowOllamaFallback)
                 {
                     return new EngineApplyResult(false, $"Model '{modelTag}' cannot stage into oflo-engine: {found.Capabilities.FallbackReason}", prevConfig, false, found.Capabilities.FallbackReason);
                 }
@@ -266,7 +369,7 @@ public sealed class EngineOrchestratorService : IDisposable
                     NativeContextLength: found.NativeContextLength,
                     GgufPaths: found.ShardPaths,
                     Capabilities: found.Capabilities,
-                    EngineMode: engineMode,
+                    EngineMode: NormalizeEngineMode(engineMode, found.Tag),
                     Gguf: found.Gguf);
             }
 
@@ -325,33 +428,43 @@ public sealed class EngineOrchestratorService : IDisposable
             string? failureDetail = null;
             try
             {
-                string engineTarget = string.Equals(saved.ActiveModel.EngineMode, "ollama", StringComparison.OrdinalIgnoreCase)
-                    ? "ollama"
-                    : "oflo-engine";
+                string engineTarget = NormalizeEngineMode(saved.ActiveModel.EngineMode, saved.ActiveModel.Tag);
+                var (routerPort, enginePort) = ReadConfiguredEnginePorts(engineDir);
 
                 // In Cluster Server or Host mode, when a model exceeds local solo GPU VRAM (>85% of solo VRAM),
-                // let the local cluster orchestrator (:11438) launch oflo-engine in cross-PC PipelineSplit/Hybrid
-                // instead of failing a solo load.
-                bool isClusterServer = (saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved))
-                    || saved.Role == OfloRole.Host;
+                // or ForcePipelinePool is enabled, let the local cluster orchestrator (:11438) launch native
+                // oflo-engine across the RPC/cluster pool instead of attempting a solo load or legacy llama-server.
+                bool isClusterServerRole = saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved);
+                bool isClusterServer = isClusterServerRole || saved.Role == OfloRole.Host;
                 bool needsClusterPipeline = false;
-                if (isClusterServer && (engineTarget == "oflo-engine" || engineTarget == "llama-server"))
+                if (isClusterServer && engineTarget == "oflo-engine")
                 {
-                    long localSoloVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
-                    needsClusterPipeline = localSoloVramMb > 0
+                    long localSoloVramMb = LocalSoloVramMbProviderOverride != null
+                        ? LocalSoloVramMbProviderOverride()
+                        : OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+                    bool exceedsSoloVram = localSoloVramMb > 0
                         && saved.ActiveModel.SizeBytes > (long)(localSoloVramMb * 0.85 * 1024.0 * 1024.0);
+                    bool forcePool = saved.Cluster?.ForcePipelinePool == true;
+                    needsClusterPipeline = isClusterServerRole || exceedsSoloVram || forcePool;
                 }
 
                 if (needsClusterPipeline)
                 {
-                    bool pipelineOk = await TryApplyViaClusterPipelineAsync(saved, ct);
+                    var (attempted, pipelineOk, activePoolMode, pipelineErr) =
+                        await TryApplyViaClusterPipelineAsync(saved, routerPort, enginePort, ct);
                     if (pipelineOk)
                     {
                         try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
+                        string modeLabel = string.IsNullOrWhiteSpace(activePoolMode) ? "PipelineSplit" : activePoolMode;
                         return new EngineApplyResult(
                             true,
-                            $"Engine ready (PipelineSplit): {saved.ActiveModel.Tag} across cluster GPUs ({saved.Slots.ResolvedCount} slots).",
+                            $"Engine ready ({modeLabel}): {saved.ActiveModel.Tag} across cluster GPUs on oflo-engine ({saved.Slots.ResolvedCount} slots).",
                             saved);
+                    }
+                    if (attempted && !string.IsNullOrWhiteSpace(pipelineErr))
+                    {
+                        failureDetail = pipelineErr;
+                        return await RollbackAsync(prevConfig, engineDir, engCfgPath, engBakPath, hadEngCfg, failureDetail);
                     }
                 }
 
@@ -361,7 +474,7 @@ public sealed class EngineOrchestratorService : IDisposable
                     targetConfig: saved,
                     engineTarget: engineTarget,
                     ct: ct);
-                bool healthy = exitCode == 0 && await ProbeRouterHealthAsync(11434, engineTarget, ct);
+                bool healthy = exitCode == 0 && await ProbeRouterHealthAsync(routerPort, engineTarget, ct, enginePort);
 
                 if (healthy)
                 {
@@ -374,10 +487,10 @@ public sealed class EngineOrchestratorService : IDisposable
                         saved);
                 }
 
-                // Optional graceful Ollama fallback if oflo-engine rejected an unsupported GGUF arch
+                // Optional graceful Ollama fallback if oflo-engine rejected an unsupported GGUF arch.
                 // Never fall back to Ollama for standalone gguf/ models (Ollama has no manifest for them).
                 bool isStandaloneGguf = saved.ActiveModel.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
-                if ((engineTarget == "oflo-engine" || engineTarget == "llama-server") && allowOllamaFallback && !isStandaloneGguf)
+                if (engineTarget == "oflo-engine" && allowOllamaFallback && !isStandaloneGguf)
                 {
                     var fallbackCfg = saved with
                     {
@@ -390,7 +503,7 @@ public sealed class EngineOrchestratorService : IDisposable
                         targetConfig: saved,
                         engineTarget: "ollama",
                         ct: ct);
-                    bool fbOk = fbExit == 0 && await ProbeRouterHealthAsync(11434, "ollama", ct);
+                    bool fbOk = fbExit == 0 && await ProbeRouterHealthAsync(routerPort, "ollama", ct, enginePort);
                     if (fbOk)
                     {
                         try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
@@ -402,7 +515,9 @@ public sealed class EngineOrchestratorService : IDisposable
                     stderr = $"{stderr}\nFallback error: {fbErr}".Trim();
                 }
 
-                failureDetail = string.IsNullOrWhiteSpace(stderr) ? $"Exit code {exitCode}" : stderr;
+                failureDetail = string.IsNullOrWhiteSpace(stderr)
+                    ? $"[OFLO_ERR_ENGINE_UNAVAILABLE] Exit code {exitCode}"
+                    : stderr;
             }
             catch (OperationCanceledException)
             {
@@ -447,9 +562,8 @@ public sealed class EngineOrchestratorService : IDisposable
             try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
         }
 
-        string prevEngine = string.Equals(prevConfig.ActiveModel.EngineMode, "ollama", StringComparison.OrdinalIgnoreCase)
-            ? "ollama"
-            : "oflo-engine";
+        string prevEngine = NormalizeEngineMode(prevConfig.ActiveModel.EngineMode, prevConfig.ActiveModel.Tag);
+        var (routerPort, enginePort) = ReadConfiguredEnginePorts(engineDir);
 
         bool restoredHealthy = false;
         try
@@ -464,7 +578,7 @@ public sealed class EngineOrchestratorService : IDisposable
             {
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(rollbackCts.Token);
                 probeCts.CancelAfter(TimeSpan.FromSeconds(15));
-                restoredHealthy = await ProbeRouterHealthAsync(11434, prevEngine, probeCts.Token);
+                restoredHealthy = await ProbeRouterHealthAsync(routerPort, prevEngine, probeCts.Token, enginePort);
             }
         }
         catch (Exception rbEx)
@@ -494,9 +608,9 @@ public sealed class EngineOrchestratorService : IDisposable
         if (SwitchRunnerOverride != null)
             return await SwitchRunnerOverride(engineDir, nodeFallbackArgs, ct);
 
-        // Native Rust hot path: invoke oflo-mcp.exe switch-engine --model <tag> --slots <auto|N> (zero Node.js dependency!)
-        bool useRustHotPath = (string.Equals(engineTarget, "oflo-engine", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(engineTarget, "llama-server", StringComparison.OrdinalIgnoreCase))
+        // Native Rust hot path: invoke oflo-mcp.exe switch-engine --model <tag> --slots <auto|N> --engine oflo-engine
+        string normalizedTarget = NormalizeEngineMode(engineTarget, targetConfig?.ActiveModel.Tag);
+        bool useRustHotPath = string.Equals(normalizedTarget, "oflo-engine", StringComparison.OrdinalIgnoreCase)
             && targetConfig != null
             && !string.IsNullOrWhiteSpace(targetConfig.ActiveModel.Tag);
         string? rustMcpExe = useRustHotPath ? ResolveRustMcpExe() : null;
@@ -558,7 +672,7 @@ public sealed class EngineOrchestratorService : IDisposable
                 throw;
             return (124, $"{runnerLabel} timed out after 110s");
         }
-        // Detached daemons (llama-server / jstack-router) spawned by switch-engine may inherit
+        // Detached daemons (oflo-engine / jstack-router) spawned by switch-engine may inherit
         // stdout/stderr pipe handles; bound the post-exit pipe drain so we never hang waiting for EOF.
         await ObservePipeTasksAsync(errTask, outTask, 750);
         string stderr = errTask.IsCompletedSuccessfully ? errTask.Result.Trim() : "";
@@ -594,14 +708,17 @@ public sealed class EngineOrchestratorService : IDisposable
         }
     }
 
-    private async Task<bool> ProbeRouterHealthAsync(int routerPort, string engineMode, CancellationToken ct)
+    private async Task<bool> ProbeRouterHealthAsync(int routerPort, string engineMode, CancellationToken ct, int enginePort = 11436)
     {
         if (HealthProbeOverride != null)
             return await HealthProbeOverride(routerPort, engineMode, ct);
 
-        string url = engineMode == "ollama"
+        var http = ClusterHttpClientOverride ?? _http;
+        string normalizedMode = NormalizeEngineMode(engineMode);
+        string primaryUrl = normalizedMode == "ollama"
             ? $"http://127.0.0.1:{routerPort}/api/tags"
             : $"http://127.0.0.1:{routerPort}/router/health";
+        string directFallbackUrl = $"http://127.0.0.1:{enginePort}/health";
 
         for (int i = 0; i < 45; i++)
         {
@@ -610,8 +727,15 @@ public sealed class EngineOrchestratorService : IDisposable
             {
                 using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 reqCts.CancelAfter(TimeSpan.FromSeconds(3));
-                using var resp = await _http.GetAsync(url, reqCts.Token);
+                using var resp = await http.GetAsync(primaryUrl, reqCts.Token);
                 if (resp.IsSuccessStatusCode) return true;
+                if (normalizedMode != "ollama"
+                    && (resp.StatusCode == System.Net.HttpStatusCode.NotFound
+                        || resp.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed))
+                {
+                    using var directResp = await http.GetAsync(directFallbackUrl, reqCts.Token);
+                    if (directResp.IsSuccessStatusCode) return true;
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -623,85 +747,168 @@ public sealed class EngineOrchestratorService : IDisposable
         return false;
     }
 
-    private async Task<bool> TryApplyViaClusterPipelineAsync(OfloConfig targetConfig, CancellationToken ct)
+    private static bool TryExtractFatalClusterError(System.Text.Json.JsonElement root, out string fatalError)
     {
-        if (SwitchRunnerOverride != null) return false;
+        fatalError = "";
+        static bool IsFatal(string? s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return s.Contains("OFLO_ERR_ENGINE_SPAWN_FAILED", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("OFLO_ERR_PORT_SQUATTER", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("OFLO_ERR_WATCHDOG_OPEN", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("OFLO_ERR_AUTH_INVALID", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("executable not found", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("failed to spawn", StringComparison.OrdinalIgnoreCase);
+        }
+
+        foreach (string key in new[] { "clusterError", "cluster_error", "localWorkerError", "local_worker_error" })
+        {
+            if (root.TryGetProperty(key, out var el) && el.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                string val = (el.GetString() ?? "").Trim();
+                if (IsFatal(val))
+                {
+                    fatalError = val;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private async Task<(bool Attempted, bool Ok, string PoolMode, string? ErrorDetail)> TryApplyViaClusterPipelineAsync(
+        OfloConfig targetConfig,
+        int routerPort,
+        int enginePort,
+        CancellationToken ct)
+    {
+        if (SwitchRunnerOverride != null && ClusterHttpClientOverride == null)
+            return (false, false, "", null);
+
+        var http = ClusterHttpClientOverride ?? _http;
+        int coordPort = targetConfig.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+            ? targetConfig.Cluster.CoordinatorPort
+            : ClusterConfigDto.DefaultCoordinatorPort;
+        string coordBase = $"http://127.0.0.1:{coordPort}";
+        string routerBase = $"http://127.0.0.1:{routerPort}";
+        string directEngineBase = $"http://127.0.0.1:{enginePort}";
+
         try
         {
             string token = (_configStore.LoadSecrets().HostAuthToken ?? "").Trim();
+            if (string.IsNullOrEmpty(token))
+                token = _configStore.EnsureHostAuthToken();
 
-            // Confirm cluster daemon :11438 has at least one online contributing RPC-ready remote worker
-            using (var stReq = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:11438/oflo/cluster/status"))
+            // Confirm cluster daemon (:11438) has at least one online contributing RPC/pool-ready remote worker
+            using (var stReq = new HttpRequestMessage(HttpMethod.Get, $"{coordBase}/oflo/cluster/status"))
             {
                 if (!string.IsNullOrEmpty(token))
                     stReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
                 using var stCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 stCts.CancelAfter(TimeSpan.FromSeconds(4));
-                using var stResp = await _http.SendAsync(stReq, stCts.Token);
-                if (!stResp.IsSuccessStatusCode) return false;
+                using var stResp = await http.SendAsync(stReq, stCts.Token);
+                if (!stResp.IsSuccessStatusCode) return (false, false, "", null);
                 using var doc = System.Text.Json.JsonDocument.Parse(await stResp.Content.ReadAsStringAsync(stCts.Token));
                 bool hasRpcWorker = false;
                 if (doc.RootElement.TryGetProperty("leases", out var leases) && leases.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
                     foreach (var l in leases.EnumerateArray())
                     {
+                        if (l.TryGetProperty("leaseState", out var ls) && ls.ValueKind == System.Text.Json.JsonValueKind.String)
+                        {
+                            string stateVal = (ls.GetString() ?? "").Trim();
+                            if (stateVal.Equals("expired", StringComparison.OrdinalIgnoreCase)
+                                || stateVal.Equals("opted_out", StringComparison.OrdinalIgnoreCase)
+                                || stateVal.Equals("optedOut", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                        }
                         if (l.TryGetProperty("capability", out var cap)
                             && cap.TryGetProperty("online", out var on) && on.ValueKind == System.Text.Json.JsonValueKind.True
-                            && cap.TryGetProperty("contributeHardware", out var ch) && ch.ValueKind == System.Text.Json.JsonValueKind.True
-                            && cap.TryGetProperty("rpcServerReady", out var rr) && rr.ValueKind == System.Text.Json.JsonValueKind.True)
+                            && cap.TryGetProperty("contributeHardware", out var ch) && ch.ValueKind == System.Text.Json.JsonValueKind.True)
                         {
-                            hasRpcWorker = true;
-                            break;
+                            bool rpcReady = (cap.TryGetProperty("rpcServerReady", out var rr) && rr.ValueKind == System.Text.Json.JsonValueKind.True)
+                                || (cap.TryGetProperty("rpc_server_ready", out var rrs) && rrs.ValueKind == System.Text.Json.JsonValueKind.True)
+                                || (cap.TryGetProperty("rpcServerPort", out var rp) && rp.ValueKind == System.Text.Json.JsonValueKind.Number && rp.TryGetInt32(out int rpPort) && rpPort > 0);
+                            if (rpcReady)
+                            {
+                                hasRpcWorker = true;
+                                break;
+                            }
                         }
                     }
                 }
-                if (!hasRpcWorker) return false;
+                if (!hasRpcWorker) return (false, false, "", null);
             }
 
-            // Trigger immediate ModelChanged reconcile -> PipelineSplit (--rpc --split-mode layer --tensor-split ...)
-            using (var rbReq = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:11438/oflo/cluster/rebalance"))
+            // Trigger immediate ModelChanged reconcile -> native oflo-engine RPC pool / Hybrid reconfigure
+            using (var rbReq = new HttpRequestMessage(HttpMethod.Post, $"{coordBase}/oflo/cluster/rebalance"))
             {
                 if (!string.IsNullOrEmpty(token))
                     rbReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
                 rbReq.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
                 using var rbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 rbCts.CancelAfter(TimeSpan.FromSeconds(4));
-                using var rbResp = await _http.SendAsync(rbReq, rbCts.Token);
-                if (!rbResp.IsSuccessStatusCode) return false;
+                using var rbResp = await http.SendAsync(rbReq, rbCts.Token);
+                if (!rbResp.IsSuccessStatusCode)
+                    return (true, false, "", $"[OFLO_ERR_CLUSTER_CONFLICT] Cluster rebalance rejected (HTTP {(int)rbResp.StatusCode}).");
             }
 
-            // Wait up to 240s for PipelineSplit/Hybrid llama-server + jstack-router to become healthy with the new model
+            // Wait for oflo-engine + jstack-router to finish RPC reconfigure and become healthy with the new model
             string wantTag = (targetConfig.ActiveModel.Tag ?? "").Trim();
-            for (int i = 0; i < 240; i++)
+            int maxPolls = Math.Max(1, ClusterPipelineMaxPolls);
+            int pollDelayMs = Math.Clamp(ClusterPipelinePollDelayMs, 0, 5000);
+            string lastObservedPoolMode = "";
+            for (int i = 0; i < maxPolls; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                await Task.Delay(1000, ct);
+                if (pollDelayMs > 0)
+                    await Task.Delay(pollDelayMs, ct);
                 try
                 {
                     using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     pollCts.CancelAfter(TimeSpan.FromSeconds(4));
-                    using var cReq = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:11438/oflo/cluster/status");
+                    using var cReq = new HttpRequestMessage(HttpMethod.Get, $"{coordBase}/oflo/cluster/status");
                     if (!string.IsNullOrEmpty(token))
                         cReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
-                    using var cResp = await _http.SendAsync(cReq, pollCts.Token);
+                    using var cResp = await http.SendAsync(cReq, pollCts.Token);
                     if (!cResp.IsSuccessStatusCode) continue;
                     using var cDoc = System.Text.Json.JsonDocument.Parse(await cResp.Content.ReadAsStringAsync(pollCts.Token));
-                    string poolMode = cDoc.RootElement.TryGetProperty("inferencePoolMode", out var pm) ? (pm.GetString() ?? "") : "";
-                    bool isReadyPoolMode = poolMode.Equals("pipeline_split", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("wired_rpc", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("wifi_rpc", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase)
-                        || poolMode.Equals("solo", StringComparison.OrdinalIgnoreCase);
-                    if (!isReadyPoolMode) continue;
+                    if (TryExtractFatalClusterError(cDoc.RootElement, out string fatalErr))
+                        return (true, false, lastObservedPoolMode, fatalErr);
 
-                    using var rResp = await _http.GetAsync("http://127.0.0.1:11434/router/status", pollCts.Token);
+                    string poolMode = cDoc.RootElement.TryGetProperty("inferencePoolMode", out var pm)
+                        ? (pm.GetString() ?? "")
+                        : (cDoc.RootElement.TryGetProperty("inference_pool_mode", out var pms) ? (pms.GetString() ?? "") : "");
+                    if (!string.IsNullOrWhiteSpace(poolMode))
+                        lastObservedPoolMode = poolMode;
+                    if (!IsReadyInferencePoolMode(poolMode)) continue;
+
+                    using var rResp = await http.GetAsync($"{routerBase}/router/status", pollCts.Token);
                     if (!rResp.IsSuccessStatusCode) continue;
                     using var rDoc = System.Text.Json.JsonDocument.Parse(await rResp.Content.ReadAsStringAsync(pollCts.Token));
+                    if (rDoc.RootElement.TryGetProperty("rpcReconfiguring", out var rcEl) && rcEl.ValueKind == System.Text.Json.JsonValueKind.True)
+                        continue;
+                    if (rDoc.RootElement.TryGetProperty("locked", out var lkEl) && lkEl.ValueKind == System.Text.Json.JsonValueKind.True)
+                        continue;
+
                     string liveModel = rDoc.RootElement.TryGetProperty("model", out var lm) ? (lm.GetString() ?? "") : "";
-                    if (string.IsNullOrEmpty(wantTag) || liveModel.Equals(wantTag, StringComparison.OrdinalIgnoreCase))
+                    if (ModelTagsMatch(liveModel, wantTag))
                     {
-                        using var hResp = await _http.GetAsync("http://127.0.0.1:11436/health", pollCts.Token);
-                        if (hResp.IsSuccessStatusCode) return true;
+                        // Probe jstack-router /router/health first (authoritative for BOTH in-process v8 oflo-engine
+                        // and external oflo-engine :11436, avoiding false failure when legacy :11436 is not used).
+                        using var rhResp = await http.GetAsync($"{routerBase}/router/health", pollCts.Token);
+                        if (rhResp.IsSuccessStatusCode)
+                            return (true, true, poolMode, null);
+
+                        if (rhResp.StatusCode == System.Net.HttpStatusCode.NotFound
+                            || rhResp.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed)
+                        {
+                            using var hResp = await http.GetAsync($"{directEngineBase}/health", pollCts.Token);
+                            if (hResp.IsSuccessStatusCode)
+                                return (true, true, poolMode, null);
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -710,13 +917,16 @@ public sealed class EngineOrchestratorService : IDisposable
                 }
                 catch { }
             }
+            return (true, false, lastObservedPoolMode, "[OFLO_ERR_ENGINE_UNAVAILABLE] Cluster RPC pool reconfigure timed out before oflo-engine became healthy.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch { }
-        return false;
+        catch (Exception ex)
+        {
+            return (false, false, "", ex.Message);
+        }
     }
 
     private async Task TriggerClusterRebalanceFireAndForgetAsync()
@@ -724,13 +934,20 @@ public sealed class EngineOrchestratorService : IDisposable
         if (Volatile.Read(ref _disposed) != 0) return;
         try
         {
+            var cfg = _configStore.Load();
+            int coordPort = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                ? cfg.Cluster.CoordinatorPort
+                : ClusterConfigDto.DefaultCoordinatorPort;
             string token = (_configStore.LoadSecrets().HostAuthToken ?? "").Trim();
+            if (string.IsNullOrEmpty(token))
+                token = _configStore.EnsureHostAuthToken();
+            var http = ClusterHttpClientOverride ?? _http;
             using var reqCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            using var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:11438/oflo/cluster/rebalance");
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{coordPort}/oflo/cluster/rebalance");
             if (!string.IsNullOrEmpty(token))
                 req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
             req.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
-            using var _ = await _http.SendAsync(req, reqCts.Token);
+            using var _ = await http.SendAsync(req, reqCts.Token);
         }
         catch { }
     }
