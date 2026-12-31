@@ -64,7 +64,23 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterAllPorts = @(11434, 11435, 11437, 11438, 11440, 11441, 11442, 50052)
+    $clusterAllPorts = @(11434, 11435, 11436, 11437, 11438, 11440, 11441, 11442, 50052)
+
+    # Remove any conflicting inbound Block rules for Oflo executables (Windows Firewall evaluates Block before Allow)
+    if (-not $simOnly) {
+        try {
+            $ofloBlockPat = '(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode)\.exe$'
+            foreach ($br in (Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)) {
+                try {
+                    $af = $br | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+                    if ($af -and $af.Program -and ($af.Program -match $ofloBlockPat)) {
+                        Remove-NetFirewallRule -Name $br.Name -ErrorAction SilentlyContinue
+                        $changes++
+                    }
+                } catch {}
+            }
+        } catch {}
+    }
     $effectivePorts = New-Object System.Collections.ArrayList
     foreach ($p in $Ports) { if ($effectivePorts -notcontains [int]$p) { [void]$effectivePorts.Add([int]$p) } }
     foreach ($cp in $clusterAllPorts) { if ($effectivePorts -notcontains $cp) { [void]$effectivePorts.Add($cp) } }

@@ -273,3 +273,29 @@ fn prefer_v8_default_is_true_and_host_cluster_modes_bind_lan_wildcard() {
         "127.0.0.1"
     );
 }
+
+#[test]
+fn canonical_multi_shard_gguf_stages_in_place_without_copying() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let models_dir = tmp.path().join("models");
+    let engine_dir = tmp.path().join("engine");
+    fs::create_dir_all(&models_dir).unwrap();
+    fs::create_dir_all(&engine_dir).unwrap();
+
+    let mut shard_paths = Vec::new();
+    for i in 1..=5 {
+        let p = models_dir.join(format!("DeepSeek-V4.1-Flash-{i:05}-of-00005.gguf"));
+        fs::write(&p, vec![i as u8; 16]).unwrap();
+        shard_paths.push(p.to_string_lossy().into_owned());
+    }
+
+    let (first, total_bytes, staged) =
+        stage_shards_dir_atomic(&engine_dir, &shard_paths).expect("canonical in-place stage");
+    assert_eq!(first, shard_paths[0]);
+    assert_eq!(total_bytes, 80);
+    assert_eq!(staged.len(), 5);
+    assert!(
+        !engine_dir.join("active-shards").exists(),
+        "canonical multi-shard GGUFs must open in place with zero copy onto engine_dir"
+    );
+}

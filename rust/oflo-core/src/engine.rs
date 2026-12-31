@@ -1123,6 +1123,71 @@ pub fn build_llama_server_args(
     a
 }
 
+/// Returns true when every shard already resides in the same directory with contiguous canonical
+/// `*-00001-of-0000N.gguf` .. `*-0000N-of-0000N.gguf` filenames so the engine can open shard 1
+/// in place with zero copying and zero cross-drive disk usage.
+fn shards_already_canonical_in_place(shard_paths: &[String]) -> bool {
+    if shard_paths.len() < 2 {
+        return false;
+    }
+    let total = shard_paths.len();
+    let first = Path::new(&shard_paths[0]);
+    let Some(parent0) = first.parent() else {
+        return false;
+    };
+    let Some(name0) = first.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let suffix0 = format!("-00001-of-{total:05}.gguf");
+    let lower0 = name0.to_ascii_lowercase();
+    if !lower0.ends_with(&suffix0) || name0.len() <= suffix0.len() {
+        return false;
+    }
+    let prefix = &name0[..name0.len() - suffix0.len()];
+    for (idx, p_str) in shard_paths.iter().enumerate() {
+        let p = Path::new(p_str);
+        if p.parent() != Some(parent0) {
+            return false;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let expected_suffix = format!("-{:05}-of-{total:05}.gguf", idx + 1);
+        if name.len() != prefix.len() + expected_suffix.len() {
+            return false;
+        }
+        if !name[..prefix.len()].eq_ignore_ascii_case(prefix)
+            || !name[prefix.len()..].eq_ignore_ascii_case(&expected_suffix)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true when two paths appear to live on different Windows drive letters (e.g. `D:` vs `C:`).
+fn is_different_windows_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let drive_of = |p: &Path| -> Option<String> {
+            match p.components().next()? {
+                Component::Prefix(pref) => Some(pref.as_os_str().to_string_lossy().to_ascii_uppercase()),
+                _ => None,
+            }
+        };
+        match (drive_of(a), drive_of(b)) {
+            (Some(da), Some(db)) => da != db,
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// Atomically stages a multi-shard GGUF directory (`active-shards.tmp-<pid>-<seq>` ->
 /// atomic swap with `active-shards` preserving rollback on failure) and returns
 /// `(first_shard_path, total_bytes, staged_entries_json)`.
@@ -1136,11 +1201,45 @@ fn stage_shards_dir_atomic(
     if shard_paths.is_empty() {
         return Err("No shard paths provided for atomic staging.".to_string());
     }
-    fs::create_dir_all(engine_dir).map_err(|e| e.to_string())?;
+
+    // Zero-copy fast path: if shards already live in one directory with canonical
+    // `*-00001-of-0000N.gguf` names (e.g. multi-hundred-GB models on D:\models), open them
+    // directly in place instead of copying across drives onto C: (prevents os error 112).
+    if shards_already_canonical_in_place(shard_paths) {
+        let mut staged = Vec::with_capacity(shard_paths.len());
+        let mut total_bytes = 0u64;
+        for src in shard_paths {
+            let src_path = Path::new(src);
+            let sz = fs::metadata(src_path)
+                .map_err(|e| format!("Missing GGUF shard '{src}': {e}"))?
+                .len();
+            let name = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf")
+                .to_string();
+            total_bytes = total_bytes.saturating_add(sz);
+            staged.push(json!({ "name": name, "size": sz }));
+        }
+        return Ok((shard_paths[0].clone(), total_bytes, staged));
+    }
+
+    // For non-canonical blobs (e.g. Ollama sha256-*), keep staging on the SAME volume as shard 0
+    // when engine_dir is on another drive so hard_link succeeds in O(1) with 0 extra disk bytes.
+    let effective_stage_root = if is_different_windows_drive(Path::new(&shard_paths[0]), engine_dir) {
+        Path::new(&shard_paths[0])
+            .parent()
+            .map(|p| p.join(".oflo-stage"))
+            .unwrap_or_else(|| engine_dir.to_path_buf())
+    } else {
+        engine_dir.to_path_buf()
+    };
+
+    fs::create_dir_all(&effective_stage_root).map_err(|e| e.to_string())?;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = engine_dir.join(format!("active-shards.tmp-{}-{seq}", std::process::id()));
-    let cur_dir = engine_dir.join("active-shards");
-    let prev_dir = engine_dir.join("active-shards.prev");
+    let tmp_dir = effective_stage_root.join(format!("active-shards.tmp-{}-{seq}", std::process::id()));
+    let cur_dir = effective_stage_root.join("active-shards");
+    let prev_dir = effective_stage_root.join("active-shards.prev");
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
