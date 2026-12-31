@@ -949,3 +949,450 @@ extern "C" __global__ __launch_bounds__(CTA_THREADS, 2) void oflo_moe_prefill_bu
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 3. [Additive V2] Generalized MoE Router + Group-Limited Top-K + Mailbox Emitter
+//    Supports:
+//    - gating_func: 1 = softmax, 2 = sigmoid, 4 = sqrt(softplus(x)) (DeepSeek-V4/V4.1)
+//    - router_bias (exp_probs_b): added ONLY for selection, NEVER to emitted weights
+//    - n_groups / topk_groups: DeepSeek-V3/V4 sum of top-2 biased scores per group
+//    - norm_topk_prob + routed_scaling_factor
+//    - Canonical ascending expert_id sort + zero-miss fast path + cached mailbox wakeup
+//    Grid: (1, 1, 1), Block: (256, 1, 1) — STACK:0 LOCAL:0
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void oflo_moe_router_mailbox_v2_f32(
+    const float* __restrict__ router_logits,       // [batch_tokens, n_experts]
+    const float* __restrict__ router_bias,         // [n_experts] nullable (exp_probs_b)
+    const uint32_t* __restrict__ cache_dir,        // [n_experts] VRAM slot idx or OFLO_CACHE_MISS_SENTINEL
+    const float* __restrict__ act_in_gpu,          // [batch_tokens, hidden_dim] FP32
+    float* __restrict__ act_in_pinned,             // [batch_tokens, hidden_dim] mapped cached host FP32 (nullable)
+    uint32_t* __restrict__ hit_expert_ids,         // [OFLO_MAILBOX_MAX_MISSES]
+    uint32_t* __restrict__ hit_slot_ids,           // [OFLO_MAILBOX_MAX_MISSES]
+    uint32_t* __restrict__ hit_token_masks,        // [OFLO_MAILBOX_MAX_MISSES]
+    float* __restrict__ hit_router_weights,        // [OFLO_MAILBOX_MAX_MISSES * OFLO_MAILBOX_MAX_BATCH]
+    uint32_t* __restrict__ hit_count_out,          // [1]
+    CudaMailboxControlBlock* __restrict__ mailbox, // nullable for VRAM-only models
+    uint32_t layer_idx,
+    uint32_t batch_tokens,
+    uint32_t hidden_dim,
+    uint32_t n_experts,
+    uint32_t top_k,
+    uint32_t gating_func,                          // 1=softmax, 2=sigmoid, 4=sqrt(softplus(x))
+    uint32_t n_groups,                             // <=1 disables grouping; 2..64 enables group-limited top-k
+    uint32_t topk_groups,                          // number of groups kept when n_groups > 1
+    uint32_t norm_topk_prob,
+    float routed_scaling_factor,
+    uint64_t next_req_seq) {
+
+    struct BatchPersistV2 {
+        uint32_t active_bits[16];
+        uint16_t tok_eids[OFLO_MAILBOX_MAX_BATCH][MAX_K];
+        float    tok_weights[OFLO_MAILBOX_MAX_BATCH][MAX_K];
+    };
+    struct BatchUnionV2 {
+        uint8_t  eid_to_u[MAX_EXPERTS];
+        uint16_t u_eid[MAX_UNIQUE];
+        uint32_t u_slot[MAX_UNIQUE];
+        uint32_t u_mask[MAX_UNIQUE];
+        alignas(16) float u_weights[MAX_UNIQUE][OFLO_MAILBOX_MAX_BATCH];
+        uint32_t warp_hits[4];
+        uint32_t warp_misses[4];
+    };
+
+    __shared__ BatchPersistV2 s_persist;
+    __shared__ union {
+        float        tok_probs[OFLO_MAILBOX_MAX_BATCH][MAX_EXPERTS];
+        BatchUnionV2 bu;
+    } s_phase;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+
+    const uint32_t M = min(batch_tokens, OFLO_MAILBOX_MAX_BATCH);
+    const uint32_t E = min(n_experts, MAX_EXPERTS);
+    const uint32_t K = min(min(top_k, MAX_K), E);
+
+    if (M == 0u || E == 0u || K == 0u) {
+        if (tid == 0u) {
+            if (hit_count_out != nullptr) *hit_count_out = 0u;
+            if (mailbox != nullptr) mailbox->miss_count = 0u;
+        }
+        return;
+    }
+
+    if (tid < 16u) {
+        s_persist.active_bits[tid] = 0u;
+    }
+    __syncthreads();
+
+    const bool use_groups = (n_groups > 1u) && (n_groups <= 64u)
+        && (topk_groups > 0u) && (topk_groups < n_groups)
+        && ((E % n_groups) == 0u);
+    const uint32_t group_size = use_groups ? (E / n_groups) : E;
+
+    // Phase 1: 1 warp per token computes gating probs, optional group-limited top-2 mask,
+    // exact Warp-Bitonic Top-K on biased scores, and unbiased weight renormalization.
+    if (warp_id < M) {
+        const float* row = router_logits + static_cast<size_t>(warp_id) * n_experts;
+        float* s_row     = s_phase.tok_probs[warp_id];
+        float scale_p    = 1.0f;
+
+        if (gating_func == 2u) {
+            // Sigmoid
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                s_row[e] = 1.0f / (1.0f + expf(-__ldg(row + e)));
+            }
+        } else if (gating_func == 4u) {
+            // DeepSeek-V4 / V4.1 sqrt(softplus(x)) = sqrt(log(1 + exp(x)))
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                const float x  = __ldg(row + e);
+                const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+                s_row[e] = sqrtf(fmaxf(sp, 0.0f));
+            }
+        } else {
+            // Softmax (gating_func == 1 or default)
+            float local_max = -3.402823466e38f;
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                const float v = __ldg(row + e);
+                s_row[e] = v;
+                local_max = fmaxf(local_max, v);
+            }
+            const float row_max = warp_reduce_max(local_max);
+
+            float local_sum = 0.0f;
+            #pragma unroll 4
+            for (uint32_t e = lane; e < E; e += 32u) {
+                const float ex = expf(s_row[e] - row_max);
+                s_row[e] = ex;
+                local_sum += ex;
+            }
+            const float row_sum = warp_reduce_sum(local_sum);
+            scale_p = 1.0f / fmaxf(row_sum, 1e-12f);
+        }
+        __syncwarp();
+
+        // Optional DeepSeek-V3/V4 group-limited routing:
+        // group_score[g] = sum of top-2 biased scores within group g; keep top `topk_groups`.
+        uint64_t allowed_groups = ~0ULL;
+        if (use_groups) {
+            auto score_group = [&](uint32_t g) -> uint64_t {
+                if (g >= n_groups) return 0ULL;
+                const uint32_t e_begin = g * group_size;
+                const uint32_t e_end   = e_begin + group_size;
+                float m1 = -3.402823466e38f;
+                float m2 = -3.402823466e38f;
+                #pragma unroll 1
+                for (uint32_t e = e_begin; e < e_end; ++e) {
+                    const float p  = s_row[e] * scale_p;
+                    const float sc = (router_bias != nullptr) ? (p + __ldg(router_bias + e)) : p;
+                    if (sc >= m1) {
+                        m2 = m1;
+                        m1 = sc;
+                    } else if (sc > m2) {
+                        m2 = sc;
+                    }
+                }
+                const float g_score = (group_size > 1u) ? (m1 + m2) : m1;
+                return pack_score_id(g_score, g);
+            };
+
+            uint64_t gk0 = score_group(lane);
+            if (n_groups <= 32u) {
+                const uint64_t sorted_g = warp_bitonic_sort_32<true>(gk0, lane);
+                uint64_t bit = (lane < topk_groups)
+                    ? (1ULL << unpack_expert_id(sorted_g))
+                    : 0ULL;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    bit |= __shfl_xor_sync(0xFFFFFFFFu, bit, off);
+                }
+                allowed_groups = bit;
+            } else {
+                uint64_t gk1 = score_group(lane + 32u);
+                uint64_t picked_mask = 0ULL;
+                uint32_t picked = 0u;
+                while (picked < topk_groups) {
+                    const uint32_t take = min(16u, topk_groups - picked);
+                    const uint64_t s0   = warp_bitonic_sort_32<true>(gk0, lane);
+                    const uint64_t s1   = warp_bitonic_sort_32<true>(gk1, lane);
+                    const uint64_t m16  = warp_merge_two_sorted_top16(s0, s1, lane);
+                    uint64_t round_mask = (lane < take)
+                        ? (1ULL << unpack_expert_id(m16))
+                        : 0ULL;
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        round_mask |= __shfl_xor_sync(0xFFFFFFFFu, round_mask, off);
+                    }
+                    picked_mask |= round_mask;
+                    picked += take;
+                    if (picked < topk_groups) {
+                        if (lane < n_groups && ((picked_mask >> lane) & 1ULL)) gk0 = 0ULL;
+                        if (lane + 32u < n_groups && ((picked_mask >> (lane + 32u)) & 1ULL)) gk1 = 0ULL;
+                    }
+                }
+                allowed_groups = picked_mask;
+            }
+        }
+
+        // Exact Warp-Bitonic Top-K across allowed experts (ties broken by lower expert_id)
+        WarpTop16 wt;
+        {
+            const uint32_t e0 = lane;
+            uint64_t k0 = 0ULL;
+            if (e0 < E) {
+                const bool ok = !use_groups || (((allowed_groups >> (e0 / group_size)) & 1ULL) != 0ULL);
+                if (ok) {
+                    const float p  = s_row[e0] * scale_p;
+                    const float sc = (router_bias != nullptr) ? (p + __ldg(router_bias + e0)) : p;
+                    k0 = pack_score_id(sc, e0);
+                }
+            }
+            wt.init_chunk0(k0, lane, K);
+        }
+        #pragma unroll 1
+        for (uint32_t base = 32u; base < E; base += 32u) {
+            const uint32_t e = base + lane;
+            uint64_t kc = 0ULL;
+            if (e < E) {
+                const bool ok = !use_groups || (((allowed_groups >> (e / group_size)) & 1ULL) != 0ULL);
+                if (ok) {
+                    const float p  = s_row[e] * scale_p;
+                    const float sc = (router_bias != nullptr) ? (p + __ldg(router_bias + e)) : p;
+                    kc = pack_score_id(sc, e);
+                }
+            }
+            wt.push_chunk(kc, lane);
+        }
+        const uint64_t top_key = wt.finalize(lane);
+
+        const bool in_k    = (lane < K);
+        const uint32_t eid = in_k ? unpack_expert_id(top_key) : 0u;
+        // Always extract unbiased probability p[eid] for weights!
+        const float w = (in_k && eid < E) ? (s_row[eid] * scale_p) : 0.0f;
+
+        float wsum = w;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+        }
+        wsum = __shfl_sync(0xFFFFFFFFu, wsum, 0);
+        const float norm_scale = (norm_topk_prob != 0u && wsum > 1e-12f)
+            ? (routed_scaling_factor / wsum)
+            : routed_scaling_factor;
+        const float norm_w = w * norm_scale;
+
+        if (in_k) {
+            s_persist.tok_eids[warp_id][lane]    = static_cast<uint16_t>(eid);
+            s_persist.tok_weights[warp_id][lane] = norm_w;
+            atomicOr(&s_persist.active_bits[eid >> 5], 1u << (eid & 31u));
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: 512-bit bitmap prefix sum -> strictly ascending U_eff(m) compaction + cache probe
+    const uint32_t word_for_lane = (lane < 16u) ? s_persist.active_bits[lane] : 0u;
+    const uint32_t cnt_for_lane  = __popc(word_for_lane);
+    uint32_t inc = cnt_for_lane;
+    #pragma unroll
+    for (uint32_t off = 1u; off < 16u; off <<= 1u) {
+        const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        if (lane >= off && lane < 16u) inc += prev;
+    }
+    const uint32_t exc        = inc - cnt_for_lane;
+    const uint32_t U          = __shfl_sync(0xFFFFFFFFu, inc, 15);
+    const uint32_t lower_mask = (1u << lane) - 1u;
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    {
+        const uint32_t w_bits = __shfl_sync(0xFFFFFFFFu, word_for_lane, static_cast<int>(warp_id));
+        const uint32_t w_base = __shfl_sync(0xFFFFFFFFu, exc, static_cast<int>(warp_id));
+        if ((w_bits >> lane) & 1u) {
+            const uint32_t e = (warp_id << 5) + lane;
+            const uint32_t u = w_base + __popc(w_bits & lower_mask);
+            s_phase.bu.u_eid[u]    = static_cast<uint16_t>(e);
+            s_phase.bu.eid_to_u[e] = static_cast<uint8_t>(u);
+            s_phase.bu.u_slot[u]   = (cache_dir != nullptr) ? cache_dir[e] : OFLO_CACHE_MISS_SENTINEL;
+            s_phase.bu.u_mask[u]   = 0u;
+            float4* uw4 = reinterpret_cast<float4*>(s_phase.bu.u_weights[u]);
+            uw4[0] = z4;
+            uw4[1] = z4;
+        }
+    }
+    if (E > 256u) {
+        const uint32_t w_bits = __shfl_sync(0xFFFFFFFFu, word_for_lane, static_cast<int>(warp_id + 8u));
+        const uint32_t w_base = __shfl_sync(0xFFFFFFFFu, exc, static_cast<int>(warp_id + 8u));
+        if ((w_bits >> lane) & 1u) {
+            const uint32_t e = 256u + (warp_id << 5) + lane;
+            const uint32_t u = w_base + __popc(w_bits & lower_mask);
+            s_phase.bu.u_eid[u]    = static_cast<uint16_t>(e);
+            s_phase.bu.eid_to_u[e] = static_cast<uint8_t>(u);
+            s_phase.bu.u_slot[u]   = (cache_dir != nullptr) ? cache_dir[e] : OFLO_CACHE_MISS_SENTINEL;
+            s_phase.bu.u_mask[u]   = 0u;
+            float4* uw4 = reinterpret_cast<float4*>(s_phase.bu.u_weights[u]);
+            uw4[0] = z4;
+            uw4[1] = z4;
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Parallel scatter of (token_mask, router_weights) + hit/miss ballot
+    if (warp_id < M && lane < K) {
+        const uint32_t eid = s_persist.tok_eids[warp_id][lane];
+        const float    w   = s_persist.tok_weights[warp_id][lane];
+        const uint32_t u   = s_phase.bu.eid_to_u[eid];
+        atomicOr(&s_phase.bu.u_mask[u], 1u << warp_id);
+        s_phase.bu.u_weights[u][warp_id] = w;
+    }
+
+    uint32_t my_hit_in_warp  = 0u;
+    uint32_t my_miss_in_warp = 0u;
+    uint32_t my_slot         = OFLO_CACHE_MISS_SENTINEL;
+    bool my_is_hit  = false;
+    bool my_is_miss = false;
+
+    if (warp_id < 4u) {
+        const uint32_t u = tid;
+        const bool valid = (u < U);
+        my_slot    = valid ? s_phase.bu.u_slot[u] : OFLO_CACHE_MISS_SENTINEL;
+        my_is_hit  = valid && (my_slot != OFLO_CACHE_MISS_SENTINEL);
+        my_is_miss = valid && (my_slot == OFLO_CACHE_MISS_SENTINEL);
+
+        const uint32_t hb = __ballot_sync(0xFFFFFFFFu, my_is_hit);
+        const uint32_t mb = __ballot_sync(0xFFFFFFFFu, my_is_miss);
+        my_hit_in_warp  = __popc(hb & lower_mask);
+        my_miss_in_warp = __popc(mb & lower_mask);
+        if (lane == 0u) {
+            s_phase.bu.warp_hits[warp_id]   = __popc(hb);
+            s_phase.bu.warp_misses[warp_id] = __popc(mb);
+        }
+    }
+    __syncthreads();
+
+    // Phase 4: Coalesced ascending hit/miss emission
+    const uint32_t wh0 = s_phase.bu.warp_hits[0];
+    const uint32_t wh1 = s_phase.bu.warp_hits[1];
+    const uint32_t wh2 = s_phase.bu.warp_hits[2];
+    const uint32_t wh3 = s_phase.bu.warp_hits[3];
+    const uint32_t total_hits = min(wh0 + wh1 + wh2 + wh3, OFLO_MAILBOX_MAX_MISSES);
+
+    const uint32_t wm0 = s_phase.bu.warp_misses[0];
+    const uint32_t wm1 = s_phase.bu.warp_misses[1];
+    const uint32_t wm2 = s_phase.bu.warp_misses[2];
+    const uint32_t wm3 = s_phase.bu.warp_misses[3];
+    const uint32_t total_misses = (mailbox != nullptr)
+        ? min(wm0 + wm1 + wm2 + wm3, OFLO_MAILBOX_MAX_MISSES)
+        : 0u;
+
+    if (warp_id < 4u) {
+        const uint32_t u = tid;
+        if (my_is_hit) {
+            const uint32_t h_base = (warp_id == 0u) ? 0u
+                : ((warp_id == 1u) ? wh0 : ((warp_id == 2u) ? (wh0 + wh1) : (wh0 + wh1 + wh2)));
+            const uint32_t h_pos = h_base + my_hit_in_warp;
+            if (h_pos < OFLO_MAILBOX_MAX_MISSES) {
+                hit_expert_ids[h_pos]  = static_cast<uint32_t>(s_phase.bu.u_eid[u]);
+                hit_slot_ids[h_pos]    = my_slot;
+                hit_token_masks[h_pos] = s_phase.bu.u_mask[u];
+                store_expert_weights(
+                    hit_router_weights + h_pos * OFLO_MAILBOX_MAX_BATCH,
+                    s_phase.bu.u_weights[u],
+                    M,
+                    is_aligned_16(hit_router_weights));
+            }
+        } else if (total_misses > 0u && my_is_miss) {
+            const uint32_t m_base = (warp_id == 0u) ? 0u
+                : ((warp_id == 1u) ? wm0 : ((warp_id == 2u) ? (wm0 + wm1) : (wm0 + wm1 + wm2)));
+            const uint32_t m_pos = m_base + my_miss_in_warp;
+            if (m_pos < OFLO_MAILBOX_MAX_MISSES) {
+                mailbox->miss_expert_ids[m_pos]  = static_cast<uint32_t>(s_phase.bu.u_eid[u]);
+                mailbox->miss_token_masks[m_pos] = s_phase.bu.u_mask[u];
+                store_expert_weights(
+                    mailbox->miss_router_weights + m_pos * OFLO_MAILBOX_MAX_BATCH,
+                    s_phase.bu.u_weights[u],
+                    M,
+                    true);
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        if (hit_count_out != nullptr) *hit_count_out = total_hits;
+        if (mailbox != nullptr) {
+            if (total_misses > 0u) {
+                mailbox->layer_idx    = layer_idx;
+                mailbox->batch_tokens = M;
+                mailbox->hidden_dim   = hidden_dim;
+                mailbox->miss_count   = total_misses;
+            } else {
+                mailbox->miss_count   = 0u;
+            }
+        }
+    }
+
+    if (total_misses == 0u) return;
+
+    if (act_in_pinned != nullptr && act_in_gpu != nullptr) {
+        copy_activations_to_pinned(act_in_pinned, act_in_gpu, M * hidden_dim, tid);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        st_release_sys_u64(&mailbox->req_seq, next_req_seq);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. [Additive] Clamped SwiGLU (DeepSeek-V4 / V4.1 `swiglu_clamp`):
+//    out[i] = min(g, lim) * sigmoid(min(g, lim)) * clamp(u, -lim, lim)
+//    When `clamp_limit <= 0.0f`, behaves as unclamped `silu(g) * u`.
+//    128-bit float4 grid-stride vectorized, in-place safe, STACK:0 LOCAL:0.
+//    Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void oflo_swiglu_clamp_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    uint32_t total_elems,
+    float clamp_limit) {
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const bool do_clamp   = (clamp_limit > 0.0f);
+
+    auto eval_one = [&] __device__ (float g, float u) -> float {
+        if (do_clamp) {
+            g = fminf(g, clamp_limit);
+            u = fmaxf(-clamp_limit, fminf(u, clamp_limit));
+        }
+        return (g / (1.0f + expf(-g))) * u;
+    };
+
+    if (is_aligned_16(gate) && is_aligned_16(up) && is_aligned_16(out)) {
+        const uint32_t vec_n = total_elems >> 2;
+        const float4* g4 = reinterpret_cast<const float4*>(gate);
+        const float4* u4 = reinterpret_cast<const float4*>(up);
+        float4*       o4 = reinterpret_cast<float4*>(out);
+
+        for (uint32_t i = tid; i < vec_n; i += stride) {
+            const float4 g = g4[i];
+            const float4 u = u4[i];
+            o4[i] = make_float4(
+                eval_one(g.x, u.x),
+                eval_one(g.y, u.y),
+                eval_one(g.z, u.z),
+                eval_one(g.w, u.w));
+        }
+        const uint32_t tail_start = vec_n << 2;
+        for (uint32_t i = tail_start + tid; i < total_elems; i += stride) {
+            out[i] = eval_one(gate[i], up[i]);
+        }
+        return;
+    }
+
+    for (uint32_t i = tid; i < total_elems; i += stride) {
+        out[i] = eval_one(gate[i], up[i]);
+    }
+}

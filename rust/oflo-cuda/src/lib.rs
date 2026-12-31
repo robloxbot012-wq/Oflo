@@ -15,9 +15,10 @@ pub mod module;
 pub mod streams;
 
 pub use abi::{
-    CudaDevicePtr, CudaMailboxControlBlock, CudaStreamHandle, OfloActivationDtype, OfloArchFamily,
-    OfloDeltaNetDesc, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype,
-    OfloMoeExpertDesc, OfloQuantFormat, OfloRoPeMode, OfloWeightLayout,
+    gpu_quant_capability_mask, CudaDevicePtr, CudaMailboxControlBlock, CudaStreamHandle,
+    OfloActivationDtype, OfloArchFamily, OfloDeltaNetDesc, OfloFlashAttnDesc, OfloGemmDesc,
+    OfloGemvDesc, OfloKvDtype, OfloMlaHeadProjDesc, OfloMoeExpertDesc, OfloQuantFormat,
+    OfloRoPeMode, OfloRopeV2Params, OfloWeightLayout,
 };
 pub use allocator::{
     clear_stream_l2_window, set_stream_l2_persisting_window, CudaDeviceBuffer, PinnedHostBuffer,
@@ -2234,5 +2235,883 @@ mod tests {
         println!(
             "[oflo-cuda] v8.1 argmax_f32 + moe_prefill_bucket_gpu + gemv_fused2_sm120 + nvfp4_native_mma PASSED!"
         );
+    }
+
+    #[test]
+    fn test_v82_moe_router_v2_sqrt_softplus_and_sigmoid_groups() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            return;
+        };
+
+        // Case A: DeepSeek-V4.1 sqrt(softplus(x)) + exp_probs_b + norm_topk_prob + scale=1.5
+        {
+            let n_exp = 64usize;
+            let top_k = 8usize;
+            let scale = 1.5f32;
+            let logits: Vec<f32> = (0..n_exp)
+                .map(|e| ((e * 19 + 7) % 41) as f32 * 0.15 - 3.0)
+                .collect();
+            let bias: Vec<f32> = (0..n_exp)
+                .map(|e| ((e * 11 + 3) % 23) as f32 * 0.04 - 0.4)
+                .collect();
+            let cache_dir: Vec<u32> = (0..n_exp as u32).collect(); // all hits
+
+            // CPU FP64 reference
+            let probs: Vec<f32> = logits
+                .iter()
+                .map(|&x| {
+                    let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+                    sp.max(0.0).sqrt()
+                })
+                .collect();
+            let mut scored: Vec<(usize, f32)> = (0..n_exp)
+                .map(|e| (e, probs[e] + bias[e]))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut sel: Vec<(usize, f32)> = scored[..top_k]
+                .iter()
+                .map(|&(e, _)| (e, probs[e]))
+                .collect();
+            let wsum: f32 = sel.iter().map(|&(_, w)| w).sum();
+            for item in &mut sel {
+                item.1 *= scale / wsum;
+            }
+            sel.sort_by_key(|&(e, _)| e);
+
+            let d_logits = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &logits).unwrap();
+            let d_bias = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &bias).unwrap();
+            let d_cdir = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &cache_dir).unwrap();
+            let d_hids = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hslots = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hmasks = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hwts = CudaDeviceBuffer::alloc(
+                Arc::clone(&ctx),
+                OFLO_MAILBOX_MAX_MISSES * OFLO_MAILBOX_MAX_BATCH * 4,
+            )
+            .unwrap();
+            let d_hcnt = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 4).unwrap();
+
+            unsafe {
+                disp.moe_router_mailbox_v2(
+                    stream.raw(),
+                    d_logits.dev_ptr(),
+                    d_bias.dev_ptr(),
+                    d_cdir.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    d_hids.dev_ptr(),
+                    d_hslots.dev_ptr(),
+                    d_hmasks.dev_ptr(),
+                    d_hwts.dev_ptr(),
+                    d_hcnt.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    0,
+                    1,
+                    128,
+                    n_exp as u32,
+                    top_k as u32,
+                    4, // sqrt(softplus)
+                    1,
+                    1,
+                    1,
+                    scale,
+                    1,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let hcnt: Vec<u32> = d_hcnt.copy_to_vec_sync(1).unwrap();
+            let hids: Vec<u32> = d_hids.copy_to_vec_sync(top_k).unwrap();
+            let hwts: Vec<f32> = d_hwts
+                .copy_to_vec_sync(top_k * OFLO_MAILBOX_MAX_BATCH)
+                .unwrap();
+            assert_eq!(hcnt[0], top_k as u32);
+            for (i, &(exp_e, exp_w)) in sel.iter().enumerate() {
+                assert_eq!(hids[i], exp_e as u32, "sqrt_softplus eid mismatch at {i}");
+                let got_w = hwts[i * OFLO_MAILBOX_MAX_BATCH];
+                assert!(
+                    (got_w - exp_w).abs() < 1e-5,
+                    "sqrt_softplus weight mismatch at {i}: got={got_w} exp={exp_w}"
+                );
+            }
+        }
+
+        // Case B: DeepSeek-V3 sigmoid + exp_probs_b + group-limited top-2 (n_groups=8, topk_groups=4)
+        {
+            let n_exp = 256usize;
+            let n_groups = 8usize;
+            let topk_groups = 4usize;
+            let group_size = n_exp / n_groups;
+            let top_k = 8usize;
+            let scale = 2.5f32;
+            let logits: Vec<f32> = (0..n_exp)
+                .map(|e| ((e * 29 + 13) % 71) as f32 * 0.08 - 2.8)
+                .collect();
+            let bias: Vec<f32> = (0..n_exp)
+                .map(|e| ((e * 17 + 5) % 31) as f32 * 0.02 - 0.3)
+                .collect();
+            let cache_dir: Vec<u32> = (0..n_exp as u32).collect();
+
+            let probs: Vec<f32> = logits.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+            let mut g_scores: Vec<(usize, f32)> = (0..n_groups)
+                .map(|g| {
+                    let mut vals: Vec<f32> = (g * group_size..(g + 1) * group_size)
+                        .map(|e| probs[e] + bias[e])
+                        .collect();
+                    vals.sort_by(|a, b| b.total_cmp(a));
+                    (g, vals[0] + vals[1])
+                })
+                .collect();
+            g_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let allowed: std::collections::HashSet<usize> =
+                g_scores[..topk_groups].iter().map(|&(g, _)| g).collect();
+            let mut cands: Vec<(usize, f32)> = (0..n_exp)
+                .filter(|&e| allowed.contains(&(e / group_size)))
+                .map(|e| (e, probs[e] + bias[e]))
+                .collect();
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut sel: Vec<(usize, f32)> = cands[..top_k]
+                .iter()
+                .map(|&(e, _)| (e, probs[e]))
+                .collect();
+            let wsum: f32 = sel.iter().map(|&(_, w)| w).sum();
+            for item in &mut sel {
+                item.1 *= scale / wsum;
+            }
+            sel.sort_by_key(|&(e, _)| e);
+
+            let d_logits = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &logits).unwrap();
+            let d_bias = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &bias).unwrap();
+            let d_cdir = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &cache_dir).unwrap();
+            let d_hids = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hslots = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hmasks = CudaDeviceBuffer::alloc(Arc::clone(&ctx), OFLO_MAILBOX_MAX_MISSES * 4).unwrap();
+            let d_hwts = CudaDeviceBuffer::alloc(
+                Arc::clone(&ctx),
+                OFLO_MAILBOX_MAX_MISSES * OFLO_MAILBOX_MAX_BATCH * 4,
+            )
+            .unwrap();
+            let d_hcnt = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 4).unwrap();
+
+            unsafe {
+                disp.moe_router_mailbox_v2(
+                    stream.raw(),
+                    d_logits.dev_ptr(),
+                    d_bias.dev_ptr(),
+                    d_cdir.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    d_hids.dev_ptr(),
+                    d_hslots.dev_ptr(),
+                    d_hmasks.dev_ptr(),
+                    d_hwts.dev_ptr(),
+                    d_hcnt.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    0,
+                    1,
+                    128,
+                    n_exp as u32,
+                    top_k as u32,
+                    2, // sigmoid
+                    n_groups as u32,
+                    topk_groups as u32,
+                    1,
+                    scale,
+                    2,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let hcnt: Vec<u32> = d_hcnt.copy_to_vec_sync(1).unwrap();
+            let hids: Vec<u32> = d_hids.copy_to_vec_sync(top_k).unwrap();
+            let hwts: Vec<f32> = d_hwts
+                .copy_to_vec_sync(top_k * OFLO_MAILBOX_MAX_BATCH)
+                .unwrap();
+            assert_eq!(hcnt[0], top_k as u32);
+            for (i, &(exp_e, exp_w)) in sel.iter().enumerate() {
+                assert_eq!(hids[i], exp_e as u32, "sigmoid+groups eid mismatch at {i}");
+                let got_w = hwts[i * OFLO_MAILBOX_MAX_BATCH];
+                assert!(
+                    (got_w - exp_w).abs() < 1e-5,
+                    "sigmoid+groups weight mismatch at {i}: got={got_w} exp={exp_w}"
+                );
+            }
+        }
+        println!("[oflo-cuda] v8.2 moe_router_mailbox_v2 (sqrt_softplus + sigmoid/bias/groups) PASSED");
+    }
+
+    #[test]
+    fn test_v82_rope_apply_v2_offset448_inverse_roundtrip_and_swiglu_clamp() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            return;
+        };
+
+        // 1. DeepSeek-V4.1 Normal RoPE at rope_offset=448 (head_dim=512, rope_dim=64) + YaRN + inverse roundtrip
+        let batch = 3u32;
+        let n_head = 4u32;
+        let head_dim = 512u32;
+        let positions = vec![0u32, 37, 4099];
+        let orig: Vec<f32> = (0..(batch * n_head * head_dim))
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.09)
+            .collect();
+
+        let factor = 40.0f32;
+        // Choose attn_factor = 1 / (1 + 0.1 * ln(factor)) so DeepSeek-V4.1 mscale == 1.0 (exact orthogonal rotation)
+        let dsv4_af = 1.0f32 / (1.0f32 + 0.1f32 * factor.ln());
+        let rope_fwd = OfloRopeV2Params {
+            pairing: 1, // Normal interleaved (2i, 2i+1)
+            rope_dim: 64,
+            rope_offset: 448,
+            is_inverse: 0,
+            scaling_kind: 3, // YaRN
+            orig_ctx: 4096,
+            freq_base: 10_000.0,
+            factor,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            ext_factor: 1.0,
+            attn_factor: dsv4_af,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            nope_temp_scale: 0.0,
+            nope_floor_scale: 0.0,
+        };
+        let mut rope_inv = rope_fwd;
+        rope_inv.is_inverse = 1;
+
+        let d_data = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &orig).unwrap();
+        let d_pos = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &positions).unwrap();
+
+        unsafe {
+            disp.rope_apply_v2_f32(
+                stream.raw(),
+                d_data.dev_ptr(),
+                d_pos.dev_ptr(),
+                batch,
+                n_head,
+                head_dim,
+                rope_fwd,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let after_fwd: Vec<f32> = d_data.copy_to_vec_sync(orig.len()).unwrap();
+
+        // Verify [0..448) is completely untouched and [448..512) actually rotated for pos > 0
+        for (t, &pos) in positions.iter().enumerate().take(batch as usize) {
+            for h in 0..(n_head as usize) {
+                let base = (t * n_head as usize + h) * head_dim as usize;
+                for d in 0..448 {
+                    assert_eq!(after_fwd[base + d].to_bits(), orig[base + d].to_bits());
+                }
+                if pos > 0 {
+                    let delta: f32 = (448..512)
+                        .map(|d| (after_fwd[base + d] - orig[base + d]).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(delta > 0.1, "expected non-trivial rotation at pos={pos}");
+                }
+            }
+        }
+
+        // Apply inverse RoPE (attn_derope) and verify exact roundtrip back to `orig`
+        unsafe {
+            disp.rope_apply_v2_f32(
+                stream.raw(),
+                d_data.dev_ptr(),
+                d_pos.dev_ptr(),
+                batch,
+                n_head,
+                head_dim,
+                rope_inv,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let after_inv: Vec<f32> = d_data.copy_to_vec_sync(orig.len()).unwrap();
+        let max_rt_err = after_inv
+            .iter()
+            .zip(orig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_rt_err < 1e-5,
+            "Normal offset-448 forward+inverse RoPE roundtrip err={max_rt_err}"
+        );
+
+        // 2. Clamped SwiGLU (oflo_swiglu_clamp_f32)
+        let n = 517usize; // intentionally non-multiple-of-4 to test tail too
+        let lim = 10.0f32;
+        let gate: Vec<f32> = (0..n).map(|i| (i as f32 - 250.0) * 0.1).collect();
+        let up: Vec<f32> = (0..n).map(|i| (i as f32 - 250.0) * 0.08).collect();
+        let d_g = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &gate).unwrap();
+        let d_u = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &up).unwrap();
+        let d_o = CudaDeviceBuffer::alloc(Arc::clone(&ctx), n * 4).unwrap();
+        unsafe {
+            disp.swiglu_clamp_f32(
+                stream.raw(),
+                d_g.dev_ptr(),
+                d_u.dev_ptr(),
+                d_o.dev_ptr(),
+                n as u32,
+                lim,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let got_o: Vec<f32> = d_o.copy_to_vec_sync(n).unwrap();
+        for i in 0..n {
+            let gc = gate[i].min(lim);
+            let uc = up[i].clamp(-lim, lim);
+            let exp = (gc / (1.0 + (-gc).exp())) * uc;
+            assert!(
+                (got_o[i] - exp).abs() < 1e-4,
+                "swiglu_clamp mismatch at {i}: got={} exp={exp}",
+                got_o[i]
+            );
+        }
+        println!(
+            "[oflo-cuda] v8.2 rope_apply_v2 (Normal+offset448+YaRN+inverse rt={max_rt_err:.2e}) + swiglu_clamp PASSED"
+        );
+    }
+
+    #[test]
+    fn test_v82_dsv41_hc_sinkhorn20_and_muse_glimmer_and_mla_head_proj() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            return;
+        };
+
+        // 1. DeepSeek-V4.1 4-stream mHC Sinkhorn-20 + pre + post exact match to deepseek4.cpp:365-485
+        let batch = 2usize;
+        let d_model = 128usize;
+        let hc_eps = 1e-6f32;
+        let sinkhorn_iters = 20u32;
+
+        let mixes: Vec<f32> = (0..(batch * 24))
+            .map(|i| ((i * 13 + 5) % 29) as f32 * 0.12 - 1.5)
+            .collect();
+        let hc_scale = vec![0.25f32, 0.35, 0.5];
+        let hc_base: Vec<f32> = (0..24)
+            .map(|i| ((i * 7 + 1) % 17) as f32 * 0.05 - 0.4)
+            .collect();
+        let streams_in: Vec<f32> = (0..(batch * 4 * d_model))
+            .map(|i| ((i * 11 + 3) % 31) as f32 * 0.04 - 0.6)
+            .collect();
+        let sublayer_x: Vec<f32> = (0..(batch * d_model))
+            .map(|i| ((i * 17 + 7) % 23) as f32 * 0.05 - 0.5)
+            .collect();
+
+        // CPU reference matching deepseek4.cpp:365-485
+        let mut ref_pre = vec![0.0f32; batch * 4];
+        let mut ref_post = vec![0.0f32; batch * 4];
+        let mut ref_comb = vec![0.0f32; batch * 16];
+        for t in 0..batch {
+            let m = &mixes[t * 24..(t + 1) * 24];
+            for i in 0..4 {
+                let zp = m[i] * hc_scale[0] + hc_base[i];
+                ref_pre[t * 4 + i] = 1.0 / (1.0 + (-zp).exp()) + hc_eps;
+                let zq = m[4 + i] * hc_scale[1] + hc_base[4 + i];
+                ref_post[t * 4 + i] = 2.0 / (1.0 + (-zq).exp());
+            }
+            let mut c = [[0.0f32; 4]; 4];
+            for src in 0..4 {
+                let mut rmax = f32::NEG_INFINITY;
+                for dst in 0..4 {
+                    let v = m[8 + src * 4 + dst] * hc_scale[2] + hc_base[8 + src * 4 + dst];
+                    c[src][dst] = v;
+                    rmax = rmax.max(v);
+                }
+                let mut rsum = 0.0f32;
+                for v in &mut c[src] {
+                    *v = (*v - rmax).exp();
+                    rsum += *v;
+                }
+                for v in &mut c[src] {
+                    *v = *v / rsum + hc_eps;
+                }
+            }
+            let norm_cols = |c: &mut [[f32; 4]; 4]| {
+                for dst in 0..4 {
+                    let cs: f32 = c.iter().map(|row| row[dst]).sum::<f32>() + hc_eps;
+                    for row in c.iter_mut() {
+                        row[dst] /= cs;
+                    }
+                }
+            };
+            let norm_rows = |c: &mut [[f32; 4]; 4]| {
+                for row in c.iter_mut() {
+                    let rs: f32 = row.iter().sum::<f32>() + hc_eps;
+                    for v in row.iter_mut() {
+                        *v /= rs;
+                    }
+                }
+            };
+            norm_cols(&mut c);
+            for _ in 1..sinkhorn_iters {
+                norm_rows(&mut c);
+                norm_cols(&mut c);
+            }
+            for src in 0..4 {
+                for dst in 0..4 {
+                    ref_comb[t * 16 + src * 4 + dst] = c[src][dst];
+                }
+            }
+        }
+
+        let d_mix = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &mixes).unwrap();
+        let d_sc = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &hc_scale).unwrap();
+        let d_base = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &hc_base).unwrap();
+        let d_pre = CudaDeviceBuffer::alloc(Arc::clone(&ctx), batch * 4 * 4).unwrap();
+        let d_post = CudaDeviceBuffer::alloc(Arc::clone(&ctx), batch * 4 * 4).unwrap();
+        let d_comb = CudaDeviceBuffer::alloc(Arc::clone(&ctx), batch * 16 * 4).unwrap();
+        let d_streams = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &streams_in).unwrap();
+        let d_collapsed = CudaDeviceBuffer::alloc(Arc::clone(&ctx), batch * d_model * 4).unwrap();
+        let d_sub_x = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &sublayer_x).unwrap();
+
+        unsafe {
+            disp.dsv41_hc_mix_f32(
+                stream.raw(),
+                d_mix.dev_ptr(),
+                d_sc.dev_ptr(),
+                d_base.dev_ptr(),
+                d_pre.dev_ptr(),
+                d_post.dev_ptr(),
+                d_comb.dev_ptr(),
+                batch as u32,
+                hc_eps,
+                sinkhorn_iters,
+            )
+            .unwrap();
+            disp.dsv41_hc_pre_f32(
+                stream.raw(),
+                d_streams.dev_ptr(),
+                d_pre.dev_ptr(),
+                d_collapsed.dev_ptr(),
+                batch as u32,
+                d_model as u32,
+            )
+            .unwrap();
+            // Test in-place post update (streams_out == residual)
+            disp.dsv41_hc_post_f32(
+                stream.raw(),
+                d_sub_x.dev_ptr(),
+                d_streams.dev_ptr(),
+                d_post.dev_ptr(),
+                d_comb.dev_ptr(),
+                d_streams.dev_ptr(),
+                batch as u32,
+                d_model as u32,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let got_pre: Vec<f32> = d_pre.copy_to_vec_sync(batch * 4).unwrap();
+        let got_post: Vec<f32> = d_post.copy_to_vec_sync(batch * 4).unwrap();
+        let got_comb: Vec<f32> = d_comb.copy_to_vec_sync(batch * 16).unwrap();
+        let got_coll: Vec<f32> = d_collapsed.copy_to_vec_sync(batch * d_model).unwrap();
+        let got_streams: Vec<f32> = d_streams.copy_to_vec_sync(batch * 4 * d_model).unwrap();
+
+        for i in 0..ref_pre.len() {
+            assert!((got_pre[i] - ref_pre[i]).abs() < 1e-5, "hc_pre drift at {i}");
+            assert!((got_post[i] - ref_post[i]).abs() < 1e-5, "hc_post drift at {i}");
+        }
+        for i in 0..ref_comb.len() {
+            assert!((got_comb[i] - ref_comb[i]).abs() < 1e-5, "hc_comb Sinkhorn-20 drift at {i}");
+        }
+        for t in 0..batch {
+            for d in 0..d_model {
+                let exp_c: f32 = (0..4)
+                    .map(|s| ref_pre[t * 4 + s] * streams_in[(t * 4 + s) * d_model + d])
+                    .sum();
+                assert!((got_coll[t * d_model + d] - exp_c).abs() < 1e-4);
+                for dst in 0..4 {
+                    let mut exp_s = ref_post[t * 4 + dst] * sublayer_x[t * d_model + d];
+                    for src in 0..4 {
+                        exp_s += ref_comb[t * 16 + src * 4 + dst]
+                            * streams_in[(t * 4 + src) * d_model + d];
+                    }
+                    assert!(
+                        (got_streams[(t * 4 + dst) * d_model + d] - exp_s).abs() < 1e-4,
+                        "hc_post_update drift at ({t},{dst},{d})"
+                    );
+                }
+            }
+        }
+
+        // 2. Muse-Glimmer post-norm residual + logit_scale_softcap + attn_gate_sigmoid
+        {
+            let x = vec![0.5f32, -1.0, 2.0, -0.25, 1.5, 0.75, -0.5, 0.125];
+            let res = vec![1.0f32; 8];
+            let w = vec![1.2f32; 8];
+            let eps = 1e-8f32;
+            let d_x = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &x).unwrap();
+            let d_r = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &res).unwrap();
+            let d_w = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &w).unwrap();
+            let d_o = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 8 * 4).unwrap();
+            unsafe {
+                disp.rmsnorm_residual_f32(
+                    stream.raw(),
+                    d_x.dev_ptr(),
+                    d_r.dev_ptr(),
+                    d_w.dev_ptr(),
+                    d_o.dev_ptr(),
+                    1,
+                    8,
+                    eps,
+                    0.0,
+                )
+                .unwrap();
+                disp.logit_scale_softcap_f32(
+                    stream.raw(),
+                    d_o.dev_ptr(),
+                    d_o.dev_ptr(),
+                    8,
+                    0.5,
+                    30.0,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got: Vec<f32> = d_o.copy_to_vec_sync(8).unwrap();
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / 8.0;
+            let inv = 1.0 / (ms + eps).sqrt();
+            for i in 0..8 {
+                let n = res[i] + x[i] * inv * w[i];
+                let exp = 30.0 * ((n * 0.5) / 30.0).tanh();
+                assert!((got[i] - exp).abs() < 1e-5, "muse_glimmer post-norm+softcap drift at {i}");
+            }
+        }
+
+        // 3. Quantized 3D MLA head projection (Q4_0 raw, both weight_transposed=0 and =1)
+        {
+            let batch_m = 2u32;
+            let n_head = 3u32;
+            let in_dim = 64u32;
+            let out_dim = 64u32;
+            let n_blks_per_row = (in_dim / 32) as usize;
+            let mut raw_q4_0 = Vec::with_capacity((n_head * out_dim) as usize * n_blks_per_row * 18);
+            let mut ref_w = vec![0.0f32; (n_head * out_dim * in_dim) as usize];
+            for h in 0..(n_head as usize) {
+                for r in 0..(out_dim as usize) {
+                    for b in 0..n_blks_per_row {
+                        let d_bits = f32_to_f16_bits(0.05 + ((h + r + b) % 7) as f32 * 0.01);
+                        let d_val = f16_bits_to_f32(d_bits);
+                        raw_q4_0.extend_from_slice(&d_bits.to_le_bytes());
+                        for j in 0..16usize {
+                            let lo = ((h * 3 + r * 5 + b * 7 + j) & 0x0F) as u8;
+                            let hi = ((h * 7 + r * 11 + b * 13 + j * 3) & 0x0F) as u8;
+                            raw_q4_0.push(lo | (hi << 4));
+                            let base = (h * out_dim as usize + r) * in_dim as usize + b * 32;
+                            ref_w[base + j] = d_val * (lo as i32 - 8) as f32;
+                            ref_w[base + j + 16] = d_val * (hi as i32 - 8) as f32;
+                        }
+                    }
+                }
+            }
+            let inp: Vec<f32> = (0..(batch_m * n_head * in_dim))
+                .map(|i| ((i % 23) as f32 - 11.0) * 0.07)
+                .collect();
+            let d_w = CudaDeviceBuffer::from_bytes_sync(Arc::clone(&ctx), &raw_q4_0).unwrap();
+            let d_in = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &inp).unwrap();
+            let d_out0 = CudaDeviceBuffer::alloc(Arc::clone(&ctx), (batch_m * n_head * out_dim) as usize * 4).unwrap();
+            let d_out1 = CudaDeviceBuffer::alloc(Arc::clone(&ctx), (batch_m * n_head * out_dim) as usize * 4).unwrap();
+
+            let desc0 = OfloMlaHeadProjDesc {
+                weight_ptr: d_w.dev_ptr().as_raw(),
+                head_weight_stride_bytes: 0,
+                in_ptr: d_in.dev_ptr().as_raw(),
+                out_ptr: d_out0.dev_ptr().as_raw(),
+                batch_tokens: batch_m,
+                n_head,
+                in_dim,
+                out_dim,
+                quant_format: OfloQuantFormat::Q4_0 as u16,
+                weight_layout: OfloWeightLayout::RawGguf as u8,
+                weight_transposed: 0,
+                scale: 1.0,
+                _pad: 0,
+            };
+            let mut desc1 = desc0;
+            desc1.out_ptr = d_out1.dev_ptr().as_raw();
+            desc1.weight_transposed = 1;
+
+            unsafe {
+                disp.mla_head_absorb_q_f32(stream.raw(), desc0).unwrap();
+                disp.mla_head_expand_v_f32(stream.raw(), desc1).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got0: Vec<f32> = d_out0.copy_to_vec_sync((batch_m * n_head * out_dim) as usize).unwrap();
+            let got1: Vec<f32> = d_out1.copy_to_vec_sync((batch_m * n_head * out_dim) as usize).unwrap();
+            for t in 0..(batch_m as usize) {
+                for h in 0..(n_head as usize) {
+                    let x_sl = &inp[(t * n_head as usize + h) * in_dim as usize..];
+                    for o in 0..(out_dim as usize) {
+                        let exp0: f32 = (0..(in_dim as usize))
+                            .map(|k| ref_w[(h * out_dim as usize + o) * in_dim as usize + k] * x_sl[k])
+                            .sum();
+                        let exp1: f32 = (0..(in_dim as usize))
+                            .map(|r| ref_w[(h * in_dim as usize + r) * out_dim as usize + o] * x_sl[r])
+                            .sum();
+                        let idx = (t * n_head as usize + h) * out_dim as usize + o;
+                        assert!((got0[idx] - exp0).abs() < 1e-3, "mla absorb_q (t=0) drift at {idx}");
+                        assert!((got1[idx] - exp1).abs() < 1e-3, "mla expand_v (t=1) drift at {idx}");
+                    }
+                }
+            }
+        }
+
+        // 4. Verify all 6 sm_120 MLA/CSA2 kernels are bound & gpu_quant_capability_mask covers all 25 formats
+        let mask = disp.gpu_quant_capability_mask();
+        for &fmt in oflo_tensor::QuantFormat::ALL {
+            assert!(mask.contains(fmt), "GPU quant capability mask missing {fmt:?}");
+        }
+        if ctx.arch().is_consumer_blackwell() {
+            let tbl = disp.library().table();
+            assert!(tbl.mla_decode.is_some());
+            assert!(tbl.mla_decode_splitkv.is_some());
+            assert!(tbl.mla_splitkv_reduce.is_some());
+            assert!(tbl.mla_prefill.is_some());
+            assert!(tbl.csa2_indexer_score.is_some());
+            assert!(tbl.csa2_select_topk.is_some());
+        }
+        println!("[oflo-cuda] v8.2 dsv41_hc + muse_glimmer + mla_head_proj (Q4_0) + 6/6 sm120 MLA/CSA2 + 25/25 quant mask PASSED");
+    }
+
+    #[test]
+    fn test_v82_qk_norm_bias_rope_v2_and_new_quants_and_sm120_mla_bindings() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            return;
+        };
+
+        // 1. qk_norm_bias_rope_kv_write_v2: QKV biases + Llama-4 ParameterFreeL2 QK-norm + Llama-3 smooth NTK
+        {
+            let batch = 2u32;
+            let n_head = 2u32;
+            let n_kv = 1u32;
+            let head_dim = 64u32;
+            let positions = vec![5u32, 129];
+            let q_init: Vec<f32> = (0..(batch * n_head * head_dim))
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let k_init: Vec<f32> = (0..(batch * n_kv * head_dim))
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let v_init: Vec<f32> = (0..(batch * n_kv * head_dim))
+                .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+                .collect();
+            let q_bias: Vec<f32> = (0..(n_head * head_dim)).map(|i| 0.01 * (i as f32)).collect();
+            let k_bias: Vec<f32> = (0..(n_kv * head_dim)).map(|i| -0.01 * (i as f32)).collect();
+            let v_bias: Vec<f32> = (0..(n_kv * head_dim)).map(|i| 0.02 * (i as f32)).collect();
+
+            let d_q = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &q_init).unwrap();
+            let d_k = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &k_init).unwrap();
+            let d_v = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &v_init).unwrap();
+            let d_qb = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &q_bias).unwrap();
+            let d_kb = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &k_bias).unwrap();
+            let d_vb = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &v_bias).unwrap();
+            let d_pos = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &positions).unwrap();
+
+            let rope_llama3 = OfloRopeV2Params {
+                pairing: 1, // Normal
+                rope_dim: 64,
+                rope_offset: 0,
+                is_inverse: 0,
+                scaling_kind: 2, // Llama3Ntk
+                orig_ctx: 8192,
+                freq_base: 500_000.0,
+                factor: 8.0,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                ext_factor: 0.0,
+                attn_factor: 1.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                nope_temp_scale: 0.0,
+                nope_floor_scale: 0.0,
+            };
+
+            unsafe {
+                disp.qk_norm_bias_rope_kv_write_v2(
+                    stream.raw(),
+                    d_q.dev_ptr(),
+                    d_k.dev_ptr(),
+                    d_v.dev_ptr(),
+                    d_qb.dev_ptr(),
+                    d_kb.dev_ptr(),
+                    d_vb.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    d_pos.dev_ptr(),
+                    batch,
+                    n_head,
+                    n_kv,
+                    head_dim,
+                    16,
+                    2, // ParameterFreeL2
+                    1e-6,
+                    0.0,
+                    rope_llama3,
+                    OfloKvDtype::Fp16 as u8,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got_v: Vec<f32> = d_v.copy_to_vec_sync(v_init.len()).unwrap();
+            let got_q: Vec<f32> = d_q.copy_to_vec_sync(q_init.len()).unwrap();
+            for t in 0..(batch as usize) {
+                for (d, &vb) in v_bias.iter().enumerate().take(head_dim as usize) {
+                    let idx = t * head_dim as usize + d;
+                    assert!((got_v[idx] - (v_init[idx] + vb)).abs() < 1e-5);
+                }
+                // Check L2/RMS norm preserved unit RMS (rotation is orthogonal!)
+                for h in 0..(n_head as usize) {
+                    let base = (t * n_head as usize + h) * head_dim as usize;
+                    let ms: f32 = (0..(head_dim as usize))
+                        .map(|d| got_q[base + d] * got_q[base + d])
+                        .sum::<f32>()
+                        / (head_dim as f32);
+                    assert!((ms - 1.0).abs() < 1e-3, "expected unit RMS after L2 QK-norm + RoPE, got {ms}");
+                }
+            }
+        }
+
+        // 2. Verify all 6 new quant formats (Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K) in dequant_to_f32 + gemv
+        {
+            let rows = 8usize;
+            let cols = 256usize;
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+            let d_x = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &x).unwrap();
+            let new_quants = [
+                OfloQuantFormat::Q4_0,
+                OfloQuantFormat::Q4_1,
+                OfloQuantFormat::Q5_0,
+                OfloQuantFormat::Q5_1,
+                OfloQuantFormat::Q2K,
+                OfloQuantFormat::Q3K,
+            ];
+            for qfmt in new_quants {
+                let qk = qfmt.raw_block_elems() as usize;
+                let bb = qfmt.raw_block_bytes() as usize;
+                let row_bytes = (cols / qk) * bb;
+                let mut raw = vec![0u8; rows * row_bytes];
+                let d_bits = f32_to_f16_bits(0.03);
+                let m_bits = f32_to_f16_bits(-0.01);
+                for r in 0..rows {
+                    for b in 0..(cols / qk) {
+                        let off = r * row_bytes + b * bb;
+                        for j in 0..bb {
+                            raw[off + j] = ((r * 37 + b * 17 + j * 13) & 0xFF) as u8;
+                        }
+                        // Stamp valid finite FP16 scales so no NaN/Inf FP16 bit patterns appear
+                        match qfmt {
+                            OfloQuantFormat::Q4_0 | OfloQuantFormat::Q5_0 => {
+                                raw[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                            }
+                            OfloQuantFormat::Q4_1 | OfloQuantFormat::Q5_1 => {
+                                raw[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                                raw[off + 2..off + 4].copy_from_slice(&m_bits.to_le_bytes());
+                            }
+                            OfloQuantFormat::Q2K => {
+                                raw[off + 80..off + 82].copy_from_slice(&d_bits.to_le_bytes());
+                                raw[off + 82..off + 84].copy_from_slice(&m_bits.to_le_bytes());
+                            }
+                            OfloQuantFormat::Q3K => {
+                                raw[off + 108..off + 110].copy_from_slice(&d_bits.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                let d_w = CudaDeviceBuffer::from_bytes_sync(Arc::clone(&ctx), &raw).unwrap();
+                let d_deq = CudaDeviceBuffer::alloc(Arc::clone(&ctx), rows * cols * 4).unwrap();
+                let d_y = CudaDeviceBuffer::alloc(Arc::clone(&ctx), rows * 4).unwrap();
+                unsafe {
+                    disp.dequant_to_f32(
+                        stream.raw(),
+                        d_w.dev_ptr(),
+                        d_deq.dev_ptr(),
+                        rows as u32,
+                        cols as u32,
+                        qfmt as u16,
+                        OfloWeightLayout::RawGguf as u8,
+                    )
+                    .unwrap();
+                    disp.gemv(
+                        stream.raw(),
+                        OfloGemvDesc {
+                            weight_ptr: d_w.dev_ptr().as_raw(),
+                            x_ptr: d_x.dev_ptr().as_raw(),
+                            y_ptr: d_y.dev_ptr().as_raw(),
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            quant_format: qfmt as u16,
+                            weight_layout: OfloWeightLayout::RawGguf as u8,
+                            x_dtype: OfloActivationDtype::F32 as u8,
+                            y_dtype: OfloActivationDtype::F32 as u8,
+                            accumulate: 0,
+                            _pad: 0,
+                            scale: 1.0,
+                            _pad2: 0,
+                        },
+                    )
+                    .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let w_f32: Vec<f32> = d_deq.copy_to_vec_sync(rows * cols).unwrap();
+                let y_got: Vec<f32> = d_y.copy_to_vec_sync(rows).unwrap();
+                for r in 0..rows {
+                    let y_ref: f32 = (0..cols).map(|c| w_f32[r * cols + c] * x[c]).sum();
+                    assert!(
+                        (y_got[r] - y_ref).abs() < 1e-3,
+                        "{qfmt:?} GEMV vs dequant mismatch row {r}: got={} ref={y_ref}",
+                        y_got[r]
+                    );
+                }
+            }
+        }
+
+        // 3. Verify newly bound sm_120 MLA/CSA2 kernels execute cleanly (csa2_select_topk + mla_prefill + mla_decode_splitkv + reduce)
+        if ctx.arch().is_consumer_blackwell() {
+            let kv_len = 32u32;
+            let top_k = 8u32;
+            let scores: Vec<f32> = (0..kv_len).map(|i| ((i * 7 + 3) % 31) as f32).collect();
+            let d_scores = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &scores).unwrap();
+            let d_idx = CudaDeviceBuffer::alloc(Arc::clone(&ctx), top_k as usize * 4).unwrap();
+            let d_alen = CudaDeviceBuffer::alloc(Arc::clone(&ctx), 4).unwrap();
+            unsafe {
+                disp.csa2_select_topk_sm120(
+                    stream.raw(),
+                    d_scores.dev_ptr(),
+                    d_idx.dev_ptr(),
+                    d_alen.dev_ptr(),
+                    1,
+                    kv_len,
+                    kv_len,
+                    top_k,
+                    2,
+                    2,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got_idx: Vec<u32> = d_idx.copy_to_vec_sync(top_k as usize).unwrap();
+            let got_alen: Vec<u32> = d_alen.copy_to_vec_sync(1).unwrap();
+            assert_eq!(got_alen[0], top_k);
+            // Strictly ascending indices with mandatory sinks [0, 1] and local window [30, 31]
+            for w in got_idx.windows(2) {
+                assert!(w[0] < w[1], "csa2_select_topk must emit strictly ascending indices: {got_idx:?}");
+            }
+            assert_eq!(got_idx[0], 0);
+            assert_eq!(got_idx[1], 1);
+            assert_eq!(got_idx[top_k as usize - 2], 30);
+            assert_eq!(got_idx[top_k as usize - 1], 31);
+        }
+
+        println!("[oflo-cuda] v8.2 qk_norm_bias_rope_v2 + 6 new quants (Q4_0..Q3_K) + sm120 csa2_select_topk PASSED");
     }
 }

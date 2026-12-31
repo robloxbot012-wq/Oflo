@@ -12,8 +12,8 @@ pub mod span;
 pub use arch::{ArchFamily, DeviceCaps, FfnBlockKind, HyperConnSpec, LayerBlockKind, ModelArchKind};
 pub use budget::{BudgetError, VramAllocationKind, WddmVramBudget};
 pub use dtype::{
-    ActivationDtype, KvDtype, QuantFormat, RepackLayout, RoPeMode, OFLO_TILE128_K_128,
-    OFLO_TILE128_K_256, OFLO_TILE128_ROWS,
+    ActivationDtype, KvDtype, QuantCapabilityMask, QuantFormat, RepackLayout, RoPeMode,
+    RopePairing, RopeScalingKind, OFLO_TILE128_K_128, OFLO_TILE128_K_256, OFLO_TILE128_ROWS,
 };
 pub use residency::{
     decay_crf_score, should_admit_vram_promotion, CacheSlotId, ExpertKey, ExpertResidency,

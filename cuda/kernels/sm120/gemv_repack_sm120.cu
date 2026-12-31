@@ -431,11 +431,152 @@ __device__ __forceinline__ void eval_sub32_generic(
         return;
     }
 
+    if (quant_format == OFLO_QUANT_Q4_0 || quant_format == OFLO_QUANT_Q4_1 ||
+        quant_format == OFLO_QUANT_Q5_0 || quant_format == OFLO_QUANT_Q5_1) {
+        const uint32_t nb = cols >> 5;
+        if (quant_format == OFLO_QUANT_Q4_0) {
+            const auto* b = reinterpret_cast<const RawQ4_0*>(base) + static_cast<size_t>(row) * nb + k_sub32;
+            const float d = fp16_bits_to_f32(b->d);
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) emit(j, d * static_cast<float>(static_cast<int32_t>(b->qs[j] & 0x0Fu) - 8));
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) emit(j + 16u, d * static_cast<float>(static_cast<int32_t>(b->qs[j] >> 4) - 8));
+            return;
+        }
+        if (quant_format == OFLO_QUANT_Q4_1) {
+            const auto* b = reinterpret_cast<const RawQ4_1*>(base) + static_cast<size_t>(row) * nb + k_sub32;
+            const float d = fp16_bits_to_f32(b->d);
+            const float m = fp16_bits_to_f32(b->m);
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) emit(j, fmaf(d, static_cast<float>(b->qs[j] & 0x0Fu), m));
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) emit(j + 16u, fmaf(d, static_cast<float>(b->qs[j] >> 4), m));
+            return;
+        }
+        if (quant_format == OFLO_QUANT_Q5_0) {
+            const auto* b = reinterpret_cast<const RawQ5_0*>(base) + static_cast<size_t>(row) * nb + k_sub32;
+            const float d = fp16_bits_to_f32(b->d);
+            const uint32_t qh = static_cast<uint32_t>(b->qh[0]) | (static_cast<uint32_t>(b->qh[1]) << 8) |
+                                (static_cast<uint32_t>(b->qh[2]) << 16) | (static_cast<uint32_t>(b->qh[3]) << 24);
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) {
+                uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                emit(j, d * static_cast<float>(static_cast<int32_t>((b->qs[j] & 0x0Fu) | xh0) - 16));
+            }
+            #pragma unroll 1
+            for (uint32_t j = 0; j < 16u; ++j) {
+                uint32_t xh1 = (qh >> (j + 12u)) & 0x10u;
+                emit(j + 16u, d * static_cast<float>(static_cast<int32_t>((b->qs[j] >> 4) | xh1) - 16));
+            }
+            return;
+        }
+        const auto* b = reinterpret_cast<const RawQ5_1*>(base) + static_cast<size_t>(row) * nb + k_sub32;
+        const float d = fp16_bits_to_f32(b->d);
+        const float m = fp16_bits_to_f32(b->m);
+        const uint32_t qh = static_cast<uint32_t>(b->qh[0]) | (static_cast<uint32_t>(b->qh[1]) << 8) |
+                            (static_cast<uint32_t>(b->qh[2]) << 16) | (static_cast<uint32_t>(b->qh[3]) << 24);
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh0 = ((qh >> j) & 1u) << 4;
+            emit(j, fmaf(d, static_cast<float>((b->qs[j] & 0x0Fu) | xh0), m));
+        }
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh1 = (qh >> (j + 12u)) & 0x10u;
+            emit(j + 16u, fmaf(d, static_cast<float>((b->qs[j] >> 4) | xh1), m));
+        }
+        return;
+    }
+
+    if (quant_format == OFLO_QUANT_NVFP4) {
+        float d0, d1;
+        const uint8_t* qs16;
+        if (is_t128) {
+            const uint32_t k_tiles = cols >> 7;
+            const auto* t = reinterpret_cast<const Tile128Nvfp4*>(base) +
+                            static_cast<size_t>(tile_r) * k_tiles + (k_sub32 >> 2);
+            const uint32_t sub = k_sub32 & 3u;
+            d0 = fp8_e4m3_to_f32(t->d[lr][sub * 2u]) * 0.5f;
+            d1 = fp8_e4m3_to_f32(t->d[lr][sub * 2u + 1u]) * 0.5f;
+            qs16 = &t->qs[lr][sub * 16u];
+        } else {
+            const uint32_t nb = cols >> 6;
+            const auto* b = reinterpret_cast<const RawNvfp4*>(base) +
+                            static_cast<size_t>(row) * nb + (k_sub32 >> 1);
+            const uint32_t half = k_sub32 & 1u;
+            d0 = fp8_e4m3_to_f32(b->d[half * 2u]) * 0.5f;
+            d1 = fp8_e4m3_to_f32(b->d[half * 2u + 1u]) * 0.5f;
+            qs16 = &b->qs[half * 16u];
+        }
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 8u; ++j) emit(j, d0 * static_cast<float>(mxfp4_val_reg(qs16[j] & 0x0Fu)));
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 8u; ++j) emit(j + 8u, d0 * static_cast<float>(mxfp4_val_reg(qs16[j] >> 4)));
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 8u; ++j) emit(j + 16u, d1 * static_cast<float>(mxfp4_val_reg(qs16[j + 8u] & 0x0Fu)));
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 8u; ++j) emit(j + 24u, d1 * static_cast<float>(mxfp4_val_reg(qs16[j + 8u] >> 4)));
+        return;
+    }
+
     const uint32_t blk = k_sub32 >> 3;
     const uint32_t sub = k_sub32 & 7u;
     const uint32_t k_blks = cols >> 8;
 
     switch (quant_format) {
+        case OFLO_QUANT_Q2_K: {
+            const auto* b = reinterpret_cast<const RawQ2K*>(base) + static_cast<size_t>(row) * k_blks + blk;
+            const float d     = fp16_bits_to_f32(b->d);
+            const float dmin  = fp16_bits_to_f32(b->dmin);
+            const uint32_t n     = sub >> 2;
+            const uint32_t shift = (sub & 3u) * 2u;
+            const uint8_t* q     = b->qs + n * 32u;
+            const uint8_t sc0    = b->scales[sub * 2u + 0u];
+            const uint8_t sc1    = b->scales[sub * 2u + 1u];
+            const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+            const float ml0 = dmin * static_cast<float>(sc0 >> 4);
+            const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+            const float ml1 = dmin * static_cast<float>(sc1 >> 4);
+            #pragma unroll 1
+            for (uint32_t l = 0; l < 16u; ++l) emit(l, fmaf(dl0, static_cast<float>((q[l] >> shift) & 3u), -ml0));
+            #pragma unroll 1
+            for (uint32_t l = 0; l < 16u; ++l) emit(l + 16u, fmaf(dl1, static_cast<float>((q[16u + l] >> shift) & 3u), -ml1));
+            return;
+        }
+        case OFLO_QUANT_Q3_K: {
+            const auto* b = reinterpret_cast<const RawQ3K*>(base) + static_cast<size_t>(row) * k_blks + blk;
+            const float d = fp16_bits_to_f32(b->d);
+            const uint32_t a0 = static_cast<uint32_t>(b->scales[0]) | (static_cast<uint32_t>(b->scales[1]) << 8) |
+                                (static_cast<uint32_t>(b->scales[2]) << 16) | (static_cast<uint32_t>(b->scales[3]) << 24);
+            const uint32_t a1 = static_cast<uint32_t>(b->scales[4]) | (static_cast<uint32_t>(b->scales[5]) << 8) |
+                                (static_cast<uint32_t>(b->scales[6]) << 16) | (static_cast<uint32_t>(b->scales[7]) << 24);
+            const uint32_t tmp = static_cast<uint32_t>(b->scales[8]) | (static_cast<uint32_t>(b->scales[9]) << 8) |
+                                 (static_cast<uint32_t>(b->scales[10]) << 16) | (static_cast<uint32_t>(b->scales[11]) << 24);
+            const uint32_t w_idx = sub >> 1;
+            uint32_t sc_word;
+            if (w_idx == 0u)      sc_word = (a0 & 0x0F0F0F0Fu) | ((tmp & 0x03030303u) << 4);
+            else if (w_idx == 1u) sc_word = (a1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+            else if (w_idx == 2u) sc_word = ((a0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+            else                  sc_word = ((a1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+            const uint32_t bsh = (sub & 1u) * 16u;
+            const float dl0 = d * static_cast<float>(static_cast<int32_t>((sc_word >> bsh) & 0xFFu) - 32);
+            const float dl1 = d * static_cast<float>(static_cast<int32_t>((sc_word >> (bsh + 8u)) & 0xFFu) - 32);
+            const uint32_t n     = sub >> 2;
+            const uint32_t shift = (sub & 3u) * 2u;
+            const uint8_t  m     = static_cast<uint8_t>(1u << sub);
+            const uint8_t* q     = b->qs + n * 32u;
+            #pragma unroll 1
+            for (uint32_t l = 0; l < 16u; ++l) {
+                int32_t qv = static_cast<int32_t>((q[l] >> shift) & 3u) - ((b->hmask[l] & m) ? 0 : 4);
+                emit(l, dl0 * static_cast<float>(qv));
+            }
+            #pragma unroll 1
+            for (uint32_t l = 0; l < 16u; ++l) {
+                int32_t qv = static_cast<int32_t>((q[16u + l] >> shift) & 3u) - ((b->hmask[16u + l] & m) ? 0 : 4);
+                emit(l + 16u, dl1 * static_cast<float>(qv));
+            }
+            return;
+        }
         case OFLO_QUANT_Q4_K: {
             float d, dmin;
             const uint8_t* scales12;

@@ -8,10 +8,6 @@ description = "Zero-copy OFRP stage activation RPC transport and standalone oflo
 name = "oflo_rpc"
 path = "src/lib.rs"
 
-[[bin]]
-name = "oflo-rpc"
-path = "src/bin/oflo_rpc.rs"
-
 [dependencies]
 oflo-kv = { path = "../oflo-kv" }
 oflo-tensor = { path = "../oflo-tensor" }

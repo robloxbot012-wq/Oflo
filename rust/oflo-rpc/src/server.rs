@@ -907,16 +907,17 @@ impl PassthroughStageExecutor {
                 ),
             ));
         }
-        let expected = header.expected_activation_bytes();
+        let expected = header.expected_forward_stage_payload_bytes();
         if input_len != expected {
             return Err((
                 RpcErrorCode::ShapeMismatch,
                 format!(
-                    "expected {} activation bytes for {}x{} {:?}, got {}",
+                    "expected {} payload bytes for {}x{} {:?} (with_token_ids={}), got {}",
                     expected,
                     header.batch_tokens,
                     header.hidden_dim,
                     header.wire_dtype,
+                    header.has_token_ids(),
                     input_len
                 ),
             ));
@@ -957,6 +958,7 @@ impl StageExecutor for PassthroughStageExecutor {
             arch_name: "passthrough".to_string(),
             device_name: self.device.clone(),
             ready: true,
+            contract_digest: plan.contract_digest,
         };
         self.plans
             .lock()
@@ -1592,6 +1594,7 @@ mod tests {
                 arch_name: "pinned-affine".to_string(),
                 device_name: self.device.clone(),
                 ready: true,
+                contract_digest: plan.contract_digest,
             })
         }
 

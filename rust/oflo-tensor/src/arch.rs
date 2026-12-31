@@ -135,32 +135,66 @@ impl DeviceCaps {
 /// Target model architecture families supported cleanly by Oflo v8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ModelArchKind {
+    Qwen2,
+    Qwen2Moe,
     Qwen3,
     Qwen3Moe,
     Qwen35,
     Qwen4Exp,
+    DeepSeekV2,
     DeepSeekV3,
     DeepSeekV4,
+    DeepSeekV41,
+    MuseGlimmer,
     Llama3,
     Llama4Moe,
+    Glm4,
     Glm45Air,
     Mixtral,
+    Mistral,
+    Gemma,
     Unknown,
 }
 
 impl ModelArchKind {
     pub fn from_gguf_arch(arch: &str) -> Self {
-        match arch.trim().to_ascii_lowercase().as_str() {
+        let lower = arch.trim().to_ascii_lowercase();
+        match lower.as_str() {
             "qwen4exp" | "qwen4" => Self::Qwen4Exp,
-            "qwen35" | "qwen3.5" | "qwen35moe" => Self::Qwen35,
+            "qwen35" | "qwen3.5" | "qwen3_5" | "qwen35moe" | "qwen3next" => Self::Qwen35,
             "qwen3moe" => Self::Qwen3Moe,
-            "qwen3" | "qwen2" | "qwen2moe" => Self::Qwen3,
+            "qwen3" => Self::Qwen3,
+            "qwen2moe" => Self::Qwen2Moe,
+            "qwen2" | "qwen" => Self::Qwen2,
+            "deepseek41" | "deepseek_v41" | "deepseek_v4_1" => Self::DeepSeekV41,
             "deepseek4" | "deepseek_v4" => Self::DeepSeekV4,
-            "deepseek2" | "deepseek3" | "deepseek_v3" => Self::DeepSeekV3,
+            "deepseek3" | "deepseek32" | "deepseek_v3" => Self::DeepSeekV3,
+            "deepseek2" | "deepseek" => Self::DeepSeekV2,
+            "muse-glimmer" | "muse_glimmer" | "museglimmer" => Self::MuseGlimmer,
             "llama4" => Self::Llama4Moe,
             "llama" | "llama3" => Self::Llama3,
-            "glm4" | "glm4moe" | "glm45" | "chatglm" => Self::Glm45Air,
-            "mixtral" | "mistral" => Self::Mixtral,
+            "glm4moe" | "glm45" | "glm45air" => Self::Glm45Air,
+            "glm4" | "chatglm" => Self::Glm4,
+            "mixtral" => Self::Mixtral,
+            "mistral" | "mistral3" | "mistral4" => Self::Mistral,
+            "gemma" | "gemma2" | "gemma3" | "gemma4" => Self::Gemma,
+            s if s.starts_with("deepseek41") => Self::DeepSeekV41,
+            s if s.starts_with("deepseek4") => Self::DeepSeekV4,
+            s if s.starts_with("deepseek") => Self::DeepSeekV3,
+            s if s.starts_with("muse") => Self::MuseGlimmer,
+            s if s.starts_with("qwen4") => Self::Qwen4Exp,
+            s if s.starts_with("qwen35") || s.starts_with("qwen3.5") || s.starts_with("qwen3_5") => {
+                Self::Qwen35
+            }
+            s if s.starts_with("qwen3") && s.contains("moe") => Self::Qwen3Moe,
+            s if s.starts_with("qwen3") => Self::Qwen3,
+            s if s.starts_with("qwen") && s.contains("moe") => Self::Qwen2Moe,
+            s if s.starts_with("qwen") => Self::Qwen2,
+            s if s.starts_with("llama4") => Self::Llama4Moe,
+            s if s.starts_with("llama") => Self::Llama3,
+            s if s.starts_with("glm") && s.contains("moe") => Self::Glm45Air,
+            s if s.starts_with("glm") => Self::Glm4,
+            s if s.starts_with("gemma") => Self::Gemma,
             _ => Self::Unknown,
         }
     }
@@ -170,7 +204,31 @@ impl ModelArchKind {
     }
 
     pub const fn has_mla(self) -> bool {
-        matches!(self, Self::DeepSeekV3 | Self::DeepSeekV4)
+        matches!(
+            self,
+            Self::DeepSeekV2 | Self::DeepSeekV3 | Self::DeepSeekV4 | Self::DeepSeekV41
+        )
+    }
+
+    /// Canonical RoPE coordinate pairing matching `llama.cpp` `llama_model_rope_type`.
+    pub const fn default_rope_pairing(self) -> crate::RopePairing {
+        match self {
+            Self::Qwen4Exp | Self::Qwen35 => crate::RopePairing::IMRoPe,
+            Self::Qwen2 | Self::Qwen2Moe | Self::Qwen3 | Self::Qwen3Moe | Self::Glm45Air | Self::Gemma => {
+                crate::RopePairing::NeoX
+            }
+            Self::DeepSeekV2
+            | Self::DeepSeekV3
+            | Self::DeepSeekV4
+            | Self::DeepSeekV41
+            | Self::MuseGlimmer
+            | Self::Llama3
+            | Self::Llama4Moe
+            | Self::Glm4
+            | Self::Mixtral
+            | Self::Mistral
+            | Self::Unknown => crate::RopePairing::Normal,
+        }
     }
 }
 

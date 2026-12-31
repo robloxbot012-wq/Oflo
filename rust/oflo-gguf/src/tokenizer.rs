@@ -825,7 +825,10 @@ pub struct GgufTokenizer {
     pub special_tokens: Vec<(String, i32)>,
     pub bos_token_id: Option<i32>,
     pub eos_token_id: i32,
+    pub eot_token_id: Option<i32>,
+    pub eog_tokens: Vec<i32>,
     pub add_bos_token: bool,
+    pub add_space_prefix: bool,
     pub tokenizer_sha256: String,
     pre_kind: PreTokenizerKind,
     byte_to_unicode: [char; 256],
@@ -931,9 +934,51 @@ impl GgufTokenizer {
             .get_u32("tokenizer.ggml.eos_token_id")
             .map(|v| v as i32)
             .unwrap_or(2);
+        let eot_token_id = header
+            .get_u32("tokenizer.ggml.eot_token_id")
+            .map(|v| v as i32);
+        let eom_token_id = header
+            .get_u32("tokenizer.ggml.eom_token_id")
+            .map(|v| v as i32);
         let add_bos_token = header
             .get_bool("tokenizer.ggml.add_bos_token")
             .unwrap_or(kind == TokenizerModelKind::SentencePiece);
+        let add_space_prefix = header
+            .get_bool("tokenizer.ggml.add_space_prefix")
+            .unwrap_or(true);
+
+        let mut eog_tokens = Vec::with_capacity(8);
+        let mut push_eog = |id: i32| {
+            if id >= 0 && !eog_tokens.contains(&id) {
+                eog_tokens.push(id);
+            }
+        };
+        push_eog(eos_token_id);
+        if let Some(id) = eot_token_id {
+            push_eog(id);
+        }
+        if let Some(id) = eom_token_id {
+            push_eog(id);
+        }
+        for piece in [
+            "<|eot_id|>",
+            "<|im_end|>",
+            "<|eot|>",
+            "<|eom|>",
+            "<end_of_turn>",
+            "<turn|>",
+            "<|end_of_turn|>",
+            "<|observation|>",
+            "<|return|>",
+            "<｜end▁of▁sentence｜>",
+            "<|endoftext|>",
+            "<|user|>",
+            "</s>",
+        ] {
+            if let Some(&id) = token_to_id.get(piece) {
+                push_eog(id);
+            }
+        }
 
         Ok(Self::finish_build(
             kind,
@@ -946,7 +991,10 @@ impl GgufTokenizer {
             &is_special,
             bos_token_id,
             eos_token_id,
+            eot_token_id,
+            eog_tokens,
             add_bos_token,
+            add_space_prefix,
         ))
     }
 
@@ -962,7 +1010,10 @@ impl GgufTokenizer {
         is_special: &[bool],
         bos_token_id: Option<i32>,
         eos_token_id: i32,
+        eot_token_id: Option<i32>,
+        eog_tokens: Vec<i32>,
         add_bos_token: bool,
+        add_space_prefix: bool,
     ) -> Self {
         let tokenizer_sha256 = compute_vocab_sha256(&vocab, eos_token_id);
         let (byte_to_unicode, unicode_to_byte_lut) = build_gpt2_byte_tables();
@@ -1074,7 +1125,10 @@ impl GgufTokenizer {
             special_tokens,
             bos_token_id,
             eos_token_id,
+            eot_token_id,
+            eog_tokens,
             add_bos_token,
+            add_space_prefix,
             tokenizer_sha256,
             pre_kind,
             byte_to_unicode,
@@ -1115,11 +1169,30 @@ impl GgufTokenizer {
         out
     }
 
+    /// Encodes a [`crate::chat_template::FormattedPrompt`], structurally preventing Double-BOS.
+    pub fn encode_formatted(&self, prompt: &crate::chat_template::FormattedPrompt) -> Vec<i32> {
+        self.encode(&prompt.text, !prompt.already_has_bos)
+    }
+
+    /// Returns all known End-Of-Generation token IDs (`eos`, `eot`, `eom`, control stops).
+    pub fn eog_token_ids_u32(&self) -> Vec<u32> {
+        self.eog_tokens
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            .collect()
+    }
+
     /// Encodes `text` directly into caller-owned `out` buffer, avoiding output allocation.
     pub fn encode_into(&self, text: &str, add_special: bool, out: &mut Vec<i32>) {
         if add_special && self.add_bos_token {
             if let Some(bos) = self.bos_token_id {
-                out.push(bos);
+                let already_starts_with_bos = usize::try_from(bos)
+                    .ok()
+                    .and_then(|idx| self.vocab.get(idx))
+                    .is_some_and(|tok| !tok.is_empty() && text.starts_with(tok.as_str()));
+                if !already_starts_with_bos {
+                    out.push(bos);
+                }
             }
         }
         if text.is_empty() {
@@ -1520,7 +1593,7 @@ impl GgufTokenizer {
     /// inside a single normalized buffer with cached neighbor merge scores.
     fn encode_spm_chunk(&self, chunk: &str, is_start: bool, out: &mut Vec<i32>) {
         let mut normalized = String::with_capacity(chunk.len() + 3);
-        if is_start && !chunk.starts_with(' ') {
+        if is_start && self.add_space_prefix && !chunk.starts_with(' ') {
             normalized.push('\u{2581}');
         }
         for ch in chunk.chars() {
@@ -1895,6 +1968,7 @@ fn process_utf8_stream_bytes<F: FnMut(&str)>(
 
 fn classify_pre_tokenizer(pre: &str) -> PreTokenizerKind {
     if pre.eq_ignore_ascii_case("llama3")
+        || pre.eq_ignore_ascii_case("llama4")
         || pre.eq_ignore_ascii_case("llama-bpe")
         || pre.eq_ignore_ascii_case("falcon3")
         || pre.eq_ignore_ascii_case("pixtral")
@@ -1909,6 +1983,8 @@ fn classify_pre_tokenizer(pre: &str) -> PreTokenizerKind {
         || pre.eq_ignore_ascii_case("deepseek-v41")
         || pre.eq_ignore_ascii_case("deepseek41")
         || pre.eq_ignore_ascii_case("deepseek-llm")
+        || pre.eq_ignore_ascii_case("joyai-llm")
+        || pre.eq_ignore_ascii_case("glm4")
         || pre.eq_ignore_ascii_case("kimi-k2")
     {
         PreTokenizerKind::Llama3
@@ -2020,7 +2096,10 @@ mod tests {
             &is_special,
             None,
             0,
+            None,
+            vec![0],
             false,
+            true,
         )
     }
 
@@ -2371,12 +2450,56 @@ mod tests {
             &is_special,
             None,
             0,
+            None,
+            vec![0],
             false,
+            true,
         );
 
         let ids = tok.encode("hello!", false);
         assert_eq!(ids, vec![9, 12]); // "▁hello" + "<0x21>"
         assert_eq!(tok.decode(&ids), " hello!");
+    }
+
+    #[test]
+    fn encode_suppresses_double_bos_on_prefixed_chat_prompts() {
+        let vocab: Vec<String> = vec![
+            "<｜begin▁of▁sentence｜>".into(),
+            "<｜end▁of▁sentence｜>".into(),
+            "<｜User｜>".into(),
+            "H".into(),
+            "i".into(),
+        ];
+        let mut token_to_id = FxHashMap::default();
+        for (i, s) in vocab.iter().enumerate() {
+            token_to_id.insert(s.clone(), i as i32);
+        }
+        let is_special = vec![true, true, true, false, false];
+        let special_tokens = vec![
+            ("<｜begin▁of▁sentence｜>".to_string(), 0),
+            ("<｜end▁of▁sentence｜>".to_string(), 1),
+            ("<｜User｜>".to_string(), 2),
+        ];
+        let tok = GgufTokenizer::finish_build(
+            TokenizerModelKind::ByteLevelBpe,
+            PreTokenizerKind::Llama3,
+            vocab,
+            vec![0.0; 5],
+            token_to_id,
+            PairMergeTable::default(),
+            special_tokens,
+            &is_special,
+            Some(0),
+            1,
+            None,
+            vec![1],
+            true,
+            true,
+        );
+        let ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>Hi", true);
+        assert_eq!(ids, vec![0, 2, 3, 4], "must never emit duplicate BOS [0, 0, ...]");
+        let raw_ids = tok.encode("Hi", true);
+        assert_eq!(raw_ids, vec![0, 3, 4], "raw text without BOS still gets single BOS");
     }
 
     #[test]

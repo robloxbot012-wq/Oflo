@@ -17,12 +17,13 @@ use crate::arch::{
 };
 use std::collections::HashMap;
 
-/// Builds the exact per-layer (`blk.0..block_count`) tensor & operator table for Qwen3 Dense,
-/// Qwen3-MoE, and Qwen3.5 Hybrid.
+/// Builds the exact per-layer (`blk.0..block_count`) tensor & operator table for Qwen2 Dense,
+/// Qwen3 Dense, Qwen3-MoE, and Qwen3.5 Hybrid.
 pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
     let mut specs = Vec::with_capacity(hp.block_count);
     let is_moe = hp.arch.is_moe(hp.expert_count as u32);
     let is_qwen35 = hp.arch == ModelArchKind::Qwen35;
+    let is_qwen2 = hp.arch == ModelArchKind::Qwen2;
 
     for l in 0..hp.block_count {
         let is_mtp = l >= hp.backbone_blocks;
@@ -53,11 +54,17 @@ pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
             tensors.insert("attn_k".into(), format!("blk.{l}.attn_k.weight"));
             tensors.insert("attn_v".into(), format!("blk.{l}.attn_v.weight"));
             tensors.insert("attn_output".into(), format!("blk.{l}.attn_output.weight"));
-            tensors.insert("attn_q_norm".into(), format!("blk.{l}.attn_q_norm.weight"));
-            tensors.insert("attn_k_norm".into(), format!("blk.{l}.attn_k_norm.weight"));
+            if is_qwen2 {
+                tensors.insert("attn_q_bias".into(), format!("blk.{l}.attn_q.bias"));
+                tensors.insert("attn_k_bias".into(), format!("blk.{l}.attn_k.bias"));
+                tensors.insert("attn_v_bias".into(), format!("blk.{l}.attn_v.bias"));
+            } else {
+                tensors.insert("attn_q_norm".into(), format!("blk.{l}.attn_q_norm.weight"));
+                tensors.insert("attn_k_norm".into(), format!("blk.{l}.attn_k_norm.weight"));
+            }
             LayerMixerKind::GqaAttention {
                 gated_q: is_qwen35,
-                qk_norm: true,
+                qk_norm: !is_qwen2,
                 sparse_indexer_topk: 0,
             }
         };
@@ -690,7 +697,8 @@ pub fn qwen35_deltanet_step_head_zero_alloc_f32(
 
     rms_norm_f32(raw_out, ssm_norm, eps, normed);
     for dv in 0..d {
-        out[dv] = normed[dv] * sigmoid_f32(gate[dv]);
+        // Qwen3.5 Gated DeltaNet uses SiLU gating (`silu(gate) * rms_norm(out)`), whereas Qwen4Exp uses sigmoid.
+        out[dv] = normed[dv] * silu_f32(gate[dv]);
     }
 }
 
@@ -945,7 +953,7 @@ pub fn qwen35_forward_ssm_layer_f32(
         }
         rms_norm_f32(raw_out, weights.ssm_norm, cfg.rms_eps, normed);
         for dv in 0..d {
-            out_h[dv] = normed[dv] * sigmoid_f32(gate[dv]);
+            out_h[dv] = normed[dv] * silu_f32(gate[dv]);
         }
     }
 
@@ -1290,8 +1298,10 @@ mod tests {
         );
 
         assert_eq!(scratch.allocation_fingerprint(), fp_before);
+        // State evolution is identical to Qwen4Exp, while output uses `silu(gate)` vs `sigmoid(gate)`.
         for i in 0..d {
-            assert!((out_opt[i] - out_ref[i]).abs() < 1e-6);
+            let expected = out_ref[i] * gate[i];
+            assert!((out_opt[i] - expected).abs() < 1e-5);
         }
         for i in 0..(d * d) {
             assert!((state_opt[i] - state_ref[i]).abs() < 1e-6);

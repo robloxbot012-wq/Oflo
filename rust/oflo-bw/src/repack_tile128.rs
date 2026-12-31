@@ -69,6 +69,20 @@ pub fn repack_raw_gguf_to_tile128_into(
             expected_raw
         )));
     }
+    if !quant.supports_tile128() {
+        if out.len() < expected_raw {
+            return Err(BwError::InvalidShape(format!(
+                "tile128 out len {} < expected {} for [{rows}, {cols}] {quant:?}",
+                out.len(),
+                expected_raw
+            )));
+        }
+        if expected_raw == 0 {
+            return Ok(0);
+        }
+        out[..expected_raw].copy_from_slice(&raw_gguf[..expected_raw]);
+        return Ok(expected_raw);
+    }
     let expected_out = quant.tile128_matrix_bytes(rows as u64, cols as u64) as usize;
     if out.len() < expected_out {
         return Err(BwError::InvalidShape(format!(
@@ -79,10 +93,6 @@ pub fn repack_raw_gguf_to_tile128_into(
     }
     if expected_out == 0 {
         return Ok(0);
-    }
-    if !quant.is_quantized() {
-        out[..expected_raw].copy_from_slice(&raw_gguf[..expected_raw]);
-        return Ok(expected_raw);
     }
 
     let tk = quant.tile128_k() as usize;
@@ -133,7 +143,7 @@ fn repack_raw_gguf_to_tile128_with_isa(
             expected_raw
         )));
     }
-    if !quant.is_quantized() {
+    if !quant.supports_tile128() {
         return Ok(raw_gguf[..expected_raw].to_vec());
     }
 
@@ -461,8 +471,17 @@ unsafe fn pack_one_row_tile_ptr(
             ptr::copy_nonoverlapping(b.add(4), qdst, 32);
             ptr::copy_nonoverlapping(b.add(40), qdst.add(32), 32);
         }
-        QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::FP8E4M3 => {
-            unreachable!()
+        QuantFormat::F32
+        | QuantFormat::F16
+        | QuantFormat::BF16
+        | QuantFormat::FP8E4M3
+        | QuantFormat::Q4_0
+        | QuantFormat::Q4_1
+        | QuantFormat::Q5_0
+        | QuantFormat::Q5_1
+        | QuantFormat::Q2K
+        | QuantFormat::Q3K => {
+            unreachable!("non-Tile128 format {quant:?} routed to verbatim passthrough")
         }
     }
 }
@@ -2294,14 +2313,6 @@ pub fn unpack_tile128_to_raw_gguf_into(
     cols: usize,
     quant: QuantFormat,
 ) -> Result<usize, BwError> {
-    let expected_tile = quant.tile128_matrix_bytes(rows as u64, cols as u64) as usize;
-    if tile128.len() < expected_tile {
-        return Err(BwError::InvalidShape(format!(
-            "tile128 len {} < expected {} for [{rows}, {cols}] {quant:?}",
-            tile128.len(),
-            expected_tile
-        )));
-    }
     let expected_raw = quant.raw_matrix_bytes(rows as u64, cols as u64) as usize;
     if out.len() < expected_raw {
         return Err(BwError::InvalidShape(format!(
@@ -2310,12 +2321,30 @@ pub fn unpack_tile128_to_raw_gguf_into(
             expected_raw
         )));
     }
-    if expected_raw == 0 {
-        return Ok(0);
-    }
-    if !quant.is_quantized() {
+    if !quant.supports_tile128() {
+        if tile128.len() < expected_raw {
+            return Err(BwError::InvalidShape(format!(
+                "tile128 len {} < expected {} for [{rows}, {cols}] {quant:?}",
+                tile128.len(),
+                expected_raw
+            )));
+        }
+        if expected_raw == 0 {
+            return Ok(0);
+        }
         out[..expected_raw].copy_from_slice(&tile128[..expected_raw]);
         return Ok(expected_raw);
+    }
+    let expected_tile = quant.tile128_matrix_bytes(rows as u64, cols as u64) as usize;
+    if tile128.len() < expected_tile {
+        return Err(BwError::InvalidShape(format!(
+            "tile128 len {} < expected {} for [{rows}, {cols}] {quant:?}",
+            tile128.len(),
+            expected_tile
+        )));
+    }
+    if expected_raw == 0 {
+        return Ok(0);
     }
 
     let tk = quant.tile128_k() as usize;
@@ -2339,6 +2368,17 @@ pub fn unpack_tile128_to_raw_gguf(
     cols: usize,
     quant: QuantFormat,
 ) -> Result<Vec<u8>, BwError> {
+    if !quant.supports_tile128() {
+        let expected_raw = quant.raw_matrix_bytes(rows as u64, cols as u64) as usize;
+        if tile128.len() < expected_raw {
+            return Err(BwError::InvalidShape(format!(
+                "tile128 len {} < expected {} for [{rows}, {cols}] {quant:?}",
+                tile128.len(),
+                expected_raw
+            )));
+        }
+        return Ok(tile128[..expected_raw].to_vec());
+    }
     let expected_tile = quant.tile128_matrix_bytes(rows as u64, cols as u64) as usize;
     if tile128.len() < expected_tile {
         return Err(BwError::InvalidShape(format!(
@@ -2346,9 +2386,6 @@ pub fn unpack_tile128_to_raw_gguf(
             tile128.len(),
             expected_tile
         )));
-    }
-    if !quant.is_quantized() {
-        return Ok(tile128[..expected_tile].to_vec());
     }
 
     let tk = quant.tile128_k() as usize;
@@ -2517,8 +2554,17 @@ unsafe fn unpack_one_row_tile_ptr(tile: *const u8, b: *mut u8, lr: usize, quant:
             write_u32_u(b.add(36), (d >> 32) as u32);
             ptr::copy_nonoverlapping(qsrc.add(32), b.add(40), 32);
         }
-        QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::FP8E4M3 => {
-            unreachable!()
+        QuantFormat::F32
+        | QuantFormat::F16
+        | QuantFormat::BF16
+        | QuantFormat::FP8E4M3
+        | QuantFormat::Q4_0
+        | QuantFormat::Q4_1
+        | QuantFormat::Q5_0
+        | QuantFormat::Q5_1
+        | QuantFormat::Q2K
+        | QuantFormat::Q3K => {
+            unreachable!("non-Tile128 format {quant:?} routed to verbatim passthrough")
         }
     }
 }
@@ -2575,9 +2621,17 @@ pub fn pack_expert_slab_4k_into(
     let g_off = layout.gate_offset as usize;
     let u_off = layout.up_offset as usize;
     let d_off = layout.down_offset as usize;
-    let g_len = gate_up_quant.tile128_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize;
+    let g_len = if gate_up_quant.supports_tile128() {
+        gate_up_quant.tile128_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize
+    } else {
+        gate_up_quant.raw_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize
+    };
     let u_len = g_len;
-    let d_len = down_quant.tile128_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize;
+    let d_len = if down_quant.supports_tile128() {
+        down_quant.tile128_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize
+    } else {
+        down_quant.raw_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize
+    };
 
     repack_raw_gguf_to_tile128_into(
         gate_raw,
@@ -2644,9 +2698,17 @@ pub fn pack_expert_slab_4k(
     let g_off = layout.gate_offset as usize;
     let u_off = layout.up_offset as usize;
     let d_off = layout.down_offset as usize;
-    let g_len = gate_up_quant.tile128_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize;
+    let g_len = if gate_up_quant.supports_tile128() {
+        gate_up_quant.tile128_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize
+    } else {
+        gate_up_quant.raw_matrix_bytes(ffn_dim as u64, hidden_dim as u64) as usize
+    };
     let u_len = g_len;
-    let d_len = down_quant.tile128_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize;
+    let d_len = if down_quant.supports_tile128() {
+        down_quant.tile128_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize
+    } else {
+        down_quant.raw_matrix_bytes(hidden_dim as u64, ffn_dim as u64) as usize
+    };
     let isa = active_repack_isa();
 
     // Single allocation without redundant full-slab zeroing: every payload byte is overwritten
@@ -2654,7 +2716,7 @@ pub fn pack_expert_slab_4k(
     let mut slab = Vec::<u8>::with_capacity(total);
     unsafe {
         let base = slab.as_mut_ptr();
-        if gate_up_quant.is_quantized() {
+        if gate_up_quant.supports_tile128() {
             repack_matrix_raw_ptr(
                 gate_raw.as_ptr(),
                 base.add(g_off),
@@ -2671,7 +2733,7 @@ pub fn pack_expert_slab_4k(
             ptr::write_bytes(base.add(g_off + g_len), 0, u_off - (g_off + g_len));
         }
 
-        if gate_up_quant.is_quantized() {
+        if gate_up_quant.supports_tile128() {
             repack_matrix_raw_ptr(
                 up_raw.as_ptr(),
                 base.add(u_off),
@@ -2688,7 +2750,7 @@ pub fn pack_expert_slab_4k(
             ptr::write_bytes(base.add(u_off + u_len), 0, d_off - (u_off + u_len));
         }
 
-        if down_quant.is_quantized() {
+        if down_quant.supports_tile128() {
             repack_matrix_raw_ptr(
                 down_raw.as_ptr(),
                 base.add(d_off),
@@ -2724,7 +2786,7 @@ fn validate_repack_inputs(
             expected_raw
         )));
     }
-    if quant.is_quantized() {
+    if quant.supports_tile128() {
         let tk = quant.tile128_k() as usize;
         if !cols.is_multiple_of(tk) {
             return Err(BwError::InvalidShape(format!(
@@ -2779,6 +2841,39 @@ mod tests {
                 for (i, b) in raw.iter_mut().enumerate() {
                     let v = ((i % 19) as f32 - 9.0) * 0.25;
                     *b = f32_to_fp8_e4m3(v);
+                }
+            }
+            QuantFormat::Q4_0 => {
+                for blk in raw.as_chunks_mut::<18>().0 {
+                    blk[0..2].copy_from_slice(&s_d);
+                }
+            }
+            QuantFormat::Q4_1 => {
+                for blk in raw.as_chunks_mut::<20>().0 {
+                    blk[0..2].copy_from_slice(&s_d);
+                    blk[2..4].copy_from_slice(&s_m);
+                }
+            }
+            QuantFormat::Q5_0 => {
+                for blk in raw.as_chunks_mut::<22>().0 {
+                    blk[0..2].copy_from_slice(&s_d);
+                }
+            }
+            QuantFormat::Q5_1 => {
+                for blk in raw.as_chunks_mut::<24>().0 {
+                    blk[0..2].copy_from_slice(&s_d);
+                    blk[2..4].copy_from_slice(&s_m);
+                }
+            }
+            QuantFormat::Q2K => {
+                for blk in raw.as_chunks_mut::<84>().0 {
+                    blk[80..82].copy_from_slice(&s_d);
+                    blk[82..84].copy_from_slice(&s_m);
+                }
+            }
+            QuantFormat::Q3K => {
+                for blk in raw.as_chunks_mut::<110>().0 {
+                    blk[108..110].copy_from_slice(&s_d);
                 }
             }
             QuantFormat::Q8_0 => {

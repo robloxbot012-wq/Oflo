@@ -30,7 +30,8 @@
 use crate::detect::{detect_cpu_features, SimdTier};
 use crate::pool::SpinPool;
 use crate::{
-    dot_raw_row, gemv_matrix, gemv_tile128_row_strip, QuantFormat, WeightLayout, OFLO_TILE_ROWS,
+    dot_raw_row, gemv_matrix, gemv_tile128_row_strip, QuantFormat, QuantFormatCpuExt, WeightLayout,
+    OFLO_TILE_ROWS,
 };
 use std::cell::RefCell;
 
@@ -104,13 +105,13 @@ fn eval_weight_strip(
     tier: SimdTier,
 ) {
     let valid_rows = y_out.len();
-    if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
-        let k_tiles = cols / quant.tile128_k();
-        let tile_row_bytes = k_tiles * quant.tile128_bytes();
+    if quant.supports_tile128() && layout == WeightLayout::Tile128SoA {
+        let k_tiles = cols / (quant.tile128_k() as usize);
+        let tile_row_bytes = k_tiles * (quant.tile128_bytes() as usize);
         let tile_slice = &weights[strip_idx * tile_row_bytes..(strip_idx + 1) * tile_row_bytes];
         gemv_tile128_row_strip(tile_slice, x, y_out, cols, quant, tier);
     } else {
-        let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (cols / (quant.block_elems() as usize)) * quant.raw_block_bytes();
         let w_slice = &weights[row0 * row_bytes..(row0 + valid_rows) * row_bytes];
         #[cfg(target_arch = "x86_64")]
         if quant == QuantFormat::F32 && tier >= SimdTier::Avx512 {
@@ -198,7 +199,7 @@ impl<'p> HybridMoeExecutor<'p> {
             }
 
             let gu_chunk_rows =
-                if !task.weights.gate_up_quant.is_dense() && task.weights.layout == WeightLayout::Tile128SoA {
+                if task.weights.gate_up_quant.supports_tile128() && task.weights.layout == WeightLayout::Tile128SoA {
                     OFLO_TILE_ROWS
                 } else {
                     RAW_ROW_CHUNK
@@ -530,7 +531,7 @@ pub fn compute_dense_split(
     let clamped = cpu_share.clamp(0.0, 1.0);
     let raw_cpu = ((rows as f32) * clamped).round() as usize;
     let align = match layout {
-        WeightLayout::Tile128SoA if !quant.is_dense() => OFLO_TILE_ROWS,
+        WeightLayout::Tile128SoA if quant.supports_tile128() => OFLO_TILE_ROWS,
         _ => 1,
     };
     let cpu_rows = ((raw_cpu / align) * align).min(rows);
@@ -591,12 +592,12 @@ fn total_matrix_weight_bytes(
     quant: QuantFormat,
     layout: WeightLayout,
 ) -> usize {
-    if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
+    if quant.supports_tile128() && layout == WeightLayout::Tile128SoA {
         let row_tiles = rows.div_ceil(OFLO_TILE_ROWS);
-        let k_tiles = cols / quant.tile128_k();
-        row_tiles * k_tiles * quant.tile128_bytes()
+        let k_tiles = cols / (quant.tile128_k() as usize);
+        row_tiles * k_tiles * (quant.tile128_bytes() as usize)
     } else {
-        rows * (cols / quant.block_elems()) * quant.raw_block_bytes()
+        rows * (cols / (quant.block_elems() as usize)) * quant.raw_block_bytes()
     }
 }
 
@@ -610,14 +611,14 @@ pub fn compute_dense_col_split(
     cpu_share: f32,
 ) -> DenseColSplitPlan {
     let clamped = cpu_share.clamp(0.0, 1.0);
-    let (k_align, unit_bytes) = if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
-        (quant.tile128_k(), quant.tile128_bytes())
+    let (k_align, unit_bytes) = if quant.supports_tile128() && layout == WeightLayout::Tile128SoA {
+        (quant.tile128_k() as usize, quant.tile128_bytes() as usize)
     } else if quant.is_dense() {
         // Align dense columns to 16 elements (one ZMM 512-bit register width) when divisible
         let a = if cols.is_multiple_of(16) { 16 } else { 1 };
         (a, a * quant.raw_block_bytes())
     } else {
-        (quant.block_elems(), quant.raw_block_bytes())
+        (quant.block_elems() as usize, quant.raw_block_bytes())
     };
     assert_eq!(
         cols % k_align,
@@ -725,7 +726,7 @@ pub fn execute_dense_cpu_split_batch(
 
     let tier = detect_cpu_features().tier;
     let cpu_weights = &weights[..plan.gpu_weight_byte_offset];
-    let chunk_rows = if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
+    let chunk_rows = if quant.supports_tile128() && layout == WeightLayout::Tile128SoA {
         OFLO_TILE_ROWS
     } else {
         RAW_ROW_CHUNK
@@ -806,7 +807,7 @@ pub fn execute_dense_cpu_col_split_batch(
     let tier = detect_cpu_features().tier;
     let y_addr = y_cpu_partial_batch.as_mut_ptr() as usize;
 
-    if !quant.is_dense() && layout == WeightLayout::Tile128SoA {
+    if quant.supports_tile128() && layout == WeightLayout::Tile128SoA {
         let n_tiles = plan.total_rows.div_ceil(OFLO_TILE_ROWS);
         let run = |t_start: usize, t_end: usize| {
             for tr in t_start..t_end {
@@ -1270,7 +1271,7 @@ mod tests {
 
         let col_plan =
             compute_dense_col_split(rows, cols, QuantFormat::Q4K, WeightLayout::Tile128SoA, 0.54);
-        assert_eq!(col_plan.cpu_cols % QuantFormat::Q4K.tile128_k(), 0);
+        assert_eq!(col_plan.cpu_cols % (QuantFormat::Q4K.tile128_k() as usize), 0);
         assert_eq!(col_plan.cpu_cols + col_plan.gpu_cols, cols);
         assert!(col_plan.cpu_cols > 0 && col_plan.gpu_cols > 0);
 

@@ -101,13 +101,14 @@ function(oflo_add_fatbin TRACK SRC_REL GENCODE_LIST)
     set(OFLO_ALL_FATBINS "${OFLO_ALL_FATBINS};${OUT_FATBIN}" PARENT_SCOPE)
 endfunction()
 
-# Common kernels (6)
+# Common kernels (7)
 oflo_add_fatbin(common kernels/common/norms_rope_hc.cu      GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/deltanet_ssm.cu       GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/moe_router_mailbox.cu GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/mailbox_epilogue.cu   GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/ple_engram_inject.cu  GENCODE_COMMON)
 oflo_add_fatbin(common kernels/common/util_dequant_common.cu GENCODE_COMMON)
+oflo_add_fatbin(common kernels/common/mla_head_proj.cu      GENCODE_COMMON)
 
 # Consumer/Workstation Blackwell sm_120a / sm_121a kernels (8) — ZERO tcgen05/TMEM!
 oflo_add_fatbin(sm120 kernels/sm120/gemv_repack_sm120.cu    GENCODE_SM120)

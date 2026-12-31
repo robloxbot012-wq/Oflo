@@ -119,6 +119,146 @@ pub fn dequant_row_raw_gguf(
                 *d = fp8_e4m3_to_f32(b);
             }
         }
+        QuantFormat::Q4_0 => {
+            for (b, blk) in raw.as_chunks::<18>().0.iter().enumerate() {
+                let d = f16_to_f32(u16_le(blk, 0));
+                let qs = &blk[2..18];
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    out[j] = d * ((byte & 0x0F) as i32 - 8) as f32;
+                    out[j + 16] = d * ((byte >> 4) as i32 - 8) as f32;
+                }
+            }
+        }
+        QuantFormat::Q4_1 => {
+            for (b, blk) in raw.as_chunks::<20>().0.iter().enumerate() {
+                let d = f16_to_f32(u16_le(blk, 0));
+                let m = f16_to_f32(u16_le(blk, 2));
+                let qs = &blk[4..20];
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    out[j] = d * (byte & 0x0F) as f32 + m;
+                    out[j + 16] = d * (byte >> 4) as f32 + m;
+                }
+            }
+        }
+        QuantFormat::Q5_0 => {
+            for (b, blk) in raw.as_chunks::<22>().0.iter().enumerate() {
+                let d = f16_to_f32(u16_le(blk, 0));
+                let qh = u32_le(blk, 2);
+                let qs = &blk[6..22];
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let xh0 = ((qh >> j) & 1) << 4;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    out[j] = d * (((byte & 0x0F) as u32 | xh0) as i32 - 16) as f32;
+                    out[j + 16] = d * (((byte >> 4) as u32 | xh1) as i32 - 16) as f32;
+                }
+            }
+        }
+        QuantFormat::Q5_1 => {
+            for (b, blk) in raw.as_chunks::<24>().0.iter().enumerate() {
+                let d = f16_to_f32(u16_le(blk, 0));
+                let m = f16_to_f32(u16_le(blk, 2));
+                let qh = u32_le(blk, 4);
+                let qs = &blk[8..24];
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let xh0 = ((qh >> j) & 1) << 4;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    out[j] = d * (((byte & 0x0F) as u32 | xh0) as f32) + m;
+                    out[j + 16] = d * (((byte >> 4) as u32 | xh1) as f32) + m;
+                }
+            }
+        }
+        QuantFormat::Q2K => {
+            for (b, blk) in raw.as_chunks::<84>().0.iter().enumerate() {
+                let scales = &blk[0..16];
+                let qs = &blk[16..80];
+                let d = f16_to_f32(u16_le(blk, 80));
+                let dmin = f16_to_f32(u16_le(blk, 82));
+                let out = &mut dst[b * 256..(b + 1) * 256];
+                let mut is = 0usize;
+                let mut y_off = 0usize;
+                for n in 0..2 {
+                    let q = &qs[n * 32..(n + 1) * 32];
+                    for j in 0..4 {
+                        let shift = j * 2;
+                        let sc0 = scales[is];
+                        is += 1;
+                        let dl0 = d * (sc0 & 0x0F) as f32;
+                        let ml0 = dmin * (sc0 >> 4) as f32;
+                        for l in 0..16 {
+                            out[y_off + l] = dl0 * ((q[l] >> shift) & 3) as f32 - ml0;
+                        }
+                        y_off += 16;
+                        let sc1 = scales[is];
+                        is += 1;
+                        let dl1 = d * (sc1 & 0x0F) as f32;
+                        let ml1 = dmin * (sc1 >> 4) as f32;
+                        for l in 0..16 {
+                            out[y_off + l] = dl1 * ((q[16 + l] >> shift) & 3) as f32 - ml1;
+                        }
+                        y_off += 16;
+                    }
+                }
+            }
+        }
+        QuantFormat::Q3K => {
+            for (b, blk) in raw.as_chunks::<110>().0.iter().enumerate() {
+                let hmask = &blk[0..32];
+                let qs = &blk[32..96];
+                let scales = &blk[96..108];
+                let d = f16_to_f32(u16_le(blk, 108));
+                let a0 = u32_le(scales, 0);
+                let a1 = u32_le(scales, 4);
+                let tmp = u32_le(scales, 8);
+                let mut sc_bytes = [0u8; 16];
+                sc_bytes[0..4].copy_from_slice(
+                    &((a0 & 0x0f0f_0f0f) | ((tmp & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[4..8].copy_from_slice(
+                    &((a1 & 0x0f0f_0f0f) | (((tmp >> 2) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[8..12].copy_from_slice(
+                    &(((a0 >> 4) & 0x0f0f_0f0f) | (((tmp >> 4) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[12..16].copy_from_slice(
+                    &(((a1 >> 4) & 0x0f0f_0f0f) | (((tmp >> 6) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                let out = &mut dst[b * 256..(b + 1) * 256];
+                let mut is = 0usize;
+                let mut y_off = 0usize;
+                let mut m = 1u8;
+                for n in 0..2 {
+                    let q = &qs[n * 32..(n + 1) * 32];
+                    for j in 0..4 {
+                        let shift = j * 2;
+                        let dl0 = d * (sc_bytes[is] as i32 - 32) as f32;
+                        is += 1;
+                        for l in 0..16 {
+                            let qv = ((q[l] >> shift) & 3) as i32
+                                - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                            out[y_off + l] = dl0 * qv as f32;
+                        }
+                        y_off += 16;
+                        let dl1 = d * (sc_bytes[is] as i32 - 32) as f32;
+                        is += 1;
+                        for l in 0..16 {
+                            let qv = ((q[16 + l] >> shift) & 3) as i32
+                                - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                            out[y_off + l] = dl1 * qv as f32;
+                        }
+                        y_off += 16;
+                        m = m.wrapping_shl(1);
+                    }
+                }
+            }
+        }
         QuantFormat::Q8_0 => {
             for (b, blk) in raw.as_chunks::<34>().0.iter().enumerate() {
                 let d = f16_to_f32(u16_le(blk, 0));
@@ -1377,6 +1517,39 @@ mod tests {
                     for (i, byte) in raw.iter_mut().enumerate() {
                         let v = ((i % 17) as f32 - 8.0) * 0.25;
                         *byte = f32_to_fp8_e4m3(v);
+                    }
+                }
+                QuantFormat::Q4_0 => {
+                    for blk in raw.as_chunks_mut::<18>().0 {
+                        blk[0..2].copy_from_slice(&half_scale);
+                    }
+                }
+                QuantFormat::Q4_1 => {
+                    for blk in raw.as_chunks_mut::<20>().0 {
+                        blk[0..2].copy_from_slice(&half_scale);
+                        blk[2..4].copy_from_slice(&half_min);
+                    }
+                }
+                QuantFormat::Q5_0 => {
+                    for blk in raw.as_chunks_mut::<22>().0 {
+                        blk[0..2].copy_from_slice(&half_scale);
+                    }
+                }
+                QuantFormat::Q5_1 => {
+                    for blk in raw.as_chunks_mut::<24>().0 {
+                        blk[0..2].copy_from_slice(&half_scale);
+                        blk[2..4].copy_from_slice(&half_min);
+                    }
+                }
+                QuantFormat::Q2K => {
+                    for blk in raw.as_chunks_mut::<84>().0 {
+                        blk[80..82].copy_from_slice(&half_scale);
+                        blk[82..84].copy_from_slice(&half_min);
+                    }
+                }
+                QuantFormat::Q3K => {
+                    for blk in raw.as_chunks_mut::<110>().0 {
+                        blk[108..110].copy_from_slice(&half_scale);
                     }
                 }
                 QuantFormat::Q8_0 => {

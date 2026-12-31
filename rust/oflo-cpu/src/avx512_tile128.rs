@@ -26,7 +26,7 @@
 //! - Accumulates in IEEE FP32 (matching scalar FP32 reference within `<= 1e-4`, typically `< 1e-5`).
 
 #[cfg(target_arch = "x86_64")]
-use crate::{QuantFormat, FP8_E4M3_TO_F32_LUT, OFLO_TILE_ROWS};
+use crate::{QuantFormat, QuantFormatCpuExt, FP8_E4M3_TO_F32_LUT, OFLO_TILE_ROWS};
 
 #[cfg(target_arch = "x86_64")]
 const Q4_NIBBLE_LUT_F32: [f32; 16] = [
@@ -3557,6 +3557,265 @@ pub unsafe fn dot_dense_avx512(row_bytes: &[u8], x: &[f32], quant: QuantFormat) 
     }
 }
 
+/// Exact Zen 5 AVX-512F/BW/VL/F16C row dot products for legacy GGUF formats (`Q4_0`, `Q4_1`,
+/// `Q5_0`, `Q5_1`, `Q2K`, `Q3K`) directly over canonical raw GGUF row bytes (`<= 1e-5` vs `ref_dequant`).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via CPUID.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+pub unsafe fn dot_legacy_quant_avx512(row_bytes: &[u8], x: &[f32], quant: QuantFormat) -> f32 {
+    use std::arch::x86_64::*;
+
+    let x_ptr = x.as_ptr();
+    match quant {
+        QuantFormat::Q4_0 => {
+            let mask0f = _mm_set1_epi8(0x0F);
+            let bias8 = _mm_set1_epi8(8);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<18>().0.iter().enumerate() {
+                let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                let d_v = _mm512_set1_ps(crate::f16_to_f32(d_bits));
+                let q = _mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i);
+                let lo = _mm_sub_epi8(_mm_and_si128(q, mask0f), bias8);
+                let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f), bias8);
+                let lo_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                let hi_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                let xp = x_ptr.add(b * 32);
+                let p = _mm512_fmadd_ps(
+                    hi_f,
+                    _mm512_loadu_ps(xp.add(16)),
+                    _mm512_mul_ps(lo_f, _mm512_loadu_ps(xp)),
+                );
+                acc = _mm512_fmadd_ps(d_v, p, acc);
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        QuantFormat::Q4_1 => {
+            let mask0f = _mm_set1_epi8(0x0F);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<20>().0.iter().enumerate() {
+                let d_v = _mm512_set1_ps(crate::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+                let m_v = _mm512_set1_ps(crate::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])));
+                let q = _mm_loadu_si128(blk.as_ptr().add(4) as *const __m128i);
+                let lo_f = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(q, mask0f)));
+                let hi_f = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(
+                    _mm_srli_epi16(q, 4),
+                    mask0f,
+                )));
+                let xp = x_ptr.add(b * 32);
+                let x0 = _mm512_loadu_ps(xp);
+                let x1 = _mm512_loadu_ps(xp.add(16));
+                let dot_q = _mm512_fmadd_ps(hi_f, x1, _mm512_mul_ps(lo_f, x0));
+                acc = _mm512_fmadd_ps(
+                    d_v,
+                    dot_q,
+                    _mm512_fmadd_ps(m_v, _mm512_add_ps(x0, x1), acc),
+                );
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        QuantFormat::Q5_0 => {
+            let mask0f = _mm_set1_epi8(0x0F);
+            let v16 = _mm512_set1_epi32(16);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<22>().0.iter().enumerate() {
+                let d_v = _mm512_set1_ps(crate::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let mask_lo = qh as u16;
+                let mask_hi = (qh >> 16) as u16;
+                let q = _mm_loadu_si128(blk.as_ptr().add(6) as *const __m128i);
+                let lo_u = _mm512_cvtepu8_epi32(_mm_and_si128(q, mask0f));
+                let hi_u = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
+                // (q4 | (bit ? 16 : 0)) - 16 == bit ? q4 : (q4 - 16)
+                let lo_f = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(lo_u, !mask_lo, lo_u, v16));
+                let hi_f = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(hi_u, !mask_hi, hi_u, v16));
+                let xp = x_ptr.add(b * 32);
+                let p = _mm512_fmadd_ps(
+                    hi_f,
+                    _mm512_loadu_ps(xp.add(16)),
+                    _mm512_mul_ps(lo_f, _mm512_loadu_ps(xp)),
+                );
+                acc = _mm512_fmadd_ps(d_v, p, acc);
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        QuantFormat::Q5_1 => {
+            let mask0f = _mm_set1_epi8(0x0F);
+            let v16 = _mm512_set1_epi32(16);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<24>().0.iter().enumerate() {
+                let d_v = _mm512_set1_ps(crate::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+                let m_v = _mm512_set1_ps(crate::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let mask_lo = qh as u16;
+                let mask_hi = (qh >> 16) as u16;
+                let q = _mm_loadu_si128(blk.as_ptr().add(8) as *const __m128i);
+                let lo_u = _mm512_cvtepu8_epi32(_mm_and_si128(q, mask0f));
+                let hi_u = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
+                let lo_f = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(lo_u, mask_lo, lo_u, v16));
+                let hi_f = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(hi_u, mask_hi, hi_u, v16));
+                let xp = x_ptr.add(b * 32);
+                let x0 = _mm512_loadu_ps(xp);
+                let x1 = _mm512_loadu_ps(xp.add(16));
+                let dot_q = _mm512_fmadd_ps(hi_f, x1, _mm512_mul_ps(lo_f, x0));
+                acc = _mm512_fmadd_ps(
+                    d_v,
+                    dot_q,
+                    _mm512_fmadd_ps(m_v, _mm512_add_ps(x0, x1), acc),
+                );
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        QuantFormat::Q2K => {
+            let v3 = _mm512_set1_epi32(3);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<84>().0.iter().enumerate() {
+                let scales = &blk[0..16];
+                let qs = blk.as_ptr().add(16);
+                let d = crate::f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+                let dmin = crate::f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+                let xb = x_ptr.add(b * 256);
+                let mut is = 0usize;
+                let mut y_off = 0usize;
+                for n in 0..2 {
+                    let ql = _mm512_cvtepu8_epi32(_mm_loadu_si128(qs.add(n * 32) as *const __m128i));
+                    let qh = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        qs.add(n * 32 + 16) as *const __m128i,
+                    ));
+                    for j in 0..4 {
+                        let q0 = match j {
+                            0 => _mm512_and_si512(ql, v3),
+                            1 => _mm512_and_si512(_mm512_srli_epi32(ql, 2), v3),
+                            2 => _mm512_and_si512(_mm512_srli_epi32(ql, 4), v3),
+                            _ => _mm512_and_si512(_mm512_srli_epi32(ql, 6), v3),
+                        };
+                        let sc0 = scales[is];
+                        is += 1;
+                        let dl0 = _mm512_set1_ps(d * (sc0 & 0x0F) as f32);
+                        let ml0 = _mm512_set1_ps(dmin * (sc0 >> 4) as f32);
+                        let w0 = _mm512_fmsub_ps(dl0, _mm512_cvtepi32_ps(q0), ml0);
+                        acc = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xb.add(y_off)), acc);
+                        y_off += 16;
+
+                        let q1 = match j {
+                            0 => _mm512_and_si512(qh, v3),
+                            1 => _mm512_and_si512(_mm512_srli_epi32(qh, 2), v3),
+                            2 => _mm512_and_si512(_mm512_srli_epi32(qh, 4), v3),
+                            _ => _mm512_and_si512(_mm512_srli_epi32(qh, 6), v3),
+                        };
+                        let sc1 = scales[is];
+                        is += 1;
+                        let dl1 = _mm512_set1_ps(d * (sc1 & 0x0F) as f32);
+                        let ml1 = _mm512_set1_ps(dmin * (sc1 >> 4) as f32);
+                        let w1 = _mm512_fmsub_ps(dl1, _mm512_cvtepi32_ps(q1), ml1);
+                        acc = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xb.add(y_off)), acc);
+                        y_off += 16;
+                    }
+                }
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        QuantFormat::Q3K => {
+            let v3 = _mm512_set1_epi32(3);
+            let v4 = _mm512_set1_epi32(4);
+            let mut acc = _mm512_setzero_ps();
+            for (b, blk) in row_bytes.as_chunks::<110>().0.iter().enumerate() {
+                let hm_lo = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                let hm_hi = _mm_loadu_si128(blk.as_ptr().add(16) as *const __m128i);
+                let qs = blk.as_ptr().add(32);
+                let scales = &blk[96..108];
+                let d = crate::f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+                let a0 = u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]);
+                let a1 = u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]);
+                let tmp = u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]);
+                let mut sc_bytes = [0u8; 16];
+                sc_bytes[0..4].copy_from_slice(
+                    &((a0 & 0x0f0f_0f0f) | ((tmp & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[4..8].copy_from_slice(
+                    &((a1 & 0x0f0f_0f0f) | (((tmp >> 2) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[8..12].copy_from_slice(
+                    &(((a0 >> 4) & 0x0f0f_0f0f) | (((tmp >> 4) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                sc_bytes[12..16].copy_from_slice(
+                    &(((a1 >> 4) & 0x0f0f_0f0f) | (((tmp >> 6) & 0x0303_0303) << 4)).to_le_bytes(),
+                );
+                let xb = x_ptr.add(b * 256);
+                let mut is = 0usize;
+                let mut y_off = 0usize;
+                let mut m = 1u8;
+                for n in 0..2 {
+                    let ql = _mm512_cvtepu8_epi32(_mm_loadu_si128(qs.add(n * 32) as *const __m128i));
+                    let qh = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        qs.add(n * 32 + 16) as *const __m128i,
+                    ));
+                    for j in 0..4 {
+                        let m_vec = _mm_set1_epi8(m as i8);
+                        let k0 = _mm_test_epi8_mask(hm_lo, m_vec);
+                        let q0 = match j {
+                            0 => _mm512_and_si512(ql, v3),
+                            1 => _mm512_and_si512(_mm512_srli_epi32(ql, 2), v3),
+                            2 => _mm512_and_si512(_mm512_srli_epi32(ql, 4), v3),
+                            _ => _mm512_and_si512(_mm512_srli_epi32(ql, 6), v3),
+                        };
+                        let q0_s = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(q0, !k0, q0, v4));
+                        let dl0 = _mm512_set1_ps(d * (sc_bytes[is] as i32 - 32) as f32);
+                        is += 1;
+                        acc = _mm512_fmadd_ps(
+                            _mm512_mul_ps(dl0, q0_s),
+                            _mm512_loadu_ps(xb.add(y_off)),
+                            acc,
+                        );
+                        y_off += 16;
+
+                        let k1 = _mm_test_epi8_mask(hm_hi, m_vec);
+                        let q1 = match j {
+                            0 => _mm512_and_si512(qh, v3),
+                            1 => _mm512_and_si512(_mm512_srli_epi32(qh, 2), v3),
+                            2 => _mm512_and_si512(_mm512_srli_epi32(qh, 4), v3),
+                            _ => _mm512_and_si512(_mm512_srli_epi32(qh, 6), v3),
+                        };
+                        let q1_s = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(q1, !k1, q1, v4));
+                        let dl1 = _mm512_set1_ps(d * (sc_bytes[is] as i32 - 32) as f32);
+                        is += 1;
+                        acc = _mm512_fmadd_ps(
+                            _mm512_mul_ps(dl1, q1_s),
+                            _mm512_loadu_ps(xb.add(y_off)),
+                            acc,
+                        );
+                        y_off += 16;
+
+                        m = m.wrapping_shl(1);
+                    }
+                }
+            }
+            _mm512_reduce_add_ps(acc)
+        }
+        _ => crate::avx2_fallback::dot_raw_row_scalar(row_bytes, x, quant),
+    }
+}
+
+/// Zen 5 AVX-512 strip GEMV for raw legacy GGUF formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2K`, `Q3K`).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `f16c` via CPUID.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
+pub unsafe fn gemv_legacy_quant_strip_avx512(
+    weights: &[u8],
+    x: &[f32],
+    y_out: &mut [f32],
+    cols: usize,
+    quant: QuantFormat,
+) {
+    let row_bytes = (cols / (quant.block_elems() as usize)) * quant.raw_block_bytes();
+    for (r, slot) in y_out.iter_mut().enumerate() {
+        *slot = dot_legacy_quant_avx512(&weights[r * row_bytes..(r + 1) * row_bytes], x, quant);
+    }
+}
+
 /// 4-row unrolled dual-accumulator Zen 5 AVX-512 GEMV for dense `F32` weight slices
 /// (8 ZMM accumulator chains hiding 4-cycle FMA latency + software prefetching).
 ///
@@ -4231,7 +4490,7 @@ mod tests {
     use std::time::Instant;
 
     fn make_deterministic_raw_matrix(rows: usize, cols: usize, quant: QuantFormat) -> Vec<u8> {
-        let blocks_per_row = cols / quant.block_elems();
+        let blocks_per_row = cols / (quant.block_elems() as usize);
         let bbytes = quant.raw_block_bytes();
         let mut out = vec![0u8; rows * blocks_per_row * bbytes];
         let mut rng: u64 = 0xD1B5_4A32_D192_ED03 ^ (quant as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -4429,8 +4688,8 @@ mod tests {
                 .collect();
             let raw = make_deterministic_raw_matrix(rows, cols, q);
             let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, q);
-            let row_bytes = (cols / q.block_elems()) * q.raw_block_bytes();
-            let strip_bytes = (cols / q.tile128_k()) * q.tile128_bytes();
+            let row_bytes = (cols / (q.block_elems() as usize)) * q.raw_block_bytes();
+            let strip_bytes = (cols / (q.tile128_k() as usize)) * (q.tile128_bytes() as usize);
 
             let mut ref_ys = vec![vec![0.0f32; rows]; max_m];
             for t in 0..max_m {
@@ -4532,8 +4791,8 @@ mod tests {
         };
         let cols = 2048usize;
         let q = QuantFormat::Q4K;
-        let k_tiles = cols / q.tile128_k();
-        let strip_bytes = k_tiles * q.tile128_bytes();
+        let k_tiles = cols / (q.tile128_k() as usize);
+        let strip_bytes = k_tiles * (q.tile128_bytes() as usize);
         let num_strips = target_bytes.div_ceil(strip_bytes);
         let rows = num_strips * OFLO_TILE_ROWS;
         let bytes = num_strips * strip_bytes;
@@ -4541,7 +4800,7 @@ mod tests {
         let mut tiled = vec![0x5Au8; bytes];
         let f16_small = f32_to_f16(0.001).to_le_bytes();
         for t in 0..(num_strips * k_tiles) {
-            let off = t * q.tile128_bytes();
+            let off = t * (q.tile128_bytes() as usize);
             for lr in 0..32 {
                 tiled[off + lr * 2..off + lr * 2 + 2].copy_from_slice(&f16_small);
                 tiled[off + 64 + lr * 2..off + 64 + lr * 2 + 2].copy_from_slice(&f16_small);

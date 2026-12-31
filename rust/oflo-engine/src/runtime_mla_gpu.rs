@@ -1,0 +1,906 @@
+//! Plan-specialized Blackwell/Ada/Ampere GPU+Hybrid runtime for DeepSeek-V2/V3 (absorbed MLA +
+//! quantized 3D `W_UK`/`W_UV` + `sm_120` MLA/CSA2 kernels) and DeepSeek-V4.1 (lagged 4-stream
+//! mHC Sinkhorn-20 + 512-dim K==V + offset-448 Normal/YaRN RoPE + inverse RoPE + ratio-2
+//! compressed KV + ReLU Lightning Indexer + Engram + `sqrt_softplus` + `swiglu_clamp=10.0`).
+//!
+//! Strictly guards every GDDR7 allocation through `try_reserve_vram` (`WddmVramBudget`),
+//! reserving KV caches and GPU scratch workspaces BEFORE preloading static/3D/MoE weights so
+//! WDDM non-local spill stays `0.0 MiB` on consumer Blackwell cards (RTX 5080 16 GiB).
+
+use crate::contract::{
+    MlaKvUpBinding, MlaQueryBinding, TensorId, ValidatedMixer, ValidatedModelContract,
+};
+use crate::parity_tap::{emit_parity_tap, ParityStage, ParityTapSink};
+use crate::runtime_cpu_typed::{
+    forward_dsv41_trunk, forward_standard_layer, CpuTypedScratch, CpuTypedState,
+    CpuTypedWeightReader,
+};
+use crate::runtime_std_gpu::GpuPreloadSource;
+use oflo_cpu::WeightLayout;
+use oflo_cuda::{
+    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStreamHandle, KernelDispatcher,
+    OfloActivationDtype, OfloGemvDesc, OfloMlaHeadProjDesc, OfloQuantFormat, OfloWeightLayout,
+};
+use oflo_tensor::QuantFormat;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Preloaded quantized 3D weight matrix (`[ne0, ne1, n_head]`) for zero-expansion MLA head projections.
+struct GpuMla3dWeight {
+    buf: CudaDeviceBuffer,
+    head_stride_bytes: u64,
+    quant: OfloQuantFormat,
+    transposed: u8,
+}
+
+#[inline]
+fn memcpy_d2d_async(
+    ctx: &CudaContext,
+    dst: CudaDevicePtr,
+    src: CudaDevicePtr,
+    byte_len: usize,
+    stream: CudaStreamHandle,
+) -> Result<(), String> {
+    if byte_len == 0 {
+        return Ok(());
+    }
+    ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+    ctx.driver()
+        .check("cuMemcpyDtoDAsync_v2", unsafe {
+            (ctx.driver().cu_memcpy_dtod_async_v2)(
+                dst.as_raw(),
+                src.as_raw(),
+                byte_len,
+                stream.as_raw(),
+            )
+        })
+        .map_err(|e| format!("cuMemcpyDtoDAsync_v2: {e}"))
+}
+
+/// Preloaded 2D weight matrix in GDDR7 VRAM.
+struct GpuMla2dWeight {
+    buf: CudaDeviceBuffer,
+    rows: u32,
+    cols: u32,
+    quant: OfloQuantFormat,
+    layout: OfloWeightLayout,
+}
+
+/// Per-layer GPU-resident absorbed MLA weights + compressed latent KV cache (`c_KV || k_pe`).
+struct GpuMlaLayer {
+    attn_norm: CudaDeviceBuffer,
+    q_a: Option<GpuMla2dWeight>,
+    q_a_norm: Option<CudaDeviceBuffer>,
+    q_b: GpuMla2dWeight,
+    kv_a_mqa: GpuMla2dWeight,
+    kv_a_norm: CudaDeviceBuffer,
+    w_uk: GpuMla3dWeight,
+    w_uv: GpuMla3dWeight,
+    wo: GpuMla2dWeight,
+    /// Flat FP32 compressed latent cache `[max_seq_len, kv_lora_rank]` + `[max_seq_len, rope_dim]`.
+    c_kv_cache: CudaDeviceBuffer,
+    k_pe_cache: CudaDeviceBuffer,
+}
+
+/// Reusable GPU scratch workspace for absorbed MLA & DeepSeek-V4.1 GPU kernels.
+struct GpuMlaScratch {
+    d_hidden: CudaDeviceBuffer,
+    d_normed: CudaDeviceBuffer,
+    d_q_latent: CudaDeviceBuffer,
+    d_q_full: CudaDeviceBuffer,
+    d_q_nope: CudaDeviceBuffer,
+    d_q_abs: CudaDeviceBuffer,
+    d_q_pe: CudaDeviceBuffer,
+    d_kv_a: CudaDeviceBuffer,
+    d_c_kv: CudaDeviceBuffer,
+    d_k_pe: CudaDeviceBuffer,
+    d_latent_ctx: CudaDeviceBuffer,
+    d_attn_v: CudaDeviceBuffer,
+    d_proj_out: CudaDeviceBuffer,
+    d_positions: CudaDeviceBuffer,
+}
+
+/// Optional 3D weight preload trait extending [`GpuPreloadSource`] for `attn_k_b`/`attn_v_b`.
+pub trait GpuMlaPreloadSource: GpuPreloadSource {
+    fn load_3d_raw_bytes(&self, id: TensorId) -> Result<(Arc<Vec<u8>>, usize, QuantFormat), String>;
+}
+
+/// Plan-specialized GPU+Hybrid runtime for DeepSeek-V2/V3 absorbed MLA and DeepSeek-V4.1.
+pub struct MlaGpuRuntime {
+    ctx: Arc<CudaContext>,
+    mla_layers: Vec<Option<GpuMlaLayer>>,
+    scratch: Option<GpuMlaScratch>,
+    max_seq_len: usize,
+    gpu_mla_layer_count: usize,
+    cpu_states: HashMap<u32, CpuTypedState>,
+    cpu_scratch: CpuTypedScratch,
+}
+
+impl MlaGpuRuntime {
+    /// Initializes [`MlaGpuRuntime`], reserving scratch + latent KV caches inside
+    /// `try_reserve_vram` (`WddmVramBudget`) BEFORE preloading any layer weights (`0.0 MiB` spill).
+    pub fn try_new<S, R>(
+        ctx: Arc<CudaContext>,
+        contract: &ValidatedModelContract,
+        max_seq_len: usize,
+        source: &S,
+        mut try_reserve_vram: R,
+    ) -> Result<Self, String>
+    where
+        S: GpuMlaPreloadSource,
+        R: FnMut(u64) -> bool,
+    {
+        let d_emb = contract.d_emb;
+        let is_dsv41 = contract.dsv41_hc_mult.is_some();
+
+        let mut max_qlora = 1usize;
+        let mut max_kvlora = 512usize;
+        let mut max_rope = 64usize;
+        let mut max_nh = 1usize;
+        let mut max_nope = 128usize;
+        let mut max_vhd = 128usize;
+        let mut has_absorbed_mla = false;
+
+        for l in &contract.layers {
+            if let ValidatedMixer::Mla(m) = &l.mixer {
+                has_absorbed_mla = true;
+                max_nh = max_nh.max(m.n_head);
+                max_kvlora = max_kvlora.max(m.kv_lora_rank);
+                max_rope = max_rope.max(m.rope_dim);
+                max_nope = max_nope.max(m.qk_nope_head_dim);
+                max_vhd = max_vhd.max(m.v_head_dim);
+                if let MlaQueryBinding::LoRa { q_lora_rank, .. } = m.q_proj {
+                    max_qlora = max_qlora.max(q_lora_rank);
+                }
+            }
+        }
+
+        let mut mla_layers = Vec::with_capacity(contract.n_layer);
+        let mut gpu_mla_layer_count = 0usize;
+        let mut scratch = None;
+
+        // Preload absorbed MLA layers (DeepSeek-V2/V3 with kv_lora_rank==512, rope_dim==64 for sm_120 MLA!)
+        if has_absorbed_mla && !is_dsv41 {
+            let scratch_elems = 3 * d_emb
+                + max_qlora
+                + max_nh * (max_nope + max_rope)
+                + max_nh * max_nope
+                + max_nh * max_kvlora
+                + max_nh * max_rope
+                + (max_kvlora + max_rope) * 2
+                + max_nh * max_kvlora
+                + max_nh * max_vhd
+                + 4;
+            if try_reserve_vram((scratch_elems * 4) as u64) {
+                let alloc = |n: usize| -> Result<CudaDeviceBuffer, String> {
+                    CudaDeviceBuffer::alloc(Arc::clone(&ctx), n.max(1) * 4)
+                        .map_err(|e| format!("MlaGpuRuntime alloc: {e}"))
+                };
+                scratch = Some(GpuMlaScratch {
+                    d_hidden: alloc(d_emb)?,
+                    d_normed: alloc(d_emb)?,
+                    d_q_latent: alloc(max_qlora)?,
+                    d_q_full: alloc(max_nh * (max_nope + max_rope))?,
+                    d_q_nope: alloc(max_nh * max_nope)?,
+                    d_q_abs: alloc(max_nh * max_kvlora)?,
+                    d_q_pe: alloc(max_nh * max_rope)?,
+                    d_kv_a: alloc(max_kvlora + max_rope)?,
+                    d_c_kv: alloc(max_kvlora)?,
+                    d_k_pe: alloc(max_rope)?,
+                    d_latent_ctx: alloc(max_nh * max_kvlora)?,
+                    d_attn_v: alloc(max_nh * max_vhd)?,
+                    d_proj_out: alloc(d_emb)?,
+                    d_positions: alloc(4)?,
+                });
+            }
+
+            let mut budget_full = scratch.is_none();
+            for l in &contract.layers {
+                if budget_full {
+                    mla_layers.push(None);
+                    continue;
+                }
+                let ValidatedMixer::Mla(m) = &l.mixer else {
+                    mla_layers.push(None);
+                    continue;
+                };
+                let MlaKvUpBinding::Split3D {
+                    k_b,
+                    v_b,
+                    k_b_cols_is_nope,
+                    v_b_cols_is_lora,
+                } = m.kv_up
+                else {
+                    mla_layers.push(None);
+                    continue;
+                };
+                // sm_120 MLA decode kernel supports kv_lora_rank=512, rope_dim=64 natively
+                if m.kv_lora_rank != 512 || m.rope_dim != 64 {
+                    mla_layers.push(None);
+                    continue;
+                }
+
+                let kv_bytes = (max_seq_len * (m.kv_lora_rank + m.rope_dim) * 4) as u64;
+                if !try_reserve_vram(kv_bytes) {
+                    budget_full = true;
+                    mla_layers.push(None);
+                    continue;
+                }
+
+                let upload_1d = |id: TensorId,
+                                 reserve: &mut R|
+                 -> Result<Option<CudaDeviceBuffer>, String> {
+                    let vals = source.load_1d_f32(id)?;
+                    if !reserve((vals.len() * 4) as u64) {
+                        return Ok(None);
+                    }
+                    let buf = CudaDeviceBuffer::alloc(Arc::clone(&ctx), vals.len().max(1) * 4)
+                        .map_err(|e| format!("mla alloc 1d: {e}"))?;
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4)
+                    };
+                    buf.copy_from_host_sync(bytes)
+                        .map_err(|e| format!("mla upload 1d: {e}"))?;
+                    Ok(Some(buf))
+                };
+                let upload_2d = |id: TensorId,
+                                 reserve: &mut R|
+                 -> Result<Option<GpuMla2dWeight>, String> {
+                    let (bytes, rows, cols, quant, layout) = source.load_2d_bytes(id)?;
+                    if !reserve(bytes.len() as u64) {
+                        return Ok(None);
+                    }
+                    let buf = CudaDeviceBuffer::alloc(Arc::clone(&ctx), bytes.len().max(4))
+                        .map_err(|e| format!("mla alloc 2d: {e}"))?;
+                    buf.copy_from_host_sync(&bytes)
+                        .map_err(|e| format!("mla alloc 2d copy: {e}"))?;
+                    source.evict_host_2d(id);
+                    Ok(Some(GpuMla2dWeight {
+                        buf,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        quant: OfloQuantFormat::from(quant),
+                        layout: match layout {
+                            WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                            WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
+                        },
+                    }))
+                };
+                let upload_3d = |id: TensorId,
+                                 transposed: bool,
+                                 reserve: &mut R|
+                 -> Result<Option<GpuMla3dWeight>, String> {
+                    let (bytes, head_stride, quant) = source.load_3d_raw_bytes(id)?;
+                    if !reserve(bytes.len() as u64) {
+                        return Ok(None);
+                    }
+                    let buf = CudaDeviceBuffer::alloc(Arc::clone(&ctx), bytes.len().max(4))
+                        .map_err(|e| format!("mla alloc 3d: {e}"))?;
+                    buf.copy_from_host_sync(&bytes)
+                        .map_err(|e| format!("mla upload 3d: {e}"))?;
+                    Ok(Some(GpuMla3dWeight {
+                        buf,
+                        head_stride_bytes: head_stride as u64,
+                        quant: OfloQuantFormat::from(quant),
+                        transposed: u8::from(transposed),
+                    }))
+                };
+
+                let built = (|| -> Result<Option<GpuMlaLayer>, String> {
+                    let Some(attn_norm) = upload_1d(l.attn_norm, &mut try_reserve_vram)? else {
+                        return Ok(None);
+                    };
+                    let (q_a, q_a_norm, q_b) = match m.q_proj {
+                        MlaQueryBinding::LoRa {
+                            q_a,
+                            q_a_norm,
+                            q_b,
+                            ..
+                        } => {
+                            let Some(qa) = upload_2d(q_a, &mut try_reserve_vram)? else {
+                                return Ok(None);
+                            };
+                            let Some(qan) = upload_1d(q_a_norm, &mut try_reserve_vram)? else {
+                                return Ok(None);
+                            };
+                            let Some(qb) = upload_2d(q_b, &mut try_reserve_vram)? else {
+                                return Ok(None);
+                            };
+                            (Some(qa), Some(qan), qb)
+                        }
+                        MlaQueryBinding::Direct { q } => {
+                            let Some(qw) = upload_2d(q, &mut try_reserve_vram)? else {
+                                return Ok(None);
+                            };
+                            (None, None, qw)
+                        }
+                    };
+                    let Some(kv_a_mqa) = upload_2d(m.kv_a_mqa, &mut try_reserve_vram)? else {
+                        return Ok(None);
+                    };
+                    let Some(kv_a_norm) = upload_1d(m.kv_a_norm, &mut try_reserve_vram)? else {
+                        return Ok(None);
+                    };
+                    let Some(w_uk) = upload_3d(k_b, !k_b_cols_is_nope, &mut try_reserve_vram)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(w_uv) = upload_3d(v_b, !v_b_cols_is_lora, &mut try_reserve_vram)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(wo) = upload_2d(m.wo, &mut try_reserve_vram)? else {
+                        return Ok(None);
+                    };
+                    let c_kv_cache =
+                        CudaDeviceBuffer::alloc(Arc::clone(&ctx), max_seq_len * m.kv_lora_rank * 4)
+                            .map_err(|e| format!("alloc c_kv_cache: {e}"))?;
+                    let k_pe_cache =
+                        CudaDeviceBuffer::alloc(Arc::clone(&ctx), max_seq_len * m.rope_dim * 4)
+                            .map_err(|e| format!("alloc k_pe_cache: {e}"))?;
+                    Ok(Some(GpuMlaLayer {
+                        attn_norm,
+                        q_a,
+                        q_a_norm,
+                        q_b,
+                        kv_a_mqa,
+                        kv_a_norm,
+                        w_uk,
+                        w_uv,
+                        wo,
+                        c_kv_cache,
+                        k_pe_cache,
+                    }))
+                })()?;
+
+                match built {
+                    Some(gl) => {
+                        gpu_mla_layer_count += 1;
+                        mla_layers.push(Some(gl));
+                    }
+                    None => {
+                        budget_full = true;
+                        mla_layers.push(None);
+                    }
+                }
+            }
+        } else {
+            mla_layers.resize_with(contract.n_layer, || None);
+        }
+
+        let cpu_scratch = CpuTypedScratch::new(contract, max_seq_len);
+        Ok(Self {
+            ctx,
+            mla_layers,
+            scratch,
+            max_seq_len,
+            gpu_mla_layer_count,
+            cpu_states: HashMap::new(),
+            cpu_scratch,
+        })
+    }
+
+    pub fn gpu_mla_layer_count(&self) -> usize {
+        self.gpu_mla_layer_count
+    }
+
+    pub fn rollback_seq(&mut self, contract: &ValidatedModelContract, seq_id: u32, new_kv_len: usize) {
+        if let Some(st) = self.cpu_states.get_mut(&seq_id) {
+            st.rollback(contract, new_kv_len);
+        }
+    }
+
+    /// Executes one token forward pass for DeepSeek-V2/V3 or DeepSeek-V4.1, accelerating
+    /// GPU-resident absorbed MLA layers via quantized 3D `mla_head_{absorb_q,expand_v}_f32` +
+    /// `mla_decode_sm120` and seamlessly executing DeepSeek-V4.1 / hybrid cold experts / overflow
+    /// layers on Zen 5 AVX-512 CPU via [`runtime_cpu_typed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token<W: CpuTypedWeightReader>(
+        &mut self,
+        dispatcher: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        contract: &ValidatedModelContract,
+        weights: &W,
+        seq_id: u32,
+        token_id: u32,
+        pos: usize,
+        compute_lm_head: bool,
+        logits_out: &mut [f32],
+        mut tap: Option<&mut dyn ParityTapSink>,
+    ) -> Result<(), String> {
+        let d_emb = contract.d_emb;
+        if pos >= self.max_seq_len {
+            return Err(format!(
+                "MlaGpuRuntime pos={pos} >= max_seq_len={}",
+                self.max_seq_len
+            ));
+        }
+
+        let cpu_state = self
+            .cpu_states
+            .entry(seq_id)
+            .or_insert_with(|| CpuTypedState::new(contract, self.max_seq_len));
+        if cpu_state.token_history.len() <= pos {
+            cpu_state.token_history.resize(pos + 1, 0);
+        }
+        cpu_state.token_history[pos] = token_id as i32;
+
+        weights.gather_row_f32(
+            contract.tok_embd,
+            token_id as usize,
+            &mut self.cpu_scratch.hidden[..d_emb],
+        )?;
+        emit_parity_tap(
+            &mut tap,
+            ParityStage::T1Embedding,
+            None,
+            "embd",
+            pos,
+            &self.cpu_scratch.hidden[..d_emb],
+        );
+
+        if contract.dsv41_hc_mult.is_some() {
+            // DeepSeek-V4.1: exact lagged 4-stream mHC Sinkhorn-20 + Engram + 512-dim K==V +
+            // offset-448 Normal/YaRN RoPE + derope + ratio-2 compressed KV + Lightning Indexer
+            forward_dsv41_trunk(
+                contract,
+                weights,
+                cpu_state,
+                &mut self.cpu_scratch,
+                token_id,
+                pos,
+                &mut tap,
+            )?;
+        } else {
+            // DeepSeek-V2/V3: use GPU absorbed MLA kernel on VRAM-resident layers + CPU for FFN/MoE/overflow
+            for il in 0..contract.n_layer {
+                let layer = &contract.layers[il];
+                if let (Some(ref gl), Some(ref sc), ValidatedMixer::Mla(m)) =
+                    (&self.mla_layers[il], &self.scratch, &layer.mixer)
+                {
+                    execute_gpu_absorbed_mla_attention(
+                        &self.ctx,
+                        dispatcher,
+                        stream,
+                        layer,
+                        m,
+                        gl,
+                        sc,
+                        &mut self.cpu_scratch,
+                        d_emb,
+                        pos,
+                    )?;
+                    // Add residual & run layer FFN/MoE via exact canonical CPU path
+                    for i in 0..d_emb {
+                        self.cpu_scratch.hidden[i] += self.cpu_scratch.proj_out[i];
+                    }
+                    weights.read_1d_f32(layer.ffn_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
+                    crate::arch::rms_norm_offset_f32(
+                        &self.cpu_scratch.hidden[..d_emb],
+                        &self.cpu_scratch.norm_w[..d_emb],
+                        layer.ffn_norm_spec.eps,
+                        layer.ffn_norm_spec.weight_offset,
+                        &mut self.cpu_scratch.normed[..d_emb],
+                    );
+                    // Reuse canonical CPU layer FFN (handles dense + 256/384E MoE + shared expert)
+                    // by calling `forward_standard_layer` only on layers without GPU MLA, or
+                    // running FFN directly here:
+                    run_ffn_only_cpu(layer, weights, &mut self.cpu_scratch, d_emb, pos, &mut tap)?;
+                    for i in 0..d_emb {
+                        self.cpu_scratch.hidden[i] += self.cpu_scratch.ffn_acc[i];
+                    }
+                } else {
+                    forward_standard_layer(
+                        layer,
+                        weights,
+                        &mut cpu_state.layers[il],
+                        &mut self.cpu_scratch,
+                        pos,
+                        &mut tap,
+                    )?;
+                }
+            }
+        }
+
+        if !compute_lm_head {
+            return Ok(());
+        }
+
+        // Final norm + LM head
+        weights.read_1d_f32(contract.output_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
+        crate::arch::rms_norm_offset_f32(
+            &self.cpu_scratch.hidden[..d_emb],
+            &self.cpu_scratch.norm_w[..d_emb],
+            contract.output_norm_spec.eps,
+            contract.output_norm_spec.weight_offset,
+            &mut self.cpu_scratch.normed[..d_emb],
+        );
+        let logits = &mut logits_out[..contract.vocab_size];
+        weights.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
+        crate::arch::logit_scale_softcap_f32(
+            logits,
+            contract.logit_scale,
+            contract.final_logit_softcap,
+        );
+        emit_parity_tap(&mut tap, ParityStage::T6Logits, None, "result_output", pos, logits);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_gpu_absorbed_mla_attention(
+    ctx: &CudaContext,
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &crate::contract::ValidatedLayerContract,
+    m: &crate::contract::MlaLayerBinding,
+    gl: &GpuMlaLayer,
+    sc: &GpuMlaScratch,
+    cpu_scratch: &mut CpuTypedScratch,
+    d_emb: usize,
+    pos: usize,
+) -> Result<(), String> {
+    let nh = m.n_head;
+    let r = m.kv_lora_rank;
+    let rd = m.rope_dim;
+    let nope = m.qk_nope_head_dim;
+    let vhd = m.v_head_dim;
+    let qkd = nope + rd;
+
+    let h_bytes = unsafe {
+        std::slice::from_raw_parts(cpu_scratch.hidden.as_ptr() as *const u8, d_emb * 4)
+    };
+    sc.d_hidden
+        .copy_from_host_sync(h_bytes)
+        .map_err(|e| format!("mla upload hidden: {e}"))?;
+    sc.d_positions
+        .copy_from_host_sync(&(pos as u32).to_le_bytes())
+        .map_err(|e| format!("mla upload pos: {e}"))?;
+
+    let launch_2d = |w: &GpuMla2dWeight, x: CudaDevicePtr, y: CudaDevicePtr| -> Result<(), String> {
+        let desc = OfloGemvDesc {
+            weight_ptr: w.buf.dev_ptr().as_raw(),
+            x_ptr: x.as_raw(),
+            y_ptr: y.as_raw(),
+            rows: w.rows,
+            cols: w.cols,
+            quant_format: w.quant as u16,
+            weight_layout: w.layout as u8,
+            x_dtype: OfloActivationDtype::F32 as u8,
+            y_dtype: OfloActivationDtype::F32 as u8,
+            accumulate: 0,
+            _pad: 0,
+            scale: 1.0,
+            _pad2: 0,
+        };
+        unsafe { dispatcher.gemv(stream, desc) }.map_err(|e| format!("mla gemv: {e}"))
+    };
+
+    unsafe {
+        // 1. Pre-attention RMSNorm
+        dispatcher
+            .rmsnorm_f32(
+                stream,
+                sc.d_hidden.dev_ptr(),
+                CudaDevicePtr::null(),
+                gl.attn_norm.dev_ptr(),
+                sc.d_normed.dev_ptr(),
+                CudaDevicePtr::null(),
+                1,
+                d_emb as u32,
+                layer.attn_norm_spec.eps,
+                0.0,
+            )
+            .map_err(|e| format!("mla attn norm: {e}"))?;
+
+        // 2. Q projection -> d_q_full [nh * (nope + rd)]
+        if let (Some(ref qa), Some(ref qan)) = (&gl.q_a, &gl.q_a_norm) {
+            launch_2d(qa, sc.d_normed.dev_ptr(), sc.d_q_latent.dev_ptr())?;
+            dispatcher
+                .rmsnorm_f32(
+                    stream,
+                    sc.d_q_latent.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    qan.dev_ptr(),
+                    sc.d_q_latent.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    1,
+                    qa.rows,
+                    layer.attn_norm_spec.eps,
+                    0.0,
+                )
+                .map_err(|e| format!("mla q_a norm: {e}"))?;
+            launch_2d(&gl.q_b, sc.d_q_latent.dev_ptr(), sc.d_q_full.dev_ptr())?;
+        } else {
+            launch_2d(&gl.q_b, sc.d_normed.dev_ptr(), sc.d_q_full.dev_ptr())?;
+        }
+
+        // 3. KV latent projection -> d_kv_a [r + rd]
+        launch_2d(&gl.kv_a_mqa, sc.d_normed.dev_ptr(), sc.d_kv_a.dev_ptr())?;
+        dispatcher
+            .rmsnorm_f32(
+                stream,
+                sc.d_kv_a.dev_ptr(),
+                CudaDevicePtr::null(),
+                gl.kv_a_norm.dev_ptr(),
+                sc.d_c_kv.dev_ptr(),
+                CudaDevicePtr::null(),
+                1,
+                r as u32,
+                layer.attn_norm_spec.eps,
+                0.0,
+            )
+            .map_err(|e| format!("mla kv_a norm: {e}"))?;
+
+        // Copy k_pe slice & apply Normal/YaRN RoPE V2 on GPU
+        let k_pe_src = CudaDevicePtr(sc.d_kv_a.dev_ptr().as_raw() + (r * 4) as u64);
+        memcpy_d2d_async(ctx, sc.d_k_pe.dev_ptr(), k_pe_src, rd * 4, stream)?;
+        dispatcher
+            .rope_apply_v2_f32(
+                stream,
+                sc.d_k_pe.dev_ptr(),
+                sc.d_positions.dev_ptr(),
+                1,
+                1,
+                rd as u32,
+                m.rope.to_cuda_params(),
+            )
+            .map_err(|e| format!("mla k_pe rope: {e}"))?;
+
+        // Append c_kv and k_pe into flat cache at `pos`
+        let c_dst = CudaDevicePtr(gl.c_kv_cache.dev_ptr().as_raw() + (pos * r * 4) as u64);
+        let p_dst = CudaDevicePtr(gl.k_pe_cache.dev_ptr().as_raw() + (pos * rd * 4) as u64);
+        memcpy_d2d_async(ctx, c_dst, sc.d_c_kv.dev_ptr(), r * 4, stream)?;
+        memcpy_d2d_async(ctx, p_dst, sc.d_k_pe.dev_ptr(), rd * 4, stream)?;
+
+        // Split d_q_full [nh, nope+rd] -> d_q_nope [nh, nope] & d_q_pe [nh, rd]
+        for h in 0..nh {
+            let src_nope = CudaDevicePtr(sc.d_q_full.dev_ptr().as_raw() + (h * qkd * 4) as u64);
+            let dst_nope = CudaDevicePtr(sc.d_q_nope.dev_ptr().as_raw() + (h * nope * 4) as u64);
+            let src_pe =
+                CudaDevicePtr(sc.d_q_full.dev_ptr().as_raw() + ((h * qkd + nope) * 4) as u64);
+            let dst_pe = CudaDevicePtr(sc.d_q_pe.dev_ptr().as_raw() + (h * rd * 4) as u64);
+            memcpy_d2d_async(ctx, dst_nope, src_nope, nope * 4, stream)?;
+            memcpy_d2d_async(ctx, dst_pe, src_pe, rd * 4, stream)?;
+        }
+        dispatcher
+            .rope_apply_v2_f32(
+                stream,
+                sc.d_q_pe.dev_ptr(),
+                sc.d_positions.dev_ptr(),
+                1,
+                nh as u32,
+                rd as u32,
+                m.rope.to_cuda_params(),
+            )
+            .map_err(|e| format!("mla q_pe rope: {e}"))?;
+
+        // 4. Quantized 3D W_UK query absorption (0 B FP32 expansion!)
+        dispatcher
+            .mla_head_absorb_q_f32(
+                stream,
+                OfloMlaHeadProjDesc {
+                    weight_ptr: gl.w_uk.buf.dev_ptr().as_raw(),
+                    head_weight_stride_bytes: gl.w_uk.head_stride_bytes,
+                    in_ptr: sc.d_q_nope.dev_ptr().as_raw(),
+                    out_ptr: sc.d_q_abs.dev_ptr().as_raw(),
+                    batch_tokens: 1,
+                    n_head: nh as u32,
+                    in_dim: nope as u32,
+                    out_dim: r as u32,
+                    quant_format: gl.w_uk.quant as u16,
+                    weight_layout: OfloWeightLayout::RawGguf as u8,
+                    weight_transposed: gl.w_uk.transposed,
+                    scale: 1.0,
+                    _pad: 0,
+                },
+            )
+            .map_err(|e| format!("gpu mla_head_absorb_q_f32: {e}"))?;
+
+        // 5. Blackwell sm_120 absorbed MLA decode in compressed latent space
+        dispatcher
+            .mla_decode_splitkv_sm120(
+                stream,
+                sc.d_q_abs.dev_ptr(),
+                sc.d_q_pe.dev_ptr(),
+                gl.c_kv_cache.dev_ptr(),
+                gl.k_pe_cache.dev_ptr(),
+                CudaDevicePtr::null(),
+                CudaDevicePtr::null(),
+                CudaDevicePtr::null(),
+                sc.d_latent_ctx.dev_ptr(),
+                CudaDevicePtr::null(),
+                1,
+                (pos + 1) as u32,
+                (pos + 1) as u32,
+                nh as u32,
+                1,
+                0,
+                0,
+                m.attn_scale,
+                0, // FP32 flat latent cache
+            )
+            .map_err(|e| format!("gpu mla_decode_splitkv_sm120: {e}"))?;
+
+        // 6. Quantized 3D W_UV value expansion (0 B FP32 expansion!) + wo projection
+        dispatcher
+            .mla_head_expand_v_f32(
+                stream,
+                OfloMlaHeadProjDesc {
+                    weight_ptr: gl.w_uv.buf.dev_ptr().as_raw(),
+                    head_weight_stride_bytes: gl.w_uv.head_stride_bytes,
+                    in_ptr: sc.d_latent_ctx.dev_ptr().as_raw(),
+                    out_ptr: sc.d_attn_v.dev_ptr().as_raw(),
+                    batch_tokens: 1,
+                    n_head: nh as u32,
+                    in_dim: r as u32,
+                    out_dim: vhd as u32,
+                    quant_format: gl.w_uv.quant as u16,
+                    weight_layout: OfloWeightLayout::RawGguf as u8,
+                    weight_transposed: gl.w_uv.transposed,
+                    scale: 1.0,
+                    _pad: 0,
+                },
+            )
+            .map_err(|e| format!("gpu mla_head_expand_v_f32: {e}"))?;
+
+        launch_2d(&gl.wo, sc.d_attn_v.dev_ptr(), sc.d_proj_out.dev_ptr())?;
+    }
+
+    ctx.synchronize().map_err(|e| format!("mla sync: {e}"))?;
+    let out_bytes = unsafe {
+        std::slice::from_raw_parts_mut(cpu_scratch.proj_out.as_mut_ptr() as *mut u8, d_emb * 4)
+    };
+    sc.d_proj_out
+        .copy_to_host_sync(out_bytes)
+        .map_err(|e| format!("mla download proj_out: {e}"))?;
+    Ok(())
+}
+
+fn run_ffn_only_cpu<W: CpuTypedWeightReader>(
+    layer: &crate::contract::ValidatedLayerContract,
+    weights: &W,
+    scratch: &mut CpuTypedScratch,
+    d_emb: usize,
+    pos: usize,
+    tap: &mut Option<&mut dyn ParityTapSink>,
+) -> Result<(), String> {
+    use crate::arch::{route_moe_canonical_with_scratch_f32, sigmoid_f32, swiglu_clamp_f32, MoeGatingFunc};
+    use crate::contract::{DenseFfnBinding, ExpertStorageBinding, ValidatedFfn};
+    use crate::parity_tap::emit_moe_router_tap;
+
+    scratch.ffn_acc[..d_emb].fill(0.0);
+    match &layer.ffn {
+        ValidatedFfn::Dense {
+            binding,
+            swiglu_clamp,
+        } => match *binding {
+            DenseFfnBinding::Split {
+                gate,
+                up,
+                down,
+                ffn_dim,
+            } => {
+                weights.matvec_2d(gate, &scratch.normed[..d_emb], &mut scratch.ffn_gate[..ffn_dim])?;
+                weights.matvec_2d(up, &scratch.normed[..d_emb], &mut scratch.ffn_up[..ffn_dim])?;
+                for i in 0..ffn_dim {
+                    scratch.ffn_gate[i] =
+                        swiglu_clamp_f32(scratch.ffn_gate[i], scratch.ffn_up[i], *swiglu_clamp);
+                }
+                weights.matvec_2d(down, &scratch.ffn_gate[..ffn_dim], &mut scratch.ffn_acc[..d_emb])?;
+            }
+            DenseFfnBinding::FusedGateUp {
+                gate_up,
+                down,
+                ffn_dim,
+            } => {
+                weights.matvec_2d(
+                    gate_up,
+                    &scratch.normed[..d_emb],
+                    &mut scratch.ffn_fused_gu[..2 * ffn_dim],
+                )?;
+                for i in 0..ffn_dim {
+                    scratch.ffn_gate[i] = swiglu_clamp_f32(
+                        scratch.ffn_fused_gu[i],
+                        scratch.ffn_fused_gu[ffn_dim + i],
+                        *swiglu_clamp,
+                    );
+                }
+                weights.matvec_2d(down, &scratch.ffn_gate[..ffn_dim], &mut scratch.ffn_acc[..d_emb])?;
+            }
+        },
+        ValidatedFfn::Moe {
+            router_w,
+            router_bias,
+            router_cfg,
+            experts,
+            n_experts,
+            expert_dim,
+            swiglu_clamp_exp,
+            shared,
+            swiglu_clamp_shexp,
+        } => {
+            let n_exp = *n_experts;
+            let ed = *expert_dim;
+            weights.matvec_2d(*router_w, &scratch.normed[..d_emb], &mut scratch.router_logits[..n_exp])?;
+            let bias_opt = if let Some(rb) = router_bias {
+                weights.read_1d_f32(*rb, &mut scratch.router_bias[..n_exp])?;
+                Some(&scratch.router_bias[..n_exp])
+            } else {
+                None
+            };
+            route_moe_canonical_with_scratch_f32(
+                &scratch.router_logits[..n_exp],
+                bias_opt,
+                router_cfg,
+                &mut scratch.router_scratch,
+                &mut scratch.routed_selected,
+            );
+            emit_moe_router_tap(
+                tap,
+                layer.layer_idx,
+                pos,
+                &scratch.router_logits[..n_exp],
+                &scratch.routed_selected,
+            );
+            let is_l4 = router_cfg.gating_func == MoeGatingFunc::Llama4InputScale;
+            for idx in 0..scratch.routed_selected.len() {
+                let (eid, w) = scratch.routed_selected[idx];
+                let x_in: &[f32] = if is_l4 {
+                    for i in 0..d_emb {
+                        scratch.scaled_in[i] = scratch.normed[i] * w;
+                    }
+                    &scratch.scaled_in[..d_emb]
+                } else {
+                    &scratch.normed[..d_emb]
+                };
+                let out_scale = if is_l4 { 1.0 } else { w };
+                match experts {
+                    ExpertStorageBinding::Packed3D {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    } => {
+                        weights.matvec_3d_slice(*gate_exps, eid, false, x_in, &mut scratch.ffn_gate[..ed])?;
+                        weights.matvec_3d_slice(*up_exps, eid, false, x_in, &mut scratch.ffn_up[..ed])?;
+                        for i in 0..ed {
+                            scratch.ffn_gate[i] = swiglu_clamp_f32(scratch.ffn_gate[i], scratch.ffn_up[i], *swiglu_clamp_exp);
+                        }
+                        weights.matvec_3d_slice_scaled_add(*down_exps, eid, &scratch.ffn_gate[..ed], out_scale, &mut scratch.ffn_acc[..d_emb])?;
+                    }
+                    ExpertStorageBinding::UnfusedPerExpert {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    } => {
+                        weights.matvec_2d(gate_exps[eid], x_in, &mut scratch.ffn_gate[..ed])?;
+                        weights.matvec_2d(up_exps[eid], x_in, &mut scratch.ffn_up[..ed])?;
+                        for i in 0..ed {
+                            scratch.ffn_gate[i] = swiglu_clamp_f32(scratch.ffn_gate[i], scratch.ffn_up[i], *swiglu_clamp_exp);
+                        }
+                        weights.matvec_2d_scaled_add(down_exps[eid], &scratch.ffn_gate[..ed], out_scale, &mut scratch.ffn_acc[..d_emb])?;
+                    }
+                }
+            }
+            if let Some(sh) = shared {
+                let sdim = sh.shared_dim;
+                let sh_scale = if let Some(gi) = sh.gate_inp_sigmoid {
+                    weights.read_1d_f32(gi, &mut scratch.shexp_gate_inp[..d_emb])?;
+                    let dot: f64 = (0..d_emb)
+                        .map(|i| (scratch.shexp_gate_inp[i] as f64) * (scratch.normed[i] as f64))
+                        .sum();
+                    sigmoid_f32(dot as f32)
+                } else {
+                    1.0
+                };
+                weights.matvec_2d(sh.gate, &scratch.normed[..d_emb], &mut scratch.ffn_gate[..sdim])?;
+                weights.matvec_2d(sh.up, &scratch.normed[..d_emb], &mut scratch.ffn_up[..sdim])?;
+                for i in 0..sdim {
+                    scratch.ffn_gate[i] = swiglu_clamp_f32(scratch.ffn_gate[i], scratch.ffn_up[i], *swiglu_clamp_shexp);
+                }
+                weights.matvec_2d_scaled_add(sh.down, &scratch.ffn_gate[..sdim], sh_scale, &mut scratch.ffn_acc[..d_emb])?;
+            }
+        }
+    }
+    Ok(())
+}

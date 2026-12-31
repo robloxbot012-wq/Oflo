@@ -11,7 +11,10 @@ pub mod ref_dequant;
 pub mod shards;
 pub mod tokenizer;
 
-pub use chat_template::{format_chat_prompt, ChatMessage, ChatTemplateKind};
+pub use chat_template::{
+    format_chat_prompt, format_chat_prompt_with_options, ChatMessage, ChatTemplateKind,
+    FormattedPrompt,
+};
 pub use header::{
     arch_metadata_prefixes, GgufHeader, GgufModelMeta, GgufTensorInfo, GgufValue, GgufValueType,
     GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC,

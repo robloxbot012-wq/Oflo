@@ -807,6 +807,58 @@ impl OfloRpcClient {
         Ok(resp_hdr)
     }
 
+    /// Encodes `[batch_tokens * 4 B LE u32 token_ids | wire activations]` into a 4 KiB
+    /// page-aligned TX frame slot with `flags::WITH_TOKEN_IDS`, executes one contiguous
+    /// `ForwardStage` hop, and decodes the response activations into `out_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_stage_f32_with_token_ids(
+        &mut self,
+        stage_id: u16,
+        seq_id: u32,
+        start_pos: u32,
+        batch_tokens: u16,
+        hidden_dim: u16,
+        wire_dtype: WireDtype,
+        frame_flags: u8,
+        token_ids: &[u32],
+        input_f32: &[f32],
+        out_f32: &mut Vec<f32>,
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        let slot = self.tx_active;
+        self.tx_active ^= 1;
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, self.cluster_epoch);
+        hdr.stage_id = stage_id;
+        hdr.seq_id = seq_id;
+        hdr.start_pos = start_pos;
+        hdr.batch_tokens = batch_tokens;
+        hdr.hidden_dim = hidden_dim;
+        hdr.wire_dtype = wire_dtype;
+        hdr.flags = frame_flags | crate::protocol::flags::WITH_TOKEN_IDS;
+
+        let tf_enc = Instant::now();
+        self.tx_slots[slot].encode_forward_stage_with_token_ids(&hdr, token_ids, input_f32)?;
+        let enc_ns = tf_enc.elapsed().as_nanos() as u64;
+
+        let resp_hdr = self.roundtrip_prepared_slot(slot).await?;
+
+        let tf_dec = Instant::now();
+        if resp_hdr.has_token_ids() {
+            let mut _ignored_tokens = Vec::new();
+            crate::protocol::decode_with_token_ids(
+                &resp_hdr,
+                self.rx_stream.last_payload(),
+                &mut _ignored_tokens,
+                out_f32,
+            )?;
+        } else {
+            decode_activations_for_header(&resp_hdr, self.rx_stream.last_payload(), out_f32)?;
+        }
+        let dec_ns = tf_dec.elapsed().as_nanos() as u64;
+        self.record_framing_ns(enc_ns.saturating_add(dec_ns));
+        Ok(resp_hdr)
+    }
+
     /// Resilient wrapper around [`Self::forward_stage_f32`]: on a transient socket reset, EOF,
     /// or I/O timeout, automatically bumps `cluster_epoch`, executes an epoch-fenced reconnect
     /// (`reconnect_with_epoch`), and retries up to `max_reconnects` times.

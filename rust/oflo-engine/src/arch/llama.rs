@@ -19,16 +19,23 @@
 //!     per-layer heap allocations**.
 
 use crate::arch::{
-    rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, LayerFfnKind, LayerMixerKind,
-    ModelArchKind, ModelHyperParams,
+    apply_rope_f32, rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, LayerFfnKind,
+    LayerMixerKind, ModelArchKind, ModelHyperParams, RopePairing, RopeScaling, RopeSpec,
 };
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
-/// Builds per-layer (`blk.0..block_count`) blueprints for Llama 3 Dense and Llama 4 MoE.
+/// Gemma embedding multiplier `sqrt(embedding_length)`.
+#[inline]
+pub fn gemma_embd_scale(d_emb: usize) -> f32 {
+    (d_emb as f32).sqrt()
+}
+
+/// Builds per-layer (`blk.0..block_count`) blueprints for Llama 3 Dense, Llama 4 MoE, and Gemma.
 pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
     let mut specs = Vec::with_capacity(hp.block_count);
     let is_llama4 = hp.arch == ModelArchKind::Llama4;
+    let is_gemma = hp.arch == ModelArchKind::Gemma;
     let is_moe = hp.expert_count > 1;
     let is_llama4_moe = is_llama4 && is_moe;
     let nope_interval = if is_llama4 {
@@ -52,11 +59,20 @@ pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
         tensors.insert("attn_k".into(), format!("blk.{l}.attn_k.weight"));
         tensors.insert("attn_v".into(), format!("blk.{l}.attn_v.weight"));
         tensors.insert("attn_output".into(), format!("blk.{l}.attn_output.weight"));
+        if is_gemma {
+            tensors.insert("attn_q_norm".into(), format!("blk.{l}.attn_q_norm.weight"));
+            tensors.insert("attn_k_norm".into(), format!("blk.{l}.attn_k_norm.weight"));
+            tensors.insert(
+                "post_attention_norm".into(),
+                format!("blk.{l}.post_attention_norm.weight"),
+            );
+            tensors.insert("post_ffw_norm".into(), format!("blk.{l}.post_ffw_norm.weight"));
+        }
 
         // Llama 4 applies parameter-free L2 QK-norm on Chunked-RoPE layers and skips it on NoPE layers.
         let mixer = LayerMixerKind::GqaAttention {
             gated_q: false,
-            qk_norm: is_llama4_moe && !is_nope,
+            qk_norm: (is_llama4_moe && !is_nope) || is_gemma,
             sparse_indexer_topk: 0,
         };
 
@@ -181,7 +197,8 @@ impl Llama3RopeScaling {
     }
 }
 
-/// Applies Llama 3 NTK-by-parts scaled NeoX RoPE in-place with zero heap allocations.
+/// Applies Llama 3 NTK-by-parts scaled **Normal** (`LLAMA_ROPE_TYPE_NORM`, interleaved pairs
+/// `(2i, 2i+1)`) RoPE in-place with zero heap allocations.
 pub fn apply_llama3_scaled_rope_f32(
     vec: &mut [f32],
     num_heads: usize,
@@ -191,22 +208,26 @@ pub fn apply_llama3_scaled_rope_f32(
     freq_base: f32,
     scaling: &Llama3RopeScaling,
 ) {
-    let half = rope_dim / 2;
-    if half == 0 {
-        return;
-    }
-    let pos_f = pos as f64;
-    for h in 0..num_heads {
-        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-        for i in 0..half {
-            let inv_freq = scaling.scaled_inv_freq(i, rope_dim, freq_base);
-            let (sin_t, cos_t) = (pos_f * inv_freq).sin_cos();
-            let x0 = head[i] as f64;
-            let x1 = head[i + half] as f64;
-            head[i] = (x0 * cos_t - x1 * sin_t) as f32;
-            head[i + half] = (x0 * sin_t + x1 * cos_t) as f32;
-        }
-    }
+    let spec = RopeSpec {
+        pairing: RopePairing::Normal,
+        scaling: if scaling.scale_factor > 1.0 && scaling.original_max_pos > 0 {
+            RopeScaling::Llama3SmoothNtk {
+                factor: scaling.scale_factor,
+                orig_ctx: scaling.original_max_pos,
+                low_freq_factor: scaling.low_freq_factor,
+                high_freq_factor: scaling.high_freq_factor,
+            }
+        } else {
+            RopeScaling::None
+        },
+        rope_dim,
+        rope_offset: 0,
+        freq_base,
+        is_inverse: false,
+        nope_temp_scale: 0.0,
+        nope_floor_scale: 0.0,
+    };
+    apply_rope_f32(vec, num_heads, head_dim, pos, &spec);
 }
 
 /// Llama 4 iRoPE (Interleaved Chunked-RoPE + Global NoPE + Temperature Tuning) descriptor.
@@ -853,10 +874,18 @@ pub fn llama4_moe_overlap_ffn_f32(
                     let dw = &w_down_exps[eid * d_stride..(eid + 1) * d_stride];
                     matvec_f32(gw, normed_ref, r_gate);
                     matvec_f32(uw, normed_ref, r_up);
-                    for i in 0..ed {
-                        r_gate[i] = silu_f32(r_gate[i]) * r_up[i];
+                    if cfg.router_mode == Llama4RouterMode::SigmoidTopK {
+                        // Exact Llama 4 nonlinear input pre-scale: expert(x * w) = W_down(SiLU(w * W_gate(x)) * (w * W_up(x)))
+                        for i in 0..ed {
+                            r_gate[i] = silu_f32(r_gate[i] * weight) * (r_up[i] * weight);
+                        }
+                        matvec_scaled_add_f32(dw, r_gate, 1.0, r_acc);
+                    } else {
+                        for i in 0..ed {
+                            r_gate[i] = silu_f32(r_gate[i]) * r_up[i];
+                        }
+                        matvec_scaled_add_f32(dw, r_gate, weight, r_acc);
                     }
-                    matvec_scaled_add_f32(dw, r_gate, weight, r_acc);
                 }
             };
 
@@ -996,7 +1025,7 @@ pub fn llama_forward_layer_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::apply_rope_neox_f32;
+    use crate::arch::{apply_rope_f32, RopeSpec};
 
     fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
         (0..len)
@@ -1126,7 +1155,7 @@ mod tests {
             500_000.0,
             &Llama3RopeScaling::unscaled(),
         );
-        apply_rope_neox_f32(&mut v_ref, 2, 16, 16, 42, 500_000.0);
+        apply_rope_f32(&mut v_ref, 2, 16, 42, &RopeSpec::normal(16, 500_000.0));
         for i in 0..v_unscaled.len() {
             assert!((v_unscaled[i] - v_ref[i]).abs() < 1e-6);
         }

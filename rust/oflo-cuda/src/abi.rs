@@ -1,7 +1,7 @@
 //! Frozen C/C++20 ABI mirrors matching `cuda/include/oflo_abi.h` byte-for-byte.
 
 use oflo_tensor::{
-    ActivationDtype, ArchFamily, KvDtype, QuantFormat, RepackLayout, RoPeMode,
+    ActivationDtype, ArchFamily, KvDtype, QuantCapabilityMask, QuantFormat, RepackLayout, RoPeMode,
 };
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -116,7 +116,13 @@ impl OfloArchFamily {
 pub enum OfloQuantFormat {
     F32 = 0,
     F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
     Q8_0 = 8,
+    Q2K = 10,
+    Q3K = 11,
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
@@ -139,7 +145,13 @@ impl OfloQuantFormat {
     pub const fn raw_block_elems(self) -> u32 {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::IQ4NL
+            | Self::MXFP4 => 32,
             Self::NVFP4 => 64,
             _ => 256,
         }
@@ -150,10 +162,16 @@ impl OfloQuantFormat {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::FP8E4M3 => 1,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
+            Self::Q5_0 => 22,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::MXFP4 => 17,
             Self::NVFP4 => 36,
+            Self::Q2K => 84,
+            Self::Q3K => 110,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -170,13 +188,22 @@ impl OfloQuantFormat {
 
     pub const fn tile128_k(self) -> u32 {
         match self {
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 | Self::NVFP4 => OFLO_TILE_K_128,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::IQ4NL
+            | Self::MXFP4
+            | Self::NVFP4 => OFLO_TILE_K_128,
             _ => OFLO_TILE_K_256,
         }
     }
 
     pub const fn tile128_bytes(self) -> u32 {
         match self {
+            Self::Q2K => 2688,
+            Self::Q3K => 3520,
             Self::Q4K => 4608,
             Self::Q5K => 5632,
             Self::Q6K => 6720,
@@ -188,12 +215,29 @@ impl OfloQuantFormat {
             Self::IQ2S => 2624,
             Self::IQ1S => 1600,
             Self::IQ1M => 1792,
+            Self::Q4_0 => 2304,
+            Self::Q4_1 => 2560,
+            Self::Q5_0 => 2816,
+            Self::Q5_1 => 3072,
             Self::Q8_0 => 4352,
             Self::IQ4NL => 2304,
             Self::MXFP4 => 2176,
             Self::NVFP4 => 2304,
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
         }
+    }
+}
+
+/// Bitmask of [`QuantFormat`]s natively supported on the given GPU architecture track.
+pub const fn gpu_quant_capability_mask(arch: OfloArchFamily) -> QuantCapabilityMask {
+    match arch {
+        OfloArchFamily::BlackwellSm120
+        | OfloArchFamily::BlackwellSm121
+        | OfloArchFamily::BlackwellSm100
+        | OfloArchFamily::BlackwellSm103
+        | OfloArchFamily::AdaSm89
+        | OfloArchFamily::AmpereSm86 => QuantCapabilityMask::from_formats(QuantFormat::ALL),
+        OfloArchFamily::CpuAvx512 | OfloArchFamily::CpuAvx2 => QuantCapabilityMask::EMPTY,
     }
 }
 
@@ -376,6 +420,63 @@ pub struct OfloDeltaNetDesc {
     pub _pad: u32,
 }
 
+/// Orthogonal RoPE v2 descriptor matching `struct OfloRopeV2Params` in `cuda/include/oflo_abi.h`.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct OfloRopeV2Params {
+    /// 0 = None (NoPE), 1 = Normal `(2i, 2i+1)`, 2 = NeoX `(i, i + rope_dim/2)`.
+    pub pairing: u32,
+    /// Rotary dimension count (even; e.g. 64 or 128).
+    pub rope_dim: u32,
+    /// Starting dim offset within head (e.g. 448 for DeepSeek-V4.1 `head_dim=512, rope_dim=64`).
+    pub rope_offset: u32,
+    /// 0 = forward, 1 = inverse (`attn_derope`).
+    pub is_inverse: u32,
+    /// 0 = None, 1 = Linear, 2 = Llama3Ntk, 3 = Yarn.
+    pub scaling_kind: u32,
+    /// Original context length (YaRN / Llama3 smooth NTK).
+    pub orig_ctx: u32,
+    /// RoPE base theta (e.g. 10000.0, 500000.0, 1e6).
+    pub freq_base: f32,
+    /// Scaling factor (e.g. 8.0 for Llama-3.1, 40.0 for DeepSeek YaRN).
+    pub factor: f32,
+    /// YaRN `beta_fast` (e.g. 32.0).
+    pub beta_fast: f32,
+    /// YaRN `beta_slow` (e.g. 1.0).
+    pub beta_slow: f32,
+    /// YaRN extrapolation mix factor (0.0 = off, 1.0 = full).
+    pub ext_factor: f32,
+    /// YaRN attention magnitude scale (`<= 0.0` -> `1.0`).
+    pub attn_factor: f32,
+    /// Llama-3 smooth NTK `low_freq_factor` (e.g. 1.0).
+    pub low_freq_factor: f32,
+    /// Llama-3 smooth NTK `high_freq_factor` (e.g. 4.0).
+    pub high_freq_factor: f32,
+    /// Llama-4 NoPE attention scale slope (`0.0` = disabled).
+    pub nope_temp_scale: f32,
+    /// Llama-4 NoPE floor denominator (e.g. `8192.0`).
+    pub nope_floor_scale: f32,
+}
+
+/// Quantized 3D MLA head projection descriptor matching `struct OfloMlaHeadProjDesc`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct OfloMlaHeadProjDesc {
+    pub weight_ptr: u64,
+    pub head_weight_stride_bytes: u64,
+    pub in_ptr: u64,
+    pub out_ptr: u64,
+    pub batch_tokens: u32,
+    pub n_head: u32,
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub quant_format: u16,
+    pub weight_layout: u8,
+    pub weight_transposed: u8,
+    pub scale: f32,
+    pub _pad: u32,
+}
+
 /// CUDA Driver API `CUaccessPolicyWindow` (exact 32-byte layout for L2 persistence).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -410,8 +511,16 @@ const _: () = {
     assert!(OfloQuantFormat::NVFP4.raw_block_elems() == 64);
     assert!(OfloQuantFormat::NVFP4.raw_block_bytes() == 36);
     assert!(OfloQuantFormat::NVFP4.tile128_bytes() == 2304);
+    assert!(OfloQuantFormat::Q4_0 as u16 == QuantFormat::Q4_0 as u16);
+    assert!(OfloQuantFormat::Q4_1 as u16 == QuantFormat::Q4_1 as u16);
+    assert!(OfloQuantFormat::Q5_0 as u16 == QuantFormat::Q5_0 as u16);
+    assert!(OfloQuantFormat::Q5_1 as u16 == QuantFormat::Q5_1 as u16);
+    assert!(OfloQuantFormat::Q2K as u16 == QuantFormat::Q2K as u16);
+    assert!(OfloQuantFormat::Q3K as u16 == QuantFormat::Q3K as u16);
     assert!(OfloQuantFormat::NVFP4 as u16 == QuantFormat::NVFP4 as u16);
     assert!(OfloQuantFormat::FP8E4M3 as u16 == QuantFormat::FP8E4M3 as u16);
+    assert!(size_of::<OfloRopeV2Params>() == 64);
+    assert!(size_of::<OfloMlaHeadProjDesc>() == 64);
 };
 
 // Zero-cost conversions with oflo-tensor domain enums (strictly identical discriminants)
@@ -453,7 +562,13 @@ impl From<QuantFormat> for OfloQuantFormat {
         match v {
             QuantFormat::F32 => Self::F32,
             QuantFormat::F16 => Self::F16,
+            QuantFormat::Q4_0 => Self::Q4_0,
+            QuantFormat::Q4_1 => Self::Q4_1,
+            QuantFormat::Q5_0 => Self::Q5_0,
+            QuantFormat::Q5_1 => Self::Q5_1,
             QuantFormat::Q8_0 => Self::Q8_0,
+            QuantFormat::Q2K => Self::Q2K,
+            QuantFormat::Q3K => Self::Q3K,
             QuantFormat::Q4K => Self::Q4K,
             QuantFormat::Q5K => Self::Q5K,
             QuantFormat::Q6K => Self::Q6K,

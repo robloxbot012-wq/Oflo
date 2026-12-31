@@ -29,7 +29,13 @@ typedef enum OfloArchFamily {
 typedef enum OfloQuantFormat {
     OFLO_QUANT_F32      = 0,
     OFLO_QUANT_F16      = 1,
+    OFLO_QUANT_Q4_0     = 2,
+    OFLO_QUANT_Q4_1     = 3,
+    OFLO_QUANT_Q5_0     = 6,
+    OFLO_QUANT_Q5_1     = 7,
     OFLO_QUANT_Q8_0     = 8,
+    OFLO_QUANT_Q2_K     = 10,
+    OFLO_QUANT_Q3_K     = 11,
     OFLO_QUANT_Q4_K     = 12,
     OFLO_QUANT_Q5_K     = 13,
     OFLO_QUANT_Q6_K     = 14,
@@ -84,6 +90,8 @@ typedef enum OfloRoPeMode {
 #define OFLO_TILE_K_256            256u
 #define OFLO_TILE_K_128            128u
 
+#define OFLO_TILE128_BYTES_Q2_K    2688u  // 32 * 84
+#define OFLO_TILE128_BYTES_Q3_K    3520u  // 32 * 110
 #define OFLO_TILE128_BYTES_Q4_K    4608u  // 32 * 144
 #define OFLO_TILE128_BYTES_Q5_K    5632u  // 32 * 176
 #define OFLO_TILE128_BYTES_Q6_K    6720u  // 32 * 210
@@ -95,6 +103,10 @@ typedef enum OfloRoPeMode {
 #define OFLO_TILE128_BYTES_IQ2_S   2624u  // 32 * 82
 #define OFLO_TILE128_BYTES_IQ1_S   1600u  // 32 * 50
 #define OFLO_TILE128_BYTES_IQ1_M   1792u  // 32 * 56
+#define OFLO_TILE128_BYTES_Q4_0    2304u  // 32 * 4 * 18 (K=128)
+#define OFLO_TILE128_BYTES_Q4_1    2560u  // 32 * 4 * 20 (K=128)
+#define OFLO_TILE128_BYTES_Q5_0    2816u  // 32 * 4 * 22 (K=128)
+#define OFLO_TILE128_BYTES_Q5_1    3072u  // 32 * 4 * 24 (K=128)
 #define OFLO_TILE128_BYTES_Q8_0    4352u  // 32 * 4 * 34 (K=128)
 #define OFLO_TILE128_BYTES_IQ4_NL  2304u  // 32 * 4 * 18 (K=128)
 #define OFLO_TILE128_BYTES_MXFP4   2176u  // 32 * 4 * 17 (K=128)
@@ -257,11 +269,50 @@ typedef struct OfloDeltaNetDesc {
     uint32_t _pad;
 } OfloDeltaNetDesc;
 
+// Orthogonal RoPE v2 descriptor (pairing x offset x inverse x scaling).
+typedef struct OfloRopeV2Params {
+    uint32_t pairing;          // 0=None (NoPE), 1=Normal (2i,2i+1), 2=NeoX (i,i+d/2)
+    uint32_t rope_dim;         // Rotary dimension count (even; e.g. 64 or 128)
+    uint32_t rope_offset;      // Starting dim offset within head (e.g. 448 for DeepSeek-V4.1)
+    uint32_t is_inverse;       // 0=forward, 1=inverse (attn_derope)
+    uint32_t scaling_kind;     // 0=None, 1=Linear, 2=Llama3Ntk, 3=Yarn
+    uint32_t orig_ctx;         // Original context length (YaRN / Llama3 NTK)
+    float    freq_base;        // RoPE base theta (e.g. 10000.0f, 500000.0f, 1e6f)
+    float    factor;           // Scaling factor (e.g. 8.0f for Llama3.1, 40.0f for DeepSeek YaRN)
+    float    beta_fast;        // YaRN beta_fast (e.g. 32.0f)
+    float    beta_slow;        // YaRN beta_slow (e.g. 1.0f)
+    float    ext_factor;       // YaRN extrapolation mix factor (0.0f = off, 1.0f = full)
+    float    attn_factor;      // YaRN attention magnitude scale (<= 0 -> 1.0f)
+    float    low_freq_factor;  // Llama-3 smooth NTK low_freq_factor (e.g. 1.0f)
+    float    high_freq_factor; // Llama-3 smooth NTK high_freq_factor (e.g. 4.0f)
+    float    nope_temp_scale;  // Llama-4 NoPE attention scale slope (0.0f = off)
+    float    nope_floor_scale; // Llama-4 NoPE floor denominator (e.g. 8192.0f)
+} OfloRopeV2Params;
+
+// Quantized 3D MLA head projection descriptor (W_UK absorb Q & W_UV expand V, 0 B FP32 expansion).
+typedef struct OfloMlaHeadProjDesc {
+    uint64_t weight_ptr;               // 3D quantized weight [n_head, w_rows, w_cols]
+    uint64_t head_weight_stride_bytes; // Byte stride between heads (0 = auto)
+    uint64_t in_ptr;                   // [batch_tokens, n_head, in_dim] FP32
+    uint64_t out_ptr;                  // [batch_tokens, n_head, out_dim] FP32
+    uint32_t batch_tokens;
+    uint32_t n_head;
+    uint32_t in_dim;                   // qk_nope_dim (absorb) or kv_lora_rank (expand)
+    uint32_t out_dim;                  // kv_lora_rank (absorb) or v_head_dim (expand)
+    uint16_t quant_format;             // OfloQuantFormat (all 25 types)
+    uint8_t  weight_layout;            // OfloWeightLayout (RawGguf or Tile128Soa)
+    uint8_t  weight_transposed;        // 0: W=[out_dim, in_dim] (y=Wx); 1: W=[in_dim, out_dim] (y=W^Tx)
+    float    scale;                    // Output multiplier (default 1.0f)
+    uint32_t _pad;
+} OfloMlaHeadProjDesc;
+
 #ifdef __cplusplus
 static_assert(sizeof(CudaMailboxControlBlock) == 2944, "CudaMailboxControlBlock size mismatch");
 static_assert(offsetof(CudaMailboxControlBlock, req_seq) == 0, "req_seq offset mismatch");
 static_assert(offsetof(CudaMailboxControlBlock, miss_expert_ids) == 64, "miss_expert_ids offset mismatch");
 static_assert(offsetof(CudaMailboxControlBlock, ack_seq) == 2624, "ack_seq offset mismatch");
 static_assert(offsetof(CudaMailboxControlBlock, staged_vram_slots) == 2688, "staged_vram_slots offset mismatch");
+static_assert(sizeof(OfloRopeV2Params) == 64, "OfloRopeV2Params size mismatch");
+static_assert(sizeof(OfloMlaHeadProjDesc) == 64, "OfloMlaHeadProjDesc size mismatch");
 } // extern "C"
 #endif

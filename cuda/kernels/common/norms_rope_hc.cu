@@ -1760,3 +1760,640 @@ extern "C" __global__ void oflo_attn_gate_sigmoid_f32(
         o_row[d] = a_row[d] * fast_sigmoid_f32(__ldg(&g_row[d]));
     }
 }
+
+namespace {
+
+// Orthogonal RoPE v2 exact FP64 frequency & sin/cos helper (zero libdevice/stack spills!).
+// Supports scaling_kind: 0=None, 1=Linear, 2=Llama3Ntk, 3=Yarn (corr_dims + ramp + mscale)
+// and forward (`is_inverse == 0`) or inverse (`is_inverse != 0`, DeepSeek-V4.1 `attn_derope`).
+__device__ __forceinline__ void rope_v2_sincos_exact(
+    const OfloRopeV2Params& p,
+    uint32_t pos_u,
+    uint32_t pair_idx,
+    float& sa,
+    float& ca) {
+    const double base_d      = static_cast<double>(p.freq_base > 0.0f ? p.freq_base : 10000.0f);
+    const double log2_base   = fast_log2_f64(base_d);
+    const double log2_step   = (-2.0 / static_cast<double>(p.rope_dim)) * log2_base;
+    const double base_inv    = (pair_idx == 0u) ? 1.0 : fast_exp2_f64(static_cast<double>(pair_idx) * log2_step);
+
+    double inv_freq = base_inv;
+    float  mscale   = 1.0f;
+
+    if (p.scaling_kind == 1u) {
+        // Linear scaling
+        const double sc = (p.factor > 0.0f) ? static_cast<double>(p.factor) : 1.0;
+        inv_freq = base_inv / sc;
+    } else if (p.scaling_kind == 2u) {
+        // Llama-3 smooth NTK-by-parts
+        if (p.factor > 1.0f && p.orig_ctx > 0u) {
+            const double old_ctx = static_cast<double>(p.orig_ctx);
+            const double low_f   = static_cast<double>(p.low_freq_factor);
+            const double high_f  = static_cast<double>(p.high_freq_factor);
+            const double scale   = static_cast<double>(p.factor);
+            const double wavelen = 6.28318530717958647693 / base_inv;
+            const double low_wl  = old_ctx / low_f;
+            const double high_wl = old_ctx / high_f;
+            if (wavelen > low_wl) {
+                inv_freq = base_inv / scale;
+            } else if (wavelen >= high_wl && high_f > low_f) {
+                const double smooth = (old_ctx / wavelen - low_f) / (high_f - low_f);
+                inv_freq = (1.0 - smooth) * (base_inv / scale) + smooth * base_inv;
+            }
+        }
+    } else if (p.scaling_kind == 3u) {
+        // YaRN with exact ggml_rope_yarn_corr_dims
+        const double scale       = (p.factor > 0.0f) ? static_cast<double>(p.factor) : 1.0;
+        const double freq_scale  = 1.0 / scale;
+        const double theta_inter = base_inv * freq_scale;
+        inv_freq = theta_inter;
+        const float base_af = (p.attn_factor > 0.0f) ? p.attn_factor : 1.0f;
+        mscale = base_af;
+        if (p.ext_factor != 0.0f && p.orig_ctx > 0u && p.beta_fast > 0.0f && p.beta_slow > 0.0f && log2_base > 0.0) {
+            const double n_ctx_orig = static_cast<double>(p.orig_ctx);
+            const double cd_fast = static_cast<double>(p.rope_dim)
+                * fast_log2_f64(n_ctx_orig / (static_cast<double>(p.beta_fast) * 6.28318530717958647693))
+                / (2.0 * log2_base);
+            const double cd_slow = static_cast<double>(p.rope_dim)
+                * fast_log2_f64(n_ctx_orig / (static_cast<double>(p.beta_slow) * 6.28318530717958647693))
+                / (2.0 * log2_base);
+            const double low   = fmax(0.0, floor(cd_fast));
+            const double high  = fmin(static_cast<double>(p.rope_dim - 1u), ceil(cd_slow));
+            const double denom = (low == high) ? 0.001 : (high - low);
+            const double y     = (static_cast<double>(pair_idx) - low) / denom;
+            const double ramp  = 1.0 - fmin(1.0, fmax(0.0, y));
+            const double rmix  = ramp * static_cast<double>(p.ext_factor);
+            inv_freq = theta_inter * (1.0 - rmix) + base_inv * rmix;
+            if (scale > 1.0) {
+                const float ln_scale = static_cast<float>(fast_log2_f64(scale) * 0.69314718055994530942);
+                mscale = base_af * (1.0f + 0.1f * ln_scale);
+            }
+        }
+    }
+
+    double angle = static_cast<double>(pos_u) * inv_freq;
+    if (p.is_inverse != 0u) {
+        angle = -angle;
+    }
+    const double k = rint(angle * 0.15915494309189533577);
+    const float ang_red = static_cast<float>(fma(-k, 6.28318530717958647693, angle));
+    sincosf(ang_red, &sa, &ca);
+    sa *= mscale;
+    ca *= mscale;
+}
+
+__device__ __forceinline__ float nope_temp_scale_for_pos(const OfloRopeV2Params& p, uint32_t pos_u) {
+    if (p.nope_temp_scale <= 0.0f || p.nope_floor_scale <= 0.0f) {
+        return 1.0f;
+    }
+    const float bucket = floorf(static_cast<float>(pos_u) / p.nope_floor_scale);
+    return fmaf(logf(bucket + 1.0f), p.nope_temp_scale, 1.0f);
+}
+
+} // namespace
+
+// ===========================================================================
+// 12. [Additive V2] Generalized QK-Norm (RMS or Parameter-Free L2) + Optional QKV Biases +
+//     Orthogonal RoPE V2 (Normal/NeoX, rope_offset, YaRN corr_dims, Llama-3 NTK, NoPE Temp Scale) +
+//     Paged KV Scatter Write.
+//     Supports head_dim <= 512 cleanly (incl. DeepSeek-V4.1 head_dim=512, offset=448, rope_dim=64).
+//     Grid: (batch_tokens, n_head + n_kv, 1), Block: (min(256, next_pow2(head_dim)).clamp(32, 256), 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_qk_norm_bias_rope_kv_write_v2(
+    float* __restrict__ q,                    // [batch, n_head, head_dim]
+    float* __restrict__ k,                    // [batch, n_kv, head_dim]
+    float* __restrict__ v,                    // [batch, n_kv, head_dim] nullable (biased in-place if v_bias != null)
+    const float* __restrict__ q_bias,         // [n_head * head_dim] nullable (Qwen2/GLM-4)
+    const float* __restrict__ k_bias,         // [n_kv * head_dim] nullable
+    const float* __restrict__ v_bias,         // [n_kv * head_dim] nullable
+    const float* __restrict__ q_norm_weight,  // [head_dim] nullable (used when qk_norm_mode == 1)
+    const float* __restrict__ k_norm_weight,  // [head_dim] nullable (used when qk_norm_mode == 1)
+    void* __restrict__ k_cache_pool,          // Paged K pool nullable
+    void* __restrict__ v_cache_pool,          // Paged V pool nullable
+    uint16_t* __restrict__ k_scales_pool,     // Nullable
+    uint16_t* __restrict__ v_scales_pool,     // Nullable
+    const uint32_t* __restrict__ page_table,  // Nullable
+    const uint32_t* __restrict__ positions,   // [batch] token positions
+    uint32_t batch_tokens,
+    uint32_t n_head,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    uint32_t page_tokens,
+    uint32_t qk_norm_mode,                    // 0=None, 1=WeightedRms, 2=ParameterFreeL2 (Llama-4)
+    float rms_eps,
+    float norm_weight_offset,
+    OfloRopeV2Params rope,
+    uint8_t kv_dtype) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t hy  = blockIdx.y;
+    if (tok >= batch_tokens || head_dim == 0u || head_dim > 512u) return;
+
+    const bool is_q  = (hy < n_head);
+    const uint32_t h = is_q ? hy : (hy - n_head);
+    if (!is_q && h >= n_kv) return;
+
+    __shared__ float s_vec[512];
+    __shared__ float s_red[32];
+    __shared__ float s_kmax[32];
+    __shared__ float s_vmax[32];
+
+    const size_t q_off  = (static_cast<size_t>(tok) * n_head + h) * head_dim;
+    const size_t kv_off = (static_cast<size_t>(tok) * n_kv   + h) * head_dim;
+    float* target = is_q ? (q + q_off) : (k + kv_off);
+    float* v_row  = (!is_q && v != nullptr) ? (v + kv_off) : nullptr;
+    const float* bias_row = is_q
+        ? ((q_bias != nullptr) ? (q_bias + static_cast<size_t>(h) * head_dim) : nullptr)
+        : ((k_bias != nullptr) ? (k_bias + static_cast<size_t>(h) * head_dim) : nullptr);
+    const float* vb_row = (!is_q && v_bias != nullptr)
+        ? (v_bias + static_cast<size_t>(h) * head_dim)
+        : nullptr;
+    const float* nw = is_q ? q_norm_weight : k_norm_weight;
+    const uint32_t pos_u = __ldg(&positions[tok]);
+
+    const bool do_kv = (!is_q && k_cache_pool != nullptr && v_cache_pool != nullptr
+                        && page_table != nullptr && v_row != nullptr);
+
+    // Step 1: Load + optional Q/K bias (and optional V bias in-place) + sum of squares
+    float sum_sq = 0.0f;
+    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float val = target[d];
+        if (bias_row != nullptr) {
+            val += __ldg(&bias_row[d]);
+        }
+        s_vec[d] = val;
+        sum_sq = fmaf(val, val, sum_sq);
+
+        if (v_row != nullptr && vb_row != nullptr) {
+            v_row[d] += __ldg(&vb_row[d]);
+        }
+    }
+
+    // Step 2: Optional per-head QK-norm (1=WeightedRms, 2=ParameterFreeL2)
+    const bool do_weighted_rms = (qk_norm_mode == 1u && nw != nullptr);
+    const bool do_l2_norm      = (qk_norm_mode == 2u);
+    if (do_weighted_rms || do_l2_norm) {
+        const float tot_sq  = block_reduce_sum_1sync(sum_sq, s_red);
+        const float inv_rms = rsqrtf(tot_sq / static_cast<float>(head_dim) + rms_eps);
+        for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            const float w = do_weighted_rms ? (__ldg(&nw[d]) + norm_weight_offset) : 1.0f;
+            s_vec[d] = (s_vec[d] * inv_rms) * w;
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Orthogonal RoPE V2 on [rope_offset .. rope_offset + rope_dim) OR NoPE temp scale
+    const uint32_t r_off   = rope.rope_offset;
+    const uint32_t r_dim   = (rope.pairing != 0u && rope.rope_dim >= 2u && r_off + rope.rope_dim <= head_dim)
+        ? rope.rope_dim
+        : 0u;
+    const uint32_t half_r  = r_dim >> 1;
+    const float q_nope_sc  = (is_q && rope.pairing == 0u) ? nope_temp_scale_for_pos(rope, pos_u) : 1.0f;
+
+    float local_kmax = 0.0f;
+    float local_vmax = 0.0f;
+    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float out_val = s_vec[d] * q_nope_sc;
+        if (r_dim > 0u && d >= r_off && d < r_off + r_dim) {
+            const uint32_t rel = d - r_off;
+            uint32_t pair_idx  = 0u;
+            bool is_second     = false;
+            float x0 = 0.0f, x1 = 0.0f;
+            if (rope.pairing == 1u) {
+                // Normal interleaved (2i, 2i+1)
+                pair_idx  = rel >> 1;
+                is_second = (rel & 1u) != 0u;
+                x0 = s_vec[r_off + pair_idx * 2u + 0u];
+                x1 = s_vec[r_off + pair_idx * 2u + 1u];
+            } else {
+                // NeoX half-split (i, i + rope_dim/2)
+                pair_idx  = (rel < half_r) ? rel : (rel - half_r);
+                is_second = (rel >= half_r);
+                x0 = s_vec[r_off + pair_idx];
+                x1 = s_vec[r_off + pair_idx + half_r];
+            }
+            float sa, ca;
+            rope_v2_sincos_exact(rope, pos_u, pair_idx, sa, ca);
+            out_val = is_second ? fmaf(x0, sa, x1 * ca) : fmaf(x0, ca, -x1 * sa);
+        }
+        target[d] = out_val;
+        if (do_kv) {
+            local_kmax = fmaxf(local_kmax, fabsf(out_val));
+            local_vmax = fmaxf(local_vmax, fabsf(v_row[d]));
+        }
+    }
+
+    // Step 4: Optional paged KV cache scatter write
+    if (do_kv) {
+        uint32_t logical_page = 0u, slot_in_page = 0u;
+        paged_slot_indices(pos_u, page_tokens, logical_page, slot_in_page);
+        const uint32_t phys_page = __ldg(&page_table[logical_page]);
+        const size_t head_slot_idx =
+            (static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv + h;
+
+        float k_inv_scale = 1.0f;
+        float v_inv_scale = 1.0f;
+        if (kv_dtype == OFLO_KV_FP8_E4M3 || kv_dtype == OFLO_KV_Q8_0) {
+            const float max_q = (kv_dtype == OFLO_KV_FP8_E4M3) ? 448.0f : 127.0f;
+            float ktot, vtot;
+            block_reduce_max2_1sync(local_kmax, local_vmax, s_kmax, s_vmax, ktot, vtot);
+            const float ks = fmaxf(ktot / max_q, 1e-8f);
+            const float vs = fmaxf(vtot / max_q, 1e-8f);
+            if (threadIdx.x == 0u) {
+                if (k_scales_pool != nullptr) k_scales_pool[head_slot_idx] = f32_to_fp16_bits(ks);
+                if (v_scales_pool != nullptr) v_scales_pool[head_slot_idx] = f32_to_fp16_bits(vs);
+            }
+            k_inv_scale = 1.0f / ks;
+            v_inv_scale = 1.0f / vs;
+        }
+        for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            const size_t elem_off = head_slot_idx * head_dim + d;
+            store_kv_elem(k_cache_pool, elem_off, kv_dtype, target[d], k_inv_scale);
+            store_kv_elem(v_cache_pool, elem_off, kv_dtype, v_row[d],  v_inv_scale);
+        }
+    }
+}
+
+// ===========================================================================
+// 13. [Additive V2] Standalone In-Place Forward/Inverse RoPE V2
+//     Zero SMEM, zero __syncthreads(), arbitrary head_dim & rope_offset (e.g.
+//     DeepSeek-V4.1 q/kv/attn_derope with head_dim=512, offset=448, rope_dim=64).
+//     Grid: (batch_tokens, n_head, 1), Block: (min(256, next_pow2(rope_dim/2)).clamp(32, 256), 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_rope_apply_v2_f32(
+    float* __restrict__ data,               // [batch_tokens, n_head, head_dim] in-place
+    const uint32_t* __restrict__ positions, // [batch_tokens]
+    uint32_t batch_tokens,
+    uint32_t n_head,
+    uint32_t head_dim,
+    OfloRopeV2Params rope) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t h   = blockIdx.y;
+    if (tok >= batch_tokens || h >= n_head || head_dim == 0u) return;
+
+    const uint32_t pos_u = __ldg(&positions[tok]);
+    float* row = data + (static_cast<size_t>(tok) * n_head + h) * head_dim;
+
+    if (rope.pairing == 0u) {
+        const float sc = nope_temp_scale_for_pos(rope, pos_u);
+        if (sc != 1.0f) {
+            for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+                row[d] *= sc;
+            }
+        }
+        return;
+    }
+
+    if (rope.rope_dim < 2u || rope.rope_offset + rope.rope_dim > head_dim) return;
+    const uint32_t half_r = rope.rope_dim >> 1;
+
+    for (uint32_t pair_idx = threadIdx.x; pair_idx < half_r; pair_idx += blockDim.x) {
+        const uint32_t i0 = (rope.pairing == 1u)
+            ? (rope.rope_offset + pair_idx * 2u)
+            : (rope.rope_offset + pair_idx);
+        const uint32_t i1 = (rope.pairing == 1u) ? (i0 + 1u) : (i0 + half_r);
+
+        const float x0 = row[i0];
+        const float x1 = row[i1];
+        float sa, ca;
+        rope_v2_sincos_exact(rope, pos_u, pair_idx, sa, ca);
+        row[i0] = fmaf(x0, ca, -x1 * sa);
+        row[i1] = fmaf(x0, sa,  x1 * ca);
+    }
+}
+
+// ===========================================================================
+// 14. [Additive] Post-Norm RMSNorm + Residual Add (Muse-Glimmer eps=1e-8 / GLM-4 / Gemma)
+//     out[t, d] = residual_in[t, d] + (x[t, d] * rsqrt(mean(x[t]^2) + eps)) * (weight[d] + weight_offset)
+//     In-place safe (out == residual_in or out == x). 128-bit float4 vectorized.
+//     Grid: (batch_tokens, 1, 1), Block: (min(1024, next_pow2(hidden_dim)).clamp(32, 1024), 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_rmsnorm_residual_f32(
+    const float* __restrict__ x,           // [batch_tokens, hidden_dim]
+    const float* __restrict__ residual_in, // [batch_tokens, hidden_dim] nullable
+    const float* __restrict__ weight,      // [hidden_dim] nullable
+    float* __restrict__ out,               // [batch_tokens, hidden_dim]
+    uint32_t batch_tokens,
+    uint32_t hidden_dim,
+    float eps,
+    float weight_offset) {
+    const uint32_t tok = blockIdx.x;
+    if (tok >= batch_tokens || hidden_dim == 0u) return;
+
+    __shared__ float s_red[32];
+
+    const size_t row_off = static_cast<size_t>(tok) * hidden_dim;
+    const float* x_row   = x + row_off;
+    const float* r_row   = (residual_in != nullptr) ? (residual_in + row_off) : nullptr;
+    float*       o_row   = out + row_off;
+    const float  inv_h   = 1.0f / static_cast<float>(hidden_dim);
+
+    const bool can_vec4 = ((hidden_dim & 3u) == 0u)
+        && is_aligned_16(x_row)
+        && is_aligned_16(o_row)
+        && (r_row  == nullptr || is_aligned_16(r_row))
+        && (weight == nullptr || is_aligned_16(weight));
+
+    if (can_vec4) {
+        const uint32_t vec_dim = hidden_dim >> 2;
+        const uint32_t tid     = threadIdx.x;
+        const uint32_t bdim    = blockDim.x;
+        const float4* x4 = reinterpret_cast<const float4*>(x_row);
+        const float4* r4 = reinterpret_cast<const float4*>(r_row);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4*       o4 = reinterpret_cast<float4*>(o_row);
+        const bool has_res = (r4 != nullptr);
+        const bool has_w   = (w4 != nullptr);
+
+        if (vec_dim <= bdim) {
+            float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 w0 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float sum_sq = 0.0f;
+            if (tid < vec_dim) {
+                v0 = x4[tid];
+                sum_sq = sum_sq_f4(v0, 0.0f);
+                if (has_w) w0 = __ldg(w4 + tid);
+            }
+            const float inv_rms = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red) * inv_h + eps);
+            if (tid < vec_dim) {
+                float4 n0 = has_w ? scale_w_f4(v0, inv_rms, w0, weight_offset)
+                                  : scale_f4(v0, inv_rms);
+                o4[tid] = has_res ? add_f4(n0, r4[tid]) : n0;
+            }
+            return;
+        }
+
+        float sum_sq = 0.0f;
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_dim; i += bdim) {
+            sum_sq = sum_sq_f4(x4[i], sum_sq);
+        }
+        const float inv_rms = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red) * inv_h + eps);
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_dim; i += bdim) {
+            float4 n = has_w ? scale_w_f4(x4[i], inv_rms, __ldg(w4 + i), weight_offset)
+                             : scale_f4(x4[i], inv_rms);
+            o4[i] = has_res ? add_f4(n, r4[i]) : n;
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        const float v = x_row[i];
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red) * inv_h + eps);
+    for (uint32_t i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        const float w = (weight != nullptr) ? (__ldg(&weight[i]) + weight_offset) : 1.0f;
+        const float n = (x_row[i] * inv_rms) * w;
+        o_row[i] = (r_row != nullptr) ? (n + r_row[i]) : n;
+    }
+}
+
+// ===========================================================================
+// 15. [Additive] Logit Scale + Tanh Softcap (Muse-Glimmer / Gemma-2/3)
+//     logits_out[i] = softcap * tanh((logits_in[i] * logit_scale) / softcap)
+//     If softcap <= 0.0f, applies only `logits_in[i] * logit_scale`.
+//     In-place safe. 128-bit float4 vectorized.
+//     Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_logit_scale_softcap_f32(
+    const float* __restrict__ logits_in,
+    float* __restrict__ logits_out,
+    uint32_t total_elems,
+    float logit_scale,
+    float softcap) {
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const bool do_cap     = (softcap > 0.0f);
+    const float inv_cap   = do_cap ? (1.0f / softcap) : 1.0f;
+
+    auto apply = [&] __device__ (float v) -> float {
+        v *= logit_scale;
+        return do_cap ? (softcap * tanhf(v * inv_cap)) : v;
+    };
+
+    if (is_aligned_16(logits_in) && is_aligned_16(logits_out)) {
+        const uint32_t vec_n = total_elems >> 2;
+        const float4* in4  = reinterpret_cast<const float4*>(logits_in);
+        float4*       out4 = reinterpret_cast<float4*>(logits_out);
+        for (uint32_t i = tid; i < vec_n; i += stride) {
+            const float4 v = in4[i];
+            out4[i] = make_float4(apply(v.x), apply(v.y), apply(v.z), apply(v.w));
+        }
+        const uint32_t tail_start = vec_n << 2;
+        for (uint32_t i = tail_start + tid; i < total_elems; i += stride) {
+            logits_out[i] = apply(logits_in[i]);
+        }
+        return;
+    }
+
+    for (uint32_t i = tid; i < total_elems; i += stride) {
+        logits_out[i] = apply(logits_in[i]);
+    }
+}
+
+// ===========================================================================
+// 16. [Additive] DeepSeek-V4 / V4.1 4-Stream mHC Mix + Sinkhorn-20
+//     Exact match to `deepseek4.cpp:365-455`:
+//       pre[dst]  = sigmoid(mixes[dst]     * scale[0] + base[dst])     + hc_eps
+//       post[dst] = 2.0f * sigmoid(mixes[4 + dst] * scale[1] + base[4 + dst])
+//       comb[src, dst] (idx = src * 4 + dst):
+//         1) affine: mixes[8 + idx] * scale[2] + base[8 + idx]
+//         2) row softmax over dst (each src in 0..3)
+//         3) add hc_eps
+//         4) norm_cols (sum over src, + hc_eps, divide)
+//         5) repeat (sinkhorn_iters - 1) times: norm_rows (sum over dst, + hc_eps) then norm_cols
+//     1 warp per token (lanes 0..15 hold the 4x4 matrix in registers -> 0 SMEM, STACK:0 LOCAL:0!).
+//     Grid: (batch_tokens, 1, 1), Block: (32, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_dsv41_hc_mix_f32(
+    const float* __restrict__ mixes,    // [batch_tokens, 24]
+    const float* __restrict__ hc_scale, // [3]
+    const float* __restrict__ hc_base,  // [24]
+    float* __restrict__ pre_out,        // [batch_tokens, 4]
+    float* __restrict__ post_out,       // [batch_tokens, 4]
+    float* __restrict__ comb_out,       // [batch_tokens, 16] (idx = src*4 + dst)
+    uint32_t batch_tokens,
+    float hc_eps,
+    uint32_t sinkhorn_iters) {
+    const uint32_t tok = blockIdx.x;
+    if (tok >= batch_tokens) return;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* m_row  = mixes + static_cast<size_t>(tok) * 24u;
+
+    const float sc_pre  = __ldg(&hc_scale[0]);
+    const float sc_post = __ldg(&hc_scale[1]);
+    const float sc_comb = __ldg(&hc_scale[2]);
+
+    // Pre & Post weights (lanes 0..3)
+    if (lane < 4u) {
+        const float pre_v  = fast_sigmoid_f32(fmaf(m_row[lane],      sc_pre,  __ldg(&hc_base[lane])))      + hc_eps;
+        const float post_v = 2.0f * fast_sigmoid_f32(fmaf(m_row[4u + lane], sc_post, __ldg(&hc_base[4u + lane])));
+        pre_out[static_cast<size_t>(tok) * 4u + lane]  = pre_v;
+        post_out[static_cast<size_t>(tok) * 4u + lane] = post_v;
+    }
+
+    // 4x4 Sinkhorn matrix in lanes 0..15: lane = src * 4 + dst
+    float c = (lane < 16u)
+        ? fmaf(m_row[8u + lane], sc_comb, __ldg(&hc_base[8u + lane]))
+        : 0.0f;
+
+    // Step 1: Row softmax over dst (groups of 4 consecutive lanes: xor 1, xor 2)
+    float rmax = c;
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+    c = (lane < 16u) ? expf(c - rmax) : 0.0f;
+    float rsum = c;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    c = (lane < 16u) ? (c / rsum + hc_eps) : 0.0f;
+
+    // Step 2: Initial norm_cols (sum over src: xor 4, xor 8)
+    auto norm_cols = [&] __device__ () {
+        float csum = c;
+        csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+        csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+        c = (lane < 16u) ? (c / (csum + hc_eps)) : 0.0f;
+    };
+    auto norm_rows = [&] __device__ () {
+        float sum_r = c;
+        sum_r += __shfl_xor_sync(0xFFFFFFFFu, sum_r, 1);
+        sum_r += __shfl_xor_sync(0xFFFFFFFFu, sum_r, 2);
+        c = (lane < 16u) ? (c / (sum_r + hc_eps)) : 0.0f;
+    };
+
+    if (sinkhorn_iters > 0u) {
+        norm_cols();
+        for (uint32_t it = 1u; it < sinkhorn_iters; ++it) {
+            norm_rows();
+            norm_cols();
+        }
+    }
+
+    if (lane < 16u) {
+        comb_out[static_cast<size_t>(tok) * 16u + lane] = c;
+    }
+}
+
+// ===========================================================================
+// 17. [Additive] DeepSeek-V4 / V4.1 4-Stream mHC Pre-Collapse
+//     out[t, d] = sum_{s=0..3} pre_weights[t, s] * streams_in[t, s, d]
+//     Grid: (ceil(d_model / 4 / 256).max(1), batch_tokens, 1), Block: (256, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_dsv41_hc_pre_f32(
+    const float* __restrict__ streams_in,  // [batch_tokens, 4, d_model]
+    const float* __restrict__ pre_weights, // [batch_tokens, 4]
+    float* __restrict__ out,               // [batch_tokens, d_model]
+    uint32_t batch_tokens,
+    uint32_t d_model) {
+    const uint32_t t = blockIdx.y;
+    if (t >= batch_tokens || d_model == 0u) return;
+
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const float* s_in = streams_in  + static_cast<size_t>(t) * 4u * d_model;
+    const float* pw   = pre_weights + static_cast<size_t>(t) * 4u;
+    float*       o    = out         + static_cast<size_t>(t) * d_model;
+
+    const float w0 = __ldg(&pw[0]);
+    const float w1 = __ldg(&pw[1]);
+    const float w2 = __ldg(&pw[2]);
+    const float w3 = __ldg(&pw[3]);
+
+    if (((d_model & 3u) == 0u) && is_aligned_16(s_in) && is_aligned_16(o)) {
+        const uint32_t vec_d = d_model >> 2;
+        const float4* s0 = reinterpret_cast<const float4*>(s_in);
+        const float4* s1 = s0 + vec_d;
+        const float4* s2 = s1 + vec_d;
+        const float4* s3 = s2 + vec_d;
+        float4*       o4 = reinterpret_cast<float4*>(o);
+        for (uint32_t i = tid; i < vec_d; i += stride) {
+            o4[i] = fma_s_f4(w3, s3[i], fma_s_f4(w2, s2[i], fma_s_f4(w1, s1[i], scale_f4(s0[i], w0))));
+        }
+        return;
+    }
+
+    for (uint32_t d = tid; d < d_model; d += stride) {
+        o[d] = fmaf(w3, s_in[3u * d_model + d],
+               fmaf(w2, s_in[2u * d_model + d],
+               fmaf(w1, s_in[1u * d_model + d], w0 * s_in[d])));
+    }
+}
+
+// ===========================================================================
+// 18. [Additive] DeepSeek-V4 / V4.1 4-Stream mHC Post-Update
+//     Exact match to `deepseek4.cpp:469-485`:
+//       streams_out[t, dst, d] = post_weights[t, dst] * x[t, d]
+//                              + sum_{src=0..3} comb[t, src*4 + dst] * residual[t, src, d]
+//     In-place safe (streams_out == residual). 128-bit float4 vectorized, STACK:0 LOCAL:0.
+//     Grid: (ceil(d_model / 4 / 256).max(1), batch_tokens, 1), Block: (256, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_dsv41_hc_post_f32(
+    const float* __restrict__ x,            // [batch_tokens, d_model]
+    const float* __restrict__ residual,     // [batch_tokens, 4, d_model]
+    const float* __restrict__ post_weights, // [batch_tokens, 4]
+    const float* __restrict__ comb,         // [batch_tokens, 16] (comb[src*4 + dst])
+    float* __restrict__ streams_out,        // [batch_tokens, 4, d_model] (may alias residual)
+    uint32_t batch_tokens,
+    uint32_t d_model) {
+    const uint32_t t = blockIdx.y;
+    if (t >= batch_tokens || d_model == 0u) return;
+
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const float* x_row  = x            + static_cast<size_t>(t) * d_model;
+    const float* r_base = residual     + static_cast<size_t>(t) * 4u * d_model;
+    float*       o_base = streams_out  + static_cast<size_t>(t) * 4u * d_model;
+    const float* pw     = post_weights + static_cast<size_t>(t) * 4u;
+    const float* cm     = comb         + static_cast<size_t>(t) * 16u;
+
+    const float p0 = __ldg(&pw[0]), p1 = __ldg(&pw[1]), p2 = __ldg(&pw[2]), p3 = __ldg(&pw[3]);
+    // comb[src * 4 + dst]: load column dst = 0..3
+    const float c00 = __ldg(&cm[0]),  c10 = __ldg(&cm[4]),  c20 = __ldg(&cm[8]),  c30 = __ldg(&cm[12]);
+    const float c01 = __ldg(&cm[1]),  c11 = __ldg(&cm[5]),  c21 = __ldg(&cm[9]),  c31 = __ldg(&cm[13]);
+    const float c02 = __ldg(&cm[2]),  c12 = __ldg(&cm[6]),  c22 = __ldg(&cm[10]), c32 = __ldg(&cm[14]);
+    const float c03 = __ldg(&cm[3]),  c13 = __ldg(&cm[7]),  c23 = __ldg(&cm[11]), c33 = __ldg(&cm[15]);
+
+    if (((d_model & 3u) == 0u) && is_aligned_16(x_row) && is_aligned_16(r_base) && is_aligned_16(o_base)) {
+        const uint32_t vec_d = d_model >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x_row);
+        const float4* r0 = reinterpret_cast<const float4*>(r_base);
+        const float4* r1 = r0 + vec_d;
+        const float4* r2 = r1 + vec_d;
+        const float4* r3 = r2 + vec_d;
+        float4*       o0 = reinterpret_cast<float4*>(o_base);
+        float4*       o1 = o0 + vec_d;
+        float4*       o2 = o1 + vec_d;
+        float4*       o3 = o2 + vec_d;
+
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_d; i += stride) {
+            const float4 xv = __ldg(x4 + i);
+            const float4 v0 = r0[i];
+            const float4 v1 = r1[i];
+            const float4 v2 = r2[i];
+            const float4 v3 = r3[i];
+
+            o0[i] = fma_s_f4(c30, v3, fma_s_f4(c20, v2, fma_s_f4(c10, v1, fma_s_f4(c00, v0, scale_f4(xv, p0)))));
+            o1[i] = fma_s_f4(c31, v3, fma_s_f4(c21, v2, fma_s_f4(c11, v1, fma_s_f4(c01, v0, scale_f4(xv, p1)))));
+            o2[i] = fma_s_f4(c32, v3, fma_s_f4(c22, v2, fma_s_f4(c12, v1, fma_s_f4(c02, v0, scale_f4(xv, p2)))));
+            o3[i] = fma_s_f4(c33, v3, fma_s_f4(c23, v2, fma_s_f4(c13, v1, fma_s_f4(c03, v0, scale_f4(xv, p3)))));
+        }
+        return;
+    }
+
+    for (uint32_t d = tid; d < d_model; d += stride) {
+        const float xv = __ldg(&x_row[d]);
+        const float v0 = r_base[d];
+        const float v1 = r_base[1u * d_model + d];
+        const float v2 = r_base[2u * d_model + d];
+        const float v3 = r_base[3u * d_model + d];
+
+        o_base[d]                = fmaf(c30, v3, fmaf(c20, v2, fmaf(c10, v1, fmaf(c00, v0, p0 * xv))));
+        o_base[1u * d_model + d] = fmaf(c31, v3, fmaf(c21, v2, fmaf(c11, v1, fmaf(c01, v0, p1 * xv))));
+        o_base[2u * d_model + d] = fmaf(c32, v3, fmaf(c22, v2, fmaf(c12, v1, fmaf(c02, v0, p2 * xv))));
+        o_base[3u * d_model + d] = fmaf(c33, v3, fmaf(c23, v2, fmaf(c13, v1, fmaf(c03, v0, p3 * xv))));
+    }
+}

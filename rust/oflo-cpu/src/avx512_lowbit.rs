@@ -4995,7 +4995,7 @@ pub(crate) const IQ1S_GRID_GPU: [u32; 2048] = [
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use crate::{avx2_fallback, detect_cpu_features, repack_raw_gguf_to_tile128};
+    use crate::{avx2_fallback, detect_cpu_features, repack_raw_gguf_to_tile128, QuantFormatCpuExt};
 
     const LOWBIT_QUANTS: [QuantFormat; 7] = [
         QuantFormat::IQ3S,

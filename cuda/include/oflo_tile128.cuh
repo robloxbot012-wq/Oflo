@@ -1020,10 +1020,16 @@ __device__ __forceinline__ void write_act_f32(void* ptr, uint32_t idx, uint8_t d
 
 #pragma pack(push, 1)
 
+struct RawQ4_0   { uint16_t d; uint8_t qs[16]; };
+struct RawQ4_1   { uint16_t d; uint16_t m; uint8_t qs[16]; };
+struct RawQ5_0   { uint16_t d; uint8_t qh[4]; uint8_t qs[16]; };
+struct RawQ5_1   { uint16_t d; uint16_t m; uint8_t qh[4]; uint8_t qs[16]; };
 struct RawQ8_0   { uint16_t d; int8_t qs[32]; };
 struct RawIQ4NL  { uint16_t d; uint8_t qs[16]; };
 struct RawMxfp4  { uint8_t e; uint8_t qs[16]; };
 struct RawNvfp4  { uint8_t d[4]; uint8_t qs[32]; };
+struct RawQ2K    { uint8_t scales[16]; uint8_t qs[64]; uint16_t d; uint16_t dmin; };
+struct RawQ3K    { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; };
 struct RawQ4K    { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
 struct RawQ5K    { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
 struct RawQ6K    { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
@@ -1038,10 +1044,16 @@ struct RawIQ1M   { uint8_t qs[32]; uint8_t qh[16]; uint8_t scales[8]; };
 
 #pragma pack(pop)
 
+static_assert(sizeof(RawQ4_0)   == 18,  "RawQ4_0 size");
+static_assert(sizeof(RawQ4_1)   == 20,  "RawQ4_1 size");
+static_assert(sizeof(RawQ5_0)   == 22,  "RawQ5_0 size");
+static_assert(sizeof(RawQ5_1)   == 24,  "RawQ5_1 size");
 static_assert(sizeof(RawQ8_0)   == 34,  "RawQ8_0 size");
 static_assert(sizeof(RawIQ4NL)  == 18,  "RawIQ4NL size");
 static_assert(sizeof(RawMxfp4)  == 17,  "RawMxfp4 size");
 static_assert(sizeof(RawNvfp4)  == 36,  "RawNvfp4 size");
+static_assert(sizeof(RawQ2K)    == 84,  "RawQ2K size");
+static_assert(sizeof(RawQ3K)    == 110, "RawQ3K size");
 static_assert(sizeof(RawQ4K)    == 144, "RawQ4K size");
 static_assert(sizeof(RawQ5K)    == 176, "RawQ5K size");
 static_assert(sizeof(RawQ6K)    == 210, "RawQ6K size");
@@ -1178,6 +1190,10 @@ __host__ __device__ __forceinline__ uint32_t quant_block_elems(uint16_t q) {
         case OFLO_QUANT_BF16:
         case OFLO_QUANT_FP8_E4M3:
             return 1u;
+        case OFLO_QUANT_Q4_0:
+        case OFLO_QUANT_Q4_1:
+        case OFLO_QUANT_Q5_0:
+        case OFLO_QUANT_Q5_1:
         case OFLO_QUANT_Q8_0:
         case OFLO_QUANT_IQ4_NL:
         case OFLO_QUANT_MXFP4:
@@ -1195,10 +1211,16 @@ __host__ __device__ __forceinline__ uint32_t quant_raw_block_bytes(uint16_t q) {
         case OFLO_QUANT_F16:      return 2u;
         case OFLO_QUANT_BF16:     return 2u;
         case OFLO_QUANT_FP8_E4M3: return 1u;
+        case OFLO_QUANT_Q4_0:     return sizeof(RawQ4_0);
+        case OFLO_QUANT_Q4_1:     return sizeof(RawQ4_1);
+        case OFLO_QUANT_Q5_0:     return sizeof(RawQ5_0);
+        case OFLO_QUANT_Q5_1:     return sizeof(RawQ5_1);
         case OFLO_QUANT_Q8_0:     return sizeof(RawQ8_0);
         case OFLO_QUANT_IQ4_NL:   return sizeof(RawIQ4NL);
         case OFLO_QUANT_MXFP4:    return sizeof(RawMxfp4);
         case OFLO_QUANT_NVFP4:    return sizeof(RawNvfp4);
+        case OFLO_QUANT_Q2_K:     return sizeof(RawQ2K);
+        case OFLO_QUANT_Q3_K:     return sizeof(RawQ3K);
         case OFLO_QUANT_Q4_K:     return sizeof(RawQ4K);
         case OFLO_QUANT_Q5_K:     return sizeof(RawQ5K);
         case OFLO_QUANT_Q6_K:     return sizeof(RawQ6K);
@@ -1216,6 +1238,10 @@ __host__ __device__ __forceinline__ uint32_t quant_raw_block_bytes(uint16_t q) {
 
 __host__ __device__ __forceinline__ uint32_t quant_tile128_k(uint16_t q) {
     switch (q) {
+        case OFLO_QUANT_Q4_0:
+        case OFLO_QUANT_Q4_1:
+        case OFLO_QUANT_Q5_0:
+        case OFLO_QUANT_Q5_1:
         case OFLO_QUANT_Q8_0:
         case OFLO_QUANT_IQ4_NL:
         case OFLO_QUANT_MXFP4:
@@ -1507,6 +1533,123 @@ __device__ __forceinline__ void dequant_iq1m_sub32(
     unpack_iq1s_gpu8(__ldg(&k_iq1s_grid_gpu[idx3]), dl2, d3, out + 24);
 }
 
+// Q4_0: 32 elements of one block
+__device__ __forceinline__ void dequant_q4_0_sub32(float d, const uint8_t* qs16, float out[32]) {
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint8_t b = qs16[j];
+        out[j + 0]  = d * static_cast<float>(static_cast<int32_t>(b & 0x0Fu) - 8);
+        out[j + 16] = d * static_cast<float>(static_cast<int32_t>(b >> 4) - 8);
+    }
+}
+
+// Q4_1: 32 elements of one block
+__device__ __forceinline__ void dequant_q4_1_sub32(float d, float m, const uint8_t* qs16, float out[32]) {
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint8_t b = qs16[j];
+        out[j + 0]  = fmaf(d, static_cast<float>(b & 0x0Fu), m);
+        out[j + 16] = fmaf(d, static_cast<float>(b >> 4), m);
+    }
+}
+
+// Q5_0: 32 elements of one block
+__device__ __forceinline__ void dequant_q5_0_sub32(float d, const uint8_t* qh4, const uint8_t* qs16, float out[32]) {
+    const uint32_t qh = static_cast<uint32_t>(qh4[0]) |
+                        (static_cast<uint32_t>(qh4[1]) << 8) |
+                        (static_cast<uint32_t>(qh4[2]) << 16) |
+                        (static_cast<uint32_t>(qh4[3]) << 24);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint8_t b = qs16[j];
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = (qh >> (j + 12)) & 0x10u;
+        out[j + 0]  = d * static_cast<float>(static_cast<int32_t>((b & 0x0Fu) | xh0) - 16);
+        out[j + 16] = d * static_cast<float>(static_cast<int32_t>((b >> 4)    | xh1) - 16);
+    }
+}
+
+// Q5_1: 32 elements of one block
+__device__ __forceinline__ void dequant_q5_1_sub32(
+    float d, float m, const uint8_t* qh4, const uint8_t* qs16, float out[32]) {
+    const uint32_t qh = static_cast<uint32_t>(qh4[0]) |
+                        (static_cast<uint32_t>(qh4[1]) << 8) |
+                        (static_cast<uint32_t>(qh4[2]) << 16) |
+                        (static_cast<uint32_t>(qh4[3]) << 24);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint8_t b = qs16[j];
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = (qh >> (j + 12)) & 0x10u;
+        out[j + 0]  = fmaf(d, static_cast<float>((b & 0x0Fu) | xh0), m);
+        out[j + 16] = fmaf(d, static_cast<float>((b >> 4)    | xh1), m);
+    }
+}
+
+// Q2_K: 32 elements of sub-block `sub` (0..7)
+__device__ __forceinline__ void dequant_q2k_sub32(
+    float d, float dmin, const uint8_t* scales16, const uint8_t* qs64, uint32_t sub, float out[32]) {
+    const uint32_t n     = sub >> 2;
+    const uint32_t shift = (sub & 3u) * 2u;
+    const uint8_t* q     = qs64 + n * 32u;
+    const uint8_t  sc0   = scales16[sub * 2u + 0u];
+    const uint8_t  sc1   = scales16[sub * 2u + 1u];
+    const float    dl0   = d * static_cast<float>(sc0 & 0x0Fu);
+    const float    ml0   = dmin * static_cast<float>(sc0 >> 4);
+    const float    dl1   = d * static_cast<float>(sc1 & 0x0Fu);
+    const float    ml1   = dmin * static_cast<float>(sc1 >> 4);
+    #pragma unroll
+    for (int l = 0; l < 16; ++l) {
+        out[l + 0]  = fmaf(dl0, static_cast<float>((q[l]      >> shift) & 3u), -ml0);
+        out[l + 16] = fmaf(dl1, static_cast<float>((q[16 + l] >> shift) & 3u), -ml1);
+    }
+}
+
+// Q3_K: 32 elements of sub-block `sub` (0..7)
+__device__ __forceinline__ void dequant_q3k_sub32(
+    float d, const uint8_t* hmask32, const uint8_t* qs64, const uint8_t* scales12, uint32_t sub, float out[32]) {
+    const uint32_t a0 = static_cast<uint32_t>(scales12[0]) |
+                        (static_cast<uint32_t>(scales12[1]) << 8) |
+                        (static_cast<uint32_t>(scales12[2]) << 16) |
+                        (static_cast<uint32_t>(scales12[3]) << 24);
+    const uint32_t a1 = static_cast<uint32_t>(scales12[4]) |
+                        (static_cast<uint32_t>(scales12[5]) << 8) |
+                        (static_cast<uint32_t>(scales12[6]) << 16) |
+                        (static_cast<uint32_t>(scales12[7]) << 24);
+    const uint32_t tmp = static_cast<uint32_t>(scales12[8]) |
+                         (static_cast<uint32_t>(scales12[9]) << 8) |
+                         (static_cast<uint32_t>(scales12[10]) << 16) |
+                         (static_cast<uint32_t>(scales12[11]) << 24);
+    const uint32_t w_idx = sub >> 1;
+    uint32_t sc_word;
+    if (w_idx == 0u) {
+        sc_word = (a0 & 0x0F0F0F0Fu) | ((tmp & 0x03030303u) << 4);
+    } else if (w_idx == 1u) {
+        sc_word = (a1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+    } else if (w_idx == 2u) {
+        sc_word = ((a0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+    } else {
+        sc_word = ((a1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+    }
+    const uint32_t byte_shift = (sub & 1u) * 16u;
+    const int32_t  s0 = static_cast<int32_t>((sc_word >> byte_shift) & 0xFFu) - 32;
+    const int32_t  s1 = static_cast<int32_t>((sc_word >> (byte_shift + 8u)) & 0xFFu) - 32;
+    const float    dl0 = d * static_cast<float>(s0);
+    const float    dl1 = d * static_cast<float>(s1);
+
+    const uint32_t n     = sub >> 2;
+    const uint32_t shift = (sub & 3u) * 2u;
+    const uint8_t  m     = static_cast<uint8_t>(1u << sub);
+    const uint8_t* q     = qs64 + n * 32u;
+    #pragma unroll
+    for (int l = 0; l < 16; ++l) {
+        int32_t q0 = static_cast<int32_t>((q[l]      >> shift) & 3u) - ((hmask32[l]      & m) ? 0 : 4);
+        int32_t q1 = static_cast<int32_t>((q[16 + l] >> shift) & 3u) - ((hmask32[16 + l] & m) ? 0 : 4);
+        out[l + 0]  = dl0 * static_cast<float>(q0);
+        out[l + 16] = dl1 * static_cast<float>(q1);
+    }
+}
+
 // Q8_0: 32 elements of one block
 __device__ __forceinline__ void dequant_q8_0_sub32(float d, const int8_t* qs32, float out[32]) {
     #pragma unroll
@@ -1707,6 +1850,26 @@ __device__ __forceinline__ void load_dequant_sub32(
     if (qk == 32u) {
         const uint8_t* bptr = row_ptr + static_cast<size_t>(k_sub32) * bbytes;
         switch (quant_format) {
+            case OFLO_QUANT_Q4_0: {
+                const auto* b = reinterpret_cast<const RawQ4_0*>(bptr);
+                dequant_q4_0_sub32(fp16_bits_to_f32(b->d), b->qs, out);
+                return;
+            }
+            case OFLO_QUANT_Q4_1: {
+                const auto* b = reinterpret_cast<const RawQ4_1*>(bptr);
+                dequant_q4_1_sub32(fp16_bits_to_f32(b->d), fp16_bits_to_f32(b->m), b->qs, out);
+                return;
+            }
+            case OFLO_QUANT_Q5_0: {
+                const auto* b = reinterpret_cast<const RawQ5_0*>(bptr);
+                dequant_q5_0_sub32(fp16_bits_to_f32(b->d), b->qh, b->qs, out);
+                return;
+            }
+            case OFLO_QUANT_Q5_1: {
+                const auto* b = reinterpret_cast<const RawQ5_1*>(bptr);
+                dequant_q5_1_sub32(fp16_bits_to_f32(b->d), fp16_bits_to_f32(b->m), b->qh, b->qs, out);
+                return;
+            }
             case OFLO_QUANT_Q8_0: {
                 const auto* b = reinterpret_cast<const RawQ8_0*>(bptr);
                 dequant_q8_0_sub32(fp16_bits_to_f32(b->d), b->qs, out);
@@ -1745,6 +1908,16 @@ __device__ __forceinline__ void load_dequant_sub32(
         const uint32_t sub = k_sub32 & 7u;
         const uint8_t* bptr = row_ptr + static_cast<size_t>(blk) * bbytes;
         switch (quant_format) {
+            case OFLO_QUANT_Q2_K: {
+                const auto* b = reinterpret_cast<const RawQ2K*>(bptr);
+                dequant_q2k_sub32(fp16_bits_to_f32(b->d), fp16_bits_to_f32(b->dmin), b->scales, b->qs, sub, out);
+                return;
+            }
+            case OFLO_QUANT_Q3_K: {
+                const auto* b = reinterpret_cast<const RawQ3K*>(bptr);
+                dequant_q3k_sub32(fp16_bits_to_f32(b->d), b->hmask, b->qs, b->scales, sub, out);
+                return;
+            }
             case OFLO_QUANT_Q4_K: {
                 const auto* b = reinterpret_cast<const RawQ4K*>(bptr);
                 dequant_q4k_sub32(fp16_bits_to_f32(b->d), fp16_bits_to_f32(b->dmin), b->scales, b->qs, sub, out);

@@ -517,6 +517,7 @@ impl Drop for ActiveRequestGuard {
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
     pub prompt: String,
+    pub already_has_bos: bool,
     pub max_tokens: usize,
     pub sampler: SamplerConfig,
     pub stream: bool,
@@ -548,7 +549,26 @@ pub trait HttpEngineBackend: Send + Sync + 'static {
     fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>, String>;
     fn detokenize(&self, tokens: &[u32]) -> Result<String, String>;
     fn format_chat(&self, messages: &[ChatMessage]) -> String;
+    fn format_chat_with_options(
+        &self,
+        messages: &[ChatMessage],
+        _enable_thinking: Option<bool>,
+    ) -> oflo_gguf::FormattedPrompt {
+        oflo_gguf::FormattedPrompt {
+            text: self.format_chat(messages),
+            already_has_bos: false,
+        }
+    }
+    fn eog_tokens(&self) -> Vec<u32> {
+        Vec::new()
+    }
     fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent>;
+    fn start_generation_arc(
+        self: Arc<Self>,
+        req: GenerationRequest,
+    ) -> mpsc::Receiver<GenerationEvent> {
+        self.start_generation(req)
+    }
 }
 
 /// Shared Axum state holding the engine backend, explicit readiness gate, and pre-rendered
@@ -573,7 +593,7 @@ impl HttpServerState {
 
         let mut health_buf = BytesMut::with_capacity(model_id_json.len() + 96);
         health_buf
-            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.0.0","model":"#);
+            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2-test.1","model":"#);
         health_buf.extend_from_slice(&model_id_json);
         health_buf.put_u8(b'}');
         let health_ok_body = health_buf.freeze();
@@ -758,6 +778,10 @@ struct ChatCompletionsRequest {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -834,6 +858,8 @@ struct OllamaChatRequest {
     messages: Vec<IncomingChatMessage>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    think: Option<bool>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -1056,6 +1082,172 @@ fn parse_stop_strings(val: Option<&Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+#[inline]
+fn extract_enable_thinking(
+    top_level: Option<bool>,
+    chat_template_kwargs: Option<&Value>,
+) -> Option<bool> {
+    top_level.or_else(|| {
+        chat_template_kwargs
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+    })
+}
+
+#[inline]
+fn merge_eog_tokens(target: &mut Vec<u32>, backend_eog: Vec<u32>) {
+    for tok in backend_eog {
+        if !target.contains(&tok) {
+            target.push(tok);
+        }
+    }
+}
+
+/// Streaming stop-string filter with a zero-overhead fast path when `stop_strings` is empty.
+///
+/// Buffers trailing partial prefixes of configured stop strings across token boundaries so partial
+/// prefixes never leak before stopping, and flushes any non-matching buffered tail cleanly on
+/// stream completion (`finish`). Fully UTF-8 char-boundary safe for multi-byte stop strings.
+struct StopStringStreamFilter {
+    stops: Vec<String>,
+    pending: String,
+    stopped: bool,
+}
+
+impl StopStringStreamFilter {
+    fn new(stop_strings: Vec<String>) -> Self {
+        let stops: Vec<String> = stop_strings
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            stops,
+            pending: String::new(),
+            stopped: false,
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Processes a decoded UTF-8 token chunk, invoking `emit` for every safe non-matching slice.
+    /// Returns `true` once a stop string has been matched.
+    #[inline]
+    fn push_text<F>(&mut self, text: &str, mut emit: F) -> bool
+    where
+        F: FnMut(&str),
+    {
+        if self.stopped {
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        if self.stops.is_empty() {
+            emit(text);
+            return false;
+        }
+        self.push_text_slow(text, &mut emit)
+    }
+
+    fn push_text_slow<F>(&mut self, text: &str, emit: &mut F) -> bool
+    where
+        F: FnMut(&str),
+    {
+        if self.pending.is_empty() {
+            if let Some(match_pos) = find_earliest_stop(text, &self.stops) {
+                if match_pos > 0 {
+                    emit(&text[..match_pos]);
+                }
+                self.stopped = true;
+                return true;
+            }
+            let safe = safe_prefix_before_any_stop(text, &self.stops);
+            if safe > 0 {
+                emit(&text[..safe]);
+            }
+            if safe < text.len() {
+                self.pending.push_str(&text[safe..]);
+            }
+            return false;
+        }
+
+        self.pending.push_str(text);
+        if let Some(match_pos) = find_earliest_stop(&self.pending, &self.stops) {
+            if match_pos > 0 {
+                emit(&self.pending[..match_pos]);
+            }
+            self.pending.clear();
+            self.stopped = true;
+            return true;
+        }
+        let safe = safe_prefix_before_any_stop(&self.pending, &self.stops);
+        if safe > 0 {
+            emit(&self.pending[..safe]);
+            self.pending.drain(..safe);
+        }
+        false
+    }
+
+    /// Flushes any buffered non-matching tail at stream completion (no-op if already stopped).
+    fn finish<F>(&mut self, mut emit: F)
+    where
+        F: FnMut(&str),
+    {
+        if !self.stopped && !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            emit(&tail);
+        } else {
+            self.pending.clear();
+        }
+    }
+}
+
+#[inline]
+fn find_earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for stop in stops {
+        if let Some(pos) = text.find(stop.as_str()) {
+            earliest = Some(earliest.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    earliest
+}
+
+/// Returns the smallest valid UTF-8 byte index `pos <= s.len()` such that `s[pos..]` is a
+/// non-empty prefix of at least one stop string in `stops` (or `s.len()` if none).
+#[inline]
+fn safe_prefix_before_any_stop(s: &str, stops: &[String]) -> usize {
+    let bytes = s.as_bytes();
+    let mut safe = bytes.len();
+    for stop in stops {
+        let stop_bytes = stop.as_bytes();
+        let max_partial = stop_bytes.len().saturating_sub(1);
+        if max_partial == 0 {
+            continue;
+        }
+        let mut search_start = bytes.len().saturating_sub(max_partial);
+        while search_start < bytes.len() && !s.is_char_boundary(search_start) {
+            search_start += 1;
+        }
+        let limit = safe.min(bytes.len());
+        let mut pos = search_start;
+        while pos < limit {
+            if s.is_char_boundary(pos)
+                && bytes[pos] == stop_bytes[0]
+                && stop_bytes.starts_with(&bytes[pos..])
+            {
+                safe = pos;
+                break;
+            }
+            pos += 1;
+        }
+    }
+    safe
 }
 
 fn build_ollama_sampler(opts: Option<&OllamaOptions>) -> (SamplerConfig, usize) {
@@ -2112,6 +2304,7 @@ fn normalize_ollama_tool_args_json(raw: &str) -> String {
 struct OpenAiChatSseStream {
     rx: mpsc::Receiver<GenerationEvent>,
     template: OpenAiChatSseTemplate,
+    stop_filter: StopStringStreamFilter,
     parser: ToolCallStreamParser,
     slab: BytesMut,
     telemetry: Arc<EngineTelemetry>,
@@ -2128,12 +2321,14 @@ impl OpenAiChatSseStream {
         created: u64,
         model: &str,
         enable_tools: bool,
+        stop_strings: Vec<String>,
         telemetry: Arc<EngineTelemetry>,
     ) -> Self {
         let guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
         Self {
             rx,
             template: OpenAiChatSseTemplate::new(req_id, created, model),
+            stop_filter: StopStringStreamFilter::new(stop_strings),
             parser: ToolCallStreamParser::new(enable_tools),
             slab: BytesMut::with_capacity(SSE_SLAB_BYTES),
             telemetry,
@@ -2149,26 +2344,32 @@ impl OpenAiChatSseStream {
         let before = self.slab.len();
         match ev {
             GenerationEvent::Token { text, .. } => {
+                if self.stop_filter.is_stopped() {
+                    return;
+                }
                 let template = &self.template;
                 let slab = &mut self.slab;
                 let role_sent = &mut self.role_sent;
                 let telemetry = &self.telemetry;
-                self.parser.push_text(&text, |action| match action {
-                    ToolStreamAction::Content(piece) => {
-                        let include_role = !*role_sent;
-                        *role_sent = true;
-                        template.write_content_delta(slab, piece, include_role);
-                    }
-                    ToolStreamAction::ToolStart { index, id, name } => {
-                        let include_role = !*role_sent;
-                        *role_sent = true;
-                        telemetry.record_tool_call();
-                        template.write_tool_start(slab, index, id, name, include_role);
-                    }
-                    ToolStreamAction::ToolArgsDelta { index, delta } => {
-                        template.write_tool_args_delta(slab, index, delta);
-                    }
-                    ToolStreamAction::ToolComplete { .. } => {}
+                let parser = &mut self.parser;
+                self.stop_filter.push_text(&text, |safe_chunk| {
+                    parser.push_text(safe_chunk, |action| match action {
+                        ToolStreamAction::Content(piece) => {
+                            let include_role = !*role_sent;
+                            *role_sent = true;
+                            template.write_content_delta(slab, piece, include_role);
+                        }
+                        ToolStreamAction::ToolStart { index, id, name } => {
+                            let include_role = !*role_sent;
+                            *role_sent = true;
+                            telemetry.record_tool_call();
+                            template.write_tool_start(slab, index, id, name, include_role);
+                        }
+                        ToolStreamAction::ToolArgsDelta { index, delta } => {
+                            template.write_tool_args_delta(slab, index, delta);
+                        }
+                        ToolStreamAction::ToolComplete { .. } => {}
+                    });
                 });
             }
             GenerationEvent::Done {
@@ -2183,7 +2384,27 @@ impl OpenAiChatSseStream {
                 let slab = &mut self.slab;
                 let role_sent = &mut self.role_sent;
                 let telemetry = &self.telemetry;
-                self.parser.finish(|action| match action {
+                let parser = &mut self.parser;
+                self.stop_filter.finish(|tail| {
+                    parser.push_text(tail, |action| match action {
+                        ToolStreamAction::Content(piece) => {
+                            let include_role = !*role_sent;
+                            *role_sent = true;
+                            template.write_content_delta(slab, piece, include_role);
+                        }
+                        ToolStreamAction::ToolStart { index, id, name } => {
+                            let include_role = !*role_sent;
+                            *role_sent = true;
+                            telemetry.record_tool_call();
+                            template.write_tool_start(slab, index, id, name, include_role);
+                        }
+                        ToolStreamAction::ToolArgsDelta { index, delta } => {
+                            template.write_tool_args_delta(slab, index, delta);
+                        }
+                        ToolStreamAction::ToolComplete { .. } => {}
+                    });
+                });
+                parser.finish(|action| match action {
                     ToolStreamAction::Content(piece) => {
                         let include_role = !*role_sent;
                         *role_sent = true;
@@ -2202,6 +2423,8 @@ impl OpenAiChatSseStream {
                 });
                 let effective_reason = if self.parser.has_tool_calls() {
                     "tool_calls"
+                } else if self.stop_filter.is_stopped() {
+                    "stop"
                 } else {
                     finish_reason.as_str()
                 };
@@ -2281,7 +2504,27 @@ impl Stream for OpenAiChatSseStream {
                     let slab = &mut this.slab;
                     let role_sent = &mut this.role_sent;
                     let telemetry = &this.telemetry;
-                    this.parser.finish(|action| match action {
+                    let parser = &mut this.parser;
+                    this.stop_filter.finish(|tail| {
+                        parser.push_text(tail, |action| match action {
+                            ToolStreamAction::Content(piece) => {
+                                let include_role = !*role_sent;
+                                *role_sent = true;
+                                template.write_content_delta(slab, piece, include_role);
+                            }
+                            ToolStreamAction::ToolStart { index, id, name } => {
+                                let include_role = !*role_sent;
+                                *role_sent = true;
+                                telemetry.record_tool_call();
+                                template.write_tool_start(slab, index, id, name, include_role);
+                            }
+                            ToolStreamAction::ToolArgsDelta { index, delta } => {
+                                template.write_tool_args_delta(slab, index, delta);
+                            }
+                            ToolStreamAction::ToolComplete { .. } => {}
+                        });
+                    });
+                    parser.finish(|action| match action {
                         ToolStreamAction::Content(piece) => {
                             let include_role = !*role_sent;
                             *role_sent = true;
@@ -2311,6 +2554,7 @@ impl Stream for OpenAiChatSseStream {
 struct OpenAiCompletionSseStream {
     rx: mpsc::Receiver<GenerationEvent>,
     template: OpenAiCompletionSseTemplate,
+    stop_filter: StopStringStreamFilter,
     slab: BytesMut,
     telemetry: Arc<EngineTelemetry>,
     _guard: ActiveRequestGuard,
@@ -2324,12 +2568,14 @@ impl OpenAiCompletionSseStream {
         req_id: &str,
         created: u64,
         model: &str,
+        stop_strings: Vec<String>,
         telemetry: Arc<EngineTelemetry>,
     ) -> Self {
         let guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
         Self {
             rx,
             template: OpenAiCompletionSseTemplate::new(req_id, created, model),
+            stop_filter: StopStringStreamFilter::new(stop_strings),
             slab: BytesMut::with_capacity(SSE_SLAB_BYTES),
             telemetry,
             _guard: guard,
@@ -2343,7 +2589,16 @@ impl OpenAiCompletionSseStream {
         let before = self.slab.len();
         match ev {
             GenerationEvent::Token { text, .. } => {
-                self.template.write_text_delta(&mut self.slab, &text);
+                if self.stop_filter.is_stopped() {
+                    return;
+                }
+                let template = &self.template;
+                let slab = &mut self.slab;
+                self.stop_filter.push_text(&text, |piece| {
+                    if !piece.is_empty() {
+                        template.write_text_delta(slab, piece);
+                    }
+                });
             }
             GenerationEvent::Done {
                 finish_reason,
@@ -2353,10 +2608,22 @@ impl OpenAiCompletionSseStream {
                 prompt_ms,
                 predicted_ms,
             } => {
+                let template = &self.template;
+                let slab = &mut self.slab;
+                self.stop_filter.finish(|tail| {
+                    if !tail.is_empty() {
+                        template.write_text_delta(slab, tail);
+                    }
+                });
+                let effective_reason = if self.stop_filter.is_stopped() {
+                    "stop"
+                } else {
+                    finish_reason.as_str()
+                };
                 self.template.write_done(
                     &mut self.slab,
                     DoneStats {
-                        finish_reason: &finish_reason,
+                        finish_reason: effective_reason,
                         prompt_tokens,
                         cached_prompt_tokens,
                         completion_tokens,
@@ -2387,32 +2654,54 @@ impl Stream for OpenAiCompletionSseStream {
         if this.done {
             return Poll::Ready(None);
         }
-        match this.rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(ev)) => {
-                this.handle_event(ev);
-                if !this.first_flushed {
-                    this.first_flushed = true;
-                    return Poll::Ready(Some(Ok(this.slab.split().freeze())));
-                }
-                let mut coalesced = 1usize;
-                while !this.done
-                    && coalesced < MAX_COALESCE_EVENTS
-                    && this.slab.len() < MAX_COALESCE_BYTES
-                {
-                    match this.rx.try_recv() {
-                        Ok(next_ev) => {
-                            this.handle_event(next_ev);
-                            coalesced += 1;
+        loop {
+            match this.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(ev)) => {
+                    this.handle_event(ev);
+                    if !this.first_flushed {
+                        if !this.slab.is_empty() {
+                            this.first_flushed = true;
+                            return Poll::Ready(Some(Ok(this.slab.split().freeze())));
                         }
-                        Err(_) => break,
+                        if this.done {
+                            return Poll::Ready(None);
+                        }
+                        continue;
+                    }
+                    let mut coalesced = 1usize;
+                    while !this.done
+                        && coalesced < MAX_COALESCE_EVENTS
+                        && this.slab.len() < MAX_COALESCE_BYTES
+                    {
+                        match this.rx.try_recv() {
+                            Ok(next_ev) => {
+                                this.handle_event(next_ev);
+                                coalesced += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !this.slab.is_empty() {
+                        return Poll::Ready(Some(Ok(this.slab.split().freeze())));
+                    }
+                    if this.done {
+                        return Poll::Ready(None);
                     }
                 }
-                Poll::Ready(Some(Ok(this.slab.split().freeze())))
-            }
-            Poll::Ready(None) => {
-                this.done = true;
-                Poll::Ready(Some(Ok(Bytes::from_static(b"data: [DONE]\n\n"))))
+                Poll::Ready(None) => {
+                    let template = &this.template;
+                    let slab = &mut this.slab;
+                    this.stop_filter.finish(|tail| {
+                        if !tail.is_empty() {
+                            template.write_text_delta(slab, tail);
+                        }
+                    });
+                    ensure_slab_spare(&mut this.slab, 16);
+                    this.slab.extend_from_slice(b"data: [DONE]\n\n");
+                    this.done = true;
+                    return Poll::Ready(Some(Ok(this.slab.split().freeze())));
+                }
             }
         }
     }
@@ -2421,6 +2710,7 @@ impl Stream for OpenAiCompletionSseStream {
 struct OllamaNdjsonStream {
     rx: mpsc::Receiver<GenerationEvent>,
     template: OllamaNdjsonTemplate,
+    stop_filter: StopStringStreamFilter,
     parser: ToolCallStreamParser,
     slab: BytesMut,
     started_at: Instant,
@@ -2436,6 +2726,7 @@ impl OllamaNdjsonStream {
         model: &str,
         is_generate: bool,
         enable_tools: bool,
+        stop_strings: Vec<String>,
         started_at: Instant,
         telemetry: Arc<EngineTelemetry>,
     ) -> Self {
@@ -2444,6 +2735,7 @@ impl OllamaNdjsonStream {
         Self {
             rx,
             template: OllamaNdjsonTemplate::new(model, &created_at, is_generate),
+            stop_filter: StopStringStreamFilter::new(stop_strings),
             parser: ToolCallStreamParser::new(enable_tools && !is_generate),
             slab: BytesMut::with_capacity(SSE_SLAB_BYTES),
             started_at,
@@ -2459,24 +2751,30 @@ impl OllamaNdjsonStream {
         let before = self.slab.len();
         match ev {
             GenerationEvent::Token { text, .. } => {
+                if self.stop_filter.is_stopped() {
+                    return;
+                }
                 let template = &self.template;
                 let slab = &mut self.slab;
                 let telemetry = &self.telemetry;
-                self.parser.push_text(&text, |action| match action {
-                    ToolStreamAction::Content(piece) => {
-                        template.write_token(slab, piece);
-                    }
-                    ToolStreamAction::ToolComplete {
-                        index,
-                        id,
-                        name,
-                        arguments_json,
-                    } => {
-                        telemetry.record_tool_call();
-                        template.write_tool_call(slab, index, id, name, arguments_json);
-                    }
-                    ToolStreamAction::ToolStart { .. }
-                    | ToolStreamAction::ToolArgsDelta { .. } => {}
+                let parser = &mut self.parser;
+                self.stop_filter.push_text(&text, |safe_chunk| {
+                    parser.push_text(safe_chunk, |action| match action {
+                        ToolStreamAction::Content(piece) => {
+                            template.write_token(slab, piece);
+                        }
+                        ToolStreamAction::ToolComplete {
+                            index,
+                            id,
+                            name,
+                            arguments_json,
+                        } => {
+                            telemetry.record_tool_call();
+                            template.write_tool_call(slab, index, id, name, arguments_json);
+                        }
+                        ToolStreamAction::ToolStart { .. }
+                        | ToolStreamAction::ToolArgsDelta { .. } => {}
+                    });
                 });
             }
             GenerationEvent::Done {
@@ -2490,7 +2788,26 @@ impl OllamaNdjsonStream {
                 let template = &self.template;
                 let slab = &mut self.slab;
                 let telemetry = &self.telemetry;
-                self.parser.finish(|action| match action {
+                let parser = &mut self.parser;
+                self.stop_filter.finish(|tail| {
+                    parser.push_text(tail, |action| match action {
+                        ToolStreamAction::Content(piece) => {
+                            template.write_token(slab, piece);
+                        }
+                        ToolStreamAction::ToolComplete {
+                            index,
+                            id,
+                            name,
+                            arguments_json,
+                        } => {
+                            telemetry.record_tool_call();
+                            template.write_tool_call(slab, index, id, name, arguments_json);
+                        }
+                        ToolStreamAction::ToolStart { .. }
+                        | ToolStreamAction::ToolArgsDelta { .. } => {}
+                    });
+                });
+                parser.finish(|action| match action {
                     ToolStreamAction::Content(piece) => {
                         template.write_token(slab, piece);
                     }
@@ -2508,6 +2825,8 @@ impl OllamaNdjsonStream {
                 });
                 let effective_reason = if self.parser.has_tool_calls() {
                     "tool_calls"
+                } else if self.stop_filter.is_stopped() {
+                    "stop"
                 } else {
                     finish_reason.as_str()
                 };
@@ -2585,7 +2904,24 @@ impl Stream for OllamaNdjsonStream {
                     let template = &this.template;
                     let slab = &mut this.slab;
                     let telemetry = &this.telemetry;
-                    this.parser.finish(|action| match action {
+                    let parser = &mut this.parser;
+                    this.stop_filter.finish(|tail| {
+                        parser.push_text(tail, |action| match action {
+                            ToolStreamAction::Content(piece) => template.write_token(slab, piece),
+                            ToolStreamAction::ToolComplete {
+                                index,
+                                id,
+                                name,
+                                arguments_json,
+                            } => {
+                                telemetry.record_tool_call();
+                                template.write_tool_call(slab, index, id, name, arguments_json);
+                            }
+                            ToolStreamAction::ToolStart { .. }
+                            | ToolStreamAction::ToolArgsDelta { .. } => {}
+                        });
+                    });
+                    parser.finish(|action| match action {
                         ToolStreamAction::Content(piece) => template.write_token(slab, piece),
                         ToolStreamAction::ToolComplete {
                             index,
@@ -2783,10 +3119,15 @@ async fn handle_chat_completions(
     let model = req.model.unwrap_or_else(|| state.backend.model_id());
     let enable_tools =
         should_enable_tool_parsing(req.tools.as_deref(), req.tool_choice.as_ref());
+    let enable_thinking =
+        extract_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref());
     let messages = prepare_chat_messages(req.messages, req.tools.as_deref(), enable_tools);
-    let prompt = state.backend.format_chat(&messages);
+    let formatted = state
+        .backend
+        .format_chat_with_options(&messages, enable_thinking);
     let max_tokens = requested_max.unwrap_or(1024);
-    let sampler = SamplerConfig {
+    let stop_strings = parse_stop_strings(req.stop.as_ref());
+    let mut sampler = SamplerConfig {
         temperature: req.temperature.unwrap_or(0.0),
         top_k: req.top_k.unwrap_or(0),
         top_p: req.top_p.unwrap_or(1.0),
@@ -2794,14 +3135,16 @@ async fn handle_chat_completions(
         repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
-        stop_strings: parse_stop_strings(req.stop.as_ref()),
+        stop_strings: stop_strings.clone(),
         seed: req.seed.unwrap_or(0x517c_c1b7_2722_0a95),
         ..SamplerConfig::default()
     };
+    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
 
     let telemetry = state.backend.telemetry();
-    let rx = state.backend.start_generation(GenerationRequest {
-        prompt,
+    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
+        prompt: formatted.text,
+        already_has_bos: formatted.already_has_bos,
         max_tokens,
         sampler,
         stream: req.stream,
@@ -2810,13 +3153,21 @@ async fn handle_chat_completions(
     let req_id = next_request_id("chatcmpl-oflo-", created);
 
     if req.stream {
-        let stream =
-            OpenAiChatSseStream::new(rx, &req_id, created, &model, enable_tools, telemetry);
+        let stream = OpenAiChatSseStream::new(
+            rx,
+            &req_id,
+            created,
+            &model,
+            enable_tools,
+            stop_strings,
+            telemetry,
+        );
         return streaming_response(SSE_CONTENT_TYPE, stream);
     }
 
     let _guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
     let mut rx = rx;
+    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
     let mut parser = ToolCallStreamParser::new(enable_tools);
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
@@ -2830,24 +3181,28 @@ async fn handle_chat_completions(
     while let Some(ev) = rx.recv().await {
         match ev {
             GenerationEvent::Token { text, .. } => {
-                parser.push_text(&text, |action| match action {
-                    ToolStreamAction::Content(piece) => content.push_str(piece),
-                    ToolStreamAction::ToolComplete {
-                        id,
-                        name,
-                        arguments_json,
-                        ..
-                    } => {
-                        telemetry.record_tool_call();
-                        tool_calls.push(ParsedToolCall {
-                            id: id.to_string(),
-                            name: name.to_string(),
-                            arguments_json: arguments_json.to_string(),
+                if !stop_filter.is_stopped() {
+                    stop_filter.push_text(&text, |safe_chunk| {
+                        parser.push_text(safe_chunk, |action| match action {
+                            ToolStreamAction::Content(piece) => content.push_str(piece),
+                            ToolStreamAction::ToolComplete {
+                                id,
+                                name,
+                                arguments_json,
+                                ..
+                            } => {
+                                telemetry.record_tool_call();
+                                tool_calls.push(ParsedToolCall {
+                                    id: id.to_string(),
+                                    name: name.to_string(),
+                                    arguments_json: arguments_json.to_string(),
+                                });
+                            }
+                            ToolStreamAction::ToolStart { .. }
+                            | ToolStreamAction::ToolArgsDelta { .. } => {}
                         });
-                    }
-                    ToolStreamAction::ToolStart { .. }
-                    | ToolStreamAction::ToolArgsDelta { .. } => {}
-                });
+                    });
+                }
             }
             GenerationEvent::Done {
                 finish_reason: fr,
@@ -2882,6 +3237,25 @@ async fn handle_chat_completions(
             }
         }
     }
+    stop_filter.finish(|tail| {
+        parser.push_text(tail, |action| match action {
+            ToolStreamAction::Content(piece) => content.push_str(piece),
+            ToolStreamAction::ToolComplete {
+                id,
+                name,
+                arguments_json,
+                ..
+            } => {
+                telemetry.record_tool_call();
+                tool_calls.push(ParsedToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments_json: arguments_json.to_string(),
+                });
+            }
+            ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
+        });
+    });
     parser.finish(|action| match action {
         ToolStreamAction::Content(piece) => content.push_str(piece),
         ToolStreamAction::ToolComplete {
@@ -2902,6 +3276,8 @@ async fn handle_chat_completions(
 
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls".to_string();
+    } else if stop_filter.is_stopped() {
+        finish_reason = "stop".to_string();
     }
 
     let mut message = serde_json::Map::new();
@@ -2983,7 +3359,8 @@ async fn handle_completions(
             .to_string(),
         _ => String::new(),
     };
-    let sampler = SamplerConfig {
+    let stop_strings = parse_stop_strings(req.stop.as_ref());
+    let mut sampler = SamplerConfig {
         temperature: req.temperature.unwrap_or(0.0),
         top_k: req.top_k.unwrap_or(0),
         top_p: req.top_p.unwrap_or(1.0),
@@ -2991,13 +3368,15 @@ async fn handle_completions(
         repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
-        stop_strings: parse_stop_strings(req.stop.as_ref()),
+        stop_strings: stop_strings.clone(),
         seed: req.seed.unwrap_or(0x517c_c1b7_2722_0a95),
         ..SamplerConfig::default()
     };
+    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
     let telemetry = state.backend.telemetry();
-    let rx = state.backend.start_generation(GenerationRequest {
+    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
         prompt,
+        already_has_bos: false,
         max_tokens: req.max_tokens.unwrap_or(256),
         sampler,
         stream: req.stream,
@@ -3006,12 +3385,20 @@ async fn handle_completions(
     let req_id = next_request_id("cmpl-oflo-", created);
 
     if req.stream {
-        let stream = OpenAiCompletionSseStream::new(rx, &req_id, created, &model, telemetry);
+        let stream = OpenAiCompletionSseStream::new(
+            rx,
+            &req_id,
+            created,
+            &model,
+            stop_strings,
+            telemetry,
+        );
         return streaming_response(SSE_CONTENT_TYPE, stream);
     }
 
     let _guard = ActiveRequestGuard::enter(telemetry);
     let mut rx = rx;
+    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
     let mut text = String::new();
     let mut finish_reason = "stop".to_string();
     let mut prompt_tokens = 0usize;
@@ -3021,7 +3408,11 @@ async fn handle_completions(
     let mut predicted_ms = 0.0_f64;
     while let Some(ev) = rx.recv().await {
         match ev {
-            GenerationEvent::Token { text: t, .. } => text.push_str(&t),
+            GenerationEvent::Token { text: t, .. } => {
+                if !stop_filter.is_stopped() {
+                    stop_filter.push_text(&t, |piece| text.push_str(piece));
+                }
+            }
             GenerationEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
@@ -3054,6 +3445,10 @@ async fn handle_completions(
                 );
             }
         }
+    }
+    stop_filter.finish(|tail| text.push_str(tail));
+    if stop_filter.is_stopped() {
+        finish_reason = "stop".to_string();
     }
 
     (
@@ -3122,23 +3517,37 @@ async fn handle_ollama_chat(
     let want_stream = req.stream.unwrap_or(true);
     let enable_tools = should_enable_tool_parsing(req.tools.as_deref(), None);
     let messages = prepare_chat_messages(req.messages, req.tools.as_deref(), enable_tools);
-    let prompt = state.backend.format_chat(&messages);
-    let (sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
+    let formatted = state
+        .backend
+        .format_chat_with_options(&messages, req.think);
+    let (mut sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
+    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
+    let stop_strings = sampler.stop_strings.clone();
     let telemetry = state.backend.telemetry();
-    let rx = state.backend.start_generation(GenerationRequest {
-        prompt,
+    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
+        prompt: formatted.text,
+        already_has_bos: formatted.already_has_bos,
         max_tokens,
         sampler,
         stream: want_stream,
     });
 
     if want_stream {
-        let stream = OllamaNdjsonStream::new(rx, &model, false, enable_tools, t0, telemetry);
+        let stream = OllamaNdjsonStream::new(
+            rx,
+            &model,
+            false,
+            enable_tools,
+            stop_strings,
+            t0,
+            telemetry,
+        );
         return streaming_response(NDJSON_CONTENT_TYPE, stream);
     }
 
     let _guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
     let mut rx = rx;
+    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
     let mut parser = ToolCallStreamParser::new(enable_tools);
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
@@ -3151,24 +3560,28 @@ async fn handle_ollama_chat(
     while let Some(ev) = rx.recv().await {
         match ev {
             GenerationEvent::Token { text, .. } => {
-                parser.push_text(&text, |action| match action {
-                    ToolStreamAction::Content(piece) => content.push_str(piece),
-                    ToolStreamAction::ToolComplete {
-                        id,
-                        name,
-                        arguments_json,
-                        ..
-                    } => {
-                        telemetry.record_tool_call();
-                        tool_calls.push(ParsedToolCall {
-                            id: id.to_string(),
-                            name: name.to_string(),
-                            arguments_json: arguments_json.to_string(),
+                if !stop_filter.is_stopped() {
+                    stop_filter.push_text(&text, |safe_chunk| {
+                        parser.push_text(safe_chunk, |action| match action {
+                            ToolStreamAction::Content(piece) => content.push_str(piece),
+                            ToolStreamAction::ToolComplete {
+                                id,
+                                name,
+                                arguments_json,
+                                ..
+                            } => {
+                                telemetry.record_tool_call();
+                                tool_calls.push(ParsedToolCall {
+                                    id: id.to_string(),
+                                    name: name.to_string(),
+                                    arguments_json: arguments_json.to_string(),
+                                });
+                            }
+                            ToolStreamAction::ToolStart { .. }
+                            | ToolStreamAction::ToolArgsDelta { .. } => {}
                         });
-                    }
-                    ToolStreamAction::ToolStart { .. }
-                    | ToolStreamAction::ToolArgsDelta { .. } => {}
-                });
+                    });
+                }
             }
             GenerationEvent::Done {
                 finish_reason: fr,
@@ -3203,6 +3616,25 @@ async fn handle_ollama_chat(
             }
         }
     }
+    stop_filter.finish(|tail| {
+        parser.push_text(tail, |action| match action {
+            ToolStreamAction::Content(piece) => content.push_str(piece),
+            ToolStreamAction::ToolComplete {
+                id,
+                name,
+                arguments_json,
+                ..
+            } => {
+                telemetry.record_tool_call();
+                tool_calls.push(ParsedToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments_json: arguments_json.to_string(),
+                });
+            }
+            ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
+        });
+    });
     parser.finish(|action| match action {
         ToolStreamAction::Content(piece) => content.push_str(piece),
         ToolStreamAction::ToolComplete {
@@ -3223,6 +3655,8 @@ async fn handle_ollama_chat(
 
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls".to_string();
+    } else if stop_filter.is_stopped() {
+        finish_reason = "stop".to_string();
     }
 
     let created_at_bytes = format_unix_millis_rfc3339(unix_millis());
@@ -3301,22 +3735,27 @@ async fn handle_ollama_generate(
         Some(sys) => format!("{sys}\n\n{}", req.prompt),
         None => req.prompt,
     };
-    let (sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
+    let (mut sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
+    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
+    let stop_strings = sampler.stop_strings.clone();
     let telemetry = state.backend.telemetry();
-    let rx = state.backend.start_generation(GenerationRequest {
+    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
         prompt,
+        already_has_bos: false,
         max_tokens,
         sampler,
         stream: want_stream,
     });
 
     if want_stream {
-        let stream = OllamaNdjsonStream::new(rx, &model, true, false, t0, telemetry);
+        let stream =
+            OllamaNdjsonStream::new(rx, &model, true, false, stop_strings, t0, telemetry);
         return streaming_response(NDJSON_CONTENT_TYPE, stream);
     }
 
     let _guard = ActiveRequestGuard::enter(telemetry);
     let mut rx = rx;
+    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
     let mut response = String::new();
     let mut finish_reason = "stop".to_string();
     let mut prompt_tokens = 0usize;
@@ -3326,7 +3765,11 @@ async fn handle_ollama_generate(
     let mut predicted_ms = 0.0_f64;
     while let Some(ev) = rx.recv().await {
         match ev {
-            GenerationEvent::Token { text, .. } => response.push_str(&text),
+            GenerationEvent::Token { text, .. } => {
+                if !stop_filter.is_stopped() {
+                    stop_filter.push_text(&text, |piece| response.push_str(piece));
+                }
+            }
             GenerationEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
@@ -3359,6 +3802,10 @@ async fn handle_ollama_generate(
                 );
             }
         }
+    }
+    stop_filter.finish(|tail| response.push_str(tail));
+    if stop_filter.is_stopped() {
+        finish_reason = "stop".to_string();
     }
 
     let created_at_bytes = format_unix_millis_rfc3339(unix_millis());
@@ -4368,5 +4815,354 @@ mod tests {
         assert_eq!(j500_tok["error"]["retryable"], false);
 
         server_task.abort();
+    }
+
+    struct CapturingBackend {
+        telemetry: Arc<EngineTelemetry>,
+        eog: Vec<u32>,
+        captured_requests: std::sync::Mutex<Vec<GenerationRequest>>,
+        captured_thinking: std::sync::Mutex<Vec<Option<bool>>>,
+    }
+
+    impl HttpEngineBackend for CapturingBackend {
+        fn model_id(&self) -> String {
+            "DeepSeek-V4.1-Test".to_string()
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn telemetry(&self) -> Arc<EngineTelemetry> {
+            Arc::clone(&self.telemetry)
+        }
+        fn tokenize(&self, text: &str, _add_special: bool) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn detokenize(&self, tokens: &[u32]) -> Result<String, String> {
+            Ok(tokens.iter().map(|&t| (t as u8) as char).collect())
+        }
+        fn format_chat(&self, messages: &[ChatMessage]) -> String {
+            self.format_chat_with_options(messages, None).text
+        }
+        fn format_chat_with_options(
+            &self,
+            messages: &[ChatMessage],
+            enable_thinking: Option<bool>,
+        ) -> oflo_gguf::FormattedPrompt {
+            self.captured_thinking
+                .lock()
+                .unwrap()
+                .push(enable_thinking);
+            let mut text = String::from("<|begin_of_text|>");
+            for m in messages {
+                text.push_str(&format!("<|{}|>{}", m.role, m.text_content()));
+            }
+            if enable_thinking == Some(false) {
+                text.push_str("<think>\n\n</think>\n\n");
+            } else if enable_thinking == Some(true) {
+                text.push_str("<think>\n");
+            }
+            oflo_gguf::FormattedPrompt {
+                text,
+                already_has_bos: true,
+            }
+        }
+        fn eog_tokens(&self) -> Vec<u32> {
+            self.eog.clone()
+        }
+        fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
+            self.captured_requests.lock().unwrap().push(req);
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(GenerationEvent::Token {
+                        token_id: 10,
+                        text: "ok".to_string(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(GenerationEvent::Done {
+                        finish_reason: "stop".to_string(),
+                        prompt_tokens: 4,
+                        cached_prompt_tokens: 0,
+                        completion_tokens: 1,
+                        prompt_ms: 1.0,
+                        predicted_ms: 1.0,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn formatted_prompt_already_has_bos_enable_thinking_and_eog_tokens_wiring() {
+        let backend = Arc::new(CapturingBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            eog: vec![151_643, 151_645],
+            captured_requests: std::sync::Mutex::new(Vec::new()),
+            captured_thinking: std::sync::Mutex::new(Vec::new()),
+        });
+        let (addr, _state, server_task) = spawn_test_server(backend.clone()).await;
+        let client = reqwest::Client::new();
+
+        // 1. /v1/chat/completions with chat_template_kwargs.enable_thinking = false
+        let r1 = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "2+2?"}],
+                "chat_template_kwargs": { "enable_thinking": false },
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("chat kwargs");
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // 2. /v1/chat/completions with top-level enable_thinking = true
+        let r2 = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "prove it"}],
+                "enable_thinking": true,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("chat top-level");
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // 3. Ollama /api/chat with think = false
+        let r3 = client
+            .post(format!("http://{addr}/api/chat"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "think": false,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("ollama chat think");
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        // 4. Raw /v1/completions -> already_has_bos = false, still receives backend eog_tokens
+        let r4 = client
+            .post(format!("http://{addr}/v1/completions"))
+            .json(&json!({
+                "prompt": "fn main() {",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("completions");
+        assert_eq!(r4.status(), StatusCode::OK);
+
+        // 5. Raw /api/generate -> already_has_bos = false, still receives backend eog_tokens
+        let r5 = client
+            .post(format!("http://{addr}/api/generate"))
+            .json(&json!({
+                "prompt": "fn main() {",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("ollama generate");
+        assert_eq!(r5.status(), StatusCode::OK);
+
+        let thinking = backend.captured_thinking.lock().unwrap().clone();
+        assert_eq!(thinking, vec![Some(false), Some(true), Some(false)]);
+
+        let reqs = backend.captured_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[0].already_has_bos);
+        assert!(reqs[0].prompt.contains("<think>\n\n</think>\n\n"));
+        assert_eq!(reqs[0].sampler.eog_tokens, vec![151_643, 151_645]);
+
+        assert!(reqs[1].already_has_bos);
+        assert!(reqs[1].prompt.ends_with("<think>\n"));
+        assert_eq!(reqs[1].sampler.eog_tokens, vec![151_643, 151_645]);
+
+        assert!(reqs[2].already_has_bos);
+        assert!(reqs[2].prompt.contains("<think>\n\n</think>\n\n"));
+        assert_eq!(reqs[2].sampler.eog_tokens, vec![151_643, 151_645]);
+
+        assert!(!reqs[3].already_has_bos);
+        assert_eq!(reqs[3].sampler.eog_tokens, vec![151_643, 151_645]);
+
+        assert!(!reqs[4].already_has_bos);
+        assert_eq!(reqs[4].sampler.eog_tokens, vec![151_643, 151_645]);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_and_non_streaming_cross_chunk_stop_strings_and_utf8_tail_flush() {
+        // 1. Cross-chunk ASCII stop string (`\nUser:`) across token boundaries must not leak `\n` or `User`.
+        let backend_stop = Arc::new(ScriptedBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            tokens: vec![
+                "Hello ".to_string(),
+                "world".to_string(),
+                "\n".to_string(),
+                "User".to_string(),
+                ": trailing ignored".to_string(),
+            ],
+            gate_after_first: None,
+        });
+        let (addr, _state, server_task) = spawn_test_server(backend_stop).await;
+        let client = reqwest::Client::new();
+
+        // Streaming OpenAI chat SSE
+        let sse = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["\nUser:"],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("stop sse")
+            .text()
+            .await
+            .expect("sse text");
+        let mut sse_content = String::new();
+        let mut finish_reason = String::new();
+        for line in sse.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(payload).expect("valid sse json");
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                sse_content.push_str(c);
+            }
+            if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                finish_reason = fr.to_string();
+            }
+        }
+        assert_eq!(sse_content, "Hello world");
+        assert_eq!(finish_reason, "stop");
+
+        // Non-streaming OpenAI chat JSON
+        let non_stream: Value = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["\nUser:"],
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("stop json")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(non_stream["choices"][0]["message"]["content"], "Hello world");
+        assert_eq!(non_stream["choices"][0]["finish_reason"], "stop");
+
+        // Streaming Ollama /api/chat NDJSON
+        let ndjson = client
+            .post(format!("http://{addr}/api/chat"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "options": { "stop": ["\nUser:"] },
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("ollama stop ndjson")
+            .text()
+            .await
+            .expect("ndjson");
+        let mut ollama_content = String::new();
+        for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).expect("valid ndjson");
+            if let Some(c) = v["message"]["content"].as_str() {
+                ollama_content.push_str(c);
+            }
+        }
+        assert_eq!(ollama_content, "Hello world");
+        server_task.abort();
+
+        // 2. Multi-byte UTF-8 stop strings (`—END—`, `停止`) + empty detokenizer-buffer chunks on /v1/completions SSE
+        let backend_utf8 = Arc::new(ScriptedBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            tokens: vec![
+                "".to_string(),
+                "回答：".to_string(),
+                "42 🚀".to_string(),
+                "—".to_string(),
+                "EN".to_string(),
+                "D—extra".to_string(),
+            ],
+            gate_after_first: None,
+        });
+        let (addr2, _state2, server_task2) = spawn_test_server(backend_utf8).await;
+        let cmpl_sse = client
+            .post(format!("http://{addr2}/v1/completions"))
+            .json(&json!({
+                "prompt": "calc",
+                "stop": ["—END—", "停止"],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("utf8 stop sse")
+            .text()
+            .await
+            .expect("text");
+        let mut cmpl_text = String::new();
+        for line in cmpl_sse.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(payload).expect("valid utf8 sse json");
+            if let Some(t) = v["choices"][0]["text"].as_str() {
+                cmpl_text.push_str(t);
+            }
+        }
+        assert_eq!(cmpl_text, "回答：42 🚀");
+        server_task2.abort();
+
+        // 3. Buffered non-matching partial stop prefix MUST flush cleanly on Done!
+        let backend_tail = Arc::new(ScriptedBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            tokens: vec!["hi ".to_string(), "🚀".to_string(), "<|im_".to_string()],
+            gate_after_first: None,
+        });
+        let (addr3, _state3, server_task3) = spawn_test_server(backend_tail).await;
+        let tail_sse = client
+            .post(format!("http://{addr3}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["<|im_end|>"],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("tail sse")
+            .text()
+            .await
+            .expect("text");
+        let mut tail_content = String::new();
+        for line in tail_sse.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(payload).expect("valid tail sse json");
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                tail_content.push_str(c);
+            }
+        }
+        assert_eq!(tail_content, "hi 🚀<|im_");
+        server_task3.abort();
     }
 }

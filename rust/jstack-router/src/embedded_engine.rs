@@ -40,7 +40,10 @@ use oflo_engine::{
     HardwareBudgetSpec, InProcessSpecVerifyRequest, InProcessVerifyAdapter, OfloEngine,
     SamplerConfig as EngineSamplerConfig,
 };
-use oflo_gguf::{format_chat_prompt, ChatMessage as GgufChatMessage, StreamingUtf8Detokenizer};
+use oflo_gguf::{
+    format_chat_prompt_with_options, ChatMessage as GgufChatMessage, FormattedPrompt,
+    StreamingUtf8Detokenizer,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1362,7 +1365,43 @@ impl EmbeddedOfloEngine {
         }
     }
 
-    fn format_prompt_from_body(&self, body: &Value, is_chat: bool) -> String {
+    fn extract_enable_thinking(body: &Value) -> Option<bool> {
+        body.get("enable_thinking")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                body.get("chat_template_kwargs")
+                    .and_then(|v| v.get("enable_thinking"))
+                    .and_then(Value::as_bool)
+            })
+            .or_else(|| body.get("think").and_then(Value::as_bool))
+    }
+
+    fn merge_engine_eog_tokens(&self, sampler: &mut EngineSamplerConfig) {
+        for &tok in self.engine.eog_tokens() {
+            if !sampler.eog_tokens.contains(&tok) {
+                sampler.eog_tokens.push(tok);
+            }
+        }
+        if let Some(ref tok) = self.engine.gguf_tokenizer {
+            for eog in tok.eog_token_ids_u32() {
+                if !sampler.eog_tokens.contains(&eog) {
+                    sampler.eog_tokens.push(eog);
+                }
+            }
+        }
+        if !sampler.eog_tokens.contains(&self.engine.eos_token_id) {
+            sampler.eog_tokens.push(self.engine.eos_token_id);
+        }
+    }
+
+    fn extract_sampler_for_engine(&self, body: &Value) -> EngineSamplerConfig {
+        let mut sampler = Self::extract_sampler(body);
+        self.merge_engine_eog_tokens(&mut sampler);
+        sampler
+    }
+
+    fn format_prompt_from_body(&self, body: &Value, is_chat: bool) -> FormattedPrompt {
+        let enable_thinking = Self::extract_enable_thinking(body);
         if is_chat {
             if let Some(arr) = body.get("messages").and_then(Value::as_array) {
                 let mut msgs = Vec::with_capacity(arr.len());
@@ -1376,7 +1415,12 @@ impl EmbeddedOfloEngine {
                     extract_message_content(m.get("content"), &mut content);
                     msgs.push(GgufChatMessage { role, content });
                 }
-                return format_chat_prompt(self.engine.chat_template, &msgs, true);
+                return format_chat_prompt_with_options(
+                    self.engine.chat_template,
+                    &msgs,
+                    true,
+                    enable_thinking,
+                );
             }
             // Direct Ollama /api/generate call with optional `system` + `prompt`
             if let Some(sys) = body
@@ -1395,10 +1439,18 @@ impl EmbeddedOfloEngine {
                         content: prompt.to_string(),
                     },
                 ];
-                return format_chat_prompt(self.engine.chat_template, &msgs, true);
+                return format_chat_prompt_with_options(
+                    self.engine.chat_template,
+                    &msgs,
+                    true,
+                    enable_thinking,
+                );
             }
         }
-        extract_prompt_field(body).to_string()
+        FormattedPrompt {
+            text: extract_prompt_field(body).to_string(),
+            already_has_bos: false,
+        }
     }
 
     fn resolve_stop_sequences(
@@ -1459,8 +1511,8 @@ impl EmbeddedOfloEngine {
         }
 
         let t_parse0 = Instant::now();
-        let prompt = self.format_prompt_from_body(body, use_chat_template);
-        let mut sampler = Self::extract_sampler(body);
+        let formatted_prompt = self.format_prompt_from_body(body, use_chat_template);
+        let mut sampler = self.extract_sampler_for_engine(body);
         let max_ctx_cap = self.engine.plan.hyper.context_length.max(4096);
         let cap = if max_tokens == 0 {
             body.get("max_completion_tokens")
@@ -1503,7 +1555,10 @@ impl EmbeddedOfloEngine {
                     &sampler.stop_strings,
                     &mut sampler.stop_sequences,
                 );
-                let mut prompt_tokens = eng.tokenize_text(&prompt, true);
+                let mut prompt_tokens = eng.tokenize_text(
+                    &formatted_prompt.text,
+                    !formatted_prompt.already_has_bos,
+                );
                 if prompt_tokens.is_empty() {
                     prompt_tokens.push(eng.bos_token_id);
                 }
@@ -1592,7 +1647,10 @@ impl EmbeddedOfloEngine {
             );
             let mut overhead_ns = parse_ns.saturating_add(t_setup0.elapsed().as_nanos() as u64);
 
-            let mut prompt_tokens = eng.tokenize_text(&prompt, true);
+            let mut prompt_tokens = eng.tokenize_text(
+                &formatted_prompt.text,
+                !formatted_prompt.already_has_bos,
+            );
             if prompt_tokens.is_empty() {
                 prompt_tokens.push(eng.bos_token_id);
             }
@@ -2442,5 +2500,89 @@ mod tests {
         let prom = embedded.render_prometheus_metrics();
         assert!(prom.contains("oflo:spec_decode_num_draft_tokens_total 6"));
         assert!(prom.contains("llamacpp:spec_decode_num_draft_tokens_total 6"));
+    }
+
+    #[test]
+    fn embedded_engine_enable_thinking_bos_and_eog_tokens_wiring() {
+        let embedded = synthetic_embedded_engine();
+
+        // 1. enable_thinking extraction across OpenAI chat_template_kwargs, top-level, and Ollama think
+        assert_eq!(
+            EmbeddedOfloEngine::extract_enable_thinking(&json!({
+                "chat_template_kwargs": { "enable_thinking": false }
+            })),
+            Some(false)
+        );
+        assert_eq!(
+            EmbeddedOfloEngine::extract_enable_thinking(&json!({ "enable_thinking": true })),
+            Some(true)
+        );
+        assert_eq!(
+            EmbeddedOfloEngine::extract_enable_thinking(&json!({ "think": false })),
+            Some(false)
+        );
+        assert_eq!(
+            EmbeddedOfloEngine::extract_enable_thinking(&json!({ "messages": [] })),
+            None
+        );
+
+        // 2. ChatML formatting forwards enable_thinking=false and reports already_has_bos=false
+        let formatted_chatml = embedded.format_prompt_from_body(
+            &json!({
+                "messages": [{ "role": "user", "content": "What is 2+2?" }],
+                "chat_template_kwargs": { "enable_thinking": false }
+            }),
+            true,
+        );
+        assert!(!formatted_chatml.already_has_bos);
+        assert!(formatted_chatml.text.contains("<think>\n\n</think>\n\n"));
+
+        // 3. DeepSeekV4Think sets already_has_bos=true and honors Ollama `think: false` (ZERO Double-BOS)
+        {
+            let hyper = embedded.engine.plan.hyper.clone();
+            let budget = HardwareBudgetSpec::default();
+            let plan = compile_execution_plan(hyper, &budget, &[]);
+            let backend = Arc::new(ReferenceCpuBackend::from_plan(&plan));
+            let vocab = embedded.engine.vocab_tokens.clone();
+            let startup = Arc::new(StartupProgress::new());
+            startup.set(LoadPhase::Ready);
+            let mut eng = OfloEngine::with_backend(plan, backend, vocab, 0, 1, startup);
+            eng.chat_template = oflo_gguf::ChatTemplateKind::DeepSeekV4Think;
+            let ds_embedded =
+                EmbeddedOfloEngine::from_engine(Arc::new(eng), "deepseek-v41-test".to_string());
+            let ds_formatted = ds_embedded.format_prompt_from_body(
+                &json!({
+                    "messages": [{ "role": "user", "content": "37 * 43?" }],
+                    "think": false
+                }),
+                true,
+            );
+            assert!(
+                ds_formatted.already_has_bos,
+                "DeepSeekV4Think must report already_has_bos=true so tokenize_text receives add_bos=false"
+            );
+            assert!(ds_formatted.text.starts_with("<｜begin▁of▁sentence｜>"));
+            assert!(ds_formatted.text.ends_with("<｜Assistant｜></think>"));
+        }
+
+        // 4. Raw prompt reports already_has_bos=false
+        let formatted_raw = embedded.format_prompt_from_body(&json!({ "prompt": "hello" }), false);
+        assert!(!formatted_raw.already_has_bos);
+        assert_eq!(formatted_raw.text, "hello");
+
+        // 5. SamplerConfig::eog_tokens merges engine EOG tokens without duplicates
+        let sampler = embedded.extract_sampler_for_engine(&json!({
+            "eog_tokens": [1, 42]
+        }));
+        assert!(sampler.eog_tokens.contains(&1));
+        assert!(sampler.eog_tokens.contains(&42));
+        for &eog in embedded.engine.eog_tokens() {
+            assert!(sampler.eog_tokens.contains(&eog));
+        }
+        assert_eq!(
+            sampler.eog_tokens.iter().filter(|&&t| t == 1).count(),
+            1,
+            "engine EOG token merge must deduplicate"
+        );
     }
 }

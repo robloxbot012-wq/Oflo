@@ -65,12 +65,18 @@ pub mod flags {
     /// Signals per-row FP32 absmax scales prefixed to `WireDtype::Fp8E4M3` payloads
     /// (`[batch_tokens * 4 B scales | batch_tokens * hidden_dim B E4M3]`) inside the existing 36-byte header.
     pub const SCALED_FP8: u8 = 1 << 3;
+    /// Signals `batch_tokens * 4 B` little-endian `u32` token IDs prefixed before standard
+    /// wire activation bytes (`[batch_tokens * 4 B LE u32 token_ids | standard activation bytes]`).
+    pub const WITH_TOKEN_IDS: u8 = 1 << 4;
     /// Marks a frame as a response from server to coordinator.
     pub const IS_RESPONSE: u8 = 1 << 7;
 }
 
 /// Top-level alias for `flags::SCALED_FP8` (`1 << 3`).
 pub const OFRP_FLAG_SCALED_FP8: u8 = flags::SCALED_FP8;
+
+/// Top-level alias for `flags::WITH_TOKEN_IDS` (`1 << 4`).
+pub const OFRP_FLAG_WITH_TOKEN_IDS: u8 = flags::WITH_TOKEN_IDS;
 
 /// RPC operation discriminant encoded as little-endian `u16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -300,13 +306,21 @@ impl RpcStageFrameHeader {
             && (self.flags & OFRP_FLAG_SCALED_FP8) != 0
     }
 
+    /// Returns `true` when this `ForwardStage` frame prefixes `batch_tokens * 4 B` little-endian
+    /// `u32` token IDs ahead of the standard wire activation bytes.
+    #[inline]
+    pub const fn has_token_ids(&self) -> bool {
+        (self.flags & flags::WITH_TOKEN_IDS) != 0
+    }
+
     /// Returns the effective [`OfrpWireCodec`] encoded by `(wire_dtype, flags)`.
     #[inline]
     pub const fn wire_codec(&self) -> OfrpWireCodec {
         OfrpWireCodec::from_header(self)
     }
 
-    /// Checked expected activation tensor byte size for a `ForwardStage` frame.
+    /// Checked expected activation tensor byte size for a `ForwardStage` frame (excluding any
+    /// optional `flags::WITH_TOKEN_IDS` prefix).
     #[inline]
     pub fn checked_expected_activation_bytes(&self) -> Option<usize> {
         if self.is_scaled_fp8() {
@@ -319,19 +333,46 @@ impl RpcStageFrameHeader {
         }
     }
 
-    /// Expected activation tensor byte size for a `ForwardStage` frame.
+    /// Expected activation tensor byte size for a `ForwardStage` frame (excluding any optional
+    /// `flags::WITH_TOKEN_IDS` prefix).
     #[inline]
     pub fn expected_activation_bytes(&self) -> usize {
         self.checked_expected_activation_bytes()
             .unwrap_or(usize::MAX)
     }
 
-    /// Validates that `payload_bytes` matches `batch_tokens * hidden_dim * wire_dtype.elem_bytes()`.
+    /// Checked total expected payload byte size for a `ForwardStage` frame, including the
+    /// `batch_tokens * 4 B` little-endian `u32` token-ID prefix when `flags::WITH_TOKEN_IDS` is set.
+    #[inline]
+    pub fn checked_expected_forward_stage_payload_bytes(&self) -> Option<usize> {
+        let act_bytes = self.checked_expected_activation_bytes()?;
+        if self.has_token_ids() {
+            let tok_bytes = (self.batch_tokens as usize).checked_mul(4)?;
+            tok_bytes.checked_add(act_bytes)
+        } else {
+            Some(act_bytes)
+        }
+    }
+
+    /// Total expected payload byte size for a `ForwardStage` frame, including any
+    /// `flags::WITH_TOKEN_IDS` token-ID prefix.
+    #[inline]
+    pub fn expected_forward_stage_payload_bytes(&self) -> usize {
+        self.checked_expected_forward_stage_payload_bytes()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Validates that `payload_bytes` matches the expected `ForwardStage` payload size
+    /// (including any `flags::WITH_TOKEN_IDS` prefix).
     #[inline]
     pub fn validate_forward_payload_len(&self) -> Result<usize, ProtocolError> {
-        let expected = self.checked_expected_activation_bytes().ok_or_else(|| {
-            ProtocolError::InvalidPayload("ForwardStage tensor dimensions overflow usize".into())
-        })?;
+        let expected = self
+            .checked_expected_forward_stage_payload_bytes()
+            .ok_or_else(|| {
+                ProtocolError::InvalidPayload(
+                    "ForwardStage tensor dimensions overflow usize".into(),
+                )
+            })?;
         if expected > OFRP_MAX_PAYLOAD_BYTES as usize {
             return Err(ProtocolError::PayloadTooLarge {
                 bytes: expected.min(u32::MAX as usize) as u32,
@@ -340,8 +381,13 @@ impl RpcStageFrameHeader {
         }
         if self.payload_bytes as usize != expected {
             return Err(ProtocolError::InvalidPayload(format!(
-                "ForwardStage payload_bytes {} != expected {} ({}x{} {:?})",
-                self.payload_bytes, expected, self.batch_tokens, self.hidden_dim, self.wire_dtype
+                "ForwardStage payload_bytes {} != expected {} ({}x{} {:?}, with_token_ids={})",
+                self.payload_bytes,
+                expected,
+                self.batch_tokens,
+                self.hidden_dim,
+                self.wire_dtype,
+                self.has_token_ids()
             )));
         }
         Ok(expected)
@@ -775,6 +821,70 @@ impl AlignedFrameBuffer {
         }
         Ok(self.as_slice())
     }
+
+    /// Zero-copy contiguous `ForwardStage` framing with `flags::WITH_TOKEN_IDS`: encodes the
+    /// 36-byte header at `[0..36]`, `batch_tokens * 4 B` LE `u32` token IDs immediately after,
+    /// and standard wire activation bytes immediately following.
+    #[inline]
+    pub fn encode_forward_stage_with_token_ids(
+        &mut self,
+        header: &RpcStageFrameHeader,
+        token_ids: &[u32],
+        input_f32: &[f32],
+    ) -> Result<&[u8], ProtocolError> {
+        let batch_tokens = header.batch_tokens as usize;
+        if token_ids.len() != batch_tokens {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "token_ids len {} != batch_tokens ({batch_tokens})",
+                token_ids.len()
+            )));
+        }
+        let expected_elems = batch_tokens
+            .checked_mul(header.hidden_dim as usize)
+            .ok_or_else(|| {
+                ProtocolError::InvalidPayload("batch_tokens * hidden_dim overflow".into())
+            })?;
+        if input_f32.len() != expected_elems {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "input_f32 len {} != batch_tokens ({}) * hidden_dim ({})",
+                input_f32.len(),
+                header.batch_tokens,
+                header.hidden_dim
+            )));
+        }
+        let mut hdr = *header;
+        hdr.flags |= flags::WITH_TOKEN_IDS;
+        let payload_bytes = hdr
+            .checked_expected_forward_stage_payload_bytes()
+            .ok_or_else(|| ProtocolError::InvalidPayload("payload byte size overflow".into()))?;
+        if payload_bytes > OFRP_MAX_PAYLOAD_BYTES as usize {
+            return Err(ProtocolError::PayloadTooLarge {
+                bytes: payload_bytes.min(u32::MAX as usize) as u32,
+                max: OFRP_MAX_PAYLOAD_BYTES,
+            });
+        }
+        hdr.payload_bytes = payload_bytes as u32;
+        let tok_bytes = batch_tokens * 4;
+        let total = OFRP_HEADER_BYTES + payload_bytes;
+        let buf = self.resize_reuse(total);
+        hdr.encode_into_slice(&mut buf[..OFRP_HEADER_BYTES])?;
+        let payload_dst = &mut buf[OFRP_HEADER_BYTES..];
+        for (i, &tid) in token_ids.iter().enumerate() {
+            payload_dst[i * 4..(i + 1) * 4].copy_from_slice(&tid.to_le_bytes());
+        }
+        let act_dst = &mut payload_dst[tok_bytes..];
+        if hdr.is_scaled_fp8() {
+            encode_scaled_fp8_e4m3_into(
+                input_f32,
+                batch_tokens,
+                hdr.hidden_dim as usize,
+                act_dst,
+            )?;
+        } else {
+            encode_activations_into(input_f32, hdr.wire_dtype, act_dst)?;
+        }
+        Ok(self.as_slice())
+    }
 }
 
 /// Thread-safe LIFO pool of reusable [`AlignedFrameBuffer`] slabs for zero-allocation pipeline stages.
@@ -843,6 +953,10 @@ pub struct LoadPlanRequest {
     pub wire_dtype: WireDtype,
     pub device_hint: String,
     pub vram_budget_mb: u64,
+    /// Optional SHA-256 `ValidatedModelContract` digest enforced across Coordinator and Worker
+    /// (all-zero disables strict digest verification for backward compatibility).
+    #[serde(default)]
+    pub contract_digest: [u8; 32],
 }
 
 /// Response payload for `OpKind::LoadPlan`.
@@ -856,6 +970,9 @@ pub struct LoadPlanResponse {
     pub arch_name: String,
     pub device_name: String,
     pub ready: bool,
+    /// SHA-256 `ValidatedModelContract` digest of the loaded worker model stage.
+    #[serde(default)]
+    pub contract_digest: [u8; 32],
 }
 
 /// Binary payload for `OpKind::KvRollback` (8 bytes LE).
@@ -1238,6 +1355,115 @@ pub fn decode_activations_for_header_into(
     }
 }
 
+/// Splits an optional `flags::WITH_TOKEN_IDS` prefix (`batch_tokens * 4 B` little-endian `u32`
+/// token IDs) from a `ForwardStage` wire payload, returning `(token_ids, activation_bytes)`.
+pub fn split_token_ids_prefix<'a>(
+    header: &RpcStageFrameHeader,
+    payload: &'a [u8],
+) -> Result<(Vec<u32>, &'a [u8]), ProtocolError> {
+    if !header.has_token_ids() {
+        return Ok((Vec::new(), payload));
+    }
+    let batch_tokens = header.batch_tokens as usize;
+    let tok_bytes = batch_tokens
+        .checked_mul(4)
+        .ok_or_else(|| ProtocolError::InvalidPayload("token_ids byte length overflow".into()))?;
+    if payload.len() < tok_bytes {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "WITH_TOKEN_IDS payload len {} < required token prefix {} ({batch_tokens} tokens)",
+            payload.len(),
+            tok_bytes
+        )));
+    }
+    let (tok_slice, act_slice) = payload.split_at(tok_bytes);
+    let mut token_ids = Vec::with_capacity(batch_tokens);
+    for &chunk in tok_slice.as_chunks::<4>().0 {
+        token_ids.push(u32::from_le_bytes(chunk));
+    }
+    Ok((token_ids, act_slice))
+}
+
+/// Encodes `[batch_tokens * 4 B LE u32 token_ids | standard activation bytes]` into `dst`
+/// for `ForwardStage` frames carrying `flags::WITH_TOKEN_IDS`.
+pub fn encode_with_token_ids(
+    header: &RpcStageFrameHeader,
+    token_ids: &[u32],
+    activations_f32: &[f32],
+    dst: &mut Vec<u8>,
+) -> Result<(), ProtocolError> {
+    let batch_tokens = header.batch_tokens as usize;
+    let hidden_dim = header.hidden_dim as usize;
+    if token_ids.len() != batch_tokens {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "encode_with_token_ids token_ids len {} != batch_tokens ({batch_tokens})",
+            token_ids.len()
+        )));
+    }
+    let expected_elems = batch_tokens
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| ProtocolError::InvalidPayload("activation shape overflow".into()))?;
+    if activations_f32.len() != expected_elems {
+        return Err(ProtocolError::InvalidPayload(format!(
+            "encode_with_token_ids activations len {} != {}x{}",
+            activations_f32.len(),
+            batch_tokens,
+            hidden_dim
+        )));
+    }
+    let tok_bytes = batch_tokens
+        .checked_mul(4)
+        .ok_or_else(|| ProtocolError::InvalidPayload("token_ids byte length overflow".into()))?;
+    let act_bytes = header
+        .checked_expected_activation_bytes()
+        .ok_or_else(|| ProtocolError::InvalidPayload("activation byte length overflow".into()))?;
+    let total = tok_bytes
+        .checked_add(act_bytes)
+        .ok_or_else(|| ProtocolError::InvalidPayload("payload byte length overflow".into()))?;
+    dst.resize(total, 0);
+    for (i, &tid) in token_ids.iter().enumerate() {
+        dst[i * 4..(i + 1) * 4].copy_from_slice(&tid.to_le_bytes());
+    }
+    if header.is_scaled_fp8() {
+        encode_scaled_fp8_e4m3_into(activations_f32, batch_tokens, hidden_dim, &mut dst[tok_bytes..])?;
+    } else {
+        encode_activations_into(activations_f32, header.wire_dtype, &mut dst[tok_bytes..])?;
+    }
+    Ok(())
+}
+
+/// Decodes a `ForwardStage` payload into `(out_token_ids, out_activations_f32)`, stripping
+/// the `batch_tokens * 4 B` LE `u32` prefix when `(header.flags & flags::WITH_TOKEN_IDS) != 0`.
+pub fn decode_with_token_ids(
+    header: &RpcStageFrameHeader,
+    payload: &[u8],
+    out_token_ids: &mut Vec<u32>,
+    out_activations_f32: &mut Vec<f32>,
+) -> Result<(), ProtocolError> {
+    out_token_ids.clear();
+    let act_payload = if header.has_token_ids() {
+        let batch_tokens = header.batch_tokens as usize;
+        let tok_bytes = batch_tokens
+            .checked_mul(4)
+            .ok_or_else(|| ProtocolError::InvalidPayload("token_ids byte length overflow".into()))?;
+        if payload.len() < tok_bytes {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "WITH_TOKEN_IDS payload len {} < required token prefix {} ({batch_tokens} tokens)",
+                payload.len(),
+                tok_bytes
+            )));
+        }
+        let (tok_slice, act_slice) = payload.split_at(tok_bytes);
+        out_token_ids.reserve(batch_tokens);
+        for &chunk in tok_slice.as_chunks::<4>().0 {
+            out_token_ids.push(u32::from_le_bytes(chunk));
+        }
+        act_slice
+    } else {
+        payload
+    };
+    decode_activations_for_header(header, act_payload, out_activations_f32)
+}
+
 /// JSON request payload for `OpKind::NegotiateCaps` (OFRP v2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1283,9 +1509,25 @@ pub enum RpcErrorCode {
     ShapeMismatch = 4,
     ExecutionFailed = 5,
     RollbackFailed = 6,
+    ContractMismatch = 8,
 }
 
 impl RpcErrorCode {
+    /// Converts a raw little-endian `u16` wire code into an [`RpcErrorCode`].
+    #[inline]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::InvalidRequest),
+            2 => Some(Self::StaleClusterEpoch),
+            3 => Some(Self::StageNotLoaded),
+            4 => Some(Self::ShapeMismatch),
+            5 => Some(Self::ExecutionFailed),
+            6 => Some(Self::RollbackFailed),
+            8 => Some(Self::ContractMismatch),
+            _ => None,
+        }
+    }
+
     /// Returns the structured `OFLO_ERR_*` diagnostic code for this RPC error.
     #[inline]
     pub const fn diagnostic_code(self) -> &'static str {
@@ -1294,6 +1536,7 @@ impl RpcErrorCode {
             Self::StaleClusterEpoch => "OFLO_ERR_RPC_STALE_EPOCH",
             Self::StageNotLoaded => "OFLO_ERR_ENGINE_UNAVAILABLE",
             Self::ExecutionFailed | Self::RollbackFailed => "OFLO_ERR_INTERNAL",
+            Self::ContractMismatch => "OFLO_ERR_CONTRACT_MISMATCH",
         }
     }
 
@@ -1317,7 +1560,25 @@ impl RpcErrorCode {
             Self::RollbackFailed => {
                 "Reset the sequence KV/SSM state or start a fresh sequence ID on the worker."
             }
+            Self::ContractMismatch => {
+                "Ensure Coordinator and Worker load the exact same GGUF model and ValidatedModelContract digest."
+            }
         }
+    }
+}
+
+impl fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::InvalidRequest => "InvalidRequest",
+            Self::StaleClusterEpoch => "StaleClusterEpoch",
+            Self::StageNotLoaded => "StageNotLoaded",
+            Self::ShapeMismatch => "ShapeMismatch",
+            Self::ExecutionFailed => "ExecutionFailed",
+            Self::RollbackFailed => "RollbackFailed",
+            Self::ContractMismatch => "ContractMismatch",
+        };
+        write!(f, "{name}({})", *self as u16)
     }
 }
 
@@ -2702,5 +2963,97 @@ mod tests {
         // Row 0 peak = -1200.0, Row 1 peak = 1500.0 (unscaled FP8 clips at 448.0!)
         assert!((out_fp8[0] - (-1200.0)).abs() < 40.0);
         assert!((out_fp8[7] - 1500.0).abs() < 60.0);
+    }
+
+    #[test]
+    fn with_token_ids_flag_contract_mismatch_and_load_plan_digest_roundtrip() {
+        assert_eq!(flags::WITH_TOKEN_IDS, 1 << 4);
+        assert_eq!(RpcErrorCode::ContractMismatch as u16, 8);
+        assert_eq!(RpcErrorCode::from_u16(8), Some(RpcErrorCode::ContractMismatch));
+        assert_eq!(RpcErrorCode::from_u16(7), None);
+        assert_eq!(RpcErrorCode::ContractMismatch.to_string(), "ContractMismatch(8)");
+        assert_eq!(
+            RpcErrorCode::ContractMismatch.diagnostic_code(),
+            "OFLO_ERR_CONTRACT_MISMATCH"
+        );
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, 12);
+        hdr.batch_tokens = 3;
+        hdr.hidden_dim = 4;
+        hdr.wire_dtype = WireDtype::F32;
+        assert_eq!(hdr.expected_activation_bytes(), 48);
+        assert_eq!(hdr.expected_forward_stage_payload_bytes(), 48);
+
+        hdr.flags = flags::WITH_TOKEN_IDS;
+        assert!(hdr.has_token_ids());
+        assert_eq!(hdr.expected_activation_bytes(), 48);
+        assert_eq!(hdr.expected_forward_stage_payload_bytes(), 12 + 48);
+
+        let token_ids = [101u32, 202, 303];
+        let acts: Vec<f32> = (0..12).map(|i| (i as f32 - 5.5) * 0.25).collect();
+        let mut wire = Vec::new();
+        encode_with_token_ids(&hdr, &token_ids, &acts, &mut wire).expect("encode_with_token_ids");
+        assert_eq!(wire.len(), 60);
+        hdr.payload_bytes = wire.len() as u32;
+        assert_eq!(hdr.validate_forward_payload_len().unwrap(), 60);
+
+        let mut dec_tokens = Vec::new();
+        let mut dec_acts = Vec::new();
+        decode_with_token_ids(&hdr, &wire, &mut dec_tokens, &mut dec_acts)
+            .expect("decode_with_token_ids");
+        assert_eq!(dec_tokens, token_ids);
+        assert_eq!(dec_acts, acts);
+
+        // Zero-copy AlignedFrameBuffer roundtrip with WITH_TOKEN_IDS + SCALED_FP8
+        let mut scaled_hdr = RpcStageFrameHeader::new(OpKind::ForwardStage, 13);
+        scaled_hdr.batch_tokens = 2;
+        scaled_hdr.hidden_dim = 4;
+        scaled_hdr.wire_dtype = WireDtype::Fp8E4M3;
+        scaled_hdr.flags = flags::SCALED_FP8 | flags::WITH_TOKEN_IDS;
+        let mut buf = AlignedFrameBuffer::with_capacity(4096);
+        let scaled_acts = vec![-100.0_f32, 0.0, 50.0, 200.0, -500.0, 25.0, 10.0, 1000.0];
+        let frame = buf
+            .encode_forward_stage_with_token_ids(&scaled_hdr, &[7, 9], &scaled_acts)
+            .expect("encode_forward_stage_with_token_ids");
+        let env = FrameEnvelope::parse(frame).expect("parse envelope");
+        assert!(env.header.has_token_ids());
+        assert!(env.header.is_scaled_fp8());
+        assert_eq!(env.header.validate_forward_payload_len().unwrap(), 8 + 8 + 8);
+        decode_with_token_ids(&env.header, env.payload, &mut dec_tokens, &mut dec_acts)
+            .expect("decode scaled with tokens");
+        assert_eq!(dec_tokens, vec![7, 9]);
+        assert_eq!(dec_acts.len(), 8);
+
+        // LoadPlanRequest / LoadPlanResponse backward-compat serde without contract_digest
+        let legacy_req_json = r#"{
+            "model_path": "m.gguf",
+            "stage_id": 1,
+            "layer_start": 0,
+            "layer_end": 10,
+            "max_context": 4096,
+            "wire_dtype": "Fp16",
+            "device_hint": "CUDA0",
+            "vram_budget_mb": 14000
+        }"#;
+        let parsed_req: LoadPlanRequest =
+            serde_json::from_str(legacy_req_json).expect("legacy LoadPlanRequest");
+        assert_eq!(parsed_req.contract_digest, [0u8; 32]);
+
+        let digest = [0x5Au8; 32];
+        let resp = LoadPlanResponse {
+            stage_id: 1,
+            layer_start: 0,
+            layer_end: 10,
+            hidden_dim: 2048,
+            vocab_size: 32000,
+            arch_name: "llama".into(),
+            device_name: "CUDA0".into(),
+            ready: true,
+            contract_digest: digest,
+        };
+        let encoded_resp = serde_json::to_string(&resp).expect("serialize resp");
+        let decoded_resp: LoadPlanResponse =
+            serde_json::from_str(&encoded_resp).expect("deserialize resp");
+        assert_eq!(decoded_resp.contract_digest, digest);
     }
 }

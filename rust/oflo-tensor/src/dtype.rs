@@ -13,7 +13,13 @@ pub const OFLO_TILE128_K_128: u32 = 128;
 pub enum QuantFormat {
     F32 = 0,
     F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
     Q8_0 = 8,
+    Q2K = 10,
+    Q3K = 11,
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
@@ -38,7 +44,13 @@ impl QuantFormat {
         Self::F16,
         Self::BF16,
         Self::FP8E4M3,
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q5_0,
+        Self::Q5_1,
         Self::Q8_0,
+        Self::Q2K,
+        Self::Q3K,
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
@@ -59,7 +71,13 @@ impl QuantFormat {
         match id {
             0 => Some(Self::F32),
             1 => Some(Self::F16),
+            2 => Some(Self::Q4_0),
+            3 => Some(Self::Q4_1),
+            6 => Some(Self::Q5_0),
+            7 => Some(Self::Q5_1),
             8 => Some(Self::Q8_0),
+            10 => Some(Self::Q2K),
+            11 => Some(Self::Q3K),
             12 => Some(Self::Q4K),
             13 => Some(Self::Q5K),
             14 => Some(Self::Q6K),
@@ -83,7 +101,13 @@ impl QuantFormat {
     pub const fn block_elems(self) -> u32 {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 => 32,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::IQ4NL
+            | Self::MXFP4 => 32,
             Self::NVFP4 => 64,
             _ => 256,
         }
@@ -94,10 +118,16 @@ impl QuantFormat {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::FP8E4M3 => 1,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
+            Self::Q5_0 => 22,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::MXFP4 => 17,
             Self::NVFP4 => 36,
+            Self::Q2K => 84,
+            Self::Q3K => 110,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -124,7 +154,14 @@ impl QuantFormat {
     /// K-tile width in `OfloTile128` 32-row SoA layout (`128` for 32/64-elem quants, `256` for K/IQ quants).
     pub const fn tile128_k(self) -> u32 {
         match self {
-            Self::Q8_0 | Self::IQ4NL | Self::MXFP4 | Self::NVFP4 => OFLO_TILE128_K_128,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::IQ4NL
+            | Self::MXFP4
+            | Self::NVFP4 => OFLO_TILE128_K_128,
             _ => OFLO_TILE128_K_256,
         }
     }
@@ -132,6 +169,8 @@ impl QuantFormat {
     /// Exact byte size of one 32-row x `tile128_k()` `OfloTile128` SoA tile (0.0% bloat vs GGUF).
     pub const fn tile128_bytes(self) -> u32 {
         match self {
+            Self::Q2K => 2688,
+            Self::Q3K => 3520,
             Self::Q4K => 4608,
             Self::Q5K => 5632,
             Self::Q6K => 6720,
@@ -143,6 +182,10 @@ impl QuantFormat {
             Self::IQ2S => 2624,
             Self::IQ1S => 1600,
             Self::IQ1M => 1792,
+            Self::Q4_0 => 2304,
+            Self::Q4_1 => 2560,
+            Self::Q5_0 => 2816,
+            Self::Q5_1 => 3072,
             Self::Q8_0 => 4352,
             Self::IQ4NL => 2304,
             Self::MXFP4 => 2176,
@@ -150,6 +193,59 @@ impl QuantFormat {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 0,
         }
     }
+
+    /// Bit position inside [`QuantCapabilityMask`].
+    #[inline]
+    pub const fn capability_bit(self) -> u64 {
+        1u64 << (self as u16)
+    }
+
+    /// True when this quant format supports `OfloTile128` SoA repacking.
+    #[inline]
+    pub const fn supports_tile128(self) -> bool {
+        !matches!(
+            self,
+            Self::F32
+                | Self::F16
+                | Self::BF16
+                | Self::FP8E4M3
+                | Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q2K
+                | Self::Q3K
+        )
+    }
+}
+
+/// Bitmask advertising which [`QuantFormat`]s a backend can execute without silent fallbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuantCapabilityMask(pub u64);
+
+impl QuantCapabilityMask {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn from_formats(formats: &[QuantFormat]) -> Self {
+        let mut bits = 0u64;
+        let mut i = 0;
+        while i < formats.len() {
+            bits |= formats[i].capability_bit();
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    pub const fn contains(self, fmt: QuantFormat) -> bool {
+        (self.0 & fmt.capability_bit()) != 0
+    }
+
+    pub const fn with(self, fmt: QuantFormat) -> Self {
+        Self(self.0 | fmt.capability_bit())
+    }
+}
+
+impl QuantFormat {
 
     /// Exact raw GGUF byte length for a single row of `cols` elements.
     pub const fn raw_row_bytes(self, cols: u64) -> u64 {
@@ -221,4 +317,28 @@ pub enum RoPeMode {
     Normal = 1,
     MRoPe = 2,
     YaRN = 3,
+}
+
+/// Orthogonal RoPE coordinate pairing convention matching `llama.cpp` `llama_model_rope_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RopePairing {
+    /// No RoPE rotation (NoPE layer).
+    None = 0,
+    /// Interleaved adjacent pairs `(2i, 2i+1)` (`LLAMA_ROPE_TYPE_NORM`: Llama, Llama4, Mistral/Mixtral, DeepSeek2/3/4/41, MuseGlimmer, GLM-4 dense).
+    Normal = 1,
+    /// Half-split pairs `(i, i + rope_dim/2)` (`LLAMA_ROPE_TYPE_NEOX`: Qwen2/3, GLM-4.5 MoE, Gemma, Phi).
+    NeoX = 2,
+    /// Multi-axis M-RoPE / Interleaved M-RoPE (`Qwen3.5`, `Qwen4Exp`).
+    IMRoPe = 3,
+}
+
+/// Orthogonal RoPE frequency scaling convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RopeScalingKind {
+    None = 0,
+    Linear = 1,
+    Llama3SmoothNtk = 2,
+    Yarn = 3,
 }

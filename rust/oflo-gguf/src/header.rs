@@ -352,6 +352,27 @@ pub struct GgufModelMeta {
     pub hyper_connection_count: u32,
     pub kv_lora_rank: u32,
     pub q_lora_rank: u32,
+    pub rope_scaling_type: Option<String>,
+    pub rope_scaling_factor: f32,
+    pub rope_scaling_orig_ctx: u32,
+    pub rope_scaling_yarn_beta_fast: f32,
+    pub rope_scaling_yarn_beta_slow: f32,
+    pub rope_scaling_yarn_ext_factor: f32,
+    pub rope_scaling_yarn_attn_factor: f32,
+    pub rope_scaling_yarn_log_multiplier: f32,
+    pub expert_gating_func: u32,
+    pub expert_weights_scale: f32,
+    pub expert_weights_norm: Option<bool>,
+    pub expert_group_count: u32,
+    pub expert_group_used_count: u32,
+    pub sliding_window: u32,
+    pub attention_scale: f32,
+    pub logit_scale: f32,
+    pub attn_logit_softcap: f32,
+    pub final_logit_softcap: f32,
+    pub eot_token_id: Option<u32>,
+    pub add_bos_token: Option<bool>,
+    pub add_space_prefix: Option<bool>,
     pub split_no: u16,
     pub split_count: u16,
 }
@@ -618,7 +639,7 @@ impl GgufHeader {
             });
 
         GgufModelMeta {
-            architecture: arch,
+            architecture: arch.clone(),
             name: self.get_str("general.name").map(ToString::to_string),
             file_type: self.get_u32("general.file_type"),
             block_count: get_u32("block_count").unwrap_or(0),
@@ -653,6 +674,53 @@ impl GgufHeader {
             hyper_connection_count: get_u32("hyper_connection.count").unwrap_or(0),
             kv_lora_rank,
             q_lora_rank: get_u32("attention.q_lora_rank").unwrap_or(0),
+            rope_scaling_type: self
+                .get_arch_value(&arch, "rope.scaling.type")
+                .and_then(GgufValue::as_str)
+                .map(ToString::to_string),
+            rope_scaling_factor: self
+                .get_arch_f32(&arch, "rope.scaling.factor")
+                .unwrap_or(1.0),
+            rope_scaling_orig_ctx: get_u32("rope.scaling.original_context_length").unwrap_or(0),
+            rope_scaling_yarn_beta_fast: self
+                .get_arch_f32(&arch, "rope.scaling.yarn_beta_fast")
+                .unwrap_or(32.0),
+            rope_scaling_yarn_beta_slow: self
+                .get_arch_f32(&arch, "rope.scaling.yarn_beta_slow")
+                .unwrap_or(1.0),
+            rope_scaling_yarn_ext_factor: self
+                .get_arch_f32(&arch, "rope.scaling.yarn_ext_factor")
+                .unwrap_or(-1.0),
+            rope_scaling_yarn_attn_factor: self
+                .get_arch_f32(&arch, "rope.scaling.yarn_attn_factor")
+                .or_else(|| self.get_arch_f32(&arch, "rope.scaling.attn_factor"))
+                .unwrap_or(1.0),
+            rope_scaling_yarn_log_multiplier: self
+                .get_arch_f32(&arch, "rope.scaling.yarn_log_multiplier")
+                .unwrap_or(0.0),
+            expert_gating_func: get_u32("expert_gating_func").unwrap_or(0),
+            expert_weights_scale: self
+                .get_arch_f32(&arch, "expert_weights_scale")
+                .unwrap_or(0.0),
+            expert_weights_norm: self
+                .get_arch_value(&arch, "expert_weights_norm")
+                .and_then(GgufValue::as_bool),
+            expert_group_count: get_u32("expert_group_count").unwrap_or(0),
+            expert_group_used_count: get_u32("expert_group_used_count").unwrap_or(0),
+            sliding_window: get_u32("attention.sliding_window").unwrap_or(0),
+            attention_scale: self.get_arch_f32(&arch, "attention.scale").unwrap_or(0.0),
+            logit_scale: self.get_arch_f32(&arch, "logit_scale").unwrap_or(0.0),
+            attn_logit_softcap: self
+                .get_arch_f32(&arch, "attn_logit_softcapping")
+                .or_else(|| self.get_arch_f32(&arch, "attention.logit_softcap"))
+                .unwrap_or(0.0),
+            final_logit_softcap: self
+                .get_arch_f32(&arch, "final_logit_softcapping")
+                .or_else(|| self.get_arch_f32(&arch, "final_logit_softcap"))
+                .unwrap_or(0.0),
+            eot_token_id: self.get_u32("tokenizer.ggml.eot_token_id"),
+            add_bos_token: self.get_bool("tokenizer.ggml.add_bos_token"),
+            add_space_prefix: self.get_bool("tokenizer.ggml.add_space_prefix"),
             split_no: self.get_u32("split.no").unwrap_or(0) as u16,
             split_count: self.get_u32("split.count").unwrap_or(1) as u16,
         }

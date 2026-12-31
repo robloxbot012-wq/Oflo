@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.2.1";
+        return "8.2.2-test.1";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -1397,6 +1397,25 @@ public sealed class AutoUpdateService : IDisposable
                     }.FirstOrDefault(File.Exists);
                     if (!string.IsNullOrWhiteSpace(src))
                         AddFile(archive, src, $"rust/bin/{bn}");
+                }
+
+                // 3b. Multi-arch CUDA fatbins (common, sm120, sm100, sm8x) required by ValidateOfloEnginePayload & oflo-engine
+                string? fatbinsSrc = new[]
+                {
+                    Path.Combine(installRoot, "rust", "bin", "fatbins"),
+                    Path.Combine(installRoot, "cuda", "build", "fatbins"),
+                    Path.Combine(installRoot, "cuda", "fatbins"),
+                    Path.Combine(localAideBinDir, "fatbins"),
+                    Path.Combine(exeDir, "fatbins")
+                }.FirstOrDefault(d => Directory.Exists(d)
+                    && Directory.EnumerateFiles(d, "*.fatbin", SearchOption.AllDirectories).Any());
+                if (!string.IsNullOrWhiteSpace(fatbinsSrc))
+                {
+                    foreach (string fb in Directory.EnumerateFiles(fatbinsSrc, "*.fatbin", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(fatbinsSrc, fb);
+                        AddFile(archive, fb, $"rust/bin/fatbins/{rel}");
+                    }
                 }
 
                 // 4. harnesses.json

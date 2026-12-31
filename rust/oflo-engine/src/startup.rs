@@ -9,6 +9,7 @@
 use crate::arch::{
     EngramSpec, GgufArchHints, HyperConnSpec, ModelArchKind, ModelHyperParams, PleSpec,
 };
+use crate::contract::{ContractValidationInput, ContractValidator, ValidatedModelContract};
 use oflo_bw::cache::CacheValidationReport;
 use oflo_bw::{NvmeDirectReader, OfloBwCache, OfloBwCacheConfig, OfloBwFile, TargetSmTrack};
 use oflo_cuda::{
@@ -160,6 +161,9 @@ pub struct DiscoveredGgufModel {
     pub chat_template: ChatTemplateKind,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
+    pub eog_tokens: Vec<u32>,
+    pub raw_kv: FxHashMap<String, GgufValue>,
+    pub validated_contract: Option<ValidatedModelContract>,
     pub total_bytes: u64,
 }
 
@@ -185,12 +189,52 @@ enum GgufVal {
     ArrU32(Vec<u32>),
     ArrU64(Vec<u64>),
     ArrI32(Vec<i32>),
+    ArrI64(Vec<i64>),
+    ArrF32(Vec<f32>),
     ArrBool(Vec<bool>),
     ArrStr(Vec<String>),
     ArrOther,
 }
 
 impl GgufVal {
+    fn to_gguf_value(&self) -> Option<GgufValue> {
+        match self {
+            Self::U8(v) => Some(GgufValue::Uint8(*v)),
+            Self::I8(v) => Some(GgufValue::Int8(*v)),
+            Self::U16(v) => Some(GgufValue::Uint16(*v)),
+            Self::I16(v) => Some(GgufValue::Int16(*v)),
+            Self::U32(v) => Some(GgufValue::Uint32(*v)),
+            Self::I32(v) => Some(GgufValue::Int32(*v)),
+            Self::F32(v) => Some(GgufValue::Float32(*v)),
+            Self::Bool(v) => Some(GgufValue::Bool(*v)),
+            Self::Str(s) => Some(GgufValue::String(s.clone())),
+            Self::U64(v) => Some(GgufValue::Uint64(*v)),
+            Self::I64(v) => Some(GgufValue::Int64(*v)),
+            Self::F64(v) => Some(GgufValue::Float64(*v)),
+            Self::ArrU32(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Uint32).collect(),
+            )),
+            Self::ArrU64(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Uint64).collect(),
+            )),
+            Self::ArrI32(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Int32).collect(),
+            )),
+            Self::ArrI64(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Int64).collect(),
+            )),
+            Self::ArrF32(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Float32).collect(),
+            )),
+            Self::ArrBool(v) => Some(GgufValue::Array(
+                v.iter().copied().map(GgufValue::Bool).collect(),
+            )),
+            Self::ArrStr(v) => Some(GgufValue::Array(
+                v.iter().cloned().map(GgufValue::String).collect(),
+            )),
+            Self::ArrOther => None,
+        }
+    }
     fn as_u64(&self) -> Option<u64> {
         match *self {
             Self::U8(v) => Some(v as u64),
@@ -251,8 +295,16 @@ const fn gguf_fixed_elem_size(vtype: u32) -> Option<u64> {
 fn is_hyper_array_key(key: &str) -> bool {
     key.ends_with(".attention.recurrent_layers")
         || key.ends_with(".attention.compress_ratios")
+        || key.ends_with(".attention.kv_source_layers")
+        || key.ends_with(".attention.indexer.source_layers")
+        || key.ends_with(".attention.indexer_source_layers")
+        || key.ends_with(".attention.sliding_window_pattern")
         || key.ends_with(".attention.head_count_kv")
         || key.ends_with(".feed_forward_length")
+        || key.ends_with(".expert_feed_forward_length")
+        || key.ends_with(".swiglu_clamp_exp")
+        || key.ends_with(".swiglu_clamp_shexp")
+        || key.ends_with(".swiglu_clamp")
         || key.ends_with(".rope.dimension_sections")
         || key.ends_with(".ple.layers")
         || key.ends_with(".ple.layer_multipliers")
@@ -260,6 +312,7 @@ fn is_hyper_array_key(key: &str) -> bool {
         || key.ends_with(".ple.head_vocab_sizes")
         || key.ends_with(".engram.layers")
         || key.ends_with(".engram.vocab_primes")
+        || key.ends_with(".engram.token_map")
 }
 
 #[inline]
@@ -512,6 +565,13 @@ impl<'a> SliceHeaderParser<'a> {
                         }
                         Ok(GgufVal::ArrI32(v))
                     }
+                    6 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(f32::from_bits(self.read_u32()?));
+                        }
+                        Ok(GgufVal::ArrF32(v))
+                    }
                     7 => {
                         let mut v = Vec::with_capacity(count.min(4096));
                         for _ in 0..count {
@@ -525,6 +585,13 @@ impl<'a> SliceHeaderParser<'a> {
                             v.push(self.read_u64()?);
                         }
                         Ok(GgufVal::ArrU64(v))
+                    }
+                    11 => {
+                        let mut v = Vec::with_capacity(count.min(4096));
+                        for _ in 0..count {
+                            v.push(self.read_u64()? as i64);
+                        }
+                        Ok(GgufVal::ArrI64(v))
                     }
                     8 => {
                         let mut v = Vec::with_capacity(count);
@@ -829,6 +896,13 @@ fn read_gguf_value_stream<R: Read + Seek>(
                     }
                     Ok(GgufVal::ArrI32(v))
                 }
+                6 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(f32::from_bits(read_u32_stream(r)?));
+                    }
+                    Ok(GgufVal::ArrF32(v))
+                }
                 7 => {
                     let mut v = Vec::with_capacity(count.min(4096));
                     for _ in 0..count {
@@ -842,6 +916,13 @@ fn read_gguf_value_stream<R: Read + Seek>(
                         v.push(read_u64_stream(r)?);
                     }
                     Ok(GgufVal::ArrU64(v))
+                }
+                11 => {
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        v.push(read_u64_stream(r)? as i64);
+                    }
+                    Ok(GgufVal::ArrI64(v))
                 }
                 8 => {
                     let mut v = Vec::with_capacity(count);
@@ -1448,6 +1529,61 @@ pub fn discover_and_parse_gguf(
         engram,
     };
 
+    // Collect full EOG token ID set (eos, eot, tokenizer eog_token_ids_u32)
+    let mut eog_tokens: Vec<u32> = if let Some(ref tok) = tokenizer {
+        tok.eog_token_ids_u32()
+    } else {
+        vec![eos_token_id]
+    };
+    if !eog_tokens.contains(&eos_token_id) {
+        eog_tokens.push(eos_token_id);
+    }
+    if let Some(eot) = merged_kvs
+        .get("tokenizer.ggml.eot_token_id")
+        .and_then(GgufVal::as_u64)
+        .map(|v| v as u32)
+    {
+        if !eog_tokens.contains(&eot) {
+            eog_tokens.push(eot);
+        }
+    }
+
+    // Build canonical `raw_kv` and `GgufModelMeta` for fail-loud `ContractValidator::validate`
+    let mut raw_kv: FxHashMap<String, GgufValue> = FxHashMap::default();
+    for (k, v) in &merged_kvs {
+        if let Some(gv) = v.to_gguf_value() {
+            raw_kv.insert(k.clone(), gv);
+        }
+    }
+    let synthetic_header = GgufHeader {
+        version: 3,
+        alignment: GGUF_DEFAULT_ALIGNMENT,
+        data_offset: shards.first().map_or(0, |s| s.data_offset),
+        metadata: raw_kv.clone(),
+        tensors: Vec::new(),
+    };
+    let gguf_meta = synthetic_header.model_meta();
+
+    // Validate contract for all non-Qwen4Exp models that carry real tensor weight payloads
+    // (Qwen4Exp keeps its bit-exact untouched GPU/MTP path; header-only synthetic fixtures skip).
+    let has_real_weights = tensor_index.contains_key("token_embd.weight")
+        && shards
+            .iter()
+            .any(|s| s.byte_len > s.data_offset);
+    let validated_contract = if has_real_weights && arch != ModelArchKind::Qwen4Exp {
+        let contract = ContractValidator::validate(ContractValidationInput {
+            meta: &gguf_meta,
+            raw_kv: &raw_kv,
+            tensor_index: &tensor_index,
+            eog_tokens: &eog_tokens,
+            backend_quant_caps: oflo_cpu::cpu_quant_capability_mask(),
+        })
+        .map_err(|e| format!("GGUF model contract validation failed for '{raw_arch}': {e}"))?;
+        Some(contract)
+    } else {
+        None
+    };
+
     Ok(DiscoveredGgufModel {
         shards,
         hyper,
@@ -1457,6 +1593,9 @@ pub fn discover_and_parse_gguf(
         chat_template,
         bos_token_id,
         eos_token_id,
+        eog_tokens,
+        raw_kv,
+        validated_contract,
         total_bytes,
     })
 }
@@ -3470,7 +3609,7 @@ mod tests {
         assert_eq!(model.shards.len(), 2);
         assert!(!model.tensor_index.contains_key("unrelated.tensor"));
         assert!(model.tensor_index.contains_key("blk.61.nextn.eh_proj.weight"));
-        assert_eq!(model.hyper.arch, ModelArchKind::DeepSeek);
+        assert_eq!(model.hyper.arch, ModelArchKind::DeepSeek41);
         assert_eq!(model.hyper.raw_arch_name, "deepseek41");
         assert_eq!(model.hyper.block_count, 62);
         assert_eq!(model.hyper.backbone_blocks, 61);
@@ -3536,7 +3675,7 @@ mod tests {
         let fb_path = dir.join("deepseek41-fallback.gguf");
         fs::write(&fb_path, build_custom_gguf_bytes(10, &fb_kv, &["token_embd.weight"])).unwrap();
         let fb_model = discover_and_parse_gguf(&fb_path, false).expect("discover fallback");
-        assert_eq!(fb_model.hyper.arch, ModelArchKind::DeepSeek);
+        assert_eq!(fb_model.hyper.arch, ModelArchKind::DeepSeek41);
         assert_eq!(fb_model.hyper.block_count, 16);
         assert_eq!(fb_model.hyper.embedding_length, 4096);
         assert_eq!(fb_model.hyper.head_count, 32);
@@ -3632,7 +3771,7 @@ mod tests {
 
         // 5. Common HF / Ollama families including Nemotron per-layer array `head_count_kv`
         let cases: &[(&str, u32, u32, ModelArchKind)] = &[
-            ("gemma3", 0, 0, ModelArchKind::Qwen3),
+            ("gemma3", 0, 0, ModelArchKind::Gemma),
             ("phi4", 0, 0, ModelArchKind::Llama),
             ("command-r", 0, 0, ModelArchKind::Llama),
             ("granite", 0, 0, ModelArchKind::Llama),

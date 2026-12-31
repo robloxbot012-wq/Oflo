@@ -178,3 +178,21 @@ foreach ($b in $cliBins) {
         Copy-BinarySafe -Source $src -Destination (Join-Path $localBin $b) -Label 'Installed'
     }
 }
+
+$fatbinsSrc = @(
+    (Join-Path $RepoRoot 'cuda\build\fatbins'),
+    (Join-Path $RepoRoot 'cuda\fatbins')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($fatbinsSrc) {
+    $fbTargets = @((Join-Path $BinDir 'fatbins'))
+    if ($InstallToLocalAide -and $localBin) {
+        $fbTargets += (Join-Path $localBin 'fatbins')
+    }
+    foreach ($fbDstRoot in $fbTargets) {
+        Get-ChildItem -LiteralPath $fatbinsSrc -Recurse -File -Filter '*.fatbin' | ForEach-Object {
+            $rel = $_.FullName.Substring($fatbinsSrc.Length).TrimStart('\', '/')
+            $dstFb = Join-Path $fbDstRoot $rel
+            Copy-BinarySafe -Source $_.FullName -Destination $dstFb -Label 'Fatbin'
+        }
+    }
+}

@@ -938,7 +938,11 @@ fn build_cache_key(
         hasher.update(b"|fmt=");
         hasher.update(fmt.to_string().as_bytes());
     }
-    if let Some(think) = body.get("think").or_else(|| body.get("chat_template_kwargs")) {
+    if let Some(think) = body
+        .get("think")
+        .or_else(|| body.get("enable_thinking"))
+        .or_else(|| body.get("chat_template_kwargs"))
+    {
         hasher.update(b"|think=");
         hasher.update(think.to_string().as_bytes());
     }

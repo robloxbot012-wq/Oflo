@@ -153,6 +153,7 @@ if ($graphDll) {
 
 # Bundle multi-arch CUDA fatbins (common, sm120, sm100, sm8x) if present
 $fatbinsSrcDir = @(
+    (Join-Path $RepoRoot "cuda\build\fatbins"),
     (Join-Path $RepoRoot "cuda\fatbins"),
     (Join-Path $RepoRoot "rust\bin\fatbins")
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1

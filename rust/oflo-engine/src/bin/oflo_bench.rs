@@ -64,6 +64,9 @@ enum BenchMode {
     ClusterProbe,
     ClusterSuite,
     DenseParity,
+    OracleDequant,
+    OracleTokenize,
+    OracleParity,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +78,7 @@ struct BenchCliArgs {
     idle_baseline_json: Option<PathBuf>,
     baseline_url: Option<String>,
     server_url: Option<String>,
+    llama_server_url: Option<String>,
     out_json: Option<PathBuf>,
     report_md: Option<PathBuf>,
     config_path: Option<PathBuf>,
@@ -286,6 +290,7 @@ where
     let mut idle_baseline_json = None;
     let mut baseline_url = None;
     let mut server_url = None;
+    let mut llama_server_url = None;
     let mut out_json = None;
     let mut report_md = None;
     let mut config_path = None;
@@ -307,10 +312,10 @@ where
         match raw[i].as_str() {
             "-h" | "--help" => {
                 return Err(
-                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline> \
+                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
                      -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
-                     [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--json-out|--out <JSON>] \
-                     [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
+                     [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--llama-server-url <HTTP_URL>] \
+                     [--json-out|--out <JSON>] [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
                      [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>] \
                      [--no-tg256|--skip-tg256] [--skip-rpc-bench] [--skip-http-ttft]"
                         .to_string(),
@@ -329,6 +334,9 @@ where
                     "cluster-probe" => BenchMode::ClusterProbe,
                     "cluster-suite" => BenchMode::ClusterSuite,
                     "dense-parity" => BenchMode::DenseParity,
+                    "oracle-dequant" => BenchMode::OracleDequant,
+                    "oracle-tokenize" => BenchMode::OracleTokenize,
+                    "oracle-parity" => BenchMode::OracleParity,
                     other => return Err(format!("unknown --mode '{other}'")),
                 };
                 i += 2;
@@ -389,6 +397,13 @@ where
             "--server-url" => {
                 let v = raw.get(i + 1).ok_or("missing value for --server-url")?;
                 server_url = Some(v.clone());
+                i += 2;
+            }
+            "--llama-server-url" => {
+                let v = raw
+                    .get(i + 1)
+                    .ok_or("missing value for --llama-server-url")?;
+                llama_server_url = Some(v.clone());
                 i += 2;
             }
             "--out" | "--json-out" => {
@@ -463,7 +478,10 @@ where
 
     let needs_model = !matches!(
         mode,
-        BenchMode::CaptureBaseline | BenchMode::ClusterProbe | BenchMode::ClusterSuite
+        BenchMode::CaptureBaseline
+            | BenchMode::ClusterProbe
+            | BenchMode::ClusterSuite
+            | BenchMode::OracleDequant
     ) && !(mode == BenchMode::HttpTtft && server_url.is_some());
     if needs_model && model.is_none() {
         return Err("missing required -m/--model <GGUF_OR_DIR>".to_string());
@@ -476,6 +494,7 @@ where
         idle_baseline_json,
         baseline_url,
         server_url,
+        llama_server_url,
         out_json,
         report_md,
         config_path,
@@ -2783,14 +2802,930 @@ async fn run_dense_parity(args: &BenchCliArgs) -> Result<bool, String> {
     Ok(passed)
 }
 
+// ============================================================================
+// Phase 5 Parity Oracles (`oracle-dequant`, `oracle-tokenize`, `oracle-parity`)
+// ============================================================================
+
+const ORACLE_PRIMARY_PROMPT: &str = "What is 37 * 43? Show one short line of work.";
+const ORACLE_PARITY_PROMPTS: [&str; 3] = [
+    ORACLE_PRIMARY_PROMPT,
+    "Compute 17 * 29 and state only the final integer answer.",
+    "Write a single-line Rust function `fn add(a: i32, b: i32) -> i32` with no explanation.",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleQuantCheckRecord {
+    quant: String,
+    ggml_type: u32,
+    rows: usize,
+    cols: usize,
+    all_finite: bool,
+    cpu_scalar_max_abs_err: f32,
+    cpu_active_max_abs_err: f32,
+    tile128_roundtrip_exact: bool,
+    tile128_ulp_mismatches: usize,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleIq1sAuditRecord {
+    entries_audited: usize,
+    delta_signs_audited: usize,
+    invalid_ternary_values: usize,
+    cpu_scalar_mismatches: usize,
+    cpu_active_mismatches: usize,
+    cpu_max_abs_err: f32,
+    tile128_ulp_mismatches: usize,
+    tile128_roundtrip_exact: bool,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleDequantReport {
+    mode: String,
+    active_simd_tier: String,
+    quant_formats_tested: usize,
+    quant_checks: Vec<OracleQuantCheckRecord>,
+    iq1s_grid_audit: OracleIq1sAuditRecord,
+    passed: bool,
+}
+
+fn generate_oracle_raw_gguf_matrix(
+    rows: usize,
+    cols: usize,
+    quant: oflo_tensor::QuantFormat,
+) -> Vec<u8> {
+    use oflo_gguf::{f32_to_bf16, f32_to_f16};
+    use oflo_tensor::QuantFormat;
+
+    let blocks_per_row = cols / (quant.block_elems() as usize);
+    let bbytes = quant.block_bytes() as usize;
+    let mut out = vec![0u8; rows * blocks_per_row * bbytes];
+
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (quant as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut next_u8 = || -> u8 {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+    };
+
+    for r in 0..rows {
+        for b in 0..blocks_per_row {
+            let off = (r * blocks_per_row + b) * bbytes;
+            let blk = &mut out[off..off + bbytes];
+            match quant {
+                QuantFormat::F32 => {
+                    let v = ((next_u8() as f32) - 128.0) * 0.01;
+                    blk.copy_from_slice(&v.to_le_bytes());
+                }
+                QuantFormat::F16 => {
+                    let v = ((next_u8() as f32) - 128.0) * 0.01;
+                    blk.copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+                QuantFormat::BF16 => {
+                    let v = ((next_u8() as f32) - 128.0) * 0.01;
+                    blk.copy_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                QuantFormat::FP8E4M3 => {
+                    let sign = next_u8() & 0x80;
+                    let exp = (next_u8() % 9) << 3;
+                    let mant = next_u8() & 0x07;
+                    blk[0] = sign | exp | mant;
+                }
+                QuantFormat::Q4_0 => {
+                    let d = f32_to_f16(0.005 + 0.001 * ((r + b) % 7) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..18] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q4_1 => {
+                    let d = f32_to_f16(0.004 + 0.0008 * ((r + b) % 7) as f32);
+                    let m = f32_to_f16(-0.02 + 0.005 * ((r + b) % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    blk[2..4].copy_from_slice(&m.to_le_bytes());
+                    for byte in &mut blk[4..20] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q5_0 => {
+                    let d = f32_to_f16(0.004 + 0.0008 * ((r + b) % 7) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..22] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q5_1 => {
+                    let d = f32_to_f16(0.003 + 0.0006 * ((r + b) % 7) as f32);
+                    let m = f32_to_f16(-0.02 + 0.005 * ((r + b) % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    blk[2..4].copy_from_slice(&m.to_le_bytes());
+                    for byte in &mut blk[4..24] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q2K => {
+                    for byte in &mut blk[0..80] {
+                        *byte = next_u8();
+                    }
+                    let d = f32_to_f16(0.0008 + 0.0002 * (r % 5) as f32);
+                    let dmin = f32_to_f16(0.0004 + 0.0001 * (b % 5) as f32);
+                    blk[80..82].copy_from_slice(&d.to_le_bytes());
+                    blk[82..84].copy_from_slice(&dmin.to_le_bytes());
+                }
+                QuantFormat::Q3K => {
+                    for byte in &mut blk[0..108] {
+                        *byte = next_u8();
+                    }
+                    let d = f32_to_f16(0.0004 + 0.0001 * ((r + b) % 5) as f32);
+                    blk[108..110].copy_from_slice(&d.to_le_bytes());
+                }
+                QuantFormat::Q8_0 => {
+                    let d = f32_to_f16(0.005 + 0.001 * ((r + b) % 7) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..34] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::IQ4NL => {
+                    let d = f32_to_f16(0.004 + 0.0005 * ((r + b) % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..18] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::MXFP4 => {
+                    blk[0] = 120 + (next_u8() & 7);
+                    for byte in &mut blk[1..17] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::NVFP4 => {
+                    for s in &mut blk[0..4] {
+                        let exp = (1 + (next_u8() % 7)) << 3;
+                        let mant = next_u8() & 0x07;
+                        *s = exp | mant;
+                    }
+                    for byte in &mut blk[4..36] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q4K => {
+                    let d = f32_to_f16(0.0005 + 0.0001 * (r % 5) as f32);
+                    let dmin = f32_to_f16(0.0003 + 0.00005 * (b % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+                    for byte in &mut blk[4..144] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q5K => {
+                    let d = f32_to_f16(0.0004 + 0.0001 * (r % 5) as f32);
+                    let dmin = f32_to_f16(0.0002 + 0.00005 * (b % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+                    for byte in &mut blk[4..176] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::Q6K => {
+                    for byte in &mut blk[0..208] {
+                        *byte = next_u8();
+                    }
+                    let d = f32_to_f16(0.0002 + 0.00005 * ((r + b) % 5) as f32);
+                    blk[208..210].copy_from_slice(&d.to_le_bytes());
+                }
+                QuantFormat::IQ4XS => {
+                    let d = f32_to_f16(0.0003 + 0.00005 * ((r + b) % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..136] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::IQ3S
+                | QuantFormat::IQ3XXS
+                | QuantFormat::IQ2XXS
+                | QuantFormat::IQ2XS
+                | QuantFormat::IQ2S
+                | QuantFormat::IQ1S => {
+                    let d = f32_to_f16(0.0008 + 0.0001 * ((r + b) % 5) as f32);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut blk[2..bbytes] {
+                        *byte = next_u8();
+                    }
+                }
+                QuantFormat::IQ1M => {
+                    for byte in &mut blk[0..48] {
+                        *byte = next_u8();
+                    }
+                    let d_bits = f32_to_f16(0.002);
+                    let sc0 = ((d_bits & 0x000F) << 12) | ((next_u8() as u16) & 0x0FFF);
+                    let sc1 = ((d_bits & 0x00F0) << 8) | ((next_u8() as u16) & 0x0FFF);
+                    let sc2 = ((d_bits & 0x0F00) << 4) | ((next_u8() as u16) & 0x0FFF);
+                    let sc3 = (d_bits & 0xF000) | ((next_u8() as u16) & 0x0FFF);
+                    blk[48..50].copy_from_slice(&sc0.to_le_bytes());
+                    blk[50..52].copy_from_slice(&sc1.to_le_bytes());
+                    blk[52..54].copy_from_slice(&sc2.to_le_bytes());
+                    blk[54..56].copy_from_slice(&sc3.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exhaustively audits all 2,048 entries of the `IQ1_S` (`iq1s_grid`) codebook across both
+/// `+delta` and `-delta`, verifying:
+/// 1. Every unpacked grid coordinate is strictly ternary (`-1.0`, `0.0`, or `+1.0`)
+/// 2. `oflo_cpu::dot_raw_row` (scalar & active SIMD) matches `oflo_gguf::ref_dequant` on every
+///    single one of the 2,048 entries using a base-3 injective probe vector `[1, 3, ..., 2187]`
+/// 3. `oflo_bw::repack_raw_gguf_to_tile128` + `dequant_tile128_matrix` achieves 0-ULP identity
+///    and exact byte round-trip on all 2,048 entries.
+fn audit_iq1s_grid_2048(active_tier: oflo_cpu::SimdTier) -> Result<OracleIq1sAuditRecord, String> {
+    use oflo_gguf::f32_to_f16;
+    use oflo_gguf::ref_dequant::{dequant_matrix_raw_gguf, IQ1S_DELTA};
+    use oflo_tensor::QuantFormat;
+
+    const ROWS: usize = 32;
+    const COLS: usize = 512; // 32 rows * 2 blocks/row * 32 groups/block = 2,048 groups
+    const BLOCK_BYTES: usize = 50;
+    const BASE3_WEIGHTS: [f32; 8] = [1.0, 3.0, 9.0, 27.0, 81.0, 243.0, 729.0, 2187.0];
+
+    let d_one = f32_to_f16(1.0).to_le_bytes();
+    let mut invalid_ternary_values = 0usize;
+    let mut cpu_scalar_mismatches = 0usize;
+    let mut cpu_active_mismatches = 0usize;
+    let mut cpu_max_abs_err = 0.0_f32;
+    let mut tile128_ulp_mismatches = 0usize;
+    let mut tile128_roundtrip_exact = true;
+
+    let mut probe_x = [0.0_f32; 256];
+
+    for delta_neg in [false, true] {
+        let expected_delta = if delta_neg { -IQ1S_DELTA } else { IQ1S_DELTA };
+        let mut raw = vec![0u8; ROWS * 2 * BLOCK_BYTES];
+
+        for blk_idx in 0..64usize {
+            let blk = &mut raw[blk_idx * BLOCK_BYTES..(blk_idx + 1) * BLOCK_BYTES];
+            blk[0..2].copy_from_slice(&d_one);
+            for sub in 0..8usize {
+                let mut h: u16 = if delta_neg { 0x8000 } else { 0 };
+                for l in 0..4usize {
+                    let entry_idx = blk_idx * 32 + sub * 4 + l;
+                    blk[2 + sub * 4 + l] = (entry_idx & 0xFF) as u8;
+                    h |= (((entry_idx >> 8) & 7) as u16) << (3 * l);
+                }
+                blk[34 + sub * 2..34 + sub * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+
+        let mut ref_vals = vec![0.0_f32; ROWS * COLS];
+        dequant_matrix_raw_gguf(&raw, ROWS, COLS, QuantFormat::IQ1S, &mut ref_vals)
+            .map_err(|e| format!("IQ1_S ref dequant failed: {e}"))?;
+
+        // 1. Verify strict ternary values on all 2,048 entries (16,384 weights).
+        for &v in &ref_vals {
+            if !v.is_finite() {
+                invalid_ternary_values += 1;
+                continue;
+            }
+            let base = v - expected_delta;
+            let bits = base.to_bits();
+            let is_ternary = bits == (-1.0_f32).to_bits()
+                || bits == 0.0_f32.to_bits()
+                || bits == (-0.0_f32).to_bits()
+                || bits == 1.0_f32.to_bits();
+            if !is_ternary {
+                invalid_ternary_values += 1;
+            }
+        }
+
+        // 2. Verify Tile128 repack + unpack + dequant on all 2,048 entries (0 ULP exact).
+        let tile = oflo_bw::repack_raw_gguf_to_tile128(&raw, ROWS, COLS, QuantFormat::IQ1S)
+            .map_err(|e| format!("IQ1_S Tile128 repack failed: {e}"))?;
+        let unpacked = oflo_bw::unpack_tile128_to_raw_gguf(&tile, ROWS, COLS, QuantFormat::IQ1S)
+            .map_err(|e| format!("IQ1_S Tile128 unpack failed: {e}"))?;
+        if unpacked != raw {
+            tile128_roundtrip_exact = false;
+        }
+        let mut tile_vals = vec![0.0_f32; ROWS * COLS];
+        oflo_bw::dequant_tile128_matrix(&tile, ROWS, COLS, QuantFormat::IQ1S, &mut tile_vals)
+            .map_err(|e| format!("IQ1_S Tile128 dequant failed: {e}"))?;
+        for (&a, &b) in ref_vals.iter().zip(tile_vals.iter()) {
+            if a.to_bits() != b.to_bits() {
+                tile128_ulp_mismatches += 1;
+            }
+        }
+
+        // 3. Exhaustively verify oflo_cpu::dot_raw_row on EVERY SINGLE entry 0..2048 using
+        //    an injective base-3 probe across all 8 lanes of each entry!
+        for blk_idx in 0..64usize {
+            let blk = &raw[blk_idx * BLOCK_BYTES..(blk_idx + 1) * BLOCK_BYTES];
+            let blk_ref = &ref_vals[blk_idx * 256..(blk_idx + 1) * 256];
+            for g in 0..32usize {
+                let off = g * 8;
+                probe_x[off..off + 8].copy_from_slice(&BASE3_WEIGHTS);
+                let ref_dot: f32 = blk_ref[off..off + 8]
+                    .iter()
+                    .zip(BASE3_WEIGHTS.iter())
+                    .map(|(&w, &xi)| w * xi)
+                    .sum();
+                let got_scalar =
+                    oflo_cpu::dot_raw_row(blk, &probe_x, QuantFormat::IQ1S, oflo_cpu::SimdTier::Scalar);
+                let got_active =
+                    oflo_cpu::dot_raw_row(blk, &probe_x, QuantFormat::IQ1S, active_tier);
+                probe_x[off..off + 8].fill(0.0);
+
+                let err_s = (got_scalar - ref_dot).abs();
+                let err_a = (got_active - ref_dot).abs();
+                cpu_max_abs_err = cpu_max_abs_err.max(err_s).max(err_a);
+                if err_s > 1e-3 || !got_scalar.is_finite() {
+                    cpu_scalar_mismatches += 1;
+                }
+                if err_a > 1e-3 || !got_active.is_finite() {
+                    cpu_active_mismatches += 1;
+                }
+            }
+        }
+    }
+
+    let passed = invalid_ternary_values == 0
+        && cpu_scalar_mismatches == 0
+        && cpu_active_mismatches == 0
+        && tile128_ulp_mismatches == 0
+        && tile128_roundtrip_exact;
+
+    Ok(OracleIq1sAuditRecord {
+        entries_audited: 2048,
+        delta_signs_audited: 2,
+        invalid_ternary_values,
+        cpu_scalar_mismatches,
+        cpu_active_mismatches,
+        cpu_max_abs_err,
+        tile128_ulp_mismatches,
+        tile128_roundtrip_exact,
+        passed,
+    })
+}
+
+fn run_oracle_dequant_sync() -> Result<OracleDequantReport, String> {
+    use oflo_gguf::ref_dequant::dequant_matrix_raw_gguf;
+    use oflo_tensor::QuantFormat;
+
+    const ROWS: usize = 32;
+    const COLS: usize = 512;
+
+    let cpu_feat = oflo_cpu::detect_cpu_features();
+    let active_tier = cpu_feat.tier;
+    let x: Vec<f32> = (0..COLS)
+        .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+        .collect();
+
+    let mut quant_checks = Vec::with_capacity(QuantFormat::ALL.len());
+    let mut all_quants_passed = true;
+
+    for &quant in QuantFormat::ALL {
+        let raw = generate_oracle_raw_gguf_matrix(ROWS, COLS, quant);
+        let mut ref_dequant = vec![0.0_f32; ROWS * COLS];
+        dequant_matrix_raw_gguf(&raw, ROWS, COLS, quant, &mut ref_dequant)
+            .map_err(|e| format!("{quant:?} ref dequant failed: {e}"))?;
+        let all_finite = ref_dequant.iter().all(|v| v.is_finite());
+
+        let row_bytes = quant.raw_row_bytes(COLS as u64) as usize;
+        let mut max_err_scalar = 0.0_f32;
+        let mut max_err_active = 0.0_f32;
+        for r in 0..ROWS {
+            let ref_row = &ref_dequant[r * COLS..(r + 1) * COLS];
+            let ref_dot = ref_row
+                .iter()
+                .zip(x.iter())
+                .map(|(&w, &xi)| (w as f64) * (xi as f64))
+                .sum::<f64>() as f32;
+            let raw_row = &raw[r * row_bytes..(r + 1) * row_bytes];
+            let got_scalar =
+                oflo_cpu::dot_raw_row(raw_row, &x, quant, oflo_cpu::SimdTier::Scalar);
+            let got_active = oflo_cpu::dot_raw_row(raw_row, &x, quant, active_tier);
+            max_err_scalar = max_err_scalar.max((got_scalar - ref_dot).abs());
+            max_err_active = max_err_active.max((got_active - ref_dot).abs());
+        }
+
+        let tile128 = oflo_bw::repack_raw_gguf_to_tile128(&raw, ROWS, COLS, quant)
+            .map_err(|e| format!("{quant:?} Tile128 repack failed: {e}"))?;
+        let unpacked = oflo_bw::unpack_tile128_to_raw_gguf(&tile128, ROWS, COLS, quant)
+            .map_err(|e| format!("{quant:?} Tile128 unpack failed: {e}"))?;
+        let tile128_roundtrip_exact = unpacked == raw;
+        let mut tile_dequant = vec![0.0_f32; ROWS * COLS];
+        oflo_bw::dequant_tile128_matrix(&tile128, ROWS, COLS, quant, &mut tile_dequant)
+            .map_err(|e| format!("{quant:?} Tile128 dequant failed: {e}"))?;
+        let tile128_ulp_mismatches = ref_dequant
+            .iter()
+            .zip(tile_dequant.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+
+        let passed = all_finite
+            && max_err_scalar <= 1e-4
+            && max_err_active <= 1e-4
+            && tile128_roundtrip_exact
+            && tile128_ulp_mismatches == 0;
+        if !passed {
+            all_quants_passed = false;
+        }
+        quant_checks.push(OracleQuantCheckRecord {
+            quant: format!("{quant:?}"),
+            ggml_type: quant as u32,
+            rows: ROWS,
+            cols: COLS,
+            all_finite,
+            cpu_scalar_max_abs_err: max_err_scalar,
+            cpu_active_max_abs_err: max_err_active,
+            tile128_roundtrip_exact,
+            tile128_ulp_mismatches,
+            passed,
+        });
+    }
+
+    let iq1s_grid_audit = audit_iq1s_grid_2048(active_tier)?;
+    let passed = all_quants_passed && iq1s_grid_audit.passed && quant_checks.len() == 25;
+
+    Ok(OracleDequantReport {
+        mode: "oracle-dequant".to_string(),
+        active_simd_tier: format!("{active_tier:?}"),
+        quant_formats_tested: quant_checks.len(),
+        quant_checks,
+        iq1s_grid_audit,
+        passed,
+    })
+}
+
+async fn run_oracle_dequant(args: &BenchCliArgs) -> Result<bool, String> {
+    let report = run_oracle_dequant_sync()?;
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleTokenizeCaseRecord {
+    label: String,
+    template_kind: String,
+    enable_thinking: Option<bool>,
+    already_has_bos: bool,
+    oflo_token_count: usize,
+    oflo_tokens: Vec<u32>,
+    double_bos_detected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llama_tokens: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llama_exact_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_diff_index: Option<usize>,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleTokenizeReport {
+    mode: String,
+    model_name: String,
+    arch: String,
+    detected_template: String,
+    vocab_size: usize,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    eog_tokens: Vec<u32>,
+    eog_valid: bool,
+    llama_server_url: Option<String>,
+    cases: Vec<OracleTokenizeCaseRecord>,
+    passed: bool,
+}
+
+async fn fetch_llama_server_tokens(
+    client: &reqwest::Client,
+    base_url: &str,
+    content: &str,
+    add_special: bool,
+) -> Result<Vec<u32>, String> {
+    let url = format!("{}/tokenize", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "content": content,
+        "add_special": add_special,
+        "parse_special": true,
+    });
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("POST {url} returned HTTP {}", resp.status()));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse {url} JSON failed: {e}"))?;
+    let arr = val
+        .get("tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("POST {url} missing 'tokens' array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(id) = item.as_u64() {
+            out.push(id as u32);
+        } else if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+            out.push(id as u32);
+        }
+    }
+    Ok(out)
+}
+
+async fn run_oracle_tokenize(args: &BenchCliArgs) -> Result<bool, String> {
+    use oflo_gguf::{format_chat_prompt_with_options, ChatMessage as GgufChatMessage, ChatTemplateKind};
+
+    let model_path = args
+        .model
+        .as_ref()
+        .ok_or("--mode oracle-tokenize requires -m/--model <GGUF_PATH>")?;
+    let discovered = discover_and_parse_gguf(model_path, true)?;
+    let tokenizer = discovered
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| format!("model '{}' does not contain an embedded GGUF tokenizer", model_path.display()))?;
+
+    let vocab_size = tokenizer.vocab_size();
+    let bos = discovered.bos_token_id;
+    let eos = discovered.eos_token_id;
+    let eog_tokens = tokenizer.eog_token_ids_u32();
+    let eog_valid = !eog_tokens.is_empty()
+        && eog_tokens.iter().all(|&id| (id as usize) < vocab_size)
+        && ((eos as usize) >= vocab_size || eog_tokens.contains(&eos));
+
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("build reqwest client: {e}"))?;
+
+    let user_msg = [GgufChatMessage {
+        role: "user".to_string(),
+        content: ORACLE_PRIMARY_PROMPT.to_string(),
+    }];
+
+    // Test detected template (with & without thinking) + canonical cross-family templates.
+    let template_suite: Vec<(&str, ChatTemplateKind, Option<bool>, bool)> = vec![
+        ("detected_default", discovered.chat_template, None, true),
+        ("detected_no_think", discovered.chat_template, Some(false), true),
+        ("detected_think", discovered.chat_template, Some(true), true),
+        ("qwen_chatml", ChatTemplateKind::ChatMl, Some(false), false),
+        ("deepseek", ChatTemplateKind::DeepSeek, None, false),
+        ("deepseek_v4_think", ChatTemplateKind::DeepSeekV4Think, Some(true), false),
+        ("muse_glimmer", ChatTemplateKind::MuseGlimmer, Some(false), false),
+        ("llama3", ChatTemplateKind::Llama3, None, false),
+        ("llama4", ChatTemplateKind::Llama4, None, false),
+    ];
+
+    let mut cases = Vec::with_capacity(template_suite.len() + 1);
+    let mut all_passed = eog_valid;
+
+    // 1. Raw prompt tokenization check (with add_special=true)
+    let raw_ids: Vec<u32> = tokenizer
+        .encode(ORACLE_PRIMARY_PROMPT, true)
+        .into_iter()
+        .filter_map(|id| u32::try_from(id).ok())
+        .collect();
+    let raw_double_bos = raw_ids.len() >= 2 && raw_ids[0] == bos && raw_ids[1] == bos;
+    let (raw_llama_tokens, raw_llama_match, raw_diff_idx) =
+        if let Some(ref url) = args.llama_server_url {
+            let lt = fetch_llama_server_tokens(&http_client, url, ORACLE_PRIMARY_PROMPT, true).await?;
+            let diff = raw_ids
+                .iter()
+                .zip(lt.iter())
+                .position(|(a, b)| a != b)
+                .or_else(|| (raw_ids.len() != lt.len()).then_some(raw_ids.len().min(lt.len())));
+            let matched = diff.is_none();
+            (Some(lt), Some(matched), diff)
+        } else {
+            (None, None, None)
+        };
+    let raw_passed = !raw_double_bos && raw_llama_match.unwrap_or(true);
+    if !raw_passed {
+        all_passed = false;
+    }
+    cases.push(OracleTokenizeCaseRecord {
+        label: "raw_primary_prompt".to_string(),
+        template_kind: "Raw".to_string(),
+        enable_thinking: None,
+        already_has_bos: false,
+        oflo_token_count: raw_ids.len(),
+        oflo_tokens: raw_ids,
+        double_bos_detected: raw_double_bos,
+        llama_tokens: raw_llama_tokens,
+        llama_exact_match: raw_llama_match,
+        first_diff_index: raw_diff_idx,
+        passed: raw_passed,
+    });
+
+    // 2. Chat-formatted prompts across detected & standard templates
+    for (label, kind, enable_thinking, diff_against_llama) in template_suite {
+        let formatted = format_chat_prompt_with_options(kind, &user_msg, true, enable_thinking);
+        let oflo_tokens: Vec<u32> = tokenizer
+            .encode_formatted(&formatted)
+            .into_iter()
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect();
+        let double_bos_detected =
+            oflo_tokens.len() >= 2 && oflo_tokens[0] == bos && oflo_tokens[1] == bos;
+
+        let (llama_tokens, llama_exact_match, first_diff_index) =
+            match (diff_against_llama, args.llama_server_url.as_deref()) {
+                (true, Some(url)) => {
+                    let lt = fetch_llama_server_tokens(
+                        &http_client,
+                        url,
+                        &formatted.text,
+                        !formatted.already_has_bos,
+                    )
+                    .await?;
+                    let diff = oflo_tokens
+                        .iter()
+                        .zip(lt.iter())
+                        .position(|(a, b)| a != b)
+                        .or_else(|| {
+                            (oflo_tokens.len() != lt.len())
+                                .then_some(oflo_tokens.len().min(lt.len()))
+                        });
+                    let matched = diff.is_none();
+                    (Some(lt), Some(matched), diff)
+                }
+                _ => (None, None, None),
+            };
+
+        let passed = !double_bos_detected && llama_exact_match.unwrap_or(true);
+        if !passed {
+            all_passed = false;
+        }
+        cases.push(OracleTokenizeCaseRecord {
+            label: label.to_string(),
+            template_kind: format!("{kind:?}"),
+            enable_thinking,
+            already_has_bos: formatted.already_has_bos,
+            oflo_token_count: oflo_tokens.len(),
+            oflo_tokens,
+            double_bos_detected,
+            llama_tokens,
+            llama_exact_match,
+            first_diff_index,
+            passed,
+        });
+    }
+
+    let report = OracleTokenizeReport {
+        mode: "oracle-tokenize".to_string(),
+        model_name: discovered.hyper.model_name.clone(),
+        arch: discovered.hyper.raw_arch_name.clone(),
+        detected_template: format!("{:?}", discovered.chat_template),
+        vocab_size,
+        bos_token_id: bos,
+        eos_token_id: eos,
+        eog_tokens,
+        eog_valid,
+        llama_server_url: args.llama_server_url.clone(),
+        cases,
+        passed: all_passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleParityPromptResult {
+    prompt_index: usize,
+    prompt: String,
+    already_has_bos: bool,
+    prompt_token_count: usize,
+    oflo_generated_tokens: Vec<u32>,
+    oflo_text: String,
+    oflo_prompt_ms: f64,
+    oflo_decode_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llama_chat_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llama_completion_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_text_exact_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completion_text_exact_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    common_prefix_chars: Option<usize>,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OracleParityReport {
+    mode: String,
+    model_name: String,
+    arch: String,
+    detected_template: String,
+    seed: u64,
+    max_tokens: usize,
+    eog_tokens: Vec<u32>,
+    llama_server_url: Option<String>,
+    prompts: Vec<OracleParityPromptResult>,
+    passed: bool,
+}
+
+async fn run_oracle_parity(args: &BenchCliArgs) -> Result<bool, String> {
+    use oflo_gguf::{format_chat_prompt_with_options, ChatMessage as GgufChatMessage};
+
+    let model_path = args
+        .model
+        .as_ref()
+        .ok_or("--mode oracle-parity requires -m/--model <GGUF_PATH>")?;
+
+    let active_caps = match args.force_track {
+        Some(ft) => OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+        None => OfloGpuCapabilities::probe(),
+    };
+    let mut budget = HardwareBudgetSpec::from_gpu_caps(&active_caps);
+    budget.prefill_ubatch_tokens = args.ubatch;
+    let engine = OfloEngine::load_from_gguf(model_path, &budget, &[])?;
+
+    let mut eog_tokens = engine
+        .gguf_tokenizer
+        .as_ref()
+        .map(|t| t.eog_token_ids_u32())
+        .unwrap_or_default();
+    if !eog_tokens.contains(&engine.eos_token_id) {
+        eog_tokens.push(engine.eos_token_id);
+    }
+
+    let mut greedy_cfg = SamplerConfig::greedy();
+    greedy_cfg.seed = args.seed;
+    greedy_cfg.eog_tokens = eog_tokens.clone();
+
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("build reqwest client: {e}"))?;
+
+    let count = args.prompt_limit.clamp(1, ORACLE_PARITY_PROMPTS.len());
+    let max_new = args.max_tokens.clamp(1, 512);
+    let mut results = Vec::with_capacity(count);
+    let mut all_passed = true;
+
+    for (idx, &prompt) in ORACLE_PARITY_PROMPTS.iter().take(count).enumerate() {
+        let msgs = [GgufChatMessage {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }];
+        let formatted =
+            format_chat_prompt_with_options(engine.chat_template, &msgs, true, Some(false));
+        let prompt_tokens = engine.tokenize_text(&formatted.text, !formatted.already_has_bos);
+
+        let (gen_tokens, _last_logits, prompt_ms, decode_ms) =
+            engine.generate_tokens_sync(900 + idx as u32, &prompt_tokens, max_new, &greedy_cfg)?;
+        let oflo_text = engine.detokenize_ids(&gen_tokens);
+
+        let (llama_chat_text, llama_completion_text, chat_match, comp_match, common_prefix_chars) =
+            if let Some(ref base_url) = args.llama_server_url {
+                let trimmed = base_url.trim_end_matches('/');
+
+                // 1. POST /v1/chat/completions (deterministic greedy)
+                let chat_url = format!("{trimmed}/v1/chat/completions");
+                let chat_body = serde_json::json!({
+                    "model": engine.plan.hyper.model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                    "max_tokens": max_new,
+                    "seed": args.seed,
+                    "stream": false,
+                    "chat_template_kwargs": {"enable_thinking": false},
+                });
+                let chat_resp = http_client
+                    .post(&chat_url)
+                    .json(&chat_body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("POST {chat_url} failed: {e}"))?;
+                if !chat_resp.status().is_success() {
+                    return Err(format!(
+                        "POST {chat_url} returned HTTP {}",
+                        chat_resp.status()
+                    ));
+                }
+                let chat_val: serde_json::Value = chat_resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("parse {chat_url} JSON failed: {e}"))?;
+                let chat_text = chat_val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+
+                // 2. POST /completion (exact formatted prompt, deterministic greedy)
+                let comp_url = format!("{trimmed}/completion");
+                let comp_body = serde_json::json!({
+                    "prompt": formatted.text,
+                    "temperature": 0.0,
+                    "n_predict": max_new,
+                    "seed": args.seed,
+                    "stream": false,
+                });
+                let comp_resp = http_client
+                    .post(&comp_url)
+                    .json(&comp_body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("POST {comp_url} failed: {e}"))?;
+                if !comp_resp.status().is_success() {
+                    return Err(format!(
+                        "POST {comp_url} returned HTTP {}",
+                        comp_resp.status()
+                    ));
+                }
+                let comp_val: serde_json::Value = comp_resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("parse {comp_url} JSON failed: {e}"))?;
+                let comp_text = comp_val["content"].as_str().unwrap_or("").to_string();
+
+                let norm_oflo = oflo_text.trim();
+                let norm_chat = chat_text.trim();
+                let norm_comp = comp_text.trim();
+                let c_match = norm_oflo == norm_chat;
+                let k_match = norm_oflo == norm_comp;
+                let prefix = norm_oflo
+                    .chars()
+                    .zip(norm_comp.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                (
+                    Some(chat_text),
+                    Some(comp_text),
+                    Some(c_match),
+                    Some(k_match),
+                    Some(prefix),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+
+        let passed = if args.llama_server_url.is_some() {
+            chat_match.unwrap_or(false) || comp_match.unwrap_or(false)
+        } else {
+            !gen_tokens.is_empty()
+        };
+        if !passed {
+            all_passed = false;
+        }
+
+        eprintln!(
+            "[oracle-parity #{idx}] tokens={} prompt_ms={prompt_ms:.1} decode_ms={decode_ms:.1} chat_match={chat_match:?} comp_match={comp_match:?} oflo={:?}",
+            gen_tokens.len(),
+            oflo_text.chars().take(120).collect::<String>(),
+        );
+
+        results.push(OracleParityPromptResult {
+            prompt_index: idx,
+            prompt: prompt.to_string(),
+            already_has_bos: formatted.already_has_bos,
+            prompt_token_count: prompt_tokens.len(),
+            oflo_generated_tokens: gen_tokens,
+            oflo_text,
+            oflo_prompt_ms: prompt_ms,
+            oflo_decode_ms: decode_ms,
+            llama_chat_text,
+            llama_completion_text,
+            chat_text_exact_match: chat_match,
+            completion_text_exact_match: comp_match,
+            common_prefix_chars,
+            passed,
+        });
+    }
+
+    let report = OracleParityReport {
+        mode: "oracle-parity".to_string(),
+        model_name: engine.plan.hyper.model_name.clone(),
+        arch: engine.plan.hyper.raw_arch_name.clone(),
+        detected_template: format!("{:?}", engine.chat_template),
+        seed: args.seed,
+        max_tokens: max_new,
+        eog_tokens,
+        llama_server_url: args.llama_server_url.clone(),
+        prompts: results,
+        passed: all_passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity> \
+            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
              -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
-             [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--config <PATH>] \
+             [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--llama-server-url <HTTP_URL>] [--config <PATH>] \
              [--peer-url <URL,...>] [--force-track <TRACK>] [--seed <U64>] [--json-out|--out <JSON>] \
              [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
              [--prefill-lens 512,2048,8192] [--warmup <N>] [--iters <N>] \
@@ -2817,6 +3752,9 @@ async fn main() {
         BenchMode::ClusterProbe => run_cluster_probe(&args).await,
         BenchMode::ClusterSuite => run_cluster_suite(&args).await,
         BenchMode::DenseParity => run_dense_parity(&args).await,
+        BenchMode::OracleDequant => run_oracle_dequant(&args).await,
+        BenchMode::OracleTokenize => run_oracle_tokenize(&args).await,
+        BenchMode::OracleParity => run_oracle_parity(&args).await,
     };
 
     match res {
@@ -3079,5 +4017,56 @@ mod tests {
         let ok = run_cluster_suite(&args).await.expect("cluster-suite");
         assert!(ok, "synthetic cluster-suite must pass with 0 divergence");
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_oracle_modes_and_llama_server_url() {
+        let a = parse_args(["--mode", "oracle-dequant"]).expect("parse oracle-dequant");
+        assert_eq!(a.mode, BenchMode::OracleDequant);
+        assert!(a.model.is_none());
+
+        let b = parse_args([
+            "--mode",
+            "oracle-tokenize",
+            "-m",
+            "model.gguf",
+            "--llama-server-url",
+            "http://127.0.0.1:8080",
+        ])
+        .expect("parse oracle-tokenize");
+        assert_eq!(b.mode, BenchMode::OracleTokenize);
+        assert_eq!(
+            b.llama_server_url.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        let c = parse_args([
+            "--mode",
+            "oracle-parity",
+            "-m",
+            "model.gguf",
+            "--llama-server-url",
+            "http://127.0.0.1:8080",
+            "--max-tokens",
+            "32",
+        ])
+        .expect("parse oracle-parity");
+        assert_eq!(c.mode, BenchMode::OracleParity);
+        assert_eq!(c.max_tokens, 32);
+    }
+
+    #[test]
+    fn oracle_dequant_passes_all_25_quants_and_iq1s_2048_audit() {
+        let rep = run_oracle_dequant_sync().expect("oracle-dequant");
+        assert_eq!(rep.quant_formats_tested, 25);
+        assert!(
+            rep.iq1s_grid_audit.passed,
+            "IQ1_S 2048 audit failed: {:?}",
+            rep.iq1s_grid_audit
+        );
+        for qc in &rep.quant_checks {
+            assert!(qc.passed, "quant check failed: {qc:?}");
+        }
+        assert!(rep.passed);
     }
 }

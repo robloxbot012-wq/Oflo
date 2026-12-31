@@ -11,15 +11,31 @@
 //! - Multi-shard GGUF discovery including Ollama `sha256-*` blob sets ([`startup`]).
 
 pub mod arch;
+pub mod contract;
 pub mod forward;
 pub mod graph_compile;
 pub mod http_server;
+pub mod parity_tap;
+pub mod runtime_cpu_typed;
+pub mod runtime_mla_gpu;
+pub mod runtime_std_gpu;
 pub mod sampler;
 pub mod scheduler;
 pub mod spec_mtp;
 pub mod spec_ngram;
 pub mod startup;
 pub mod verify_adapter;
+
+pub use contract::{
+    ContractValidationInput, ContractValidator, ModelContractError, TensorId,
+    ValidatedModelContract,
+};
+pub use parity_tap::{ParityStage, ParityTapEvent, ParityTapSink, RecordingParityTapSink};
+pub use runtime_cpu_typed::{
+    forward_token_typed, CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
+};
+pub use runtime_mla_gpu::MlaGpuRuntime;
+pub use runtime_std_gpu::StandardGpuRuntime;
 
 pub use forward::{
     compare_logits_parity, dequant_row_f32, ggml_type_to_quant, CudaGpuRuntime,

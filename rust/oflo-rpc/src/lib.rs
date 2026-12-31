@@ -23,14 +23,15 @@ pub use pipeline::{
 };
 pub use protocol::{
     configure_ofrp_socket, decode_activations, decode_activations_for_header,
-    decode_activations_for_header_into, decode_scaled_fp8_e4m3_into, encode_activations,
-    encode_scaled_fp8_e4m3_into, flags, is_direct_ethernet_link_local_ip, is_rfc1918_ip,
-    is_tailscale_cgnat_ip, is_trusted_rpc_peer_ip, normalize_rpc_ip, validate_rpc_bind_ip,
+    decode_activations_for_header_into, decode_scaled_fp8_e4m3_into, decode_with_token_ids,
+    encode_activations, encode_scaled_fp8_e4m3_into, encode_with_token_ids, flags,
+    is_direct_ethernet_link_local_ip, is_rfc1918_ip, is_tailscale_cgnat_ip,
+    is_trusted_rpc_peer_ip, normalize_rpc_ip, split_token_ids_prefix, validate_rpc_bind_ip,
     validate_rpc_peer_ip, AlignedFrameBuffer, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload,
     KvRollbackPayload, LanLinkProfile, LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest,
     NegotiateCapsResponse, OfrpWireCodec, OpKind, PingPayload, ProtocolError, RpcErrorCode,
-    RpcStageFrameHeader, WireDtype, OFRP_FLAG_SCALED_FP8, OFRP_HEADER_BYTES, OFRP_MAGIC,
-    OFRP_PROTOCOL_VER, OFRP_PROTOCOL_VER_V1,
+    RpcStageFrameHeader, WireDtype, OFRP_FLAG_SCALED_FP8, OFRP_FLAG_WITH_TOKEN_IDS,
+    OFRP_HEADER_BYTES, OFRP_MAGIC, OFRP_PROTOCOL_VER, OFRP_PROTOCOL_VER_V1,
 };
 pub use server::{
     spawn_rpc_server, PassthroughStageExecutor, RpcServerConfig, RpcServerHandle, RpcServerMetrics,
@@ -88,12 +89,14 @@ mod tests {
                 wire_dtype: WireDtype::Fp16,
                 device_hint: "CUDA0".to_string(),
                 vram_budget_mb: 14000,
+                contract_digest: [0xAB; 32],
             })
             .await
             .expect("load_plan");
         assert!(plan_resp.ready);
         assert_eq!(plan_resp.layer_start, 20);
         assert_eq!(plan_resp.layer_end, 40);
+        assert_eq!(plan_resp.contract_digest, [0xAB; 32]);
 
         // Verify batched forward stage across Fp16, Bf16, Fp8E4M3, and F32.
         let input: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.5).collect();

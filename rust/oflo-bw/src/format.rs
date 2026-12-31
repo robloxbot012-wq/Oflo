@@ -193,6 +193,7 @@ impl OfloBwExpertSlice {
     const fn matrix_bytes(quant: QuantFormat, layout: RepackLayout, rows: u32, cols: u32) -> usize {
         let bytes = match layout {
             RepackLayout::RawGguf => quant.raw_matrix_bytes(rows as u64, cols as u64),
+            _ if !quant.supports_tile128() => quant.raw_matrix_bytes(rows as u64, cols as u64),
             _ => quant.tile128_matrix_bytes(rows as u64, cols as u64),
         };
         bytes as usize

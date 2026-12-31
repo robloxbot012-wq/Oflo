@@ -15,8 +15,8 @@
 //!     `expert_id` order with zero per-layer heap allocations.
 
 use crate::arch::{
-    apply_rope_neox_f32, rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, LayerFfnKind,
-    LayerMixerKind, ModelArchKind, ModelHyperParams,
+    apply_rope_f32, rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, LayerFfnKind,
+    LayerMixerKind, ModelArchKind, ModelHyperParams, RopePairing, RopeScaling, RopeSpec,
 };
 use std::collections::HashMap;
 
@@ -472,7 +472,45 @@ fn per_head_rms_norm_inplace_f32(
 // Zero-Alloc Partial-RoPE QK-Norm, Sliding-Window GQA, and GLM/Mixtral Routing
 // ============================================================================
 
-/// Fused GLM-4.5-Air per-head QK-RMSNorm + **partial NeoX RoPE** (`rope_dim <= head_dim`),
+/// Fused per-head QK-RMSNorm + orthogonal partial RoPE (`Normal` for GLM-4 / Mixtral, `NeoX` for
+/// GLM-4.5-Air), leaving dimensions `[rope_dim..head_dim]` bit-for-bit untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn glm_qk_norm_and_partial_rope_with_pairing_f32(
+    q: &mut [f32],
+    k: &mut [f32],
+    q_norm_w: Option<&[f32]>,
+    k_norm_w: Option<&[f32]>,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    rope_freq_base: f32,
+    eps: f32,
+    pairing: RopePairing,
+) {
+    if let Some(qw) = q_norm_w {
+        per_head_rms_norm_inplace_f32(q, qw, n_head, head_dim, eps);
+    }
+    if let Some(kw) = k_norm_w {
+        per_head_rms_norm_inplace_f32(k, kw, n_kv_head, head_dim, eps);
+    }
+    let eff_rope = rope_dim.min(head_dim);
+    let spec = RopeSpec {
+        pairing,
+        scaling: RopeScaling::None,
+        rope_dim: eff_rope,
+        rope_offset: 0,
+        freq_base: rope_freq_base,
+        is_inverse: false,
+        nope_temp_scale: 0.0,
+        nope_floor_scale: 0.0,
+    };
+    apply_rope_f32(q, n_head, head_dim, pos, &spec);
+    apply_rope_f32(k, n_kv_head, head_dim, pos, &spec);
+}
+
+/// Fused GLM-4.5-Air per-head QK-RMSNorm + partial NeoX RoPE (`rope_dim <= head_dim`),
 /// leaving dimensions `[rope_dim..head_dim]` bit-for-bit untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn glm_qk_norm_and_partial_rope_f32(
@@ -488,15 +526,20 @@ pub fn glm_qk_norm_and_partial_rope_f32(
     rope_freq_base: f32,
     eps: f32,
 ) {
-    if let Some(qw) = q_norm_w {
-        per_head_rms_norm_inplace_f32(q, qw, n_head, head_dim, eps);
-    }
-    if let Some(kw) = k_norm_w {
-        per_head_rms_norm_inplace_f32(k, kw, n_kv_head, head_dim, eps);
-    }
-    let eff_rope = rope_dim.min(head_dim);
-    apply_rope_neox_f32(q, n_head, head_dim, eff_rope, pos, rope_freq_base);
-    apply_rope_neox_f32(k, n_kv_head, head_dim, eff_rope, pos, rope_freq_base);
+    glm_qk_norm_and_partial_rope_with_pairing_f32(
+        q,
+        k,
+        q_norm_w,
+        k_norm_w,
+        n_head,
+        n_kv_head,
+        head_dim,
+        rope_dim,
+        pos,
+        rope_freq_base,
+        eps,
+        RopePairing::NeoX,
+    );
 }
 
 /// Zero-alloc causal GQA supporting optional sliding window (`Mixtral 8x7B: 4096`, `8x22B / GLM: None`)
@@ -722,13 +765,13 @@ pub fn glm_mixtral_forward_layer_f32(
         }
     }
 
-    // 3. Optional per-head QK-RMSNorm + Partial or Full NeoX RoPE
+    // 3. Optional per-head QK-RMSNorm + Architecture-Correct RoPE (`Normal` for GLM-4 / Mixtral, `NeoX` for GLM-4.5-Air)
     let (qn, kn) = if cfg.use_qk_norm {
         (weights.q_norm, weights.k_norm)
     } else {
         (None, None)
     };
-    glm_qk_norm_and_partial_rope_f32(
+    glm_qk_norm_and_partial_rope_with_pairing_f32(
         &mut scratch.q_buf[..q_dim],
         &mut scratch.k_buf[..kv_dim],
         qn,
@@ -740,6 +783,7 @@ pub fn glm_mixtral_forward_layer_f32(
         pos,
         cfg.rope_freq_base,
         cfg.rms_eps,
+        cfg.arch.default_rope_pairing(),
     );
 
     cache.write_pos(pos, &scratch.k_buf[..kv_dim], &scratch.v_buf[..kv_dim])?;

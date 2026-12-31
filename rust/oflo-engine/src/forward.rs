@@ -15,6 +15,7 @@ use crate::arch::{
     softmax_inplace_f32, softplus_f32, topk_router_canonical_f32, CompiledLayerSpec, LayerFfnKind,
     LayerMixerKind,
 };
+use crate::contract::{TensorId, ValidatedModelContract};
 use crate::graph_compile::{
     compile_execution_plan, CompiledExecutionPlan, HardwareBudgetSpec, RemoteStagePeer,
     StagePlacement,
@@ -22,6 +23,11 @@ use crate::graph_compile::{
 use crate::http_server::{
     ChatMessage, EngineTelemetry, GenerationEvent, GenerationRequest, HttpEngineBackend,
 };
+use crate::runtime_cpu_typed::{
+    forward_token_typed, CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
+};
+use crate::runtime_mla_gpu::{GpuMlaPreloadSource, MlaGpuRuntime};
+use crate::runtime_std_gpu::{GpuPreloadSource, StandardGpuRuntime};
 use crate::sampler::{
     greedy_argmax, sample_token_with_scratch, verify_speculative_chunk, ActiveSamplerState,
     DraftTokenDist, SamplerConfig, SamplerScratch,
@@ -36,9 +42,8 @@ use crate::verify_adapter::{
 };
 use oflo_bw::{LookupTableSpec, NvmeDirectReader, PleEngramPrefetcher};
 use oflo_cpu::{
-    bf16_to_f32, dequant_iq4nl_row, detect_cpu_features, e8m0_to_f32_half, f16_to_f32,
-    fp8_e4m3_to_f32, gemv_matrix, repack_raw_gguf_to_tile128, CpuExpertTask, ExpertWeightsView,
-    HybridMoeExecutor, QuantFormat, SpinPool, WeightLayout, IQ4NL_KVALUES, MXFP4_KVALUES,
+    dequant_iq4nl_row, detect_cpu_features, gemv_matrix, repack_raw_gguf_to_tile128, CpuExpertTask,
+    ExpertWeightsView, HybridMoeExecutor, QuantFormat, QuantFormatCpuExt, SpinPool, WeightLayout,
 };
 use oflo_cuda::{
     abi::OFLO_CACHE_MISS_SENTINEL,
@@ -51,8 +56,8 @@ use oflo_cuda::{
     StreamSet,
 };
 use oflo_gguf::{
-    format_chat_prompt, ChatMessage as GgufChatMessage, ChatTemplateKind, GgufTokenizer,
-    StreamingUtf8Detokenizer,
+    format_chat_prompt_with_options, ChatMessage as GgufChatMessage,
+    ChatTemplateKind, FormattedPrompt, GgufTokenizer, StreamingUtf8Detokenizer,
 };
 use oflo_kv::{
     DevicePtr, HostMemoryBackend, KvDeviceBackend, KvDtype, KvError, MlaCache, MlaConfig, MlaDtype,
@@ -60,10 +65,11 @@ use oflo_kv::{
     SsmStateDtype, StreamHandle,
 };
 use oflo_rpc::{
-    decode_activations, encode_activations, flags, CheckpointSsmPayload, FailoverAction,
-    KvRollbackPayload, LoadPlanRequest, LoadPlanResponse, OfrpWireCodec, OpKind,
-    PeerFailoverConfig, PeerFailoverStateMachine, PeerHealthState, PipelinedStageTransport,
-    PipelinedTransportConfig, RpcErrorCode, RpcStageFrameHeader, StageExecutor, WireDtype,
+    decode_activations_for_header, encode_activations, encode_scaled_fp8_e4m3_into, flags,
+    CheckpointSsmPayload, FailoverAction, KvRollbackPayload, LoadPlanRequest, LoadPlanResponse,
+    OfrpWireCodec, OpKind, PeerFailoverConfig, PeerFailoverStateMachine, PeerHealthState,
+    PipelinedStageTransport, PipelinedTransportConfig, RpcErrorCode, RpcStageFrameHeader,
+    StageExecutor, WireDtype,
 };
 use oflo_tensor::{
     decay_crf_score, should_admit_vram_promotion, ExpertKey, QuantFormat as TensorQuantFormat,
@@ -650,49 +656,25 @@ impl LayerComputeBackend for ReferenceCpuBackend {
 // Real GGUF Weight Store & Zen 5 AVX-512 / Paged-KV / CoW-SSM Hybrid Backend
 // ============================================================================
 
-/// Maps a GGUF `ggml_type` discriminant to [`oflo_cpu::QuantFormat`].
+/// Maps any of the 25 canonical GGUF `ggml_type` discriminants to [`oflo_tensor::QuantFormat`]
+/// (fixing `40=NVFP4`, `43=FP8E4M3`, and supporting `Q4_0..Q3K`).
 pub fn ggml_type_to_quant(ggml_type: u32) -> Result<QuantFormat, String> {
-    match ggml_type {
-        0 => Ok(QuantFormat::F32),
-        1 => Ok(QuantFormat::F16),
-        8 => Ok(QuantFormat::Q8_0),
-        12 => Ok(QuantFormat::Q4K),
-        13 => Ok(QuantFormat::Q5K),
-        14 => Ok(QuantFormat::Q6K),
-        16 => Ok(QuantFormat::IQ2XXS),
-        17 => Ok(QuantFormat::IQ2XS),
-        18 => Ok(QuantFormat::IQ3XXS),
-        19 => Ok(QuantFormat::IQ1S),
-        20 => Ok(QuantFormat::IQ4NL),
-        21 => Ok(QuantFormat::IQ3S),
-        22 => Ok(QuantFormat::IQ2S),
-        23 => Ok(QuantFormat::IQ4XS),
-        29 => Ok(QuantFormat::IQ1M),
-        30 => Ok(QuantFormat::BF16),
-        39 => Ok(QuantFormat::MXFP4),
-        40 => Ok(QuantFormat::FP8E4M3),
-        other => Err(format!("unsupported GGUF ggml_type {other}")),
-    }
+    QuantFormat::from_ggml_type(ggml_type)
+        .ok_or_else(|| format!("unsupported GGUF ggml_type {ggml_type}"))
 }
 
-#[inline]
-fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (scales[j] & 63, scales[j + 4] & 63)
-    } else {
-        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
-        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
-        (sc, m)
-    }
-}
-
-/// Bit-exact GGUF single-row dequantizer (`raw` bytes -> `dst` FP32 slice of length `cols`).
-/// Used for `token_embd.weight` lookup, 1D norm/bias vectors, and Shard-1 `IQ4_NL` PLE rows.
-pub fn dequant_row_f32(raw: &[u8], cols: usize, quant: QuantFormat, dst: &mut [f32]) -> Result<(), String> {
+/// Bit-exact GGUF single-row dequantizer across ALL 25 GGML quant formats (delegating to
+/// canonical `oflo_gguf::ref_dequant::dequant_row_raw_gguf`, zero duplicated math).
+pub fn dequant_row_f32(
+    raw: &[u8],
+    cols: usize,
+    quant: QuantFormat,
+    dst: &mut [f32],
+) -> Result<(), String> {
     if dst.len() < cols {
         return Err(format!("dequant_row_f32 dst len {} < cols {cols}", dst.len()));
     }
-    let blocks = cols / quant.block_elems();
+    let blocks = cols / quant.block_elems_usize();
     let bbytes = quant.raw_block_bytes();
     let need_bytes = blocks * bbytes;
     if raw.len() < need_bytes {
@@ -701,160 +683,12 @@ pub fn dequant_row_f32(raw: &[u8], cols: usize, quant: QuantFormat, dst: &mut [f
             raw.len()
         ));
     }
-    match quant {
-        QuantFormat::F32 => {
-            for (i, ch) in raw[..cols * 4].as_chunks::<4>().0.iter().enumerate() {
-                dst[i] = f32::from_le_bytes(*ch);
-            }
-        }
-        QuantFormat::F16 => {
-            for (i, ch) in raw[..cols * 2].as_chunks::<2>().0.iter().enumerate() {
-                dst[i] = f16_to_f32(u16::from_le_bytes(*ch));
-            }
-        }
-        QuantFormat::BF16 => {
-            for (i, ch) in raw[..cols * 2].as_chunks::<2>().0.iter().enumerate() {
-                dst[i] = bf16_to_f32(u16::from_le_bytes(*ch));
-            }
-        }
-        QuantFormat::FP8E4M3 => {
-            for (i, &b) in raw[..cols].iter().enumerate() {
-                dst[i] = fp8_e4m3_to_f32(b);
-            }
-        }
-        QuantFormat::Q8_0 => {
-            for b in 0..blocks {
-                let blk = &raw[b * 34..(b + 1) * 34];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                for i in 0..32 {
-                    dst[b * 32 + i] = d * ((blk[2 + i] as i8) as f32);
-                }
-            }
-        }
-        QuantFormat::IQ4NL => {
-            dequant_iq4nl_row(&raw[..need_bytes], &mut dst[..cols]);
-        }
-        QuantFormat::MXFP4 => {
-            for b in 0..blocks {
-                let blk = &raw[b * 17..(b + 1) * 17];
-                let d = e8m0_to_f32_half(blk[0]);
-                for j in 0..16 {
-                    let byte = blk[1 + j];
-                    dst[b * 32 + j] = d * (MXFP4_KVALUES[(byte & 0x0F) as usize] as f32);
-                    dst[b * 32 + 16 + j] = d * (MXFP4_KVALUES[(byte >> 4) as usize] as f32);
-                }
-            }
-        }
-        QuantFormat::Q4K => {
-            for b in 0..blocks {
-                let blk = &raw[b * 144..(b + 1) * 144];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qs = &blk[16..144];
-                let mut is = 0usize;
-                for j in 0..4 {
-                    let (sc1, m1) = get_scale_min_k4(is, scales);
-                    let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-                    let d1 = d * (sc1 as f32);
-                    let min1 = dmin * (m1 as f32);
-                    let d2 = d * (sc2 as f32);
-                    let min2 = dmin * (m2 as f32);
-                    let q_slice = &qs[j * 32..(j + 1) * 32];
-                    let base = b * 256 + j * 64;
-                    for l in 0..32 {
-                        dst[base + l] = d1 * ((q_slice[l] & 0x0F) as f32) - min1;
-                        dst[base + 32 + l] = d2 * ((q_slice[l] >> 4) as f32) - min2;
-                    }
-                    is += 2;
-                }
-            }
-        }
-        QuantFormat::Q5K => {
-            for b in 0..blocks {
-                let blk = &raw[b * 176..(b + 1) * 176];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qh = &blk[16..48];
-                let qs = &blk[48..176];
-                let mut is = 0usize;
-                let mut u1: u8 = 1;
-                let mut u2: u8 = 2;
-                for j in 0..4 {
-                    let (sc1, m1) = get_scale_min_k4(is, scales);
-                    let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-                    let d1 = d * (sc1 as f32);
-                    let min1 = dmin * (m1 as f32);
-                    let d2 = d * (sc2 as f32);
-                    let min2 = dmin * (m2 as f32);
-                    let q_slice = &qs[j * 32..(j + 1) * 32];
-                    let base = b * 256 + j * 64;
-                    for l in 0..32 {
-                        let hi1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
-                        let hi2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
-                        dst[base + l] = d1 * (((q_slice[l] & 0x0F) + hi1) as f32) - min1;
-                        dst[base + 32 + l] = d2 * (((q_slice[l] >> 4) + hi2) as f32) - min2;
-                    }
-                    is += 2;
-                    u1 <<= 2;
-                    u2 <<= 2;
-                }
-            }
-        }
-        QuantFormat::Q6K => {
-            for b in 0..blocks {
-                let blk = &raw[b * 210..(b + 1) * 210];
-                let ql = &blk[0..128];
-                let qh = &blk[128..192];
-                let sc = &blk[192..208];
-                let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-                for half in 0..2 {
-                    let ql_h = &ql[half * 64..(half + 1) * 64];
-                    let qh_h = &qh[half * 32..(half + 1) * 32];
-                    let sc_h = &sc[half * 8..(half + 1) * 8];
-                    let base = b * 256 + half * 128;
-                    for l in 0..32 {
-                        let is = l / 16;
-                        let q1 = (((ql_h[l] & 0x0F) | ((qh_h[l] & 0x03) << 4)) as i32) - 32;
-                        let q2 = (((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 0x03) << 4)) as i32) - 32;
-                        let q3 = (((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) as i32) - 32;
-                        let q4 = (((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) as i32) - 32;
-                        dst[base + l] = d * ((sc_h[is] as i8) as f32) * (q1 as f32);
-                        dst[base + l + 32] = d * ((sc_h[is + 2] as i8) as f32) * (q2 as f32);
-                        dst[base + l + 64] = d * ((sc_h[is + 4] as i8) as f32) * (q3 as f32);
-                        dst[base + l + 96] = d * ((sc_h[is + 6] as i8) as f32) * (q4 as f32);
-                    }
-                }
-            }
-        }
-        QuantFormat::IQ4XS => {
-            for b in 0..blocks {
-                let blk = &raw[b * 136..(b + 1) * 136];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
-                let scales_l = &blk[4..8];
-                let qs = &blk[8..136];
-                for ib in 0..8 {
-                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
-                        | ((((scales_h >> (2 * ib)) & 0x03) as u8) << 4)) as i32;
-                    let dl = d * ((ls - 32) as f32);
-                    let q = &qs[ib * 16..(ib + 1) * 16];
-                    let base = b * 256 + ib * 32;
-                    for j in 0..16 {
-                        dst[base + j] = dl * (IQ4NL_KVALUES[(q[j] & 0x0F) as usize] as f32);
-                        dst[base + 16 + j] = dl * (IQ4NL_KVALUES[(q[j] >> 4) as usize] as f32);
-                    }
-                }
-            }
-        }
-        other => {
-            return Err(format!(
-                "dequant_row_f32 not implemented for rare embedding quant {other:?}"
-            ));
-        }
+    if quant == QuantFormat::IQ4NL {
+        dequant_iq4nl_row(&raw[..need_bytes], &mut dst[..cols]);
+        return Ok(());
     }
-    Ok(())
+    oflo_gguf::ref_dequant::dequant_row_raw_gguf(&raw[..need_bytes], cols, quant, &mut dst[..cols])
+        .map_err(|e| format!("dequant_row_raw_gguf({quant:?}): {e}"))
 }
 
 /// Positioned read helper (`FileExt::seek_read` on Windows, `FileExt::read_at` on Unix)
@@ -1297,7 +1131,7 @@ impl GgufWeightStore {
             .ok_or_else(|| format!("missing GGUF 1D tensor '{name}'"))?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let n_elems: usize = meta.dims.iter().product::<u64>() as usize;
-        let n_bytes = (n_elems / quant.block_elems()) * quant.raw_block_bytes();
+        let n_bytes = (n_elems / quant.block_elems_usize()) * quant.raw_block_bytes();
         let mut raw = vec![0u8; n_bytes];
         self.read_slice_into(name, 0, &mut raw)?;
         let mut vals = vec![0.0_f32; n_elems];
@@ -1329,29 +1163,74 @@ impl GgufWeightStore {
         {
             return Ok((Arc::clone(hit), rows, cols, quant, *layout));
         }
-        let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
         let total = rows * row_bytes;
         let mut raw = vec![0u8; total];
         self.read_slice_into(name, 0, &mut raw)?;
-        let (final_buf, layout) =
-            if !quant.is_dense() && quant.tile128_k() > 0 && cols.is_multiple_of(quant.tile128_k()) {
-                (
-                    repack_raw_gguf_to_tile128(&raw, rows, cols, quant),
-                    WeightLayout::Tile128SoA,
-                )
-            } else {
-                (raw, WeightLayout::RawGguf)
-            };
+        let (final_buf, layout) = if quant.supports_tile128()
+            && quant.tile128_k_usize() > 0
+            && cols.is_multiple_of(quant.tile128_k_usize())
+        {
+            (
+                repack_raw_gguf_to_tile128(&raw, rows, cols, quant),
+                WeightLayout::Tile128SoA,
+            )
+        } else {
+            (raw, WeightLayout::RawGguf)
+        };
         let total_final = final_buf.len();
         let arc = Arc::new(final_buf);
-        // Cache hot static tensors (up to 512 MiB so output.weight stays RAM-hot between tokens).
-        if total_final <= 512 * 1024 * 1024 {
+        // Cache hot static tensors (up to 2 GiB so large-vocab output.weight like
+        // Muse-Glimmer 202K (~849 MiB) and DeepSeek-V4.1 stays RAM-hot between tokens).
+        if total_final <= 2048 * 1024 * 1024 {
             self.static_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.to_string(), (Arc::clone(&arc), layout));
         }
         Ok((arc, rows, cols, quant, layout))
+    }
+
+    /// Loads & caches a full 3D static tensor `[ne0, ne1, ne2]` in raw GGUF bytes without
+    /// truncating `dims[2]` (fixes 3D `attn_k_b`, `attn_v_b`, and `attn_out_a`!).
+    /// Returns `(bytes, ne0, ne1, ne2, slice_bytes, quant)`.
+    #[allow(clippy::type_complexity)]
+    pub fn get_tensor_3d_bytes(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Vec<u8>>, usize, usize, usize, usize, QuantFormat), String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing GGUF 3D tensor '{name}'"))?;
+        let quant = ggml_type_to_quant(meta.ggml_type)?;
+        let ne0 = meta.dims.first().copied().unwrap_or(0) as usize;
+        let ne1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+        let ne2 = meta.dims.get(2).copied().unwrap_or(1) as usize;
+        let row_bytes = (ne0 / quant.block_elems_usize()) * quant.raw_block_bytes();
+        let slice_bytes = ne1 * row_bytes;
+        let total_bytes = ne2 * slice_bytes;
+        let cache_key = format!("__3d_raw__:{name}");
+        if let Some((hit, _)) = self
+            .static_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            if hit.len() == total_bytes {
+                return Ok((Arc::clone(hit), ne0, ne1, ne2, slice_bytes, quant));
+            }
+        }
+        let mut raw = vec![0u8; total_bytes];
+        self.read_slice_into(name, 0, &mut raw)?;
+        let arc = Arc::new(raw);
+        if total_bytes <= 2048 * 1024 * 1024 {
+            self.static_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, (Arc::clone(&arc), WeightLayout::RawGguf));
+        }
+        Ok((arc, ne0, ne1, ne2, slice_bytes, quant))
     }
 
     /// Fast lock-amortized DDR5 cache lookup for an expert triple `(gate, up, down)` under ONE
@@ -1413,7 +1292,7 @@ impl GgufWeightStore {
         {
             return Ok((Arc::clone(hit), rows, cols, quant, *layout));
         }
-        let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
         let slice_bytes = rows * row_bytes;
         if let Some(ref pc) = self.persist_slabs {
             if let Some((persisted, lay)) = pc.read_if_present(name, expert_id, slice_bytes) {
@@ -1422,15 +1301,17 @@ impl GgufWeightStore {
         }
         let mut buf = vec![0u8; slice_bytes];
         self.read_slice_into(name, (expert_id * slice_bytes) as u64, &mut buf)?;
-        let (final_buf, layout) =
-            if !quant.is_dense() && quant.tile128_k() > 0 && cols.is_multiple_of(quant.tile128_k()) {
-                (
-                    repack_raw_gguf_to_tile128(&buf, rows, cols, quant),
-                    WeightLayout::Tile128SoA,
-                )
-            } else {
-                (buf, WeightLayout::RawGguf)
-            };
+        let (final_buf, layout) = if quant.supports_tile128()
+            && quant.tile128_k_usize() > 0
+            && cols.is_multiple_of(quant.tile128_k_usize())
+        {
+            (
+                repack_raw_gguf_to_tile128(&buf, rows, cols, quant),
+                WeightLayout::Tile128SoA,
+            )
+        } else {
+            (buf, WeightLayout::RawGguf)
+        };
         let arc = Arc::new(final_buf);
         if let Some(ref pc) = self.persist_slabs {
             pc.enqueue_persist(name, expert_id, layout, &arc);
@@ -1451,9 +1332,25 @@ impl GgufWeightStore {
             .tensors
             .get(name)
             .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
+        let rows = meta.dims.get(1).copied().unwrap_or(1) as usize;
+        self.read_expert_slice_rows(name, expert_id, rows)
+    }
+
+    /// Reads slice `expert_id` of `rows` contiguous rows (`cols = dims[0]`) from a 3D MoE tensor
+    /// `(cols, rows, n_slices)` OR a packed 2D grouped tensor `(cols, rows * n_slices)` such as
+    /// DeepSeek-V4.1 `blk.{il}.attn_output_a.weight` (`deepseek4.cpp:102-104`).
+    pub fn read_expert_slice_rows(
+        &self,
+        name: &str,
+        expert_id: usize,
+        rows: usize,
+    ) -> Result<MatrixBytesEntry, String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let cols = meta.dims.first().copied().unwrap_or(0) as usize;
-        let rows = meta.dims.get(1).copied().unwrap_or(1) as usize;
         let key = (name.to_string(), expert_id);
         if let Some((hit, layout)) = self
             .expert_cache
@@ -1465,7 +1362,7 @@ impl GgufWeightStore {
             return Ok((Arc::clone(hit), rows, cols, quant, *layout));
         }
         self.expert_cache_misses.fetch_add(1, Ordering::Relaxed);
-        let row_bytes = (cols / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
         let slice_bytes = rows * row_bytes;
         let (final_buf, layout) = if let Some((persisted, lay)) = self
             .persist_slabs
@@ -1476,7 +1373,10 @@ impl GgufWeightStore {
         } else {
             let mut buf = vec![0u8; slice_bytes];
             self.read_slice_into(name, (expert_id * slice_bytes) as u64, &mut buf)?;
-            if !quant.is_dense() && quant.tile128_k() > 0 && cols.is_multiple_of(quant.tile128_k()) {
+            if quant.supports_tile128()
+                && quant.tile128_k_usize() > 0
+                && cols.is_multiple_of(quant.tile128_k_usize())
+            {
                 (
                     repack_raw_gguf_to_tile128(&buf, rows, cols, quant),
                     WeightLayout::Tile128SoA,
@@ -3305,6 +3205,20 @@ impl CudaGpuRuntime {
         budget
             .try_reserve(VramAllocationKind::GraphWorkspace, bytes)
             .is_ok()
+    }
+
+    /// Strictly reserves GDDR7 VRAM through both `WddmVramBudget` and the live DXGI guard
+    /// (guaranteeing `0.0 MiB` Windows WDDM Shared GPU Memory spill for non-Qwen4 GPU runtimes).
+    pub fn try_reserve_vram(&self, kind: VramAllocationKind, bytes: u64) -> bool {
+        if let Some(ref g) = self.dxgi_guard {
+            let mut guard = g.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.refresh_from_dxgi();
+            if guard.non_local_spill_delta_bytes() > 0 {
+                return false;
+            }
+        }
+        let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.try_reserve(kind, bytes).is_ok()
     }
 
     /// Allocates ONE contiguous WDDM-guarded GDDR7 VRAM slab pool with **exact per-layer
@@ -5679,12 +5593,18 @@ impl CudaGpuRuntime {
         let u_rows = um.dims[1] as usize;
         let d_cols = dm.dims[0] as usize;
         let d_rows = dm.dims[1] as usize;
-        let gl = if !gq.is_dense() && gq.tile128_k() > 0 && g_cols.is_multiple_of(gq.tile128_k()) {
+        let gl = if gq.supports_tile128()
+            && gq.tile128_k_usize() > 0
+            && g_cols.is_multiple_of(gq.tile128_k_usize())
+        {
             WeightLayout::Tile128SoA
         } else {
             WeightLayout::RawGguf
         };
-        let dl = if !dq.is_dense() && dq.tile128_k() > 0 && d_cols.is_multiple_of(dq.tile128_k()) {
+        let dl = if dq.supports_tile128()
+            && dq.tile128_k_usize() > 0
+            && d_cols.is_multiple_of(dq.tile128_k_usize())
+        {
             WeightLayout::Tile128SoA
         } else {
             WeightLayout::RawGguf
@@ -5695,9 +5615,9 @@ impl CudaGpuRuntime {
         let Some(layer_stride) = pool.layer_stride(layer_idx) else {
             return Ok(None);
         };
-        let gb = g_rows * (g_cols / gq.block_elems()) * gq.raw_block_bytes();
-        let ub = u_rows * (u_cols / uq.block_elems()) * uq.raw_block_bytes();
-        let db = d_rows * (d_cols / dq.block_elems()) * dq.raw_block_bytes();
+        let gb = g_rows * (g_cols / gq.block_elems_usize()) * gq.raw_block_bytes();
+        let ub = u_rows * (u_cols / uq.block_elems_usize()) * uq.raw_block_bytes();
+        let db = d_rows * (d_cols / dq.block_elems_usize()) * dq.raw_block_bytes();
         let up_off = align_up(gb, 256);
         let down_off = align_up(up_off + ub, 256);
         if down_off + db > layer_stride {
@@ -12528,11 +12448,12 @@ impl CudaGpuRuntime {
                     } else {
                         // ZERO-COPY 4x SUB-GEMM + WY PREFILL (eliminates 96 MiB/L qkv_gate D2H/H2D!)
                         let slice_byte_off = |row_start: usize| -> u64 {
-                            if !qq.is_dense() && ql == WeightLayout::Tile128SoA {
-                                let k_tiles = q_cols / qq.tile128_k();
-                                ((row_start / 32) * k_tiles * qq.tile128_bytes()) as u64
+                            if qq.supports_tile128() && ql == WeightLayout::Tile128SoA {
+                                let k_tiles = q_cols / qq.tile128_k_usize();
+                                ((row_start / 32) * k_tiles * qq.tile128_bytes_usize()) as u64
                             } else {
-                                let row_bytes = (q_cols / qq.block_elems()) * qq.raw_block_bytes();
+                                let row_bytes =
+                                    (q_cols / qq.block_elems_usize()) * qq.raw_block_bytes();
                                 (row_start * row_bytes) as u64
                             }
                         };
@@ -14916,27 +14837,7 @@ impl CudaGpuRuntime {
 }
 
 fn quant_to_cuda_format(q: QuantFormat) -> Option<OfloQuantFormat> {
-    Some(match q {
-        QuantFormat::F32 => OfloQuantFormat::F32,
-        QuantFormat::F16 => OfloQuantFormat::F16,
-        QuantFormat::BF16 => OfloQuantFormat::BF16,
-        QuantFormat::FP8E4M3 => OfloQuantFormat::FP8E4M3,
-        QuantFormat::Q8_0 => OfloQuantFormat::Q8_0,
-        QuantFormat::Q4K => OfloQuantFormat::Q4K,
-        QuantFormat::Q5K => OfloQuantFormat::Q5K,
-        QuantFormat::Q6K => OfloQuantFormat::Q6K,
-        QuantFormat::IQ4XS => OfloQuantFormat::IQ4XS,
-        QuantFormat::IQ4NL => OfloQuantFormat::IQ4NL,
-        QuantFormat::IQ3S => OfloQuantFormat::IQ3S,
-        QuantFormat::IQ3XXS => OfloQuantFormat::IQ3XXS,
-        QuantFormat::IQ2XXS => OfloQuantFormat::IQ2XXS,
-        QuantFormat::IQ2XS => OfloQuantFormat::IQ2XS,
-        QuantFormat::IQ2S => OfloQuantFormat::IQ2S,
-        QuantFormat::IQ1S => OfloQuantFormat::IQ1S,
-        QuantFormat::IQ1M => OfloQuantFormat::IQ1M,
-        QuantFormat::MXFP4 => OfloQuantFormat::MXFP4,
-        QuantFormat::NVFP4 => OfloQuantFormat::NVFP4,
-    })
+    Some(OfloQuantFormat::from(q))
 }
 
 #[derive(Default)]
@@ -14978,6 +14879,246 @@ pub struct GgufCpuHybridBackend {
     layer_to_attn_idx: Vec<Option<usize>>,
     layer_to_ssm_idx: Vec<Option<usize>>,
     seq_kv_len: Mutex<HashMap<u32, usize>>,
+    /// Validated model contract for all non-Qwen4Exp architectures (DeepSeek-V4.1, DeepSeek-V2/V3,
+    /// Muse-Glimmer, Qwen2/3/3.5, Llama3/4, GLM-4/4.5, Mixtral, Gemma). `None` for Qwen4Exp.
+    validated_contract: Option<Arc<ValidatedModelContract>>,
+    /// Plan-specialized hybrid GPU+CPU runtime for standard GQA/Dense/Hybrid architectures.
+    typed_gpu_std: Option<Mutex<StandardGpuRuntime>>,
+    /// Plan-specialized GPU+Hybrid runtime for DeepSeek-V2/V3 absorbed MLA and DeepSeek-V4.1.
+    typed_gpu_mla: Option<Mutex<MlaGpuRuntime>>,
+    /// Per-sequence canonical CPU state fallback when GPU runtime is unavailable.
+    typed_cpu_states: Mutex<HashMap<u32, CpuTypedState>>,
+    /// Reusable canonical CPU scratch fallback when GPU runtime is unavailable.
+    typed_cpu_scratch: Mutex<Option<CpuTypedScratch>>,
+}
+
+/// Zero-copy adapter connecting [`GgufWeightStore`] + [`SpinPool`] + [`ValidatedModelContract`]
+/// to [`CpuTypedWeightReader`], [`GpuPreloadSource`], and [`GpuMlaPreloadSource`].
+struct GgufStoreTypedReader<'a> {
+    store: &'a GgufWeightStore,
+    pool: &'a SpinPool,
+    contract: &'a ValidatedModelContract,
+    embed_cache: Option<&'a RwLock<HashMap<u32, Vec<f32>>>>,
+}
+
+impl<'a> GgufStoreTypedReader<'a> {
+    #[inline]
+    fn name(&self, id: TensorId) -> &str {
+        self.contract.tensor(id).name.as_str()
+    }
+}
+
+impl CpuTypedWeightReader for GgufStoreTypedReader<'_> {
+    fn gather_row_f32(&self, id: TensorId, row_idx: usize, out: &mut [f32]) -> Result<(), String> {
+        let name = self.name(id);
+        if name == "token_embd.weight" {
+            if let Some(cache_lock) = self.embed_cache {
+                let cache = cache_lock.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(row) = cache.get(&(row_idx as u32)) {
+                    let n = out.len().min(row.len());
+                    out[..n].copy_from_slice(&row[..n]);
+                    return Ok(());
+                }
+            }
+        }
+        let meta = self
+            .store
+            .meta(name)
+            .ok_or_else(|| format!("missing GGUF embedding tensor '{name}'"))?;
+        let quant = ggml_type_to_quant(meta.ggml_type)?;
+        let cols = meta.dims.first().copied().unwrap_or(0) as usize;
+        let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
+        let mut raw_row = vec![0u8; row_bytes];
+        let rel_off = (row_idx as u64) * (row_bytes as u64);
+        self.store.read_slice_into(name, rel_off, &mut raw_row)?;
+        let mut row_f32 = vec![0.0_f32; cols];
+        dequant_row_f32(&raw_row, cols, quant, &mut row_f32)?;
+        let n = out.len().min(cols);
+        out[..n].copy_from_slice(&row_f32[..n]);
+        if name == "token_embd.weight" {
+            if let Some(cache_lock) = self.embed_cache {
+                let mut cache = cache_lock.write().unwrap_or_else(|e| e.into_inner());
+                if cache.len() < 4096 {
+                    cache.insert(row_idx as u32, row_f32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_1d_f32(&self, id: TensorId, out: &mut [f32]) -> Result<(), String> {
+        let name = self.name(id);
+        let vals = self.store.get_f32_vec(name)?;
+        let n = out.len().min(vals.len());
+        out[..n].copy_from_slice(&vals[..n]);
+        Ok(())
+    }
+
+    fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String> {
+        let name = self.name(id);
+        let (bytes, rows, cols, quant, layout) = self.store.get_matrix_bytes(name)?;
+        if cols != x.len() || rows != out.len() {
+            return Err(format!(
+                "matvec_2d shape mismatch for '{name}': weight [{rows}, {cols}] vs x[{}] -> out[{}]",
+                x.len(),
+                out.len()
+            ));
+        }
+        gemv_matrix(
+            Some(self.pool),
+            &bytes,
+            x,
+            out,
+            rows,
+            cols,
+            quant,
+            layout,
+        );
+        Ok(())
+    }
+
+    fn matvec_2d_scaled_add(
+        &self,
+        id: TensorId,
+        x: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let mut tmp = vec![0.0_f32; out.len()];
+        self.matvec_2d(id, x, &mut tmp)?;
+        for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
+            *dst += scale * v;
+        }
+        Ok(())
+    }
+
+    fn matvec_3d_slice(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        transposed: bool,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let name = self.name(id);
+        if !transposed {
+            // Support both native 3D `[cols, rows, n_slices]` AND 2D reshaped grouped tensors
+            // `[cols, rows * n_slices]` (e.g., DeepSeek-V4.1 `blk.{il}.attn_output_a.weight`).
+            let (bytes, rows, cols, quant, layout) =
+                if let Some(meta) = self.store.meta(name) {
+                    let dim1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+                    if meta.dims.len() == 2 && dim1 > out.len() && dim1.is_multiple_of(out.len()) {
+                        self.store.read_expert_slice_rows(name, slice_idx, out.len())?
+                    } else {
+                        self.store.read_expert_slice(name, slice_idx)?
+                    }
+                } else {
+                    self.store.read_expert_slice(name, slice_idx)?
+                };
+            if cols != x.len() || rows != out.len() {
+                return Err(format!(
+                    "matvec_3d_slice shape mismatch for '{name}[{slice_idx}]': [{rows}, {cols}] vs x[{}] -> out[{}]",
+                    x.len(),
+                    out.len()
+                ));
+            }
+            gemv_matrix(
+                Some(self.pool),
+                &bytes,
+                x,
+                out,
+                rows,
+                cols,
+                quant,
+                layout,
+            );
+            return Ok(());
+        }
+        // Transposed 3D slice: GGML layout [ne0=out_dim, ne1=in_dim, ne2]
+        let (bytes, ne0, ne1, ne2, slice_bytes, quant) = self.store.get_tensor_3d_bytes(name)?;
+        if slice_idx >= ne2 || ne1 != x.len() || ne0 != out.len() {
+            return Err(format!(
+                "matvec_3d_slice(T) shape mismatch for '{name}[{slice_idx}/{ne2}]': [{ne0}, {ne1}] vs x[{}] -> out[{}]",
+                x.len(),
+                out.len()
+            ));
+        }
+        let slice = &bytes[slice_idx * slice_bytes..(slice_idx + 1) * slice_bytes];
+        let row_bytes = (ne0 / quant.block_elems_usize()) * quant.raw_block_bytes();
+        out.fill(0.0);
+        let mut row_f32 = vec![0.0_f32; ne0];
+        for (r, &xr) in x.iter().enumerate() {
+            if xr == 0.0 {
+                continue;
+            }
+            let row_raw = &slice[r * row_bytes..(r + 1) * row_bytes];
+            dequant_row_f32(row_raw, ne0, quant, &mut row_f32)?;
+            for (dst, &w) in out.iter_mut().zip(row_f32.iter()) {
+                *dst += w * xr;
+            }
+        }
+        Ok(())
+    }
+
+    fn matvec_3d_slice_scaled_add(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        x: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let mut tmp = vec![0.0_f32; out.len()];
+        self.matvec_3d_slice(id, slice_idx, false, x, &mut tmp)?;
+        for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
+            *dst += scale * v;
+        }
+        Ok(())
+    }
+
+    fn load_2d_raw_for_gpu(
+        &self,
+        id: TensorId,
+    ) -> Result<Option<crate::runtime_std_gpu::LoadedMatrix2d>, String> {
+        self.store.get_matrix_bytes(self.name(id)).map(Some)
+    }
+}
+
+impl GpuPreloadSource for GgufStoreTypedReader<'_> {
+    fn load_1d_f32(&self, id: TensorId) -> Result<Vec<f32>, String> {
+        let vals = self.store.get_f32_vec(self.name(id))?;
+        Ok((*vals).clone())
+    }
+
+    fn load_2d_bytes(
+        &self,
+        id: TensorId,
+    ) -> Result<(Arc<Vec<u8>>, usize, usize, QuantFormat, WeightLayout), String> {
+        self.store.get_matrix_bytes(self.name(id))
+    }
+
+    fn matrix_2d_byte_len(&self, id: TensorId) -> Option<u64> {
+        let m = self.store.meta(self.name(id))?;
+        let quant = QuantFormat::from_ggml_type(m.ggml_type)?;
+        let cols = m.dims.first().copied().unwrap_or(0) as usize;
+        let rows = m.dims.get(1).copied().unwrap_or(1) as usize;
+        let bs = quant.block_elems_usize().max(1);
+        let row_bytes = (cols.div_ceil(bs)) * quant.raw_block_bytes();
+        // Add small Tile128SoA header/alignment headroom so atomic layer reservation never underestimates.
+        Some((rows as u64).saturating_mul(row_bytes as u64).saturating_add(128 * 1024))
+    }
+
+    fn evict_host_2d(&self, id: TensorId) {
+        self.store.evict_static_host_copy(self.name(id));
+    }
+}
+
+impl GpuMlaPreloadSource for GgufStoreTypedReader<'_> {
+    fn load_3d_raw_bytes(&self, id: TensorId) -> Result<(Arc<Vec<u8>>, usize, QuantFormat), String> {
+        let (bytes, _ne0, _ne1, _ne2, slice_bytes, quant) =
+            self.store.get_tensor_3d_bytes(self.name(id))?;
+        Ok((bytes, slice_bytes, quant))
+    }
 }
 
 impl GgufCpuHybridBackend {
@@ -15085,8 +15226,77 @@ impl GgufCpuHybridBackend {
             None
         };
 
+        let validated_contract = discovered.validated_contract.clone().map(Arc::new);
+        let mut typed_gpu_std: Option<Mutex<StandardGpuRuntime>> = None;
+        let mut typed_gpu_mla: Option<Mutex<MlaGpuRuntime>> = None;
+
         let cuda = CudaGpuRuntime::try_init(0, hp.embedding_length, plan.memory.usable_vram_bytes);
-        if let Some(ref cu) = cuda {
+        if let Some(ref contract) = validated_contract {
+            // Plan-specialized GPU+Hybrid runtime for all validated non-Qwen4Exp models
+            // (Muse-Glimmer, DeepSeek-V2/V3/V4.1, Qwen2/3/3.5, Llama3/4, GLM-4/4.5, Mixtral, Gemma).
+            // Strictly respects `WddmVramBudget` (`0.0 MiB` DXGI spill) by reserving via `try_reserve_vram`.
+            if let Some(ref cu) = cuda {
+                if cu.has_loaded_kernels() {
+                    let reader = GgufStoreTypedReader {
+                        store: &store,
+                        pool: &pool,
+                        contract,
+                        embed_cache: None,
+                    };
+                    let default_max_seq = std::env::var("OFLO_MAX_SEQ_LEN")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(4096);
+                    let max_seq_len = contract
+                        .context_length
+                        .min(default_max_seq)
+                        .max(256);
+                    let is_mla_family = contract.dsv41_hc_mult.is_some()
+                        || contract
+                            .layers
+                            .iter()
+                            .any(|l| matches!(l.mixer, crate::contract::ValidatedMixer::Mla(_)));
+                    let headroom_bytes: u64 = 128 * MIB;
+                    let mut reserve_vram = |bytes: u64| -> bool {
+                        if cu.remaining_vram_bytes() < bytes.saturating_add(headroom_bytes) {
+                            return false;
+                        }
+                        cu.try_reserve_vram(VramAllocationKind::StaticWeights, bytes)
+                    };
+                    if is_mla_family {
+                        match MlaGpuRuntime::try_new(
+                            Arc::clone(&cu.ctx),
+                            contract,
+                            max_seq_len,
+                            &reader,
+                            &mut reserve_vram,
+                        ) {
+                            Ok(rt) => typed_gpu_mla = Some(Mutex::new(rt)),
+                            Err(e) => {
+                                eprintln!(
+                                    "[oflo-engine] MlaGpuRuntime init skipped ({e}); using canonical CPU runtime"
+                                );
+                            }
+                        }
+                    } else {
+                        match StandardGpuRuntime::try_new(
+                            Arc::clone(&cu.ctx),
+                            contract,
+                            max_seq_len,
+                            &reader,
+                            &mut reserve_vram,
+                        ) {
+                            Ok(rt) => typed_gpu_std = Some(Mutex::new(rt)),
+                            Err(e) => {
+                                eprintln!(
+                                    "[oflo-engine] StandardGpuRuntime init skipped ({e}); using canonical CPU runtime"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ref cu) = cuda {
             if cu.has_loaded_kernels() {
                 if ssm_n > 0 {
                     cu.init_gpu_ssm(
@@ -15132,9 +15342,9 @@ impl GgufCpuHybridBackend {
                             continue;
                         }
                         if let Some(meta) = store.meta(tname) {
-                            if meta.dims.len() >= 2 && !role.ends_with("conv1d") {
+                            if meta.dims.len() == 2 && !role.ends_with("conv1d") {
                                 static_2d_names.push(tname.clone());
-                            } else {
+                            } else if meta.dims.len() <= 1 || role.ends_with("conv1d") {
                                 static_1d_names.push(tname.clone());
                             }
                         }
@@ -15222,13 +15432,13 @@ impl GgufCpuHybridBackend {
                                     ggml_type_to_quant(dm.ggml_type),
                                 ) {
                                     let gb = (gm.dims[1] as usize)
-                                        * ((gm.dims[0] as usize) / gq.block_elems())
+                                        * ((gm.dims[0] as usize) / gq.block_elems_usize())
                                         * gq.raw_block_bytes();
                                     let ub = (um.dims[1] as usize)
-                                        * ((um.dims[0] as usize) / uq.block_elems())
+                                        * ((um.dims[0] as usize) / uq.block_elems_usize())
                                         * uq.raw_block_bytes();
                                     let db = (dm.dims[1] as usize)
-                                        * ((dm.dims[0] as usize) / dq.block_elems())
+                                        * ((dm.dims[0] as usize) / dq.block_elems_usize())
                                         * dq.raw_block_bytes();
                                     let up_off = align_up(gb, 256);
                                     let dn_off = align_up(up_off + ub, 256);
@@ -15331,7 +15541,138 @@ impl GgufCpuHybridBackend {
             layer_to_attn_idx,
             layer_to_ssm_idx,
             seq_kv_len: Mutex::new(HashMap::new()),
+            validated_contract,
+            typed_gpu_std,
+            typed_gpu_mla,
+            typed_cpu_states: Mutex::new(HashMap::new()),
+            typed_cpu_scratch: Mutex::new(None),
         })
+    }
+
+    /// Executes a chunk of tokens through the validated non-Qwen4Exp runtime (`StandardGpuRuntime`,
+    /// `MlaGpuRuntime`, or zero-alloc canonical CPU `forward_token_typed`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_validated_chunk(
+        &self,
+        contract: &ValidatedModelContract,
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+        compute_lm_head: bool,
+        return_all_logits: bool,
+        logits_dst: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let vocab = contract.vocab_size;
+        let reader = GgufStoreTypedReader {
+            store: &self.store,
+            pool: &self.pool,
+            contract,
+            embed_cache: Some(&self.embed_row_cache),
+        };
+        if return_all_logits && compute_lm_head {
+            logits_dst.resize(tokens.len() * vocab, 0.0);
+        } else if compute_lm_head {
+            logits_dst.resize(vocab, 0.0);
+        } else {
+            logits_dst.clear();
+        }
+        let mut scratch_row = vec![0.0_f32; vocab];
+
+        // Dispatch: StandardGpuRuntime -> MlaGpuRuntime -> Canonical CPU runtime_cpu_typed
+        if let (Some(ref gpu_mtx), Some(ref cu)) = (&self.typed_gpu_std, &self.cuda) {
+            if let Some(ref disp) = cu.dispatcher {
+                if cu.is_cuda_healthy() {
+                    let mut rt = gpu_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    let stream = cu.streams.compute.raw();
+                    rt.forward_tokens(
+                        disp,
+                        stream,
+                        contract,
+                        &reader,
+                        seq_id,
+                        start_pos,
+                        tokens,
+                        compute_lm_head,
+                        return_all_logits,
+                        logits_dst,
+                        None,
+                    )?;
+                    self.seq_kv_len
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(seq_id, start_pos + tokens.len());
+                    return Ok(());
+                }
+            }
+        }
+        if let (Some(ref mla_mtx), Some(ref cu)) = (&self.typed_gpu_mla, &self.cuda) {
+            if let Some(ref disp) = cu.dispatcher {
+                if cu.is_cuda_healthy() {
+                    let mut rt = mla_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    let stream = cu.streams.compute.raw();
+                    for (ti, &tok) in tokens.iter().enumerate() {
+                        let pos = start_pos + ti;
+                        let need_logits =
+                            compute_lm_head && (return_all_logits || ti + 1 == tokens.len());
+                        let dst: &mut [f32] = if return_all_logits && compute_lm_head {
+                            &mut logits_dst[ti * vocab..(ti + 1) * vocab]
+                        } else if compute_lm_head && ti + 1 == tokens.len() {
+                            &mut logits_dst[..vocab]
+                        } else {
+                            &mut scratch_row[..vocab]
+                        };
+                        rt.forward_token(
+                            disp,
+                            stream,
+                            contract,
+                            &reader,
+                            seq_id,
+                            tok,
+                            pos,
+                            need_logits,
+                            dst,
+                            None,
+                        )?;
+                    }
+                    self.seq_kv_len
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(seq_id, start_pos + tokens.len());
+                    return Ok(());
+                }
+            }
+        }
+
+        // Canonical zero-alloc CPU path (covers every architecture & CPU-only hosts)
+        let max_seq_len = contract.context_length.min(8192).max(start_pos + tokens.len() + 64);
+        let mut states = self
+            .typed_cpu_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = states
+            .entry(seq_id)
+            .or_insert_with(|| CpuTypedState::new(contract, max_seq_len));
+        let mut sc_guard = self
+            .typed_cpu_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sc = sc_guard.get_or_insert_with(|| CpuTypedScratch::new(contract, max_seq_len));
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + ti;
+            let dst: &mut [f32] = if return_all_logits && compute_lm_head {
+                &mut logits_dst[ti * vocab..(ti + 1) * vocab]
+            } else if compute_lm_head && ti + 1 == tokens.len() {
+                &mut logits_dst[..vocab]
+            } else {
+                &mut scratch_row[..vocab]
+            };
+            forward_token_typed(contract, &reader, state, sc, tok, pos, dst, None)?;
+        }
+        self.seq_kv_len
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(seq_id, start_pos + tokens.len());
+        Ok(())
     }
 
     /// Cached FP32 token embedding lookup (`<= 4096` hot rows = `<= 32 MiB` RAM) eliminating
@@ -15354,7 +15695,7 @@ impl GgufCpuHybridBackend {
             .ok_or_else(|| "missing token_embd.weight".to_string())?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let embd_dim = meta.dims[0] as usize;
-        let row_bytes = (embd_dim / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (embd_dim / quant.block_elems_usize()) * quant.raw_block_bytes();
         let mut raw_row = vec![0u8; row_bytes];
         let mut row_f32 = vec![0.0_f32; embd_dim];
         let rel_off = (tok as u64) * (row_bytes as u64);
@@ -16309,7 +16650,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             .ok_or_else(|| "missing token_embd.weight".to_string())?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let embd_dim = meta.dims[0] as usize;
-        let row_bytes = (embd_dim / quant.block_elems()) * quant.raw_block_bytes();
+        let row_bytes = (embd_dim / quant.block_elems_usize()) * quant.raw_block_bytes();
         let mut out = vec![0.0_f32; tokens.len() * stream_width];
         let hc_streams = (stream_width / embd_dim).max(1);
 
@@ -17064,101 +17405,11 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 }
                 self.matvec_batch(ssm_out_name, batch_tokens, &ssm_y_batch, &mut mixer_out_batch)?;
             }
-            LayerMixerKind::MlaAttention {
-                kv_lora_rank,
-                q_lora_rank,
-                ..
-            } => {
-                let attn_idx = self.layer_to_attn_idx[layer_spec.layer_idx].unwrap_or(0);
-                let rope_d = hp.rope_dim.max(1);
-                let kv_a_name = layer_spec
-                    .tensors
-                    .get("attn_kv_a_mqa")
-                    .ok_or("missing attn_kv_a_mqa")?;
-                let kv_a_stride = kv_lora_rank + rope_d;
-                let mut kv_a_batch = vec![0.0_f32; batch_tokens * kv_a_stride];
-                self.matvec_batch(kv_a_name, batch_tokens, &normed_batch, &mut kv_a_batch)?;
-
-                for tok_i in 0..batch_tokens {
-                    let pos = start_pos + tok_i;
-                    let normed = &normed_batch[tok_i * d_emb..(tok_i + 1) * d_emb];
-                    let kv_a = &kv_a_batch[tok_i * kv_a_stride..(tok_i + 1) * kv_a_stride];
-                    let mixer_out = &mut mixer_out_batch[tok_i * d_emb..(tok_i + 1) * d_emb];
-
-                    let mut c_kv = kv_a[..*kv_lora_rank].to_vec();
-                    let mut k_r = kv_a[*kv_lora_rank..kv_lora_rank + rope_d].to_vec();
-                    if let Some(kv_norm_name) = layer_spec.tensors.get("attn_kv_a_norm") {
-                        if let Ok(kw) = self.store.get_f32_vec(kv_norm_name) {
-                            let mut tmp = vec![0.0_f32; *kv_lora_rank];
-                            rms_norm_f32(&c_kv, &kw, hp.rms_eps, &mut tmp);
-                            c_kv = tmp;
-                        }
-                    }
-                    apply_rope_neox_f32(&mut k_r, 1, rope_d, rope_d, pos, hp.rope_freq_base);
-
-                    if let Some(mla_mtx) = &self.mla_cache {
-                        let mut mla = mla_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                        mla.write_token_latent(
-                            sid,
-                            attn_idx,
-                            pos,
-                            &c_kv,
-                            &k_r,
-                            None,
-                            StreamHandle::DEFAULT,
-                        )
-                        .map_err(|e| format!("mla write_token_latent: {e}"))?;
-
-                        let q_latent = if *q_lora_rank > 0 {
-                            if let Some(qa_name) = layer_spec.tensors.get("attn_q_a") {
-                                let mut qa = vec![0.0_f32; *q_lora_rank];
-                                self.matvec(qa_name, normed, &mut qa)?;
-                                if let Some(qn) = layer_spec.tensors.get("attn_q_a_norm") {
-                                    if let Ok(qw) = self.store.get_f32_vec(qn) {
-                                        let mut tmp = vec![0.0_f32; *q_lora_rank];
-                                        rms_norm_f32(&qa, &qw, hp.rms_eps, &mut tmp);
-                                        qa = tmp;
-                                    }
-                                }
-                                qa
-                            } else {
-                                normed.to_vec()
-                            }
-                        } else {
-                            normed.to_vec()
-                        };
-
-                        let scale = 1.0_f32 / ((*kv_lora_rank + rope_d) as f32).sqrt();
-                        let mut scores = Vec::with_capacity(pos + 1);
-                        let mut latents = Vec::with_capacity(pos + 1);
-                        for p in 0..=pos {
-                            let (pc, pkr) = mla
-                                .read_token_latent(sid, attn_idx, p)
-                                .map_err(|e| format!("mla read_token_latent@{p}: {e}"))?;
-                            let cmp_len = q_latent.len().min(pc.len());
-                            let mut dot: f64 = q_latent[..cmp_len]
-                                .iter()
-                                .zip(pc[..cmp_len].iter())
-                                .map(|(&a, &b)| (a as f64) * (b as f64))
-                                .sum();
-                            for (a, b) in k_r.iter().zip(pkr.iter()) {
-                                dot += (*a as f64) * (*b as f64);
-                            }
-                            scores.push((dot as f32) * scale);
-                            latents.push(pc);
-                        }
-                        softmax_inplace_f32(&mut scores);
-                        let mut ctx_latent = vec![0.0_f32; *kv_lora_rank];
-                        for (p, &w) in scores.iter().enumerate() {
-                            for (dst, &val) in ctx_latent.iter_mut().zip(latents[p].iter()) {
-                                *dst += w * val;
-                            }
-                        }
-                        for (i, dst) in mixer_out.iter_mut().enumerate() {
-                            *dst = ctx_latent[i % ctx_latent.len()];
-                        }
-                    }
-                }
+            LayerMixerKind::MlaAttention { .. } => {
+                return Err(
+                    "MlaAttention must execute via ValidatedModelContract runtime (MlaGpuRuntime / runtime_cpu_typed)"
+                        .to_string(),
+                );
             }
         }
 
@@ -18076,6 +18327,34 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         new_kv_len: usize,
         checkpoint_slot: Option<u16>,
     ) -> Result<(), String> {
+        if let Some(ref contract) = self.validated_contract {
+            if let Some(ref gpu_mtx) = self.typed_gpu_std {
+                gpu_mtx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rollback_seq(contract, seq_id, new_kv_len);
+            }
+            if let Some(ref mla_mtx) = self.typed_gpu_mla {
+                mla_mtx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rollback_seq(contract, seq_id, new_kv_len);
+            }
+            let mut states = self
+                .typed_cpu_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if new_kv_len == 0 {
+                states.remove(&seq_id);
+            } else if let Some(st) = states.get_mut(&seq_id) {
+                st.rollback(contract, new_kv_len);
+            }
+            self.seq_kv_len
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(seq_id, new_kv_len);
+            return Ok(());
+        }
         if let Some(ref cu) = self.cuda {
             cu.ssm_rollback(seq_id, new_kv_len, checkpoint_slot)?;
             cu.kv_rollback(seq_id, new_kv_len);
@@ -18169,6 +18448,19 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         if tokens.is_empty() {
             return Ok(None);
         }
+        if let Some(ref contract) = self.validated_contract {
+            let mut out = Vec::new();
+            self.forward_validated_chunk(
+                contract,
+                seq_id,
+                start_pos,
+                tokens,
+                compute_lm_head,
+                return_all_logits,
+                &mut out,
+            )?;
+            return Ok(Some(out));
+        }
         let Some(ref cu) = self.cuda else {
             return Ok(None);
         };
@@ -18227,6 +18519,19 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
     ) -> Result<Option<u32>, String> {
         if tokens.len() != 1 {
             return Ok(None);
+        }
+        if let Some(ref contract) = self.validated_contract {
+            let mut logits = Vec::with_capacity(contract.vocab_size);
+            self.forward_validated_chunk(
+                contract,
+                seq_id,
+                start_pos,
+                tokens,
+                true,
+                false,
+                &mut logits,
+            )?;
+            return Ok(Some(greedy_argmax(&logits)));
         }
         let Some(ref cu) = self.cuda else {
             return Ok(None);
@@ -18294,6 +18599,18 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         if tokens.is_empty() {
             return Ok(false);
         }
+        if let Some(ref contract) = self.validated_contract {
+            self.forward_validated_chunk(
+                contract,
+                seq_id,
+                start_pos,
+                tokens,
+                compute_lm_head,
+                return_all_logits,
+                logits_dst,
+            )?;
+            return Ok(true);
+        }
         let Some(ref cu) = self.cuda else {
             return Ok(false);
         };
@@ -18344,6 +18661,9 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
     }
 
     fn supports_gpu_spec_snapshots(&self) -> bool {
+        if self.validated_contract.is_some() {
+            return false;
+        }
         self.cuda
             .as_ref()
             .is_some_and(|cu| cu.has_qwen4_mega_kernels() && self.plan.hyper.hyper_connection.is_some() && self.plan.hyper.kv_lora_rank == 0)
@@ -18529,6 +18849,8 @@ pub struct OfloEngine {
     pub chat_template: ChatTemplateKind,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
+    pub eog_tokens: Vec<u32>,
+    pub contract_digest: [u8; 32],
     pub tokenizer_sha256: String,
     pub mtp_controller: Mutex<AdaptiveMtpController>,
     pub ngram_drafter: Mutex<NgramDrafter>,
@@ -18543,6 +18865,9 @@ pub struct OfloEngine {
     peer_failovers: Mutex<HashMap<u16, PeerFailoverStateMachine>>,
     /// Whether this coordinator holds all local model weight shards required for safe local failover.
     local_shards_available: bool,
+    /// Serializes HTTP generation requests targeting the single active decode sequence while
+    /// keeping Tokio worker threads non-blocking for `/health`, `/metrics`, and `/v1/models`.
+    http_gen_lock: Mutex<()>,
 }
 
 impl OfloEngine {
@@ -18575,8 +18900,8 @@ impl OfloEngine {
         let has_real_weights = discovered.tensor_index.contains_key("token_embd.weight")
             && discovered
                 .shards
-                .first()
-                .is_some_and(|s| s.byte_len > s.data_offset);
+                .iter()
+                .any(|s| s.byte_len > s.data_offset);
         let backend: Arc<dyn LayerComputeBackend> = if has_real_weights {
             Arc::new(GgufCpuHybridBackend::new(&discovered, plan.clone())?)
         } else {
@@ -18593,6 +18918,12 @@ impl OfloEngine {
         if let Some(tok) = discovered.tokenizer {
             engine.tokenizer_sha256 = tok.tokenizer_sha256.clone();
             engine.gguf_tokenizer = Some(tok);
+        }
+        if !discovered.eog_tokens.is_empty() {
+            engine.eog_tokens = discovered.eog_tokens;
+        }
+        if let Some(ref vc) = discovered.validated_contract {
+            engine.contract_digest = vc.contract_digest;
         }
         engine.chat_template = discovered.chat_template;
         engine.startup.set(LoadPhase::Ready);
@@ -18628,6 +18959,8 @@ impl OfloEngine {
             chat_template: ChatTemplateKind::ChatMl,
             bos_token_id,
             eos_token_id,
+            eog_tokens: vec![eos_token_id],
+            contract_digest: [0u8; 32],
             tokenizer_sha256,
             mtp_controller: Mutex::new(AdaptiveMtpController::new(mtp_cfg)),
             ngram_drafter: Mutex::new(NgramDrafter::new(NgramConfig::default())),
@@ -18636,6 +18969,62 @@ impl OfloEngine {
             remote_transports: Mutex::new(HashMap::new()),
             peer_failovers: Mutex::new(HashMap::new()),
             local_shards_available: true,
+            http_gen_lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns the full set of end-of-generation token IDs for this model.
+    pub fn eog_tokens(&self) -> &[u32] {
+        &self.eog_tokens
+    }
+
+    /// Returns the validated model contract SHA-256 digest (`[0; 32]` when unconstrained).
+    pub fn contract_digest(&self) -> [u8; 32] {
+        self.contract_digest
+    }
+
+    #[inline]
+    pub fn is_eog_token(&self, tok: u32) -> bool {
+        tok == self.eos_token_id || self.eog_tokens.contains(&tok)
+    }
+
+    #[inline]
+    pub fn has_remote_stages(&self) -> bool {
+        self.plan
+            .stages
+            .iter()
+            .any(|s| matches!(s, StagePlacement::RemoteRpc { .. }))
+    }
+
+    /// Safely executes an async future from synchronous engine entrypoints across plain threads,
+    /// multi-threaded Tokio runtimes, and single-threaded `#[tokio::test]` runtimes.
+    fn run_async_from_sync<F, T>(fut: F) -> T
+    where
+        F: std::future::Future<Output = T> + Send,
+        T: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            Ok(_) => std::thread::scope(|s| {
+                s.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build current_thread tokio runtime");
+                    rt.block_on(fut)
+                })
+                .join()
+                .expect("async bridge thread panicked")
+            }),
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build current_thread tokio runtime");
+                rt.block_on(fut)
+            }
         }
     }
 
@@ -18654,7 +19043,8 @@ impl OfloEngine {
         self.backend.live_wddm_nonlocal_spill_bytes()
     }
 
-    /// Resets/rolls back sequence state AND its PLE/Engram n-gram token history.
+    /// Resets/rolls back sequence state AND its PLE/Engram n-gram token history across BOTH
+    /// local backend and all connected remote `oflo-rpc` stage peers (`OpKind::KvRollback`).
     pub fn rollback_sequence(
         &self,
         seq_id: u32,
@@ -18673,7 +19063,46 @@ impl OfloEngine {
             }
         }
         self.backend
-            .rollback_seq(seq_id, new_kv_len, checkpoint_slot)
+            .rollback_seq(seq_id, new_kv_len, checkpoint_slot)?;
+
+        // Broadcast `OpKind::KvRollback` to all connected remote OFRP v2 stage transports!
+        let mut connected: Vec<(u16, PipelinedStageTransport)> = {
+            let mut guard = self
+                .remote_transports
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        if !connected.is_empty() {
+            let slot = checkpoint_slot.unwrap_or(0);
+            let kv_len_u32 = new_kv_len as u32;
+            let (returned, first_err) = Self::run_async_from_sync(async move {
+                let mut err: Option<String> = None;
+                let mut keep = Vec::with_capacity(connected.len());
+                for (stage_id, mut t) in connected.drain(..) {
+                    match t.kv_rollback(seq_id, kv_len_u32, slot).await {
+                        Ok(()) => keep.push((stage_id, t)),
+                        Err(e) => {
+                            if err.is_none() {
+                                err = Some(format!("remote kv_rollback stage {stage_id}: {e}"));
+                            }
+                        }
+                    }
+                }
+                (keep, err)
+            });
+            let mut guard = self
+                .remote_transports
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (stage_id, t) in returned {
+                guard.insert(stage_id, t);
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Updates per-sequence token history at `start_pos` and computes exact PLE/Engram row
@@ -19283,8 +19712,30 @@ impl OfloEngine {
         let mut rng = rand::rngs::StdRng::seed_from_u64(sampler_cfg.seed);
 
         let t_pre = Instant::now();
+        let has_remote = self.has_remote_stages();
         let mut step_logits = Vec::with_capacity(vocab);
-        self.forward_tokens_into_local(seq_id, 0, prompt_tokens, false, false, &mut step_logits)?;
+        if has_remote {
+            let all_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
+                seq_id,
+                0,
+                prompt_tokens,
+            ))?;
+            let last_start = (prompt_tokens.len().saturating_sub(1)) * vocab;
+            if all_logits.len() >= last_start + vocab {
+                step_logits.extend_from_slice(&all_logits[last_start..last_start + vocab]);
+            } else {
+                step_logits = all_logits;
+            }
+        } else {
+            self.forward_tokens_into_local(
+                seq_id,
+                0,
+                prompt_tokens,
+                false,
+                false,
+                &mut step_logits,
+            )?;
+        }
         let prefill_us = t_pre.elapsed().as_micros() as u64;
         self.telemetry
             .record_prefill(prompt_tokens.len() as u64, prefill_us, 0);
@@ -19298,7 +19749,7 @@ impl OfloEngine {
         };
         generated.push(first);
         state.push_token(first);
-        if first == self.eos_token_id || state.check_stop_after_push(sampler_cfg, first) {
+        if self.is_eog_token(first) || state.check_stop_after_push(sampler_cfg, first) {
             return Ok((generated, step_logits, prefill_us as f64 / 1000.0, 0.0));
         }
 
@@ -19308,7 +19759,25 @@ impl OfloEngine {
         while generated.len() < max_new_tokens {
             let cur = *generated.last().unwrap();
             let is_final_step = generated.len() + 1 >= max_new_tokens;
-            let next = if pure_greedy && !is_final_step {
+            let next = if has_remote {
+                step_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                ))?;
+                kv_pos += 1;
+                if pure_greedy {
+                    greedy_argmax(&step_logits)
+                } else {
+                    sample_token_with_scratch(
+                        &step_logits,
+                        &state,
+                        sampler_cfg,
+                        &mut rng,
+                        &mut scratch,
+                    )
+                }
+            } else if pure_greedy && !is_final_step {
                 let ple_rows = self.record_and_compute_ple_rows(seq_id, kv_pos, &[cur]);
                 if let Some(tok) = self.backend.try_forward_token_greedy_gpu(
                     seq_id,
@@ -19357,7 +19826,7 @@ impl OfloEngine {
             };
             generated.push(next);
             state.push_token(next);
-            if next == self.eos_token_id || state.check_stop_after_push(sampler_cfg, next) {
+            if self.is_eog_token(next) || state.check_stop_after_push(sampler_cfg, next) {
                 break;
             }
         }
@@ -19371,6 +19840,196 @@ impl OfloEngine {
             prefill_us as f64 / 1000.0,
             dec_us as f64 / 1000.0,
         ))
+    }
+
+    /// Streaming decode helper for HTTP SSE / NDJSON serving: emits each non-EOG token
+    /// immediately via `on_token` (allowing true first-token streaming and early cancellation
+    /// when `on_token` returns `false`) without ever leaking EOG stop tokens into output text.
+    fn generate_tokens_streaming_sync<F>(
+        &self,
+        seq_id: u32,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler_cfg: &SamplerConfig,
+        mut on_token: F,
+    ) -> Result<(usize, bool, f64, f64), String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let is_eog = |tok: u32| self.is_eog_token(tok) || sampler_cfg.eog_tokens.contains(&tok);
+        let env_mtp_k: usize = std::env::var("OFLO_MTP_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if env_mtp_k > 0 {
+            let (toks, _, pre_ms, dec_ms) = self.generate_tokens_mtp_sync(
+                seq_id,
+                prompt_tokens,
+                max_new_tokens,
+                sampler_cfg,
+                env_mtp_k,
+            )?;
+            let mut emitted = 0usize;
+            let mut hit_stop = false;
+            for tok in toks {
+                if is_eog(tok) {
+                    hit_stop = true;
+                    break;
+                }
+                emitted += 1;
+                if !on_token(tok) {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            return Ok((emitted, hit_stop, pre_ms, dec_ms));
+        }
+        if prompt_tokens.is_empty() {
+            return Err("prompt_tokens cannot be empty".to_string());
+        }
+        if max_new_tokens == 0 {
+            return Ok((0, true, 0.0, 0.0));
+        }
+        self.rollback_sequence(seq_id, 0, None)?;
+        let vocab = self.plan.hyper.vocab_size;
+        let mut scratch = SamplerScratch::with_vocab(vocab);
+        let mut state = ActiveSamplerState::new(
+            sampler_cfg.repeat_last_n,
+            prompt_tokens,
+            &sampler_cfg.stop_sequences,
+        );
+        let mut rng = rand::rngs::StdRng::seed_from_u64(sampler_cfg.seed);
+
+        let t_pre = Instant::now();
+        let has_remote = self.has_remote_stages();
+        let mut step_logits = Vec::with_capacity(vocab);
+        if has_remote {
+            let all_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
+                seq_id,
+                0,
+                prompt_tokens,
+            ))?;
+            let last_start = (prompt_tokens.len().saturating_sub(1)) * vocab;
+            if all_logits.len() >= last_start + vocab {
+                step_logits.extend_from_slice(&all_logits[last_start..last_start + vocab]);
+            } else {
+                step_logits = all_logits;
+            }
+        } else {
+            self.forward_tokens_into_local(
+                seq_id,
+                0,
+                prompt_tokens,
+                false,
+                false,
+                &mut step_logits,
+            )?;
+        }
+        let prefill_us = t_pre.elapsed().as_micros() as u64;
+        self.telemetry
+            .record_prefill(prompt_tokens.len() as u64, prefill_us, 0);
+        let prefill_ms = prefill_us as f64 / 1000.0;
+
+        let pure_greedy = sampler_cfg.is_greedy() && !sampler_cfg.has_penalties();
+        let first = if pure_greedy {
+            greedy_argmax(&step_logits)
+        } else {
+            sample_token_with_scratch(&step_logits, &state, sampler_cfg, &mut rng, &mut scratch)
+        };
+        if is_eog(first) {
+            return Ok((0, true, prefill_ms, 0.0));
+        }
+        state.push_token(first);
+        let mut emitted = 1usize;
+        if !on_token(first) || state.check_stop_after_push(sampler_cfg, first) {
+            return Ok((emitted, true, prefill_ms, 0.0));
+        }
+
+        let t_dec = Instant::now();
+        let mut cur = first;
+        let mut kv_pos = prompt_tokens.len();
+        let mut hit_stop = false;
+        while emitted < max_new_tokens {
+            let is_final_step = emitted + 1 >= max_new_tokens;
+            let next = if has_remote {
+                step_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                ))?;
+                kv_pos += 1;
+                if pure_greedy {
+                    greedy_argmax(&step_logits)
+                } else {
+                    sample_token_with_scratch(
+                        &step_logits,
+                        &state,
+                        sampler_cfg,
+                        &mut rng,
+                        &mut scratch,
+                    )
+                }
+            } else if pure_greedy && !is_final_step {
+                let ple_rows = self.record_and_compute_ple_rows(seq_id, kv_pos, &[cur]);
+                if let Some(tok) = self.backend.try_forward_token_greedy_gpu(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                    ple_rows.as_deref(),
+                    self.plan.vram_cache_fraction,
+                    &self.telemetry,
+                )? {
+                    kv_pos += 1;
+                    tok
+                } else {
+                    self.forward_tokens_into_local(
+                        seq_id,
+                        kv_pos,
+                        &[cur],
+                        false,
+                        false,
+                        &mut step_logits,
+                    )?;
+                    kv_pos += 1;
+                    greedy_argmax(&step_logits)
+                }
+            } else {
+                self.forward_tokens_into_local(
+                    seq_id,
+                    kv_pos,
+                    &[cur],
+                    false,
+                    false,
+                    &mut step_logits,
+                )?;
+                kv_pos += 1;
+                if pure_greedy {
+                    greedy_argmax(&step_logits)
+                } else {
+                    sample_token_with_scratch(
+                        &step_logits,
+                        &state,
+                        sampler_cfg,
+                        &mut rng,
+                        &mut scratch,
+                    )
+                }
+            };
+            if is_eog(next) {
+                hit_stop = true;
+                break;
+            }
+            cur = next;
+            state.push_token(next);
+            emitted += 1;
+            if !on_token(next) || state.check_stop_after_push(sampler_cfg, next) {
+                hit_stop = true;
+                break;
+            }
+        }
+        let dec_us = t_dec.elapsed().as_micros() as u64;
+        self.telemetry.record_decode(emitted as u64, dec_us);
+        Ok((emitted, hit_stop, prefill_ms, dec_us as f64 / 1000.0))
     }
 
     /// Strictly lossless speculative decode combining GPU-resident `blk.40` MTP drafting
@@ -19902,6 +20561,19 @@ impl StageExecutor for EngineStageRpcExecutor {
     }
 
     fn load_plan(&self, plan: &LoadPlanRequest) -> Result<LoadPlanResponse, (RpcErrorCode, String)> {
+        let local_digest = self.engine.contract_digest();
+        if plan.contract_digest != [0u8; 32]
+            && local_digest != [0u8; 32]
+            && plan.contract_digest != local_digest
+        {
+            return Err((
+                RpcErrorCode::ContractMismatch,
+                format!(
+                    "model contract_digest mismatch between coordinator and stage {} worker",
+                    plan.stage_id
+                ),
+            ));
+        }
         Ok(LoadPlanResponse {
             stage_id: plan.stage_id,
             layer_start: self.layer_start as u16,
@@ -19911,6 +20583,7 @@ impl StageExecutor for EngineStageRpcExecutor {
             arch_name: self.engine.plan.hyper.raw_arch_name.clone(),
             device_name: self.device_name(),
             ready: true,
+            contract_digest: local_digest,
         })
     }
 
@@ -19920,8 +20593,21 @@ impl StageExecutor for EngineStageRpcExecutor {
         input_payload: &[u8],
         out_payload: &mut Vec<u8>,
     ) -> Result<RpcStageFrameHeader, (RpcErrorCode, String)> {
+        let (ple_rows, act_payload) = if header.has_token_ids() {
+            let (toks, rest) = oflo_rpc::split_token_ids_prefix(header, input_payload)
+                .map_err(|e| (RpcErrorCode::ShapeMismatch, e.to_string()))?;
+            let ple = self.engine.record_and_compute_ple_rows(
+                header.seq_id,
+                header.start_pos as usize,
+                &toks,
+            );
+            (ple, rest)
+        } else {
+            (None, input_payload)
+        };
+
         let mut hidden = Vec::new();
-        decode_activations(input_payload, header.wire_dtype, &mut hidden)
+        decode_activations_for_header(header, act_payload, &mut hidden)
             .map_err(|e| (RpcErrorCode::ShapeMismatch, e.to_string()))?;
 
         let expected = (header.batch_tokens as usize) * (header.hidden_dim as usize);
@@ -19930,6 +20616,15 @@ impl StageExecutor for EngineStageRpcExecutor {
                 RpcErrorCode::ShapeMismatch,
                 format!("decoded {} floats, expected {}", hidden.len(), expected),
             ));
+        }
+
+        if (header.flags & flags::CAPTURE_SSM_CKPT) != 0 {
+            if let Ok(slot) = self.engine.backend.checkpoint_seq(header.seq_id) {
+                self.active_ckpts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(header.seq_id, slot);
+            }
         }
 
         for l in self.layer_start..self.layer_end.min(self.engine.plan.layers.len()) {
@@ -19945,17 +20640,27 @@ impl StageExecutor for EngineStageRpcExecutor {
                     header.start_pos as usize,
                     header.batch_tokens as usize,
                     &mut hidden,
-                    None,
+                    ple_rows.as_deref(),
                     self.engine.plan.vram_cache_fraction,
                     &self.engine.telemetry,
                 )
                 .map_err(|e| (RpcErrorCode::ExecutionFailed, e))?;
         }
 
-        encode_activations(&hidden, header.wire_dtype, out_payload);
         let mut resp = *header;
         resp.op_kind = OpKind::ResponseOk;
-        resp.flags |= flags::IS_RESPONSE;
+        resp.flags = (resp.flags & !flags::WITH_TOKEN_IDS) | flags::IS_RESPONSE;
+        if header.is_scaled_fp8() {
+            let bt = header.batch_tokens as usize;
+            let hd = header.hidden_dim as usize;
+            out_payload.resize(bt * 4 + bt * hd, 0);
+            let n = encode_scaled_fp8_e4m3_into(&hidden, bt, hd, out_payload)
+                .map_err(|e| (RpcErrorCode::ExecutionFailed, e.to_string()))?;
+            out_payload.truncate(n);
+            resp.flags |= flags::SCALED_FP8;
+        } else {
+            encode_activations(&hidden, header.wire_dtype, out_payload);
+        }
         resp.payload_bytes = out_payload.len() as u32;
         Ok(resp)
     }
@@ -20008,7 +20713,7 @@ impl EngineVerifyTarget for OfloEngine {
     }
 
     fn eog_tokens(&self) -> Vec<u32> {
-        vec![self.eos_token_id]
+        self.eog_tokens.clone()
     }
 
     fn tokenizer_fingerprint(&self) -> VerifyTokenizerFingerprint {
@@ -20071,6 +20776,14 @@ impl HttpEngineBackend for OfloEngine {
     }
 
     fn format_chat(&self, messages: &[ChatMessage]) -> String {
+        self.format_chat_with_options(messages, None).text
+    }
+
+    fn format_chat_with_options(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+    ) -> FormattedPrompt {
         let gguf_msgs: Vec<GgufChatMessage> = messages
             .iter()
             .map(|m| GgufChatMessage {
@@ -20078,41 +20791,46 @@ impl HttpEngineBackend for OfloEngine {
                 content: m.text_content(),
             })
             .collect();
-        format_chat_prompt(self.chat_template, &gguf_msgs, true)
+        format_chat_prompt_with_options(self.chat_template, &gguf_msgs, true, enable_thinking)
+    }
+
+    fn eog_tokens(&self) -> Vec<u32> {
+        self.eog_tokens.clone()
     }
 
     fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
         let (tx, rx) = mpsc::channel(64);
-        let prompt_tokens = self.tokenize_text(&req.prompt, true);
+        let prompt_tokens = self.tokenize_text(&req.prompt, !req.already_has_bos);
         let prompt_len = prompt_tokens.len();
-        let res = self.generate_tokens_sync(1, &prompt_tokens, req.max_tokens, &req.sampler);
-        let pieces: Vec<(u32, String)> = match &res {
-            Ok((toks, _, _, _)) => {
-                if let Some(ref tok) = self.gguf_tokenizer {
-                    let mut detok = StreamingUtf8Detokenizer::new();
-                    let mut out = Vec::with_capacity(toks.len());
-                    for &id in toks {
-                        let s = detok.push_token(tok, id as i32);
-                        out.push((id, s));
-                    }
-                    let tail = detok.flush_lossy();
-                    if !tail.is_empty() {
-                        if let Some(last) = out.last_mut() {
-                            last.1.push_str(&tail);
-                        }
-                    }
-                    out
-                } else {
-                    toks.iter()
-                        .map(|&id| (id, self.detokenize_ids(&[id])))
-                        .collect()
-                }
-            }
-            Err(_) => Vec::new(),
+        let mut pieces: Vec<(u32, String)> = Vec::new();
+        let mut detok = StreamingUtf8Detokenizer::new();
+        let res = {
+            let _guard = self.http_gen_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.generate_tokens_streaming_sync(
+                1,
+                &prompt_tokens,
+                req.max_tokens,
+                &req.sampler,
+                |id| {
+                    let s = if let Some(ref tok) = self.gguf_tokenizer {
+                        detok.push_token(tok, id as i32)
+                    } else {
+                        self.detokenize_ids(&[id])
+                    };
+                    pieces.push((id, s));
+                    true
+                },
+            )
         };
+        let tail = detok.flush_lossy();
+        if !tail.is_empty() {
+            if let Some(last) = pieces.last_mut() {
+                last.1.push_str(&tail);
+            }
+        }
         tokio::spawn(async move {
             match res {
-                Ok((toks, _, prompt_ms, predicted_ms)) => {
+                Ok((emitted, hit_stop, prompt_ms, predicted_ms)) => {
                     for (token_id, text) in pieces {
                         if tx
                             .send(GenerationEvent::Token { token_id, text })
@@ -20124,10 +20842,10 @@ impl HttpEngineBackend for OfloEngine {
                     }
                     let _ = tx
                         .send(GenerationEvent::Done {
-                            finish_reason: "stop".to_string(),
+                            finish_reason: if hit_stop { "stop" } else { "length" }.to_string(),
                             prompt_tokens: prompt_len,
                             cached_prompt_tokens: 0,
-                            completion_tokens: toks.len(),
+                            completion_tokens: emitted,
                             prompt_ms,
                             predicted_ms,
                         })
@@ -20135,6 +20853,62 @@ impl HttpEngineBackend for OfloEngine {
                 }
                 Err(e) => {
                     let _ = tx.send(GenerationEvent::Error(e)).await;
+                }
+            }
+        });
+        rx
+    }
+
+    fn start_generation_arc(
+        self: Arc<Self>,
+        req: GenerationRequest,
+    ) -> mpsc::Receiver<GenerationEvent> {
+        let (tx, rx) = mpsc::channel(64);
+        tokio::task::spawn_blocking(move || {
+            let _guard = self.http_gen_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let prompt_tokens = self.tokenize_text(&req.prompt, !req.already_has_bos);
+            let prompt_len = prompt_tokens.len();
+            let mut detok = StreamingUtf8Detokenizer::new();
+            let mut last_token_id = 0u32;
+            let res = self.generate_tokens_streaming_sync(
+                1,
+                &prompt_tokens,
+                req.max_tokens,
+                &req.sampler,
+                |token_id| {
+                    last_token_id = token_id;
+                    let text = if let Some(ref tok) = self.gguf_tokenizer {
+                        detok.push_token(tok, token_id as i32)
+                    } else {
+                        self.detokenize_ids(&[token_id])
+                    };
+                    if text.is_empty() {
+                        return !tx.is_closed();
+                    }
+                    tx.blocking_send(GenerationEvent::Token { token_id, text })
+                        .is_ok()
+                },
+            );
+            match res {
+                Ok((emitted, hit_stop, prompt_ms, predicted_ms)) => {
+                    let tail = detok.flush_lossy();
+                    if !tail.is_empty() {
+                        let _ = tx.blocking_send(GenerationEvent::Token {
+                            token_id: last_token_id,
+                            text: tail,
+                        });
+                    }
+                    let _ = tx.blocking_send(GenerationEvent::Done {
+                        finish_reason: if hit_stop { "stop" } else { "length" }.to_string(),
+                        prompt_tokens: prompt_len,
+                        cached_prompt_tokens: 0,
+                        completion_tokens: emitted,
+                        prompt_ms,
+                        predicted_ms,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(GenerationEvent::Error(e));
                 }
             }
         });
@@ -20366,7 +21140,7 @@ mod tests {
             QuantFormat::Q6K,
             QuantFormat::IQ4XS,
         ] {
-            let blocks = cols / quant.block_elems();
+            let blocks = cols / quant.block_elems_usize();
             let bbytes = quant.raw_block_bytes();
             let mut raw = vec![0u8; blocks * bbytes];
             for b in 0..blocks {

@@ -990,7 +990,7 @@ impl Drop for TempFileGuard {
 
 #[inline]
 fn tile128_exact_bytes(rows: usize, cols: usize, quant: QuantFormat) -> u64 {
-    if !quant.is_quantized() {
+    if !quant.supports_tile128() {
         return quant.raw_matrix_bytes(rows as u64, cols as u64);
     }
     let row_tiles = rows.div_ceil(OFLO_TILE_ROWS) as u64;
@@ -1291,7 +1291,7 @@ impl OfloBwCache {
                 .copied()
                 .product::<u64>()
                 .max(1) as usize;
-            let can_tile128 = quant.is_quantized()
+            let can_tile128 = quant.supports_tile128()
                 && te.dims.len() == 2
                 && rows >= OFLO_TILE_ROWS
                 && cols.is_multiple_of(quant.tile128_k() as usize);
@@ -1496,7 +1496,7 @@ impl OfloBwCache {
 
         // Plan exact offsets and jobs for all tensors & experts upfront (< 0.05 ms)
         for (tensor_idx, t) in tensors.iter().enumerate() {
-            let can_tile128 = t.quant.is_quantized()
+            let can_tile128 = t.quant.supports_tile128()
                 && t.rows >= OFLO_TILE_ROWS
                 && t.cols.is_multiple_of(t.quant.tile128_k() as usize);
             let layout = if can_tile128 {

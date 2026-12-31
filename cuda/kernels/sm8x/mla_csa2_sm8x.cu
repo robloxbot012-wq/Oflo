@@ -87,7 +87,8 @@ extern "C" __global__ __launch_bounds__(512, 2) void oflo_mla_decode_sm8x(
     const uint32_t* sparse_row = (sparse_indices != nullptr)
                                ? (sparse_indices + static_cast<size_t>(qi) * active_kv_len)
                                : nullptr;
-    const uint32_t  steps      = (sparse_indices != nullptr) ? active_kv_len : kv_len;
+    const uint32_t  eff_kv_len = (q_len > 1u && kv_len >= q_len) ? (kv_len - q_len + qi + 1u) : kv_len;
+    const uint32_t  steps      = (sparse_indices != nullptr) ? active_kv_len : eff_kv_len;
 
     __shared__ float s_part[4][16]; // 256 B: 4 tokens x 16 warps partial dots
 
@@ -112,7 +113,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void oflo_mla_decode_sm8x(
                 uint32_t pos = 0xFFFFFFFFu;
                 if (st < steps) {
                     pos = (sparse_row != nullptr) ? __ldg(sparse_row + st) : st;
-                    if (pos >= kv_len) pos = 0xFFFFFFFFu;
+                    if (pos >= eff_kv_len) pos = 0xFFFFFFFFu;
                 }
                 c_v[t]  = 0.0f;
                 kp_v[t] = 0.0f;
@@ -176,7 +177,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void oflo_mla_decode_sm8x(
 
     for (uint32_t st = 0u; st < steps; ++st) {
         const uint32_t pos = (sparse_row != nullptr) ? __ldg(sparse_row + st) : st;
-        if (pos >= kv_len) continue;
+        if (pos >= eff_kv_len) continue;
 
         float c_val = 0.0f;
         float dot   = 0.0f;

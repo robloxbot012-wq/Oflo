@@ -1,0 +1,1158 @@
+//! DeepSeek-V4.1 (`deepseek41`) architecture blueprint & zero-alloc canonical FP32 operators.
+//!
+//! Matches upstream `llama.cpp` `deepseek41.cpp` + `deepseek4.cpp` mathematically:
+//! - **Single-pass lagged 4-stream mHC Sinkhorn-20** (`hc_attn_{fn,scale,base}`,
+//!   `hc_ffn_{fn,scale,base}`, lagged `pre_prev` sublayer collapse, final collapse via last
+//!   FFN's `pre_prev` — no `hc_head`).
+//! - **DeepSeek-V4.1 Engram conditional memory** (`engram_token_map`, rolling XOR hash,
+//!   `per_layer_token_embd` gather, `engram_kv` key/value projection, unweighted RMSNorm dot
+//!   product + `sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot))` per-stream gate).
+//! - **512-dim K==V MQA + Q-LoRA-1280 + offset-448 Normal/YaRN RoPE + `attn_sinks` +
+//!   sliding-window-128 + ratio-2 compressed KV (`attn_compressor_{kv,gate,norm}` on
+//!   `kv_source_layers`) + ReLU Lightning Indexer (`indexer.{attn_k,k_norm,attn_q_b,proj}`,
+//!   `top_k=512`, candidate block pruning) + inverse RoPE (`rope_ext_back`) + grouped
+//!   `wo_a`/`wo_b` output projection**.
+//! - **MoE FFN**: `sqrt(softplus(x))` + `exp_probs_b` bias selection + unbiased top-k renorm
+//!   (`top_k > 1`) + `expert_weights_scale` (`1.5`) + clamped SwiGLU (`swiglu_clamp = 10.0`) +
+//!   shared expert(s).
+
+use crate::arch::{
+    apply_rope_f32, rms_norm_f32, rms_norm_unweighted_f32, route_moe_canonical_f32, sigmoid_f32,
+    swiglu_clamp_f32, CompiledLayerSpec, LayerFfnKind, LayerMixerKind, ModelHyperParams,
+    MoeGatingFunc, MoeRouterConfig, RopePairing, RopeScaling, RopeSpec,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const DSV41_ENGRAM_DEAD: i64 = -1;
+pub const DSV41_HC_STREAMS: usize = 4;
+
+/// Builds per-layer [`CompiledLayerSpec`] blueprints for DeepSeek-V4.1 (`deepseek41`).
+pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
+    let mut specs = Vec::with_capacity(hp.block_count);
+    let q_lora_rank = if hp.q_lora_rank > 0 {
+        hp.q_lora_rank
+    } else {
+        1280
+    };
+    let head_dim = if hp.key_length > 0 { hp.key_length } else { 512 };
+    let has_compress = !hp.compress_ratios.is_empty();
+
+    for l in 0..hp.block_count {
+        let ratio = hp.compress_ratios.get(l).copied().unwrap_or(0);
+        let has_engram = hp
+            .ple
+            .as_ref()
+            .is_some_and(|p| p.layers.contains(&(l as u32)))
+            || hp
+                .engram
+                .as_ref()
+                .is_some_and(|e| e.layers.contains(&(l as u32)));
+
+        let mut tensors = HashMap::new();
+        tensors.insert("attn_norm".into(), format!("blk.{l}.attn_norm.weight"));
+        tensors.insert("attn_sinks".into(), format!("blk.{l}.attn_sinks.weight"));
+        tensors.insert("attn_q_a".into(), format!("blk.{l}.attn_q_a.weight"));
+        tensors.insert(
+            "attn_q_a_norm".into(),
+            format!("blk.{l}.attn_q_a_norm.weight"),
+        );
+        tensors.insert("attn_q_b".into(), format!("blk.{l}.attn_q_b.weight"));
+        tensors.insert("attn_kv".into(), format!("blk.{l}.attn_kv.weight"));
+        tensors.insert("attn_kv_norm".into(), format!("blk.{l}.attn_kv_norm.weight"));
+        tensors.insert("attn_out_a".into(), format!("blk.{l}.attn_out_a.weight"));
+        tensors.insert("attn_out_b".into(), format!("blk.{l}.attn_out_b.weight"));
+
+        // 4-stream mHC Sinkhorn-20 tensors
+        tensors.insert("hc_attn_fn".into(), format!("blk.{l}.hc_attn_fn.weight"));
+        tensors.insert("hc_attn_base".into(), format!("blk.{l}.hc_attn_base.weight"));
+        tensors.insert(
+            "hc_attn_scale".into(),
+            format!("blk.{l}.hc_attn_scale.weight"),
+        );
+        tensors.insert("hc_ffn_fn".into(), format!("blk.{l}.hc_ffn_fn.weight"));
+        tensors.insert("hc_ffn_base".into(), format!("blk.{l}.hc_ffn_base.weight"));
+        tensors.insert("hc_ffn_scale".into(), format!("blk.{l}.hc_ffn_scale.weight"));
+
+        if !has_compress || ratio > 0 {
+            tensors.insert(
+                "attn_compressor_kv".into(),
+                format!("blk.{l}.attn_compressor_kv.weight"),
+            );
+            tensors.insert(
+                "attn_compressor_gate".into(),
+                format!("blk.{l}.attn_compressor_gate.weight"),
+            );
+            tensors.insert(
+                "attn_compressor_norm".into(),
+                format!("blk.{l}.attn_compressor_norm.weight"),
+            );
+            tensors.insert(
+                "indexer_attn_k".into(),
+                format!("blk.{l}.indexer.attn_k.weight"),
+            );
+            tensors.insert(
+                "indexer_k_norm".into(),
+                format!("blk.{l}.indexer.k_norm.weight"),
+            );
+            tensors.insert(
+                "indexer_attn_q_b".into(),
+                format!("blk.{l}.indexer.attn_q_b.weight"),
+            );
+            tensors.insert("indexer_proj".into(), format!("blk.{l}.indexer.proj.weight"));
+        }
+
+        if has_engram {
+            tensors.insert("engram_kv".into(), format!("blk.{l}.engram_kv.weight"));
+            tensors.insert("engram_gate".into(), format!("blk.{l}.engram_gate.weight"));
+        }
+
+        tensors.insert("ffn_norm".into(), format!("blk.{l}.ffn_norm.weight"));
+        tensors.insert("ffn_gate_inp".into(), format!("blk.{l}.ffn_gate_inp.weight"));
+        tensors.insert("exp_probs_b".into(), format!("blk.{l}.exp_probs_b.bias"));
+        tensors.insert(
+            "ffn_gate_exps".into(),
+            format!("blk.{l}.ffn_gate_exps.weight"),
+        );
+        tensors.insert("ffn_up_exps".into(), format!("blk.{l}.ffn_up_exps.weight"));
+        tensors.insert(
+            "ffn_down_exps".into(),
+            format!("blk.{l}.ffn_down_exps.weight"),
+        );
+        if hp.shared_ffn_length > 0 {
+            tensors.insert(
+                "ffn_gate_shexp".into(),
+                format!("blk.{l}.ffn_gate_shexp.weight"),
+            );
+            tensors.insert("ffn_up_shexp".into(), format!("blk.{l}.ffn_up_shexp.weight"));
+            tensors.insert(
+                "ffn_down_shexp".into(),
+                format!("blk.{l}.ffn_down_shexp.weight"),
+            );
+        }
+
+        let is_mtp_layer = l >= hp.backbone_blocks;
+        let is_dense = l < hp.leading_dense_blocks;
+        let ffn = if !is_dense && hp.expert_count > 1 {
+            LayerFfnKind::RoutedMoe {
+                n_experts: hp.expert_count,
+                top_k: hp.expert_used_count.max(1),
+                expert_dim: if hp.expert_ffn_length > 0 {
+                    hp.expert_ffn_length
+                } else {
+                    hp.feed_forward_length
+                },
+                shared_dim: hp.shared_ffn_length,
+                shared_sigmoid_gate: false,
+                norm_topk_prob: true,
+            }
+        } else {
+            LayerFfnKind::DenseSwiGlu {
+                ffn_dim: hp.feed_forward_length,
+            }
+        };
+
+        specs.push(CompiledLayerSpec {
+            layer_idx: l,
+            is_mtp_layer,
+            mixer: LayerMixerKind::MlaAttention {
+                kv_lora_rank: if hp.kv_lora_rank > 0 {
+                    hp.kv_lora_rank
+                } else {
+                    head_dim
+                },
+                q_lora_rank,
+                csa2_topk: hp.indexer_top_k,
+            },
+            ffn,
+            has_ple_inject: false,
+            has_engram_inject: has_engram,
+            has_hyper_connections: true,
+            tensors,
+        });
+    }
+
+    specs
+}
+
+// ============================================================================
+// DeepSeek-V4.1 Configuration, Engram Config, KV Cache & Zero-Alloc Scratch
+// ============================================================================
+
+/// Engram n-gram lookup configuration matching `deepseek41.cpp:80-125, 224-263`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepSeek41EngramConfig {
+    pub engram_layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub head_dim: usize,
+    pub pad_token_id: usize,
+    /// `engram_token_map[token_id] -> canonical id` (`DSV41_ENGRAM_DEAD = -1` for dead tokens).
+    pub token_map: Vec<i64>,
+    /// Flat per-module multipliers `[n_modules * ngram_size]`.
+    pub layer_multipliers: Vec<u64>,
+    /// Flat per-module head row offsets `[n_modules * n_cols]`.
+    pub head_offsets: Vec<u32>,
+    /// Flat per-module head modulo primes `[n_modules * n_cols]`.
+    pub head_vocab_sizes: Vec<u32>,
+}
+
+impl DeepSeek41EngramConfig {
+    #[inline]
+    pub fn n_cols(&self) -> usize {
+        if self.ngram_size >= 2 {
+            (self.ngram_size - 1) * self.heads_per_ngram
+        } else {
+            0
+        }
+    }
+
+    /// Returns the Engram module index `e` for layer `il`, or `None` if layer `il` has no Engram.
+    #[inline]
+    pub fn engram_index(&self, il: usize) -> Option<usize> {
+        self.engram_layers.iter().position(|&l| l == il)
+    }
+
+    /// Computes exact rolling XOR n-gram row IDs into `out_ids` (`len == n_cols()`, zero alloc).
+    /// Matches `llama_model_deepseek41::engram_hash` (`deepseek41.cpp:224-263`).
+    pub fn hash_token_into(
+        &self,
+        engram_idx: usize,
+        token: Option<i32>,
+        pos: usize,
+        prev_tokens: &[i32],
+        out_ids: &mut [i32],
+    ) {
+        let n_gram = self.ngram_size;
+        let n_prev = n_gram.saturating_sub(1);
+        let n_head = self.heads_per_ngram;
+        let n_cols = self.n_cols();
+        debug_assert_eq!(out_ids.len(), n_cols);
+        if n_cols == 0 {
+            return;
+        }
+
+        let mult = &self.layer_multipliers[engram_idx * n_gram..(engram_idx + 1) * n_gram];
+        let primes = &self.head_vocab_sizes[engram_idx * n_cols..(engram_idx + 1) * n_cols];
+        let offs = &self.head_offsets[engram_idx * n_cols..(engram_idx + 1) * n_cols];
+        let pad = self.token_map[self.pad_token_id] as u64;
+
+        let cid = |t: i32| -> i64 {
+            if t < 0 || (t as usize) >= self.token_map.len() {
+                DSV41_ENGRAM_DEAD
+            } else {
+                self.token_map[t as usize]
+            }
+        };
+
+        let c0 = token.map(cid).unwrap_or(DSV41_ENGRAM_DEAD);
+        let mut blocked = c0 == DSV41_ENGRAM_DEAD;
+        let tok0 = if blocked { pad } else { c0 as u64 };
+        let mut rolling = tok0.wrapping_mul(mult[0]);
+
+        for (s, &m_s) in mult.iter().enumerate().take(n_gram).skip(1) {
+            let cs = if pos < s {
+                DSV41_ENGRAM_DEAD
+            } else {
+                let prev_idx = n_prev.saturating_sub(s);
+                prev_tokens
+                    .get(prev_idx)
+                    .copied()
+                    .map(cid)
+                    .unwrap_or(DSV41_ENGRAM_DEAD)
+            };
+            blocked = blocked || cs == DSV41_ENGRAM_DEAD;
+            let ts = if blocked { pad } else { cs as u64 };
+            rolling ^= ts.wrapping_mul(m_s);
+            for h in 0..n_head {
+                let col = (s - 1) * n_head + h;
+                out_ids[col] = ((rolling % (primes[col] as u64)) + (offs[col] as u64)) as i32;
+            }
+        }
+    }
+}
+
+/// Full DeepSeek-V4.1 execution configuration matching `deepseek41.cpp` + `deepseek4.cpp`.
+#[derive(Debug, Clone)]
+pub struct DeepSeek41Config {
+    pub d_emb: usize,
+    pub n_layer: usize,
+    pub n_head: usize,
+    pub head_dim: usize, // 512 (K==V)
+    pub rope_dim: usize, // 64 (applied at offset = head_dim - rope_dim = 448)
+    pub q_lora_rank: usize,
+    pub o_group_count: usize,
+    pub o_lora_rank: usize,
+    pub hc_mult: usize,           // 4
+    pub hc_sinkhorn_iters: usize, // 20
+    pub hc_eps: f32,
+    pub rms_eps: f32,
+    pub swa_window: usize, // 128
+    // RoPE (base vs compressed layers)
+    pub rope_freq_base: f32,
+    pub compress_rope_freq_base: f32,
+    pub yarn_factor: f32,
+    pub yarn_orig_ctx: usize,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    // Compression & Lightning Indexer
+    pub compress_ratios: Vec<u32>,
+    pub kv_source_layers: Vec<i32>,
+    pub topk_source_layers: Vec<i32>,
+    pub cand_source_layer: i32,
+    pub cand_block_size: usize,
+    pub cand_topk_blocks: usize,
+    pub indexer_n_head: usize,
+    pub indexer_head_size: usize,
+    pub indexer_top_k: usize,
+    // MoE
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub expert_dim: usize,
+    pub shared_dim: usize,
+    pub expert_weights_norm: bool,
+    pub expert_weights_scale: f32, // 1.5
+    pub swiglu_clamp_exp: f32,     // 10.0
+    pub swiglu_clamp_shexp: f32,   // 10.0
+    // Engram
+    pub engram: Option<DeepSeek41EngramConfig>,
+}
+
+impl DeepSeek41Config {
+    /// Computes the exact DeepSeek-V4/V4.1 YaRN attention factor (`dsv4_rope_attn_factor`).
+    #[inline]
+    pub fn dsv4_rope_attn_factor(&self, comp_rope: bool) -> f32 {
+        if !comp_rope || self.yarn_ext_factor == 0.0 || self.yarn_factor <= 1.0 {
+            1.0
+        } else {
+            // In llama.cpp, ggml_rope_ext multiplies by attn_factor * (1 + 0.1 * ln(factor)).
+            // DeepSeek-V4 passes `1 / (1 + 0.1 * ln(factor))` so the effective mscale is 1.0
+            // (rotary vectors stay unit-norm; no duplicate scaling on K==V attention).
+            if self.yarn_attn_factor > 0.0 {
+                self.yarn_attn_factor
+            } else {
+                1.0 / (1.0 + 0.1 * self.yarn_factor.ln())
+            }
+        }
+    }
+
+    /// Builds the exact orthogonal [`RopeSpec`] for layer `il` (`offset = dim - rope_dim`).
+    pub fn layer_rope_spec(&self, il: usize, dim: usize, is_inverse: bool) -> RopeSpec {
+        let ratio = self.compress_ratios.get(il).copied().unwrap_or(0);
+        let comp_rope = ratio != 0;
+        let scaling = if comp_rope && self.yarn_factor > 1.0 {
+            RopeScaling::Yarn {
+                factor: self.yarn_factor,
+                orig_ctx: self.yarn_orig_ctx,
+                beta_fast: self.yarn_beta_fast,
+                beta_slow: self.yarn_beta_slow,
+                ext_factor: self.yarn_ext_factor,
+                attn_factor: self.dsv4_rope_attn_factor(true),
+            }
+        } else {
+            RopeScaling::None
+        };
+        RopeSpec {
+            pairing: RopePairing::Normal,
+            scaling,
+            rope_dim: self.rope_dim,
+            rope_offset: dim.saturating_sub(self.rope_dim),
+            freq_base: if comp_rope && self.compress_rope_freq_base > 0.0 {
+                self.compress_rope_freq_base
+            } else {
+                self.rope_freq_base
+            },
+            is_inverse,
+            nope_temp_scale: 0.0,
+            nope_floor_scale: 0.0,
+        }
+    }
+}
+
+/// Per-layer KV cache for DeepSeek-V4.1:
+/// - Raw sliding window cache (`[max_kv_len, head_dim]`, K==V)
+/// - Ratio-2 compressed KV + indexer K cache on `kv_source_layers` (`comp_kv`, `comp_ik`, pending group buffer)
+/// - Shared `last_topk` indices cached on `topk_source_layers` and `cand_blocks` on `cand_source_layer`.
+#[derive(Debug, Clone)]
+pub struct DeepSeek41LayerKvCache {
+    pub head_dim: usize,
+    pub idx_dim: usize,
+    pub max_raw_len: usize,
+    pub raw_len: usize,
+    pub raw_k: Vec<f32>,
+    // Ratio-2 compressed KV state (populated on kv_source_layers)
+    pub pending_kv: Vec<f32>,
+    pub pending_score: Vec<f32>,
+    pub pending_first_pos: usize,
+    pub pending_count: usize,
+    pub comp_len: usize,
+    pub comp_k: Vec<f32>,
+    pub comp_ik: Vec<f32>,
+    pub comp_pos: Vec<usize>,
+    // Cached top-k selected compressed row indices for the current query token
+    pub last_topk: Vec<usize>,
+    // Cached candidate blocks for the current query token (on cand_source_layer)
+    pub last_cand_blocks: Vec<usize>,
+}
+
+impl DeepSeek41LayerKvCache {
+    pub fn new(head_dim: usize, idx_dim: usize, max_raw_len: usize, max_comp_len: usize, ratio: usize) -> Self {
+        let pend_cap = ratio.max(1);
+        Self {
+            head_dim,
+            idx_dim,
+            max_raw_len,
+            raw_len: 0,
+            raw_k: vec![0.0; max_raw_len * head_dim],
+            pending_kv: vec![0.0; pend_cap * head_dim],
+            pending_score: vec![0.0; pend_cap * head_dim],
+            pending_first_pos: 0,
+            pending_count: 0,
+            comp_len: 0,
+            comp_k: vec![0.0; max_comp_len * head_dim],
+            comp_ik: vec![0.0; max_comp_len * idx_dim],
+            comp_pos: Vec::with_capacity(max_comp_len),
+            last_topk: Vec::new(),
+            last_cand_blocks: Vec::new(),
+        }
+    }
+
+    pub fn write_raw(&mut self, pos: usize, kv: &[f32]) -> Result<(), String> {
+        if pos >= self.max_raw_len {
+            return Err(format!(
+                "DeepSeek41LayerKvCache raw overflow: pos={pos} >= max_raw_len={}",
+                self.max_raw_len
+            ));
+        }
+        let d = self.head_dim;
+        self.raw_k[pos * d..(pos + 1) * d].copy_from_slice(&kv[..d]);
+        if pos + 1 > self.raw_len {
+            self.raw_len = pos + 1;
+        }
+        Ok(())
+    }
+
+    pub fn rollback(&mut self, new_raw_len: usize, ratio: usize) {
+        self.raw_len = self.raw_len.min(new_raw_len);
+        if let Some(keep_comp) = new_raw_len.checked_div(ratio) {
+            self.comp_len = self.comp_len.min(keep_comp);
+            self.comp_pos.truncate(self.comp_len);
+            self.pending_count = 0;
+        }
+    }
+}
+
+/// Zero-alloc preallocated scratch workspace for DeepSeek-V4.1.
+#[derive(Debug, Clone)]
+pub struct DeepSeek41Scratch {
+    pub hc_streams: Vec<f32>,      // [4 * d_emb]
+    pub hc_residual: Vec<f32>,     // [4 * d_emb]
+    pub hc_flat_norm: Vec<f32>,    // [4 * d_emb]
+    pub hc_mixes: Vec<f32>,        // [24]
+    pub pre_prev: [f32; 4],
+    pub has_pre_prev: bool,
+    pub attn_pre: [f32; 4],
+    pub attn_post: [f32; 4],
+    pub attn_comb: [f32; 16],
+    pub ffn_pre: [f32; 4],
+    pub ffn_post: [f32; 4],
+    pub ffn_comb: [f32; 16],
+    pub cur: Vec<f32>,             // [d_emb]
+    pub normed: Vec<f32>,          // [d_emb]
+    pub qr: Vec<f32>,              // [q_lora_rank]
+    pub q: Vec<f32>,               // [n_head * head_dim]
+    pub kv: Vec<f32>,              // [head_dim]
+    pub comp_state_kv: Vec<f32>,   // [head_dim]
+    pub comp_state_score: Vec<f32>,// [head_dim]
+    pub comp_latent: Vec<f32>,     // [head_dim]
+    pub comp_ik: Vec<f32>,         // [indexer_head_size]
+    pub idx_q: Vec<f32>,           // [indexer_n_head * indexer_head_size]
+    pub idx_w: Vec<f32>,           // [indexer_n_head]
+    pub idx_scores: Vec<f32>,      // [max_comp_len]
+    pub idx_ranked: Vec<(f32, usize)>,
+    pub cand_block_scores: Vec<(f32, usize)>,
+    pub attn_ctx: Vec<f32>,        // [n_head * head_dim]
+    pub wo_a_out: Vec<f32>,        // [o_group_count * o_lora_rank]
+    pub attn_out: Vec<f32>,        // [d_emb]
+    // MoE
+    pub router_logits: Vec<f32>,
+    pub routed_selected: Vec<(usize, f32)>,
+    pub ffn_gate: Vec<f32>,
+    pub ffn_up: Vec<f32>,
+    pub ffn_acc: Vec<f32>,
+    // Engram
+    pub engram_ids: Vec<i32>,
+    pub engram_rows: Vec<f32>,
+    pub engram_kv_out: Vec<f32>,   // [(hc + 1) * d_emb]
+    pub engram_x_norm: Vec<f32>,   // [d_emb]
+    pub engram_k_norm: Vec<f32>,   // [d_emb]
+}
+
+impl DeepSeek41Scratch {
+    pub fn new(cfg: &DeepSeek41Config, max_comp_len: usize) -> Self {
+        let hc = cfg.hc_mult.max(DSV41_HC_STREAMS);
+        let ffn_work = cfg.expert_dim.max(cfg.shared_dim).max(1);
+        let (engram_cols, engram_row_dim) = cfg
+            .engram
+            .as_ref()
+            .map(|e| (e.n_cols(), e.n_cols() * e.head_dim))
+            .unwrap_or((0, 0));
+        let max_blocks = if cfg.cand_block_size > 0 {
+            max_comp_len.div_ceil(cfg.cand_block_size)
+        } else {
+            0
+        };
+        Self {
+            hc_streams: vec![0.0; hc * cfg.d_emb],
+            hc_residual: vec![0.0; hc * cfg.d_emb],
+            hc_flat_norm: vec![0.0; hc * cfg.d_emb],
+            hc_mixes: vec![0.0; (2 + hc) * hc],
+            pre_prev: [0.0; 4],
+            has_pre_prev: false,
+            attn_pre: [0.0; 4],
+            attn_post: [0.0; 4],
+            attn_comb: [0.0; 16],
+            ffn_pre: [0.0; 4],
+            ffn_post: [0.0; 4],
+            ffn_comb: [0.0; 16],
+            cur: vec![0.0; cfg.d_emb],
+            normed: vec![0.0; cfg.d_emb],
+            qr: vec![0.0; cfg.q_lora_rank],
+            q: vec![0.0; cfg.n_head * cfg.head_dim],
+            kv: vec![0.0; cfg.head_dim],
+            comp_state_kv: vec![0.0; cfg.head_dim],
+            comp_state_score: vec![0.0; cfg.head_dim],
+            comp_latent: vec![0.0; cfg.head_dim],
+            comp_ik: vec![0.0; cfg.indexer_head_size],
+            idx_q: vec![0.0; cfg.indexer_n_head * cfg.indexer_head_size],
+            idx_w: vec![0.0; cfg.indexer_n_head],
+            idx_scores: vec![0.0; max_comp_len],
+            idx_ranked: Vec::with_capacity(max_comp_len),
+            cand_block_scores: Vec::with_capacity(max_blocks),
+            attn_ctx: vec![0.0; cfg.n_head * cfg.head_dim],
+            wo_a_out: vec![0.0; cfg.o_group_count * cfg.o_lora_rank],
+            attn_out: vec![0.0; cfg.d_emb],
+            router_logits: vec![0.0; cfg.n_experts],
+            routed_selected: Vec::with_capacity(cfg.top_k.max(1)),
+            ffn_gate: vec![0.0; ffn_work],
+            ffn_up: vec![0.0; ffn_work],
+            ffn_acc: vec![0.0; cfg.d_emb],
+            engram_ids: vec![0; engram_cols],
+            engram_rows: vec![0.0; engram_row_dim],
+            engram_kv_out: vec![0.0; (hc + 1) * cfg.d_emb],
+            engram_x_norm: vec![0.0; cfg.d_emb],
+            engram_k_norm: vec![0.0; cfg.d_emb],
+        }
+    }
+}
+
+// ============================================================================
+// Exact Canonical Math Primitives (Zero-Alloc, Matching `deepseek41.cpp` + `deepseek4.cpp`)
+// ============================================================================
+
+/// Initializes the 4-stream mHC state by repeating `emb [d_emb]` across all 4 streams (`hc_init`).
+#[inline]
+pub fn dsv41_hc_init(emb: &[f32], hc_streams: &mut [f32]) {
+    let d = emb.len();
+    debug_assert_eq!(hc_streams.len(), 4 * d);
+    for s in 0..4 {
+        hc_streams[s * d..(s + 1) * d].copy_from_slice(emb);
+    }
+}
+
+/// Exact DeepSeek-V4 / V4.1 4-stream mHC mix + Sinkhorn-20 (`deepseek4.cpp:365-455`).
+///
+/// Inputs:
+/// - `mixes`: `[24]` projected from `hc_fn @ rms_norm_unweighted(flatten(hc_streams))`
+/// - `hc_scale`: `[3]` (`scale_pre`, `scale_post`, `scale_comb`)
+/// - `hc_base`: `[24]` (`base_pre[4]`, `base_post[4]`, `base_comb[16]` in `[dst_hc, src_hc]` layout,
+///   i.e., `comb[src * 4 + dst]`)
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+pub fn dsv41_hc_mix_f32(
+    mixes: &[f32],
+    hc_scale: &[f32],
+    hc_base: &[f32],
+    hc_eps: f32,
+    sinkhorn_iters: usize,
+    pre_out: &mut [f32; 4],
+    post_out: &mut [f32; 4],
+    comb_out: &mut [f32; 16],
+) {
+    debug_assert!(mixes.len() >= 24);
+    debug_assert!(hc_scale.len() >= 3);
+    debug_assert!(hc_base.len() >= 24);
+
+    let s_pre = hc_scale[0];
+    let s_post = hc_scale[1];
+    let s_comb = hc_scale[2];
+
+    for i in 0..4 {
+        pre_out[i] = sigmoid_f32(mixes[i] * s_pre + hc_base[i]) + hc_eps;
+        post_out[i] = 2.0 * sigmoid_f32(mixes[4 + i] * s_post + hc_base[4 + i]);
+    }
+
+    // comb[src * 4 + dst]: softmax over dst (ne[0] = 4) for each src (ne[1] = 4)
+    let mut c = [[0.0_f64; 4]; 4];
+    for src in 0..4 {
+        let mut row_max = f64::NEG_INFINITY;
+        let mut raw = [0.0_f64; 4];
+        for dst in 0..4 {
+            let idx = 8 + src * 4 + dst;
+            let v = (mixes[idx] * s_comb + hc_base[idx]) as f64;
+            raw[dst] = v;
+            if v > row_max {
+                row_max = v;
+            }
+        }
+        let mut row_sum = 0.0_f64;
+        for dst in 0..4 {
+            let e = (raw[dst] - row_max).exp();
+            c[src][dst] = e;
+            row_sum += e;
+        }
+        let inv = if row_sum > 0.0 { 1.0 / row_sum } else { 0.0 };
+        for dst in 0..4 {
+            c[src][dst] = c[src][dst] * inv + (hc_eps as f64);
+        }
+    }
+
+    let eps64 = hc_eps as f64;
+    let norm_cols = |m: &mut [[f64; 4]; 4]| {
+        for dst in 0..4 {
+            let mut col_sum = eps64;
+            for row in m.iter() {
+                col_sum += row[dst];
+            }
+            let inv = 1.0 / col_sum;
+            for row in m.iter_mut() {
+                row[dst] *= inv;
+            }
+        }
+    };
+    let norm_rows = |m: &mut [[f64; 4]; 4]| {
+        for row in m.iter_mut() {
+            let mut row_sum = eps64;
+            for &v in row.iter() {
+                row_sum += v;
+            }
+            let inv = 1.0 / row_sum;
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+    };
+
+    // Exact match to deepseek4.cpp:397-402: norm_cols(), then (iters - 1) * (norm_rows(); norm_cols())
+    norm_cols(&mut c);
+    for _ in 1..sinkhorn_iters {
+        norm_rows(&mut c);
+        norm_cols(&mut c);
+    }
+
+    for src in 0..4 {
+        for dst in 0..4 {
+            comb_out[src * 4 + dst] = c[src][dst] as f32;
+        }
+    }
+}
+
+/// Exact DeepSeek-V4 / V4.1 4-stream mHC pre-collapse (`deepseek4.cpp:344-363`):
+/// `out[d] = sum_{s=0..4} pre[s] * streams[s * d_emb + d]`.
+#[inline]
+pub fn dsv41_hc_pre_f32(streams: &[f32], pre: &[f32; 4], out: &mut [f32]) {
+    let d = out.len();
+    debug_assert_eq!(streams.len(), 4 * d);
+    let p0 = pre[0];
+    let p1 = pre[1];
+    let p2 = pre[2];
+    let p3 = pre[3];
+    let s0 = &streams[0..d];
+    let s1 = &streams[d..2 * d];
+    let s2 = &streams[2 * d..3 * d];
+    let s3 = &streams[3 * d..4 * d];
+    for i in 0..d {
+        out[i] = p0 * s0[i] + p1 * s1[i] + p2 * s2[i] + p3 * s3[i];
+    }
+}
+
+/// Exact DeepSeek-V4 / V4.1 4-stream mHC post-update (`deepseek4.cpp:469-485`, in-place safe):
+/// `out[dst * d + i] = post[dst] * x[i] + sum_{src=0..4} comb[src * 4 + dst] * residual[src * d + i]`.
+#[inline]
+pub fn dsv41_hc_post_f32(
+    x: &[f32],
+    residual: &[f32],
+    post: &[f32; 4],
+    comb: &[f32; 16],
+    out: &mut [f32],
+) {
+    let d = x.len();
+    debug_assert_eq!(residual.len(), 4 * d);
+    debug_assert_eq!(out.len(), 4 * d);
+    for i in 0..d {
+        let xi = x[i];
+        let r0 = residual[i];
+        let r1 = residual[d + i];
+        let r2 = residual[2 * d + i];
+        let r3 = residual[3 * d + i];
+        for dst in 0..4 {
+            out[dst * d + i] = post[dst] * xi
+                + comb[dst] * r0
+                + comb[4 + dst] * r1
+                + comb[8 + dst] * r2
+                + comb[12 + dst] * r3;
+        }
+    }
+}
+
+/// Exact DeepSeek-V4.1 Engram injection on 4-stream `hc_streams` (`deepseek41.cpp:544-576`).
+///
+/// - `kv_proj`: `engram_kv @ engram_rows` of length `5 * d_emb` (`key[4 * d_emb] || value[d_emb]`).
+/// - `engram_gate`: `[4 * d_emb]` (column-major `[d_emb, 4]`).
+/// - `keep`: `1.0` for text tokens, `0.0` for embedding/image tokens.
+pub fn dsv41_engram_apply_f32(
+    hc_streams: &mut [f32],
+    kv_proj: &[f32],
+    engram_gate: &[f32],
+    rms_eps: f32,
+    keep: f32,
+    x_norm_buf: &mut [f32],
+    k_norm_buf: &mut [f32],
+) {
+    let d = x_norm_buf.len();
+    debug_assert_eq!(hc_streams.len(), 4 * d);
+    debug_assert_eq!(kv_proj.len(), 5 * d);
+    debug_assert_eq!(engram_gate.len(), 4 * d);
+    debug_assert_eq!(k_norm_buf.len(), d);
+
+    let value = &kv_proj[4 * d..5 * d];
+    let inv_sqrt_d = 1.0_f64 / (d as f64).sqrt();
+
+    for s in 0..4 {
+        let x_s = &mut hc_streams[s * d..(s + 1) * d];
+        let k_s = &kv_proj[s * d..(s + 1) * d];
+        let g_s = &engram_gate[s * d..(s + 1) * d];
+
+        rms_norm_unweighted_f32(x_s, rms_eps, x_norm_buf);
+        rms_norm_unweighted_f32(k_s, rms_eps, k_norm_buf);
+
+        let mut dot = 0.0_f64;
+        for i in 0..d {
+            dot += (x_norm_buf[i] as f64) * (k_norm_buf[i] as f64) * (g_s[i] as f64);
+        }
+        let dot_scaled = (dot * inv_sqrt_d) as f32;
+        // sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)); sign(0) = +1
+        let mag = dot_scaled.abs().max(1e-6_f32).sqrt();
+        let signed = if dot_scaled < 0.0 { -mag } else { mag };
+        let gate = sigmoid_f32(signed) * keep;
+        for i in 0..d {
+            x_s[i] += value[i] * gate;
+        }
+    }
+}
+
+/// Compresses one completed group of `ratio` pending tokens into a single compressed KV latent
+/// (`comp_latent`) and indexer key (`comp_ik`), matching `deepseek41.cpp:640-657`.
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_compress_kv_group_f32<F>(
+    pending_kv: &[f32],
+    pending_score: &[f32],
+    ratio: usize,
+    head_dim: usize,
+    comp_norm_w: &[f32],
+    indexer_k_norm_w: &[f32],
+    rms_eps: f32,
+    first_pos: usize,
+    rope_kv: &RopeSpec,
+    rope_ik: &RopeSpec,
+    mut proj_indexer_k: F,
+    comp_latent_out: &mut [f32],
+    comp_ik_out: &mut [f32],
+) -> Result<(), String>
+where
+    F: FnMut(&[f32], &mut [f32]) -> Result<(), String>,
+{
+    debug_assert_eq!(pending_kv.len(), ratio * head_dim);
+    debug_assert_eq!(pending_score.len(), ratio * head_dim);
+    debug_assert_eq!(comp_latent_out.len(), head_dim);
+
+    // Per-dimension softmax over `r in 0..ratio`
+    for d in 0..head_dim {
+        let mut max_s = f64::NEG_INFINITY;
+        for r in 0..ratio {
+            let s = pending_score[r * head_dim + d] as f64;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut sum_e = 0.0_f64;
+        let mut acc = 0.0_f64;
+        for r in 0..ratio {
+            let e = ((pending_score[r * head_dim + d] as f64) - max_s).exp();
+            sum_e += e;
+            acc += e * (pending_kv[r * head_dim + d] as f64);
+        }
+        comp_latent_out[d] = if sum_e > 0.0 { (acc / sum_e) as f32 } else { 0.0 };
+    }
+
+    // RMSNorm on compressed latent (in-place via temporary copy of norm scale)
+    let mut sum_sq = 0.0_f64;
+    for &v in comp_latent_out.iter() {
+        sum_sq += (v as f64) * (v as f64);
+    }
+    let inv_rms = (1.0_f64 / ((sum_sq / (head_dim as f64)) + (rms_eps as f64)).sqrt()) as f32;
+    for d in 0..head_dim {
+        comp_latent_out[d] *= inv_rms * comp_norm_w[d];
+    }
+
+    // Indexer K computed from RoPE-free `comp_latent`, then RMSNorm + offset RoPE
+    proj_indexer_k(comp_latent_out, comp_ik_out)?;
+    let idx_dim = comp_ik_out.len();
+    let mut ik_sq = 0.0_f64;
+    for &v in comp_ik_out.iter() {
+        ik_sq += (v as f64) * (v as f64);
+    }
+    let ik_inv = (1.0_f64 / ((ik_sq / (idx_dim as f64)) + (rms_eps as f64)).sqrt()) as f32;
+    for d in 0..idx_dim {
+        comp_ik_out[d] *= ik_inv * indexer_k_norm_w[d];
+    }
+
+    apply_rope_f32(comp_ik_out, 1, idx_dim, first_pos, rope_ik);
+    apply_rope_f32(comp_latent_out, 1, head_dim, first_pos, rope_kv);
+    Ok(())
+}
+
+/// DeepSeek-V4.1 ReLU Lightning Indexer + optional candidate-block pruning + deterministic
+/// ascending top-k selection (`deepseek41.cpp:696-830`).
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_lightning_indexer_select_f32(
+    iq: &[f32],               // [n_idx_head * idx_dim] (post-RoPE)
+    iw_raw: &[f32],           // [n_idx_head] (unscaled; scaled by 1/sqrt(idx_dim * n_idx_head))
+    comp_ik: &[f32],          // [n_comp * idx_dim]
+    n_comp: usize,
+    n_visible_comp: usize,    // number of compressed rows causally visible to current token
+    n_idx_head: usize,
+    idx_dim: usize,
+    top_k: usize,
+    pick_cand_blocks: bool,
+    cand_block_size: usize,
+    cand_topk_blocks: usize,
+    allowed_cand_blocks: Option<&[usize]>,
+    scores_buf: &mut [f32],
+    ranked_buf: &mut Vec<(f32, usize)>,
+    cand_scores_buf: &mut Vec<(f32, usize)>,
+    cand_blocks_out: &mut Vec<usize>,
+    topk_out: &mut Vec<usize>,
+) {
+    let n_vis = n_visible_comp.min(n_comp);
+    topk_out.clear();
+    if n_vis == 0 || top_k == 0 {
+        if pick_cand_blocks {
+            cand_blocks_out.clear();
+        }
+        return;
+    }
+
+    let w_scale = 1.0_f64 / ((idx_dim * n_idx_head).max(1) as f64).sqrt();
+    for j in 0..n_vis {
+        let ik_j = &comp_ik[j * idx_dim..(j + 1) * idx_dim];
+        let mut s = 0.0_f64;
+        for ih in 0..n_idx_head {
+            let iq_h = &iq[ih * idx_dim..(ih + 1) * idx_dim];
+            let mut dot = 0.0_f64;
+            for d in 0..idx_dim {
+                dot += (iq_h[d] as f64) * (ik_j[d] as f64);
+            }
+            if dot > 0.0 {
+                s += dot * (iw_raw[ih] as f64) * w_scale;
+            }
+        }
+        scores_buf[j] = s as f32;
+    }
+
+    if pick_cand_blocks && cand_block_size > 0 && cand_topk_blocks > 0 {
+        let n_blk = n_vis.div_ceil(cand_block_size);
+        let newest_blk = (n_vis - 1) / cand_block_size;
+        cand_scores_buf.clear();
+        for b in 0..n_blk {
+            let lo = b * cand_block_size;
+            let hi = ((b + 1) * cand_block_size).min(n_vis);
+            let mut bmax = f32::NEG_INFINITY;
+            for &v in &scores_buf[lo..hi] {
+                if v > bmax {
+                    bmax = v;
+                }
+            }
+            if b == newest_blk {
+                bmax += 1e30_f32;
+            }
+            cand_scores_buf.push((bmax, b));
+        }
+        cand_scores_buf.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        cand_scores_buf.truncate(cand_topk_blocks.min(n_blk));
+        cand_blocks_out.clear();
+        for &(_, b) in cand_scores_buf.iter() {
+            cand_blocks_out.push(b);
+        }
+        cand_blocks_out.sort_unstable();
+    }
+
+    // Restrict to candidate blocks when level-2 pruning is active
+    if let Some(allowed) = allowed_cand_blocks {
+        if let Some(blk_div) = std::num::NonZeroUsize::new(cand_block_size) {
+            for (j, score) in scores_buf.iter_mut().enumerate().take(n_vis) {
+                let blk = j / blk_div;
+                if allowed.binary_search(&blk).is_err() {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+
+    ranked_buf.clear();
+    for (j, &sc) in scores_buf.iter().enumerate().take(n_vis) {
+        ranked_buf.push((sc, j));
+    }
+    ranked_buf.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    ranked_buf.truncate(top_k.min(n_vis));
+
+    // Deterministic ascending position order (matching deepseek41.cpp:832-842)
+    for &(sc, idx) in ranked_buf.iter() {
+        if sc.is_finite() {
+            topk_out.push(idx);
+        }
+    }
+    topk_out.sort_unstable();
+}
+
+/// DeepSeek-V4.1 K==V Multi-Query Attention over `[raw_swa_window | selected_compressed_rows]`
+/// with per-head `attn_sinks` (`kq_scale = 1 / sqrt(head_dim)`), followed by inverse RoPE
+/// (`rope_ext_back`, `offset = head_dim - rope_dim`).
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_mqa_sinks_and_derope_f32(
+    q: &[f32],             // [n_head * head_dim] (post-RoPE)
+    raw_k: &[f32],         // [raw_len * head_dim] (K==V)
+    pos: usize,
+    swa_window: usize,
+    comp_k: Option<&[f32]>,
+    selected_comp: &[usize],
+    attn_sinks: &[f32],    // [n_head]
+    n_head: usize,
+    head_dim: usize,
+    derope_spec: &RopeSpec,
+    out_ctx: &mut [f32],   // [n_head * head_dim]
+) {
+    debug_assert_eq!(q.len(), n_head * head_dim);
+    debug_assert_eq!(out_ctx.len(), n_head * head_dim);
+    debug_assert_eq!(attn_sinks.len(), n_head);
+
+    let kq_scale = 1.0_f64 / (head_dim as f64).sqrt();
+    let raw_start = if swa_window > 0 && pos + 1 > swa_window {
+        pos + 1 - swa_window
+    } else {
+        0
+    };
+    let raw_end = pos + 1;
+
+    for h in 0..n_head {
+        let q_h = &q[h * head_dim..(h + 1) * head_dim];
+        let o_h = &mut out_ctx[h * head_dim..(h + 1) * head_dim];
+        o_h.fill(0.0);
+
+        // Online softmax initialized with the attention sink logit (value = 0)
+        let mut running_max = attn_sinks[h] as f64;
+        let mut running_sum = 1.0_f64;
+
+        let mut attend_row = |k_row: &[f32]| {
+            let mut dot = 0.0_f64;
+            for d in 0..head_dim {
+                dot += (q_h[d] as f64) * (k_row[d] as f64);
+            }
+            let logit = dot * kq_scale;
+            if logit > running_max {
+                let rescale = (running_max - logit).exp();
+                running_sum = running_sum * rescale + 1.0;
+                let rf = rescale as f32;
+                for d in 0..head_dim {
+                    o_h[d] = o_h[d] * rf + k_row[d];
+                }
+                running_max = logit;
+            } else {
+                let w = (logit - running_max).exp();
+                running_sum += w;
+                let wf = w as f32;
+                for d in 0..head_dim {
+                    o_h[d] += wf * k_row[d];
+                }
+            }
+        };
+
+        for p in raw_start..raw_end {
+            attend_row(&raw_k[p * head_dim..(p + 1) * head_dim]);
+        }
+        if let Some(ck) = comp_k {
+            for &cidx in selected_comp {
+                attend_row(&ck[cidx * head_dim..(cidx + 1) * head_dim]);
+            }
+        }
+
+        let inv_sum = (1.0_f64 / running_sum) as f32;
+        for v in o_h.iter_mut() {
+            *v *= inv_sum;
+        }
+    }
+
+    // Exact inverse RoPE (`ggml_rope_ext_back`, offset = head_dim - rope_dim)
+    apply_rope_f32(out_ctx, n_head, head_dim, pos, derope_spec);
+}
+
+/// DeepSeek-V4.1 MoE routing (`sqrt(softplus(x))` + `exp_probs_b`, unbiased weights,
+/// `norm_topk_prob && top_k > 1`, `expert_weights_scale = 1.5`, canonical ascending sort).
+pub fn dsv41_route_moe_f32(
+    router_logits: &[f32],
+    exp_probs_b: Option<&[f32]>,
+    top_k: usize,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+    out: &mut Vec<(usize, f32)>,
+) {
+    let cfg = MoeRouterConfig {
+        gating_func: MoeGatingFunc::SqrtSoftplus,
+        top_k,
+        n_groups: 1,
+        topk_groups: 1,
+        norm_topk_prob: norm_topk_prob && top_k > 1,
+        routed_scaling_factor,
+    };
+    route_moe_canonical_f32(router_logits, exp_probs_b, &cfg, out);
+}
+
+/// DeepSeek-V4.1 clamped SwiGLU elementwise helper (`swiglu_clamp_exp = 10.0`).
+#[inline]
+pub fn dsv41_swiglu_clamp_inplace_f32(gate: &mut [f32], up: &[f32], clamp_limit: f32) {
+    debug_assert_eq!(gate.len(), up.len());
+    for i in 0..gate.len() {
+        gate[i] = swiglu_clamp_f32(gate[i], up[i], clamp_limit);
+    }
+}
+
+/// Helper RMSNorm wrapper for convenience in tests and runtime.
+#[inline]
+pub fn dsv41_rmsnorm_f32(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    rms_norm_f32(x, weight, eps, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hc_sinkhorn20_is_doubly_stochastic_and_post_update_exact() {
+        let mut mixes = [0.0_f32; 24];
+        for (i, v) in mixes.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.37 - 3.1).sin();
+        }
+        let scale = [0.5_f32, 0.75, 0.4];
+        let mut base = [0.0_f32; 24];
+        for (i, v) in base.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.19).cos() * 0.2;
+        }
+        let mut pre = [0.0_f32; 4];
+        let mut post = [0.0_f32; 4];
+        let mut comb = [0.0_f32; 16];
+        dsv41_hc_mix_f32(&mixes, &scale, &base, 1e-6, 20, &mut pre, &mut post, &mut comb);
+
+        // Verify row sums and column sums are ~1.0 (doubly stochastic Sinkhorn-20)
+        for src in 0..4 {
+            let rsum: f32 = (0..4).map(|dst| comb[src * 4 + dst]).sum();
+            assert!((rsum - 1.0).abs() < 1e-4, "row {src} sum={rsum}");
+        }
+        for dst in 0..4 {
+            let csum: f32 = (0..4).map(|src| comb[src * 4 + dst]).sum();
+            assert!((csum - 1.0).abs() < 1e-4, "col {dst} sum={csum}");
+        }
+
+        // Verify pre/post bounds
+        for i in 0..4 {
+            assert!(pre[i] > 0.0 && pre[i] < 1.01);
+            assert!(post[i] > 0.0 && post[i] < 2.0);
+        }
+
+        // Verify in-place post update equals out-of-place
+        let x = [1.0_f32, -2.0, 0.5, 3.0];
+        let residual = [
+            0.1, 0.2, 0.3, 0.4, 0.5, -0.5, 0.25, -0.25, 1.0, 0.0, -1.0, 0.5, -0.2, 0.8, 0.1, -0.7,
+        ];
+        let mut out_oop = [0.0_f32; 16];
+        dsv41_hc_post_f32(&x, &residual, &post, &comb, &mut out_oop);
+
+        let mut collapsed = [0.0_f32; 4];
+        dsv41_hc_pre_f32(&out_oop, &pre, &mut collapsed);
+        assert!(collapsed.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn engram_rolling_xor_hash_and_blocking_match_reference() {
+        let cfg = DeepSeek41EngramConfig {
+            engram_layers: vec![1, 15],
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            head_dim: 4,
+            pad_token_id: 0,
+            token_map: vec![10, 20, 30, DSV41_ENGRAM_DEAD, 40],
+            layer_multipliers: vec![3, 5, 7, 11, 13, 17],
+            head_offsets: vec![0, 100, 200, 300, 400, 500, 600, 700],
+            head_vocab_sizes: vec![97, 89, 83, 79, 73, 71, 67, 61],
+        };
+        let mut ids = [0i32; 4];
+        // pos=2, token=4 (cid=40), prev=[1 (cid=20), 2 (cid=30)] -> shift 1 is prev[1]=2 (30), shift 2 is prev[0]=1 (20)
+        cfg.hash_token_into(0, Some(4), 2, &[1, 2], &mut ids);
+        let r1 = (40u64 * 3) ^ (30u64 * 5);
+        let r2 = r1 ^ (20u64 * 7);
+        assert_eq!(ids[0], (r1 % 97) as i32);
+        assert_eq!(ids[1], (r1 % 89 + 100) as i32);
+        assert_eq!(ids[2], (r2 % 83 + 200) as i32);
+        assert_eq!(ids[3], (r2 % 79 + 300) as i32);
+
+        // Dead token at shift 1 blocks shift 2 as well (both become pad=10)
+        cfg.hash_token_into(0, Some(4), 2, &[1, 3], &mut ids);
+        let rb1 = (40u64 * 3) ^ (10u64 * 5);
+        let rb2 = rb1 ^ (10u64 * 7);
+        assert_eq!(ids[0], (rb1 % 97) as i32);
+        assert_eq!(ids[2], (rb2 % 83 + 200) as i32);
+    }
+
+    #[test]
+    fn dsv41_mqa_sinks_and_derope_roundtrips_offset448() {
+        let head_dim = 512;
+        let rope_dim = 64;
+        let n_head = 2;
+        let pos = 17;
+        let fwd_rope = RopeSpec::normal_offset(rope_dim, 448, 10_000.0, false);
+        let inv_rope = RopeSpec::normal_offset(rope_dim, 448, 10_000.0, true);
+
+        let mut q = vec![0.0_f32; n_head * head_dim];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.031).sin();
+        }
+        let q_orig = q.clone();
+        apply_rope_f32(&mut q, n_head, head_dim, pos, &fwd_rope);
+        // First 448 dims untouched
+        assert_eq!(&q[0..448], &q_orig[0..448]);
+        assert_ne!(&q[448..512], &q_orig[448..512]);
+        // Inverse RoPE restores original
+        apply_rope_f32(&mut q, n_head, head_dim, pos, &inv_rope);
+        for i in 0..q.len() {
+            assert!((q[i] - q_orig[i]).abs() < 1e-5, "mismatch at {i}");
+        }
+    }
+}

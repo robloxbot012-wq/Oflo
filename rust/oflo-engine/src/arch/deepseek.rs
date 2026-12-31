@@ -18,8 +18,8 @@
 //!   [`DeepSeekLayerScratch`].
 
 use crate::arch::{
-    apply_rope_neox_f32, rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, EngramSpec,
-    LayerFfnKind, LayerMixerKind, ModelHyperParams,
+    apply_rope_f32, rms_norm_f32, sigmoid_f32, silu_f32, CompiledLayerSpec, EngramSpec,
+    LayerFfnKind, LayerMixerKind, ModelHyperParams, RopePairing, RopeScaling, RopeSpec,
 };
 use std::collections::HashMap;
 
@@ -1339,16 +1339,36 @@ pub fn deepseek_forward_layer_f32(
         &mut scratch.q_absorbed[..cfg.n_head * r],
         &mut scratch.q_rope[..cfg.n_head * rd],
     );
-    apply_rope_neox_f32(
+    let rope_spec = RopeSpec {
+        pairing: RopePairing::Normal,
+        scaling: if cfg.yarn_factor > 1.0 {
+            RopeScaling::Yarn {
+                factor: cfg.yarn_factor,
+                orig_ctx: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                ext_factor: 1.0,
+                attn_factor: 1.0,
+            }
+        } else {
+            RopeScaling::None
+        },
+        rope_dim: rd,
+        rope_offset: 0,
+        freq_base: cfg.rope_freq_base,
+        is_inverse: false,
+        nope_temp_scale: 0.0,
+        nope_floor_scale: 0.0,
+    };
+    apply_rope_f32(
         &mut scratch.q_rope[..cfg.n_head * rd],
         cfg.n_head,
         rd,
-        rd,
         pos,
-        cfg.rope_freq_base,
+        &rope_spec,
     );
 
-    // 3. Compressed KV latent projection + RMSNorm(c_KV) + RoPE(k_pe) -> store in MlaLatentCache
+    // 3. Compressed KV latent projection + RMSNorm(c_KV) + Normal/YaRN RoPE(k_pe) -> store in MlaLatentCache
     matvec_f32(
         weights.w_kv_a_mqa,
         &scratch.normed[..d_emb],
@@ -1361,7 +1381,7 @@ pub fn deepseek_forward_layer_f32(
         &mut scratch.c_kv[..r],
     );
     scratch.k_pe[..rd].copy_from_slice(&scratch.kv_a[r..r + rd]);
-    apply_rope_neox_f32(&mut scratch.k_pe[..rd], 1, rd, rd, pos, cfg.rope_freq_base);
+    apply_rope_f32(&mut scratch.k_pe[..rd], 1, rd, pos, &rope_spec);
 
     // Optional CSA2 sparse indexer key/query projection & sparse top-K selection.
     let use_csa2 = if let Some(ref csa2) = weights.csa2 {
