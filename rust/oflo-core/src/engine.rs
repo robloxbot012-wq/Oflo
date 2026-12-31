@@ -3911,11 +3911,7 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
     } else {
         "oflo-engine"
     };
-    let mut candidates = vec![
-        engine_dir.join("v8").join(exe_name),
-        engine_dir.join(exe_name),
-        engine_dir.join("bin").join(exe_name),
-    ];
+    let mut candidates = Vec::with_capacity(8);
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(exe_dir) = cur_exe.parent() {
             candidates.push(exe_dir.join(exe_name));
@@ -3923,6 +3919,11 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
     }
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("local-aide").join("bin").join(exe_name));
+    }
+    candidates.push(engine_dir.join("v8").join(exe_name));
+    candidates.push(engine_dir.join(exe_name));
+    candidates.push(engine_dir.join("bin").join(exe_name));
+    if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("local-aide").join("engine").join("v8").join(exe_name));
         candidates.push(home.join("local-aide").join("engine").join(exe_name));
     }

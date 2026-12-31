@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.2.2-test.4";
+        return "8.2.2-test.5";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -1580,7 +1580,8 @@ public sealed class AutoUpdateService : IDisposable
             return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", "", "Peer sync not configured.");
 
         var cfg = _configStore.Load();
-        bool isRemoteRole = cfg.Role == OfloRole.Client
+        bool isRemoteRole = forcePush
+            || cfg.Role == OfloRole.Client
             || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg));
         var candidateIps = BuildOrderedServerCandidateIps(cfg, _activeServerIpProvider?.Invoke());
         if (!isRemoteRole || cfg.LanHost == null || candidateIps.Count == 0)
@@ -2414,8 +2415,11 @@ try {{
 # Preserve jstack-router / llama-server across C#-only UI updates when staged jstack-router.exe hash matches!
 $stagedRouterExe = Get-ChildItem -LiteralPath $extractDir -Filter 'jstack-router.exe' -Recurse -File | Select-Object -First 1
 $installedRouterExe = Join-Path $localAideBinDir 'jstack-router.exe'
+$stagedEngineExe = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-engine.exe' -Recurse -File | Select-Object -First 1
+$installedEngineExe = Join-Path $localAideBinDir 'oflo-engine.exe'
 $routerWasRunning = $null -ne (Get-Process -Name 'jstack-router' -ErrorAction SilentlyContinue | Select-Object -First 1)
 $routerNeedsUpdate = $true
+$engineNeedsUpdate = $true
 try {{
     if ($stagedRouterExe -and (Test-Path -LiteralPath $installedRouterExe)) {{
         $h1 = (Get-FileHash -LiteralPath $stagedRouterExe.FullName -Algorithm SHA256).Hash
@@ -2423,16 +2427,29 @@ try {{
         if ($h1 -eq $h2) {{ $routerNeedsUpdate = $false }}
     }}
 }} catch {{ }}
+try {{
+    if ($stagedEngineExe -and (Test-Path -LiteralPath $installedEngineExe)) {{
+        $eh1 = (Get-FileHash -LiteralPath $stagedEngineExe.FullName -Algorithm SHA256).Hash
+        $eh2 = (Get-FileHash -LiteralPath $installedEngineExe -Algorithm SHA256).Hash
+        if ($eh1 -eq $eh2) {{ $engineNeedsUpdate = $false }}
+    }}
+}} catch {{ }}
+$stopRouterForUpdate = $routerNeedsUpdate -or $engineNeedsUpdate
 
 for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
 }}
-$stopEarly = if ($routerNeedsUpdate) {{ @('Oflo','LocalAideMonitor','jstack-router','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }} else {{ @('Oflo','LocalAideMonitor','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }}
+$stopEarly = if ($stopRouterForUpdate) {{ @('Oflo','LocalAideMonitor','jstack-router','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }} else {{ @('Oflo','LocalAideMonitor','oflo-engine','oflo-rpc','oflo-verifyd','oflo-node') }}
 foreach ($p in $stopEarly) {{
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
-Start-Sleep -Milliseconds 500
+for ($w = 0; $w -lt 10; $w++) {{
+    $alive = Get-Process -Name @('jstack-router','oflo-engine') -ErrorAction SilentlyContinue
+    if (-not $alive -or -not $stopRouterForUpdate) {{ break }}
+    Start-Sleep -Milliseconds 400
+}}
+Start-Sleep -Milliseconds 300
 
 function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
     $parent = Split-Path -Parent $dst
@@ -2515,7 +2532,7 @@ try {{
     Get-CimInstance Win32_Process -Filter ""Name='oflo-mcp.exe'"" -ErrorAction SilentlyContinue |
         Where-Object {{ $_.CommandLine -match '\b(cluster-daemon|worker)\b' }} |
         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
-    $stopRust = if ($routerNeedsUpdate) {{ @('jstack-router','oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }} else {{ @('oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }}
+    $stopRust = if ($stopRouterForUpdate) {{ @('jstack-router','oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }} else {{ @('oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }}
     foreach ($pn in $stopRust) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
@@ -2548,15 +2565,31 @@ if (Test-Path -LiteralPath $cfgJsonPath) {{
         }}
     }} catch {{ }}
 }}
+foreach ($engCand in @(
+    (Join-Path $env:USERPROFILE 'local-aide\engine'),
+    (Join-Path $env:USERPROFILE 'local-aide\engine\v8'),
+    (Join-Path $env:USERPROFILE 'local-aide\engine\bin'),
+    (Join-Path $primaryRoot 'local-aide\engine'),
+    (Join-Path $primaryRoot 'local-aide\engine\v8')
+)) {{
+    if ((Test-Path -LiteralPath (Join-Path $engCand 'oflo-engine.exe')) -or (Test-Path -LiteralPath (Join-Path $engCand 'oflo-rpc.exe'))) {{
+        if (-not $rustBinDirs.Contains($engCand)) {{ [void]$rustBinDirs.Add($engCand) }}
+    }}
+}}
 foreach ($bn in $rustBinNames) {{
     $src = Get-ChildItem -LiteralPath $extractDir -Filter $bn -Recurse -File | Select-Object -First 1
     if ($src) {{
         foreach ($dstDir in $rustBinDirs) {{
             $okBin = Copy-WithRetry $src.FullName (Join-Path $dstDir $bn)
-            if ($bn -eq 'oflo-mcp.exe') {{
+            if ($bn -in @('oflo-mcp.exe','oflo-engine.exe','jstack-router.exe')) {{
                 Write-ApplyLog ""Updated $bn -> $dstDir : ok=$okBin""
             }}
         }}
+    }}
+}}
+if ($stopRouterForUpdate) {{
+    foreach ($pn in @('jstack-router','oflo-engine','oflo-rpc')) {{
+        Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
 }}
 $fatbinsSrc = Get-ChildItem -LiteralPath $extractDir -Filter 'fatbins' -Recurse -Directory | Select-Object -First 1
