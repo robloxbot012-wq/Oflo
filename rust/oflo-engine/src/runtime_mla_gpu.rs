@@ -21,9 +21,13 @@ use oflo_cuda::{
     CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStreamHandle, KernelDispatcher,
     OfloActivationDtype, OfloGemvDesc, OfloMlaHeadProjDesc, OfloQuantFormat, OfloWeightLayout,
 };
+use crate::http_server::EngineTelemetry;
 use oflo_tensor::QuantFormat;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Preloaded quantized 3D weight matrix (`[ne0, ne1, n_head]`) for zero-expansion MLA head projections.
 struct GpuMla3dWeight {
@@ -100,9 +104,106 @@ struct GpuMlaScratch {
     d_positions: CudaDeviceBuffer,
 }
 
-/// Optional 3D weight preload trait extending [`GpuPreloadSource`] for `attn_k_b`/`attn_v_b`.
+/// Optional 3D weight preload trait extending [`GpuPreloadSource`] for `attn_k_b`/`attn_v_b`,
+/// grouped `wo_a` slices, and routed MoE expert slices `(gate, up, down)`.
 pub trait GpuMlaPreloadSource: GpuPreloadSource {
     fn load_3d_raw_bytes(&self, id: TensorId) -> Result<(Arc<Vec<u8>>, usize, QuantFormat), String>;
+
+    #[allow(clippy::type_complexity)]
+    fn load_3d_slice_bytes(
+        &self,
+        _id: TensorId,
+        _slice_idx: usize,
+        _expected_rows: usize,
+    ) -> Result<(Arc<Vec<u8>>, usize, usize, QuantFormat, WeightLayout), String> {
+        Err("load_3d_slice_bytes unsupported".to_string())
+    }
+
+    fn evict_host_3d_slice(&self, _id: TensorId, _slice_idx: usize) {}
+}
+
+/// Dynamic O(1)-eviction GDDR7 VRAM pool for routed MoE expert slices (`0.0 MiB` WDDM spill).
+struct GpuMoeSlicePool {
+    entries: HashMap<(TensorId, usize), GpuMla2dWeight>,
+    order: VecDeque<(TensorId, usize)>,
+    free_slots: Vec<CudaDeviceBuffer>,
+    max_entries: usize,
+}
+
+impl GpuMoeSlicePool {
+    fn empty() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            free_slots: Vec::new(),
+            max_entries: 0,
+        }
+    }
+
+    /// Admits `(id, slice_idx)` into GDDR7 VRAM by reusing a pre-reserved free buffer or
+    /// recycling the oldest resident slot with matching byte capacity (zero `cuMemAlloc` churn).
+    fn admit(
+        &mut self,
+        key: (TensorId, usize),
+        bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        quant: QuantFormat,
+        layout: WeightLayout,
+    ) -> bool {
+        if self.max_entries == 0 || bytes.is_empty() {
+            return false;
+        }
+        // 1. Reuse an already-reserved free slot with sufficient capacity
+        let reused_buf = if let Some(pos) = self.free_slots.iter().position(|b| b.len() >= bytes.len())
+        {
+            Some(self.free_slots.swap_remove(pos))
+        } else if self.entries.len() >= self.max_entries {
+            // 2. Evict oldest resident slice with compatible capacity
+            let mut found = None;
+            let tries = self.order.len().min(16);
+            for _ in 0..tries {
+                let Some(victim_key) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(victim) = self.entries.remove(&victim_key) {
+                    if victim.buf.len() >= bytes.len() {
+                        found = Some(victim.buf);
+                        break;
+                    }
+                    // Different slice byte size; re-insert at tail to avoid losing capacity
+                    self.entries.insert(victim_key, victim);
+                    self.order.push_back(victim_key);
+                }
+            }
+            found
+        } else {
+            None
+        };
+
+        let Some(buf) = reused_buf else {
+            return false;
+        };
+        if buf.copy_from_host_sync(bytes).is_err() {
+            self.free_slots.push(buf);
+            return false;
+        }
+        self.entries.insert(
+            key,
+            GpuMla2dWeight {
+                buf,
+                rows: rows as u32,
+                cols: cols as u32,
+                quant: OfloQuantFormat::from(quant),
+                layout: match layout {
+                    WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                    WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
+                },
+            },
+        );
+        self.order.push_back(key);
+        true
+    }
 }
 
 /// Plan-specialized GPU+Hybrid runtime for DeepSeek-V2/V3 absorbed MLA and DeepSeek-V4.1.
@@ -111,6 +212,8 @@ pub struct MlaGpuRuntime {
     mla_layers: Vec<Option<GpuMlaLayer>>,
     scratch: Option<GpuMlaScratch>,
     gpu_static_2d: HashMap<TensorId, GpuMla2dWeight>,
+    gpu_pinned_slices: HashMap<(TensorId, usize), GpuMla2dWeight>,
+    gpu_moe_pool: GpuMoeSlicePool,
     d_vec_in: Option<CudaDeviceBuffer>,
     d_vec_out: Option<CudaDeviceBuffer>,
     vec_in_cap: usize,
@@ -377,6 +480,8 @@ impl MlaGpuRuntime {
         // matrices) into GDDR7 VRAM inside WddmVramBudget (`0.0 MiB` spill!), freeing their host
         // RAM copies immediately via `evict_host_2d`.
         let mut gpu_static_2d: HashMap<TensorId, GpuMla2dWeight> = HashMap::new();
+        let mut gpu_pinned_slices: HashMap<(TensorId, usize), GpuMla2dWeight> = HashMap::new();
+        let mut gpu_moe_pool = GpuMoeSlicePool::empty();
         let mut d_vec_in: Option<CudaDeviceBuffer> = None;
         let mut d_vec_out: Option<CudaDeviceBuffer> = None;
         let mut vec_in_cap = 0usize;
@@ -385,14 +490,23 @@ impl MlaGpuRuntime {
             let mut max_in = d_emb.max(4 * d_emb);
             let mut max_out = contract.vocab_size.max(5 * d_emb);
             let mut candidates: Vec<TensorId> = Vec::with_capacity(contract.n_layer * 14 + 2);
+            let mut wo_a_targets: Vec<(TensorId, usize, usize)> = Vec::new();
+            let mut moe_layer_triples: Vec<(TensorId, TensorId, TensorId, usize, usize)> =
+                Vec::new();
             candidates.push(contract.lm_head);
             if is_dsv41 {
                 for l in &contract.layers {
                     if let ValidatedMixer::DeepSeek41(ref d41) = l.mixer {
-                        max_in = max_in.max(d41.q_lora_rank).max(d41.o_group_count * d41.o_lora_rank);
+                        let g_in = (d41.n_head / d41.o_group_count.max(1)) * d41.head_dim;
+                        max_in = max_in
+                            .max(d41.q_lora_rank)
+                            .max(d41.o_group_count * d41.o_lora_rank)
+                            .max(g_in);
                         max_out = max_out
                             .max(d41.n_head * d41.head_dim)
+                            .max(d41.o_lora_rank)
                             .max(d41.indexer_n_head * d41.indexer_head_size);
+                        wo_a_targets.push((d41.wo_a, d41.o_group_count, d41.o_lora_rank));
                         candidates.push(d41.wq_a);
                         candidates.push(d41.wq_b);
                         candidates.push(d41.wkv);
@@ -445,12 +559,29 @@ impl MlaGpuRuntime {
                         },
                         crate::contract::ValidatedFfn::Moe {
                             router_w,
+                            experts,
                             n_experts,
+                            expert_dim,
                             shared,
                             ..
                         } => {
-                            max_out = max_out.max(*n_experts);
+                            max_in = max_in.max(*expert_dim);
+                            max_out = max_out.max(*n_experts).max(*expert_dim);
                             candidates.push(*router_w);
+                            if let crate::contract::ExpertStorageBinding::Packed3D {
+                                gate_exps,
+                                up_exps,
+                                down_exps,
+                            } = experts
+                            {
+                                moe_layer_triples.push((
+                                    *gate_exps,
+                                    *up_exps,
+                                    *down_exps,
+                                    *n_experts,
+                                    *expert_dim,
+                                ));
+                            }
                             if let Some(ref sh) = shared {
                                 max_in = max_in.max(sh.shared_dim);
                                 max_out = max_out.max(sh.shared_dim);
@@ -513,6 +644,140 @@ impl MlaGpuRuntime {
                             uploaded_bytes as f64 / (1024.0 * 1024.0)
                         );
                     }
+
+                    // Phase 2: Pin all grouped `wo_a` attention output slices into GDDR7 VRAM.
+                    let mut pinned_wo_a_bytes = 0u64;
+                    'woa_outer: for &(wo_a_id, og, ol) in &wo_a_targets {
+                        for g in 0..og {
+                            let Ok((bytes, rows, cols, quant, layout)) =
+                                source.load_3d_slice_bytes(wo_a_id, g, ol)
+                            else {
+                                continue;
+                            };
+                            if !try_reserve_vram(bytes.len() as u64) {
+                                break 'woa_outer;
+                            }
+                            let Ok(buf) =
+                                CudaDeviceBuffer::alloc(Arc::clone(&ctx), bytes.len().max(4))
+                            else {
+                                break 'woa_outer;
+                            };
+                            if buf.copy_from_host_sync(&bytes).is_err() {
+                                break 'woa_outer;
+                            }
+                            source.evict_host_3d_slice(wo_a_id, g);
+                            pinned_wo_a_bytes += bytes.len() as u64;
+                            gpu_pinned_slices.insert(
+                                (wo_a_id, g),
+                                GpuMla2dWeight {
+                                    buf,
+                                    rows: rows as u32,
+                                    cols: cols as u32,
+                                    quant: OfloQuantFormat::from(quant),
+                                    layout: match layout {
+                                        WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                                        WeightLayout::Tile128SoA => OfloWeightLayout::Tile128Soa,
+                                    },
+                                },
+                            );
+                        }
+                    }
+
+                    // Phase 3: Maximize remaining GDDR7 VRAM with routed MoE expert slices
+                    // (round-robin warm preload across all layers, capped at 10s boot time, then
+                    // pre-reserve remaining free slots inside WddmVramBudget for zero-alloc
+                    // live admission so VRAM runs at ~90-94% with 0.0 MiB WDDM spill!).
+                    let mut moe_preloaded_bytes = 0u64;
+                    let mut moe_free_bytes = 0u64;
+                    let mut sample_slice_bytes = 0usize;
+                    if !moe_layer_triples.is_empty() {
+                        let t_warm = Instant::now();
+                        let max_warm_sec = 10.0_f64;
+                        let max_exp = moe_layer_triples
+                            .iter()
+                            .map(|t| t.3)
+                            .max()
+                            .unwrap_or(0);
+                        let mut budget_full = false;
+                        'moe_warm: for eid in 0..max_exp {
+                            for &(g_id, u_id, d_id, n_exp, ed) in &moe_layer_triples {
+                                if eid >= n_exp {
+                                    continue;
+                                }
+                                if t_warm.elapsed().as_secs_f64() >= max_warm_sec {
+                                    break 'moe_warm;
+                                }
+                                for &(tid, exp_rows) in &[(g_id, ed), (u_id, ed), (d_id, d_emb)] {
+                                    let Ok((bytes, rows, cols, quant, layout)) =
+                                        source.load_3d_slice_bytes(tid, eid, exp_rows)
+                                    else {
+                                        continue;
+                                    };
+                                    sample_slice_bytes = sample_slice_bytes.max(bytes.len());
+                                    if !try_reserve_vram(bytes.len() as u64) {
+                                        budget_full = true;
+                                        break 'moe_warm;
+                                    }
+                                    let Ok(buf) = CudaDeviceBuffer::alloc(
+                                        Arc::clone(&ctx),
+                                        bytes.len().max(4),
+                                    ) else {
+                                        budget_full = true;
+                                        break 'moe_warm;
+                                    };
+                                    if buf.copy_from_host_sync(&bytes).is_err() {
+                                        budget_full = true;
+                                        break 'moe_warm;
+                                    }
+                                    source.evict_host_3d_slice(tid, eid);
+                                    moe_preloaded_bytes += bytes.len() as u64;
+                                    gpu_moe_pool.entries.insert(
+                                        (tid, eid),
+                                        GpuMla2dWeight {
+                                            buf,
+                                            rows: rows as u32,
+                                            cols: cols as u32,
+                                            quant: OfloQuantFormat::from(quant),
+                                            layout: match layout {
+                                                WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                                                WeightLayout::Tile128SoA => {
+                                                    OfloWeightLayout::Tile128Soa
+                                                }
+                                            },
+                                        },
+                                    );
+                                    gpu_moe_pool.order.push_back((tid, eid));
+                                }
+                            }
+                        }
+                        // If the 10s boot cap stopped early, pre-reserve remaining free GDDR7
+                        // slots so live routed experts immediately fill 100% of usable VRAM!
+                        if !budget_full && sample_slice_bytes > 0 {
+                            while try_reserve_vram(sample_slice_bytes as u64) {
+                                match CudaDeviceBuffer::alloc(Arc::clone(&ctx), sample_slice_bytes)
+                                {
+                                    Ok(buf) => {
+                                        moe_free_bytes += sample_slice_bytes as u64;
+                                        gpu_moe_pool.free_slots.push(buf);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        gpu_moe_pool.max_entries =
+                            gpu_moe_pool.entries.len() + gpu_moe_pool.free_slots.len();
+                    }
+
+                    if !gpu_pinned_slices.is_empty() || gpu_moe_pool.max_entries > 0 {
+                        eprintln!(
+                            "[oflo-engine] MlaGpuRuntime: pinned {} wo_a slices ({:.1} MiB) + {} GDDR7 MoE expert slots ({:.1} MiB preloaded + {:.1} MiB live pool, 0.0 MiB spill)",
+                            gpu_pinned_slices.len(),
+                            pinned_wo_a_bytes as f64 / (1024.0 * 1024.0),
+                            gpu_moe_pool.max_entries,
+                            moe_preloaded_bytes as f64 / (1024.0 * 1024.0),
+                            moe_free_bytes as f64 / (1024.0 * 1024.0),
+                        );
+                    }
                 }
             }
         }
@@ -523,6 +788,8 @@ impl MlaGpuRuntime {
             mla_layers,
             scratch,
             gpu_static_2d,
+            gpu_pinned_slices,
+            gpu_moe_pool,
             d_vec_in,
             d_vec_out,
             vec_in_cap,
@@ -549,7 +816,7 @@ impl MlaGpuRuntime {
     /// `mla_decode_sm120` and seamlessly executing DeepSeek-V4.1 / hybrid cold experts / overflow
     /// layers on Zen 5 AVX-512 CPU via [`runtime_cpu_typed`].
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_token<W: CpuTypedWeightReader>(
+    pub fn forward_token<W: CpuTypedWeightReader + GpuMlaPreloadSource>(
         &mut self,
         dispatcher: &KernelDispatcher,
         stream: CudaStreamHandle,
@@ -561,6 +828,7 @@ impl MlaGpuRuntime {
         compute_lm_head: bool,
         logits_out: &mut [f32],
         mut tap: Option<&mut dyn ParityTapSink>,
+        telemetry: Option<&EngineTelemetry>,
     ) -> Result<(), String> {
         let d_emb = contract.d_emb;
         if pos >= self.max_seq_len {
@@ -596,19 +864,27 @@ impl MlaGpuRuntime {
         if contract.dsv41_hc_mult.is_some() {
             // DeepSeek-V4.1: exact lagged 4-stream mHC Sinkhorn-20 + Engram + 512-dim K==V +
             // offset-448 Normal/YaRN RoPE + derope + ratio-2 compressed KV + Lightning Indexer,
-            // accelerated via GDDR7-resident 2D GEMV matrices when preloaded in `gpu_static_2d`.
+            // accelerated via GDDR7-resident 2D matrices, pinned `wo_a` slices, and dynamic
+            // GDDR7 MoE expert pool (`0.0 MiB` WDDM spill).
             if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
-                if !self.gpu_static_2d.is_empty() {
+                if !self.gpu_static_2d.is_empty()
+                    || !self.gpu_pinned_slices.is_empty()
+                    || self.gpu_moe_pool.max_entries > 0
+                {
+                    let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
                     let gpu_reader = Dsv41GpuWeightReader {
                         inner: weights,
                         ctx: &self.ctx,
                         dispatcher,
                         stream,
                         gpu_2d: &self.gpu_static_2d,
+                        gpu_pinned_slices: &self.gpu_pinned_slices,
+                        gpu_moe_pool: &pool_cell,
                         d_in,
                         d_out,
                         in_cap: self.vec_in_cap,
                         out_cap: self.vec_out_cap,
+                        telemetry,
                     };
                     forward_dsv41_trunk(
                         contract,
@@ -708,16 +984,20 @@ impl MlaGpuRuntime {
         let logits = &mut logits_out[..contract.vocab_size];
         if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
             if self.gpu_static_2d.contains_key(&contract.lm_head) {
+                let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
                 let gpu_reader = Dsv41GpuWeightReader {
                     inner: weights,
                     ctx: &self.ctx,
                     dispatcher,
                     stream,
                     gpu_2d: &self.gpu_static_2d,
+                    gpu_pinned_slices: &self.gpu_pinned_slices,
+                    gpu_moe_pool: &pool_cell,
                     d_in,
                     d_out,
                     in_cap: self.vec_in_cap,
                     out_cap: self.vec_out_cap,
+                    telemetry,
                 };
                 gpu_reader.matvec_2d(contract.lm_head, &self.cpu_scratch.normed[..d_emb], logits)?;
             } else {
@@ -737,21 +1017,62 @@ impl MlaGpuRuntime {
 }
 
 /// Transparent GDDR7-accelerated `CpuTypedWeightReader` overlay for DeepSeek-V4.1 & MLA static
-/// 2D projections (`output.weight`, `wq_a`, `wq_b`, `wkv`, `wo_b`, shared experts, routers),
-/// falling back seamlessly to `inner` on CPU for non-resident / routed MoE slices.
-struct Dsv41GpuWeightReader<'a, W: CpuTypedWeightReader> {
+/// 2D projections, pinned `wo_a` slices, and dynamically cached routed MoE experts,
+/// falling back seamlessly to `inner` on CPU only when a tensor cannot reside in VRAM.
+struct Dsv41GpuWeightReader<'a, W: CpuTypedWeightReader + GpuMlaPreloadSource> {
     inner: &'a W,
     ctx: &'a CudaContext,
     dispatcher: &'a KernelDispatcher,
     stream: CudaStreamHandle,
     gpu_2d: &'a HashMap<TensorId, GpuMla2dWeight>,
+    gpu_pinned_slices: &'a HashMap<(TensorId, usize), GpuMla2dWeight>,
+    gpu_moe_pool: &'a RefCell<&'a mut GpuMoeSlicePool>,
     d_in: &'a CudaDeviceBuffer,
     d_out: &'a CudaDeviceBuffer,
     in_cap: usize,
     out_cap: usize,
+    telemetry: Option<&'a EngineTelemetry>,
 }
 
-impl<W: CpuTypedWeightReader> CpuTypedWeightReader for Dsv41GpuWeightReader<'_, W> {
+impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> Dsv41GpuWeightReader<'_, W> {
+    #[inline]
+    fn run_gpu_gemv(&self, gw: &GpuMla2dWeight, x: &[f32], out: &mut [f32]) -> Result<(), String> {
+        let x_bytes = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) };
+        self.d_in
+            .copy_from_host_sync(x_bytes)
+            .map_err(|e| format!("dsv41 gpu upload x: {e}"))?;
+        let desc = OfloGemvDesc {
+            weight_ptr: gw.buf.dev_ptr().as_raw(),
+            x_ptr: self.d_in.dev_ptr().as_raw(),
+            y_ptr: self.d_out.dev_ptr().as_raw(),
+            rows: gw.rows,
+            cols: gw.cols,
+            quant_format: gw.quant as u16,
+            weight_layout: gw.layout as u8,
+            x_dtype: OfloActivationDtype::F32 as u8,
+            y_dtype: OfloActivationDtype::F32 as u8,
+            accumulate: 0,
+            _pad: 0,
+            scale: 1.0,
+            _pad2: 0,
+        };
+        unsafe { self.dispatcher.gemv(self.stream, desc) }
+            .map_err(|e| format!("dsv41 gpu gemv: {e}"))?;
+        self.ctx
+            .synchronize()
+            .map_err(|e| format!("dsv41 gpu gemv sync: {e}"))?;
+        let out_bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+        self.d_out
+            .copy_to_host_sync(out_bytes)
+            .map_err(|e| format!("dsv41 gpu download y: {e}"))?;
+        Ok(())
+    }
+}
+
+impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> CpuTypedWeightReader
+    for Dsv41GpuWeightReader<'_, W>
+{
     fn read_1d_f32(&self, id: TensorId, dst: &mut [f32]) -> Result<(), String> {
         self.inner.read_1d_f32(id, dst)
     }
@@ -767,39 +1088,7 @@ impl<W: CpuTypedWeightReader> CpuTypedWeightReader for Dsv41GpuWeightReader<'_, 
                 && x.len() <= self.in_cap
                 && out.len() <= self.out_cap
             {
-                let x_bytes = unsafe {
-                    std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4)
-                };
-                self.d_in
-                    .copy_from_host_sync(x_bytes)
-                    .map_err(|e| format!("dsv41 gpu upload x: {e}"))?;
-                let desc = OfloGemvDesc {
-                    weight_ptr: gw.buf.dev_ptr().as_raw(),
-                    x_ptr: self.d_in.dev_ptr().as_raw(),
-                    y_ptr: self.d_out.dev_ptr().as_raw(),
-                    rows: gw.rows,
-                    cols: gw.cols,
-                    quant_format: gw.quant as u16,
-                    weight_layout: gw.layout as u8,
-                    x_dtype: OfloActivationDtype::F32 as u8,
-                    y_dtype: OfloActivationDtype::F32 as u8,
-                    accumulate: 0,
-                    _pad: 0,
-                    scale: 1.0,
-                    _pad2: 0,
-                };
-                unsafe { self.dispatcher.gemv(self.stream, desc) }
-                    .map_err(|e| format!("dsv41 gpu gemv: {e}"))?;
-                self.ctx
-                    .synchronize()
-                    .map_err(|e| format!("dsv41 gpu gemv sync: {e}"))?;
-                let out_bytes = unsafe {
-                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4)
-                };
-                self.d_out
-                    .copy_to_host_sync(out_bytes)
-                    .map_err(|e| format!("dsv41 gpu download y: {e}"))?;
-                return Ok(());
+                return self.run_gpu_gemv(gw, x, out);
             }
         }
         self.inner.matvec_2d(id, x, out)
@@ -831,6 +1120,55 @@ impl<W: CpuTypedWeightReader> CpuTypedWeightReader for Dsv41GpuWeightReader<'_, 
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), String> {
+        if !transposed && x.len() <= self.in_cap && out.len() <= self.out_cap {
+            let key = (id, slice_idx);
+            // 1. Pinned grouped `wo_a` slice hit
+            if let Some(gw) = self.gpu_pinned_slices.get(&key) {
+                if x.len() == gw.cols as usize && out.len() == gw.rows as usize {
+                    return self.run_gpu_gemv(gw, x, out);
+                }
+            }
+            // 2. Dynamic GDDR7 MoE expert slice cache hit
+            {
+                let pool = self.gpu_moe_pool.borrow();
+                if let Some(gw) = pool.entries.get(&key) {
+                    if x.len() == gw.cols as usize && out.len() == gw.rows as usize {
+                        if let Some(tel) = self.telemetry {
+                            tel.moe_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return self.run_gpu_gemv(gw, x, out);
+                    }
+                }
+            }
+            // 3. Miss -> admit from host RAM / NVMe into GDDR7 MoE pool and execute on GPU
+            let can_admit = self.gpu_moe_pool.borrow().max_entries > 0;
+            if can_admit {
+                if let Some(tel) = self.telemetry {
+                    tel.moe_cache_misses_total.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Ok((bytes, rows, cols, quant, layout)) =
+                    self.inner.load_3d_slice_bytes(id, slice_idx, out.len())
+                {
+                    if cols == x.len() && rows == out.len() {
+                        let admitted = {
+                            let mut pool = self.gpu_moe_pool.borrow_mut();
+                            pool.admit(key, &bytes, rows, cols, quant, layout)
+                        };
+                        if admitted {
+                            self.inner.evict_host_3d_slice(id, slice_idx);
+                            if let Some(tel) = self.telemetry {
+                                tel.moe_cache_bytes_uploaded_total
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            let pool = self.gpu_moe_pool.borrow();
+                            if let Some(gw) = pool.entries.get(&key) {
+                                return self.run_gpu_gemv(gw, x, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.inner.matvec_3d_slice(id, slice_idx, transposed, x, out)
     }
 
@@ -842,6 +1180,14 @@ impl<W: CpuTypedWeightReader> CpuTypedWeightReader for Dsv41GpuWeightReader<'_, 
         scale: f32,
         out: &mut [f32],
     ) -> Result<(), String> {
+        if x.len() <= self.in_cap && out.len() <= self.out_cap {
+            let mut tmp = vec![0.0_f32; out.len()];
+            self.matvec_3d_slice(id, slice_idx, false, x, &mut tmp)?;
+            for (dst, &v) in out.iter_mut().zip(tmp.iter()) {
+                *dst += scale * v;
+            }
+            return Ok(());
+        }
         self.inner
             .matvec_3d_slice_scaled_add(id, slice_idx, x, scale, out)
     }

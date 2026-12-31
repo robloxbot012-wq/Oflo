@@ -1045,14 +1045,15 @@ impl GgufWeightStore {
                 data_offset: s.data_offset,
             });
         }
-        // Split live available physical RAM strictly across bounded static_cache (<= 35%, [1 GiB, 8 GiB])
-        // and bounded expert_cache (<= 40%, [512 MiB, 10 GiB]) so massive multi-shard models like
-        // DeepSeek-V4.1 (219B) on 32 GiB servers NEVER exhaust host RAM or thrash Windows pagefile.sys.
+        // Maximize host DDR5 RAM utilization dynamically across ANY PC (16 GB .. 128 GB+):
+        // hot static weights migrate to GDDR7 VRAM (so static_cache needs <= 15% [1..4 GiB]),
+        // while Tier-2 MoE expert cache scales up to 82% of live available physical RAM
+        // ([2..48 GiB]) guarded by a live 1.5 GiB OS free-RAM floor so Windows NEVER thrashes pagefile.sys.
         let avail_ram = query_host_available_ram_bytes();
-        let static_cap_bytes = ((avail_ram.saturating_mul(35)) / 100)
-            .clamp(1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024) as usize;
-        let cap_bytes = ((avail_ram.saturating_mul(40)) / 100)
-            .clamp(512 * 1024 * 1024, 10 * 1024 * 1024 * 1024) as usize;
+        let static_cap_bytes = ((avail_ram.saturating_mul(15)) / 100)
+            .clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024) as usize;
+        let cap_bytes = ((avail_ram.saturating_mul(82)) / 100)
+            .clamp(2 * 1024 * 1024 * 1024, 48 * 1024 * 1024 * 1024) as usize;
         let persist_slabs = PersistentSlabCache::try_open(discovered);
         Ok(Self {
             shards,
@@ -1113,6 +1114,21 @@ impl GgufWeightStore {
         {
             let cur = self.static_cache_bytes.load(Ordering::Relaxed);
             self.static_cache_bytes
+                .store(cur.saturating_sub(evicted.len()), Ordering::Relaxed);
+        }
+    }
+
+    /// Evicts a single MoE expert slice `(name, expert_id)` from host DDR5 `expert_cache` once
+    /// admitted into GDDR7 VRAM so VRAM and DDR5 hold strictly disjoint expert sets.
+    pub fn evict_expert_single_slice(&self, name: &str, expert_id: usize) {
+        if let Some((evicted, _)) = self
+            .expert_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(name.to_string(), expert_id))
+        {
+            let cur = self.expert_cache_bytes.load(Ordering::Relaxed);
+            self.expert_cache_bytes
                 .store(cur.saturating_sub(evicted.len()), Ordering::Relaxed);
         }
     }
@@ -1428,8 +1444,17 @@ impl GgufWeightStore {
                 .unwrap_or_else(|e| e.into_inner());
             let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
             let mut cur_bytes = self.expert_cache_bytes.load(Ordering::Relaxed);
-            // O(1) ring eviction (ZERO O(N) linear scan!) when host RAM cap is reached!
-            while cur_bytes.saturating_add(cached_len) > self.expert_cache_cap_bytes {
+            // O(1) ring eviction (ZERO O(N) linear scan!) when host RAM cap OR live OS
+            // physical RAM safety floor (1.5 GiB) is reached — maximizes RAM without pagefile spill!
+            let misses = self.expert_cache_misses.load(Ordering::Relaxed);
+            let low_os_ram = (misses & 31) == 0
+                && query_host_available_ram_bytes() < 1536 * 1024 * 1024;
+            let effective_cap = if low_os_ram {
+                cur_bytes.saturating_sub(cached_len.saturating_mul(8))
+            } else {
+                self.expert_cache_cap_bytes
+            };
+            while cur_bytes.saturating_add(cached_len) > effective_cap {
                 let Some(victim_key) = order.pop_front() else {
                     break;
                 };
@@ -15150,6 +15175,26 @@ impl GpuMlaPreloadSource for GgufStoreTypedReader<'_> {
             self.store.get_tensor_3d_bytes(self.name(id))?;
         Ok((bytes, slice_bytes, quant))
     }
+
+    fn load_3d_slice_bytes(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        expected_rows: usize,
+    ) -> Result<(Arc<Vec<u8>>, usize, usize, QuantFormat, WeightLayout), String> {
+        let name = self.name(id);
+        if let Some(meta) = self.store.meta(name) {
+            let dim1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+            if meta.dims.len() == 2 && dim1 > expected_rows && dim1.is_multiple_of(expected_rows) {
+                return self.store.read_expert_slice_rows(name, slice_idx, expected_rows);
+            }
+        }
+        self.store.read_expert_slice_uncached(name, slice_idx)
+    }
+
+    fn evict_host_3d_slice(&self, id: TensorId, slice_idx: usize) {
+        self.store.evict_expert_single_slice(self.name(id), slice_idx);
+    }
 }
 
 impl GgufCpuHybridBackend {
@@ -15592,6 +15637,7 @@ impl GgufCpuHybridBackend {
         compute_lm_head: bool,
         return_all_logits: bool,
         logits_dst: &mut Vec<f32>,
+        telemetry: Option<&EngineTelemetry>,
     ) -> Result<(), String> {
         let vocab = contract.vocab_size;
         let reader = GgufStoreTypedReader {
@@ -15663,6 +15709,7 @@ impl GgufCpuHybridBackend {
                             need_logits,
                             dst,
                             None,
+                            telemetry,
                         )?;
                     }
                     self.seq_kv_len
@@ -18489,6 +18536,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 compute_lm_head,
                 return_all_logits,
                 &mut out,
+                Some(telemetry),
             )?;
             return Ok(Some(out));
         }
@@ -18561,6 +18609,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 true,
                 false,
                 &mut logits,
+                Some(telemetry),
             )?;
             return Ok(Some(greedy_argmax(&logits)));
         }
@@ -18639,6 +18688,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 compute_lm_head,
                 return_all_logits,
                 logits_dst,
+                Some(telemetry),
             )?;
             return Ok(true);
         }
