@@ -26,7 +26,9 @@ use crate::nvme_ioring::{
     DEFAULT_IORING_QUEUE_DEPTH, DEFAULT_MIN_STRIPE_BYTES, DEFAULT_SPIN_POLL_ITERS,
     MAX_IORING_SLOT_BYTES,
 };
-use crate::nvme_overlapped::{AlignedIoBuffer, DirectIoBackendKind, OverlappedDirectIoReader};
+#[cfg(windows)]
+use crate::nvme_overlapped::OverlappedDirectIoReader;
+use crate::nvme_overlapped::{AlignedIoBuffer, DirectIoBackendKind};
 use crate::BwError;
 use oflo_tensor::{align_down_4k, align_up_4k, DirectIoSpan, SECTOR_SIZE_4K};
 use std::path::Path;

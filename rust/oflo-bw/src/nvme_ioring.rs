@@ -26,6 +26,7 @@ use crate::BwError;
 use oflo_tensor::{align_up_4k, DirectIoSpan, SECTOR_SIZE_4K};
 use std::ops::Range;
 use std::path::Path;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Default queue depth targeting PCIe Gen 4 / Gen 5 NVMe saturation.
@@ -287,6 +288,7 @@ struct LogicalReq {
     end: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 struct CopyDelivery {
     orig_idx: usize,
@@ -295,6 +297,7 @@ struct CopyDelivery {
     len: usize,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct PhysicalReadOp {
     handle_idx: u32,
@@ -303,6 +306,7 @@ struct PhysicalReadOp {
     deliveries: Range<usize>,
 }
 
+#[allow(dead_code)]
 struct CoalescedPlan {
     ops: Vec<PhysicalReadOp>,
     deliveries: Vec<CopyDelivery>,

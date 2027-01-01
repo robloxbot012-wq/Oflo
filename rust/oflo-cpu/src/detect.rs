@@ -256,6 +256,7 @@ fn probe_x86_vendor_and_brand() -> (CpuVendor, String) {
     (vendor, brand)
 }
 
+#[cfg(any(windows, test))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct WinGroupAffinityLayout {

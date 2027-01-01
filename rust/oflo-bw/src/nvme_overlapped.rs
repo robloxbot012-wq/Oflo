@@ -9,7 +9,9 @@ use crate::BwError;
 use oflo_tensor::{align_up_4k, DirectIoSpan, TensorFileSpan, SECTOR_SIZE_4K};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Recommended queue depth for pre-Win11-22H2 pooled `OVERLAPPED` DirectIO ring.

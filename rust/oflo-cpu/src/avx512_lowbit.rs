@@ -5108,26 +5108,26 @@ mod tests {
         }
         // Verify FP32 & i8 unpacked LUTs are 0-ULP exact vs canonical GGUF v3 tables.
         for (i, &g) in IQ3S_GRID.iter().enumerate() {
-            for j in 0..4 {
-                assert_eq!(IQ3S_GRID_F32.0[i][j].to_bits(), (((g >> (j * 8)) & 0xFF) as f32).to_bits());
+            for (j, &got) in IQ3S_GRID_F32.0[i].iter().enumerate() {
+                assert_eq!(got.to_bits(), (((g >> (j * 8)) & 0xFF) as f32).to_bits());
             }
         }
         for (i, &g) in IQ3XXS_GRID.iter().enumerate() {
-            for j in 0..4 {
+            for (j, &got) in IQ3XXS_GRID_F32.0[i].iter().enumerate() {
                 let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.5f32;
-                assert_eq!(IQ3XXS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+                assert_eq!(got.to_bits(), exp.to_bits());
             }
         }
         for (i, &g) in IQ2XXS_GRID.iter().enumerate() {
-            for j in 0..8 {
+            for (j, &got) in IQ2XXS_GRID_F32.0[i].iter().enumerate() {
                 let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
-                assert_eq!(IQ2XXS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+                assert_eq!(got.to_bits(), exp.to_bits());
             }
         }
         for (i, &g) in IQ2XS_GRID.iter().enumerate() {
-            for j in 0..8 {
+            for (j, &got) in IQ2XS_GRID_F32.0[i].iter().enumerate() {
                 let exp = (((g >> (j * 8)) & 0xFF) as f32) * 0.25f32;
-                assert_eq!(IQ2XS_GRID_F32.0[i][j].to_bits(), exp.to_bits());
+                assert_eq!(got.to_bits(), exp.to_bits());
             }
         }
         for (i, &g) in IQ1S_GRID_GPU.iter().enumerate() {
