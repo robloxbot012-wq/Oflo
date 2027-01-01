@@ -27,4 +27,25 @@ public sealed record AppSettings
     public decimal LocalSavingsOutputRatePer1M { get; init; } = 5.00m;
 
     public static AppSettings Default { get; } = new();
+
+    public AppSettings Sanitize()
+    {
+        string theme = (ThemePreference ?? "").Trim().ToLowerInvariant() switch
+        {
+            "light" or "paper" => "light",
+            "system" or "auto" => "system",
+            _ => "dark"
+        };
+        int cloud = CloudRefreshIntervalSeconds > 0 ? CloudRefreshIntervalSeconds : Default.CloudRefreshIntervalSeconds;
+        int github = GitHubRefreshIntervalSeconds > 0 ? GitHubRefreshIntervalSeconds : Default.GitHubRefreshIntervalSeconds;
+        return this with
+        {
+            ThemePreference = theme,
+            CloudRefreshIntervalSeconds = Math.Clamp(cloud, 15, 3600),
+            GitHubRefreshIntervalSeconds = Math.Clamp(github, 60, 7200),
+            PinnedChatIds = PinnedChatIds ?? new List<string>(),
+            LocalSavingsInputRatePer1M = LocalSavingsInputRatePer1M > 0 ? LocalSavingsInputRatePer1M : Default.LocalSavingsInputRatePer1M,
+            LocalSavingsOutputRatePer1M = LocalSavingsOutputRatePer1M > 0 ? LocalSavingsOutputRatePer1M : Default.LocalSavingsOutputRatePer1M
+        };
+    }
 }

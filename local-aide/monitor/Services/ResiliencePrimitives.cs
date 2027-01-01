@@ -510,6 +510,8 @@ internal static class AtomicFileStore
                 Thread.Sleep(40 * attempt);
             }
         }
+
+        throw new IOException($"Failed to atomically replace '{destPath}' after {attempts} attempts.");
     }
 
     private static async Task CommitTempFileAsync(
@@ -549,6 +551,8 @@ internal static class AtomicFileStore
                 await Task.Delay(40 * attempt, ct).ConfigureAwait(false);
             }
         }
+
+        throw new IOException($"Failed to atomically replace '{destPath}' after {attempts} attempts.");
     }
 
     private static bool ShouldRotateExistingPrimaryToBackup(string destPath, Func<string, bool>? validator)

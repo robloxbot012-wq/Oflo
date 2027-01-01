@@ -304,11 +304,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             if (_isUnloaded || _suppressUiEvents) return;
             var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
             var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
-            bool hasPairedPeers = cfg.LanHost != null
-                || (cluster.ManualPeerIps is { Count: > 0 })
-                || (cluster.PeerOverrides is { Count: > 0 })
-                || (_lastStatus?.Peers is { Count: >= 2 })
-                || (_pairingManager?.GetPairedClients().Count > 0);
+            bool hasPairedPeers = ComputeHasPairedPeers(cfg, cluster);
             _suppressUiEvents = true;
             try
             {
@@ -707,6 +703,40 @@ public partial class NetworkClusterSettingsPanel : UserControl
         };
     }
 
+    private bool ComputeHasPairedPeers(OfloConfig cfg, ClusterConfigDto cluster)
+        => cfg.LanHost != null
+           || (cluster.ManualPeerIps is { Count: > 0 })
+           || (cluster.PeerOverrides is { Count: > 0 })
+           || (_lastStatus?.Peers is { Count: >= 2 })
+           || (_pairingManager?.GetPairedClients().Count > 0);
+
+    internal static void ResolveRequireClusterPersist(
+        ClusterTrainingConfigDto current,
+        bool hasPairedPeers,
+        bool? checkboxChecked,
+        out bool requireCluster,
+        out bool? allowDegradedSolo)
+    {
+        current ??= ClusterTrainingConfigDto.Default;
+        if (checkboxChecked == null)
+        {
+            requireCluster = current.RequireCluster;
+            allowDegradedSolo = current.AllowDegradedSolo;
+            return;
+        }
+
+        bool displayed = current.EffectiveRequireCluster(hasPairedPeers);
+        if (checkboxChecked.Value == displayed)
+        {
+            requireCluster = current.RequireCluster;
+            allowDegradedSolo = current.AllowDegradedSolo;
+            return;
+        }
+
+        requireCluster = checkboxChecked.Value;
+        allowDegradedSolo = !checkboxChecked.Value;
+    }
+
     public void RefreshView()
     {
         if (_configStore == null || _hasPendingLocalEdits) return;
@@ -729,11 +759,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             if (ForcePipelinePoolBox != null)
                 ForcePipelinePoolBox.IsChecked = cluster.ForcePipelinePool;
             var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
-            bool hasPairedPeers = cfg.LanHost != null
-                || (cluster.ManualPeerIps is { Count: > 0 })
-                || (cluster.PeerOverrides is { Count: > 0 })
-                || (_lastStatus?.Peers is { Count: >= 2 })
-                || (_pairingManager?.GetPairedClients().Count > 0);
+            bool hasPairedPeers = ComputeHasPairedPeers(cfg, cluster);
             if (ContainerTrainingEngineBox != null)
                 ContainerTrainingEngineBox.IsChecked = trainCfg.ContainerEngine;
             SelectTrainerBackendInCombo(trainCfg.TrainerBackend);
@@ -931,10 +957,14 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ? FastestDrivePolicyDto.AutoPolicy
             : FastestDrivePolicyDto.ManualPolicy(ReadSelectedDriveRoot());
 
-        double? parsedCacheCapGb = null;
-        if (ModelCacheCapBox != null && !string.IsNullOrWhiteSpace(ModelCacheCapBox.Text))
+        double? parsedCacheCapGb = curCluster.ModelCacheCapGb;
+        if (ModelCacheCapBox != null)
         {
-            if (double.TryParse(ModelCacheCapBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capVal)
+            if (string.IsNullOrWhiteSpace(ModelCacheCapBox.Text))
+            {
+                parsedCacheCapGb = null;
+            }
+            else if (double.TryParse(ModelCacheCapBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capVal)
                 && double.IsFinite(capVal) && capVal > 0)
             {
                 parsedCacheCapGb = Math.Round(Math.Clamp(capVal, 1.0, 100_000.0), 1);
@@ -955,12 +985,13 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ? ContainerTrainingEngineBox.IsChecked != false
             : curTrain.ContainerEngine;
         string nextTrainerBackend = ReadSelectedTrainerBackend();
-        bool nextRequireCluster = ClusterRequireClusterBox != null
-            ? ClusterRequireClusterBox.IsChecked == true
-            : curTrain.RequireCluster;
-        bool? nextAllowDegraded = ClusterRequireClusterBox != null
-            ? (!nextRequireCluster)
-            : curTrain.AllowDegradedSolo;
+        bool hasPairedPeers = ComputeHasPairedPeers(cur, curCluster);
+        ResolveRequireClusterPersist(
+            curTrain,
+            hasPairedPeers,
+            ClusterRequireClusterBox?.IsChecked,
+            out bool nextRequireCluster,
+            out bool? nextAllowDegraded);
 
         var nextCluster = curCluster with
         {

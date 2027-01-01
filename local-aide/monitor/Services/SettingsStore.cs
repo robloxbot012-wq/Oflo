@@ -137,6 +137,7 @@ public sealed class SettingsStore
                 fs.Write(bytes, 0, bytes.Length);
                 fs.Flush(flushToDisk: true);
             }
+            Exception? lastMoveError = null;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 try
@@ -144,11 +145,18 @@ public sealed class SettingsStore
                     File.Move(tmp, targetPath, overwrite: true);
                     return;
                 }
-                catch (IOException) when (attempt < 3)
+                catch (IOException ex) when (attempt < 3)
                 {
+                    lastMoveError = ex;
+                    Thread.Sleep(25 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException ex) when (attempt < 3)
+                {
+                    lastMoveError = ex;
                     Thread.Sleep(25 * (attempt + 1));
                 }
             }
+            throw new IOException($"Failed to atomically replace '{targetPath}'.", lastMoveError);
         }
         finally
         {
@@ -235,6 +243,7 @@ public sealed class SettingsStore
                 return false;
             }
 
+            loaded = loaded.Sanitize();
             if (restorePrimary)
             {
                 byte[] restoredBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(loaded, JsonOpts));
@@ -255,7 +264,7 @@ public sealed class SettingsStore
             }
 
             Trace.WriteLine($"[SettingsStore] Recovered settings from '{bakPath}' ({reason}).");
-            recoveredSettings = loaded;
+            recoveredSettings = loaded.Sanitize();
             return true;
         }
         catch (Exception ex)
@@ -383,6 +392,7 @@ public sealed class SettingsStore
                     return _cachedSettings ?? AppSettings.Default;
                 }
 
+                loaded = loaded.Sanitize();
                 _cachedSettings = loaded;
                 _cachedSettingsLen = fi.Length;
                 _cachedSettingsMtimeUtc = fi.LastWriteTimeUtc;
@@ -424,6 +434,7 @@ public sealed class SettingsStore
     {
         lock (_gate)
         {
+            settings = (settings ?? AppSettings.Default).Sanitize();
             byte[] bytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(settings, JsonOpts));
             WriteAtomicBytes(_settingsPath, bytes);
             try

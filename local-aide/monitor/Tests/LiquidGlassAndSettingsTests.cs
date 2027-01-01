@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Windows;
@@ -173,5 +174,123 @@ public sealed class LiquidGlassAndSettingsTests
         Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.LocalAiTestSettingsPanel"));
         Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.ConnectSettingsPanel"));
         Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.ClusterSettingsPanel"));
+    }
+
+    [Fact]
+    public void AppSettings_Sanitize_ClampsIntervalsAndNormalizesTheme()
+    {
+        var sanitized = new AppSettings
+        {
+            ThemePreference = "PAPER",
+            CloudRefreshIntervalSeconds = 2,
+            GitHubRefreshIntervalSeconds = 10,
+            PinnedChatIds = null!,
+            LocalSavingsInputRatePer1M = 0,
+            LocalSavingsOutputRatePer1M = -1
+        }.Sanitize();
+
+        Assert.Equal("light", sanitized.ThemePreference);
+        Assert.Equal(15, sanitized.CloudRefreshIntervalSeconds);
+        Assert.Equal(60, sanitized.GitHubRefreshIntervalSeconds);
+        Assert.NotNull(sanitized.PinnedChatIds);
+        Assert.Equal(1.25m, sanitized.LocalSavingsInputRatePer1M);
+        Assert.Equal(5.00m, sanitized.LocalSavingsOutputRatePer1M);
+    }
+
+    [Fact]
+    public void SettingsStore_Load_SanitizesOutOfRangeRefreshIntervals()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"oflo-settings-sanitize-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new SettingsStore(tempDir);
+            store.SaveSettings(AppSettings.Default with
+            {
+                CloudRefreshIntervalSeconds = 4,
+                GitHubRefreshIntervalSeconds = 12,
+                ThemePreference = "auto"
+            });
+            var reloaded = store.LoadSettings();
+            Assert.Equal(15, reloaded.CloudRefreshIntervalSeconds);
+            Assert.Equal(60, reloaded.GitHubRefreshIntervalSeconds);
+            Assert.Equal("system", reloaded.ThemePreference);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SettingsSheet_GgufDisplayList_DoesNotTreatNoOpSaveAsDirectoryChange()
+    {
+        var cfg = OfloConfig.Default with
+        {
+            GgufModelDirs = new List<string> { @"D:\gguf" },
+            OllamaModelsDir = @"C:\Users\me\.ollama\models"
+        };
+        var display = SettingsSheet.BuildGgufModelDirDisplayList(cfg);
+        Assert.Equal(new[] { @"D:\gguf", @"C:\Users\me\.ollama\models" }, display);
+        Assert.Equal(@"C:\Users\me\.ollama\models", SettingsSheet.ResolveOllamaModelsDirAfterGgufEdit(cfg, display));
+        Assert.Equal("", SettingsSheet.ResolveOllamaModelsDirAfterGgufEdit(cfg, new[] { @"D:\gguf" }));
+    }
+
+    [Fact]
+    public void NetworkCluster_RequireClusterPersist_DoesNotRewriteEffectiveDefault()
+    {
+        var stored = ClusterTrainingConfigDto.Default;
+        Assert.False(stored.RequireCluster);
+        Assert.True(stored.EffectiveRequireCluster(hasPairedPeers: true));
+
+        NetworkClusterSettingsPanel.ResolveRequireClusterPersist(
+            stored,
+            hasPairedPeers: true,
+            checkboxChecked: true,
+            out bool requireCluster,
+            out bool? allowDegraded);
+        Assert.False(requireCluster);
+        Assert.Null(allowDegraded);
+
+        NetworkClusterSettingsPanel.ResolveRequireClusterPersist(
+            stored,
+            hasPairedPeers: true,
+            checkboxChecked: false,
+            out requireCluster,
+            out allowDegraded);
+        Assert.False(requireCluster);
+        Assert.True(allowDegraded);
+    }
+
+    [Fact]
+    public void SettingsSheet_SelectTab_NumericKeysMatchCurrentSectionOrder()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var sheet = new SettingsSheet();
+                sheet.SelectTab("0");
+                Assert.Equal("general", sheet.ActiveTabKey);
+                sheet.SelectTab("1");
+                Assert.Equal("models", sheet.ActiveTabKey);
+                sheet.SelectTab("2");
+                Assert.Equal("network", sheet.ActiveTabKey);
+                sheet.SelectTab("3");
+                Assert.Equal("harnesses", sheet.ActiveTabKey);
+                sheet.SelectTab("4");
+                Assert.Equal("training", sheet.ActiveTabKey);
+                sheet.SelectTab("5");
+                Assert.Equal("server", sheet.ActiveTabKey);
+                sheet.SelectTab("6");
+                Assert.Equal("quick-test", sheet.ActiveTabKey);
+            }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failure);
     }
 }
