@@ -611,7 +611,9 @@ public static class LocalInferenceClient
                 continue;
 
             string jsonLine = trimmed[5..].Trim();
-            if (string.IsNullOrEmpty(jsonLine) || jsonLine == "[DONE]")
+            if (string.IsNullOrEmpty(jsonLine))
+                continue;
+            if (jsonLine == "[DONE]")
                 break;
 
             JsonDocument? doc = null;

@@ -323,6 +323,43 @@ public sealed class ClusterQuickTestTests : IDisposable
     }
 
     [Fact]
+    public async Task StreamChat_OpenAiSse_EmptyDataLinesDoNotAbortTheStream()
+    {
+        string sse =
+            "data:\n\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n" +
+            "data:   \n\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n" +
+            "data: [DONE]\n\n";
+
+        var handler = new ScriptedHttpHandler((req, _) =>
+        {
+            Assert.Equal("/v1/chat/completions", req.RequestUri!.AbsolutePath);
+            return Task.FromResult(StreamResp(sse, "text/event-stream"));
+        });
+
+        using var http = new HttpClient(handler);
+        var endpoint = ClusterPromptRouter.ResolveEndpoint(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                LanHost = new LanHostBinding("192.168.1.90", "GPU-SRV", 11434, 11435, DateTimeOffset.UtcNow)
+            },
+            new OfloSecrets { PairedHostToken = "remote-tok" });
+
+        var result = await ClusterPromptStreamingClient.StreamChatAsync(
+            endpoint,
+            "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
+            new[] { new Dictionary<string, string> { ["role"] = "user", ["content"] = "Say hi" } },
+            maxTokens: 64,
+            prefixHash: "abcd1234",
+            http: http);
+
+        Assert.True(result.Ok, result.Error?.FormatSingleLine());
+        Assert.Equal("Hello world", result.AnswerText);
+    }
+
+    [Fact]
     public void ComputeMetrics_HonestMeasuredTelemetry_NeverFabricatesFromChunksAndComputesDecodeTpsFromRealUsage()
     {
         // When server omits usage/timings, MetricsMeasured MUST be false (never fabricate from streamedChunks!)
