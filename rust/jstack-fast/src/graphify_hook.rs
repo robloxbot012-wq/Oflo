@@ -2,7 +2,8 @@ use crate::dialect::{arg_val, find_jstack_root, read_stdin_all};
 use crate::runtime::{now_unix_ms, user_home};
 use oflo_core::{
     evaluate_warm_pre_grep, evaluate_warm_pre_read, evaluate_warm_session_seed,
-    evaluate_warm_turn_delta, write_atomic_file, CueTier, GraphCueReader, SessionRoiLedger,
+    evaluate_warm_turn_delta, with_file_lock, write_atomic_file, CueTier, GraphCueReader,
+    SessionRoiLedger,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -174,7 +175,8 @@ pub fn load_session_cursor_in(
 ) -> SessionCursor {
     let path = cursor_file_path_in(auto_home, host, project_id, conversation_id);
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut c) = serde_json::from_str::<SessionCursor>(raw.trim_start_matches('\u{feff}')) {
+        if let Ok(mut c) = serde_json::from_str::<SessionCursor>(raw.trim_start_matches('\u{feff}'))
+        {
             if c.schema_version == 0 {
                 c.schema_version = 1;
             }
@@ -211,10 +213,37 @@ pub fn load_session_cursor_in(
 pub fn save_session_cursor_in(auto_home: &Path, cursor: &SessionCursor) {
     let mut copy = cursor.clone();
     copy.updated_at = now_unix_secs_f64();
-    let path = cursor_file_path_in(auto_home, &copy.host, &copy.project_id, &copy.conversation_id);
+    let path = cursor_file_path_in(
+        auto_home,
+        &copy.host,
+        &copy.project_id,
+        &copy.conversation_id,
+    );
     if let Ok(text) = serde_json::to_string(&copy) {
         let _ = write_atomic_file(&path, &text);
     }
+}
+
+fn cursor_lock_path_in(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+) -> PathBuf {
+    let mut path = cursor_file_path_in(auto_home, host, project_id, conversation_id);
+    path.set_extension("json.lock");
+    path
+}
+
+fn with_session_cursor_lock<T>(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+    f: impl FnOnce() -> T,
+) -> T {
+    let lock_path = cursor_lock_path_in(auto_home, host, project_id, conversation_id);
+    with_file_lock(&lock_path, f)
 }
 
 fn resolve_python() -> String {
@@ -234,20 +263,116 @@ pub fn is_code_ext(path: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "f" | "f03" | "f08" | "f90" | "f95"
-            | "asd" | "astro" | "bash" | "c" | "cbl" | "cc" | "cjs" | "cl" | "cls"
-            | "cob" | "cobol" | "cpp" | "cpy" | "cs" | "cshtml" | "csproj" | "css"
-            | "cts" | "cu" | "cuh" | "cxx" | "dart" | "dfm" | "dm" | "dme" | "dmf"
-            | "dmi" | "dmm" | "dpk" | "dpr" | "ejs" | "erl" | "escript" | "ets"
-            | "ex" | "exs" | "fsproj" | "go"
-            | "gradle" | "groovy" | "h" | "hcl" | "hpp" | "hrl" | "inc" | "java"
-            | "jl" | "js" | "json" | "jsx" | "kt" | "kts" | "lfm" | "liquid" | "lisp"
-            | "lpk" | "lpr" | "lsp" | "lua" | "luau" | "m" | "metal" | "mjs" | "ml"
-            | "mli" | "mm" | "mts" | "pas" | "php" | "pp" | "ps1" | "psd1" | "psm1"
-            | "py" | "r" | "rake" | "razor" | "rb" | "resource" | "robot" | "rs"
-            | "scala" | "sh" | "sln" | "slnx" | "sol" | "sql" | "sv" | "svelte"
-            | "svh" | "swift" | "tf" | "tfvars" | "toc" | "trigger" | "ts" | "tsx"
-            | "v" | "vb" | "vbproj" | "vh" | "vue" | "xaml" | "yaml" | "yml" | "zig"
+        "f" | "f03"
+            | "f08"
+            | "f90"
+            | "f95"
+            | "asd"
+            | "astro"
+            | "bash"
+            | "c"
+            | "cbl"
+            | "cc"
+            | "cjs"
+            | "cl"
+            | "cls"
+            | "cob"
+            | "cobol"
+            | "cpp"
+            | "cpy"
+            | "cs"
+            | "cshtml"
+            | "csproj"
+            | "css"
+            | "cts"
+            | "cu"
+            | "cuh"
+            | "cxx"
+            | "dart"
+            | "dfm"
+            | "dm"
+            | "dme"
+            | "dmf"
+            | "dmi"
+            | "dmm"
+            | "dpk"
+            | "dpr"
+            | "ejs"
+            | "erl"
+            | "escript"
+            | "ets"
+            | "ex"
+            | "exs"
+            | "fsproj"
+            | "go"
+            | "gradle"
+            | "groovy"
+            | "h"
+            | "hcl"
+            | "hpp"
+            | "hrl"
+            | "inc"
+            | "java"
+            | "jl"
+            | "js"
+            | "json"
+            | "jsx"
+            | "kt"
+            | "kts"
+            | "lfm"
+            | "liquid"
+            | "lisp"
+            | "lpk"
+            | "lpr"
+            | "lsp"
+            | "lua"
+            | "luau"
+            | "m"
+            | "metal"
+            | "mjs"
+            | "ml"
+            | "mli"
+            | "mm"
+            | "mts"
+            | "pas"
+            | "php"
+            | "pp"
+            | "ps1"
+            | "psd1"
+            | "psm1"
+            | "py"
+            | "r"
+            | "rake"
+            | "razor"
+            | "rb"
+            | "resource"
+            | "robot"
+            | "rs"
+            | "scala"
+            | "sh"
+            | "sln"
+            | "slnx"
+            | "sol"
+            | "sql"
+            | "sv"
+            | "svelte"
+            | "svh"
+            | "swift"
+            | "tf"
+            | "tfvars"
+            | "toc"
+            | "trigger"
+            | "ts"
+            | "tsx"
+            | "v"
+            | "vb"
+            | "vbproj"
+            | "vh"
+            | "vue"
+            | "xaml"
+            | "yaml"
+            | "yml"
+            | "zig"
     )
 }
 
@@ -259,12 +384,49 @@ fn is_definitely_non_code_ext(path: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "md" | "mdx" | "mdc" | "txt" | "rst" | "adoc" | "log" | "lock"
-            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" | "svg"
-            | "pdf" | "mp4" | "mov" | "avi" | "mp3" | "wav" | "ogg"
-            | "zip" | "gz" | "tar" | "7z" | "exe" | "dll" | "pdb" | "so" | "dylib"
-            | "woff" | "woff2" | "ttf" | "eot" | "map" | "pyc" | "pyo" | "class"
-            | "o" | "obj" | "lib" | "a"
+        "md" | "mdx"
+            | "mdc"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "log"
+            | "lock"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "svg"
+            | "pdf"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "7z"
+            | "exe"
+            | "dll"
+            | "pdb"
+            | "so"
+            | "dylib"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "map"
+            | "pyc"
+            | "pyo"
+            | "class"
+            | "o"
+            | "obj"
+            | "lib"
+            | "a"
     )
 }
 
@@ -281,10 +443,22 @@ fn is_truthy_error_value(v: &Value) -> bool {
 /// Checks Antigravity `"error"` string alongside `toolError` / `is_error` / `isError`.
 #[allow(dead_code)]
 pub fn has_tool_error(parsed: &Value) -> bool {
-    parsed.get("toolError").map(is_truthy_error_value).unwrap_or(false)
-        || parsed.get("error").map(is_truthy_error_value).unwrap_or(false)
-        || parsed.get("is_error").map(is_truthy_error_value).unwrap_or(false)
-        || parsed.get("isError").map(is_truthy_error_value).unwrap_or(false)
+    parsed
+        .get("toolError")
+        .map(is_truthy_error_value)
+        .unwrap_or(false)
+        || parsed
+            .get("error")
+            .map(is_truthy_error_value)
+            .unwrap_or(false)
+        || parsed
+            .get("is_error")
+            .map(is_truthy_error_value)
+            .unwrap_or(false)
+        || parsed
+            .get("isError")
+            .map(is_truthy_error_value)
+            .unwrap_or(false)
 }
 
 pub fn fail_open_json(host: &str, event: &str) -> &'static str {
@@ -382,10 +556,25 @@ struct HookEnvelope {
 
 impl HookEnvelope {
     fn has_tool_error(&self) -> bool {
-        self.tool_error.as_ref().map(is_truthy_error_value).unwrap_or(false)
-            || self.error.as_ref().map(is_truthy_error_value).unwrap_or(false)
-            || self.is_error.as_ref().map(is_truthy_error_value).unwrap_or(false)
-            || self.is_error_camel.as_ref().map(is_truthy_error_value).unwrap_or(false)
+        self.tool_error
+            .as_ref()
+            .map(is_truthy_error_value)
+            .unwrap_or(false)
+            || self
+                .error
+                .as_ref()
+                .map(is_truthy_error_value)
+                .unwrap_or(false)
+            || self
+                .is_error
+                .as_ref()
+                .map(is_truthy_error_value)
+                .unwrap_or(false)
+            || self
+                .is_error_camel
+                .as_ref()
+                .map(is_truthy_error_value)
+                .unwrap_or(false)
     }
 
     fn conversation_id(&self) -> String {
@@ -563,7 +752,11 @@ fn find_repo_root_from_path(anchor: &Path) -> Option<PathBuf> {
     let mut cur = start;
     for _ in 0..16 {
         let cmp = normalize_for_compare(cur);
-        if cmp == home_cmp || cmp == scratch_cmp || cmp == "/" || (cmp.len() <= 3 && cmp.ends_with(':')) {
+        if cmp == home_cmp
+            || cmp == scratch_cmp
+            || cmp == "/"
+            || (cmp.len() <= 3 && cmp.ends_with(':'))
+        {
             break;
         }
         if cur.join("graphify-out").join("cues.gidx").is_file() || cur.join(".git").exists() {
@@ -621,7 +814,9 @@ fn is_narrow_read_args(args: &serde_json::Map<String, Value>) -> bool {
     let start_line = num_at(&["StartLine", "offset", "start_line_one_indexed"]);
     let end_line = num_at(&["EndLine", "end_line_one_indexed"]);
     let limit = num_at(&["limit"]);
-    (start_line > 0 && end_line >= start_line && (end_line - start_line + 1) <= WARM_NARROW_READ_CAP)
+    (start_line > 0
+        && end_line >= start_line
+        && (end_line - start_line + 1) <= WARM_NARROW_READ_CAP)
         || (limit > 0 && limit <= WARM_NARROW_READ_CAP)
 }
 
@@ -752,7 +947,13 @@ fn collect_changed_paths_since(auto_state: &Value, last_seen_rev: u64) -> Vec<St
         if rev <= last_seen_rev {
             continue;
         }
-        for key in ["changed_files", "modified_files", "added_files", "files", "paths"] {
+        for key in [
+            "changed_files",
+            "modified_files",
+            "added_files",
+            "files",
+            "paths",
+        ] {
             if let Some(arr) = entry.get(key).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -845,21 +1046,27 @@ fn spawn_detached_graphify_worker(repo_root: &Path, reason: &str) {
         return;
     }
     let out_dir = graphify_out_dir(repo_root);
-    // Avoid redundant worker spawns if a rebuild lock or spawn stamp was touched within the last 2s
-    for stamp_name in [".rebuild.lock", ".worker_spawn.stamp"] {
-        let stamp_path = out_dir.join(stamp_name);
-        if let Ok(meta) = fs::metadata(&stamp_path) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(elapsed) = SystemTime::now().duration_since(modified) {
-                    if elapsed.as_secs() < 2 {
-                        return;
+    let _ = fs::create_dir_all(&out_dir);
+    let spawn_lock = out_dir.join(".worker_spawn.lock");
+    let should_spawn = with_file_lock(&spawn_lock, || {
+        // Avoid redundant worker spawns if a rebuild lock or spawn stamp was touched within the last 2s
+        for stamp_name in [".rebuild.lock", ".worker_spawn.stamp"] {
+            let stamp_path = out_dir.join(stamp_name);
+            if let Ok(meta) = fs::metadata(&stamp_path) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(elapsed) = SystemTime::now().duration_since(modified) {
+                        if elapsed.as_secs() < 2 {
+                            return false;
+                        }
                     }
                 }
             }
         }
+        fs::write(out_dir.join(".worker_spawn.stamp"), reason).is_ok()
+    });
+    if !should_spawn {
+        return;
     }
-    let _ = fs::create_dir_all(&out_dir);
-    let _ = fs::write(out_dir.join(".worker_spawn.stamp"), reason);
 
     let py = resolve_python();
     let jstack_root = find_jstack_root();
@@ -936,7 +1143,10 @@ pub fn evaluate_warm_graphify_event_with_home(
     }
 
     // Ultra-fast exit for errored PostToolUse or known non-code edits
-    let is_post = matches!(event, "posttooluse" | "post_tool" | "afterfileedit" | "file_edit");
+    let is_post = matches!(
+        event,
+        "posttooluse" | "post_tool" | "afterfileedit" | "file_edit"
+    );
     if is_post {
         if parsed.has_tool_error() {
             return Some("{}".to_string());
@@ -1003,7 +1213,8 @@ pub fn evaluate_warm_graphify_event_with_home(
                 }
             }
             if !rel_code_paths.is_empty() {
-                let _ = enqueue_pending_drop_rust(&out_dir, &rel_code_paths, "post_tool_use", &conv_id);
+                let _ =
+                    enqueue_pending_drop_rust(&out_dir, &rel_code_paths, "post_tool_use", &conv_id);
                 if allow_worker_spawn {
                     spawn_detached_graphify_worker(&repo_root, "post_tool_use");
                 }
@@ -1031,11 +1242,14 @@ pub fn evaluate_warm_graphify_event_with_home(
             false
         };
         if queried {
-            let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-            if !cursor.turn_graph_queried {
-                cursor.turn_graph_queried = true;
-                save_session_cursor_in(auto_home, &cursor);
-            }
+            with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+                let mut cursor =
+                    load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+                if !cursor.turn_graph_queried {
+                    cursor.turn_graph_queried = true;
+                    save_session_cursor_in(auto_home, &cursor);
+                }
+            });
         }
         return Some("{}".to_string());
     }
@@ -1054,35 +1268,83 @@ pub fn evaluate_warm_graphify_event_with_home(
         if is_read && is_narrow_read_args(obj) {
             return Some(fail_open_json(host, event).to_string());
         }
-        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-        if cursor.turn_graph_queried {
-            return Some(fail_open_json(host, event).to_string());
-        }
-
-        if is_read {
-            let ws = parsed.workspace_hint().map(PathBuf::from);
-            let target_paths = parsed.target_paths(ws.as_deref().or(Some(&repo_root)));
-            let Some(target) = target_paths.first() else {
-                return Some(fail_open_json(host, event).to_string());
-            };
-            let target_str = target.to_string_lossy();
-            if !is_code_ext(&target_str) {
-                return Some(fail_open_json(host, event).to_string());
-            }
-            let Some(rel) = to_repo_rel_posix(target, &repo_root) else {
-                return Some(fail_open_json(host, event).to_string());
-            };
-            if rel.starts_with("graphify-out/") || rel.starts_with(".git/") {
+        return with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+            let mut cursor =
+                load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+            if cursor.turn_graph_queried {
                 return Some(fail_open_json(host, event).to_string());
             }
 
-            let deny_key = format!("read:{rel}");
+            if is_read {
+                let ws = parsed.workspace_hint().map(PathBuf::from);
+                let target_paths = parsed.target_paths(ws.as_deref().or(Some(&repo_root)));
+                let Some(target) = target_paths.first() else {
+                    return Some(fail_open_json(host, event).to_string());
+                };
+                let target_str = target.to_string_lossy();
+                if !is_code_ext(&target_str) {
+                    return Some(fail_open_json(host, event).to_string());
+                }
+                let Some(rel) = to_repo_rel_posix(target, &repo_root) else {
+                    return Some(fail_open_json(host, event).to_string());
+                };
+                if rel.starts_with("graphify-out/") || rel.starts_with(".git/") {
+                    return Some(fail_open_json(host, event).to_string());
+                }
+
+                let deny_key = format!("read:{rel}");
+                if cursor.last_denied_key == deny_key {
+                    cursor.last_denied_key.clear();
+                    save_session_cursor_in(auto_home, &cursor);
+                    return Some(fail_open_json(host, event).to_string());
+                }
+
+                let Some(reader) =
+                    open_gidx_or_self_heal(&out_dir, &gidx_path, &repo_root, allow_worker_spawn)
+                else {
+                    return Some(fail_open_json(host, event).to_string());
+                };
+                if reader.stats().file_count < 15 {
+                    return Some(fail_open_json(host, event).to_string());
+                }
+
+                let dec =
+                    evaluate_warm_pre_read(&reader, &rel, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+                cursor.turn_full_code_reads = cursor.turn_full_code_reads.saturating_add(1);
+                if dec.action == CueTier::Suppress || dec.payload.is_empty() {
+                    if !cursor.last_denied_key.is_empty() {
+                        cursor.last_denied_key.clear();
+                        save_session_cursor_in(auto_home, &cursor);
+                    }
+                    return Some(fail_open_json(host, event).to_string());
+                }
+
+                cursor.last_denied_key = deny_key;
+                save_session_cursor_in(auto_home, &cursor);
+                let reason = format!(
+                "Graphify warm cues ({}):\n{}\nPass StartLine/EndLine (<=120 lines) to read only the section you need.",
+                now_unix_ms() % 1000,
+                dec.payload
+            );
+                return Some(encode_guard_deny_output(host, &reason));
+            }
+
+            let query = obj
+                .get("Query")
+                .or_else(|| obj.get("pattern"))
+                .or_else(|| obj.get("query"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return Some(fail_open_json(host, event).to_string());
+            }
+            let deny_key = format!("grep:{query}");
             if cursor.last_denied_key == deny_key {
                 cursor.last_denied_key.clear();
                 save_session_cursor_in(auto_home, &cursor);
                 return Some(fail_open_json(host, event).to_string());
             }
-
             let Some(reader) =
                 open_gidx_or_self_heal(&out_dir, &gidx_path, &repo_root, allow_worker_spawn)
             else {
@@ -1091,67 +1353,22 @@ pub fn evaluate_warm_graphify_event_with_home(
             if reader.stats().file_count < 15 {
                 return Some(fail_open_json(host, event).to_string());
             }
-
-            let dec = evaluate_warm_pre_read(&reader, &rel, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
-            cursor.turn_full_code_reads = cursor.turn_full_code_reads.saturating_add(1);
+            let dec =
+                evaluate_warm_pre_grep(&reader, query, 5, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
             if dec.action == CueTier::Suppress || dec.payload.is_empty() {
-                if !cursor.last_denied_key.is_empty() {
-                    cursor.last_denied_key.clear();
-                    save_session_cursor_in(auto_home, &cursor);
-                }
                 return Some(fail_open_json(host, event).to_string());
             }
-
             cursor.last_denied_key = deny_key;
             save_session_cursor_in(auto_home, &cursor);
             let reason = format!(
-                "Graphify warm cues ({}):\n{}\nPass StartLine/EndLine (<=120 lines) to read only the section you need.",
-                now_unix_ms() % 1000,
-                dec.payload
-            );
-            return Some(encode_guard_deny_output(host, &reason));
-        }
-
-        let query = obj
-            .get("Query")
-            .or_else(|| obj.get("pattern"))
-            .or_else(|| obj.get("query"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            return Some(fail_open_json(host, event).to_string());
-        }
-        let deny_key = format!("grep:{query}");
-        if cursor.last_denied_key == deny_key {
-            cursor.last_denied_key.clear();
-            save_session_cursor_in(auto_home, &cursor);
-            return Some(fail_open_json(host, event).to_string());
-        }
-        let Some(reader) =
-            open_gidx_or_self_heal(&out_dir, &gidx_path, &repo_root, allow_worker_spawn)
-        else {
-            return Some(fail_open_json(host, event).to_string());
-        };
-        if reader.stats().file_count < 15 {
-            return Some(fail_open_json(host, event).to_string());
-        }
-        let dec =
-            evaluate_warm_pre_grep(&reader, query, 5, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
-        if dec.action == CueTier::Suppress || dec.payload.is_empty() {
-            return Some(fail_open_json(host, event).to_string());
-        }
-        cursor.last_denied_key = deny_key;
-        save_session_cursor_in(auto_home, &cursor);
-        let reason = format!(
             "Graphify warm grep cues for '{query}':\n{}\nRead the exact file:line range directly instead of broad grep.",
             dec.payload
         );
-        return Some(encode_guard_deny_output(host, &reason));
+            Some(encode_guard_deny_output(host, &reason))
+        });
     }
 
-    let Some(reader) =
-        open_gidx_or_self_heal(&out_dir, &gidx_path, &repo_root, allow_worker_spawn)
+    let Some(reader) = open_gidx_or_self_heal(&out_dir, &gidx_path, &repo_root, allow_worker_spawn)
     else {
         return Some(fail_open_json(host, event).to_string());
     };
@@ -1165,21 +1382,24 @@ pub fn evaluate_warm_graphify_event_with_home(
             reader.stats().revision
         };
         let dec = evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
-        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-        cursor.epoch_id = epoch_id;
-        cursor.seed_injected = true;
-        cursor.last_seen_revision = rev;
-        cursor.last_structural_hash = struct_hash;
-        cursor.turn_full_code_reads = 0;
-        cursor.turn_graph_queried = false;
-        cursor.last_denied_key.clear();
-        save_session_cursor_in(auto_home, &cursor);
-        let text = if dec.action != CueTier::Suppress {
-            dec.payload.as_str()
-        } else {
-            ""
-        };
-        return Some(encode_inject_output(host, "session_start", text));
+        return with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+            let mut cursor =
+                load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+            cursor.epoch_id = epoch_id;
+            cursor.seed_injected = true;
+            cursor.last_seen_revision = rev;
+            cursor.last_structural_hash = struct_hash;
+            cursor.turn_full_code_reads = 0;
+            cursor.turn_graph_queried = false;
+            cursor.last_denied_key.clear();
+            save_session_cursor_in(auto_home, &cursor);
+            let text = if dec.action != CueTier::Suppress {
+                dec.payload.as_str()
+            } else {
+                ""
+            };
+            Some(encode_inject_output(host, "session_start", text))
+        });
     }
 
     // 3. PreInvocation / TurnStart (late seed or warm turn delta via evaluate_warm_turn_delta)
@@ -1193,56 +1413,65 @@ pub fn evaluate_warm_graphify_event_with_home(
         } else {
             reader.stats().revision
         };
-        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-        let counters_dirty = cursor.turn_full_code_reads != 0
-            || cursor.turn_graph_queried
-            || !cursor.last_denied_key.is_empty();
-        cursor.turn_full_code_reads = 0;
-        cursor.turn_graph_queried = false;
-        cursor.last_denied_key.clear();
+        return with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+            let mut cursor =
+                load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+            let counters_dirty = cursor.turn_full_code_reads != 0
+                || cursor.turn_graph_queried
+                || !cursor.last_denied_key.is_empty();
+            cursor.turn_full_code_reads = 0;
+            cursor.turn_graph_queried = false;
+            cursor.last_denied_key.clear();
 
-        let epoch_mismatch =
-            !cursor.epoch_id.is_empty() && !epoch_id.is_empty() && cursor.epoch_id != epoch_id;
-        let rev_regressed = rev < cursor.last_seen_revision;
+            let epoch_mismatch =
+                !cursor.epoch_id.is_empty() && !epoch_id.is_empty() && cursor.epoch_id != epoch_id;
+            let rev_regressed = rev < cursor.last_seen_revision;
 
-        if !cursor.seed_injected || epoch_mismatch || rev_regressed {
-            let dec = evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+            if !cursor.seed_injected || epoch_mismatch || rev_regressed {
+                let dec =
+                    evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+                cursor.epoch_id = epoch_id;
+                cursor.seed_injected = true;
+                cursor.last_seen_revision = rev;
+                cursor.last_structural_hash = struct_hash;
+                save_session_cursor_in(auto_home, &cursor);
+                let text = if dec.action != CueTier::Suppress {
+                    dec.payload.as_str()
+                } else {
+                    ""
+                };
+                return Some(encode_inject_output(host, "turn_start", text));
+            }
+
+            if cursor.last_seen_revision == rev {
+                if counters_dirty {
+                    save_session_cursor_in(auto_home, &cursor);
+                }
+                return Some(encode_inject_output(host, "turn_start", ""));
+            }
+
+            let changed = collect_changed_paths_since(&auto_state, cursor.last_seen_revision);
             cursor.epoch_id = epoch_id;
-            cursor.seed_injected = true;
             cursor.last_seen_revision = rev;
             cursor.last_structural_hash = struct_hash;
             save_session_cursor_in(auto_home, &cursor);
+
+            if changed.is_empty() {
+                return Some(encode_inject_output(host, "turn_start", ""));
+            }
+            let dec = evaluate_warm_turn_delta(
+                &reader,
+                &changed,
+                DEFAULT_NET_TOKEN_MARGIN,
+                Some(&ledger),
+            );
             let text = if dec.action != CueTier::Suppress {
                 dec.payload.as_str()
             } else {
                 ""
             };
-            return Some(encode_inject_output(host, "turn_start", text));
-        }
-
-        if cursor.last_seen_revision == rev {
-            if counters_dirty {
-                save_session_cursor_in(auto_home, &cursor);
-            }
-            return Some(encode_inject_output(host, "turn_start", ""));
-        }
-
-        let changed = collect_changed_paths_since(&auto_state, cursor.last_seen_revision);
-        cursor.epoch_id = epoch_id;
-        cursor.last_seen_revision = rev;
-        cursor.last_structural_hash = struct_hash;
-        save_session_cursor_in(auto_home, &cursor);
-
-        if changed.is_empty() {
-            return Some(encode_inject_output(host, "turn_start", ""));
-        }
-        let dec = evaluate_warm_turn_delta(&reader, &changed, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
-        let text = if dec.action != CueTier::Suppress {
-            dec.payload.as_str()
-        } else {
-            ""
-        };
-        return Some(encode_inject_output(host, "turn_start", text));
+            Some(encode_inject_output(host, "turn_start", text))
+        });
     }
 
     Some(fail_open_json(host, event).to_string())
@@ -1253,7 +1482,9 @@ pub fn dispatch_graphify_hook(args: &[String]) {
     let host = arg_val(args, "--host")
         .unwrap_or_else(|| "antigravity".into())
         .to_ascii_lowercase();
-    let event = arg_val(args, "--event").unwrap_or_default().to_ascii_lowercase();
+    let event = arg_val(args, "--event")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
 
     // Pure-Rust warm path (<2 ms, zero Python spawn when graphify-out/cues.gidx exists!)
     if let Some(out_json) = evaluate_warm_graphify_event(&host, &event, &raw, args) {
@@ -1337,13 +1568,21 @@ mod tests {
         assert!(has_tool_error(&json!({ "toolError": "failed" })));
         assert!(has_tool_error(&json!({ "is_error": true })));
         assert!(!has_tool_error(&json!({ "error": "", "toolError": false })));
-        assert!(!has_tool_error(&json!({ "toolCall": { "name": "write_file" } })));
+        assert!(!has_tool_error(
+            &json!({ "toolCall": { "name": "write_file" } })
+        ));
     }
 
     #[test]
     fn fail_open_emits_allow_on_pre_tool_errors() {
-        assert_eq!(fail_open_json("antigravity", "pretooluse"), r#"{"decision":"allow"}"#);
-        assert_eq!(fail_open_json("cursor", "pre_tool"), r#"{"permission":"allow"}"#);
+        assert_eq!(
+            fail_open_json("antigravity", "pretooluse"),
+            r#"{"decision":"allow"}"#
+        );
+        assert_eq!(
+            fail_open_json("cursor", "pre_tool"),
+            r#"{"permission":"allow"}"#
+        );
         assert_eq!(fail_open_json("claude", "pretooluse"), "{}");
         assert_eq!(fail_open_json("antigravity", "posttooluse"), "{}");
     }
@@ -1475,7 +1714,10 @@ mod tests {
         )
         .expect("warm SessionStart must run purely in Rust");
         let seed_val: Value = serde_json::from_str(&seed_out).unwrap();
-        assert!(seed_val.get("injectSteps").is_some(), "expected injectSteps: {seed_out}");
+        assert!(
+            seed_val.get("injectSteps").is_some(),
+            "expected injectSteps: {seed_out}"
+        );
 
         let pid = project_id_for(&repo);
         let cursor = load_session_cursor_in(&auto_home, "antigravity", &pid, "warm-conv-1", "");
@@ -1530,10 +1772,13 @@ mod tests {
             &turn_start,
             &[],
             &auto_home,
-            false
+            false,
         )
         .unwrap();
-        assert!(delta_out.contains("src/router.rs"), "expected turn delta for src/router.rs: {delta_out}");
+        assert!(
+            delta_out.contains("src/router.rs"),
+            "expected turn delta for src/router.rs: {delta_out}"
+        );
 
         // 3. Warm PreToolUse read: large file emits cue card, 2nd consecutive read anti-loops to allow, small file suppressed!
         let read_big = json!({
@@ -1551,8 +1796,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(out_read_1.contains("\"decision\":\"deny\""), "expected cue card on big read: {out_read_1}");
-        assert!(out_read_1.contains("decide_route_v2"), "expected symbol anchor: {out_read_1}");
+        assert!(
+            out_read_1.contains("\"decision\":\"deny\""),
+            "expected cue card on big read: {out_read_1}"
+        );
+        assert!(
+            out_read_1.contains("decide_route_v2"),
+            "expected symbol anchor: {out_read_1}"
+        );
 
         // Anti-loop on immediate retry -> allow!
         let out_read_2 = evaluate_warm_graphify_event_with_home(
@@ -1600,7 +1851,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(out_grep.contains("src/router.rs"), "expected grep cue hit: {out_grep}");
+        assert!(
+            out_grep.contains("src/router.rs"),
+            "expected grep cue hit: {out_grep}"
+        );
 
         // 4. Warm PostToolUse edit -> writes .auto_pending/*.json drop purely in Rust!
         let post_edit = json!({
@@ -1650,7 +1904,11 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&tmp_home);
 
-        let target_file = offload_root.join("rust").join("oflo-core").join("src").join("routing.rs");
+        let target_file = offload_root
+            .join("rust")
+            .join("oflo-core")
+            .join("src")
+            .join("routing.rs");
         let stdin_read = json!({
             "conversationId": "bench-real-gidx",
             "workspaceRoots": [offload_root.to_string_lossy()],
@@ -1679,7 +1937,12 @@ mod tests {
         for _ in 0..iters {
             let t0 = std::time::Instant::now();
             let reader = GraphCueReader::open_gidx(&gidx, None).unwrap();
-            let dec = evaluate_warm_pre_read(&reader, "rust/oflo-core/src/routing.rs", DEFAULT_NET_TOKEN_MARGIN, None);
+            let dec = evaluate_warm_pre_read(
+                &reader,
+                "rust/oflo-core/src/routing.rs",
+                DEFAULT_NET_TOKEN_MARGIN,
+                None,
+            );
             total_us += t0.elapsed().as_micros();
             assert_ne!(dec.action, CueTier::Suppress);
         }
@@ -1799,8 +2062,14 @@ mod tests {
             Some(r#"{"decision":"allow"}"#),
             "corrupt gidx must fail-open in Rust instead of returning None for cold Python"
         );
-        assert!(!out_dir.join("cues.gidx").exists(), "corrupt cues.gidx must be quarantined/unlinked");
-        assert!(out_dir.join("cues.gidx.corrupt").is_file(), "corrupt cues.gidx should be quarantined");
+        assert!(
+            !out_dir.join("cues.gidx").exists(),
+            "corrupt cues.gidx must be quarantined/unlinked"
+        );
+        assert!(
+            out_dir.join("cues.gidx.corrupt").is_file(),
+            "corrupt cues.gidx should be quarantined"
+        );
         assert!(
             !out_dir.join("cues-sidecar.json").exists(),
             "corrupt cues-sidecar.json must be quarantined/unlinked"
@@ -1849,14 +2118,21 @@ mod tests {
             false,
         )
         .expect("must run pure-Rust warm path via workspacePaths and toolCall.toolName");
-        assert!(out.contains("deny"), "expected warm cue deny for src/router.rs: {out}");
-        assert!(out.contains("decide_route_v2"), "expected router symbol cues: {out}");
+        assert!(
+            out.contains("deny"),
+            "expected warm cue deny for src/router.rs: {out}"
+        );
+        assert!(
+            out.contains("decide_route_v2"),
+            "expected router symbol cues: {out}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn session_cursor_reseeds_on_epoch_mismatch_or_rev_regression_and_expires_turn_state_after_30m() {
+    fn session_cursor_reseeds_on_epoch_mismatch_or_rev_regression_and_expires_turn_state_after_30m()
+    {
         // A06-09: epoch_mismatch or rev < last_seen_revision re-seeds; turn_graph_queried/last_denied_key expire after 30m
         let tmp = env::temp_dir().join(format!(
             "jstack-fast-a06-09-{}-{}",
@@ -1869,7 +2145,11 @@ mod tests {
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::create_dir_all(&auto_home).unwrap();
-        fs::write(repo.join("src").join("router.rs"), "pub fn decide_route_v2() {}\n").unwrap();
+        fs::write(
+            repo.join("src").join("router.rs"),
+            "pub fn decide_route_v2() {}\n",
+        )
+        .unwrap();
         write_test_warm_gidx(&repo, 10);
 
         let out_dir = repo.join("graphify-out");
@@ -1975,7 +2255,8 @@ mod tests {
         let cpath = cursor_file_path_in(&auto_home, "antigravity", &pid, conv);
         write_atomic_file(&cpath, &serde_json::to_string(&stale).unwrap()).unwrap();
 
-        let reloaded_stale = load_session_cursor_in(&auto_home, "antigravity", &pid, conv, &repo_norm);
+        let reloaded_stale =
+            load_session_cursor_in(&auto_home, "antigravity", &pid, conv, &repo_norm);
         assert!(!reloaded_stale.turn_graph_queried);
         assert!(reloaded_stale.last_denied_key.is_empty());
         assert_eq!(reloaded_stale.turn_full_code_reads, 0);
@@ -1986,10 +2267,68 @@ mod tests {
         fresh.last_denied_key = "read:src/router.rs".into();
         fresh.updated_at = now_unix_secs_f64() - 60.0;
         write_atomic_file(&cpath, &serde_json::to_string(&fresh).unwrap()).unwrap();
-        let reloaded_fresh = load_session_cursor_in(&auto_home, "antigravity", &pid, conv, &repo_norm);
+        let reloaded_fresh =
+            load_session_cursor_in(&auto_home, "antigravity", &pid, conv, &repo_norm);
         assert!(reloaded_fresh.turn_graph_queried);
         assert_eq!(reloaded_fresh.last_denied_key, "read:src/router.rs");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_session_cursor_updates_do_not_lose_increments() {
+        let tmp = std::env::temp_dir().join(format!(
+            "jgf_cursor_race_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let auto_home = tmp.join("auto_home");
+        fs::create_dir_all(&auto_home).unwrap();
+        let host = "antigravity";
+        let pid = "proj-race";
+        let conv = "conv-race";
+        let repo = tmp.to_string_lossy().to_string();
+        save_session_cursor_in(
+            &auto_home,
+            &SessionCursor {
+                schema_version: 1,
+                host: host.into(),
+                conversation_id: conv.into(),
+                project_id: pid.into(),
+                repo_root: repo.clone(),
+                epoch_id: String::new(),
+                seed_injected: true,
+                last_seen_revision: 0,
+                last_structural_hash: String::new(),
+                turn_full_code_reads: 0,
+                turn_graph_queried: false,
+                last_denied_key: String::new(),
+                updated_at: now_unix_secs_f64(),
+            },
+        );
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let auto_home = auto_home.clone();
+                let repo = repo.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        with_session_cursor_lock(&auto_home, host, pid, conv, || {
+                            let mut cursor =
+                                load_session_cursor_in(&auto_home, host, pid, conv, &repo);
+                            cursor.turn_full_code_reads =
+                                cursor.turn_full_code_reads.saturating_add(1);
+                            save_session_cursor_in(&auto_home, &cursor);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_cursor = load_session_cursor_in(&auto_home, host, pid, conv, &repo);
+        assert_eq!(final_cursor.turn_full_code_reads, 200);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

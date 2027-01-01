@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import time
 from pathlib import Path
+from typing import Iterator
 
 from graphify.auto import SCHEMA_VERSION
 from graphify.auto.config import (
     auto_home_dir,
+    exclusive_path_lock,
     log_auto_error,
     read_json_resilient,
     write_json_atomic_stdlib,
@@ -28,6 +31,22 @@ def cursor_path(host: HostKind, project_id: str, conversation_id: str) -> Path:
     conv = (conversation_id or "default").strip() or "default"
     conv_hash = hashlib.sha256(conv.encode("utf-8")).hexdigest()[:16]
     return sessions_root() / host / project_id / f"{conv_hash}.json"
+
+
+def cursor_lock_path(host: HostKind, project_id: str, conversation_id: str) -> Path:
+    path = cursor_path(host, project_id, conversation_id)
+    return path.with_name(path.name + ".lock")
+
+
+@contextlib.contextmanager
+def locked_cursor(
+    host: HostKind,
+    project_id: str,
+    conversation_id: str,
+) -> Iterator[None]:
+    """Serialize load-modify-save of one session cursor across hook processes."""
+    with exclusive_path_lock(cursor_lock_path(host, project_id, conversation_id)):
+        yield
 
 
 def load_cursor(
@@ -92,8 +111,12 @@ def prune_stale_cursors(now: float | None = None, *, max_unlinks: int = _GC_MAX_
                             stack.append(entry.path)
                         elif entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
                             if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                                lock_path = Path(entry.path + ".lock")
                                 try:
-                                    os.unlink(entry.path)
+                                    with exclusive_path_lock(lock_path, timeout_s=0.05) as locked:
+                                        if not locked:
+                                            continue
+                                        os.unlink(entry.path)
                                     removed += 1
                                     if removed >= max_unlinks:
                                         break

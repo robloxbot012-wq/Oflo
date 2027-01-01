@@ -16,7 +16,7 @@ from graphify.auto.config import (
     to_posix_rel,
     write_text_atomic_stdlib,
 )
-from graphify.auto.cursor_store import load_cursor, save_cursor
+from graphify.auto.cursor_store import load_cursor, locked_cursor, save_cursor
 from graphify.auto.delta import lookup_symbol_locations, render_file_outline
 from graphify.auto.guardrails import is_code_extension
 from graphify.auto.seed import MIN_NET_TOKEN_REPO_FILES, graphify_cli_prefix
@@ -330,6 +330,21 @@ def evaluate_tool_guard(
     if code_files < MIN_NET_TOKEN_REPO_FILES:
         return HookDecision(kind="noop", reason="tiny_repo")
 
+    with locked_cursor(event.host, project_id, event.conversation_id):
+        return _evaluate_tool_guard_locked(
+            event, repo_root, project_id, config, tool_low, out_dir, prefix
+        )
+
+
+def _evaluate_tool_guard_locked(
+    event: NormalizedHookEvent,
+    repo_root: str,
+    project_id: str,
+    config: AutoConfig,
+    tool_low: str,
+    out_dir: Path,
+    prefix: str,
+) -> HookDecision:
     cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
 
     if tool_low in _READ_TOOLS:
@@ -471,6 +486,7 @@ def observe_tool_usage(
         return
     if ran_graphify_cli:
         _touch_local_aide_session_call(event.conversation_id)
-    cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
-    if not cursor.turn_graph_queried:
-        save_cursor(replace(cursor, turn_graph_queried=True, last_denied_key=""))
+    with locked_cursor(event.host, project_id, event.conversation_id):
+        cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
+        if not cursor.turn_graph_queried:
+            save_cursor(replace(cursor, turn_graph_queried=True, last_denied_key=""))

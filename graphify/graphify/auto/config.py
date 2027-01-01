@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from graphify.auto.models import (
     AutoConfig,
@@ -197,6 +198,59 @@ def validate_auto_state(raw: Any) -> dict[str, Any] | None:
 def load_valid_auto_state(out_dir: str | Path) -> dict[str, Any] | None:
     """Load and schema-validate graphify-out/auto_state.json; return None if missing or corrupt."""
     return validate_auto_state(read_json_resilient(Path(out_dir) / "auto_state.json"))
+
+
+@contextlib.contextmanager
+def exclusive_path_lock(lock_path: Path, *, timeout_s: float = 5.0) -> Iterator[bool]:
+    """Cross-process exclusive lock for a sidecar lock file.
+
+    Yields True when the lock was acquired. On timeout the caller still runs
+    (fail-open) so interactive hooks never hang, matching oflo-core lock policy.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    try:
+        if fh.seek(0, os.SEEK_END) == 0:
+            fh.write(b"\0")
+            fh.flush()
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+        yield locked
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def write_text_atomic_stdlib(path: Path, content: str) -> None:

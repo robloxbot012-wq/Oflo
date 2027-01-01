@@ -464,10 +464,11 @@ public sealed partial class LanStatsServer
                 if (isClusterRole && ofloCfg != null)
                 {
                     var livePeers = prefetchedPeers ?? BuildCombinedClusterPeersForTraining();
+                    var latestGpu = SnapshotLatestGpu();
                     clusterPool = ClusterTrainingParticipantPlanner.EvaluateParticipants(
                         ofloCfg,
-                        localGpuName: _latestGpu.Available ? _latestGpu.Name : null,
-                        localVramTotalMb: _latestGpu.Available ? _latestGpu.VramTotalMb : 0,
+                        localGpuName: latestGpu.Available ? latestGpu.Name : null,
+                        localVramTotalMb: latestGpu.Available ? latestGpu.VramTotalMb : 0,
                         livePeers: livePeers);
 
                     // Respect explicit cluster.training.enabled toggle instead of auto-forcing cluster mode on >=2 GPUs.

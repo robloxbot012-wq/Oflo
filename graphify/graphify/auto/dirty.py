@@ -148,17 +148,19 @@ def is_rebuild_locked(out_dir: Path) -> bool:
             except OSError as exc:
                 return exc.errno in _WIN_LOCK_CONTENDED_ERRNOS
             stale = _lock_payload_is_stale(fh)
+            if stale:
+                # Unlink while the byte-range lock is still held so a waiter
+                # cannot acquire this path and then lose the file under it.
+                try:
+                    lock_file.unlink()
+                except OSError:
+                    pass
             try:
                 fh.seek(_LOCK_OFFSET)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
             fh.close()
-            if stale:
-                try:
-                    lock_file.unlink()
-                except OSError:
-                    pass
             return False
         else:
             import fcntl

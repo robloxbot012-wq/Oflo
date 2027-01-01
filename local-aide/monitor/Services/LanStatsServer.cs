@@ -108,14 +108,49 @@ public sealed partial class LanStatsServer : IDisposable
     public Func<OfloConfig, TrainingAdvisorRecommendation>? TrainingAdvisorOverride { get; set; }
     public Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? TrainingApplyOverride { get; set; }
 
+    private readonly object _hwSnapLock = new();
     private GpuInfo _latestGpu = new();
     internal GpuInfo LocalGpuForTesting
     {
-        get => _latestGpu;
-        set => _latestGpu = value ?? new GpuInfo();
+        get => SnapshotLatestGpu();
+        set
+        {
+            lock (_hwSnapLock)
+                _latestGpu = value ?? new GpuInfo();
+        }
     }
     private List<OllamaModelInfo> _latestModels = new();
     private bool _inferenceOnline;
+
+    private GpuInfo SnapshotLatestGpu()
+    {
+        lock (_hwSnapLock)
+        {
+            var src = _latestGpu ?? new GpuInfo();
+            return new GpuInfo
+            {
+                Available = src.Available,
+                Name = src.Name,
+                UtilizationPct = src.UtilizationPct,
+                VramUsedMb = src.VramUsedMb,
+                VramTotalMb = src.VramTotalMb,
+                TempC = src.TempC,
+                Backend = src.Backend
+            };
+        }
+    }
+
+    private List<OllamaModelInfo> SnapshotLatestModels()
+    {
+        lock (_hwSnapLock)
+            return _latestModels.ToList();
+    }
+
+    private bool SnapshotInferenceOnline()
+    {
+        lock (_hwSnapLock)
+            return _inferenceOnline;
+    }
     private ControlPlaneSnapshot? _latestControlSnapshot;
 
     private readonly object _trainLock = new();
@@ -682,6 +717,7 @@ public sealed partial class LanStatsServer : IDisposable
     internal List<ContributingGpuNodeDto> BuildClusterContributingNodes(OfloConfig? cfg)
     {
         var result = new List<ContributingGpuNodeDto>();
+        var latestGpu = SnapshotLatestGpu();
         if (!OfloConfigStore.IsClusterServer(cfg))
             return result;
 
@@ -728,16 +764,16 @@ public sealed partial class LanStatsServer : IDisposable
                 {
                     sawLeaseServer = true;
                     // Overlay fresh 1s local GPU telemetry on Server node while keeping live Rust worker phase/tier/errors
-                    var leaseServer = (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
+                    var leaseServer = (latestGpu.Available || latestGpu.VramTotalMb > 0)
                         ? nodeDto with
                         {
                             MachineName = serverMachine,
                             Role = "server",
-                            GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : nodeDto.GpuName,
-                            VramTotalMb = _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : nodeDto.VramTotalMb,
-                            VramUsedMb = _latestGpu.VramTotalMb > 0 ? Math.Clamp(_latestGpu.VramUsedMb, 0L, _latestGpu.VramTotalMb) : nodeDto.VramUsedMb,
+                            GpuName = !string.IsNullOrWhiteSpace(latestGpu.Name) ? latestGpu.Name.Trim() : nodeDto.GpuName,
+                            VramTotalMb = latestGpu.VramTotalMb > 0 ? latestGpu.VramTotalMb : nodeDto.VramTotalMb,
+                            VramUsedMb = latestGpu.VramTotalMb > 0 ? Math.Clamp(latestGpu.VramUsedMb, 0L, latestGpu.VramTotalMb) : nodeDto.VramUsedMb,
                             RamTotalMb = nodeDto.RamTotalMb > 0 ? nodeDto.RamTotalMb : GetLocalTotalRamMb(),
-                            UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                            UtilPct = Math.Clamp(latestGpu.UtilizationPct, 0, 100),
                             Online = true,
                             IsLocalMachine = true
                         }
@@ -750,18 +786,18 @@ public sealed partial class LanStatsServer : IDisposable
                 }
             }
 
-            if (!sawLeaseServer && (_latestGpu.Available || _latestGpu.VramTotalMb > 0))
+            if (!sawLeaseServer && (latestGpu.Available || latestGpu.VramTotalMb > 0))
             {
                 result.Add(new ContributingGpuNodeDto
                 {
                     NodeId = serverNodeId,
                     MachineName = serverMachine,
                     Role = "server",
-                    GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : "Server GPU",
-                    VramTotalMb = Math.Max(0L, _latestGpu.VramTotalMb),
-                    VramUsedMb = Math.Clamp(_latestGpu.VramUsedMb, 0, Math.Max(0, _latestGpu.VramTotalMb)),
+                    GpuName = !string.IsNullOrWhiteSpace(latestGpu.Name) ? latestGpu.Name.Trim() : "Server GPU",
+                    VramTotalMb = Math.Max(0L, latestGpu.VramTotalMb),
+                    VramUsedMb = Math.Clamp(latestGpu.VramUsedMb, 0, Math.Max(0, latestGpu.VramTotalMb)),
                     RamTotalMb = GetLocalTotalRamMb(),
-                    UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                    UtilPct = Math.Clamp(latestGpu.UtilizationPct, 0, 100),
                     Online = true,
                     IsLocalMachine = true,
                     LeaseState = "active"
@@ -775,22 +811,22 @@ public sealed partial class LanStatsServer : IDisposable
         // Active contributing nodes strictly reflect lease_registry.active_leases(now) (plus local server GPU).
         // Passive unleased _hostContributions are NEVER included here; they are exposed solely in
         // BuildConfiguredPendingNodes() so active VRAM and compute pools are never inflated.
-        if (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
+        if (latestGpu.Available || latestGpu.VramTotalMb > 0)
         {
             result.Add(new ContributingGpuNodeDto
             {
                 NodeId = serverNodeId,
                 MachineName = serverMachine,
                 Role = "server",
-                GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : "Server GPU",
-                VramTotalMb = Math.Max(0L, _latestGpu.VramTotalMb),
-                VramUsedMb = Math.Clamp(_latestGpu.VramUsedMb, 0, Math.Max(0, _latestGpu.VramTotalMb)),
+                GpuName = !string.IsNullOrWhiteSpace(latestGpu.Name) ? latestGpu.Name.Trim() : "Server GPU",
+                VramTotalMb = Math.Max(0L, latestGpu.VramTotalMb),
+                VramUsedMb = Math.Clamp(latestGpu.VramUsedMb, 0, Math.Max(0, latestGpu.VramTotalMb)),
                 RamTotalMb = GetLocalTotalRamMb(),
-                UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                UtilPct = Math.Clamp(latestGpu.UtilizationPct, 0, 100),
                 Online = true,
                 IsLocalMachine = true,
                 LeaseState = "active",
-                DeviceBackend = HardwareBackendFormatter.NormalizeOrNull(_latestGpu.Backend, null, _latestGpu.Name)
+                DeviceBackend = HardwareBackendFormatter.NormalizeOrNull(latestGpu.Backend, null, latestGpu.Name)
             });
         }
 
@@ -960,7 +996,8 @@ public sealed partial class LanStatsServer : IDisposable
                 if (pooled > 0) return pooled;
             }
         }
-        return _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : 0;
+        var latestGpu = SnapshotLatestGpu();
+        return latestGpu.VramTotalMb > 0 ? latestGpu.VramTotalMb : 0;
     }
 
     internal (string HttpStatus, string JsonBody) HandleHostContributionBody(
@@ -1281,14 +1318,16 @@ public sealed partial class LanStatsServer : IDisposable
         bool isClusterReconfiguring = IsClusterReconfiguringNow();
         var ctrlSnap = Volatile.Read(ref _latestControlSnapshot);
         bool controlSaysOnline = ctrlSnap != null && ctrlSnap.EffectiveServerOnline;
-        bool serverOnline = controlSaysOnline || _inferenceOnline || _llamaLoading || isTrainingActive || isClusterReconfiguring;
+        bool serverOnline = controlSaysOnline || SnapshotInferenceOnline() || _llamaLoading || isTrainingActive || isClusterReconfiguring;
         var ofloCfg = OfloConfigStore?.Load();
         var contributingNodes = BuildClusterContributingNodes(ofloCfg);
         var pendingNodes = BuildConfiguredPendingNodes(ofloCfg);
+        var latestGpu = SnapshotLatestGpu();
+        var latestModels = SnapshotLatestModels();
         var effectiveGpu = contributingNodes.Count > 0
-            ? AggregatePooledGpu(contributingNodes, _latestGpu)
-            : _latestGpu;
-        var snap = _store.BuildSnapshot("local-host", Environment.MachineName, serverOnline, effectiveGpu, _latestModels);
+            ? AggregatePooledGpu(contributingNodes, latestGpu)
+            : latestGpu;
+        var snap = _store.BuildSnapshot("local-host", Environment.MachineName, serverOnline, effectiveGpu, latestModels);
         snap.ContributingNodes = contributingNodes;
         snap.ConfiguredPendingNodes = pendingNodes;
         try
@@ -2973,7 +3012,7 @@ public sealed partial class LanStatsServer : IDisposable
             var catalog = ModelCatalog ?? (OfloConfigStore != null ? new GgufModelCatalog(OfloConfigStore) : null);
             if (catalog != null)
             {
-                var firstNonEmbed = catalog.ScanInstalledModels(_latestGpu.VramTotalMb)
+                var firstNonEmbed = catalog.ScanInstalledModels(SnapshotLatestGpu().VramTotalMb)
                     .FirstOrDefault(m => !m.Tag.Contains("embed", StringComparison.OrdinalIgnoreCase)
                                          && !m.Family.Contains("bert", StringComparison.OrdinalIgnoreCase));
                 if (firstNonEmbed != null && !string.IsNullOrWhiteSpace(firstNonEmbed.Tag))
@@ -3471,7 +3510,7 @@ public sealed partial class LanStatsServer : IDisposable
         if (ct.IsCancellationRequested || IsTrainingLocked() || _llamaLoading) return;
         var mode = GetConfiguredEngineMode();
         if (mode == "canary") return;
-        if (!_inferenceOnline || _latestModels.Count == 0 || _latestGpu.UtilizationPct >= 5) return;
+        if (!SnapshotInferenceOnline() || SnapshotLatestModels().Count == 0 || SnapshotLatestGpu().UtilizationPct >= 5) return;
         if (Interlocked.CompareExchange(ref _livenessInFlight, 1, 0) != 0) return;
         _lastLivenessProbeUtc = DateTime.UtcNow;
         try
@@ -3486,7 +3525,7 @@ public sealed partial class LanStatsServer : IDisposable
         catch
         {
             if (ct.IsCancellationRequested || IsTrainingLocked()) return;
-            if (_latestGpu.UtilizationPct < 5)
+            if (SnapshotLatestGpu().UtilizationPct < 5)
                 _livenessFailStreak++;
         }
         finally
@@ -3494,7 +3533,7 @@ public sealed partial class LanStatsServer : IDisposable
             Interlocked.Exchange(ref _livenessInFlight, 0);
         }
 
-        if (_livenessFailStreak >= 2 && !IsTrainingLocked() && _latestGpu.UtilizationPct < 5 &&
+        if (_livenessFailStreak >= 2 && !IsTrainingLocked() && SnapshotLatestGpu().UtilizationPct < 5 &&
             (DateTime.UtcNow - _lastRecoveryAttemptUtc).TotalSeconds >= 60)
         {
             _livenessFailStreak = 0;
@@ -3575,11 +3614,12 @@ public sealed partial class LanStatsServer : IDisposable
                 if (OfloConfigStore.IsClusterServer(cfgNow))
                 {
                     var nodes = BuildClusterContributingNodes(cfgNow);
-                    _store.SampleTick(nodes.Count > 0 ? AggregatePooledGpu(nodes, _latestGpu) : _latestGpu);
+                    var latestGpu = SnapshotLatestGpu();
+                    _store.SampleTick(nodes.Count > 0 ? AggregatePooledGpu(nodes, latestGpu) : latestGpu);
                 }
                 else
                 {
-                    _store.SampleTick(_latestGpu);
+                    _store.SampleTick(SnapshotLatestGpu());
                 }
 
                 if (IsHostOrStandaloneRole())
@@ -3602,7 +3642,7 @@ public sealed partial class LanStatsServer : IDisposable
                             if (inferenceHealthy)
                             {
                                 RecordHealthyInferenceProbe();
-                                if (!_llamaLoading && _latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
+                                if (!_llamaLoading && SnapshotLatestModels().Count > 0 && SnapshotLatestGpu().UtilizationPct < 5 &&
                                     (DateTime.UtcNow - _lastLivenessProbeUtc).TotalSeconds >= 60 &&
                                     GetSnapshot().ActiveSlots == 0)
                                 {
@@ -3673,7 +3713,7 @@ public sealed partial class LanStatsServer : IDisposable
                             new()
                             {
                                 Name = ctrlSnap.ActiveModelId,
-                                SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
+                                SizeVramMb = Math.Max(0L, SnapshotLatestGpu().VramUsedMb),
                                 ContextLength = 32768
                             }
                         };
@@ -3720,41 +3760,44 @@ public sealed partial class LanStatsServer : IDisposable
             catch { }
         }
 
-        _llamaLoading = loadingNow;
-        if (onlineNow)
-        {
-            _inferenceOnlineMissStreak = 0;
-            _inferenceOnline = true;
-            if (discoveredModels != null && discoveredModels.Count > 0)
-                _latestModels = discoveredModels;
-            else if (!loadingNow && discoveredModels != null && _latestModels.Count == 0)
-                _latestModels = discoveredModels;
-        }
-        else if (IsClusterReconfiguringNow())
-        {
-            _inferenceOnlineMissStreak = 0;
-        }
-        else
-        {
-            _inferenceOnlineMissStreak++;
-            if (_inferenceOnlineMissStreak >= 3)
-            {
-                _inferenceOnline = false;
-                _latestModels = new();
-            }
-        }
-
         var queried = QueryNvidiaSmi();
-        if (queried.Available)
+        lock (_hwSnapLock)
         {
-            _lastValidGpu = queried;
-            _gpuMissStreak = 0;
-            _latestGpu = queried;
-        }
-        else
-        {
-            _gpuMissStreak++;
-            _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 10) ? _lastValidGpu : queried;
+            _llamaLoading = loadingNow;
+            if (onlineNow)
+            {
+                _inferenceOnlineMissStreak = 0;
+                _inferenceOnline = true;
+                if (discoveredModels != null && discoveredModels.Count > 0)
+                    _latestModels = discoveredModels;
+                else if (!loadingNow && discoveredModels != null && _latestModels.Count == 0)
+                    _latestModels = discoveredModels;
+            }
+            else if (IsClusterReconfiguringNow())
+            {
+                _inferenceOnlineMissStreak = 0;
+            }
+            else
+            {
+                _inferenceOnlineMissStreak++;
+                if (_inferenceOnlineMissStreak >= 3)
+                {
+                    _inferenceOnline = false;
+                    _latestModels = new();
+                }
+            }
+
+            if (queried.Available)
+            {
+                _lastValidGpu = queried;
+                _gpuMissStreak = 0;
+                _latestGpu = queried;
+            }
+            else
+            {
+                _gpuMissStreak++;
+                _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 10) ? _lastValidGpu : queried;
+            }
         }
     }
 
@@ -3782,7 +3825,7 @@ public sealed partial class LanStatsServer : IDisposable
                     list.Add(new OllamaModelInfo
                     {
                         Name = displayName,
-                        SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
+                        SizeVramMb = Math.Max(0L, SnapshotLatestGpu().VramUsedMb),
                         ContextLength = 32768
                     });
                 }
@@ -4475,7 +4518,7 @@ public sealed partial class LanStatsServer : IDisposable
             .ToArray();
         string activeModel = !string.IsNullOrWhiteSpace(cfg?.ActiveModel.Tag)
             ? cfg!.ActiveModel.Tag
-            : (_latestModels.FirstOrDefault()?.Name ?? "");
+            : (SnapshotLatestModels().FirstOrDefault()?.Name ?? "");
         int slots = cfg != null ? Math.Clamp(cfg.Slots.ResolvedCount, 1, 8) : 5;
         bool isCluster = cfg?.Role == OfloRole.Cluster;
         bool isCoordinator = !isCluster || OfloConfigStore.IsClusterServer(cfg);
@@ -4490,8 +4533,8 @@ public sealed partial class LanStatsServer : IDisposable
             LanIps: lanIps,
             RouterPort: 11434,
             MonitorPort: BoundPort,
-            GpuName: _latestGpu.Available ? _latestGpu.Name : "Unavailable",
-            VramTotalMb: _latestGpu.VramTotalMb,
+            GpuName: SnapshotLatestGpu().Available ? SnapshotLatestGpu().Name : "Unavailable",
+            VramTotalMb: SnapshotLatestGpu().VramTotalMb,
             ActiveModel: activeModel,
             Slots: slots,
             PairingOpen: PairingManager?.IsPairingOpen ?? false,
@@ -4555,7 +4598,7 @@ public sealed partial class LanStatsServer : IDisposable
             AllowWiredLinkLocal: allowLl,
             GpuName: info.GpuName,
             VramTotalMb: info.VramTotalMb,
-            VramUsedMb: _latestGpu.Available ? _latestGpu.VramUsedMb : 0,
+            VramUsedMb: SnapshotLatestGpu().Available ? SnapshotLatestGpu().VramUsedMb : 0,
             ConfigVersion: info.ConfigVersion);
     }
 
@@ -5116,13 +5159,14 @@ public sealed partial class LanStatsServer : IDisposable
     internal ServerModeSnapshot ReadServerModeStatusWithMetrics()
     {
         var snap = _serverModeController.ReadStatus();
-        if (_latestGpu.VramTotalMb > 0)
+        var latestGpu = SnapshotLatestGpu();
+        if (latestGpu.VramTotalMb > 0)
         {
-            snap.GpuVramTotalMb = _latestGpu.VramTotalMb;
-            snap.GpuVramUsedMb = _latestGpu.VramUsedMb;
-            snap.GpuVramFreeMb = Math.Max(0, _latestGpu.VramTotalMb - _latestGpu.VramUsedMb);
-            snap.GpuTempC = _latestGpu.TempC;
-            snap.GpuUtilPct = _latestGpu.UtilizationPct;
+            snap.GpuVramTotalMb = latestGpu.VramTotalMb;
+            snap.GpuVramUsedMb = latestGpu.VramUsedMb;
+            snap.GpuVramFreeMb = Math.Max(0, latestGpu.VramTotalMb - latestGpu.VramUsedMb);
+            snap.GpuTempC = latestGpu.TempC;
+            snap.GpuUtilPct = latestGpu.UtilizationPct;
         }
         if (PairingManager != null)
         {
