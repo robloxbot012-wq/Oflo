@@ -118,6 +118,7 @@ fn bug4_canonical_sha256_idempotent_config_version() {
 
     let mut cfg = OfloConfig::default();
     cfg.active_model.tag = "qwen2.5-coder:14b".to_string();
+    cfg.lan_host = Some(build_lan_host_binding("192.168.50.10", "GPU-HOST", 11434, 11435).unwrap());
     let r1 = store.save(cfg.clone(), false).unwrap();
     assert!(r1.changed);
     let v1 = r1.config.config_version;
@@ -126,6 +127,12 @@ fn bug4_canonical_sha256_idempotent_config_version() {
     let mut dup = r1.config.clone();
     dup.config_version = v1 + 99;
     dup.updated_utc = Utc::now() + chrono::Duration::seconds(300);
+    if let Some(ref mut host) = dup.lan_host {
+        host.paired_at_utc = Utc::now() + chrono::Duration::seconds(600);
+    }
+    if let Some(ref mut host) = dup.last_known_lan_host {
+        host.paired_at_utc = Utc::now() + chrono::Duration::seconds(600);
+    }
     assert_eq!(compute_semantic_hash(&r1.config), compute_semantic_hash(&dup));
     let r2 = store.save(dup, false).unwrap();
     assert!(!r2.changed, "Identical semantic config must report changed=false");

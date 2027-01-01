@@ -647,14 +647,60 @@ fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
     Some(format!("/{}", segs.join("/")))
 }
 
+/// Lexically resolves Windows drive and backslash paths on every host OS.
+/// `std::path::Path` only treats `\` as a separator on Windows, so traversal
+/// checks must not depend on the compile target.
+fn normalize_windows_lexical(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !has_drive && !raw.contains('\\') {
+        return None;
+    }
+    let unified = raw.replace('\\', "/");
+    let (drive, rooted, rest) = if has_drive {
+        let after = &unified[2..];
+        if let Some(stripped) = after.strip_prefix('/') {
+            (Some(&unified[..2]), true, stripped)
+        } else {
+            (Some(&unified[..2]), false, after)
+        }
+    } else {
+        (None, unified.starts_with('/'), unified.trim_start_matches('/'))
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            seg => segs.push(seg),
+        }
+    }
+    Some(match (drive, rooted) {
+        (Some(drive), true) => format!("{drive}/{}", segs.join("/")),
+        (Some(drive), false) => format!("{drive}{}", segs.join("/")),
+        (None, true) => format!("/{}", segs.join("/")),
+        (None, false) => segs.join("/"),
+    })
+}
+
 pub fn is_sensitive_write_path(target_path: &str) -> bool {
     static SENSITIVE_RX: OnceLock<Regex> = OnceLock::new();
     let rx = SENSITIVE_RX.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.git[\\/]hooks)(?:[\\/]|$)|^[a-z]:[\\/]windows(?:[\\/]|$)|^/(?:etc|bin|sbin|usr|boot|sys|proc)(?:/|$)").unwrap()
     });
     let trimmed = target_path.trim();
+    if rx.is_match(trimmed) {
+        return true;
+    }
     if let Some(posix_norm) = normalize_posix_leading_slash(trimmed) {
         if rx.is_match(&posix_norm) {
+            return true;
+        }
+    }
+    if let Some(win_norm) = normalize_windows_lexical(trimmed) {
+        if rx.is_match(&win_norm) {
             return true;
         }
     }

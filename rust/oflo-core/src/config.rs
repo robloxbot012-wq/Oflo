@@ -1458,6 +1458,7 @@ fn strip_volatile_fields(v: &mut Value) {
             map.remove("configVersion");
             map.remove("updatedUtc");
             map.remove("evaluatedUtc");
+            map.remove("pairedAtUtc");
             for key in ["connectedHarnesses", "optedOutHarnesses"] {
                 if let Some(Value::Array(arr)) = map.get_mut(key) {
                     let mut items: Vec<String> = arr
