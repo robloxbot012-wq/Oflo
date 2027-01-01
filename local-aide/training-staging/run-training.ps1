@@ -39,7 +39,9 @@ if (Test-Path -LiteralPath $_trainingEnvHelper -PathType Leaf) {
 trap {
     $errMsg = $_.Exception.Message
     $errLine = if ($_.InvocationInfo) { "line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "startup" }
-    Disable-PersistedContinuousOnFailure -Reason "startup_error"
+    if (Get-Command Disable-PersistedContinuousOnFailure -ErrorAction SilentlyContinue) {
+        Disable-PersistedContinuousOnFailure -Reason "startup_error"
+    }
     try {
         $stTarget = if ($StatusPath) { $StatusPath } elseif ($StateDir) { Join-Path $StateDir "training-status.json" } else { "" }
         if ($stTarget) {
@@ -1423,7 +1425,7 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 0
-    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf) -or -not (Test-PythonHasTorch $PythonExe)) {
+    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf) -or (-not $DryRun -and -not (Test-PythonHasTorch $PythonExe))) {
         $setupScript = Find-SetupVenvScript -BaseTrainingDir $BaseDir
         $bootstrapped = $false
         if ($setupScript -and -not $DryRun) {

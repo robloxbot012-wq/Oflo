@@ -187,18 +187,13 @@ fn is_same_physical_machine(
     let ex_ip = existing.capability.preferred_ip.trim();
     let in_ip = incoming.preferred_ip.trim();
     let same_lan_ip = is_non_loopback_ip(ex_ip) && is_non_loopback_ip(in_ip) && ex_ip == in_ip;
-    if same_lan_ip
+    same_lan_ip
         && (ex_host.is_empty()
             || in_host.is_empty()
             || existing.lease_state != LeaseState::Active
             || existing.expires_utc <= now
             || (existing.capability.role.eq_ignore_ascii_case(&incoming.role)
                 && existing.capability.vram_total_mb == incoming.vram_total_mb))
-    {
-        return true;
-    }
-
-    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

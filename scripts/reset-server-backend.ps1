@@ -16,12 +16,14 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Force,
+    [Alias('OllamaModelsDir')]
     [string]$ModelsDir = '',
     [string]$TrainingDir = '',
     [string]$LocalAideDir = '',
     [string]$ServerModeDir = '',
     [string]$ServerModeStateDir = '',
-    [switch]$SkipSystemHooks
+    [switch]$SkipSystemHooks,
+    [switch]$SkipLegacyLoraPaths
 )
 
 Set-StrictMode -Version Latest

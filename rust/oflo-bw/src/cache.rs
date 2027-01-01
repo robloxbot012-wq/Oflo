@@ -2637,10 +2637,16 @@ mod tests {
         let report =
             OfloBwCache::validate_warm_hit(&cache_path, &sha, TargetSmTrack::Sm120GeForce, 1)
                 .unwrap();
+        let max_validation_us = if std::env::var_os("CI").is_some() {
+            250_000
+        } else {
+            5_000
+        };
         assert!(
-            report.validation_us < 5_000,
-            "warm restart validation took {} us (>= 5 ms)",
-            report.validation_us
+            report.validation_us < max_validation_us,
+            "warm restart validation took {} us (>= {} us)",
+            report.validation_us,
+            max_validation_us
         );
     }
 

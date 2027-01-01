@@ -48,7 +48,7 @@ static const __device__ float k_iq4nl_f32[16] = {
 };
 
 // Pre-packed 14-bit rotate-sign width=16 Triple-Shuffle IQ1_S/IQ1_M grid (4,096 B, 2x LDG.128 -> SMEM!)
-static const __device__ alignas(16) uint16_t k_iq1_t3[2048] = {
+alignas(16) static const __device__ uint16_t k_iq1_t3[2048] = {
 0x17bdu, 0x15b5u, 0x17b1u, 0x17b7u, 0x15bbu, 0x17b3u, 0x15b0u, 0x17bbu, 0x15b7u, 0x17b5u, 0x15bdu, 0x1691u, 0x1693u, 0x1699u, 0x1499u, 0x1491u,
     0x16adu, 0x14a5u, 0x16a7u, 0x14abu, 0x14a0u, 0x16abu, 0x14a7u, 0x16a5u, 0x14adu, 0x175au, 0x1751u, 0x1753u, 0x1759u, 0x1559u, 0x1553u, 0x155cu,
     0x1551u, 0x1634u, 0x1438u, 0x1432u, 0x1436u, 0x1430u, 0x143cu, 0x1632u, 0x1638u, 0x143au, 0x1635u, 0x1701u, 0x1703u, 0x1709u, 0x1509u, 0x1501u,
@@ -180,7 +180,7 @@ static const __device__ alignas(16) uint16_t k_iq1_t3[2048] = {
 };
 
 // Pre-packed FP16 half2x2 IQ3_S grid (4,096 B, 2x LDG.128 -> SMEM!)
-static const __device__ alignas(16) uint2 k_iq3s_h4[512] = {
+alignas(16) static const __device__ uint2 k_iq3s_h4[512] = {
     {0x3c003c00u,0x3c003c00u}, {0x3c004200u,0x3c003c00u}, {0x3c004500u,0x3c003c00u}, {0x3c004980u,0x3c003c00u},
     {0x3c004b80u,0x3c003c00u}, {0x42003c00u,0x3c003c00u}, {0x42004200u,0x3c003c00u}, {0x42004500u,0x3c003c00u},
     {0x42004880u,0x3c003c00u}, {0x42004a80u,0x3c003c00u}, {0x45003c00u,0x3c003c00u}, {0x45004200u,0x3c003c00u},
@@ -312,7 +312,7 @@ static const __device__ alignas(16) uint2 k_iq3s_h4[512] = {
 };
 
 // Pre-packed FP16 half2x4 IQ2_XXS grid (4,096 B, 2x LDG.128 -> SMEM!)
-static const __device__ alignas(16) uint4 k_iq2xxs_h8[256] = {
+alignas(16) static const __device__ uint4 k_iq2xxs_h8[256] = {
     {0x48004800u,0x48004800u,0x48004800u,0x48004800u}, {0x48005160u,0x48004800u,0x48004800u,0x48004800u},
     {0x4e404e40u,0x48004800u,0x48004800u,0x48004800u}, {0x51604800u,0x48004800u,0x48004800u,0x48004800u},
     {0x51605160u,0x48004800u,0x48004800u,0x48004800u}, {0x48004e40u,0x48004e40u,0x48004800u,0x48004800u},

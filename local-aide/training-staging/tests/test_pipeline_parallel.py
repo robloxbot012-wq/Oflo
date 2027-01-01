@@ -526,8 +526,11 @@ class PipelineParallelTests(unittest.TestCase):
         self.assertEqual(ppr.stage_layer_bounds(split, 2), (split[0] + split[1], 40))
 
     def test_two_process_tcp_1f1b_numerical_parity_and_lora_gather(self) -> None:
-        import torch
-        import torch.nn as nn
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError:
+            self.skipTest("torch not installed")
 
         torch.manual_seed(123)
         weights_by_layer = []
@@ -583,7 +586,10 @@ class PipelineParallelTests(unittest.TestCase):
 
     def test_large_tensor_16mb_two_process_1f1b_deadlock_freedom(self) -> None:
         """~16 MiB per micro-batch x M=4 across P=2 real OS processes must NEVER deadlock."""
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
         import torch.nn as nn
 
         shape = (1, 1024, 4096)  # 4,194,304 fp32 elems = exactly 16.0 MiB per tensor!
@@ -663,7 +669,10 @@ class PipelineParallelTests(unittest.TestCase):
             link_b.close()
 
     def _run_coordinator_parity_case(self, *, wire_bf16: bool, tol: float) -> None:
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
 
         g = torch.Generator().manual_seed(1337)
         num_steps = 3
@@ -863,7 +872,10 @@ class PipelineParallelTests(unittest.TestCase):
         self._run_coordinator_parity_case(wire_bf16=True, tol=1e-3)
 
     def test_stage_wrapper_and_sharded_gguf_loading_norm_and_hc_mixer(self) -> None:
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
 
         # 1. Verify env restoration + set_param_for_module + _dequantize_gguf_rows hooks
         prev_auto = os.environ.get("UNSLOTH_GGUF_AUTO_OFFLOAD")
@@ -1044,6 +1056,9 @@ class PipelineParallelTests(unittest.TestCase):
 
     def test_train_lora_stage_slice_forces_zero_offload_and_sharded_context(self) -> None:
         """Verify `train_lora.load_model_unsloth_gguf(..., stage_slice=...)` enters sharded context and disables offload."""
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed")
         import unittest.mock as mock
         import train_lora
 

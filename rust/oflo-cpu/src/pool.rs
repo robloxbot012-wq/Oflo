@@ -504,12 +504,9 @@ impl SpinPool {
             }
         }
         if active_bg > 64 && self.shared.control.overflow_parked.load(Ordering::SeqCst) != 0 {
-            for bg_idx in 64..active_bg {
-                if self.shared.workers[bg_idx]
-                    .parked_overflow
-                    .load(Ordering::Acquire)
-                {
-                    if let Some(t) = self.shared.workers[bg_idx].thread.get() {
+            for worker in &self.shared.workers[64..active_bg] {
+                if worker.parked_overflow.load(Ordering::Acquire) {
+                    if let Some(t) = worker.thread.get() {
                         t.unpark();
                     }
                 }
@@ -525,8 +522,7 @@ impl SpinPool {
         }
 
         // Futexless per-worker cacheline-isolated completion barrier (zero LOCK XADD!).
-        for bg_idx in 0..active_bg {
-            let slot = &self.shared.workers[bg_idx];
+        for slot in &self.shared.workers[..active_bg] {
             while slot.done_epoch.load(Ordering::Acquire) < next_epoch {
                 cpu_pause();
             }

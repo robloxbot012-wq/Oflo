@@ -518,6 +518,7 @@ class RunTrainingPs1ReliabilityTests(unittest.TestCase):
             base = Path(td)
             copied = base / "run-training.ps1"
             copied.write_bytes(ps1_path.read_bytes())
+            (base / "TrainingEnv.ps1").write_bytes((TRAINING_ROOT / "TrainingEnv.ps1").read_bytes())
             (base / "config.json").write_text(
                 json.dumps(
                     {

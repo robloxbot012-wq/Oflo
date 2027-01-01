@@ -1902,399 +1902,6 @@ impl Default for NetcodeTelemetry {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cluster_models_serialize_strictly_camel_case_and_round_trip() {
-        let drive = StorageDriveProfile {
-            drive_root: "C:\\".into(),
-            volume_label: "NVME-OS".into(),
-            bus_type: StorageBusType::Nvme,
-            seq_read_mbps: 6800.0,
-            rand4k_iops: 950_000.0,
-            total_bytes: 2_000_000_000_000,
-            free_bytes: 900_000_000_000,
-            is_selected_fastest: true,
-            provenance: "measured".into(),
-        };
-        let d_json = serde_json::to_string(&drive).unwrap();
-        assert!(d_json.contains("\"driveRoot\""));
-        assert!(d_json.contains("\"busType\":\"nvme\""));
-        assert!(d_json.contains("\"seqReadMbps\""));
-        assert!(d_json.contains("\"isSelectedFastest\":true"));
-        assert_eq!(serde_json::from_str::<StorageDriveProfile>(&d_json).unwrap(), drive);
-
-        let role = ClusterNodeRole::Backbone {
-            stage_index: 1,
-            layer_start: 16,
-            layer_end: 40,
-            vram_budget_mb: 22_000,
-            ram_budget_mb: 40_000,
-            rpc_port: 50052,
-            manual_wifi_override: false,
-        };
-        let r_json = serde_json::to_string(&role).unwrap();
-        assert!(r_json.contains("\"role\":\"backbone\""));
-        assert!(r_json.contains("\"stageIndex\":1"));
-        assert!(r_json.contains("\"manualWifiOverride\":false"));
-        assert_eq!(serde_json::from_str::<ClusterNodeRole>(&r_json).unwrap(), role);
-
-        let policy = FastestDrivePolicy::Manual {
-            drive_root: "D:\\".into(),
-        };
-        let p_json = serde_json::to_string(&policy).unwrap();
-        assert!(p_json.contains("\"mode\":\"manual\""));
-        assert!(p_json.contains("\"driveRoot\":\"D:\\\\\""));
-        assert_eq!(serde_json::from_str::<FastestDrivePolicy>(&p_json).unwrap(), policy);
-
-        let cfg = ClusterConfig::default();
-        let c_json = serde_json::to_string(&cfg).unwrap();
-        assert!(c_json.contains("\"nodeMode\":\"server\""));
-        assert!(c_json.contains("\"isCoordinator\":true"));
-        assert!(c_json.contains("\"contributeHostHardware\":true"));
-        assert!(c_json.contains("\"networkLinkMode\":\"lan\""));
-        assert!(c_json.contains("\"transportMode\":\"auto\""));
-        assert!(c_json.contains("\"rpcGuardPort\":50052"));
-        assert!(c_json.contains("\"verifydPort\":11441"));
-        assert!(c_json.contains("\"training\":{"));
-        assert!(c_json.contains("\"syncStrategy\":\"diLoCo\""));
-        assert!(c_json.contains("\"syncEverySteps\":8"));
-        assert!(c_json.contains("\"outerLr\":0.7"));
-        assert!(c_json.contains("\"outerMomentum\":0.9"));
-        assert!(c_json.contains("\"includeContributingHost\":true"));
-        assert_eq!(serde_json::from_str::<ClusterConfig>(&c_json).unwrap(), cfg);
-    }
-
-    #[test]
-    fn lan_vs_ethernet_mapping_and_machine_role_sync_round_trip() {
-        assert_eq!(
-            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetDirect),
-            ClusterNetworkLinkMode::Ethernet
-        );
-        assert_eq!(
-            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetSwitch),
-            ClusterNetworkLinkMode::Ethernet
-        );
-        assert_eq!(
-            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::Auto),
-            ClusterNetworkLinkMode::Lan
-        );
-        assert_eq!(
-            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::MixedLan),
-            ClusterNetworkLinkMode::Lan
-        );
-
-        let mut cfg = ClusterConfig::default();
-        cfg.set_network_link_mode(ClusterNetworkLinkMode::Ethernet);
-        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
-        assert_eq!(cfg.transport_mode, ClusterTransportMode::EthernetDirect);
-
-        // Switching to EthernetSwitch preserves Ethernet link mode
-        cfg.set_transport_mode(ClusterTransportMode::EthernetSwitch);
-        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
-        assert_eq!(
-            ClusterNetworkLinkMode::Ethernet.to_transport_mode(cfg.transport_mode),
-            ClusterTransportMode::EthernetSwitch
-        );
-
-        // Switching back to LAN maps cleanly to Auto
-        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
-        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Lan);
-        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
-
-        // Switching to Wi-Fi maps cleanly to WifiLan (no link-local)
-        cfg.set_network_link_mode(ClusterNetworkLinkMode::Wifi);
-        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Wifi);
-        assert_eq!(cfg.transport_mode, ClusterTransportMode::WifiLan);
-        assert!(!cfg.transport_mode.allows_wired_link_local());
-        assert_eq!(
-            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::WifiLan),
-            ClusterNetworkLinkMode::Wifi
-        );
-        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
-        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
-
-        // Machine role sync & contribute_host_hardware behavior
-        cfg.set_node_mode(ClusterMachineRole::Host);
-        assert!(!cfg.is_coordinator);
-        assert!(cfg.local_contributes_hardware());
-        cfg.contribute_host_hardware = false;
-        assert!(!cfg.local_contributes_hardware());
-
-        cfg.training.enabled = true;
-        cfg.training.sync_strategy = ClusterTrainSyncStrategy::SyncDdpGloo;
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"nodeMode\":\"host\""));
-        assert!(json.contains("\"contributeHostHardware\":false"));
-        assert!(json.contains("\"networkLinkMode\":\"lan\""));
-        assert!(json.contains("\"syncStrategy\":\"syncDdpGloo\""));
-        assert_eq!(serde_json::from_str::<ClusterConfig>(&json).unwrap(), cfg);
-    }
-
-    #[test]
-    fn contributing_gpu_node_and_host_contribution_report_serialize_exact_camel_case() {
-        let node = ContributingGpuNode {
-            node_id: "host-workstation".into(),
-            machine_name: "WORKSTATION-PC".into(),
-            role: "host".into(),
-            gpu_name: "RTX 5070 Ti".into(),
-            vram_total_mb: 16_384,
-            vram_used_mb: 2_048,
-            ram_total_mb: 65_536,
-            util_pct: 37.5,
-            online: true,
-            is_local_machine: false,
-            ..ContributingGpuNode::default()
-        };
-        let n_json = serde_json::to_string(&node).unwrap();
-        for key in [
-            "\"nodeId\":\"host-workstation\"",
-            "\"machineName\":\"WORKSTATION-PC\"",
-            "\"role\":\"host\"",
-            "\"gpuName\":\"RTX 5070 Ti\"",
-            "\"vramTotalMb\":16384",
-            "\"vramUsedMb\":2048",
-            "\"ramTotalMb\":65536",
-            "\"utilPct\":37.5",
-            "\"online\":true",
-            "\"isLocalMachine\":false",
-        ] {
-            assert!(n_json.contains(key), "Missing {key} in {n_json}");
-        }
-        assert_eq!(
-            serde_json::from_str::<ContributingGpuNode>(&n_json).unwrap(),
-            node
-        );
-
-        let report = HostContributionReport {
-            node_id: "host-workstation".into(),
-            machine_name: "WORKSTATION-PC".into(),
-            lan_ip: "192.168.1.25".into(),
-            contribute_host_hardware: true,
-            gpu_name: "RTX 5070 Ti".into(),
-            vram_total_mb: 16_384,
-            vram_used_mb: 2_048,
-            ram_total_mb: 65_536,
-            util_pct: 25.0,
-        };
-        let r_json = serde_json::to_string(&report).unwrap();
-        for key in [
-            "\"nodeId\":\"host-workstation\"",
-            "\"machineName\":\"WORKSTATION-PC\"",
-            "\"lanIp\":\"192.168.1.25\"",
-            "\"contributeHostHardware\":true",
-            "\"gpuName\":\"RTX 5070 Ti\"",
-            "\"vramTotalMb\":16384",
-            "\"vramUsedMb\":2048",
-            "\"ramTotalMb\":65536",
-            "\"utilPct\":25.0",
-        ] {
-            assert!(r_json.contains(key), "Missing {key} in {r_json}");
-        }
-        assert_eq!(
-            serde_json::from_str::<HostContributionReport>(&r_json).unwrap(),
-            report
-        );
-    }
-
-    #[test]
-    fn canonical_wire_enums_and_work_unit_spec_match_locked_contract() {
-        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetDirect).unwrap(), "\"ethernetDirect\"");
-        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetSwitch).unwrap(), "\"ethernetSwitch\"");
-        assert_eq!(serde_json::to_string(&WireLinkClass::LanWifi).unwrap(), "\"lanWifi\"");
-
-        assert_eq!(serde_json::to_string(&LeaseState::Active).unwrap(), "\"active\"");
-        assert_eq!(serde_json::to_string(&LeaseState::Draining).unwrap(), "\"draining\"");
-        assert_eq!(serde_json::to_string(&LeaseState::Expired).unwrap(), "\"expired\"");
-        assert_eq!(serde_json::to_string(&LeaseState::OptedOut).unwrap(), "\"opted_out\"");
-
-        assert_eq!(serde_json::to_string(&TrainingTier::FullGpu).unwrap(), "\"full_gpu\"");
-        assert_eq!(serde_json::to_string(&TrainingTier::CpuOffload).unwrap(), "\"cpu_offload\"");
-        assert_eq!(serde_json::to_string(&TrainingTier::EvalOffload).unwrap(), "\"eval_offload\"");
-        assert_eq!(serde_json::to_string(&TrainingTier::SoloExcluded).unwrap(), "\"solo_excluded\"");
-
-        assert_eq!(serde_json::to_string(&InferenceRole::Primary).unwrap(), "\"primary\"");
-        assert_eq!(serde_json::to_string(&InferenceRole::RpcBackend).unwrap(), "\"rpc_backend\"");
-        assert_eq!(serde_json::to_string(&InferenceRole::SlotWorker).unwrap(), "\"slot_worker\"");
-        assert_eq!(serde_json::to_string(&InferenceRole::DraftHelper).unwrap(), "\"draft_helper\"");
-        assert_eq!(serde_json::to_string(&InferenceRole::Offline).unwrap(), "\"offline\"");
-
-        assert_eq!(serde_json::to_string(&InferencePoolMode::Solo).unwrap(), "\"solo\"");
-        assert_eq!(serde_json::to_string(&InferencePoolMode::WiredRpc).unwrap(), "\"wired_rpc\"");
-        assert_eq!(serde_json::to_string(&InferencePoolMode::ParallelSlots).unwrap(), "\"parallel_slots\"");
-        assert_eq!(serde_json::to_string(&InferencePoolMode::Hybrid).unwrap(), "\"hybrid\"");
-
-        for (phase, expected) in [
-            (WorkerPhase::Idle, "\"idle\""),
-            (WorkerPhase::Probing, "\"probing\""),
-            (WorkerPhase::SyncingScripts, "\"syncing_scripts\""),
-            (WorkerPhase::ProvisioningVenv, "\"provisioning_venv\""),
-            (WorkerPhase::SyncingModel, "\"syncing_model\""),
-            (WorkerPhase::Ready, "\"ready\""),
-            (WorkerPhase::PullingShard, "\"pulling_shard\""),
-            (WorkerPhase::Training, "\"training\""),
-            (WorkerPhase::UploadingDelta, "\"uploading_delta\""),
-            (WorkerPhase::EvalOffload, "\"eval_offload\""),
-            (WorkerPhase::RpcServing, "\"rpc_serving\""),
-            (WorkerPhase::SlotServing, "\"slot_serving\""),
-            (WorkerPhase::Draining, "\"draining\""),
-            (WorkerPhase::OfflineSolo, "\"offline_solo\""),
-            (WorkerPhase::Error, "\"error\""),
-        ] {
-            assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
-        }
-
-        let slot = WorkUnitSpec::SlotWorker {
-            model_tag: "qwen4-35b-a3b:iq4xs".into(),
-            model_digest: "deadbeef".into(),
-            slot_guard_port: DEFAULT_SLOT_GUARD_PORT,
-            local_llama_port: 11436,
-            parallel_slots: 4,
-            ctx_size: 32768,
-            gpu_layers: 99,
-            coordinator_ip: "192.168.137.1".into(),
-            kv_cache_type: "q8_0".into(),
-        };
-        let slot_json = serde_json::to_string(&slot).unwrap();
-        assert!(slot_json.contains("\"kind\":\"slotWorker\""));
-        assert!(slot_json.contains("\"slotGuardPort\":11442"));
-        assert!(slot_json.contains("\"coordinatorIp\":\"192.168.137.1\""));
-        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&slot_json).unwrap(), slot);
-
-        // Legacy SlotWorker JSON missing kvCacheType deserializes cleanly to "q8_0".
-        let legacy_slot_json = r#"{"kind":"slotWorker","modelTag":"qwen4","modelDigest":"abc","slotGuardPort":11442,"localLlamaPort":11436,"parallelSlots":2,"ctxSize":16384,"gpuLayers":99,"coordinatorIp":"192.168.137.1"}"#;
-        let legacy_parsed: WorkUnitSpec = serde_json::from_str(legacy_slot_json).unwrap();
-        assert!(matches!(legacy_parsed, WorkUnitSpec::SlotWorker { ref kv_cache_type, .. } if kv_cache_type == "q8_0"));
-
-        let shard = WorkUnitSpec::TrainShard {
-            session_id: "sess-1".into(),
-            round: 2,
-            tier: TrainingTier::CpuOffload,
-            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
-            base_model_digest: "abc123".into(),
-            lora_r: 16,
-            lora_alpha: 32,
-            target_modules: vec!["q_proj".into(), "v_proj".into()],
-            batch_size: 2,
-            grad_accum_steps: 8,
-            max_seq_len: 2048,
-            offload_layers: 12,
-            offload_embedding: true,
-            sync_every_steps: 20,
-            shard_url: "http://192.168.137.1:11438/oflo/cluster/train/rounds/2/shard/host-1".into(),
-            recipe: None,
-            base_checkpoint_round: None,
-            base_checkpoint_sha256: None,
-            assigned_steps: None,
-            allow_disk_offload: false,
-            gpu_device_index: None,
-            max_seq_len_cap: None,
-            weight_source: None,
-            sync_coupling: SyncCoupling::SynchronousWired,
-            async_replica: false,
-            max_staleness: None,
-            preferred_delta_format: None,
-            overlap_upload: false,
-            coordinator_base_url: None,
-        };
-        let shard_json = serde_json::to_string(&shard).unwrap();
-        assert!(shard_json.contains("\"kind\":\"trainShard\""));
-        assert!(shard_json.contains("\"tier\":\"cpu_offload\""));
-        assert!(shard_json.contains("\"offloadLayers\":12"));
-        assert!(shard_json.contains("\"offloadEmbedding\":true"));
-        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&shard_json).unwrap(), shard);
-
-        let router_push = RouterBackendsPushPayload {
-            cluster_epoch: 5,
-            pool_mode: InferencePoolMode::ParallelSlots,
-            rpc_reconfiguring: false,
-            primary: RouterBackendEntry {
-                node_id: "server-1".into(),
-                base_url: "http://127.0.0.1:11436".into(),
-                max_slots: 4,
-                weight: 1.5,
-                auth_token: String::new(),
-                link_class: WireLinkClass::EthernetDirect,
-            },
-            workers: vec![RouterBackendEntry {
-                node_id: "host-1".into(),
-                base_url: "http://192.168.137.2:11442".into(),
-                max_slots: 2,
-                weight: 1.0,
-                auth_token: "tok".into(),
-                link_class: WireLinkClass::EthernetDirect,
-            }],
-        };
-        let rp_json = serde_json::to_string(&router_push).unwrap();
-        assert!(rp_json.contains("\"clusterEpoch\":5"));
-        assert!(rp_json.contains("\"poolMode\":\"parallel_slots\""));
-        assert!(rp_json.contains("\"rpcReconfiguring\":false"));
-        assert!(rp_json.contains("\"linkClass\":\"ethernetDirect\""));
-    }
-
-    #[test]
-    fn capability_rpc_server_ready_and_directive_engine_bundle_version_round_trip() {
-        let default_cap = ClusterNodeCapability::default();
-        assert!(!default_cap.rpc_server_ready);
-        assert!(!default_cap.llama_cpp_ready);
-
-        // Missing rpcServerReady in older JSON defaults to false
-        let minimal_cap: ClusterNodeCapability =
-            serde_json::from_str(r#"{"nodeId":"host-1"}"#).unwrap();
-        assert!(!minimal_cap.rpc_server_ready);
-
-        let ready_cap = ClusterNodeCapability {
-            node_id: "host-1".into(),
-            rpc_server_ready: true,
-            llama_cpp_ready: true,
-            ..ClusterNodeCapability::default()
-        };
-        let cap_json = serde_json::to_string(&ready_cap).unwrap();
-        assert!(cap_json.contains("\"rpcServerReady\":true"));
-        assert!(cap_json.contains("\"llamaCppReady\":true"));
-        assert_eq!(
-            serde_json::from_str::<ClusterNodeCapability>(&cap_json).unwrap(),
-            ready_cap
-        );
-
-        let dir = HeartbeatDirective {
-            ok: true,
-            cluster_epoch: 3,
-            lease_state: LeaseState::Active,
-            lease_ttl_sec: 12,
-            expires_utc: Utc::now(),
-            next_heartbeat_sec: 3,
-            assigned_training_tier: TrainingTier::SoloExcluded,
-            assigned_inference_role: InferenceRole::Offline,
-            work_unit_id: None,
-            work_unit: WorkUnitSpec::Standby,
-            training_bundle_version: Some("train-v1".into()),
-            engine_bundle_version: Some("engine-v1".into()),
-            desired_model_digest: None,
-            desired_model_tag: None,
-            coordinator_base_url: None,
-            coordinator_endpoints: Vec::new(),
-            observed_peer_ip: None,
-            effective_link_class: None,
-            preferred_delta_format: None,
-            message: "ok".into(),
-        };
-        let dir_json = serde_json::to_string(&dir).unwrap();
-        assert!(dir_json.contains("\"engineBundleVersion\":\"engine-v1\""));
-        assert_eq!(
-            serde_json::from_str::<HeartbeatDirective>(&dir_json).unwrap(),
-            dir
-        );
-
-        // Missing engineBundleVersion defaults to None
-        let without_engine = dir_json.replace(",\"engineBundleVersion\":\"engine-v1\"", "");
-        let parsed_without: HeartbeatDirective = serde_json::from_str(&without_engine).unwrap();
-        assert_eq!(parsed_without.engine_bundle_version, None);
-    }
-}
-
 // ============================================================================
 // Unified Control Plane Canonical Wire Contract (v2 Elastic Cluster Compute)
 // ============================================================================
@@ -3218,4 +2825,397 @@ pub struct RouterBackendsPushPayload {
     pub rpc_reconfiguring: bool,
     pub primary: RouterBackendEntry,
     pub workers: Vec<RouterBackendEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_models_serialize_strictly_camel_case_and_round_trip() {
+        let drive = StorageDriveProfile {
+            drive_root: "C:\\".into(),
+            volume_label: "NVME-OS".into(),
+            bus_type: StorageBusType::Nvme,
+            seq_read_mbps: 6800.0,
+            rand4k_iops: 950_000.0,
+            total_bytes: 2_000_000_000_000,
+            free_bytes: 900_000_000_000,
+            is_selected_fastest: true,
+            provenance: "measured".into(),
+        };
+        let d_json = serde_json::to_string(&drive).unwrap();
+        assert!(d_json.contains("\"driveRoot\""));
+        assert!(d_json.contains("\"busType\":\"nvme\""));
+        assert!(d_json.contains("\"seqReadMbps\""));
+        assert!(d_json.contains("\"isSelectedFastest\":true"));
+        assert_eq!(serde_json::from_str::<StorageDriveProfile>(&d_json).unwrap(), drive);
+
+        let role = ClusterNodeRole::Backbone {
+            stage_index: 1,
+            layer_start: 16,
+            layer_end: 40,
+            vram_budget_mb: 22_000,
+            ram_budget_mb: 40_000,
+            rpc_port: 50052,
+            manual_wifi_override: false,
+        };
+        let r_json = serde_json::to_string(&role).unwrap();
+        assert!(r_json.contains("\"role\":\"backbone\""));
+        assert!(r_json.contains("\"stageIndex\":1"));
+        assert!(r_json.contains("\"manualWifiOverride\":false"));
+        assert_eq!(serde_json::from_str::<ClusterNodeRole>(&r_json).unwrap(), role);
+
+        let policy = FastestDrivePolicy::Manual {
+            drive_root: "D:\\".into(),
+        };
+        let p_json = serde_json::to_string(&policy).unwrap();
+        assert!(p_json.contains("\"mode\":\"manual\""));
+        assert!(p_json.contains("\"driveRoot\":\"D:\\\\\""));
+        assert_eq!(serde_json::from_str::<FastestDrivePolicy>(&p_json).unwrap(), policy);
+
+        let cfg = ClusterConfig::default();
+        let c_json = serde_json::to_string(&cfg).unwrap();
+        assert!(c_json.contains("\"nodeMode\":\"server\""));
+        assert!(c_json.contains("\"isCoordinator\":true"));
+        assert!(c_json.contains("\"contributeHostHardware\":true"));
+        assert!(c_json.contains("\"networkLinkMode\":\"lan\""));
+        assert!(c_json.contains("\"transportMode\":\"auto\""));
+        assert!(c_json.contains("\"rpcGuardPort\":50052"));
+        assert!(c_json.contains("\"verifydPort\":11441"));
+        assert!(c_json.contains("\"training\":{"));
+        assert!(c_json.contains("\"syncStrategy\":\"diLoCo\""));
+        assert!(c_json.contains("\"syncEverySteps\":8"));
+        assert!(c_json.contains("\"outerLr\":0.7"));
+        assert!(c_json.contains("\"outerMomentum\":0.9"));
+        assert!(c_json.contains("\"includeContributingHost\":true"));
+        assert_eq!(serde_json::from_str::<ClusterConfig>(&c_json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn lan_vs_ethernet_mapping_and_machine_role_sync_round_trip() {
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetDirect),
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetSwitch),
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::Auto),
+            ClusterNetworkLinkMode::Lan
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::MixedLan),
+            ClusterNetworkLinkMode::Lan
+        );
+
+        let mut cfg = ClusterConfig::default();
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::EthernetDirect);
+
+        // Switching to EthernetSwitch preserves Ethernet link mode
+        cfg.set_transport_mode(ClusterTransportMode::EthernetSwitch);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(
+            ClusterNetworkLinkMode::Ethernet.to_transport_mode(cfg.transport_mode),
+            ClusterTransportMode::EthernetSwitch
+        );
+
+        // Switching back to LAN maps cleanly to Auto
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+
+        // Switching to Wi-Fi maps cleanly to WifiLan (no link-local)
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Wifi);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Wifi);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::WifiLan);
+        assert!(!cfg.transport_mode.allows_wired_link_local());
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::WifiLan),
+            ClusterNetworkLinkMode::Wifi
+        );
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+
+        // Machine role sync & contribute_host_hardware behavior
+        cfg.set_node_mode(ClusterMachineRole::Host);
+        assert!(!cfg.is_coordinator);
+        assert!(cfg.local_contributes_hardware());
+        cfg.contribute_host_hardware = false;
+        assert!(!cfg.local_contributes_hardware());
+
+        cfg.training.enabled = true;
+        cfg.training.sync_strategy = ClusterTrainSyncStrategy::SyncDdpGloo;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"nodeMode\":\"host\""));
+        assert!(json.contains("\"contributeHostHardware\":false"));
+        assert!(json.contains("\"networkLinkMode\":\"lan\""));
+        assert!(json.contains("\"syncStrategy\":\"syncDdpGloo\""));
+        assert_eq!(serde_json::from_str::<ClusterConfig>(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn contributing_gpu_node_and_host_contribution_report_serialize_exact_camel_case() {
+        let node = ContributingGpuNode {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION-PC".into(),
+            role: "host".into(),
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 37.5,
+            online: true,
+            is_local_machine: false,
+            ..ContributingGpuNode::default()
+        };
+        let n_json = serde_json::to_string(&node).unwrap();
+        for key in [
+            "\"nodeId\":\"host-workstation\"",
+            "\"machineName\":\"WORKSTATION-PC\"",
+            "\"role\":\"host\"",
+            "\"gpuName\":\"RTX 5070 Ti\"",
+            "\"vramTotalMb\":16384",
+            "\"vramUsedMb\":2048",
+            "\"ramTotalMb\":65536",
+            "\"utilPct\":37.5",
+            "\"online\":true",
+            "\"isLocalMachine\":false",
+        ] {
+            assert!(n_json.contains(key), "Missing {key} in {n_json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<ContributingGpuNode>(&n_json).unwrap(),
+            node
+        );
+
+        let report = HostContributionReport {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION-PC".into(),
+            lan_ip: "192.168.1.25".into(),
+            contribute_host_hardware: true,
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 25.0,
+        };
+        let r_json = serde_json::to_string(&report).unwrap();
+        for key in [
+            "\"nodeId\":\"host-workstation\"",
+            "\"machineName\":\"WORKSTATION-PC\"",
+            "\"lanIp\":\"192.168.1.25\"",
+            "\"contributeHostHardware\":true",
+            "\"gpuName\":\"RTX 5070 Ti\"",
+            "\"vramTotalMb\":16384",
+            "\"vramUsedMb\":2048",
+            "\"ramTotalMb\":65536",
+            "\"utilPct\":25.0",
+        ] {
+            assert!(r_json.contains(key), "Missing {key} in {r_json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<HostContributionReport>(&r_json).unwrap(),
+            report
+        );
+    }
+
+    #[test]
+    fn canonical_wire_enums_and_work_unit_spec_match_locked_contract() {
+        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetDirect).unwrap(), "\"ethernetDirect\"");
+        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetSwitch).unwrap(), "\"ethernetSwitch\"");
+        assert_eq!(serde_json::to_string(&WireLinkClass::LanWifi).unwrap(), "\"lanWifi\"");
+
+        assert_eq!(serde_json::to_string(&LeaseState::Active).unwrap(), "\"active\"");
+        assert_eq!(serde_json::to_string(&LeaseState::Draining).unwrap(), "\"draining\"");
+        assert_eq!(serde_json::to_string(&LeaseState::Expired).unwrap(), "\"expired\"");
+        assert_eq!(serde_json::to_string(&LeaseState::OptedOut).unwrap(), "\"opted_out\"");
+
+        assert_eq!(serde_json::to_string(&TrainingTier::FullGpu).unwrap(), "\"full_gpu\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::CpuOffload).unwrap(), "\"cpu_offload\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::EvalOffload).unwrap(), "\"eval_offload\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::SoloExcluded).unwrap(), "\"solo_excluded\"");
+
+        assert_eq!(serde_json::to_string(&InferenceRole::Primary).unwrap(), "\"primary\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::RpcBackend).unwrap(), "\"rpc_backend\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::SlotWorker).unwrap(), "\"slot_worker\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::DraftHelper).unwrap(), "\"draft_helper\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::Offline).unwrap(), "\"offline\"");
+
+        assert_eq!(serde_json::to_string(&InferencePoolMode::Solo).unwrap(), "\"solo\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::WiredRpc).unwrap(), "\"wired_rpc\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::ParallelSlots).unwrap(), "\"parallel_slots\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::Hybrid).unwrap(), "\"hybrid\"");
+
+        for (phase, expected) in [
+            (WorkerPhase::Idle, "\"idle\""),
+            (WorkerPhase::Probing, "\"probing\""),
+            (WorkerPhase::SyncingScripts, "\"syncing_scripts\""),
+            (WorkerPhase::ProvisioningVenv, "\"provisioning_venv\""),
+            (WorkerPhase::SyncingModel, "\"syncing_model\""),
+            (WorkerPhase::Ready, "\"ready\""),
+            (WorkerPhase::PullingShard, "\"pulling_shard\""),
+            (WorkerPhase::Training, "\"training\""),
+            (WorkerPhase::UploadingDelta, "\"uploading_delta\""),
+            (WorkerPhase::EvalOffload, "\"eval_offload\""),
+            (WorkerPhase::RpcServing, "\"rpc_serving\""),
+            (WorkerPhase::SlotServing, "\"slot_serving\""),
+            (WorkerPhase::Draining, "\"draining\""),
+            (WorkerPhase::OfflineSolo, "\"offline_solo\""),
+            (WorkerPhase::Error, "\"error\""),
+        ] {
+            assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
+        }
+
+        let slot = WorkUnitSpec::SlotWorker {
+            model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            model_digest: "deadbeef".into(),
+            slot_guard_port: DEFAULT_SLOT_GUARD_PORT,
+            local_llama_port: 11436,
+            parallel_slots: 4,
+            ctx_size: 32768,
+            gpu_layers: 99,
+            coordinator_ip: "192.168.137.1".into(),
+            kv_cache_type: "q8_0".into(),
+        };
+        let slot_json = serde_json::to_string(&slot).unwrap();
+        assert!(slot_json.contains("\"kind\":\"slotWorker\""));
+        assert!(slot_json.contains("\"slotGuardPort\":11442"));
+        assert!(slot_json.contains("\"coordinatorIp\":\"192.168.137.1\""));
+        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&slot_json).unwrap(), slot);
+
+        // Legacy SlotWorker JSON missing kvCacheType deserializes cleanly to "q8_0".
+        let legacy_slot_json = r#"{"kind":"slotWorker","modelTag":"qwen4","modelDigest":"abc","slotGuardPort":11442,"localLlamaPort":11436,"parallelSlots":2,"ctxSize":16384,"gpuLayers":99,"coordinatorIp":"192.168.137.1"}"#;
+        let legacy_parsed: WorkUnitSpec = serde_json::from_str(legacy_slot_json).unwrap();
+        assert!(matches!(legacy_parsed, WorkUnitSpec::SlotWorker { ref kv_cache_type, .. } if kv_cache_type == "q8_0"));
+
+        let shard = WorkUnitSpec::TrainShard {
+            session_id: "sess-1".into(),
+            round: 2,
+            tier: TrainingTier::CpuOffload,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "abc123".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into(), "v_proj".into()],
+            batch_size: 2,
+            grad_accum_steps: 8,
+            max_seq_len: 2048,
+            offload_layers: 12,
+            offload_embedding: true,
+            sync_every_steps: 20,
+            shard_url: "http://192.168.137.1:11438/oflo/cluster/train/rounds/2/shard/host-1".into(),
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            assigned_steps: None,
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: None,
+            sync_coupling: SyncCoupling::SynchronousWired,
+            async_replica: false,
+            max_staleness: None,
+            preferred_delta_format: None,
+            overlap_upload: false,
+            coordinator_base_url: None,
+        };
+        let shard_json = serde_json::to_string(&shard).unwrap();
+        assert!(shard_json.contains("\"kind\":\"trainShard\""));
+        assert!(shard_json.contains("\"tier\":\"cpu_offload\""));
+        assert!(shard_json.contains("\"offloadLayers\":12"));
+        assert!(shard_json.contains("\"offloadEmbedding\":true"));
+        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&shard_json).unwrap(), shard);
+
+        let router_push = RouterBackendsPushPayload {
+            cluster_epoch: 5,
+            pool_mode: InferencePoolMode::ParallelSlots,
+            rpc_reconfiguring: false,
+            primary: RouterBackendEntry {
+                node_id: "server-1".into(),
+                base_url: "http://127.0.0.1:11436".into(),
+                max_slots: 4,
+                weight: 1.5,
+                auth_token: String::new(),
+                link_class: WireLinkClass::EthernetDirect,
+            },
+            workers: vec![RouterBackendEntry {
+                node_id: "host-1".into(),
+                base_url: "http://192.168.137.2:11442".into(),
+                max_slots: 2,
+                weight: 1.0,
+                auth_token: "tok".into(),
+                link_class: WireLinkClass::EthernetDirect,
+            }],
+        };
+        let rp_json = serde_json::to_string(&router_push).unwrap();
+        assert!(rp_json.contains("\"clusterEpoch\":5"));
+        assert!(rp_json.contains("\"poolMode\":\"parallel_slots\""));
+        assert!(rp_json.contains("\"rpcReconfiguring\":false"));
+        assert!(rp_json.contains("\"linkClass\":\"ethernetDirect\""));
+    }
+
+    #[test]
+    fn capability_rpc_server_ready_and_directive_engine_bundle_version_round_trip() {
+        let default_cap = ClusterNodeCapability::default();
+        assert!(!default_cap.rpc_server_ready);
+        assert!(!default_cap.llama_cpp_ready);
+
+        // Missing rpcServerReady in older JSON defaults to false
+        let minimal_cap: ClusterNodeCapability =
+            serde_json::from_str(r#"{"nodeId":"host-1"}"#).unwrap();
+        assert!(!minimal_cap.rpc_server_ready);
+
+        let ready_cap = ClusterNodeCapability {
+            node_id: "host-1".into(),
+            rpc_server_ready: true,
+            llama_cpp_ready: true,
+            ..ClusterNodeCapability::default()
+        };
+        let cap_json = serde_json::to_string(&ready_cap).unwrap();
+        assert!(cap_json.contains("\"rpcServerReady\":true"));
+        assert!(cap_json.contains("\"llamaCppReady\":true"));
+        assert_eq!(
+            serde_json::from_str::<ClusterNodeCapability>(&cap_json).unwrap(),
+            ready_cap
+        );
+
+        let dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 3,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now(),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::SoloExcluded,
+            assigned_inference_role: InferenceRole::Offline,
+            work_unit_id: None,
+            work_unit: WorkUnitSpec::Standby,
+            training_bundle_version: Some("train-v1".into()),
+            engine_bundle_version: Some("engine-v1".into()),
+            desired_model_digest: None,
+            desired_model_tag: None,
+            coordinator_base_url: None,
+            coordinator_endpoints: Vec::new(),
+            observed_peer_ip: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
+            message: "ok".into(),
+        };
+        let dir_json = serde_json::to_string(&dir).unwrap();
+        assert!(dir_json.contains("\"engineBundleVersion\":\"engine-v1\""));
+        assert_eq!(
+            serde_json::from_str::<HeartbeatDirective>(&dir_json).unwrap(),
+            dir
+        );
+
+        // Missing engineBundleVersion defaults to None
+        let without_engine = dir_json.replace(",\"engineBundleVersion\":\"engine-v1\"", "");
+        let parsed_without: HeartbeatDirective = serde_json::from_str(&without_engine).unwrap();
+        assert_eq!(parsed_without.engine_bundle_version, None);
+    }
 }

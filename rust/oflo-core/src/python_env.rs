@@ -19,10 +19,7 @@ use std::path::{Path, PathBuf};
 /// "Python was not found" instead of running a real interpreter.
 pub fn is_windows_store_python_stub(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/") {
-        return true;
-    }
-    false
+    lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/")
 }
 
 /// Pure filesystem check for PyTorch inside a Python interpreter's environment.
@@ -61,16 +58,12 @@ pub fn python_venv_has_torch(python_exe: &Path) -> bool {
         }
     }
     // System Python layouts where python.exe lives directly in the install root (e.g. Python312\python.exe)
-    if scripts_dir
+    scripts_dir
         .join("Lib")
         .join("site-packages")
         .join("torch")
         .join("__init__.py")
         .is_file()
-    {
-        return true;
-    }
-    false
 }
 
 fn rel_venv_python() -> PathBuf {

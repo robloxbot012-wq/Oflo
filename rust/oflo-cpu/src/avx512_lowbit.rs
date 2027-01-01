@@ -592,9 +592,9 @@ unsafe fn pack_x256<const M: usize>(
     use std::arch::x86_64::*;
     for (t, &xp_base) in x_ptrs.iter().enumerate() {
         let xp = xp_base.add(k_off);
-        for k16 in 0..16usize {
+        for (k16, row) in panel.data.iter_mut().enumerate() {
             let v = _mm512_loadu_ps(xp.add(k16 * 16));
-            _mm512_store_ps(panel.data[k16][t].as_mut_ptr(), v);
+            _mm512_store_ps(row[t].as_mut_ptr(), v);
         }
     }
 }

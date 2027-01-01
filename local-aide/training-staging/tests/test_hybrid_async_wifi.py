@@ -40,8 +40,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from unittest import mock
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+    import torch
+    _HAS_TORCH = True
+except ImportError:
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
 TESTS_DIR = Path(__file__).resolve().parent
 STAGING_DIR = TESTS_DIR.parent
@@ -57,6 +63,7 @@ import method_runners as mr  # noqa: E402
 import wire_codec as wc  # noqa: E402
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch/numpy not installed")
 class WireCodecTests(unittest.TestCase):
     def test_zstd_constants_and_bit_exact_bf16_fp16_roundtrip_with_compression(self) -> None:
         self.assertEqual(wc.ZSTD_MAGIC, b"\x28\xb5\x2f\xfd")
@@ -219,6 +226,7 @@ class WireCodecTests(unittest.TestCase):
         self.assertTrue(torch.equal(dec_w["q.lora_A.weight"], w["q.lora_A.weight"]))
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch/numpy not installed")
 class BoundedAsyncDiLoCoMergeTests(unittest.TestCase):
     def test_bit_identical_to_v27_when_tau_bar_is_zero(self) -> None:
         torch.manual_seed(123)
@@ -629,6 +637,7 @@ class BoundedAsyncDiLoCoMergeTests(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch/numpy not installed")
 class OverlappedUploaderTests(unittest.TestCase):
     def test_concurrency_overlap_snapshot_isolation_finite_gate_eviction_retry_and_409_resync(self) -> None:
         # 1. Concurrency overlap + detached CPU snapshot immutability
@@ -735,6 +744,7 @@ class OverlappedUploaderTests(unittest.TestCase):
             self.assertIsNone(up2.consume_resync_request())
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch/numpy not installed")
 class ClusterClientWireContractTests(unittest.TestCase):
     def test_upload_delta_checkpoint_sidecar_download_and_barrier_contract(self) -> None:
         recorded_requests: List[Dict[str, Any]] = []
@@ -933,6 +943,7 @@ class ClusterClientWireContractTests(unittest.TestCase):
         self.assertTrue(solo_info["isSolo"])
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch/numpy not installed")
 class DisjointShardsAndTier3MethodRunnersTests(unittest.TestCase):
     def test_verify_disjoint_round_shards_across_10_mixed_wired_and_wifi_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as td:

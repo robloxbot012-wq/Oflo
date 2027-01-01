@@ -429,9 +429,13 @@ class ContinuousTrainerRedundancyTests(unittest.TestCase):
     def test_safe_cfg_and_missing_status_file_reads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = ct.resolve_run_context(None, training_root=root)  # type: ignore[arg-type]
-            self.assertEqual(ctx["method"], "sft")
-            self.assertTrue(ct.is_continuous_armed(None))  # type: ignore[arg-type]
+            with mock.patch.dict(
+                os.environ,
+                {"OFLO_TRAINING_DIR": str(root), "LOCAL_AIDE_TRAINING_DIR": str(root)},
+            ):
+                ctx = ct.resolve_run_context(None, training_root=root)  # type: ignore[arg-type]
+                self.assertEqual(ctx["method"], "sft")
+                self.assertTrue(ct.is_continuous_armed(None))  # type: ignore[arg-type]
             qtags, digest, freed = ct._get_live_status_extras(
                 {
                     "status_file": str(root / "missing-status.json"),

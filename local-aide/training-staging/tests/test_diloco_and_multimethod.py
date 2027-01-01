@@ -557,7 +557,10 @@ class MultiMethodSchemaAndHelpersTests(unittest.TestCase):
             "droppedNodes": [],
             "deltas": [],
         }
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
 
         base_w = {"base_model.q_proj.lora_A.weight": torch.zeros((2, 2), dtype=torch.float32)}
         local_w = {"base_model.q_proj.lora_A.weight": torch.ones((2, 2), dtype=torch.float32) * 0.1}
@@ -817,7 +820,10 @@ class MultiMethodSchemaAndHelpersTests(unittest.TestCase):
             )
 
         # Pipeline forward-only eval routing via pp_coord.run_eval_batches
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
 
         class _FakePPCoord:
             def __init__(self) -> None:

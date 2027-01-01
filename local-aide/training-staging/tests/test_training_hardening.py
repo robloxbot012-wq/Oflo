@@ -164,6 +164,7 @@ class ExportAdapterHardeningTests(unittest.TestCase):
                 observed["existed_during_create"] = merged_path.is_file()
 
             with (
+                mock.patch.object(export_adapter, "assert_not_llama_router", return_value="0.6.0"),
                 mock.patch.object(export_adapter, "convert_peft_to_gguf", side_effect=fake_convert),
                 mock.patch.object(export_adapter, "merge_lora_into_gguf", side_effect=fake_merge),
                 mock.patch.object(export_adapter, "create_ollama_via_merge", side_effect=fake_create),
@@ -194,6 +195,7 @@ class ExportAdapterHardeningTests(unittest.TestCase):
                 raise RuntimeError("simulated ollama create failure")
 
             with (
+                mock.patch.object(export_adapter, "assert_not_llama_router", return_value="0.6.0"),
                 mock.patch.object(export_adapter, "convert_peft_to_gguf", side_effect=fake_convert),
                 mock.patch.object(export_adapter, "merge_lora_into_gguf", side_effect=fake_merge),
                 mock.patch.object(export_adapter, "create_ollama_via_merge", side_effect=fake_create_fail),
@@ -388,9 +390,12 @@ class BackfillLossHistoryHardeningTests(unittest.TestCase):
 
     def test_fast_parallel_binary_splice_matches_gguf_writer_and_sha256(self) -> None:
         import hashlib
-        import numpy as np
-        from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
-        from gguf.quants import dequantize, quantize
+        try:
+            import numpy as np
+            from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
+            from gguf.quants import dequantize, quantize
+        except ImportError as exc:
+            self.skipTest(f"optional training dependency not installed: {exc}")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
