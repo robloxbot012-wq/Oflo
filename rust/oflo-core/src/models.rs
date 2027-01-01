@@ -1230,6 +1230,14 @@ impl HarnessDescriptor {
             .first()
             .or(self.config_target.as_ref())
     }
+
+    pub fn all_config_targets(&self) -> Vec<&HarnessConfigTarget> {
+        if !self.config_targets.is_empty() {
+            self.config_targets.iter().collect()
+        } else {
+            self.config_target.as_ref().into_iter().collect()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
