@@ -58,61 +58,149 @@ pub enum HookDecision {
     RewriteOutput { output: String, saved_path: Option<PathBuf> },
 }
 
+fn clean_hook_stdin(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}').trim().trim_start_matches('\u{feff}')
+}
+
+fn sniff_hook_host(val: &Value) -> HookHost {
+    if val.get("toolCall").is_some()
+        || val.get("conversationId").is_some()
+        || val.get("lastUserInput").is_some()
+    {
+        return HookHost::Antigravity;
+    }
+    if val.get("cursor_version").is_some()
+        || val.get("conversation_id").is_some()
+        || val.get("workspace_roots").is_some()
+    {
+        return HookHost::Cursor;
+    }
+    if val.get("turn_id").is_some()
+        || val.get("tool_response").map(|v| v.is_string()).unwrap_or(false)
+    {
+        return HookHost::Codex;
+    }
+    HookHost::Claude
+}
+
+fn extract_tool_input(val: &Value) -> Value {
+    let raw = val
+        .get("tool_input")
+        .or_else(|| val.get("toolInput"))
+        .or_else(|| {
+            val.get("toolCall")
+                .and_then(|tc| tc.get("args").or_else(|| tc.get("arguments")))
+        })
+        .or_else(|| val.get("input"))
+        .or_else(|| val.get("args"));
+    match raw {
+        Some(Value::Object(_)) => raw.cloned().unwrap_or_else(|| json!({})),
+        Some(Value::String(s)) => {
+            if let Ok(obj) = serde_json::from_str::<Value>(s) {
+                if obj.is_object() {
+                    return obj;
+                }
+            }
+            json!({ "patch": s })
+        }
+        Some(other) if !other.is_null() => other.clone(),
+        _ => json!({}),
+    }
+}
+
+fn extract_tool_output_text(val: &Value) -> String {
+    let raw = val
+        .get("tool_response")
+        .or_else(|| val.get("toolOutput"))
+        .or_else(|| val.get("tool_output"))
+        .or_else(|| val.get("output"));
+    match raw {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(map)) => {
+            if let Some(s) = map.get("stdout").and_then(Value::as_str) {
+                let err = map.get("stderr").and_then(Value::as_str).unwrap_or("");
+                if err.is_empty() {
+                    return s.to_string();
+                }
+                if s.is_empty() {
+                    return err.to_string();
+                }
+                return format!("{s}\n{err}");
+            }
+            for k in ["content", "output", "result", "text"] {
+                if let Some(s) = map.get(k).and_then(Value::as_str) {
+                    return s.to_string();
+                }
+            }
+            raw.unwrap().to_string()
+        }
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn parse_hook_event(raw_stdin: &str, args: &[String]) -> HookEvent {
-    let val: Value = serde_json::from_str(raw_stdin.trim_start_matches('\u{feff}'))
-        .unwrap_or_else(|_| json!({}));
+    let val: Value = serde_json::from_str(clean_hook_stdin(raw_stdin)).unwrap_or_else(|_| json!({}));
 
-    let host_flag = flag_val(args, "--host")
+    let host = flag_val(args, "--host")
         .or_else(|| val.get("host").and_then(Value::as_str).map(ToOwned::to_owned))
-        .unwrap_or_else(|| "claude".to_string());
+        .map(|s| HookHost::parse(&s))
+        .unwrap_or_else(|| sniff_hook_host(&val));
 
+    let tool_call = val.get("toolCall").and_then(Value::as_object);
     let tool_name = val
         .get("tool_name")
         .or_else(|| val.get("toolName"))
         .or_else(|| val.get("tool"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            tool_call.and_then(|tc| {
+                tc.get("name")
+                    .or_else(|| tc.get("toolName"))
+                    .and_then(Value::as_str)
+            })
+        })
         .unwrap_or("")
         .trim()
         .to_string();
 
-    let tool_input = val
-        .get("tool_input")
-        .or_else(|| val.get("toolInput"))
-        .or_else(|| val.get("input"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let tool_output = match val
-        .get("tool_response")
-        .or_else(|| val.get("toolOutput"))
-        .or_else(|| val.get("output"))
-    {
-        Some(Value::String(s)) => s.clone(),
-        Some(other) if !other.is_null() => other.to_string(),
-        _ => String::new(),
-    };
+    let tool_input = extract_tool_input(&val);
+    let tool_output = extract_tool_output_text(&val);
 
     let cwd = val
         .get("cwd")
         .or_else(|| val.get("workspace"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            val.get("workspacePaths")
+                .or_else(|| val.get("workspace_roots"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| {
             env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
 
-    let session_id = val
-        .get("session_id")
-        .or_else(|| val.get("sessionId"))
-        .and_then(Value::as_str)
-        .unwrap_or("global")
-        .trim()
-        .to_string();
+    let session_id = [
+        "conversationId",
+        "conversation_id",
+        "session_id",
+        "sessionId",
+        "generation_id",
+    ]
+    .into_iter()
+    .find_map(|k| val.get(k).and_then(Value::as_str))
+    .unwrap_or("global")
+    .trim()
+    .to_string();
 
     HookEvent {
-        host: HookHost::parse(&host_flag),
+        host,
         tool_name,
         tool_input,
         tool_output,
@@ -187,6 +275,7 @@ fn extract_file_path(input: &Value) -> String {
     for key in [
         "AbsolutePath",
         "TargetFile",
+        "Path",
         "file_path",
         "filePath",
         "path",
@@ -219,8 +308,15 @@ pub fn evaluate_command_guard(
     // Workspace-wide grep -> redirect to 0-LLM local_analyze(mode="search")
     if lower_tool == "grep_search" || lower_tool == "grep" {
         let sp = extract_file_path(&ev.tool_input);
-        if !sp.is_empty() && Path::new(&sp).is_file() {
-            return HookDecision::Allow;
+        if !sp.is_empty() {
+            let resolved = if Path::new(&sp).is_absolute() {
+                PathBuf::from(&sp)
+            } else {
+                Path::new(&ev.cwd).join(&sp)
+            };
+            if resolved.is_file() {
+                return HookDecision::Allow;
+            }
         }
         if cfg.routing.mode == RoutingMode::Low {
             return HookDecision::AllowWithHint(
@@ -308,15 +404,19 @@ pub fn evaluate_read_guard(
         .tool_input
         .get("StartLine")
         .or_else(|| ev.tool_input.get("offset"))
+        .or_else(|| ev.tool_input.get("start_line_one_indexed"))
         .and_then(Value::as_u64);
     let end_line = ev
         .tool_input
         .get("EndLine")
-        .or_else(|| ev.tool_input.get("limit"))
+        .or_else(|| ev.tool_input.get("end_line_one_indexed"))
         .and_then(Value::as_u64);
-    let explicit_span = match (start_line, end_line) {
-        (Some(s), Some(e)) if e >= s => Some((e - s + 1) as usize),
-        (None, Some(limit)) => Some(limit as usize),
+    let limit = ev.tool_input.get("limit").and_then(Value::as_u64);
+    // `limit` is a line count (Claude/Cursor Read). `EndLine` is an inclusive end line.
+    let explicit_span = match (start_line, end_line, limit) {
+        (_, _, Some(lim)) if lim > 0 => Some(lim as usize),
+        (Some(s), Some(e), _) if e >= s => Some((e - s + 1) as usize),
+        (None, Some(e), _) => Some(e as usize),
         _ => None,
     };
 
@@ -362,7 +462,20 @@ pub fn evaluate_write_guard(
     if is_guard_bypassed() {
         return HookDecision::Allow;
     }
-    let fp = extract_file_path(&ev.tool_input);
+    let mut fp = extract_file_path(&ev.tool_input);
+    if fp.is_empty() {
+        if let Some(patch) = ev.tool_input.get("patch").and_then(Value::as_str) {
+            fp = patch
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("*** Update File:")
+                        .or_else(|| line.strip_prefix("*** Add File:"))
+                        .or_else(|| line.strip_prefix("*** Delete File:"))
+                        .map(|rest| rest.trim().to_string())
+                })
+                .unwrap_or_default();
+        }
+    }
     if fp.is_empty() {
         return HookDecision::Allow;
     }
@@ -384,6 +497,8 @@ pub fn evaluate_write_guard(
         .or_else(|| ev.tool_input.get("Content"))
         .or_else(|| ev.tool_input.get("content"))
         .or_else(|| ev.tool_input.get("Replacement"))
+        .or_else(|| ev.tool_input.get("new_string"))
+        .or_else(|| ev.tool_input.get("patch"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let line_count = content.lines().count();
@@ -576,39 +691,89 @@ pub fn record_hook_track(ev: &HookEvent, store: &OfloConfigStore) {
     }
 }
 
-fn format_hook_stdout(host: HookHost, decision: &HookDecision) -> Value {
+fn format_hook_stdout(ev: &HookEvent, decision: &HookDecision) -> Value {
+    let host = ev.host;
     match decision {
-        HookDecision::Allow => json!({ "decision": "allow" }),
+        HookDecision::Allow => match host {
+            HookHost::Antigravity => json!({ "decision": "allow" }),
+            HookHost::Cursor => json!({ "permission": "allow" }),
+            HookHost::Claude | HookHost::Codex => json!({}),
+        },
         HookDecision::AllowWithHint(hint) => match host {
-            HookHost::Claude => json!({
+            HookHost::Antigravity => json!({
+                "decision": "allow",
+                "injectSteps": [{ "systemMessage": { "systemMessage": hint } }]
+            }),
+            HookHost::Cursor => json!({
+                "permission": "allow",
+                "additional_context": hint
+            }),
+            HookHost::Claude | HookHost::Codex => json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow",
                     "additionalContext": hint
                 }
             }),
-            _ => json!({ "decision": "allow", "hint": hint }),
         },
         HookDecision::Deny(reason) => match host {
-            HookHost::Claude => json!({
+            HookHost::Antigravity => json!({ "decision": "deny", "reason": reason }),
+            HookHost::Cursor => json!({
+                "permission": "deny",
+                "agent_message": reason,
+                "user_message": reason
+            }),
+            HookHost::Claude | HookHost::Codex => json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
                     "permissionDecisionReason": reason
                 }
             }),
-            _ => json!({ "decision": "deny", "reason": reason }),
         },
-        HookDecision::RewriteCommand { command, reason } => json!({
-            "decision": "allow",
-            "updatedInput": { "command": command },
-            "reason": reason
-        }),
-        HookDecision::RewriteOutput { output, saved_path } => json!({
-            "decision": "allow",
-            "updatedOutput": output,
-            "archivedPath": saved_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        }),
+        HookDecision::RewriteCommand { command, reason } => match host {
+            HookHost::Codex => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason
+                }
+            }),
+            HookHost::Antigravity => json!({
+                "decision": "allow",
+                "overwrite": { "CommandLine": command },
+                "reason": reason
+            }),
+            HookHost::Cursor => json!({
+                "permission": "allow",
+                "updated_input": { "command": command }
+            }),
+            HookHost::Claude => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": { "command": command }
+                }
+            }),
+        },
+        HookDecision::RewriteOutput { output, saved_path: _ } => match host {
+            HookHost::Antigravity => json!({ "overwriteResult": output }),
+            HookHost::Cursor => {
+                let tool = ev.tool_name.to_ascii_lowercase();
+                if tool.starts_with("mcp") || tool.contains("local_") {
+                    json!({ "updated_mcp_tool_output": output })
+                } else {
+                    json!({})
+                }
+            }
+            HookHost::Claude => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": output
+                }
+            }),
+            HookHost::Codex => json!({}),
+        },
     }
 }
 
@@ -667,7 +832,7 @@ pub fn run_hook_cli(args: &[String]) -> i32 {
         }
     };
 
-    let out = format_hook_stdout(ev.host, &decision);
+    let out = format_hook_stdout(&ev, &decision);
     println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "{}".into()));
     0
 }
@@ -891,5 +1056,89 @@ mod tests {
         // Track records last-local-call.json
         record_hook_track(&ev, &store);
         assert!(store.state_dir().join("last-local-call.json").is_file());
+    }
+
+    #[test]
+    fn parse_reads_antigravity_toolcall_and_utf8_bom() {
+        let ev = parse_hook_event(
+            "\u{feff}{\"conversationId\":\"ag-1\",\"toolCall\":{\"name\":\"view_file\",\"args\":{\"AbsolutePath\":\"src/lib.rs\"}}}",
+            &[],
+        );
+        assert_eq!(ev.host, HookHost::Antigravity);
+        assert_eq!(ev.tool_name, "view_file");
+        assert_eq!(
+            ev.tool_input.get("AbsolutePath").and_then(Value::as_str),
+            Some("src/lib.rs")
+        );
+        assert_eq!(ev.session_id, "ag-1");
+    }
+
+    #[test]
+    fn read_guard_treats_limit_as_line_count_not_end_line() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp, RoutingMode::Medium);
+        let health = online_health();
+        let big_file = tmp.path().join("big.rs");
+        fs::write(&big_file, "pub fn f() {}\n".repeat(300)).unwrap();
+
+        let ev = parse_hook_event(
+            &json!({
+                "tool_name": "Read",
+                "cwd": tmp.path().to_string_lossy(),
+                "tool_input": {
+                    "file_path": big_file.to_string_lossy(),
+                    "offset": 200,
+                    "limit": 40
+                }
+            })
+            .to_string(),
+            &["--host".into(), "claude".into()],
+        );
+        assert_eq!(
+            evaluate_read_guard(&ev, &store, &health),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn grep_guard_allows_relative_single_file_against_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp, RoutingMode::Medium);
+        let health = online_health();
+        let src = tmp.path().join("lib.rs");
+        fs::write(&src, "fn main() {}\n").unwrap();
+
+        let ev = parse_hook_event(
+            &json!({
+                "tool_name": "Grep",
+                "cwd": tmp.path().to_string_lossy(),
+                "tool_input": { "pattern": "main", "path": "lib.rs" }
+            })
+            .to_string(),
+            &["--host".into(), "cursor".into()],
+        );
+        assert_eq!(
+            evaluate_command_guard(&ev, &store, &health),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn cursor_deny_and_rewrite_use_cursor_hook_fields() {
+        let ev = parse_hook_event(
+            r#"{"tool_name":"Shell","tool_input":{"command":"docker logs app"},"conversation_id":"c1"}"#,
+            &["--host".into(), "cursor".into()],
+        );
+        let deny = format_hook_stdout(&ev, &HookDecision::Deny("nope".into()));
+        assert_eq!(deny["permission"], "deny");
+        let rewrite = format_hook_stdout(
+            &ev,
+            &HookDecision::RewriteCommand {
+                command: "docker logs app --tail 60".into(),
+                reason: "cap".into(),
+            },
+        );
+        assert_eq!(rewrite["permission"], "allow");
+        assert_eq!(rewrite["updated_input"]["command"], "docker logs app --tail 60");
     }
 }

@@ -1087,7 +1087,15 @@ fn run_read_guard(ev: &NormalizedEvent, mode: &str) {
 }
 
 fn extract_read_path(input: &serde_json::Map<String, Value>) -> &str {
-    for k in ["Path", "AbsolutePath", "path", "file_path", "target_file"] {
+    for k in [
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "path",
+        "file_path",
+        "filePath",
+        "target_file",
+    ] {
         if let Some(s) = input.get(k).and_then(Value::as_str) {
             if !s.is_empty() {
                 return s;
@@ -3396,5 +3404,19 @@ mod tests {
             "post_tool",
         );
         assert!(!is_post_compress_exempt_read(&ev_code));
+    }
+
+    #[test]
+    fn extract_read_path_accepts_target_file_and_file_path_aliases() {
+        let mut input = serde_json::Map::new();
+        input.insert(
+            "TargetFile".into(),
+            Value::String(r"C:\repo\src\lib.rs".into()),
+        );
+        assert_eq!(extract_read_path(&input), r"C:\repo\src\lib.rs");
+
+        let mut camel = serde_json::Map::new();
+        camel.insert("filePath".into(), Value::String("src/main.rs".into()));
+        assert_eq!(extract_read_path(&camel), "src/main.rs");
     }
 }
