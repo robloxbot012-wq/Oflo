@@ -61,7 +61,9 @@ public sealed class OfloV21CoreTests : IDisposable
         Assert.False(state.IsComplete);
         Assert.Equal(1, state.Have);
         Assert.Equal(5, state.Expected);
-        Assert.Equal(new[] { 1, 2, 3, 4 }, state.MissingIndices);
+        Assert.Equal(new[] { 2, 3, 4, 5 }, state.MissingIndices);
+        Assert.Contains("2, 3, 4, 5", state.FormatTooltip());
+        Assert.DoesNotContain("missing shards: 1, 2, 3, 4", state.FormatTooltip());
         Assert.NotNull(meta);
         Assert.True(totalBytes > 0);
     }

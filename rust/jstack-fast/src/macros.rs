@@ -106,11 +106,10 @@ pub fn extract_skeleton(path: &Path, max_lines: usize, max_bytes: usize) -> Stri
         Ok(t) => t,
         Err(e) => return format!("=== {} (read error: {e}) ===", path.display()),
     };
-    let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_count = text.lines().count();
     let mut out = vec![format!("=== SKELETON: {} ({} lines) ===", path.display(), line_count)];
     let mut count = 0usize;
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim_end_matches('\r');
+    for (idx, line) in text.lines().enumerate() {
         if matches_symbol(line) {
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
             count += 1;
@@ -122,8 +121,7 @@ pub fn extract_skeleton(path: &Path, max_lines: usize, max_bytes: usize) -> Stri
     }
     if count == 0 {
         out.push("(no top-level symbols matched; preview first 15 lines)".into());
-        for (idx, raw_line) in text.split('\n').take(15).enumerate() {
-            let line = raw_line.trim_end_matches('\r');
+        for (idx, line) in text.lines().take(15).enumerate() {
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
         }
     }
@@ -159,13 +157,12 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, max_bytes: usize) -> St
                 return None;
             }
             let text = fs::read_to_string(f).ok()?;
-            let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+            let line_count = text.lines().count();
             let mut syms = Vec::with_capacity(6);
-            for (idx, raw_l) in text.split('\n').enumerate() {
+            for (idx, l) in text.lines().enumerate() {
                 if syms.len() >= 6 {
                     break;
                 }
-                let l = raw_l.trim_end_matches('\r');
                 if matches_symbol(l) {
                     syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
                 }
@@ -248,8 +245,7 @@ pub fn parallel_search(root_dir: &Path, pattern: &str, max_matches: usize, max_b
                 .strip_prefix(root_dir)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| f.to_string_lossy().replace('\\', "/"));
-            for (idx, line) in text.split('\n').enumerate() {
-                let clean = line.trim_end_matches('\r');
+            for (idx, clean) in text.lines().enumerate() {
                 if rx.is_match(clean) {
                     local.push(format!("{rel}:{}: {}", idx + 1, slice_chars(clean.trim(), 140)));
                     if local.len() >= 15 {
@@ -340,5 +336,36 @@ pub fn dispatch_macro(sub: &str, args: &[String]) {
             eprintln!("Usage: jstack-fast macro <skeleton|repomap|search> [options]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn skeleton_line_count_ignores_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!(
+            "jstack-fast-skel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        {
+            let mut f = fs::File::create(&path).unwrap();
+            writeln!(f, "fn alpha() {{}}").unwrap();
+            writeln!(f, "fn beta() {{}}").unwrap();
+        }
+        let skel = extract_skeleton(&path, 40, 4096);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            skel.contains("(2 lines)"),
+            "trailing newline must not inflate line count: {skel}"
+        );
     }
 }

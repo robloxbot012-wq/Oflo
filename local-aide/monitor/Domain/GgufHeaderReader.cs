@@ -362,7 +362,8 @@ public static class GgufHeaderReader
 
     /// <summary>
     /// Inspects a set of shard paths (1 or more GGUF files belonging to the same model) and validates
-    /// split completeness (<c>split.count</c>, contiguous 0..N-1 indices, non-zero tensor coverage).
+    /// split completeness (<c>split.count</c>, contiguous 0..N-1 GGUF <c>split.no</c> values, non-zero tensor coverage).
+    /// Missing indices are reported as 1-based human shard numbers (<c>1..=N</c>), matching oflo-core catalog JSON.
     /// </summary>
     public static (GgufShardState State, RawGgufMetadata? PrimaryMeta, long TotalBytes, double TotalParamBillions) InspectShardSet(
         IReadOnlyList<string> shardPaths,
@@ -370,7 +371,7 @@ public static class GgufHeaderReader
     {
         if (shardPaths == null || shardPaths.Count == 0)
         {
-            return (new GgufShardState(GgufShardStateKind.CorruptHeader, 0, 1, new[] { 0 }, 0, rootDir, "No GGUF files found."), null, 0, 0);
+            return (new GgufShardState(GgufShardStateKind.CorruptHeader, 0, 1, new[] { 1 }, 0, rootDir, "No GGUF files found."), null, 0, 0);
         }
 
         var existing = shardPaths
@@ -380,7 +381,7 @@ public static class GgufHeaderReader
 
         if (existing.Count == 0)
         {
-            return (new GgufShardState(GgufShardStateKind.IncompleteShards, 0, shardPaths.Count, Enumerable.Range(0, shardPaths.Count).ToArray(), 0, rootDir, "Shard files missing on disk."), null, 0, 0);
+            return (new GgufShardState(GgufShardStateKind.IncompleteShards, 0, shardPaths.Count, Enumerable.Range(1, shardPaths.Count).ToArray(), 0, rootDir, "Shard files missing on disk."), null, 0, 0);
         }
 
         long totalBytes = 0;
@@ -435,7 +436,7 @@ public static class GgufHeaderReader
             for (int i = 0; i < expectedCount; i++)
             {
                 if (!presentIndices.Contains(i))
-                    missing.Add(i);
+                    missing.Add(i + 1); // 1-based human shard index, matching oflo-core catalog
             }
             if (missing.Count > 0 || (primary != null && primary.SplitTensorsCount > 0 && summedTensors < primary.SplitTensorsCount))
             {

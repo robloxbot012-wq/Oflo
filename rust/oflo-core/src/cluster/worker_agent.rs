@@ -1477,7 +1477,7 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
 
     // Separate true split-GGUF shards (split.count > 1) from standalone files (single-file models
     // or auxiliary multimodal mmproj blobs) so multimodal MoE models NEVER link mmproj as a shard!
-    let mut split_shards: Vec<RawShard> = raw_shards
+    let split_shards: Vec<RawShard> = raw_shards
         .iter()
         .filter(|(_, _, sp)| sp.is_some_and(|(_, cnt)| cnt > 1))
         .cloned()
@@ -1504,17 +1504,40 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
     }
 
     // Multi-shard GGUF blobs without -00001-of-NNNNN.gguf names: stage zero-copy hardlinks
-    // ordered strictly by GGUF `split.no`.
-    split_shards.sort_by(|a, b| match (a.2, b.2) {
-        (Some((no_a, _)), Some((no_b, _))) => no_a.cmp(&no_b),
-        _ => b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
-    });
+    // ordered strictly by GGUF `split.no`. `split.no` is 0-based; staged names are 1-based.
+    // Use header `split.count` as the total — never the number of files currently on disk.
+    let expected_total = split_shards
+        .iter()
+        .filter_map(|(_, _, sp)| sp.map(|(_, cnt)| cnt))
+        .max()
+        .unwrap_or(0);
+    if expected_total <= 1 {
+        return None;
+    }
+    let mut by_no: Vec<Option<PathBuf>> = vec![None; expected_total as usize];
+    for (src, _, split) in &split_shards {
+        let Some((no, cnt)) = *split else {
+            return None;
+        };
+        if cnt != expected_total || no >= expected_total {
+            return None;
+        }
+        let slot = &mut by_no[no as usize];
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(src.clone());
+    }
+    if by_no.iter().any(Option::is_none) {
+        // Incomplete shard set: refuse to relabel a partial download as a shorter complete set.
+        return None;
+    }
 
     let staged_dir = dir.join("staged-shards");
     if fs::create_dir_all(&staged_dir).is_err() {
-        return Some(split_shards[0].0.clone());
+        return by_no[0].clone();
     }
-    let total = split_shards.len();
+    let total = expected_total as usize;
     let expected_names: HashSet<String> = (1..=total)
         .map(|i| format!("model-{i:05}-of-{total:05}.gguf"))
         .collect();
@@ -1528,7 +1551,10 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         }
     }
     let mut first_path: Option<PathBuf> = None;
-    for (idx, (src, _, _)) in split_shards.iter().enumerate() {
+    for (idx, src) in by_no.iter().enumerate() {
+        let Some(src) = src.as_ref() else {
+            return None;
+        };
         let dst = staged_dir.join(format!("model-{:05}-of-{:05}.gguf", idx + 1, total));
         let needs_link = fs::metadata(&dst)
             .ok()
@@ -1537,7 +1563,7 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         if needs_link {
             let _ = fs::remove_file(&dst);
             if fs::hard_link(src, &dst).is_err() && fs::copy(src, &dst).is_err() {
-                return Some(split_shards[0].0.clone());
+                return by_no[0].clone();
             }
         }
         if idx == 0 {

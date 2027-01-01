@@ -184,9 +184,8 @@ fn extract_skeleton_with_stats(
     let mut total_lines = 0usize;
     let mut count = 0usize;
     let mut truncated = false;
-    for (idx, raw_line) in text.split('\n').enumerate() {
+    for (idx, line) in text.lines().enumerate() {
         total_lines = idx + 1;
-        let line = raw_line.trim_end_matches('\r');
         if idx < 15 {
             preview.push(line);
         }
@@ -277,13 +276,10 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> St
         };
         let mut syms = Vec::with_capacity(6);
         let mut line_count = 0usize;
-        for (idx, raw_line) in text.split('\n').enumerate() {
+        for (idx, l) in text.lines().enumerate() {
             line_count = idx + 1;
-            if syms.len() < 6 {
-                let l = raw_line.trim_end_matches('\r');
-                if matches_symbol(l) {
-                    syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
-                }
+            if syms.len() < 6 && matches_symbol(l) {
+                syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
             }
         }
         let rel = f
@@ -358,11 +354,10 @@ pub fn search_directory(root_dir: &Path, pattern: &str, max_matches: usize) -> R
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
         let mut per_file = 0usize;
-        for (idx, line) in text.split('\n').enumerate() {
+        for (idx, clean) in text.lines().enumerate() {
             if matches.len() >= max_matches || per_file >= 20 {
                 break;
             }
-            let clean = line.trim_end_matches('\r');
             let hit = match &rx {
                 Some(r) => r.is_match(clean),
                 None => clean.to_ascii_lowercase().contains(&needle_lower),
@@ -729,8 +724,8 @@ pub struct CompactDiffSummary {
 }
 
 pub fn build_compact_diff_summary(before: &str, after: &str, max_lines: usize) -> CompactDiffSummary {
-    let old_lines: Vec<&str> = before.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let new_lines: Vec<&str> = after.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
     let mut prefix = 0usize;
     while prefix < old_lines.len()
         && prefix < new_lines.len()
@@ -830,7 +825,7 @@ pub fn deterministic_distill(raw: &str, tool_name: &str, max_chars: usize) -> St
     let rx = ERR_RX.get_or_init(|| {
         Regex::new(r"(?i)(?:Traceback \(most recent call last\):|panicked at|error\[E\d+\]:|^FAILED\s+|error\s+TS\d+:|error\s+CS\d+:|Build FAILED|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|^\s*not ok\s+\d+|\b(?:error|fail(?:ed|ure)?|fatal|panic|assert(?:ion)?|denied|refused|timeout|exit code)\b)").unwrap()
     });
-    let lines: Vec<&str> = raw.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = raw.lines().collect();
     let total = lines.len();
     let limit = max_chars.max(256);
 
@@ -1414,4 +1409,56 @@ pub fn extract_str_arg(args: &Map<String, Value>, keys: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn skeleton_and_repomap_line_counts_ignore_trailing_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.rs");
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "fn alpha() {{}}").unwrap();
+        writeln!(f, "fn beta() {{}}").unwrap();
+        drop(f);
+
+        let skel = extract_skeleton(&path, 40, 4096);
+        assert!(
+            skel.contains("(2 lines)"),
+            "trailing newline must not inflate line count: {skel}"
+        );
+
+        let map = build_repo_map(tmp.path(), 10, 4096);
+        assert!(
+            map.contains("(2L)"),
+            "repo map must report POSIX line count: {map}"
+        );
+    }
+
+    #[test]
+    fn compact_diff_treats_trailing_newline_as_line_terminator() {
+        let diff = build_compact_diff_summary("alpha\n", "alpha", 24);
+        assert_eq!(
+            diff.removed_count, 0,
+            "removed={} added={} preview={}",
+            diff.removed_count, diff.added_count, diff.preview
+        );
+        assert_eq!(
+            diff.added_count, 0,
+            "removed={} added={} preview={}",
+            diff.removed_count, diff.added_count, diff.preview
+        );
+    }
+
+    #[test]
+    fn distill_line_count_ignores_trailing_newline() {
+        let out = deterministic_distill("error: boom\n", "test", 400);
+        assert!(
+            out.contains("(1 lines)"),
+            "distill must not count a phantom trailing line: {out}"
+        );
+    }
 }
