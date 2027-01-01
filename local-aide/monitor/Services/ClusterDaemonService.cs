@@ -330,7 +330,7 @@ public sealed class ClusterDaemonService : IDisposable
                 string? mcpExe = ResolveRustMcpExe();
                 if (string.IsNullOrWhiteSpace(mcpExe) || !File.Exists(mcpExe))
                 {
-                    LastError = "oflo-mcp.exe not found; build or stage Rust binaries first.";
+                    LastError = "oflo-mcp not found; build or stage Rust binaries first.";
                     return (false, LastError);
                 }
 
@@ -379,7 +379,7 @@ public sealed class ClusterDaemonService : IDisposable
                         _daemonProcess = Process.Start(psi);
                         if (_daemonProcess == null)
                         {
-                            LastError = "Failed to spawn oflo-mcp.exe daemon.";
+                            LastError = "Failed to spawn oflo-mcp daemon.";
                             return (false, LastError);
                         }
                         var watchedProc = _daemonProcess;
@@ -879,12 +879,19 @@ public sealed class ClusterDaemonService : IDisposable
     {
         try
         {
-            // In-process iphlpapi.dll lookup (<1 ms, zero child processes): resolve the exact PID listening on `port`.
             var listenerPids = new HashSet<int>();
-            // MIB_TCPROW_OWNER_PID: 24 bytes (dwLocalPort @ +8, dwOwningPid @ +20)
-            CollectTcpListenerPids(AF_INET, rowSize: 24, localPortOffset: 8, owningPidOffset: 20, targetPort: port, listenerPids);
-            // MIB_TCP6ROW_OWNER_PID: 56 bytes (dwLocalPort @ +20, dwOwningPid @ +52)
-            CollectTcpListenerPids(AF_INET6, rowSize: 56, localPortOffset: 20, owningPidOffset: 52, targetPort: port, listenerPids);
+            if (OfloNativeBinaries.IsWindowsPlatform)
+            {
+                // In-process iphlpapi.dll lookup (<1 ms, zero child processes): resolve the exact PID listening on `port`.
+                // MIB_TCPROW_OWNER_PID: 24 bytes (dwLocalPort @ +8, dwOwningPid @ +20)
+                CollectTcpListenerPids(AF_INET, rowSize: 24, localPortOffset: 8, owningPidOffset: 20, targetPort: port, listenerPids);
+                // MIB_TCP6ROW_OWNER_PID: 56 bytes (dwLocalPort @ +20, dwOwningPid @ +52)
+                CollectTcpListenerPids(AF_INET6, rowSize: 56, localPortOffset: 20, owningPidOffset: 52, targetPort: port, listenerPids);
+            }
+            else
+            {
+                CollectUnixListenerPids(port, listenerPids);
+            }
 
             foreach (int pid in listenerPids)
             {
@@ -904,6 +911,47 @@ public sealed class ClusterDaemonService : IDisposable
                     }
                 }
                 catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static void CollectUnixListenerPids(int port, HashSet<int> pids)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "lsof",
+                Arguments = $"-nP -iTCP:{port} -sTCP:LISTEN",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) return;
+            string output = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(1500))
+            {
+                try { proc.Kill(); } catch { }
+                return;
+            }
+            using var reader = new StringReader(output);
+            string? line;
+            bool header = true;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (header)
+                {
+                    header = false;
+                    continue;
+                }
+                string[] parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) continue;
+                if (!int.TryParse(parts[1], out int pid) || pid <= 0 || pid == Environment.ProcessId)
+                    continue;
+                pids.Add(pid);
             }
         }
         catch { }

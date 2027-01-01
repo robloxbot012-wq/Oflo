@@ -210,7 +210,11 @@ public static class LanAddressPolicy
             || combined.Contains("anyconnect")
             || combined.Contains("vpn")
             || combined.Contains("hamachi")
-            || combined.Contains("radmin");
+            || combined.Contains("radmin")
+            || combined.Contains("utun")
+            || combined.Contains("ipsec")
+            || combined.Contains("awdl")
+            || combined.Contains("llw");
         if (isVpn)
             return (ClusterLinkClass.Unknown, true);
 
@@ -228,7 +232,10 @@ public static class LanAddressPolicy
             || combined.Contains("vethernet")
             || combined.Contains("wsl")
             || combined.Contains("virtualbox")
-            || combined.Contains("vmware");
+            || combined.Contains("vmware")
+            || combined.Contains("vmnet")
+            || combined.Contains("bridge0")
+            || combined.Contains("apple thunderbolt") && combined.Contains("bridge");
         if (isVirtualNonPhysical)
             return (ClusterLinkClass.Unknown, true);
 
@@ -240,7 +247,11 @@ public static class LanAddressPolicy
             || combined.Contains("ethernet")
             || combined.Contains("gbe")
             || combined.Contains("lan controller")
-            || combined.Contains("thunderbolt networking"))
+            || combined.Contains("thunderbolt networking")
+            || combined.Contains("thunderbolt ethernet")
+            || combined.Contains("usb 10/100/1000 lan")
+            || combined.Contains("usb gigabit")
+            || combined.Contains("apple usb ethernet"))
         {
             return (ClusterLinkClass.WiredEthernet, false);
         }

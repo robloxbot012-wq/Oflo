@@ -547,9 +547,12 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
         Assert.True(DependencySetupService.AreCoreRuntimesPresent(fakeHome, fakeApp, fakeSys));
         Assert.False(DependencySetupService.IsTrainingRuntimePresent(fakeHome, fakeApp));
 
-        // Removing vcruntime140.dll fails core check
+        // Removing vcruntime140.dll fails the core check on Windows only.
         File.Delete(Path.Combine(fakeSys, "vcruntime140.dll"));
-        Assert.False(DependencySetupService.AreCoreRuntimesPresent(fakeHome, fakeApp, fakeSys));
+        if (OfloNativeBinaries.RequiresVcRedist)
+            Assert.False(DependencySetupService.AreCoreRuntimesPresent(fakeHome, fakeApp, fakeSys));
+        else
+            Assert.True(DependencySetupService.AreCoreRuntimesPresent(fakeHome, fakeApp, fakeSys));
     }
 
     // ── 10. Rust :11438 Wire Contract Parity (Snapshot, Variants, Downloads, Delta SSE) ─

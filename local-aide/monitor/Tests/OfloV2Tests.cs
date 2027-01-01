@@ -1313,9 +1313,11 @@ public sealed class OfloV2Tests : IDisposable
     public void ResolveRustMcpExe_ResolvesRepoAndUserLocalAideBinAndBuildsSwitchEngineArgs()
     {
         string prevEnv = Environment.GetEnvironmentVariable("OFLO_MCP_EXE") ?? "";
+        string prevBin = Environment.GetEnvironmentVariable("OFLO_MCP_BIN") ?? "";
         try
         {
             Environment.SetEnvironmentVariable("OFLO_MCP_EXE", null);
+            Environment.SetEnvironmentVariable("OFLO_MCP_BIN", null);
 
             // 1. Resolves <repoRoot>/rust/bin/oflo-mcp.exe cleanly
             string repoCase = MakeSubdir("rust-mcp-repo");
@@ -1368,6 +1370,7 @@ public sealed class OfloV2Tests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("OFLO_MCP_EXE", string.IsNullOrEmpty(prevEnv) ? null : prevEnv);
+            Environment.SetEnvironmentVariable("OFLO_MCP_BIN", string.IsNullOrEmpty(prevBin) ? null : prevBin);
         }
     }
 

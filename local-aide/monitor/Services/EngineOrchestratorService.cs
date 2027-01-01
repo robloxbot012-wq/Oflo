@@ -173,70 +173,20 @@ public sealed class EngineOrchestratorService : IDisposable
         string? repoRootOverride = null,
         string? userProfileOverride = null)
     {
-        string? envExe = Environment.GetEnvironmentVariable("OFLO_MCP_EXE");
-        if (!string.IsNullOrWhiteSpace(envExe) && File.Exists(envExe.Trim()))
-            return envExe.Trim();
+        string? envExe = OfloNativeBinaries.ResolveEnvMcpOverride();
+        if (!string.IsNullOrWhiteSpace(envExe))
+            return envExe;
 
         string userProfile = !string.IsNullOrWhiteSpace(userProfileOverride)
             ? userProfileOverride
             : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
-        var candidates = new List<string>();
-
         string? repoRoot = !string.IsNullOrWhiteSpace(repoRootOverride)
             ? repoRootOverride
             : configStore?.ResolveRepoRoot();
-        if (!string.IsNullOrWhiteSpace(repoRoot))
-        {
-            candidates.Add(Path.Combine(repoRoot, "rust", "bin", "oflo-mcp.exe"));
-        }
 
-        if (!string.IsNullOrWhiteSpace(userProfile))
-        {
-            candidates.Add(Path.Combine(userProfile, "local-aide", "bin", "oflo-mcp.exe"));
-        }
-
-        // Side-by-side with Oflo.exe (packaged release installs) & upward repo discovery
-        if (!string.IsNullOrWhiteSpace(AppContext.BaseDirectory))
-        {
-            candidates.Add(Path.Combine(AppContext.BaseDirectory, "oflo-mcp.exe"));
-            try
-            {
-                var dir = new DirectoryInfo(AppContext.BaseDirectory);
-                for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
-                {
-                    candidates.Add(Path.Combine(dir.FullName, "rust", "bin", "oflo-mcp.exe"));
-                }
-            }
-            catch { }
-        }
-
-        if (!string.IsNullOrWhiteSpace(repoRoot))
-        {
-            candidates.Add(Path.Combine(repoRoot, "rust", "target", "release", "oflo-mcp.exe"));
-        }
-
-        string? bestPath = null;
-        DateTime bestMtime = DateTime.MinValue;
-        foreach (string candidate in candidates)
-        {
-            try
-            {
-                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
-                {
-                    string full = Path.GetFullPath(candidate);
-                    DateTime mtime = File.GetLastWriteTimeUtc(full);
-                    if (bestPath == null || mtime > bestMtime)
-                    {
-                        bestPath = full;
-                        bestMtime = mtime;
-                    }
-                }
-            }
-            catch { }
-        }
-
-        return bestPath;
+        return OfloNativeBinaries.ResolveNewestExisting(
+            OfloNativeBinaries.EnumerateMcpCandidatePaths(repoRoot, userProfile, AppContext.BaseDirectory));
     }
 
     internal static string[] BuildRustSwitchEngineArgs(

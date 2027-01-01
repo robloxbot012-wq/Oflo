@@ -22,16 +22,19 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="6.0.0" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="CoordinatorConnections\Oflo.CoordinatorConnections.csproj" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="Oflo.Tests" />
   </ItemGroup>
   <PropertyGroup>
     <RustEngineDllPath>$(MSBuildThisFileDirectory)rust-engine\target\release\jstack_graph_engine.dll</RustEngineDllPath>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="Tests\**;rust-engine\**" />
-    <Page Remove="Tests\**;rust-engine\**" />
-    <None Remove="Tests\**;rust-engine\**" />
-    <EmbeddedResource Remove="Tests\**;rust-engine\**" />
+    <Compile Remove="Tests\**;rust-engine\**;CoordinatorConnections\**;CoordinatorConnections.Tests\**" />
+    <Page Remove="Tests\**;rust-engine\**;CoordinatorConnections\**;CoordinatorConnections.Tests\**" />
+    <None Remove="Tests\**;rust-engine\**;CoordinatorConnections\**;CoordinatorConnections.Tests\**" />
+    <EmbeddedResource Remove="Tests\**;rust-engine\**;CoordinatorConnections\**;CoordinatorConnections.Tests\**" />
   </ItemGroup>
   <ItemGroup>
     <Resource Include="Shaders\LiquidGlassLens.ps" />

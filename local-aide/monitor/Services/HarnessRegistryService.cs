@@ -1167,24 +1167,35 @@ public sealed class HarnessRegistryService
     /// </summary>
     public (string Command, string[] Args) ResolveMcpCommandAndArgs(HarnessRegistryDocument doc)
     {
-        string? explicitBin = GetEnv("OFLO_MCP_BIN");
-        if (!string.IsNullOrWhiteSpace(explicitBin) && File.Exists(explicitBin.Trim()))
-            return (explicitBin.Trim(), Array.Empty<string>());
+        string? envMcp = OfloNativeBinaries.ResolveEnvMcpOverride();
+        if (!string.IsNullOrWhiteSpace(envMcp))
+            return (envMcp, Array.Empty<string>());
 
         string? explicitNode = GetEnv("OFLO_NODE_EXE");
         if (!string.IsNullOrWhiteSpace(explicitNode))
             return (explicitNode.Trim(), new[] { ResolveMcpScriptPath(doc) });
 
+        string? resolvedMcp = OfloNativeBinaries.ResolveNewestExisting(
+            OfloNativeBinaries.EnumerateMcpCandidatePaths(
+                _configStore.ResolveRepoRoot(),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                AppContext.BaseDirectory));
+        if (!string.IsNullOrWhiteSpace(resolvedMcp))
+            return (resolvedMcp, Array.Empty<string>());
+
         string binName = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName;
-        foreach (string candidate in new[]
+        if (!OfloNativeBinaries.IsMcpBinaryName(binName))
         {
-            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", binName),
-            Path.Combine(AppContext.BaseDirectory, binName),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", binName)
-        })
-        {
-            if (File.Exists(candidate))
-                return (candidate, Array.Empty<string>());
+            foreach (string candidate in new[]
+            {
+                Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", binName),
+                Path.Combine(AppContext.BaseDirectory, binName),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", binName)
+            })
+            {
+                if (File.Exists(candidate))
+                    return (candidate, Array.Empty<string>());
+            }
         }
 
         return (ResolveNodeExecutable(), new[] { ResolveMcpScriptPath(doc) });
