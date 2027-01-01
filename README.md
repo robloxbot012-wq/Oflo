@@ -15,23 +15,18 @@ Keep frontier cloud models (Anthropic Claude Pro/Max, OpenAI Codex/ChatGPT, Goog
 ## Quick Install (1 Command on Any Windows PC)
 
 ```powershell
-# Install prebuilt binaries & launch Offload in seconds (no Rust or .NET SDK required)
-npx github:robloxbot012-wq/Oflo
+# Unpack the self-contained GitHub Release, then bootstrap dependencies
+# Download offload-win-x64.zip from https://github.com/robloxbot012-wq/Oflo/releases
+# and run Install-Oflo-Dependencies.bat from the extracted folder.
 
-# Install directly as a LAN GPU Server, Client PC, or Dedicated Cluster Appliance (`OfloNode`)
-npx github:robloxbot012-wq/Oflo --role server --route medium
-npx github:robloxbot012-wq/Oflo --role client --route medium
-npx github:robloxbot012-wq/Oflo --node                    # Standalone dedicated Cluster PC appliance
-npx github:robloxbot012-wq/Oflo --node --dry-run          # Preview without mutating host settings
-
-# Or install CLI globally
+# After rust\bin\oflo-mcp.exe is present, the npm shim forwards CLI commands:
 npm install -g github:robloxbot012-wq/Oflo
 offload route low        # Cloud-first (only very easy / 0-LLM work local)
 offload route medium     # Recommended balanced default
 offload route aggressive # Max local offload (all non-hard tasks local)
 ```
 
-> **Zero-dependency installer (`bin/offload.mjs`):** Fetches the self-contained `offload-win-x64.zip` asset from the latest GitHub Release (bundling `Oflo.exe`, all 5 native Rust binaries + `jstack_graph_engine.dll`, `server-mode/`, `local-aide/engine/`, full `local-aide/training-staging/`, `graphify/`, `harnesses.json`, and the 1-click `Install-Oflo-Dependencies.bat` bootstrapper for Visual C++, Node.js, Git, Ollama, `llama.cpp`, and Python 3.12 CUDA training `.venv`). See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete inventory. Preview any install safely with `--dry-run`.
+> **Native CLI shim (`bin/offload.mjs`):** Locates `oflo-mcp.exe` under `rust\bin\`, `rust\target\release\`, `rust\target\debug\`, the package root, or `%USERPROFILE%\local-aide\bin\`, then forwards arguments to the Rust control plane. Prebuilt installs ship as `offload-win-x64.zip` (bundling `Oflo.exe`, native Rust binaries + `jstack_graph_engine.dll`, `server-mode/`, `harnesses.json`, and `Install-Oflo-Dependencies.bat`). See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete inventory.
 
 ---
 
@@ -61,7 +56,7 @@ Offload v2.0.0 replaces ad-hoc heuristic hooks with a deterministic, sub-millise
   - `oflo-mcp.exe` — fast native stdio MCP server, `cluster probe|sim|plan|bench|start|status|stop` CLI, atomic `switch-engine`, harness auto-connector, `status`, and `doctor` diagnostics
   - `jstack-router.exe` — multi-slot OpenAI + Ollama-compatible HTTP router (`:11434`) with in-process `oflo-netcode` cluster streaming, sticky prefix-cache affinity, live mode awareness, & 1-fail Backbone fail-open
   - `oflo-verifyd.exe` — zero-compile runtime-loaded loopback verification sidecar (`127.0.0.1:11441`) dynamically loading upstream `llama.dll` + `ggml-rpc` for strictly lossless 1-pass full-vocabulary rejection sampling & $O(1)$ KV rollback
-  - `oflo-node.exe` — standalone pure-Rust Dedicated Cluster PC Appliance daemon (`:11438` + `rpc_guard :50052` + UDP `:11437` discovery + Proprietary Aggressive Server Mode sweeper)
+  - `oflo-engine.exe` — native inference engine used by `oflo-mcp switch-engine` / `start-engine`
   - `jstack-fast.exe` — sub-millisecond deterministic 3-mode PreToolUse hook guard & output compression hot path
   - `jstack_graph_engine.dll` — embedded native Rust Graphify LOD layout & incremental telemetry engine
 - **Bundled Graphify AST Codebase Indexing (Default On):** Ships with deterministic tree-sitter AST graph indexing (`graphify/`) enabled by default so agents query codebase structure instead of burning cloud context re-reading full files.
@@ -80,13 +75,7 @@ Pool VRAM, host RAM, and fast NVMe storage across multiple PCs on your private L
   - **Ethernet-First Transport (`Auto | EthernetDirect | EthernetSwitch | MixedLan`):** Automatically discovers and prefers physical wired Ethernet — including zero-router **direct Ethernet-to-Ethernet cables (`169.254.0.0/16`)** while keeping internet Wi-Fi untouched and rejecting public/VPN/Tailscale (`100.64.0.0/10`) peers.
   - **Main Server Auto Fastest-Drive Routing:** Benchmarks local NVMe, SATA SSD, and HDD volumes and automatically stages/routes GGUF model weights and Engram tables from the fastest eligible drive on the main Server PC (with 1-click manual drive override).
   - **Lossless Rollback Netcode (`oflo-netcode` + `oflo-verifyd`):** Wired Backbone PCs hold stationary contiguous model layers behind Coordinator-IP-pinned **`rpc_guard` (`:50052` → `127.0.0.1:50053`)** while hot-swappable Wi-Fi laptops or spare GPUs act as **Elastic Helpers (`:11440`)** pre-speculating branches asynchronously behind Backbone verification. Loopback-only **`oflo-verifyd` (`127.0.0.1:11441`)** loads upstream `llama.dll` + `ggml-rpc` at runtime for strictly lossless full-vocabulary rejection sampling and $O(1)$ `llama_memory_seq_rm` KV rollback (verified bit-identical on RTX 5080 with zero-error mid-stream helper disconnects and automatic local fallback).
-- **Standalone Dedicated Cluster PC Appliance (`OfloNode`):** Spare cluster PCs do not need the full Oflo IDE/harness/training stack. Install or build the lean `OfloNode` appliance (`OfloNode.exe` + `oflo-node.exe` + `server-mode/`):
-  ```powershell
-  # 1-command dedicated cluster PC install (or build from source):
-  npx github:robloxbot012-wq/Oflo --node
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-oflo-node.ps1
-  ```
-  `OfloNode` enables **Oflo Proprietary Server Mode (`Aggressive` / `DedicatedAI`)** and the allowlist-guarded VRAM/RAM background process sweeper (`-ClusterAppliance`) by default, with full 1-click rollback via `Restore Desktop Baseline` or `oflo-node.exe --restore-server-mode`.
+- **Cluster roles live in `Oflo.exe` + `oflo-mcp.exe`:** Spare cluster PCs use the same desktop app and native control plane (`oflo-mcp cluster` / `oflo-mcp worker`) with `server-mode/` for reversible GPU host tuning.
 - **`oflo-mcp` Cluster CLI:**
   ```powershell
   oflo-mcp cluster probe --json                                         # Inspect local GPU, RAM, NICs, NVMe drives
@@ -152,8 +141,9 @@ Need another IDE or agent? Point it at `http://<host>:11434/v1` (OpenAI-compatib
 ## Prerequisites
 
 - **OS:** Windows 10 or Windows 11 (x64)
-- **Quick Install (`npx github:robloxbot012-wq/Oflo`):**
-  - [Node.js 18+](https://nodejs.org/) (`node` / `npx`) — downloads prebuilt `offload-win-x64.zip` binaries directly (no Rust or .NET SDK required)
+- **Quick Install (GitHub Release `offload-win-x64.zip`):**
+  - Unpack the release zip and run `Install-Oflo-Dependencies.bat` (no Rust or .NET SDK required)
+  - Optional: [Node.js 18+](https://nodejs.org/) for the `offload` / `oflo` CLI shim
 - **Optional — Build from Source (`--from-source` or `scripts\build-oflo.ps1`):**
   - [.NET 6.0 SDK](https://dotnet.microsoft.com/download/dotnet/6.0) (`dotnet`)
   - [Rust toolchain](https://rustup.rs/) (`rustc` + `cargo`)
@@ -166,7 +156,7 @@ Need another IDE or agent? Point it at `http://<host>:11434/v1` (OpenAI-compatib
 
 ```powershell
 git clone https://github.com/robloxbot012-wq/Oflo.git
-cd Offload
+cd Oflo
 
 # Builds Rust binaries + embedded jstack_graph_engine.dll, publishes single-file Oflo.exe,
 # runs isolated --self-test checks, deploys to dist\Oflo.exe, and launches Oflo:
@@ -203,11 +193,10 @@ Run all test suites locally on Windows PowerShell 5.1 (note: build the native Ru
 # 1. Build native Rust graph engine DLL
 cargo build --release --manifest-path local-aide\monitor\rust-engine\Cargo.toml
 
-# 2. .NET 6 WPF Desktop & Dedicated Appliance test suites
+# 2. .NET 6 WPF Desktop test suite
 dotnet test local-aide\monitor\Tests\Oflo.Tests.csproj -c Release --nologo
-dotnet test local-aide\oflo-node-ui\Tests\OfloNode.Tests.csproj -c Release --nologo
 
-# 3. Rust workspace tests (oflo-core, oflo-mcp, jstack-router, oflo-verifyd, oflo-node, jstack-fast) with zero warnings
+# 3. Rust workspace tests (oflo-core, oflo-mcp, jstack-router, oflo-verifyd, oflo-engine, jstack-fast) with zero warnings
 $env:RUSTFLAGS = "-D warnings"
 cargo test --manifest-path rust\Cargo.toml --workspace
 
@@ -231,15 +220,13 @@ npm pack --dry-run
 
 | Path | Purpose |
 | :--- | :--- |
-| [`bin/offload.mjs`](bin/offload.mjs) | Zero-dependency cross-PC installer & controller CLI (`offload` / `oflo` / `npx`) |
-| [`package.json`](package.json) | `offload-ai` npm package manifest for `npx github:robloxbot012-wq/Oflo` |
+| [`bin/offload.mjs`](bin/offload.mjs) | Thin CLI shim that locates `oflo-mcp.exe` and forwards `offload` / `oflo` commands |
+| [`package.json`](package.json) | `offload-ai` npm package manifest for the `offload` / `oflo` shims |
 | [`harnesses.json`](harnesses.json) | Declarative registry of all 14 supported AI harnesses & telemetry sources |
 | [`local-aide/monitor/`](local-aide/monitor/) | Windows WPF app (`Oflo.exe`), xUnit test suite, and embedded Rust `jstack_graph_engine` |
-| [`local-aide/oflo-node-ui/`](local-aide/oflo-node-ui/) | Standalone Dedicated Cluster PC Appliance WPF tray/status app (`OfloNode.exe`) & xUnit tests |
-| [`rust/`](rust/) | Pure-Rust backend workspace (`oflo-core`, `oflo-mcp`, `jstack-router`, `oflo-verifyd`, `oflo-node`, `jstack-fast`) |
+| [`rust/`](rust/) | Pure-Rust backend workspace (`oflo-core`, `oflo-mcp`, `jstack-router`, `oflo-verifyd`, `oflo-engine`, `jstack-fast`) |
 | [`docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md`](docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md) | LAN Cluster Deep Research Dossier, Roofline physics, deployment playbooks & measured RTX 5080 benchmarks |
-| [`local-aide/engine/`](local-aide/engine/) | Multi-slot `llama-server` / Ollama staging & router fallback utilities |
-| [`local-aide/scripts/`](local-aide/scripts/) | Local MCP tools, deterministic parsers, circuit breaker, and verification harnesses |
+| [`local-aide/engine/`](local-aide/engine/) | Native `oflo-engine` example config (`engine-config.example.json`) |
 | [`local-aide/training-staging/`](local-aide/training-staging/) | Scheduled SFT (rsLoRA) / GRPO / DPO trainer, AUTO dataset packs, fit controller & advisor |
 | [`graphify/`](graphify/) | Bundled deterministic AST codebase knowledge graph (upstream Apache-2.0, enabled by default) |
 | [`server-mode/`](server-mode/) | Reversible Windows GPU Server Mode optimization & rollback toolkit |

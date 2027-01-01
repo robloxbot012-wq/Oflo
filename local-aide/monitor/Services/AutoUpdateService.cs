@@ -2688,7 +2688,8 @@ try {{
     $fwScriptCandidates = @(
         (Join-Path $primaryRoot 'scripts\ensure-oflo-firewall.ps1'),
         (Join-Path $extractDir 'scripts\ensure-oflo-firewall.ps1'),
-        (Join-Path $env:USERPROFILE 'local-aide\scripts\ensure-oflo-firewall.ps1')
+        (Join-Path $env:USERPROFILE 'local-aide\scripts\ensure-oflo-firewall.ps1'),
+        (Join-Path $env:USERPROFILE 'Oflo\scripts\ensure-oflo-firewall.ps1')
     )
     $fwScript = $fwScriptCandidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
     if ($fwScript) {{

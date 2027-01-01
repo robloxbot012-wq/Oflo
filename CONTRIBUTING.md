@@ -9,8 +9,8 @@ Please note that this project follows our [Code of Conduct](CODE_OF_CONDUCT.md).
 ## Quick Setup
 
 ```powershell
-git clone https://github.com/robloxbot012-wq/Offload.git
-cd Offload
+git clone https://github.com/robloxbot012-wq/Oflo.git
+cd Oflo
 
 # Verify everything builds and passes before making changes:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-oflo.ps1 -StageOnly

@@ -22,7 +22,7 @@ Pop-Location
 
 # Auto-Graphify Python tests
 Push-Location C:\Users\Jaydon\.gemini\antigravity\scratch\Offload\graphify
-C:\Users\Jaydon\AppData\Local\Python\pythoncore-3.14-64\python.exe -m pytest tests/test_cues_and_gidx.py tests/test_auto_overhaul.py tests/test_terse.py -q
+C:\Users\Jaydon\AppData\Local\Python\pythoncore-3.14-64\python.exe -m pytest tests/test_cues_and_gidx.py tests/test_auto_overhaul.py -q
 Pop-Location
 ```
 
@@ -32,7 +32,7 @@ Pop-Location
 - `rust/jstack-fast/`: Sub-2ms hook runner (`runtime.rs`, `hooks.rs`, `graphify_hook.rs`) for Antigravity, Cursor, Claude Code, and Codex.
 - `rust/oflo-mcp/`: MCP server (`local_analyze`, `local_execute`, `local_agent`), `agent_worker.rs`, Cluster/LAN `llm_client.rs`, honest `telemetry_emit.rs`, and CLI diagnostics (`route --explain`, `graphify-roi`, `bench`, `eval-ab`).
 - `graphify/`: Python Auto-Graphify AST indexer emitting atomic `GCUE` v1 `graphify-out/cues.gidx` (1-line deterministic summaries `<=160` chars + top-5 Adamic-Adar/2-hop-PPR/MMR associative cues) and opt-in `cues-sidecar.json` enricher.
-- `local-aide/` & `rust/jstack-router/` & `rust/oflo-core/src/cluster/` & `rust/oflo-node/`: AI engine, multi-node cluster, overnight training, and WPF/Node desktop UI.
+- `local-aide/` & `rust/jstack-router/` & `rust/oflo-core/src/cluster/` & `rust/oflo-engine/`: AI engine, multi-node cluster, overnight training, and WPF desktop UI.
 
 ## routing
 

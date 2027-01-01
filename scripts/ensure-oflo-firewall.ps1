@@ -18,7 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $clusterSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
-$ofloExePattern = '(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode)\.exe$'
+$ofloExePattern = '(jstack-router|oflo-engine|oflo-rpc|oflo-mcp|oflo-verifyd|oflo)\.exe$'
 
 $portRules = @(
     @{ Name = 'Oflo Router API (11434)';               Port = '11434';       Proto = 'TCP' },
@@ -59,7 +59,7 @@ function Get-ConflictingOfloBlockRules {
 
 function Get-OfloPortSquatters {
     $squatters = New-Object System.Collections.ArrayList
-    $expectedOfloProcPattern = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+    $expectedOfloProcPattern = '^(jstack-router|oflo-engine|oflo-rpc|oflo-mcp|oflo-verifyd|oflo|ollama|llama-server|rpc-server)$'
     $tcpPorts = @(11434, 11435, 11436, 11438, 11440, 11441, 11442, 50052)
     $udpPorts = @(11437)
 
@@ -256,10 +256,8 @@ $progNames = @(
     @{ Rule = 'Oflo Program Allow - jstack-router.exe'; Exe = 'jstack-router.exe' },
     @{ Rule = 'Oflo Program Allow - oflo-engine.exe';   Exe = 'oflo-engine.exe' },
     @{ Rule = 'Oflo Program Allow - oflo-rpc.exe';      Exe = 'oflo-rpc.exe' },
-    @{ Rule = 'Oflo Program Allow - oflo-node.exe';     Exe = 'oflo-node.exe' },
     @{ Rule = 'Oflo Program Allow - oflo-mcp.exe';      Exe = 'oflo-mcp.exe' },
-    @{ Rule = 'Oflo Program Allow - Oflo.exe';          Exe = 'Oflo.exe' },
-    @{ Rule = 'Oflo Program Allow - OfloNode.exe';      Exe = 'OfloNode.exe' }
+    @{ Rule = 'Oflo Program Allow - Oflo.exe';          Exe = 'Oflo.exe' }
 )
 foreach ($pn in $progNames) {
     $candidates = @()

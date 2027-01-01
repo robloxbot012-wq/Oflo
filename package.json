@@ -47,6 +47,7 @@
     "scripts/reset-server-backend.ps1",
     "scripts/install-dependencies.ps1",
     "scripts/package-github-release.ps1",
+    "local-aide/training-staging/requirements-training.txt",
     "Install-Oflo-Dependencies.bat",
     "DEPENDENCIES.md",
     "LICENSE",

@@ -1372,12 +1372,12 @@ public partial class App : System.Windows.Application
         Directory.CreateDirectory(Path.Combine(appDataDir, "Code", "User"));
         Directory.CreateDirectory(Path.Combine(homeDir, ".codeium", "windsurf"));
 
-        string mcpScript = Path.Combine(workspaceDir, "local-aide", "scripts", "local-aide-mcp.mjs");
+        string mcpBin = Path.Combine(workspaceDir, "rust", "bin", "oflo-mcp.exe");
         string stdMcp = JsonSerializer.Serialize(new
         {
             mcpServers = new Dictionary<string, object>
             {
-                ["local-aide"] = new { command = @"C:\Program Files\nodejs\node.exe", args = new[] { mcpScript } }
+                ["local-aide"] = new { command = mcpBin, args = Array.Empty<string>() }
             }
         }, new JsonSerializerOptions { WriteIndented = true });
 

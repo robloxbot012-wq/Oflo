@@ -4,7 +4,7 @@
     Oflo v8 (oflo-engine) benchmark-gated verification harness for Phase 0-4 and 50-subagent optimization waves.
     Enforces:
       1. Disjoint file ownership (optional -AllowedPrefixes)
-      2. Zero-llama.cpp & zero-cudart/cublas/mtmd PE import + clean-PATH purity gate (all 6 binaries: oflo-engine, oflo-rpc, oflo-bench, oflo-verifyd, jstack-router, oflo-node)
+      2. Zero-llama.cpp & zero-cudart/cublas/mtmd PE import + clean-PATH purity gate (binaries: oflo-engine, oflo-rpc, oflo-bench, oflo-verifyd, jstack-router)
       3. 0 ULP OfloTile128 repack identity gate (cargo test -p oflo-bw)
       4. Deterministic lossless parity gate (oflo-bench --mode parity: 0 greedy div, L_inf <= 1e-2, cos >= 0.9999)
       5. Hybrid split determinism (100%/60%/20% <= 1e-4) + CoW DeltaNet SSM rollback + 2-stage RPC parity
