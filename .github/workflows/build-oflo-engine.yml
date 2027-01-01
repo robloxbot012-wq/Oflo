@@ -51,12 +51,14 @@ jobs:
         with:
           cuda: ${{ inputs.cuda_version || '12.9.1' }}
           method: "network"
-          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+          # Windows silent installer has no cccl_* subpackage; CCCL ships as thrust_*.
+          sub-packages: '["nvcc", "cudart", "thrust", "cuobjdump"]'
+          use-github-cache: false
 
       - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File cuda/scripts/build-oflo-kernels.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File cuda/scripts/build-oflo-kernels.ps1 -Clean
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clippy Gate (Zero Warnings)
@@ -160,6 +162,7 @@ jobs:
 
       - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
         run: |
+          rm -rf cuda/build/CMakeCache.txt cuda/build/CMakeFiles cuda/build/build.ninja cuda/build/cmake_install.cmake cuda/build/.ninja_log
           cmake -S cuda -B cuda/build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build cuda/build --target oflo_kernels
           for fb in cuda/build/fatbins/sm120/*.fatbin; do
