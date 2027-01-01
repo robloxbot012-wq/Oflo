@@ -48,13 +48,14 @@ pub fn loopback_health_client() -> &'static reqwest::Client {
 }
 
 /// Long-lived streaming inference client with 3s connect timeout, no overall request timeout,
-/// and 32 pooled keep-alive sockets per host.
+/// HTTP/1.1 only (oflo-engine / jstack-router SSE), and 32 pooled keep-alive sockets per host.
 pub fn inference_client() -> &'static reqwest::Client {
     INFERENCE_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
+            .http1_only()
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .no_proxy()
