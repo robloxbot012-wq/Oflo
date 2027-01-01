@@ -677,6 +677,23 @@ test("offload train <up|join|status|stop|doctor|export> forwards verbatim args t
   });
 });
 
+test("offload.mjs reports native launch failure instead of exiting 0", () => {
+  const src = readFileSync(CLI_PATH, "utf8");
+  assert.match(src, /terminated by signal/);
+  assert.doesNotMatch(src, /result\.status === "number" \? result\.status : 0/);
+
+  if (process.platform === "win32") {
+    return;
+  }
+
+  withTempDir((tmp) => {
+    const fakeBin = join(tmp, "fake-oflo-mcp");
+    writeFileSync(fakeBin, "#!/bin/sh\nkill -TERM $$\n", { mode: 0o755 });
+    const res = runCli(["--version"], { OFLO_MCP_BIN: fakeBin });
+    assert.notEqual(res.status, 0, `signal-terminated native binary must not exit 0: ${res.stderr}`);
+  });
+});
+
 test("build-oflo.ps1 passes PowerShell 5.1 AST parse and stages training-cluster/", () => {
   const buildOflo = readFileSync(join(REPO_ROOT, "scripts", "build-oflo.ps1"), "utf8");
   assert.match(buildOflo, /Copy-CleanTrainingClusterBundle/, "build-oflo.ps1 must define Copy-CleanTrainingClusterBundle");

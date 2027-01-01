@@ -62,7 +62,10 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
                 }
             }
             let Some(len) = content_length else {
-                continue;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP Content-Length header is missing or invalid",
+                ));
             };
             if len > MAX_MCP_CONTENT_LENGTH {
                 return Err(io::Error::new(
@@ -81,14 +84,24 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(e) => return Err(e),
             }
-            let clean = std::str::from_utf8(&body)
-                .unwrap_or("")
-                .trim_start_matches('\u{feff}')
-                .trim();
-            if let Ok(val) = serde_json::from_str::<Value>(clean) {
-                return Ok(Some((Framing::ContentLength, val)));
+            let clean = match std::str::from_utf8(&body) {
+                Ok(text) => text.trim_start_matches('\u{feff}').trim(),
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("MCP Content-Length body is not valid UTF-8: {e}"),
+                    ));
+                }
+            };
+            match serde_json::from_str::<Value>(clean) {
+                Ok(val) => return Ok(Some((Framing::ContentLength, val))),
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("MCP Content-Length body is not valid JSON: {e}"),
+                    ));
+                }
             }
-            continue;
         }
 
         // Newline-delimited JSON
@@ -247,6 +260,7 @@ where
 {
     let mut reader = reader;
     let writer = Arc::new(Mutex::new(writer));
+    let write_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let mut in_flight: JoinSet<()> = JoinSet::new();
 
     let loop_res: io::Result<()> = loop {
@@ -254,10 +268,16 @@ where
             Ok(Some((framing, req))) => {
                 let disp = Arc::clone(&dispatcher);
                 let w = Arc::clone(&writer);
+                let werr = Arc::clone(&write_error);
                 in_flight.spawn(async move {
                     if let Some(resp) = handle_jsonrpc_request(&req, &disp).await {
                         let mut guard = w.lock().await;
-                        let _ = write_message(&mut *guard, framing, &resp).await;
+                        if let Err(e) = write_message(&mut *guard, framing, &resp).await {
+                            let mut slot = werr.lock().await;
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        }
                     }
                 });
             }
@@ -267,6 +287,9 @@ where
     };
 
     while in_flight.join_next().await.is_some() {}
+    if let Some(e) = write_error.lock().await.take() {
+        return Err(e);
+    }
     loop_res
 }
 

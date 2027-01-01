@@ -691,6 +691,8 @@ public sealed class OfloConfigStore
         lock (_gate)
         {
             using var _xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
+            if (_xproc == null)
+                throw new IOException($"Timed out acquiring config lock '{_configLockPath}'.");
             var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
             var prev = prevRaw != null ? Sanitize(prevRaw, null) : null;
 

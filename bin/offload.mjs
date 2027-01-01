@@ -47,4 +47,14 @@ if (result.error) {
   process.exit(1);
 }
 
-process.exit(typeof result.status === "number" ? result.status : 0);
+if (typeof result.status === "number") {
+  process.exit(result.status);
+}
+
+if (result.signal) {
+  console.error(`[offload] Native binary '${nativeBin}' terminated by signal ${result.signal}.`);
+  process.exit(1);
+}
+
+console.error(`[offload] Native binary '${nativeBin}' exited without a status code.`);
+process.exit(1);

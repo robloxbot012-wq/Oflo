@@ -762,16 +762,29 @@ public sealed class OfloControlClient : IDisposable
                         : (root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String
                             ? (errEl.GetString() ?? "")
                             : ""));
-                return OfloApiResult<OfloModelPullStartResponse>.Success(
-                    new OfloModelPullStartResponse(ok, string.IsNullOrWhiteSpace(jobId) ? request.RepoId : jobId, msg),
-                    raw.StatusCode);
+                var start = new OfloModelPullStartResponse(
+                    ok,
+                    string.IsNullOrWhiteSpace(jobId) ? request.RepoId : jobId,
+                    msg);
+                if (!ok)
+                {
+                    return OfloApiResult<OfloModelPullStartResponse>.Fail(
+                        raw.StatusCode,
+                        string.IsNullOrWhiteSpace(msg) ? "HuggingFace download was rejected by the host." : msg);
+                }
+                return OfloApiResult<OfloModelPullStartResponse>.Success(start, raw.StatusCode);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            return OfloApiResult<OfloModelPullStartResponse>.Fail(
+                raw.StatusCode,
+                $"Failed to parse HuggingFace download start response: {ex.Message}");
+        }
 
-        return OfloApiResult<OfloModelPullStartResponse>.Success(
-            new OfloModelPullStartResponse(true, request.RepoId, "Download queued."),
-            raw.StatusCode);
+        return OfloApiResult<OfloModelPullStartResponse>.Fail(
+            raw.StatusCode,
+            "Failed to parse HuggingFace download start response.");
     }
 
     public async Task<OfloApiResult<List<HfDownloadProgress>>> GetHfDownloadsAsync(
@@ -823,7 +836,12 @@ public sealed class OfloControlClient : IDisposable
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            return OfloApiResult<List<HfDownloadProgress>>.Fail(
+                raw.StatusCode,
+                $"Failed to parse HuggingFace downloads response: {ex.Message}");
+        }
 
         return OfloApiResult<List<HfDownloadProgress>>.Success(list, raw.StatusCode);
     }
@@ -1393,9 +1411,9 @@ public sealed class OfloControlClient : IDisposable
             return OfloApiResult<OfloRoutingConfigResponse>.Fail(rawRes.StatusCode, $"Failed to parse routing response: {ex.Message}");
         }
 
-        return OfloApiResult<OfloRoutingConfigResponse>.Success(
-            new OfloRoutingConfigResponse(true, $"Routing policy updated ({payload.Mode}).", payload, null),
-            rawRes.StatusCode);
+        return OfloApiResult<OfloRoutingConfigResponse>.Fail(
+            rawRes.StatusCode,
+            "Failed to parse routing update response.");
     }
 
     public Task<OfloApiResult<ServerModeSnapshot>> GetServerModeStatusAsync(

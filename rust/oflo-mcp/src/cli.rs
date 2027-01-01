@@ -287,10 +287,18 @@ pub async fn cmd_models(args: &[String]) -> i32 {
                 rb = rb.bearer_auth(tok);
             }
             if let Ok(resp) = rb.send().await {
-                let ok = resp.status().is_success();
+                let http_ok = resp.status().is_success();
                 let text = resp.text().await.unwrap_or_default();
                 println!("{text}");
-                return if ok { 0 } else { 1 };
+                if !http_ok {
+                    return 1;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                        return 1;
+                    }
+                }
+                return 0;
             }
             let catalog = Arc::new(GgufCatalogService::new(Arc::clone(&store)));
             let dl = HfDownloadManager::new(Arc::clone(&store), catalog);
@@ -373,7 +381,7 @@ pub async fn cmd_update(args: &[String]) -> i32 {
     let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     let report = run_doctor(store.state_dir(), &store.load());
     let out = json!({
-        "ok": true,
+        "ok": report.ok,
         "checkOnly": check_only,
         "currentVersion": current,
         "engineStack": "native-rust-oflo-engine",
@@ -381,7 +389,7 @@ pub async fn cmd_update(args: &[String]) -> i32 {
         "message": format!("oflo-mcp v{current} is running the native Rust control plane stack."),
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-    0
+    if report.ok { 0 } else { 1 }
 }
 
 /// Core pure-Rust implementation of `oflo-mcp route [low|medium|aggressive] [--classify <json>]`.
@@ -462,7 +470,7 @@ fn http_get_json_fast(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+            Err(_) => return None,
         }
     }
     let text = String::from_utf8_lossy(&buf);
