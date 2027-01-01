@@ -27,6 +27,10 @@ const MAX_COALESCED_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_OFRP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default per-frame socket read/write timeout for OFRP v2 peers.
 pub const DEFAULT_OFRP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded reconnect attempts when healing a dropped/timed-out OFRP stream.
+const MAX_STREAM_HEAL_ATTEMPTS: u32 = 3;
+/// Initial backoff between stream-heal reconnect probes.
+const STREAM_HEAL_BACKOFF_MIN: Duration = Duration::from_millis(25);
 
 /// Configuration for [`OfloRpcClient::connect_with_config`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +284,8 @@ pub struct OfloRpcClient {
     reconnect_count: u64,
     io_timeout_count: u64,
     socket_reset_count: u64,
+    /// Set after a timeout, RST, EOF, or broken pipe so the next RPC heals via reconnect.
+    stream_broken: bool,
 }
 
 impl OfloRpcClient {
@@ -366,13 +372,15 @@ impl OfloRpcClient {
             reconnect_count: 0,
             io_timeout_count: 0,
             socket_reset_count: 0,
+            stream_broken: false,
         })
     }
 
     /// Performs a clean, epoch-fenced reconnect after a socket reset, EOF, or I/O timeout:
     /// - Enforces monotonic `new_epoch >= self.cluster_epoch` (rejecting regressions).
+    /// - Opens a fresh tuned TCP connection with bounded `connect_timeout` **before** dropping
+    ///   the previous socket, so a failed connect leaves the caller able to retry.
     /// - Discards any partial/stale RX bytes (`rx_stream.reset()`).
-    /// - Opens a fresh tuned TCP connection with bounded `connect_timeout`.
     /// - Executes an epoch-fenced `OpKind::Ping` handshake to verify the peer is healthy.
     pub async fn reconnect_with_epoch(
         &mut self,
@@ -385,18 +393,80 @@ impl OfloRpcClient {
                 expected_min: self.cluster_epoch,
             });
         }
-        self.rx_stream.reset();
         let (stream, tuning) =
-            Self::establish_tuned_stream(self.addr, self.link_profile, self.connect_timeout)
-                .await?;
+            match Self::establish_tuned_stream(self.addr, self.link_profile, self.connect_timeout)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if err.is_reconnectable() {
+                        self.stream_broken = true;
+                    }
+                    return Err(err);
+                }
+            };
+        let _ = tokio::time::timeout(Duration::from_millis(50), self.stream.shutdown()).await;
         self.stream = stream;
         self.socket_tuning = tuning;
         self.cluster_epoch = new_epoch;
         if self.strict_epoch_fence {
             self.min_observed_server_epoch = self.min_observed_server_epoch.max(new_epoch);
         }
+        self.rx_stream.reset();
+        self.stream_broken = false;
         self.reconnect_count = self.reconnect_count.saturating_add(1);
-        self.ping().await
+        match self.ping_inner().await {
+            Ok(pong) => Ok(pong),
+            Err(err) => {
+                self.mark_stream_broken(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn mark_stream_broken(&mut self, err: &ProtocolError) {
+        if err.is_reconnectable() {
+            self.stream_broken = true;
+        }
+    }
+
+    /// Reconnects with a bumped epoch when a previous RPC left the TCP stream poisoned
+    /// (timeout, RST, EOF). Retries connect/handshake with short backoff so a worker that is
+    /// still binding can be reached.
+    async fn heal_if_broken(&mut self) -> Result<(), ProtocolError> {
+        if !self.stream_broken {
+            return Ok(());
+        }
+        let next_epoch = self.cluster_epoch.saturating_add(1);
+        let mut delay = STREAM_HEAL_BACKOFF_MIN;
+        let mut last_err: Option<ProtocolError> = None;
+        for attempt in 0..MAX_STREAM_HEAL_ATTEMPTS {
+            match self.reconnect_with_epoch(next_epoch).await {
+                Ok(_) => return Ok(()),
+                Err(err) if err.is_reconnectable() => {
+                    last_err = Some(err);
+                    if attempt + 1 < MAX_STREAM_HEAL_ATTEMPTS {
+                        tokio::time::sleep(delay).await;
+                        delay = delay.saturating_mul(2).min(Duration::from_millis(200));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ProtocolError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "OFRP stream broken; heal reconnects exhausted",
+            ))
+        }))
+    }
+
+    fn patch_tx_slot_epoch(&mut self, slot: usize) {
+        let epoch = self.cluster_epoch;
+        let slice = self.tx_slots[slot].as_mut_slice();
+        if slice.len() >= OFRP_HEADER_BYTES {
+            slice[8..16].copy_from_slice(&epoch.to_le_bytes());
+        }
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -535,6 +605,15 @@ impl OfloRpcClient {
         &mut self,
         slot: usize,
     ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        self.heal_if_broken().await?;
+        self.roundtrip_prepared_slot_once(slot).await
+    }
+
+    async fn roundtrip_prepared_slot_once(
+        &mut self,
+        slot: usize,
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        self.patch_tx_slot_epoch(slot);
         let t0 = Instant::now();
         let tx_len = self.tx_slots[slot].len();
         let write_res = tokio::time::timeout(
@@ -546,14 +625,18 @@ impl OfloRpcClient {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 self.socket_reset_count = self.socket_reset_count.saturating_add(1);
-                return Err(ProtocolError::Io(e));
+                let err = ProtocolError::Io(e);
+                self.mark_stream_broken(&err);
+                return Err(err);
             }
             Err(_) => {
                 self.io_timeout_count = self.io_timeout_count.saturating_add(1);
-                return Err(ProtocolError::Timeout {
+                let err = ProtocolError::Timeout {
                     op: "write_frame",
                     timeout_ms: self.io_timeout.as_millis() as u64,
-                });
+                };
+                self.mark_stream_broken(&err);
+                return Err(err);
             }
         }
         self.frames_sent += 1;
@@ -570,14 +653,17 @@ impl OfloRpcClient {
                 if e.is_reconnectable() {
                     self.socket_reset_count = self.socket_reset_count.saturating_add(1);
                 }
+                self.mark_stream_broken(&e);
                 return Err(e);
             }
             Err(_) => {
                 self.io_timeout_count = self.io_timeout_count.saturating_add(1);
-                return Err(ProtocolError::Timeout {
+                let err = ProtocolError::Timeout {
                     op: "read_frame",
                     timeout_ms: self.io_timeout.as_millis() as u64,
-                });
+                };
+                self.mark_stream_broken(&err);
+                return Err(err);
             }
         };
         self.frames_received += 1;
@@ -600,26 +686,66 @@ impl OfloRpcClient {
         header: &RpcStageFrameHeader,
         payload: &[u8],
     ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        self.heal_if_broken().await?;
+        self.roundtrip_raw_once(header, payload).await
+    }
+
+    async fn roundtrip_raw_once(
+        &mut self,
+        header: &RpcStageFrameHeader,
+        payload: &[u8],
+    ) -> Result<RpcStageFrameHeader, ProtocolError> {
+        let mut header = *header;
+        header.cluster_epoch = self.cluster_epoch;
         if payload.len() <= MAX_COALESCED_RAW_TX_BYTES {
             let slot = self.tx_active;
             self.tx_active ^= 1;
             let tf0 = Instant::now();
-            self.tx_slots[slot].write_frame_raw(header, payload)?;
+            self.tx_slots[slot].write_frame_raw(&header, payload)?;
             self.record_framing_ns(tf0.elapsed().as_nanos() as u64);
-            return self.roundtrip_prepared_slot(slot).await;
+            return self.roundtrip_prepared_slot_once(slot).await;
         }
 
         // Streaming fallback only for > 4 MiB raw payloads so TX buffer RAM stays bounded.
         let t0 = Instant::now();
         let encoded = header.encode();
-        self.stream.write_all(&encoded).await?;
+        if let Err(err) = self.timed_write_all(&encoded, "write_frame").await {
+            self.mark_stream_broken(&err);
+            return Err(err);
+        }
         if !payload.is_empty() {
-            self.stream.write_all(payload).await?;
+            if let Err(err) = self.timed_write_all(payload, "write_frame").await {
+                self.mark_stream_broken(&err);
+                return Err(err);
+            }
         }
         self.frames_sent += 1;
         self.bytes_tx += (OFRP_HEADER_BYTES + payload.len()) as u64;
 
-        let (resp_hdr, rx_wire_bytes) = self.rx_stream.read_next_frame(&mut self.stream).await?;
+        let read_res = tokio::time::timeout(
+            self.io_timeout,
+            self.rx_stream.read_next_frame(&mut self.stream),
+        )
+        .await;
+        let (resp_hdr, rx_wire_bytes) = match read_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                if e.is_reconnectable() {
+                    self.socket_reset_count = self.socket_reset_count.saturating_add(1);
+                }
+                self.mark_stream_broken(&e);
+                return Err(e);
+            }
+            Err(_) => {
+                self.io_timeout_count = self.io_timeout_count.saturating_add(1);
+                let err = ProtocolError::Timeout {
+                    op: "read_frame",
+                    timeout_ms: self.io_timeout.as_millis() as u64,
+                };
+                self.mark_stream_broken(&err);
+                return Err(err);
+            }
+        };
         self.frames_received += 1;
         self.bytes_rx += rx_wire_bytes as u64;
         self.record_hop_rtt_us(t0.elapsed().as_micros() as u64);
@@ -635,8 +761,37 @@ impl OfloRpcClient {
         )
     }
 
+    async fn timed_write_all(
+        &mut self,
+        bytes: &[u8],
+        op: &'static str,
+    ) -> Result<(), ProtocolError> {
+        match tokio::time::timeout(self.io_timeout, self.stream.write_all(bytes)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.socket_reset_count = self.socket_reset_count.saturating_add(1);
+                Err(ProtocolError::Io(e))
+            }
+            Err(_) => {
+                self.io_timeout_count = self.io_timeout_count.saturating_add(1);
+                Err(ProtocolError::Timeout {
+                    op,
+                    timeout_ms: self.io_timeout.as_millis() as u64,
+                })
+            }
+        }
+    }
+
     /// Probes server readiness, RTT, device identity, and active `cluster_epoch`.
     pub async fn ping(&mut self) -> Result<PingPayload, ProtocolError> {
+        if self.stream_broken {
+            let next_epoch = self.cluster_epoch.saturating_add(1);
+            return self.reconnect_with_epoch(next_epoch).await;
+        }
+        self.ping_inner().await
+    }
+
+    async fn ping_inner(&mut self) -> Result<PingPayload, ProtocolError> {
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
@@ -653,7 +808,7 @@ impl OfloRpcClient {
             .map_err(|e| ProtocolError::InvalidPayload(format!("serialize Ping: {e}")))?;
         let mut hdr = RpcStageFrameHeader::new(OpKind::Ping, self.cluster_epoch);
         hdr.payload_bytes = payload.len() as u32;
-        self.roundtrip_raw(&hdr, &payload).await?;
+        self.roundtrip_raw_once(&hdr, &payload).await?;
         serde_json::from_slice::<PingPayload>(self.rx_stream.last_payload())
             .map_err(|e| ProtocolError::InvalidPayload(format!("parse Ping response: {e}")))
     }
@@ -929,8 +1084,16 @@ impl OfloRpcClient {
                 Ok(hdr) => return Ok(hdr),
                 Err(err) if err.is_reconnectable() && attempts < max_reconnects => {
                     attempts = attempts.saturating_add(1);
+                    self.mark_stream_broken(&err);
                     let next_epoch = self.cluster_epoch.saturating_add(1);
-                    self.reconnect_with_epoch(next_epoch).await?;
+                    match self.reconnect_with_epoch(next_epoch).await {
+                        Ok(_) => {}
+                        Err(re) if re.is_reconnectable() && attempts < max_reconnects => {
+                            let backoff = STREAM_HEAL_BACKOFF_MIN.saturating_mul(attempts);
+                            tokio::time::sleep(backoff).await;
+                        }
+                        Err(re) => return Err(re),
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -1022,10 +1185,12 @@ impl OfloRpcClient {
             }
         }
 
+        self.heal_if_broken().await?;
         let depth = self.pipeline_depth.clamp(1, 16);
         let client_epoch = self.cluster_epoch;
         let strict_fence = self.strict_epoch_fence;
         let hop_budget_us = self.link_profile.hop_budget_us();
+        let io_timeout = self.io_timeout;
         let abort_tx = Arc::new(AtomicBool::new(false));
         let in_flight_credits = Arc::new(Semaphore::new(depth));
         let (inflight_tx, mut inflight_rx) = mpsc::channel::<(usize, Instant, u64)>(depth + 1);
@@ -1066,7 +1231,12 @@ impl OfloRpcClient {
 
                 let t_send = Instant::now();
                 let frame_slice = tx_slots[slot].as_slice();
-                tx_half.write_all(frame_slice).await?;
+                tokio::time::timeout(io_timeout, tx_half.write_all(frame_slice))
+                    .await
+                    .map_err(|_| ProtocolError::Timeout {
+                        op: "write_frame",
+                        timeout_ms: io_timeout.as_millis() as u64,
+                    })??;
                 tx_frames += 1;
                 tx_bytes += frame_slice.len() as u64;
 
@@ -1095,7 +1265,16 @@ impl OfloRpcClient {
             let mut first_err: Option<ProtocolError> = None;
 
             while let Some((idx, send_ts, enc_ns)) = inflight_rx.recv().await {
-                let read_res = rx_stream.read_next_frame(&mut rx_half).await;
+                let read_res = tokio::time::timeout(
+                    io_timeout,
+                    rx_stream.read_next_frame(&mut rx_half),
+                )
+                .await
+                .map_err(|_| ProtocolError::Timeout {
+                    op: "read_frame",
+                    timeout_ms: io_timeout.as_millis() as u64,
+                })
+                .and_then(|r| r);
                 credits_reader.add_permits(1);
                 let (resp_hdr, wire_len) = match read_res {
                     Ok(v) => v,
@@ -1162,8 +1341,20 @@ impl OfloRpcClient {
             ))
         };
 
+        let joined = tokio::try_join!(tx_fut, rx_fut);
         let ((tx_frames, tx_bytes), (headers, rx_frames, rx_bytes, last_rtt, last_fr, max_fr, breaches, first_err)) =
-            tokio::try_join!(tx_fut, rx_fut)?;
+            match joined {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if matches!(err, ProtocolError::Timeout { .. }) {
+                        self.io_timeout_count = self.io_timeout_count.saturating_add(1);
+                    } else if err.is_reconnectable() {
+                        self.socket_reset_count = self.socket_reset_count.saturating_add(1);
+                    }
+                    self.mark_stream_broken(&err);
+                    return Err(err);
+                }
+            };
 
         self.frames_sent += tx_frames;
         self.bytes_tx += tx_bytes;
@@ -1180,6 +1371,7 @@ impl OfloRpcClient {
         self.tx_active = (self.tx_active + tx_frames as usize) & 1;
 
         if let Some(err) = first_err {
+            self.mark_stream_broken(&err);
             return Err(err);
         }
         Ok(headers)
@@ -1655,5 +1847,183 @@ mod tests {
         ));
 
         srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_heals_dropped_link_on_next_ping() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixed_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let exec1 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let srv1 = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: fixed_addr,
+                min_cluster_epoch: 1,
+                ratchet_epoch: true,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec1,
+        )
+        .await
+        .expect("spawn srv1");
+
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_io_timeout(Duration::from_secs(2));
+        let mut client = OfloRpcClient::connect_with_config(fixed_addr, cfg)
+            .await
+            .expect("connect srv1");
+        assert_eq!(client.ping().await.unwrap().server_epoch, 1);
+
+        srv1.shutdown().await;
+
+        let drop_err = client
+            .ping()
+            .await
+            .expect_err("dead socket must fail the in-flight ping");
+        assert!(drop_err.is_reconnectable());
+
+        let exec2 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let srv2 = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: fixed_addr,
+                min_cluster_epoch: 2,
+                ratchet_epoch: true,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec2,
+        )
+        .await
+        .expect("spawn srv2");
+
+        let pong = client
+            .ping()
+            .await
+            .expect("next ping must epoch-fence reconnect onto the recovered peer");
+        assert_eq!(pong.server_epoch, 2);
+        assert!(client.stats().reconnect_count >= 1);
+        assert_eq!(client.cluster_epoch(), 2);
+
+        srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_microbatch_times_out_on_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_io_timeout(Duration::from_millis(80))
+            .with_pipeline_depth(2);
+        let mut client = OfloRpcClient::connect_with_config(addr, cfg)
+            .await
+            .expect("connect to silent listener");
+
+        let input = vec![0.25_f32; 8];
+        let reqs = [MicroBatchStageReq {
+            stage_id: 1,
+            seq_id: 1,
+            start_pos: 0,
+            batch_tokens: 1,
+            hidden_dim: 8,
+            wire_dtype: WireDtype::F32,
+            frame_flags: 0,
+            input_f32: &input,
+        }];
+        let mut outs = [Vec::new()];
+        let err = client
+            .forward_microbatch_pipelined(&reqs, &mut outs)
+            .await
+            .expect_err("silent peer must time out pipelined TX/RX");
+        assert!(
+            matches!(err, ProtocolError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(err.is_reconnectable());
+        assert!(client.stats().io_timeout_count >= 1);
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn resilient_forward_retries_failed_reconnect_until_peer_returns() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixed_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let exec1 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let srv1 = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: fixed_addr,
+                min_cluster_epoch: 1,
+                ratchet_epoch: true,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec1,
+        )
+        .await
+        .expect("spawn srv1");
+
+        let cfg = OfloRpcClientConfig::for_epoch(1)
+            .with_connect_timeout(Duration::from_millis(120))
+            .with_io_timeout(Duration::from_millis(400));
+        let mut client = OfloRpcClient::connect_with_config(fixed_addr, cfg)
+            .await
+            .expect("connect srv1");
+        assert_eq!(client.ping().await.unwrap().server_epoch, 1);
+        srv1.shutdown().await;
+
+        let delayed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let exec2 = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+            spawn_rpc_server(
+                RpcServerConfig {
+                    bind_addr: fixed_addr,
+                    min_cluster_epoch: 1,
+                    ratchet_epoch: true,
+                    device_label: "CUDA0".to_string(),
+                    threads: 2,
+                    cache_dir: None,
+                },
+                exec2,
+            )
+            .await
+            .expect("spawn delayed srv2")
+        });
+
+        let input = vec![1.0_f32; 8];
+        let mut out = Vec::new();
+        let hdr = client
+            .forward_stage_f32_resilient(
+                1,
+                3,
+                0,
+                1,
+                8,
+                WireDtype::F32,
+                0,
+                &input,
+                &mut out,
+                3,
+            )
+            .await
+            .expect("resilient forward must retry reconnect until the peer rebinds");
+        assert_eq!(hdr.op_kind, OpKind::ResponseOk);
+        assert_eq!(out, input);
+        assert!(client.stats().reconnect_count >= 1);
+
+        delayed.await.unwrap().shutdown().await;
     }
 }

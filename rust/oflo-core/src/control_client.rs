@@ -979,14 +979,18 @@ impl OfloControlClient {
         };
 
         let url = format!("http://{norm_ip}:{port}{route}");
-        let mut req = self.http.request(method, &url).timeout(timeout);
-        if let Some(ref tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        let resp = match req.send().await {
+        let resp = match send_with_stale_link_retry(|| {
+            let mut req = self.http.request(method.clone(), &url).timeout(timeout);
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            req
+        })
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 let code = if e.is_timeout() { 408 } else { 0 };
@@ -1024,17 +1028,20 @@ impl OfloControlClient {
                 Err(err) => return OfloApiResult::fail(403, err),
             };
         let url = format!("{base_url}{route}");
-        let mut req = self.http.request(method, &url).timeout(timeout);
-        if include_bearer {
-            if let Some(ref tok) = token {
-                req = req.bearer_auth(tok);
+        let resp = match send_with_stale_link_retry(|| {
+            let mut req = self.http.request(method.clone(), &url).timeout(timeout);
+            if include_bearer {
+                if let Some(ref tok) = token {
+                    req = req.bearer_auth(tok);
+                }
             }
-        }
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-
-        let resp = match req.send().await {
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            req
+        })
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 let code = if e.is_timeout() { 408 } else { 0 };
@@ -1052,6 +1059,21 @@ impl OfloControlClient {
             Ok(parsed) => OfloApiResult::success(parsed, code),
             Err(e) => OfloApiResult::fail(code, format!("Failed to parse Host JSON: {e}")),
         }
+    }
+}
+
+async fn send_with_stale_link_retry<F>(
+    mut build_req: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    match build_req().send().await {
+        Err(err) if crate::http_clients::is_retryable_connect_error(&err) => {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            build_req().send().await
+        }
+        other => other,
     }
 }
 
@@ -1140,5 +1162,47 @@ mod tests {
         assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_ok());
         assert!(client.resolve_target(Some("100.64.0.1"), None, None).is_err());
         assert!(client.resolve_target(Some("8.8.8.8"), None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_retries_once_on_dropped_keep_alive() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_server = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = attempts_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    drop(stream);
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"app":"oflo","hostName":"retry-host","role":"Host","lanIps":["127.0.0.1"],"routerPort":11434,"monitorPort":11435,"gpuName":"none","vramTotalMb":0,"activeModel":"","slots":1,"pairingOpen":false,"configVersion":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = OfloControlClient::new(None);
+        let res = client
+            .get_info(Some("127.0.0.1"), Some(addr.port()))
+            .await;
+        assert!(res.ok, "dropped first socket must be retried: {}", res.error);
+        assert_eq!(res.status_code, 200);
+        let data = res.data.expect("host info");
+        assert_eq!(data.host_name, "retry-host");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
     }
 }

@@ -1654,19 +1654,72 @@ impl ProtocolError {
     pub fn is_reconnectable(&self) -> bool {
         match self {
             Self::Timeout { .. } => true,
-            Self::Io(e) => matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::ConnectionRefused
-            ),
+            Self::Io(e) => io_error_is_reconnectable(e),
             _ => false,
         }
     }
+}
+
+/// `true` when `e` is a mid-session dropped TCP link (RST, FIN, broken pipe, idle timeout).
+///
+/// Used by the OFRP server idle-boundary reader so a peer abort is a clean disconnect rather
+/// than a protocol error, and by the client reconnect classifier.
+#[inline]
+pub fn io_error_is_dropped_link(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::WriteZero
+    ) || io_error_matches_dropped_link_os_code(e)
+}
+
+/// `true` when `e` is a dropped link **or** a connect-time refusal/unreachable that a reconnect
+/// with backoff can heal.
+#[inline]
+pub fn io_error_is_reconnectable(e: &io::Error) -> bool {
+    if io_error_is_dropped_link(e) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    ) || matches!(
+        e.raw_os_error(),
+        Some(
+            111 // ECONNREFUSED (Linux)
+            | 101 // ENETUNREACH (Linux)
+            | 113 // EHOSTUNREACH (Linux)
+            | 10061 // WSAECONNREFUSED
+            | 10051 // WSAENETUNREACH
+            | 10065 // WSAEHOSTUNREACH
+        )
+    )
+}
+
+#[inline]
+fn io_error_matches_dropped_link_os_code(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            32 // ERROR_BROKEN_PIPE / EPIPE
+            | 64 // ERROR_NETNAME_DELETED (Windows dropped SMB/TCP name)
+            | 103 // ECONNABORTED (Linux)
+            | 104 // ECONNRESET (Linux)
+            | 110 // ETIMEDOUT (Linux)
+            | 1236 // ERROR_CONNECTION_ABORTED (Windows)
+            | 10053 // WSAECONNABORTED
+            | 10054 // WSAECONNRESET
+            | 10060 // WSAETIMEDOUT
+        )
+    )
 }
 
 impl fmt::Display for ProtocolError {
@@ -2501,7 +2554,51 @@ pub fn decode_activations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::time::Instant;
+
+    #[test]
+    fn dropped_link_and_reconnectable_io_kinds() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::WriteZero,
+        ] {
+            let e = io::Error::new(kind, "dropped");
+            assert!(io_error_is_dropped_link(&e), "{kind:?} must be a dropped link");
+            assert!(io_error_is_reconnectable(&e), "{kind:?} must be reconnectable");
+            assert!(ProtocolError::Io(e).is_reconnectable());
+        }
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            let e = io::Error::new(kind, "connect");
+            assert!(
+                !io_error_is_dropped_link(&e),
+                "{kind:?} is connect-time, not a mid-session drop"
+            );
+            assert!(io_error_is_reconnectable(&e), "{kind:?} must be reconnectable");
+        }
+        let netname = io::Error::from_raw_os_error(64);
+        assert!(io_error_is_dropped_link(&netname));
+        assert!(io_error_is_reconnectable(&netname));
+        assert!(!ProtocolError::StaleEpoch {
+            got: 1,
+            expected_min: 2
+        }
+        .is_reconnectable());
+        assert!(ProtocolError::Timeout {
+            op: "read_frame",
+            timeout_ms: 15
+        }
+        .is_reconnectable());
+    }
 
     #[test]
     fn header_roundtrip_all_fields() {

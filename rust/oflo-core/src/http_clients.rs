@@ -55,10 +55,16 @@ pub fn inference_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(3))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
+            .http1_only()
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+/// Stale keep-alive / connect failures that are safe to retry once before giving up.
+pub fn is_retryable_connect_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_request()
 }

@@ -1206,7 +1206,10 @@ fn build_upstream_client() -> reqwest::Client {
 }
 
 fn is_retryable_upstream_error(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_request()
+    // Connect/request failures include dropped keep-alives (RST while writing).
+    // Retry connect-phase timeouts too; do not retry a 90s generate that already
+    // connected and is waiting on first byte (`is_timeout` without `is_connect`).
+    err.is_connect() || err.is_request() || (err.is_timeout() && err.is_connect())
 }
 
 pub(crate) async fn send_upstream_with_retry<F>(

@@ -358,11 +358,15 @@ impl PeerFailoverStateMachine {
         }
         if let Some(last_ok) = self.last_heartbeat_ok {
             if now.saturating_duration_since(last_ok) >= self.config.heartbeat_timeout {
-                return self.record_transport_failure(
+                let action = self.record_transport_failure(
                     "heartbeat timeout",
                     rollback_kv_len,
                     ssm_snapshot_slot,
                 );
+                // Advance the silence window so a fast poller does not count the same miss twice
+                // (Healthy -> Suspect -> Draining on a single dropped heartbeat).
+                self.last_heartbeat_ok = Some(now);
+                return action;
             }
         }
         FailoverAction::ContinueRemote
@@ -497,5 +501,41 @@ mod tests {
             }
         );
         assert_eq!(fsm.snapshot().stale_epoch_drops, 1);
+    }
+
+    #[test]
+    fn heartbeat_timeout_counts_once_per_silence_window() {
+        let mut fsm = PeerFailoverStateMachine::new(
+            "peer-timeout",
+            1,
+            true,
+            PeerFailoverConfig::default(),
+        );
+        let t0 = Instant::now();
+        assert_eq!(
+            fsm.record_heartbeat_ok(1, t0),
+            FailoverAction::ContinueRemote
+        );
+
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(
+            fsm.check_heartbeat_deadline(t1, 0, 0),
+            FailoverAction::ProbePeer
+        );
+        assert_eq!(fsm.state(), PeerHealthState::Suspect);
+
+        // Same miss, 10 ms later: must not immediately drain.
+        assert_eq!(
+            fsm.check_heartbeat_deadline(t1 + Duration::from_millis(10), 0, 0),
+            FailoverAction::ContinueRemote
+        );
+        assert_eq!(fsm.state(), PeerHealthState::Suspect);
+
+        let t2 = t1 + Duration::from_millis(1500);
+        assert_eq!(
+            fsm.check_heartbeat_deadline(t2, 0, 0),
+            FailoverAction::DrainInflight
+        );
+        assert_eq!(fsm.state(), PeerHealthState::Draining);
     }
 }

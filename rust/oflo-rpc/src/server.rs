@@ -8,10 +8,10 @@
 //! buffers so steady-state `ForwardStage` hops perform zero heap allocations.
 
 use crate::protocol::{
-    configure_ofrp_socket, flags, is_trusted_rpc_peer_ip, validate_rpc_bind_ip,
-    CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload, LoadPlanRequest,
-    LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec, OpKind,
-    PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, OFRP_HEADER_BYTES,
+    configure_ofrp_socket, flags, io_error_is_dropped_link, is_trusted_rpc_peer_ip,
+    validate_rpc_bind_ip, CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload,
+    LoadPlanRequest, LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec,
+    OpKind, PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, OFRP_HEADER_BYTES,
     OFRP_MAX_PAYLOAD_BYTES, OFRP_PROTOCOL_VER, OFRP_SOCKET_BUF_BYTES,
 };
 use std::collections::HashMap;
@@ -487,15 +487,7 @@ impl PinnedFrameReader {
                 return Ok(Some(n));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e)
-                if idle_boundary
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-            {
+            Err(e) if idle_boundary && io_error_is_dropped_link(&e) => {
                 return Ok(None);
             }
             Err(e) => return Err(ProtocolError::Io(e)),
@@ -524,13 +516,9 @@ impl PinnedFrameReader {
                             self.tail += n;
                             return Ok(Some(n));
                         }
-                        Err(e) if idle_boundary && matches!(
-                            e.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::ConnectionAborted
-                        ) => {
-                            // Clean EOF / probe disconnect (e.g., worker_agent.rs TCP readiness gate).
+                        Err(e) if idle_boundary && io_error_is_dropped_link(&e) => {
+                            // Clean EOF / RST / broken pipe / probe disconnect
+                            // (e.g., worker_agent.rs TCP readiness gate).
                             return Ok(None);
                         }
                         Err(e) => return Err(ProtocolError::Io(e)),
@@ -1223,9 +1211,7 @@ async fn handle_connection(
             Ok(None) => return Ok(()),
             Err(err) => {
                 match &err {
-                    ProtocolError::Io(io_err)
-                        if io_err.kind() == io::ErrorKind::UnexpectedEof =>
-                    {
+                    ProtocolError::Io(io_err) if io_error_is_dropped_link(io_err) => {
                         metrics
                             .unexpected_eof_drops
                             .fetch_add(1, Ordering::Relaxed);
