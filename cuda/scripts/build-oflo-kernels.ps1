@@ -97,6 +97,28 @@ if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir
 }
 
+# Drop a CMake cache generated on another machine/path so CI and fresh checkouts can reconfigure.
+$cacheFile = Join-Path $BuildDir "CMakeCache.txt"
+if (Test-Path $cacheFile) {
+    $cacheHead = Get-Content -LiteralPath $cacheFile -TotalCount 8 -ErrorAction SilentlyContinue
+    $cachedBuildDir = $null
+    foreach ($line in $cacheHead) {
+        if ($line -match '^# For build in directory:\s*(.+)$') {
+            $cachedBuildDir = $Matches[1].Trim()
+            break
+        }
+    }
+    $expectedBuildDir = [System.IO.Path]::GetFullPath($BuildDir).TrimEnd('\', '/')
+    if ($cachedBuildDir) {
+        $cachedNormalized = $cachedBuildDir.Replace('/', '\').TrimEnd('\')
+        $expectedNormalized = $expectedBuildDir.Replace('/', '\').TrimEnd('\')
+        if ($cachedNormalized -ne $expectedNormalized) {
+            Write-Host "[oflo-cuda-build] Removing stale CMake cache from '$cachedBuildDir' (current build dir '$expectedBuildDir')"
+            Remove-Item -Recurse -Force $BuildDir
+        }
+    }
+}
+
 & $cmake -S $CudaDir -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$nvcc"
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configure failed with exit code $LASTEXITCODE"

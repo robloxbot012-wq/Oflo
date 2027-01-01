@@ -11,7 +11,7 @@ use std::env;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MODEL: &str = "";
@@ -127,14 +127,14 @@ fn push_resolved_endpoint_with_policy(
     let Ok(clean_ip) = validate_lan_host_with_link_local(raw_host, allow_link_local) else {
         return;
     };
-    let router_base_url = format!("http://{clean_ip}:{router_port}");
+    let router_base_url = oflo_core::engine::format_upstream_http_base(&clean_ip, router_port);
     if out
         .iter()
         .any(|e: &ResolvedEndpoint| e.router_base_url == router_base_url)
     {
         return;
     }
-    let monitor_base_url = format!("http://{clean_ip}:{monitor_port}");
+    let monitor_base_url = oflo_core::engine::format_upstream_http_base(&clean_ip, monitor_port);
     out.push(ResolvedEndpoint {
         host: clean_ip,
         router_port,
@@ -238,8 +238,9 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
 
     // 3. Role-strict endpoint selection from canonical `ConnectivityRole`:
     //    - `owns_local_inference()` (`Standalone | LanHost | ClusterServer`):
-    //      ALWAYS targets `127.0.0.1:<router_port>` ONLY (never misroutes ClusterServer
-    //      to `manual_peer_ips` or WSL virtual NICs ahead of local loopback!).
+    //      ALWAYS targets `127.0.0.1:<router_port>` first, then `127.0.0.1:<engine_port>`
+    //      when the ports differ (never misroutes ClusterServer to `manual_peer_ips` or
+    //      WSL virtual NICs ahead of local loopback!).
     //    - `delegates_to_remote_server()` (`LanClient | ClusterWorker`):
     //      ALWAYS targets paired remote host (`lan_host` / `last_known_lan_host` /
     //      `manual_peer_ips`, filtered by `lan_policy` + virtual NIC filter) ONLY —
@@ -251,8 +252,23 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
             "127.0.0.1",
             router_port_default,
             monitor_port_default,
-            default_token,
+            default_token.clone(),
         );
+        // Parity with WPF ClusterPromptRouter: when jstack-router :11434 is down,
+        // fall back to talking to oflo-engine :11436 directly (`/v1/chat/completions`).
+        let engine_port = oflo_core::engine::resolve_effective_engine_and_router_ports(
+            &store.resolve_engine_dir(),
+        )
+        .0;
+        if engine_port != router_port_default {
+            push_resolved_endpoint(
+                &mut out,
+                "127.0.0.1",
+                engine_port,
+                monitor_port_default,
+                default_token,
+            );
+        }
         return out;
     }
 
@@ -664,7 +680,6 @@ enum StreamChatError {
 pub struct LocalLlmClient {
     store: Arc<OfloConfigStore>,
     telemetry: Arc<TelemetryEmitter>,
-    http: OnceLock<reqwest::Client>,
     last_healthy_base_url: std::sync::Mutex<Option<String>>,
 }
 
@@ -673,23 +688,12 @@ impl LocalLlmClient {
         Self {
             store,
             telemetry,
-            http: OnceLock::new(),
             last_healthy_base_url: std::sync::Mutex::new(None),
         }
     }
 
     fn client(&self) -> &reqwest::Client {
-        self.http.get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(500))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(8)
-                .tcp_keepalive(Duration::from_secs(30))
-                .tcp_nodelay(true)
-                .no_proxy()
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+        oflo_core::http_clients::inference_client()
     }
 
     pub fn primary_monitor_endpoint(&self) -> Option<(String, Option<String>)> {

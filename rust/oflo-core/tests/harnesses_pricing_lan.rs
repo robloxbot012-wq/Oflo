@@ -187,6 +187,54 @@ fn harnesses_all_14_idempotent_connect_verify_disconnect_preserving_user_config(
     assert_eq!(parsed["url"], "http://a//b");
 }
 
+#[test]
+fn antigravity_connect_writes_official_gemini_config_mcp_and_legacy_path() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let env_paths = EnvPathOverrides::isolated(tmp.path());
+    let home = env_paths.user_profile.clone().unwrap();
+
+    fs::create_dir_all(home.join(".gemini").join("antigravity")).unwrap();
+    fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+
+    let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+    let svc = HarnessRegistryService::new(Arc::clone(&store)).with_env_overrides(env_paths);
+
+    let connected = svc.connect_harness("antigravity");
+    assert!(connected.ok, "connect antigravity: {}", connected.message);
+
+    let official = home.join(".gemini").join("config").join("mcp_config.json");
+    let legacy = home.join(".gemini").join("antigravity").join("mcp_config.json");
+    assert!(official.is_file(), "must write ~/.gemini/config/mcp_config.json");
+    assert!(legacy.is_file(), "must also write legacy antigravity mcp_config.json");
+
+    let official_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&official).unwrap()).unwrap();
+    let entry = &official_json["mcpServers"]["local-aide"];
+    assert!(entry.get("command").is_some(), "stdio command required");
+    assert_eq!(entry["timeoutSeconds"], 180);
+    assert_eq!(entry["tools"]["local_analyze"]["eager"], true);
+    assert_eq!(entry["env"]["LOCAL_AIDE_PLATFORM"], "antigravity");
+
+    let verified = svc.verify_harness("antigravity");
+    assert!(verified.ok, "verify after connect: {}", verified.message);
+
+    let scanned = svc.scan_harnesses();
+    let ag = scanned.iter().find(|h| h.id == "antigravity").unwrap();
+    assert!(ag.resolved_config_path.replace('\\', "/").ends_with(".gemini/config/mcp_config.json"));
+
+    let disconnected = svc.disconnect_harness("antigravity");
+    assert!(disconnected.ok, "disconnect: {}", disconnected.message);
+    let official_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&official).unwrap()).unwrap();
+    assert!(
+        official_after
+            .get("mcpServers")
+            .and_then(|v| v.get("local-aide"))
+            .is_none()
+    );
+}
+
 // ============================================================================
 // 14-Harness Session/Usage Scanner (SQLite WAL Snapshot, Zed Multi-Path,
 // Honest Windsurf Metadata, Bug 5 Coalesced Sync) + UsageAggregator
