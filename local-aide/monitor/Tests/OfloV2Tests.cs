@@ -1180,6 +1180,26 @@ public sealed class OfloV2Tests : IDisposable
         Assert.Equal("medium", legacyCfg!.Routing.Mode);
         Assert.True(legacyCfg.Routing.AutoEscalateOnFailure);
 
+        // Null nested objects in oflo-config.json must load as defaults instead of crashing Sanitize.
+        string nullNestedDir = MakeSubdir("null-nested-config");
+        File.WriteAllText(
+            Path.Combine(nullNestedDir, "oflo-config.json"),
+            "{\"schemaVersion\":2,\"role\":\"Host\",\"machineName\":null,\"strataMode\":null," +
+            "\"activeModel\":null,\"slots\":null,\"training\":null,\"cluster\":null,\"routing\":null," +
+            "\"lanHost\":{\"hostName\":null,\"ip\":null}}");
+        var nullNestedStore = new OfloConfigStore(nullNestedDir);
+        var nullNestedCfg = nullNestedStore.Load();
+        Assert.NotNull(nullNestedCfg.Slots);
+        Assert.InRange(nullNestedCfg.Slots.ResolvedCount, 1, 8);
+        Assert.NotNull(nullNestedCfg.ActiveModel);
+        Assert.Equal("", nullNestedCfg.ActiveModel.Tag);
+        Assert.NotNull(nullNestedCfg.ActiveModel.GgufPaths);
+        Assert.NotNull(nullNestedCfg.Training);
+        Assert.NotNull(nullNestedCfg.Training.Datasets);
+        Assert.NotNull(nullNestedCfg.Cluster);
+        Assert.NotNull(nullNestedCfg.Routing);
+        Assert.False(string.IsNullOrWhiteSpace(nullNestedCfg.MachineName));
+
         // 2. Persistence across low / medium / aggressive + canonical SHA-256 hash idempotency
         string stateDir = MakeSubdir("routing-store");
         var store = new OfloConfigStore(stateDir);

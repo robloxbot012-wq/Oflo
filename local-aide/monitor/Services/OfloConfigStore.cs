@@ -1246,8 +1246,9 @@ public sealed class OfloConfigStore
 
     private static OfloConfig Sanitize(OfloConfig cfg, OfloConfig? prev = null)
     {
-        int clampedManual = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
-        int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
+        var rawSlots = cfg.Slots ?? SlotConfig.DefaultAuto;
+        int clampedManual = Math.Clamp(rawSlots.ManualCount > 0 ? rawSlots.ManualCount : 4, 1, 8);
+        int clampedResolved = Math.Clamp(rawSlots.ResolvedCount > 0 ? rawSlots.ResolvedCount : clampedManual, 1, 8);
         var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
         ClusterTransportMode effectiveTransportMode = rawClusterEarly.TransportMode;
         bool explicitTransportChanged = prev?.Cluster != null
@@ -1266,6 +1267,11 @@ public sealed class OfloConfigStore
         var cleanHost = cfg.LanHost;
         if (cleanHost != null)
         {
+            cleanHost = cleanHost with
+            {
+                Ip = cleanHost.Ip ?? "",
+                HostName = cleanHost.HostName ?? ""
+            };
             bool validHost = allowDirectLinkLocalForLanHost
                 ? LanAddressPolicy.TryValidateClusterLanIp(cleanHost.Ip, allowEthernetDirectLinkLocal: true, out _, out _)
                 : LanAddressPolicy.TryValidateManualLanIp(cleanHost.Ip, out _, out _);
@@ -1274,6 +1280,11 @@ public sealed class OfloConfigStore
         var cleanLastKnown = cfg.LastKnownLanHost ?? cleanHost;
         if (cleanLastKnown != null)
         {
+            cleanLastKnown = cleanLastKnown with
+            {
+                Ip = cleanLastKnown.Ip ?? "",
+                HostName = cleanLastKnown.HostName ?? ""
+            };
             bool validLast = LanAddressPolicy.TryValidateClusterLanIp(
                 cleanLastKnown.Ip,
                 allowEthernetDirectLinkLocal: true,
@@ -1371,25 +1382,46 @@ public sealed class OfloConfigStore
             ManualPeerIps = cleanManualPeers
         };
 
+        var rawActive = cfg.ActiveModel ?? ActiveModelSelection.Empty;
+        var cleanActive = rawActive with
+        {
+            Tag = rawActive.Tag ?? "",
+            Digest = rawActive.Digest ?? "",
+            Family = rawActive.Family ?? "",
+            ParamSize = rawActive.ParamSize ?? "",
+            Quant = rawActive.Quant ?? "",
+            GgufPaths = rawActive.GgufPaths ?? Array.Empty<string>(),
+            Capabilities = rawActive.Capabilities ?? ModelCapabilityFlags.SafeDefault,
+            EngineMode = string.IsNullOrWhiteSpace(rawActive.EngineMode) ? "oflo-engine" : rawActive.EngineMode
+        };
+
         return cfg with
         {
             SchemaVersion = Math.Max(2, cfg.SchemaVersion),
             NetworkLinkMode = canonicalTopLinkMode,
+            MachineName = string.IsNullOrWhiteSpace(cfg.MachineName) ? Environment.MachineName : cfg.MachineName,
+            StrataMode = string.IsNullOrWhiteSpace(cfg.StrataMode) ? "auto" : cfg.StrataMode,
             LanHost = cleanHost,
             LastKnownLanHost = cleanLastKnown,
+            ActiveModel = cleanActive,
             ConnectedHarnesses = cleanHarnesses,
             OptedOutHarnesses = cleanOptedOut,
             ServerMode = cleanServerMode,
             Cluster = cleanCluster,
-            Slots = cfg.Slots with
+            Slots = rawSlots with
             {
                 ManualCount = clampedManual,
-                ResolvedCount = clampedResolved
+                ResolvedCount = clampedResolved,
+                KvCacheType = string.IsNullOrWhiteSpace(rawSlots.KvCacheType) ? "auto" : rawSlots.KvCacheType,
+                Rationale = rawSlots.Rationale ?? "",
+                ResolvedKvCacheType = rawSlots.ResolvedKvCacheType ?? ""
             },
             Training = training with
             {
                 Schedule = cleanSched,
                 Datasets = training.Datasets ?? new List<DatasetPackSelection>(),
+                BaseModelTag = training.BaseModelTag ?? "",
+                BaseModelDigest = training.BaseModelDigest ?? "",
                 AutoPackRationale = training.AutoPackRationale ?? ""
             },
             Routing = cleanRouting

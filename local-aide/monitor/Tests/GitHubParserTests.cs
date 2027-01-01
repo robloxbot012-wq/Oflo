@@ -107,4 +107,30 @@ public sealed class GitHubParserTests
         Assert.Contains(d7.DailyCadence, d => d.LocalDate == new DateOnly(2026, 12, 23) && d.Commits == 3);
         Assert.Contains(d7.TopRepos, r => r.NameWithOwner == "robloxbot012-wq/private-app" && r.Commits == 2);
     }
+
+    [Fact]
+    public void ParsePayloads_MissingGraphqlFields_ReturnsEmptyWindowsWithoutThrowing()
+    {
+        var now = new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+
+        var missingViewer = GitHubCollector.ParsePayloads("{\"errors\":[{\"message\":\"denied\"}],\"data\":null}", "[]", now);
+        Assert.Equal("", missingViewer.AccountLogin);
+        Assert.Equal(0, missingViewer.ByWindow[TimeWindow.Today].Commits);
+
+        var missingContrib = GitHubCollector.ParsePayloads(
+            "{\"data\":{\"viewer\":{\"login\":\"robloxbot012-wq\"}}}",
+            "[{\"type\":\"PushEvent\",\"repo\":{\"name\":\"robloxbot012-wq/local-aide\"}}]",
+            now);
+        Assert.Equal("robloxbot012-wq", missingContrib.AccountLogin);
+        Assert.Equal(0, missingContrib.ByWindow[TimeWindow.Days7].Pushes);
+        Assert.Empty(missingContrib.RecentPrs);
+
+        var partialNodes = GitHubCollector.ParsePayloads(
+            "{\"data\":{\"viewer\":{\"login\":\"robloxbot012-wq\",\"contributionsCollection\":{\"contributionCalendar\":{\"weeks\":[{\"contributionDays\":[{\"date\":\"2026-12-16\"},{}]}]},\"commitContributionsByRepository\":[{\"contributions\":{\"nodes\":[{\"commitCount\":2}]}}]},\"pullRequests\":{\"nodes\":[{\"title\":\"no number\"},{\"number\":3,\"createdAt\":\"2026-12-15T10:00:00Z\"}]}}}}",
+            "[]",
+            now);
+        Assert.Equal("robloxbot012-wq", partialNodes.AccountLogin);
+        Assert.Single(partialNodes.RecentPrs);
+        Assert.Equal(3, partialNodes.RecentPrs[0].Number);
+    }
 }
