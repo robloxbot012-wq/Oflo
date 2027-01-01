@@ -220,6 +220,15 @@ pub fn is_virtual_or_vpn_adapter(adapter_name: &str, description: &str, ip: IpAd
         "tun",
         "tap",
         "utun",
+        "awdl",
+        "llw",
+        "anpi",
+        "vmenet",
+        "feth",
+        "gif",
+        "stf",
+        "bridge",
+        "ipsec",
     ] {
         if name_lower.starts_with(prefix) {
             return true;
@@ -874,6 +883,147 @@ pub fn classify_linux_sysfs_adapter(
     (LinkClass::Unknown, speed, false)
 }
 
+/// Classifies a macOS BSD interface from its `ifconfig` name plus the
+/// `networksetup -listallhardwareports` "Hardware Port" label.
+///
+/// Apple radios (`awdl*`, `llw*`), VPN tunnels (`utun*`), and VM/bridge
+/// adapters are skipped. Unmapped `en*` devices fall back to Wi-Fi so a
+/// laptop `en0` is never ranked as wired Ethernet Direct.
+pub fn classify_macos_adapter(iface_name: &str, hardware_port: &str) -> (LinkClass, u64, bool) {
+    let name = iface_name.trim().to_ascii_lowercase();
+    let port = hardware_port.trim().to_ascii_lowercase();
+    if name == "lo0" || name == "lo" {
+        return (LinkClass::Loopback, 0, false);
+    }
+    if name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("utun")
+        || name.starts_with("ipsec")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("anpi")
+        || name.starts_with("vmenet")
+        || name.starts_with("feth")
+        || name.starts_with("bridge")
+        || name.starts_with("p2p")
+        || (name.starts_with("ap") && name.chars().nth(2).is_some_and(|c| c.is_ascii_digit()))
+    {
+        return (LinkClass::Unknown, 0, true);
+    }
+    if port.contains("wi-fi")
+        || port.contains("wifi")
+        || port.contains("airport")
+        || port.contains("wlan")
+        || port.contains("wireless")
+    {
+        return (LinkClass::Wifi, 0, false);
+    }
+    if port.contains("ethernet")
+        || port.contains("thunderbolt")
+        || (port.contains("usb") && (port.contains("lan") || port.contains("gigabit")))
+        || port.contains("100/1000")
+        || port.contains("gbe")
+    {
+        return (LinkClass::WiredEthernet, 0, false);
+    }
+    // Unmapped en* on Apple hardware is almost always Wi-Fi; never promote it to wired.
+    if name.starts_with("en") {
+        return (LinkClass::Wifi, 0, false);
+    }
+    (LinkClass::Unknown, 0, false)
+}
+
+/// Parses `networksetup -listallhardwareports` into `device -> hardware port`.
+pub fn parse_macos_hardware_ports(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut current_port = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Hardware Port:") {
+            current_port = rest.trim().to_string();
+        } else if let Some(rest) = t.strip_prefix("Device:") {
+            let dev = rest.trim().to_string();
+            if !dev.is_empty() && !current_port.is_empty() {
+                map.insert(dev, current_port.clone());
+            }
+        }
+    }
+    map
+}
+
+fn parse_macos_inet_line(line: &str) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let rest = line.trim().strip_prefix("inet ")?;
+    let mut parts = rest.split_whitespace();
+    let ip: Ipv4Addr = parts.next()?.parse().ok()?;
+    let mut mask_hex: Option<&str> = None;
+    let mut broadcast: Option<Ipv4Addr> = None;
+    while let Some(tok) = parts.next() {
+        if tok == "netmask" {
+            mask_hex = parts.next();
+        } else if tok == "broadcast" {
+            broadcast = parts.next().and_then(|s| s.parse().ok());
+        }
+    }
+    if let Some(bcast) = broadcast {
+        return Some((ip, bcast));
+    }
+    let hex = mask_hex?.trim_start_matches("0x");
+    let mask = u32::from_str_radix(hex, 16).ok()?;
+    let ip_u = u32::from_be_bytes(ip.octets());
+    Some((ip, Ipv4Addr::from((ip_u | !mask).to_be_bytes())))
+}
+
+/// Parses BSD `ifconfig -a` IPv4 rows. `usable` is true when flags contain `UP`
+/// and no `status: inactive` line was recorded for that iface.
+pub fn parse_macos_ifconfig_ipv4(text: &str) -> Vec<(String, bool, Ipv4Addr, Ipv4Addr)> {
+    let mut results = Vec::new();
+    let mut name = String::new();
+    let mut up = false;
+    let mut inactive = false;
+    let mut addrs: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::new();
+
+    let flush = |name: &mut String,
+                 up: &mut bool,
+                 inactive: &mut bool,
+                 addrs: &mut Vec<(Ipv4Addr, Ipv4Addr)>,
+                 results: &mut Vec<(String, bool, Ipv4Addr, Ipv4Addr)>| {
+        if !name.is_empty() {
+            let usable = *up && !*inactive;
+            for (ip, bcast) in addrs.drain(..) {
+                results.push((name.clone(), usable, ip, bcast));
+            }
+        }
+        name.clear();
+        *up = false;
+        *inactive = false;
+        addrs.clear();
+    };
+
+    for line in text.lines() {
+        if !line.is_empty() && !line.starts_with([' ', '\t']) {
+            if let Some((raw_name, rest)) = line.split_once(':') {
+                if rest.contains("flags=") || line.contains("flags=") {
+                    flush(&mut name, &mut up, &mut inactive, &mut addrs, &mut results);
+                    name = raw_name.trim().to_string();
+                    up = rest.contains("<UP") || rest.contains(",UP") || rest.contains("UP>");
+                    continue;
+                }
+            }
+        }
+        if name.is_empty() {
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(status) = trimmed.strip_prefix("status:") {
+            inactive = status.trim().eq_ignore_ascii_case("inactive");
+        } else if let Some(pair) = parse_macos_inet_line(trimmed) {
+            addrs.push(pair);
+        }
+    }
+    flush(&mut name, &mut up, &mut inactive, &mut addrs, &mut results);
+    results
+}
+
 /// Sorts interfaces Ethernet-first: `WiredEthernet` > highest `link_speed_mbps` > RFC1918 before
 /// link-local > `Wifi` > `Unknown`.
 pub fn sort_interfaces_ethernet_first(ifaces: &mut [LocalLanInterface]) {
@@ -1186,6 +1336,84 @@ fn enumerate_linux_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanI
     results
 }
 
+fn sort_cluster_lan_interfaces(results: &mut [ClusterLanInterface]) {
+    results.sort_by(|a, b| {
+        b.iface
+            .link_class
+            .priority_rank()
+            .cmp(&a.iface.link_class.priority_rank())
+            .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.iface.address.cmp(&b.iface.address))
+    });
+}
+
+/// Builds cluster-eligible macOS NICs from parsed `ifconfig` / `networksetup` text.
+pub fn cluster_ifaces_from_macos_text(
+    ifconfig_text: &str,
+    hardware_ports_text: &str,
+    include_wired_link_local: bool,
+) -> Vec<ClusterLanInterface> {
+    let port_map = parse_macos_hardware_ports(hardware_ports_text);
+    let mut results = Vec::new();
+    for (name, usable, ip, broadcast) in parse_macos_ifconfig_ipv4(ifconfig_text) {
+        if !usable {
+            continue;
+        }
+        let port = port_map.get(&name).map(|s| s.as_str()).unwrap_or("");
+        let (link_class, speed_mbps, skip) = classify_macos_adapter(&name, port);
+        if skip || link_class == LinkClass::Loopback {
+            continue;
+        }
+        let ip_addr = IpAddr::V4(ip);
+        let is_ll = is_rfc3927_link_local(ip_addr);
+        let allowed = is_rfc1918_lan(ip_addr)
+            || (include_wired_link_local && is_ll && link_class == LinkClass::WiredEthernet);
+        if !allowed {
+            continue;
+        }
+        if results.iter().any(|x: &ClusterLanInterface| x.iface.address == ip) {
+            continue;
+        }
+        results.push(ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: ip,
+                broadcast,
+                link_class,
+                link_speed_mbps: speed_mbps,
+            },
+            adapter_name: name.clone(),
+            description: if port.is_empty() {
+                name.clone()
+            } else {
+                format!("{port} ({name})")
+            },
+            is_link_local: is_ll,
+        });
+    }
+    sort_cluster_lan_interfaces(&mut results);
+    results
+}
+
+#[cfg(target_os = "macos")]
+fn enumerate_macos_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanInterface> {
+    let ports = std::process::Command::new("networksetup")
+        .args(["-listallhardwareports"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let ifconfig = std::process::Command::new("ifconfig")
+        .arg("-a")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    cluster_ifaces_from_macos_text(&ifconfig, &ports, include_wired_link_local)
+}
+
 type NicSnapshotEntry = (std::time::Instant, Vec<ClusterLanInterface>);
 static NIC_SNAPSHOT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<NicSnapshotEntry>>> =
     std::sync::OnceLock::new();
@@ -1215,7 +1443,9 @@ fn enumerate_all_physical_cluster_interfaces_cached() -> Vec<ClusterLanInterface
     let raw = enumerate_windows_interfaces(true);
     #[cfg(target_os = "linux")]
     let raw = enumerate_linux_interfaces(true);
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let raw = enumerate_macos_interfaces(true);
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     let raw: Vec<ClusterLanInterface> = Vec::new();
 
     let filtered: Vec<ClusterLanInterface> = raw
@@ -1402,6 +1632,118 @@ mod tests {
             classify_linux_sysfs_adapter("tailscale0", 65534, false, -1),
             (LinkClass::Unknown, 0, true)
         );
+        assert_eq!(
+            classify_macos_adapter("en0", "Wi-Fi"),
+            (LinkClass::Wifi, 0, false)
+        );
+        assert_eq!(
+            classify_macos_adapter("en0", "Ethernet"),
+            (LinkClass::WiredEthernet, 0, false)
+        );
+        assert_eq!(
+            classify_macos_adapter("en1", "Thunderbolt Ethernet"),
+            (LinkClass::WiredEthernet, 0, false)
+        );
+        assert_eq!(
+            classify_macos_adapter("en0", ""),
+            (LinkClass::Wifi, 0, false)
+        );
+        assert_eq!(
+            classify_macos_adapter("awdl0", "Wi-Fi"),
+            (LinkClass::Unknown, 0, true)
+        );
+        assert_eq!(
+            classify_macos_adapter("utun2", ""),
+            (LinkClass::Unknown, 0, true)
+        );
+        assert_eq!(
+            classify_macos_adapter("anpi0", "Apple USB"),
+            (LinkClass::Unknown, 0, true)
+        );
+        assert_eq!(
+            classify_macos_adapter("bridge0", "Thunderbolt Bridge"),
+            (LinkClass::Unknown, 0, true)
+        );
+        assert!(is_virtual_or_vpn_adapter(
+            "awdl0",
+            "awdl0",
+            "169.254.12.1".parse().unwrap()
+        ));
+        assert!(is_virtual_or_vpn_adapter(
+            "utun0",
+            "utun0",
+            "10.8.0.2".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn macos_ifconfig_and_hardware_port_parsing_skips_inactive_virtuals_and_keeps_rfc1918() {
+        let ifconfig = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+awdl0: flags=8863<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 169.254.20.4 netmask 0xffff0000 broadcast 169.254.255.255
+anpi0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	status: inactive
+	inet 169.254.1.1 netmask 0xffff0000 broadcast 169.254.255.255
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+	status: active
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 10.0.0.8 netmask 0xff000000 broadcast 10.255.255.255
+	status: active
+en4: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	status: inactive
+	inet 192.168.137.2 netmask 0xffffff00 broadcast 192.168.137.255
+";
+        let ports = "\
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: aa:bb:cc:dd:ee:ff
+
+Hardware Port: Ethernet
+Device: en1
+Ethernet Address: 11:22:33:44:55:66
+
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: 00:11:22:33:44:55
+";
+        let parsed = parse_macos_ifconfig_ipv4(ifconfig);
+        assert!(parsed.iter().any(|(n, usable, ip, _)| {
+            n == "en0" && *usable && *ip == Ipv4Addr::new(192, 168, 1, 42)
+        }));
+        assert!(parsed.iter().any(|(n, usable, _, _)| n == "en4" && !*usable));
+        assert!(parsed.iter().any(|(n, usable, _, _)| n == "anpi0" && !*usable));
+
+        let ifaces = cluster_ifaces_from_macos_text(ifconfig, ports, true);
+        let names: Vec<&str> = ifaces.iter().map(|c| c.adapter_name.as_str()).collect();
+        assert_eq!(names, vec!["en1", "en0"]);
+        assert_eq!(ifaces[0].iface.link_class, LinkClass::WiredEthernet);
+        assert_eq!(ifaces[0].iface.address, Ipv4Addr::new(10, 0, 0, 8));
+        assert_eq!(ifaces[1].iface.link_class, LinkClass::Wifi);
+        assert_eq!(ifaces[1].iface.address, Ipv4Addr::new(192, 168, 1, 42));
+        assert!(!ifaces.iter().any(|c| c.adapter_name.starts_with("awdl")));
+        assert!(!ifaces.iter().any(|c| c.adapter_name == "en4"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_nic_enumeration_skips_virtual_adapters() {
+        let ifaces = get_local_cluster_interfaces(ClusterTransportMode::Auto, None);
+        for c in &ifaces {
+            let ip = IpAddr::V4(c.iface.address);
+            assert!(
+                is_rfc1918_lan(ip)
+                    || (c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet)
+            );
+            let n = c.adapter_name.to_ascii_lowercase();
+            assert!(!n.starts_with("awdl"));
+            assert!(!n.starts_with("utun"));
+            assert!(!n.starts_with("anpi"));
+            assert!(!n.starts_with("bridge"));
+            assert_ne!(n, "lo0");
+        }
     }
 
     #[test]

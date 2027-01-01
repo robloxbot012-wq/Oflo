@@ -32,6 +32,11 @@ public sealed class ConnectionResilienceOverhaulTests
         // USB-C / Thunderbolt Ethernet adapters sometimes surface as Unknown interface type on Windows.
         Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "Realtek USB GbE Family Controller", "Ethernet 2"));
         Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "Thunderbolt Networking", "Thunderbolt"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "awdl0", "awdl0"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "utun2", "utun2"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "anpi0", "anpi0"));
+        Assert.Equal((ClusterLinkClass.Wifi, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Wireless80211, "AirPort", "en0"));
+        Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Ethernet", "en0"));
     }
 
     [Fact]

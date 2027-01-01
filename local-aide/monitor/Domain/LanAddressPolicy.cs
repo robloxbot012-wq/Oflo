@@ -214,9 +214,24 @@ public static class LanAddressPolicy
         if (isVpn)
             return (ClusterLinkClass.Unknown, true);
 
+        string nameLower = (name ?? "").Trim().ToLowerInvariant();
+        bool isMacVirtual = nameLower.StartsWith("awdl", StringComparison.Ordinal)
+            || nameLower.StartsWith("llw", StringComparison.Ordinal)
+            || nameLower.StartsWith("utun", StringComparison.Ordinal)
+            || nameLower.StartsWith("anpi", StringComparison.Ordinal)
+            || nameLower.StartsWith("gif", StringComparison.Ordinal)
+            || nameLower.StartsWith("stf", StringComparison.Ordinal)
+            || nameLower.StartsWith("vmenet", StringComparison.Ordinal)
+            || nameLower.StartsWith("feth", StringComparison.Ordinal)
+            || nameLower.StartsWith("bridge", StringComparison.Ordinal)
+            || nameLower.StartsWith("ipsec", StringComparison.Ordinal);
+        if (isMacVirtual)
+            return (ClusterLinkClass.Unknown, true);
+
         bool looksWireless = nicType == NetworkInterfaceType.Wireless80211
             || combined.Contains("wi-fi")
             || combined.Contains("wifi")
+            || combined.Contains("airport")
             || combined.Contains("wireless")
             || combined.Contains("802.11")
             || combined.Contains("wlan");

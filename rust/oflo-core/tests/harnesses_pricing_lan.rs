@@ -6,8 +6,8 @@ use oflo_core::connectors::contrast_ratio;
 use oflo_core::discovery::discover_environment;
 use oflo_core::github::{parse_github_payloads, DeviceFlowPollOutcome, GitHubAuthService};
 use oflo_core::harnesses::{
-    embedded_registry, strip_json_comments_and_trailing_commas, EnvPathOverrides,
-    HarnessRegistryService,
+    embedded_registry, executable_search_names, native_mcp_binary_name,
+    strip_json_comments_and_trailing_commas, EnvPathOverrides, HarnessRegistryService,
 };
 use oflo_core::cluster::supervisor::{start_cluster_daemon, ClusterSupervisorState};
 use oflo_core::lan_discovery::try_parse_beacon_datagram;
@@ -80,6 +80,30 @@ fn harnesses_v2_all_14_declared_and_wcag_aa_contrast_verified() {
             h.accent_color_light,
             light_ratio
         );
+    }
+
+    let expected_mcp = if cfg!(windows) { "oflo-mcp.exe" } else { "oflo-mcp" };
+    assert_eq!(native_mcp_binary_name("oflo-mcp.exe"), expected_mcp);
+    assert_eq!(native_mcp_binary_name(""), expected_mcp);
+    if cfg!(windows) {
+        assert_eq!(executable_search_names("Cursor.exe"), vec!["Cursor.exe"]);
+    } else {
+        assert_eq!(
+            executable_search_names("Cursor.exe"),
+            vec!["Cursor.exe".to_string(), "cursor".to_string()]
+        );
+        assert_eq!(
+            executable_search_names("code.cmd"),
+            vec!["code.cmd".to_string(), "code".to_string()]
+        );
+        assert!(reg
+            .harnesses
+            .iter()
+            .find(|h| h.id == "cursor")
+            .unwrap()
+            .executables
+            .iter()
+            .any(|e| e == "cursor"));
     }
 
     // Verify Zed declares BOTH threads.db paths

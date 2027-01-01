@@ -63,6 +63,29 @@ public class HarnessRegistryIdempotencyTests : IDisposable
     }
 
     [Fact]
+    public void ExpandPathTemplate_HonorsHomeWhenUserProfileUnset_AndUnixExecutableAliases()
+    {
+        var svc = CreateService();
+        svc.EnvVarOverride = key => key switch
+        {
+            "HOME" => _userProfile,
+            "APPDATA" => _appData,
+            "LOCALAPPDATA" => _localAppData,
+            _ => null
+        };
+
+        string expanded = svc.ExpandPathTemplate("{home}/.cursor", "");
+        Assert.Equal(Path.Combine(_userProfile, ".cursor"), expanded);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var names = HarnessRegistryService.ExecutableSearchNames("Cursor.exe");
+            Assert.Contains("Cursor.exe", names);
+            Assert.Contains("cursor", names);
+        }
+    }
+
+    [Fact]
     public void StripJsonCommentsAndTrailingCommas_PreservesUrlsInsideStrings()
     {
         string jsonc =

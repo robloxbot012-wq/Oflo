@@ -55,7 +55,7 @@ Offload's 14 built-in harnesses are driven declaratively by [`harnesses.json`](h
 }
 ```
 
-2. **Supported path tokens:** `{userProfile}`, `{appData}`, `{localAppData}`, `{detectedPath}` (for VS Code/Cursor/Windsurf extension storage).
+2. **Supported path tokens:** `{userProfile}`, `{appData}`, `{localAppData}`, `{detectedPath}` (for VS Code/Cursor/Windsurf extension storage). `{userProfile}` also expands from `HOME` on macOS/Linux. Absolute `/Applications/*.app` detect paths are allowed. On Unix, Windows `*.exe` / `*.cmd` executable names also search the unsuffixed PATH name (`Cursor.exe` → `cursor`), and `mcpBinaryName` `oflo-mcp.exe` resolves to `oflo-mcp`.
 3. **Supported `entryShape` values:** `standard-stdio`, `vscode-stdio`, `cline-stdio`, `codex-toml`, `opencode-local`, `continue-yaml`, `aider-yaml`, `zed-context-server`. If your tool requires a new config shape or session/usage parser, wire it cleanly in `local-aide/monitor/Services/` and add unit tests in `local-aide/monitor/Tests/`.
 4. **Honest telemetry rule:** Never fabricate token counts or transcripts. If a harness encrypts or omits usage logs, set `"provenance": "unavailable"` (see the `windsurf` entry in `harnesses.json`) so Offload reports honest status while tracking exact local offload savings.
 5. **Update docs & tests:** Add unit tests covering config read/write idempotency and rollback, then update the supported harnesses table in [`README.md`](README.md).

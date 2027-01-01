@@ -1343,6 +1343,20 @@ public sealed class OfloV2Tests : IDisposable
                 userProfileOverride: fakeProfile);
             Assert.Equal(Path.GetFullPath(userExe), resolvedUser);
 
+            if (!OperatingSystem.IsWindows())
+            {
+                string unixCase = MakeSubdir("rust-mcp-unix");
+                string unixBinDir = Path.Combine(unixCase, "rust", "bin");
+                Directory.CreateDirectory(unixBinDir);
+                string unixBin = Path.Combine(unixBinDir, "oflo-mcp");
+                File.WriteAllText(unixBin, "stub");
+                string? resolvedUnix = EngineOrchestratorService.ResolveRustMcpExe(
+                    configStore: null,
+                    repoRootOverride: unixCase,
+                    userProfileOverride: MakeSubdir("empty-profile-unix"));
+                Assert.Equal(Path.GetFullPath(unixBin), resolvedUnix);
+            }
+
             // 2b. LanStatsServer.ResolveRustMcpExe() resolves cleanly via OfloConfigStore
             string srvStateDir = MakeSubdir("rust-mcp-srv-state");
             var srvStore = new OfloConfigStore(srvStateDir, repoRootOverride: repoCase);

@@ -564,9 +564,16 @@ public sealed class HarnessRegistryService
     public string ExpandPathTemplate(string? template, string detectedPath)
     {
         if (string.IsNullOrWhiteSpace(template)) return "";
-        string home = GetEnv("USERPROFILE") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string appData = GetEnv("APPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        string localAppData = GetEnv("LOCALAPPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string home = FirstNonEmpty(
+            GetEnv("USERPROFILE"),
+            GetEnv("HOME"),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        string appData = FirstNonEmpty(
+            GetEnv("APPDATA"),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        string localAppData = FirstNonEmpty(
+            GetEnv("LOCALAPPDATA"),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
 
         string s = template
             .Replace("{userProfile}", home, StringComparison.OrdinalIgnoreCase)
@@ -1175,16 +1182,31 @@ public sealed class HarnessRegistryService
         if (!string.IsNullOrWhiteSpace(explicitNode))
             return (explicitNode.Trim(), new[] { ResolveMcpScriptPath(doc) });
 
-        string binName = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName;
-        foreach (string candidate in new[]
+        string declared = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName.Trim();
+        var names = new List<string>();
+        foreach (string n in EngineOrchestratorService.NativeMcpBinaryFileNames())
         {
-            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", binName),
-            Path.Combine(AppContext.BaseDirectory, binName),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", binName)
+            if (!names.Contains(n, StringComparer.OrdinalIgnoreCase))
+                names.Add(n);
+        }
+        if (!names.Contains(declared, StringComparer.OrdinalIgnoreCase))
+            names.Add(declared);
+
+        foreach (string dir in new[]
+        {
+            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin"),
+            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "target", "release"),
+            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "target", "debug"),
+            AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin")
         })
         {
-            if (File.Exists(candidate))
-                return (candidate, Array.Empty<string>());
+            foreach (string name in names)
+            {
+                string candidate = Path.Combine(dir, name);
+                if (File.Exists(candidate))
+                    return (candidate, Array.Empty<string>());
+            }
         }
 
         return (ResolveNodeExecutable(), new[] { ResolveMcpScriptPath(doc) });
@@ -1362,18 +1384,56 @@ public sealed class HarnessRegistryService
     private string? GetEnv(string name)
         => EnvVarOverride != null ? EnvVarOverride(name) : Environment.GetEnvironmentVariable(name);
 
+    internal static IReadOnlyList<string> ExecutableSearchNames(string exe)
+    {
+        var names = new List<string> { exe };
+        if (OperatingSystem.IsWindows())
+            return names;
+
+        string stem = exe;
+        foreach (string suffix in new[] { ".cmd", ".bat", ".exe" })
+        {
+            if (stem.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                stem = stem[..^suffix.Length];
+                break;
+            }
+        }
+        if (!string.Equals(stem, exe, StringComparison.Ordinal))
+        {
+            names.Add(stem);
+            string lower = stem.ToLowerInvariant();
+            if (!names.Contains(lower, StringComparer.Ordinal))
+                names.Add(lower);
+        }
+        return names;
+    }
+
+    private static string FirstNonEmpty(params string?[] values)
+    {
+        foreach (string? v in values)
+        {
+            if (!string.IsNullOrWhiteSpace(v))
+                return v;
+        }
+        return "";
+    }
+
     private string? FindExecutableOnPath(string exe)
     {
         string? pathEnv = GetEnv("PATH");
         if (string.IsNullOrWhiteSpace(pathEnv)) return null;
-        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        foreach (string name in ExecutableSearchNames(exe))
         {
-            try
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
             {
-                string candidate = Path.Combine(dir.Trim().Trim('"'), exe);
-                if (File.Exists(candidate)) return candidate;
+                try
+                {
+                    string candidate = Path.Combine(dir.Trim().Trim('"'), name);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
             }
-            catch { }
         }
         return null;
     }

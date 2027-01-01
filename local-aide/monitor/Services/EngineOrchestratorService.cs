@@ -173,7 +173,8 @@ public sealed class EngineOrchestratorService : IDisposable
         string? repoRootOverride = null,
         string? userProfileOverride = null)
     {
-        string? envExe = Environment.GetEnvironmentVariable("OFLO_MCP_EXE");
+        string? envExe = Environment.GetEnvironmentVariable("OFLO_MCP_EXE")
+            ?? Environment.GetEnvironmentVariable("OFLO_MCP_BIN");
         if (!string.IsNullOrWhiteSpace(envExe) && File.Exists(envExe.Trim()))
             return envExe.Trim();
 
@@ -183,29 +184,36 @@ public sealed class EngineOrchestratorService : IDisposable
 
         var candidates = new List<string>();
 
+        void AddMcpDir(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            foreach (string name in NativeMcpBinaryFileNames())
+                candidates.Add(Path.Combine(dir, name));
+        }
+
         string? repoRoot = !string.IsNullOrWhiteSpace(repoRootOverride)
             ? repoRootOverride
             : configStore?.ResolveRepoRoot();
         if (!string.IsNullOrWhiteSpace(repoRoot))
         {
-            candidates.Add(Path.Combine(repoRoot, "rust", "bin", "oflo-mcp.exe"));
+            AddMcpDir(Path.Combine(repoRoot, "rust", "bin"));
         }
 
         if (!string.IsNullOrWhiteSpace(userProfile))
         {
-            candidates.Add(Path.Combine(userProfile, "local-aide", "bin", "oflo-mcp.exe"));
+            AddMcpDir(Path.Combine(userProfile, "local-aide", "bin"));
         }
 
         // Side-by-side with Oflo.exe (packaged release installs) & upward repo discovery
         if (!string.IsNullOrWhiteSpace(AppContext.BaseDirectory))
         {
-            candidates.Add(Path.Combine(AppContext.BaseDirectory, "oflo-mcp.exe"));
+            AddMcpDir(AppContext.BaseDirectory);
             try
             {
                 var dir = new DirectoryInfo(AppContext.BaseDirectory);
                 for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
                 {
-                    candidates.Add(Path.Combine(dir.FullName, "rust", "bin", "oflo-mcp.exe"));
+                    AddMcpDir(Path.Combine(dir.FullName, "rust", "bin"));
                 }
             }
             catch { }
@@ -213,7 +221,8 @@ public sealed class EngineOrchestratorService : IDisposable
 
         if (!string.IsNullOrWhiteSpace(repoRoot))
         {
-            candidates.Add(Path.Combine(repoRoot, "rust", "target", "release", "oflo-mcp.exe"));
+            AddMcpDir(Path.Combine(repoRoot, "rust", "target", "release"));
+            AddMcpDir(Path.Combine(repoRoot, "rust", "target", "debug"));
         }
 
         string? bestPath = null;
@@ -237,6 +246,23 @@ public sealed class EngineOrchestratorService : IDisposable
         }
 
         return bestPath;
+    }
+
+    /// <summary>
+    /// Native coordinator binary names. Windows always uses <c>oflo-mcp.exe</c>;
+    /// macOS/Linux prefer unsuffixed <c>oflo-mcp</c> and still accept the .exe name.
+    /// </summary>
+    internal static IReadOnlyList<string> NativeMcpBinaryFileNames()
+    {
+        if (OperatingSystem.IsWindows())
+            return new[] { "oflo-mcp.exe" };
+        return new[] { "oflo-mcp", "oflo-mcp.exe" };
+    }
+
+    internal static bool IsNativeMcpBinary(string? pathOrName)
+    {
+        string name = Path.GetFileNameWithoutExtension(pathOrName ?? "");
+        return name.Equals("oflo-mcp", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string[] BuildRustSwitchEngineArgs(

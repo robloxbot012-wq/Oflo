@@ -86,13 +86,57 @@ impl EnvPathOverrides {
 
     pub fn find_executable(&self, exe: &str) -> Option<PathBuf> {
         let dirs = self.path_dirs.as_ref()?;
-        for d in dirs {
-            let candidate = d.join(exe);
-            if candidate.is_file() {
-                return Some(candidate);
+        for name in executable_search_names(exe) {
+            for d in dirs {
+                let candidate = d.join(&name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
         None
+    }
+}
+
+/// Windows harness registries declare `*.exe` / `*.cmd`. On macOS/Linux also
+/// search the unsuffixed PATH name (`Cursor.exe` → `cursor`).
+pub fn executable_search_names(exe: &str) -> Vec<String> {
+    let mut names = vec![exe.to_string()];
+    if cfg!(windows) {
+        return names;
+    }
+    let lower = exe.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".cmd")
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".exe"))
+        .unwrap_or(&lower);
+    if stem != exe {
+        names.push(stem.to_string());
+    }
+    names
+}
+
+/// `harnesses.json` ships `mcpBinaryName: "oflo-mcp.exe"`. On Unix the native
+/// coordinator binary is `oflo-mcp` — never look for the Windows filename.
+pub fn native_mcp_binary_name(declared: &str) -> String {
+    let declared = declared.trim();
+    if cfg!(windows) {
+        if declared.is_empty() {
+            "oflo-mcp.exe".to_string()
+        } else {
+            declared.to_string()
+        }
+    } else {
+        let raw = if declared.is_empty() {
+            "oflo-mcp"
+        } else {
+            declared
+        };
+        raw.strip_suffix(".exe")
+            .or_else(|| raw.strip_suffix(".EXE"))
+            .unwrap_or(raw)
+            .to_string()
     }
 }
 
@@ -547,49 +591,44 @@ impl HarnessRegistryService {
     }
 
     fn resolve_mcp_command(&self, doc: &HarnessRegistryDocument) -> (String, Vec<String>) {
-        // Pure native Rust `oflo-mcp.exe` (zero Node.js script fallback)
-        let bin_name = if doc.universal.mcp_binary_name.trim().is_empty() {
-            if cfg!(windows) {
-                "oflo-mcp.exe"
-            } else {
-                "oflo-mcp"
-            }
-        } else {
-            doc.universal.mcp_binary_name.trim()
-        };
+        let bin_name = native_mcp_binary_name(&doc.universal.mcp_binary_name);
+        let mut names = vec![bin_name.clone()];
+        if !cfg!(windows) && bin_name != "oflo-mcp.exe" {
+            names.push("oflo-mcp.exe".to_string());
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join(bin_name);
-                if sibling.is_file() {
-                    return (sibling.to_string_lossy().to_string(), Vec::new());
+                for name in &names {
+                    let sibling = dir.join(name);
+                    if sibling.is_file() {
+                        return (sibling.to_string_lossy().to_string(), Vec::new());
+                    }
                 }
             }
         }
         let repo_root = self.config_store.resolve_repo_root();
-        for candidate in [
-            repo_root.join("rust").join("bin").join(bin_name),
-            repo_root
-                .join("rust")
-                .join("target")
-                .join("release")
-                .join(bin_name),
-            repo_root
-                .join("rust")
-                .join("target")
-                .join("debug")
-                .join(bin_name),
-        ] {
-            if candidate.is_file() {
-                return (candidate.to_string_lossy().to_string(), Vec::new());
+        let dirs = [
+            repo_root.join("rust").join("bin"),
+            repo_root.join("rust").join("target").join("release"),
+            repo_root.join("rust").join("target").join("debug"),
+        ];
+        for dir in &dirs {
+            for name in &names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return (candidate.to_string_lossy().to_string(), Vec::new());
+                }
             }
         }
         if let Some(home) = dirs::home_dir() {
-            let user_bin = home.join("local-aide").join("bin").join(bin_name);
-            if user_bin.is_file() {
-                return (user_bin.to_string_lossy().to_string(), Vec::new());
+            for name in &names {
+                let user_bin = home.join("local-aide").join("bin").join(name);
+                if user_bin.is_file() {
+                    return (user_bin.to_string_lossy().to_string(), Vec::new());
+                }
             }
         }
-        (bin_name.to_string(), Vec::new())
+        (bin_name, Vec::new())
     }
 
     fn create_backup(&self, harness_id: &str, action: &str, config_path: &Path) -> Option<String> {

@@ -62,9 +62,10 @@
       "detectPaths": [
         "{userProfile}/.cursor",
         "{localAppData}/Programs/cursor",
-        "{appData}/Cursor/User"
+        "{appData}/Cursor/User",
+        "/Applications/Cursor.app"
       ],
-      "executables": ["cursor.cmd", "Cursor.exe"],
+      "executables": ["cursor.cmd", "Cursor.exe", "cursor"],
       "capabilities": ["mcp", "hooks", "rules", "skills", "agents", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -111,7 +112,7 @@
         "{userProfile}/.claude",
         "{userProfile}/.claude.json"
       ],
-      "executables": ["claude.exe", "claude.cmd"],
+      "executables": ["claude.exe", "claude.cmd", "claude"],
       "capabilities": ["mcp", "hooks", "rules", "skills", "agents"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": false,
@@ -152,7 +153,7 @@
       "detectPaths": [
         "{userProfile}/.codex"
       ],
-      "executables": ["codex.exe", "codex.cmd"],
+      "executables": ["codex.exe", "codex.cmd", "codex"],
       "capabilities": ["mcp", "hooks", "rules", "skills", "agents", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -192,9 +193,10 @@
       "accentColorLight": "#0063A3",
       "detectPaths": [
         "{appData}/Code/User",
-        "{localAppData}/Programs/Microsoft VS Code"
+        "{localAppData}/Programs/Microsoft VS Code",
+        "/Applications/Visual Studio Code.app"
       ],
-      "executables": ["code.cmd", "Code.exe"],
+      "executables": ["code.cmd", "Code.exe", "code"],
       "capabilities": ["mcp", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -234,9 +236,10 @@
       "accentColorLight": "#0E7490",
       "detectPaths": [
         "{userProfile}/.codeium/windsurf",
-        "{localAppData}/Programs/Windsurf"
+        "{localAppData}/Programs/Windsurf",
+        "/Applications/Windsurf.app"
       ],
-      "executables": ["Windsurf.exe"],
+      "executables": ["Windsurf.exe", "windsurf"],
       "capabilities": ["mcp", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -322,7 +325,7 @@
         "{appData}/opencode",
         "{localAppData}/opencode"
       ],
-      "executables": ["opencode.exe", "opencode.cmd"],
+      "executables": ["opencode.exe", "opencode.cmd", "opencode"],
       "capabilities": ["mcp", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -461,7 +464,7 @@
         "{userProfile}/.aider.chat.history.md",
         "{userProfile}/.aider"
       ],
-      "executables": ["aider.exe", "aider.cmd"],
+      "executables": ["aider.exe", "aider.cmd", "aider"],
       "capabilities": ["openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -502,9 +505,10 @@
       "detectPaths": [
         "{appData}/Zed",
         "{localAppData}/Zed",
-        "{localAppData}/Programs/Zed"
+        "{localAppData}/Programs/Zed",
+        "/Applications/Zed.app"
       ],
-      "executables": ["zed.exe", "Zed.exe"],
+      "executables": ["zed.exe", "Zed.exe", "zed"],
       "capabilities": ["mcp", "openaiBaseUrl"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": true,
@@ -558,7 +562,7 @@
         "{userProfile}/.gemini/tmp",
         "{userProfile}/.gemini/cli"
       ],
-      "executables": ["gemini.cmd", "gemini.exe"],
+      "executables": ["gemini.cmd", "gemini.exe", "gemini"],
       "capabilities": ["mcp"],
       "mcpServerKey": "local-aide",
       "openaiCompatible": false,
