@@ -697,6 +697,19 @@ async fn live_axum_routing_endpoints_control_client_and_lan_auth() {
         .unwrap();
     assert_eq!(invalid.status().as_u16(), 400);
 
+    // maxLocalRetries/safeKvPercent must clamp in u64 space; `as u8` previously wrapped 256 -> 0.
+    let clamped = http
+        .post(format!("http://127.0.0.1:{port}/oflo/routing"))
+        .bearer_auth(&token)
+        .json(&json!({ "maxLocalRetries": 256, "safeKvPercent": 256 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(clamped.status().is_success());
+    let clamped_body: OfloRoutingConfigResponse = clamped.json().await.unwrap();
+    assert_eq!(clamped_body.routing.max_local_retries, 5);
+    assert_eq!(clamped_body.routing.safe_kv_percent, 95);
+
     // 5. Tailscale CGNAT rejected with 403 before network call; RFC1918 requires Bearer token
     let ts_res = client.get_routing_config(Some("100.64.0.1"), Some(port), None).await;
     assert!(!ts_res.ok);

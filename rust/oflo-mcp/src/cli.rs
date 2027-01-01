@@ -30,6 +30,55 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Returns the first non-flag argument, skipping flags and the values of `value_flags`.
+/// Prevents `--host 127.0.0.1` from being treated as a repo id, model id, or job id.
+pub(crate) fn first_positional_arg(args: &[String], value_flags: &[&str]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return args
+                .get(i + 1)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if a.starts_with("--") {
+            if a.contains('=') {
+                i += 1;
+                continue;
+            }
+            if value_flags.iter().any(|flag| *flag == a) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let trimmed = a.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+const MODELS_VALUE_FLAGS: &[&str] = &[
+    "--host",
+    "--port",
+    "--repo",
+    "--revision",
+    "--token",
+    "--variant",
+    "--quant",
+    "--file",
+    "--dir",
+];
+
 pub fn cmd_connect(args: &[String]) -> i32 {
     let target = args.first().map(String::as_str).unwrap_or("").trim();
     if target.is_empty() {
@@ -177,10 +226,19 @@ pub async fn cmd_models(args: &[String]) -> i32 {
         .map(|e| (e.monitor_base_url.clone(), e.bearer_token.clone()))
         .unwrap_or_else(|| ("http://127.0.0.1:11438".to_string(), None));
     let host_override = flag_of("--host");
-    let port_override = flag_of("--port")
-        .or_else(|| env::var("OFLO_CONTROL_PORT").ok())
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0);
+    let port_override = match flag_of("--port") {
+        Some(raw) => match raw.trim().parse::<u16>().ok().filter(|&p| p > 0) {
+            Some(p) => Some(p),
+            None => {
+                eprintln!("Invalid --port '{raw}'. Expected 1..65535.");
+                return 2;
+            }
+        },
+        None => env::var("OFLO_CONTROL_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0),
+    };
     let ctrl_base = if host_override.is_some() || port_override.is_some() {
         let h = host_override.unwrap_or_else(|| "127.0.0.1".to_string());
         let p = port_override.unwrap_or(11438);
@@ -232,11 +290,7 @@ pub async fn cmd_models(args: &[String]) -> i32 {
             0
         }
         "inspect" => {
-            let Some(repo) = rest
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .cloned()
-                .or_else(|| flag_of("--repo"))
+            let Some(repo) = first_positional_arg(rest, MODELS_VALUE_FLAGS).or_else(|| flag_of("--repo"))
             else {
                 eprintln!("Usage: oflo-mcp models inspect <hf-repo-id> [--token <hf_token>]");
                 return 2;
@@ -265,11 +319,7 @@ pub async fn cmd_models(args: &[String]) -> i32 {
             if res.ok { 0 } else { 1 }
         }
         "pull" | "download" => {
-            let Some(repo) = rest
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .cloned()
-                .or_else(|| flag_of("--repo"))
+            let Some(repo) = first_positional_arg(rest, MODELS_VALUE_FLAGS).or_else(|| flag_of("--repo"))
             else {
                 eprintln!("Usage: oflo-mcp models pull <hf-repo-id> [--variant <quant>] [--file <name.gguf>] [--dir <target_dir>] [--token <hf_token>]");
                 return 2;
@@ -320,7 +370,7 @@ pub async fn cmd_models(args: &[String]) -> i32 {
             }
         }
         "cancel" => {
-            let Some(job_id) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            let Some(job_id) = first_positional_arg(rest, MODELS_VALUE_FLAGS) else {
                 eprintln!("Usage: oflo-mcp models cancel <job_id>");
                 return 2;
             };
@@ -341,7 +391,7 @@ pub async fn cmd_models(args: &[String]) -> i32 {
             }
         }
         "use" | "select" => {
-            let Some(model_id) = rest.iter().find(|a| !a.starts_with('-')).cloned() else {
+            let Some(model_id) = first_positional_arg(rest, MODELS_VALUE_FLAGS) else {
                 eprintln!("Usage: oflo-mcp models use <model_id>");
                 return 2;
             };
@@ -1264,13 +1314,28 @@ pub fn execute_graphify_roi_command(
             }
             "--max" => {
                 i += 1;
-                if i < args.len() {
-                    if let Ok(n) = args[i].trim().parse::<usize>() {
-                        max_results = n.clamp(1, 20);
-                    }
+                if i >= args.len() {
+                    return Err((2, "Missing integer value for --max".into()));
                 }
+                let n = args[i]
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max value '{}'", args[i]))
+                    .map_err(|m| (2, m))?;
+                max_results = n.clamp(1, 20);
+            }
+            other if other.starts_with("--max=") => {
+                let raw = other["--max=".len()..].trim();
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max value '{raw}'"))
+                    .map_err(|m| (2, m))?;
+                max_results = n.clamp(1, 20);
             }
             "--json" => {}
+            other if other.starts_with('-') => {
+                return Err((2, format!("Unknown flag '{other}' for 'oflo-mcp graphify-roi'")));
+            }
             _ => {}
         }
         i += 1;
@@ -2899,13 +2964,28 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
             }
             "--max-cases" => {
                 i += 1;
-                if i < args.len() {
-                    if let Ok(n) = args[i].trim().parse::<usize>() {
-                        max_cases = Some(n);
-                    }
+                if i >= args.len() {
+                    return Err((2, "Missing integer value for --max-cases".into()));
                 }
+                let n = args[i]
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max-cases value '{}'", args[i]))
+                    .map_err(|m| (2, m))?;
+                max_cases = Some(n);
+            }
+            other if other.starts_with("--max-cases=") => {
+                let raw = other["--max-cases=".len()..].trim();
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max-cases value '{raw}'"))
+                    .map_err(|m| (2, m))?;
+                max_cases = Some(n);
             }
             "--json" => {}
+            other if other.starts_with('-') => {
+                return Err((2, format!("Unknown flag '{other}' for 'oflo-mcp eval-ab'")));
+            }
             _ => {}
         }
         i += 1;
@@ -3067,5 +3147,47 @@ pub async fn cmd_eval_ab(args: &[String]) -> i32 {
             );
             code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_positional_arg_skips_flag_values() {
+        let args = vec![
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--variant".into(),
+            "Q4_K_M".into(),
+            "org/model".into(),
+            "--port".into(),
+            "11438".into(),
+        ];
+        assert_eq!(
+            first_positional_arg(&args, MODELS_VALUE_FLAGS).as_deref(),
+            Some("org/model")
+        );
+    }
+
+    #[test]
+    fn first_positional_arg_does_not_treat_cancel_flags_as_job_id() {
+        let args = vec!["--host".into(), "10.0.0.8".into(), "job-42".into()];
+        assert_eq!(
+            first_positional_arg(&args, MODELS_VALUE_FLAGS).as_deref(),
+            Some("job-42")
+        );
+        let flags_only = vec!["--host".into(), "10.0.0.8".into()];
+        assert_eq!(first_positional_arg(&flags_only, MODELS_VALUE_FLAGS), None);
+    }
+
+    #[test]
+    fn graphify_roi_rejects_missing_and_invalid_max() {
+        let store = OfloConfigStore::new(std::env::temp_dir().join("oflo-cli-max-test"), None);
+        let missing = execute_graphify_roi_command(&store, &["--max".into()]);
+        assert!(missing.is_err());
+        let invalid = execute_graphify_roi_command(&store, &["--max".into(), "nope".into()]);
+        assert!(invalid.is_err());
     }
 }

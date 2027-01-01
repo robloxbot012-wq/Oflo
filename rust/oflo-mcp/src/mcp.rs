@@ -88,7 +88,7 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
             if let Ok(val) = serde_json::from_str::<Value>(clean) {
                 return Ok(Some((Framing::ContentLength, val)));
             }
-            continue;
+            return Ok(Some((Framing::ContentLength, mcp_parse_error_value())));
         }
 
         // Newline-delimited JSON
@@ -96,7 +96,18 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
         if let Ok(val) = serde_json::from_str::<Value>(clean) {
             return Ok(Some((Framing::Newline, val)));
         }
+        if clean.starts_with('{') || clean.starts_with('[') {
+            return Ok(Some((Framing::Newline, mcp_parse_error_value())));
+        }
     }
+}
+
+fn mcp_parse_error_value() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "__ofloParseError": true
+    })
 }
 
 fn parse_content_length_header(line: &str) -> Option<usize> {
@@ -133,6 +144,17 @@ pub async fn handle_jsonrpc_request(
     req: &Value,
     dispatcher: &ToolDispatcher,
 ) -> Option<Value> {
+    if req.get("__ofloParseError").and_then(Value::as_bool) == Some(true) {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32700,
+                "message": "Parse error"
+            }
+        }));
+    }
+
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id_opt = req.get("id");
     let params = req.get("params");

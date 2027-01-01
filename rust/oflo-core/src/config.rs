@@ -1003,6 +1003,9 @@ impl OfloConfigStore {
     fn sanitize(mut cfg: OfloConfig, prev: Option<&OfloConfig>) -> OfloConfig {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
+        if let Some(tokens) = cfg.slots.manual_context_tokens {
+            cfg.slots.manual_context_tokens = Some(tokens.clamp(4096, 131_072));
+        }
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
         cfg.routing.safe_kv_percent = if cfg.routing.safe_kv_percent == 0 {
             80
