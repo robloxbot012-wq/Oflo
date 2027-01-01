@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -120,7 +121,9 @@ public sealed record PromptDispatchResult(
 public sealed record OfloModelsResponse(
     [property: JsonPropertyName("models")] List<OllamaModelDescriptor> Models,
     [property: JsonPropertyName("activeModelTag")] string ActiveModelTag,
-    [property: JsonPropertyName("gpuVramTotalMb")] long GpuVramTotalMb
+    [property: JsonPropertyName("gpuVramTotalMb")] long GpuVramTotalMb,
+    [property: JsonPropertyName("catalogVersion")] ulong CatalogVersion = 0,
+    [property: JsonPropertyName("unifiedModels")] List<UnifiedModelEntry>? UnifiedModels = null
 );
 
 public sealed record OfloModelPullRequest(
@@ -131,7 +134,8 @@ public sealed record OfloModelPullStartResponse(
     [property: JsonPropertyName("ok")] bool Ok,
     [property: JsonPropertyName("tag")] string Tag,
     [property: JsonPropertyName("message")] string Message,
-    [property: JsonPropertyName("state")] ModelPullState? State = null
+    [property: JsonPropertyName("jobId")] string JobId = "",
+    [property: JsonPropertyName("state")] HfDownloadProgress? State = null
 );
 
 public sealed record OfloApplyModelRequest(
@@ -139,10 +143,10 @@ public sealed record OfloApplyModelRequest(
     [property: JsonPropertyName("slotMode")] SlotAllocationMode? SlotMode = null,
     [property: JsonPropertyName("manualSlots")] int? ManualSlots = null,
     [property: JsonPropertyName("kvCacheType")] string? KvCacheType = null,
-    [property: JsonPropertyName("allowOllamaFallback")] bool AllowOllamaFallback = true,
     [property: JsonPropertyName("restartEngine")] bool RestartEngine = true,
     [property: JsonPropertyName("contextMode")] ContextWindowMode? ContextMode = null,
-    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null,
+    [property: JsonPropertyName("strataMode")] string? StrataMode = null
 );
 
 public sealed record OfloApplySlotsRequest(
@@ -151,7 +155,8 @@ public sealed record OfloApplySlotsRequest(
     [property: JsonPropertyName("kvCacheType")] string? KvCacheType = null,
     [property: JsonPropertyName("restartEngine")] bool RestartEngine = true,
     [property: JsonPropertyName("contextMode")] ContextWindowMode? ContextMode = null,
-    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null,
+    [property: JsonPropertyName("strataMode")] string? StrataMode = null
 );
 
 public sealed record OfloTrainingConfigResponse(
@@ -615,13 +620,13 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
-    public Task<OfloApiResult<OfloModelsResponse>> GetModelsAsync(
+    public async Task<OfloApiResult<OfloModelsResponse>> GetModelsAsync(
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
         CancellationToken ct = default)
     {
-        return SendJsonAsync<OfloModelsResponse>(
+        var raw = await SendJsonAsync<JsonElement>(
             HttpMethod.Get,
             "/oflo/models",
             bodyObj: null,
@@ -630,29 +635,211 @@ public sealed class OfloControlClient : IDisposable
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
             timeout: TimeSpan.FromSeconds(15),
-            ct: ct);
+            ct: ct).ConfigureAwait(false);
+        if (!raw.Ok)
+            return OfloApiResult<OfloModelsResponse>.Fail(raw.StatusCode, raw.Error);
+
+        try
+        {
+            string rawText = raw.Data.GetRawText();
+            var parsed = JsonSerializer.Deserialize<OfloModelsResponse>(rawText, JsonOpts);
+            long gpuVramMb = parsed?.GpuVramTotalMb ?? 0;
+            string activeTag = parsed?.ActiveModelTag ?? "";
+            ulong catalogVer = parsed?.CatalogVersion ?? 0;
+
+            var root = raw.Data;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (string.IsNullOrWhiteSpace(activeTag)
+                    && (root.TryGetProperty("activeModelId", out var amEl) || root.TryGetProperty("active_model_id", out amEl))
+                    && amEl.ValueKind == JsonValueKind.String)
+                {
+                    activeTag = amEl.GetString() ?? "";
+                }
+                if (catalogVer == 0
+                    && (root.TryGetProperty("catalogVersion", out var cvEl) || root.TryGetProperty("catalog_version", out cvEl))
+                    && cvEl.TryGetUInt64(out ulong cvVal))
+                {
+                    catalogVer = cvVal;
+                }
+                if (gpuVramMb == 0
+                    && (root.TryGetProperty("gpuVramTotalMb", out var gvEl) || root.TryGetProperty("gpu_vram_total_mb", out gvEl))
+                    && gvEl.TryGetInt64(out long gvVal))
+                {
+                    gpuVramMb = gvVal;
+                }
+            }
+
+            // Rust `:11438 GET /oflo/models` returns UnifiedModelEntry items inside `models[]`
+            // (with `id`, `totalBytes`, `contextLength`, `shardState`). Project cleanly into both
+            // `UnifiedModels` and `Models` (`OllamaModelDescriptor`) whenever legacy `Tag` is absent.
+            var unified = parsed?.UnifiedModels;
+            if ((unified == null || unified.Count == 0) && root.ValueKind == JsonValueKind.Object)
+            {
+                var parsedUnified = ControlPlaneSnapshot.ParseModels(root);
+                if (parsedUnified.Count > 0)
+                    unified = parsedUnified;
+            }
+
+            var descriptors = parsed?.Models?.Where(m => m != null && !string.IsNullOrWhiteSpace(m.Tag)).ToList()
+                ?? new List<OllamaModelDescriptor>();
+            if (descriptors.Count == 0 && unified is { Count: > 0 })
+            {
+                descriptors = unified.Select(u => u.ToDescriptor(gpuVramMb)).ToList();
+            }
+
+            return OfloApiResult<OfloModelsResponse>.Success(
+                new OfloModelsResponse(descriptors, activeTag, gpuVramMb, catalogVer, unified),
+                raw.StatusCode);
+        }
+        catch (Exception ex)
+        {
+            return OfloApiResult<OfloModelsResponse>.Fail(raw.StatusCode, $"Failed to parse /oflo/models: {ex.Message}");
+        }
     }
 
-    public Task<OfloApiResult<OfloModelPullStartResponse>> PullModelAsync(
-        string tag,
-        string? hostIp = null,
-        int? monitorPort = null,
-        string? bearerToken = null,
-        CancellationToken ct = default)
-        => TriggerModelPullAsync(tag, hostIp, monitorPort, bearerToken, ct);
-
-    public Task<OfloApiResult<OfloModelPullStartResponse>> TriggerModelPullAsync(
-        string tag,
+    public async Task<OfloApiResult<HfInspectResponse>> InspectHfModelAsync(
+        string repoId,
+        string? hfToken = null,
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
         CancellationToken ct = default)
     {
-        return SendJsonAsync<OfloModelPullStartResponse>(
+        var raw = await SendControlOrRemoteJsonAsync<JsonElement>(
             HttpMethod.Post,
-            "/oflo/models/pull",
-            bodyObj: new OfloModelPullRequest((tag ?? "").Trim()),
-            includeBearer: true,
+            "/oflo/models/hf/inspect",
+            bodyObj: new { repoId = (repoId ?? "").Trim(), revision = "main", hfToken = string.IsNullOrWhiteSpace(hfToken) ? null : hfToken.Trim() },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(25),
+            ct: ct).ConfigureAwait(false);
+        if (!raw.Ok)
+            return OfloApiResult<HfInspectResponse>.Fail(raw.StatusCode, raw.Error);
+        var parsed = HfInspectResponse.ParseFlexibleJson(raw.Data.GetRawText());
+        return parsed != null
+            ? OfloApiResult<HfInspectResponse>.Success(parsed, raw.StatusCode)
+            : OfloApiResult<HfInspectResponse>.Fail(raw.StatusCode, "Failed to parse HuggingFace inspect response.");
+    }
+
+    public async Task<OfloApiResult<OfloModelPullStartResponse>> StartHfDownloadAsync(
+        HfDownloadRequest request,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var raw = await SendControlOrRemoteJsonAsync<JsonElement>(
+            HttpMethod.Post,
+            "/oflo/models/download",
+            bodyObj: request,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(20),
+            ct: ct).ConfigureAwait(false);
+        if (!raw.Ok)
+            return OfloApiResult<OfloModelPullStartResponse>.Fail(raw.StatusCode, raw.Error);
+
+        try
+        {
+            var root = raw.Data;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                bool ok = !root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.False;
+                string jobId = root.TryGetProperty("jobId", out var jEl) && jEl.ValueKind == JsonValueKind.String
+                    ? (jEl.GetString() ?? "").Trim()
+                    : (root.TryGetProperty("job_id", out var jsEl) && jsEl.ValueKind == JsonValueKind.String
+                        ? (jsEl.GetString() ?? "").Trim()
+                        : (root.TryGetProperty("tag", out var tEl) && tEl.ValueKind == JsonValueKind.String
+                            ? (tEl.GetString() ?? "").Trim()
+                            : ""));
+                string msg = root.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String
+                    ? (mEl.GetString() ?? "")
+                    : (root.TryGetProperty("statusText", out var stEl) && stEl.ValueKind == JsonValueKind.String
+                        ? (stEl.GetString() ?? "")
+                        : (root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String
+                            ? (errEl.GetString() ?? "")
+                            : ""));
+                return OfloApiResult<OfloModelPullStartResponse>.Success(
+                    new OfloModelPullStartResponse(ok, string.IsNullOrWhiteSpace(jobId) ? request.RepoId : jobId, msg),
+                    raw.StatusCode);
+            }
+        }
+        catch { }
+
+        return OfloApiResult<OfloModelPullStartResponse>.Success(
+            new OfloModelPullStartResponse(true, request.RepoId, "Download queued."),
+            raw.StatusCode);
+    }
+
+    public async Task<OfloApiResult<List<HfDownloadProgress>>> GetHfDownloadsAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var raw = await SendControlOrRemoteJsonAsync<JsonElement>(
+            HttpMethod.Get,
+            "/oflo/models/downloads",
+            bodyObj: null,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct).ConfigureAwait(false);
+
+        if (!raw.Ok)
+            return OfloApiResult<List<HfDownloadProgress>>.Fail(raw.StatusCode, raw.Error);
+
+        var list = new List<HfDownloadProgress>();
+        try
+        {
+            var root = raw.Data;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in root.EnumerateArray())
+                {
+                    var dl = ControlPlaneSnapshot.ParseSingleDownload(el);
+                    if (dl != null) list.Add(dl);
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if ((root.TryGetProperty("downloads", out var arr) || root.TryGetProperty("activeDownloads", out arr) || root.TryGetProperty("active_downloads", out arr))
+                    && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        var dl = ControlPlaneSnapshot.ParseSingleDownload(el);
+                        if (dl != null) list.Add(dl);
+                    }
+                }
+                else
+                {
+                    var single = ControlPlaneSnapshot.ParseSingleDownload(root);
+                    if (single != null) list.Add(single);
+                }
+            }
+        }
+        catch { }
+
+        return OfloApiResult<List<HfDownloadProgress>>.Success(list, raw.StatusCode);
+    }
+
+    public Task<OfloApiResult<JsonElement>> CancelHfDownloadAsync(
+        string jobId,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        string safeId = Uri.EscapeDataString((jobId ?? "").Trim());
+        return SendControlOrRemoteJsonAsync<JsonElement>(
+            HttpMethod.Post,
+            $"/oflo/models/download/{safeId}/cancel",
+            bodyObj: new { jobId = (jobId ?? "").Trim() },
             hostIpOverride: hostIp,
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
@@ -660,21 +847,324 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
-    public Task<OfloApiResult<ModelPullState>> GetPullStatusAsync(
+    public Task<OfloApiResult<JsonElement>> RescanModelsAsync(
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
         CancellationToken ct = default)
     {
-        return SendJsonAsync<ModelPullState>(
+        return SendControlOrRemoteJsonAsync<JsonElement>(
+            HttpMethod.Post,
+            "/oflo/models/scan",
+            bodyObj: new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    public async Task<OfloApiResult<ControlPlaneSnapshot>> GetControlSnapshotAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var raw = await SendControlOrRemoteJsonAsync<JsonElement>(
             HttpMethod.Get,
-            "/oflo/models/pull-status",
+            "/oflo/control/snapshot",
             bodyObj: null,
-            includeBearer: true,
             hostIpOverride: hostIp,
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
             timeout: DefaultRequestTimeout,
+            ct: ct).ConfigureAwait(false);
+        if (!raw.Ok)
+            return OfloApiResult<ControlPlaneSnapshot>.Fail(raw.StatusCode, raw.Error);
+        var snap = ControlPlaneSnapshot.ParseFlexibleJson(raw.Data.GetRawText());
+        return snap != null
+            ? OfloApiResult<ControlPlaneSnapshot>.Success(snap, raw.StatusCode)
+            : OfloApiResult<ControlPlaneSnapshot>.Fail(raw.StatusCode, "Failed to parse ControlPlaneSnapshot.");
+    }
+
+    /// <summary>
+    /// Subscribes to <c>GET /oflo/events</c> SSE on <c>127.0.0.1:11438</c> (or a specified control-plane URL)
+    /// with automatic <c>Last-Event-ID</c> resumption on disconnect so catalog updates, downloads, and readiness
+    /// changes propagate immediately with zero 12s/15s polling race.
+    /// </summary>
+    public static async Task SubscribeControlEventsAsync(
+        string baseUrl,
+        string? bearerToken,
+        Action<ControlPlaneSseEvent> onEvent,
+        CancellationToken ct,
+        HttpClient? httpClientOverride = null,
+        Func<string?>? lastEventIdGetter = null,
+        Action<string>? lastEventIdSetter = null,
+        int maxReconnectsForTest = 0)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl) || onEvent == null) return;
+        string cleanBase = baseUrl.TrimEnd('/');
+        string lastId = lastEventIdGetter?.Invoke() ?? "";
+        HttpClient? owned = null;
+        var http = httpClientOverride ?? (owned = OfloHttpClients.CreateLanClient(
+            timeout: Timeout.InfiniteTimeSpan,
+            connectTimeout: TimeSpan.FromSeconds(3)));
+
+        int backoffMs = 500;
+        int attempts = 0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                if (maxReconnectsForTest > 0 && attempts >= maxReconnectsForTest)
+                    break;
+                attempts++;
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, $"{cleanBase}/oflo/events");
+                    req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    if (!string.IsNullOrWhiteSpace(bearerToken))
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken.Trim());
+                    string curLastId = !string.IsNullOrWhiteSpace(lastId) ? lastId : (lastEventIdGetter?.Invoke() ?? "");
+                    if (!string.IsNullOrWhiteSpace(curLastId))
+                        req.Headers.TryAddWithoutValidation("Last-Event-ID", curLastId);
+
+                    using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                        backoffMs = Math.Min(10_000, backoffMs * 2);
+                        continue;
+                    }
+
+                    backoffMs = 500;
+                    await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                    string eventId = "";
+                    string eventType = "message";
+                    var dataLines = new List<string>();
+
+                    string? line;
+                    while (!ct.IsCancellationRequested && (line = await reader.ReadLineAsync().WaitAsync(ct).ConfigureAwait(false)) != null)
+                    {
+                        if (line.Length == 0)
+                        {
+                            if (dataLines.Count > 0)
+                            {
+                                string payload = string.Join("\n", dataLines);
+                                var parsed = ParseControlSseFrame(eventId, eventType, payload);
+                                if (!string.IsNullOrWhiteSpace(parsed.EventId))
+                                {
+                                    lastId = parsed.EventId;
+                                    lastEventIdSetter?.Invoke(lastId);
+                                }
+                                onEvent(parsed);
+                            }
+                            eventId = "";
+                            eventType = "message";
+                            dataLines.Clear();
+                            continue;
+                        }
+
+                        if (line.StartsWith(":", StringComparison.Ordinal))
+                            continue;
+                        if (line.StartsWith("id:", StringComparison.OrdinalIgnoreCase))
+                            eventId = line[3..].Trim();
+                        else if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
+                            eventType = line[6..].Trim();
+                        else if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                            dataLines.Add(line[5..].TrimStart());
+                    }
+
+                    if (dataLines.Count > 0)
+                    {
+                        string payload = string.Join("\n", dataLines);
+                        var parsed = ParseControlSseFrame(eventId, eventType, payload);
+                        if (!string.IsNullOrWhiteSpace(parsed.EventId))
+                        {
+                            lastId = parsed.EventId;
+                            lastEventIdSetter?.Invoke(lastId);
+                        }
+                        onEvent(parsed);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Exponential backoff reconnect with Last-Event-ID preserved
+                }
+
+                if (maxReconnectsForTest > 0 && attempts >= maxReconnectsForTest)
+                    break;
+                try { await Task.Delay(backoffMs, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                backoffMs = Math.Min(10_000, backoffMs * 2);
+            }
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
+    public static ControlPlaneSseEvent ParseControlSseFrame(string eventId, string eventType, string data)
+    {
+        ControlPlaneSnapshot? snap = null;
+        HfDownloadProgress? download = null;
+        ulong stateVer = 0;
+        ulong catalogVer = 0;
+        InferenceReadiness? readinessDelta = null;
+        string? readinessDetailDelta = null;
+        List<UnifiedModelEntry>? modelsDelta = null;
+        ConnectivityRole? roleDelta = null;
+        string? activeModelDelta = null;
+
+        string normType = (eventType ?? "").Trim().Replace("-", "_").ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(data))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(data.TrimStart('\uFEFF'));
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    string embeddedEvent = root.TryGetProperty("event", out var evEl) && evEl.ValueKind == JsonValueKind.String
+                        ? (evEl.GetString() ?? "").Trim().Replace("-", "_").ToLowerInvariant()
+                        : "";
+                    string effectiveKind = !string.IsNullOrEmpty(embeddedEvent) ? embeddedEvent : normType;
+
+                    bool isFullSnapshot = root.TryGetProperty("snapshot", out var snapObj) && snapObj.ValueKind == JsonValueKind.Object
+                        || effectiveKind is "snapshot" or "" or "message"
+                        || (root.TryGetProperty("controlOnline", out _) || root.TryGetProperty("control_online", out _)
+                            || root.TryGetProperty("ownsLocalInference", out _) || root.TryGetProperty("owns_local_inference", out _));
+
+                    if (isFullSnapshot
+                        && !effectiveKind.Contains("download", StringComparison.Ordinal)
+                        && !effectiveKind.Contains("readiness", StringComparison.Ordinal)
+                        && !effectiveKind.Contains("catalog", StringComparison.Ordinal)
+                        && !effectiveKind.Contains("config", StringComparison.Ordinal)
+                        && !effectiveKind.Contains("peer", StringComparison.Ordinal))
+                    {
+                        snap = ControlPlaneSnapshot.ParseFlexibleJson(data);
+                        if (snap != null)
+                        {
+                            stateVer = snap.StateVersion;
+                            catalogVer = snap.CatalogVersion;
+                        }
+                    }
+
+                    if (stateVer == 0 && (root.TryGetProperty("stateVersion", out var sv) || root.TryGetProperty("state_version", out sv)) && sv.TryGetUInt64(out ulong svVal))
+                        stateVer = svVal;
+                    if (catalogVer == 0 && (root.TryGetProperty("catalogVersion", out var cv) || root.TryGetProperty("catalog_version", out cv)) && cv.TryGetUInt64(out ulong cvVal))
+                        catalogVer = cvVal;
+
+                    if (root.TryGetProperty("download", out var dlEl) && dlEl.ValueKind == JsonValueKind.Object)
+                        download = ControlPlaneSnapshot.ParseSingleDownload(dlEl);
+                    else if (effectiveKind.Contains("download", StringComparison.Ordinal))
+                        download = ControlPlaneSnapshot.ParseSingleDownload(root);
+
+                    if (effectiveKind.Contains("catalog", StringComparison.Ordinal))
+                    {
+                        var parsedModels = ControlPlaneSnapshot.ParseModels(root);
+                        if (parsedModels.Count > 0 || root.TryGetProperty("models", out _))
+                            modelsDelta = parsedModels;
+                    }
+
+                    if (effectiveKind.Contains("readiness", StringComparison.Ordinal))
+                    {
+                        readinessDelta = ControlPlaneSnapshot.ReadReadiness(root);
+                        if ((root.TryGetProperty("readinessDetail", out var rdEl) || root.TryGetProperty("readiness_detail", out rdEl))
+                            && rdEl.ValueKind == JsonValueKind.String)
+                            readinessDetailDelta = rdEl.GetString();
+                    }
+
+                    if (effectiveKind.Contains("config", StringComparison.Ordinal))
+                    {
+                        if ((root.TryGetProperty("connectivityRole", out var crEl) || root.TryGetProperty("connectivity_role", out crEl))
+                            && crEl.ValueKind == JsonValueKind.String
+                            && ControlPlaneRoleExtensions.TryParse(crEl.GetString(), out var parsedRole))
+                        {
+                            roleDelta = parsedRole;
+                        }
+                        if ((root.TryGetProperty("activeModelId", out var amEl) || root.TryGetProperty("active_model_id", out amEl))
+                            && amEl.ValueKind == JsonValueKind.String)
+                        {
+                            activeModelDelta = amEl.GetString();
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        string effectiveId = !string.IsNullOrWhiteSpace(eventId)
+            ? eventId
+            : (stateVer > 0 ? stateVer.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+
+        return new ControlPlaneSseEvent(
+            EventId: effectiveId,
+            EventType: string.IsNullOrWhiteSpace(eventType) ? "snapshot" : eventType,
+            StateVersion: stateVer,
+            CatalogVersion: catalogVer,
+            Snapshot: snap,
+            Download: download,
+            RawData: data ?? "",
+            ReadinessDelta: readinessDelta,
+            ReadinessDetailDelta: readinessDetailDelta,
+            ModelsDelta: modelsDelta,
+            RoleDelta: roleDelta,
+            ActiveModelIdDelta: activeModelDelta);
+    }
+
+    private Task<OfloApiResult<T>> SendControlOrRemoteJsonAsync<T>(
+        HttpMethod method,
+        string route,
+        object? bodyObj,
+        string? hostIpOverride,
+        int? monitorPortOverride,
+        string? bearerTokenOverride,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(hostIpOverride) && _configStore != null)
+        {
+            var cfg = _configStore.Load();
+            var role = ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+            if (role.OwnsLocalInference())
+            {
+                int daemonPort = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                    ? cfg.Cluster.CoordinatorPort
+                    : ClusterConfigDto.DefaultCoordinatorPort;
+                string localToken = !string.IsNullOrWhiteSpace(bearerTokenOverride)
+                    ? bearerTokenOverride.Trim()
+                    : _configStore.EnsureHostAuthToken();
+                return SendJsonCoreAsync<T>(
+                    method,
+                    route,
+                    bodyObj,
+                    includeBearer: true,
+                    hostIpOverride: "127.0.0.1",
+                    monitorPortOverride: monitorPortOverride ?? daemonPort,
+                    bearerTokenOverride: localToken,
+                    allowEthernetDirectLinkLocal: true,
+                    timeout: timeout,
+                    ct: ct);
+            }
+        }
+
+        return SendJsonAsync<T>(
+            method,
+            route,
+            bodyObj,
+            includeBearer: true,
+            hostIpOverride: hostIpOverride,
+            monitorPortOverride: monitorPortOverride,
+            bearerTokenOverride: bearerTokenOverride,
+            timeout: timeout,
             ct: ct);
     }
 
@@ -702,16 +1192,16 @@ public sealed class OfloControlClient : IDisposable
         SlotAllocationMode? slotMode = null,
         int? manualSlots = null,
         string? kvCacheType = null,
-        bool allowOllamaFallback = true,
         bool restartEngine = true,
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
         CancellationToken ct = default,
         ContextWindowMode? contextMode = null,
-        int? manualContextTokens = null)
+        int? manualContextTokens = null,
+        string? strataMode = null)
     {
-        var req = new OfloApplyModelRequest(tag, slotMode, manualSlots, kvCacheType, allowOllamaFallback, restartEngine, contextMode, manualContextTokens);
+        var req = new OfloApplyModelRequest(tag, slotMode, manualSlots, kvCacheType, restartEngine, contextMode, manualContextTokens, strataMode);
         return ApplyModelAsync(req, hostIp, monitorPort, bearerToken, ct);
     }
 
@@ -744,9 +1234,10 @@ public sealed class OfloControlClient : IDisposable
         string? bearerToken = null,
         CancellationToken ct = default,
         ContextWindowMode? contextMode = null,
-        int? manualContextTokens = null)
+        int? manualContextTokens = null,
+        string? strataMode = null)
     {
-        var req = new OfloApplySlotsRequest(mode, manualCount, kvCacheType, restartEngine, contextMode, manualContextTokens);
+        var req = new OfloApplySlotsRequest(mode, manualCount, kvCacheType, restartEngine, contextMode, manualContextTokens, strataMode);
         return ApplySlotsAsync(req, hostIp, monitorPort, bearerToken, ct);
     }
 
@@ -1744,7 +2235,7 @@ public sealed class OfloControlClient : IDisposable
         var client = httpOverride ?? RouterProbeHttp;
         string baseUrl = $"http://{hostIp.Trim()}:{port}";
 
-        foreach (string path in new[] { "/router/health", "/health", "/api/tags" })
+        foreach (string path in new[] { "/v1/health", "/router/health", "/health" })
         {
             try
             {
@@ -1768,23 +2259,25 @@ public sealed class OfloControlClient : IDisposable
     }
 
     /// <summary>
-    /// Requests the Main Server over control port <c>:11435</c> to ensure/self-heal its inference router (<c>:11434</c>).
+    /// Requests the target control plane (<c>:11438</c> locally or <c>:11435</c> proxy remotely)
+    /// to execute a real 1-token micro-probe Self-Heal on the inference engine.
     /// </summary>
     public Task<OfloApiResult<OfloEngineEnsureResponse>> EnsureEngineAsync(
         string? hostIpOverride = null,
         int? monitorPortOverride = null,
         string? bearerTokenOverride = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool runMicroProbe = true)
     {
         return SendJsonAsync<OfloEngineEnsureResponse>(
             HttpMethod.Post,
             "/oflo/engine/ensure",
-            bodyObj: new { },
+            bodyObj: new { runMicroProbe },
             includeBearer: true,
             hostIpOverride: hostIpOverride,
             monitorPortOverride: monitorPortOverride,
             bearerTokenOverride: bearerTokenOverride,
-            timeout: TimeSpan.FromSeconds(15),
+            timeout: TimeSpan.FromSeconds(30),
             ct: ct);
     }
 

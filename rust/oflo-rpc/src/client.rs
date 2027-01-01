@@ -210,7 +210,7 @@ impl AlignedRxStream {
             if n == 0 {
                 return Err(ProtocolError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "peer closed OFRP stream while reading frame header",
+                    "peer closed OFRP stream (recv returned 0) while reading frame header",
                 )));
             }
             self.write_pos += n;
@@ -238,7 +238,7 @@ impl AlignedRxStream {
             if n == 0 {
                 return Err(ProtocolError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "peer closed OFRP stream while reading frame payload",
+                    "peer closed OFRP stream (recv returned 0) while reading frame payload",
                 )));
             }
             self.write_pos += n;
@@ -725,10 +725,17 @@ impl OfloRpcClient {
     }
 
     /// Instructs the worker to load a contiguous layer range for `stage_id`.
+    /// Enforces `layer_start < layer_end` and strict `contract_digest` parity when non-zero.
     pub async fn load_plan(
         &mut self,
         plan: &LoadPlanRequest,
     ) -> Result<LoadPlanResponse, ProtocolError> {
+        if plan.layer_start >= plan.layer_end {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "invalid LoadPlan layer range [{}..{}): layer_start must be < layer_end",
+                plan.layer_start, plan.layer_end
+            )));
+        }
         let payload = serde_json::to_vec(plan)
             .map_err(|e| ProtocolError::InvalidPayload(format!("serialize LoadPlan: {e}")))?;
         let mut hdr = RpcStageFrameHeader::new(OpKind::LoadPlan, self.cluster_epoch);
@@ -736,8 +743,35 @@ impl OfloRpcClient {
         hdr.wire_dtype = plan.wire_dtype;
         hdr.payload_bytes = payload.len() as u32;
         self.roundtrip_raw(&hdr, &payload).await?;
-        serde_json::from_slice::<LoadPlanResponse>(self.rx_stream.last_payload())
-            .map_err(|e| ProtocolError::InvalidPayload(format!("parse LoadPlan response: {e}")))
+        let resp = serde_json::from_slice::<LoadPlanResponse>(self.rx_stream.last_payload())
+            .map_err(|e| ProtocolError::InvalidPayload(format!("parse LoadPlan response: {e}")))?;
+        if resp.stage_id != plan.stage_id
+            || resp.layer_start != plan.layer_start
+            || resp.layer_end != plan.layer_end
+        {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "LoadPlan stage range mismatch: requested stage {} [{}..{}), got stage {} [{}..{})",
+                plan.stage_id,
+                plan.layer_start,
+                plan.layer_end,
+                resp.stage_id,
+                resp.layer_start,
+                resp.layer_end
+            )));
+        }
+        if plan.contract_digest != [0u8; 32] && resp.contract_digest != plan.contract_digest {
+            return Err(ProtocolError::RemoteError(
+                crate::protocol::ErrorPayload {
+                    code: crate::protocol::RpcErrorCode::ContractMismatch,
+                    server_epoch: self.min_observed_server_epoch.max(self.cluster_epoch),
+                    message: format!(
+                        "LoadPlan contract_digest mismatch on stage {}: worker returned a different contract digest",
+                        plan.stage_id
+                    ),
+                },
+            ));
+        }
+        Ok(resp)
     }
 
     /// Sends raw pre-encoded wire activation bytes (`[batch_tokens, hidden_dim]` in `wire_dtype`)

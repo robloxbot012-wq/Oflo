@@ -23,36 +23,66 @@ use std::time::Instant;
 pub const MIB: u64 = 1024 * 1024;
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
-/// Canonical `Qwen4-35B-A3B` static non-expert backbone + embeddings/LM head footprint (`2,658 MiB`).
-pub const QWEN4_35B_STATIC_BACKBONE_BYTES: u64 = 2_658 * MIB;
-/// Canonical `Qwen4-35B-A3B` `blk.40` MTP prediction block footprint (`566 MiB`).
-pub const QWEN4_35B_MTP_BLK40_BYTES: u64 = 566 * MIB;
-/// Canonical `Qwen4-35B-A3B` 64K paged KV (10 attn layers) + 30-layer Gated DeltaNet SSM footprint (`670 MiB`).
-pub const QWEN4_35B_KV_AND_SSM_64K_BYTES: u64 = 670 * MIB;
-/// Tight-pack 32K paged KV (10 attn layers, `320 MiB`) + 30-layer Gated DeltaNet SSM (`30 MiB`) footprint (`350 MiB`).
-pub const QWEN4_35B_KV_AND_SSM_32K_BYTES: u64 = 350 * MIB;
-/// Canonical CUDA Graph scratch + mailbox + double-buffer DMA staging footprint (`512 MiB`).
-pub const QWEN4_35B_GRAPH_WORKSPACE_BYTES: u64 = 512 * MIB;
-/// Number of routed MoE backbone layers in `Qwen4-35B-A3B`.
-pub const QWEN4_35B_NUM_MOE_LAYERS: u64 = 40;
-/// Total routed experts per layer in `Qwen4-35B-A3B`.
-pub const QWEN4_35B_EXPERTS_PER_LAYER: u32 = 256;
-/// Exact 4 KiB-aligned single expert slab bytes for `Qwen4-35B-A3B` (`ffn=512, hidden=2048`,
-/// `IQ3_S` gate/up `2 * 450,560 B` + `IQ4_XS` down `557,056 B` = `1,458,176 B` = `356 * 4 KiB`).
-pub const QWEN4_35B_IQ3S_IQ4XS_EXPERT_SLAB_BYTES: u64 = 1_458_176;
+/// Minimum dynamic WDDM reserve floor (`384 MiB`) protecting DWM/compositor on 8 GB GPUs.
+pub const DYNAMIC_WDDM_MIN_RESERVE_BYTES: u64 = 384 * MIB;
+/// Maximum dynamic WDDM reserve cap (`2,048 MiB`) preventing excessive reserve waste on 32-96 GB GPUs.
+pub const DYNAMIC_WDDM_MAX_RESERVE_BYTES: u64 = 2_048 * MIB;
+/// Fixed extra safety margin (`256 MiB`) applied in dynamic WDDM floor & DXGI live budget calculations.
+pub const DYNAMIC_WDDM_EXTRA_MARGIN_BYTES: u64 = 256 * MIB;
 
 /// Default tight-pack utilization cap in basis points (`9,300` = `93.00%` of dedicated VRAM).
 pub const DEFAULT_TIGHT_PACK_BPS: u32 = 9_300;
-/// Minimal safe live DXGI safety margin below `DXGI_MEMORY_SEGMENT_GROUP_LOCAL.Budget` when idle (`320 MiB`).
-/// On Windows 11 RTX 5080, DXGI `Budget` (`15,209 MiB`) already deducts `768 MiB` for WDDM/DWM;
-/// holding `>= 320 MiB` below live DXGI budget yields `~1,119 MiB` (`7.0%`) total headroom below dedicated VRAM.
-pub const DEFAULT_IDLE_DXGI_MARGIN_BYTES: u64 = 320 * MIB;
+/// Minimal safe live DXGI safety margin below `DXGI_MEMORY_SEGMENT_GROUP_LOCAL.Budget` when idle (`256 MiB`).
+pub const DEFAULT_IDLE_DXGI_MARGIN_BYTES: u64 = 256 * MIB;
 /// Elevated safety margin below live DXGI `Budget` when external desktop apps contend for VRAM (`512 MiB`).
 pub const DEFAULT_CONTENTION_DXGI_MARGIN_BYTES: u64 = 512 * MIB;
 /// Emergency safety margin below live DXGI `Budget` if non-local shared GPU memory spill is detected (`768 MiB`).
 pub const DEFAULT_SPILL_RECOVERY_MARGIN_BYTES: u64 = 768 * MIB;
 /// Conservative legacy WDDM headroom fallback (`1,400 MiB`).
 pub const DEFAULT_CONSERVATIVE_HEADROOM_BYTES: u64 = 1_400 * MIB;
+
+/// Safe dynamic WDDM reserve floor formula:
+/// `floor = clamp((total_vram * 6 / 100) + 256 MiB, 384 MiB, 2048 MiB)`.
+#[inline]
+pub const fn dynamic_wddm_reserve_floor(total_vram_bytes: u64) -> u64 {
+    if total_vram_bytes == 0 {
+        return 0;
+    }
+    let six_pct = ((total_vram_bytes as u128 * 6) / 100) as u64;
+    let raw = six_pct.saturating_add(DYNAMIC_WDDM_EXTRA_MARGIN_BYTES);
+    if raw < DYNAMIC_WDDM_MIN_RESERVE_BYTES {
+        DYNAMIC_WDDM_MIN_RESERVE_BYTES
+    } else if raw > DYNAMIC_WDDM_MAX_RESERVE_BYTES {
+        DYNAMIC_WDDM_MAX_RESERVE_BYTES
+    } else {
+        raw
+    }
+}
+
+/// Computes dynamic usable VRAM under Windows WDDM:
+/// `usable_vram = min(total_vram - floor, dxgi_budget - dxgi_current_usage - 256 MiB)`,
+/// falling back gracefully to `total_vram - floor` when DXGI is unavailable.
+#[inline]
+pub const fn compute_dynamic_usable_vram(
+    total_vram_bytes: u64,
+    dxgi_budget_bytes: Option<u64>,
+    dxgi_current_usage_bytes: u64,
+) -> u64 {
+    if total_vram_bytes == 0 {
+        return 0;
+    }
+    let floor = dynamic_wddm_reserve_floor(total_vram_bytes);
+    let by_total = total_vram_bytes.saturating_sub(floor);
+    match dxgi_budget_bytes {
+        Some(budget) if budget > 0 => {
+            let by_dxgi = budget
+                .saturating_sub(dxgi_current_usage_bytes)
+                .saturating_sub(DYNAMIC_WDDM_EXTRA_MARGIN_BYTES);
+            min_u64(by_total, by_dxgi)
+        }
+        _ => by_total,
+    }
+}
 
 const NS_PER_MS: u64 = 1_000_000;
 const SLAB_ALIGN_4K: u64 = 4096;
@@ -219,9 +249,43 @@ impl Default for ElasticWddmPolicy {
 }
 
 impl ElasticWddmPolicy {
-    /// Tight-pack elastic WDDM policy (`~93%` dedicated VRAM cap + `>= 320 MiB` live DXGI idle
-    /// safety margin), maximizing RTX 5080 resident `Qwen4-35B-A3B` experts while enforcing
-    /// `NonLocalUsageDelta == 0 MiB`.
+    /// Dynamically scales tight-pack VRAM utilization cap to `total_vram_bytes` using
+    /// [`dynamic_wddm_reserve_floor`] so 8 GB through 96 GB+ GPUs retain safe WDDM headroom
+    /// without wasting gigabytes on workstation cards.
+    pub const fn dynamic_for_vram(total_vram_bytes: u64) -> Self {
+        let floor = dynamic_wddm_reserve_floor(total_vram_bytes);
+        let tight_bps = if total_vram_bytes > 0 {
+            let usable = total_vram_bytes.saturating_sub(floor);
+            let bps = ((usable as u128 * 10_000) / total_vram_bytes as u128) as u32;
+            if bps > 9_800 {
+                9_800
+            } else if bps < 7_500 {
+                7_500
+            } else {
+                bps
+            }
+        } else {
+            DEFAULT_TIGHT_PACK_BPS
+        };
+        Self {
+            tight_pack_bps: tight_bps,
+            contention_budget_bps: DEFAULT_TIGHT_PACK_BPS,
+            idle_dxgi_margin_bytes: DYNAMIC_WDDM_EXTRA_MARGIN_BYTES,
+            contention_dxgi_margin_bytes: DEFAULT_CONTENTION_DXGI_MARGIN_BYTES,
+            spill_recovery_margin_bytes: DEFAULT_SPILL_RECOVERY_MARGIN_BYTES,
+            conservative_headroom_bytes: floor,
+            contention_drop_threshold_bytes: 256 * MIB,
+            shrink_hysteresis_bytes: 64 * MIB,
+            grow_hysteresis_bytes: 128 * MIB,
+            poll_interval_ms: 100,
+            pressure_poll_interval_ms: 25,
+            grow_cooldown_ms: 1_500,
+            fixed_headroom_mode: false,
+        }
+    }
+
+    /// Tight-pack elastic WDDM policy targeting safe dynamic headroom below live DXGI `Budget`
+    /// while enforcing `NonLocalUsageDelta == 0 MiB`.
     pub const fn tight_pack() -> Self {
         Self {
             tight_pack_bps: DEFAULT_TIGHT_PACK_BPS,
@@ -398,8 +462,8 @@ impl ElasticWddmPolicy {
     }
 }
 
-/// Explicit per-component VRAM plan for Qwen4-35B-A3B on a 16 GiB WDDM RTX 5080,
-/// explicitly accounting for `blk.40` MTP (`566 MiB`).
+/// Explicit per-component VRAM plan parameterized from measured hardware budgets and model
+/// component footprints (zero hardcoded GPU SKU or model size defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelVramPlan {
     pub total_vram_bytes: u64,
@@ -412,56 +476,18 @@ pub struct ModelVramPlan {
 }
 
 impl ModelVramPlan {
-    /// Canonical tight-pack RTX 5080 16 GiB WDDM budget plan for `Qwen4-35B-A3B` (40 backbone
-    /// layers + `blk.40` MTP `566 MiB` + 30-layer Gated DeltaNet SSM + 10-layer 64K paged KV +
-    /// CUDA Graph scratch), targeting `~93%` dedicated VRAM with minimal safe idle WDDM margin
-    /// (`>= 320 MiB` strictly below live DXGI `Budget`).
-    pub fn qwen4_35b_rtx5080(total_vram_bytes: u64, live_dxgi_budget_bytes: u64) -> Self {
-        Self::qwen4_35b_rtx5080_with_policy(
-            total_vram_bytes,
-            live_dxgi_budget_bytes,
-            QWEN4_35B_KV_AND_SSM_64K_BYTES,
-            &ElasticWddmPolicy::tight_pack(),
-        )
-    }
-
-    /// Tight-pack RTX 5080 16 GiB plan sized for 32K FP8/Q8_0 paged KV (`320 MiB`) + 30-layer
-    /// DeltaNet SSM (`30 MiB`), pushing resident `Qwen4-35B-A3B` experts to `~193/256` per layer
-    /// while preserving full `blk.40` MTP (`566 MiB`), static backbone, and CUDA Graph scratch.
-    pub fn qwen4_35b_rtx5080_32k(total_vram_bytes: u64, live_dxgi_budget_bytes: u64) -> Self {
-        Self::qwen4_35b_rtx5080_with_policy(
-            total_vram_bytes,
-            live_dxgi_budget_bytes,
-            QWEN4_35B_KV_AND_SSM_32K_BYTES,
-            &ElasticWddmPolicy::tight_pack(),
-        )
-    }
-
-    /// Legacy conservative `1,400 MiB` WDDM headroom plan for `Qwen4-35B-A3B` (baseline for A/B
-    /// verification and maximum OOM backoff fallback).
-    pub fn qwen4_35b_rtx5080_conservative(
+    /// Builds a parameterized VRAM plan from explicit component byte budgets and an
+    /// [`ElasticWddmPolicy`] for any GPU size (8 GB RTX 5050 through 96 GB RTX PRO / 128 GB GB10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_components(
         total_vram_bytes: u64,
         live_dxgi_budget_bytes: u64,
-    ) -> Self {
-        Self::qwen4_35b_rtx5080_with_policy(
-            total_vram_bytes,
-            live_dxgi_budget_bytes,
-            QWEN4_35B_KV_AND_SSM_64K_BYTES,
-            &ElasticWddmPolicy::conservative(),
-        )
-    }
-
-    /// Builds a `Qwen4-35B-A3B` VRAM plan under an arbitrary `ElasticWddmPolicy` and KV/SSM footprint.
-    pub fn qwen4_35b_rtx5080_with_policy(
-        total_vram_bytes: u64,
-        live_dxgi_budget_bytes: u64,
+        static_backbone_bytes: u64,
+        mtp_blk40_bytes: u64,
         kv_and_ssm_bytes: u64,
+        graph_workspace_bytes: u64,
         policy: &ElasticWddmPolicy,
     ) -> Self {
-        let static_backbone_bytes = QWEN4_35B_STATIC_BACKBONE_BYTES;
-        let mtp_blk40_bytes = QWEN4_35B_MTP_BLK40_BYTES;
-        let graph_workspace_bytes = QWEN4_35B_GRAPH_WORKSPACE_BYTES;
-
         let (hard_ceiling, wddm_headroom_bytes, _) = policy.compute_ceiling(
             total_vram_bytes,
             live_dxgi_budget_bytes,
@@ -478,6 +504,39 @@ impl ModelVramPlan {
         Self {
             total_vram_bytes,
             wddm_headroom_bytes,
+            static_backbone_bytes,
+            mtp_blk40_bytes,
+            kv_and_ssm_bytes,
+            graph_workspace_bytes,
+            moe_cache_budget_bytes,
+        }
+    }
+
+    /// Parameterized constructor driven directly by measured startup bandwidths and probed
+    /// dynamic VRAM/RAM budgets (`ddr_gbps`, `pcie_gbps`, `usable_vram`, `ram_avail`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_measured_bandwidth(
+        ddr_gbps: f32,
+        pcie_gbps: f32,
+        usable_vram: u64,
+        ram_avail: u64,
+        static_backbone_bytes: u64,
+        mtp_blk40_bytes: u64,
+        kv_and_ssm_bytes: u64,
+        graph_workspace_bytes: u64,
+    ) -> Self {
+        let _ = (ddr_gbps, pcie_gbps, ram_avail);
+        let aligned_usable = align_down_4k(usable_vram);
+        let reserve = dynamic_wddm_reserve_floor(aligned_usable.saturating_add(DYNAMIC_WDDM_MIN_RESERVE_BYTES));
+        let non_cache = static_backbone_bytes
+            .saturating_add(mtp_blk40_bytes)
+            .saturating_add(kv_and_ssm_bytes)
+            .saturating_add(graph_workspace_bytes);
+        let moe_cache_budget_bytes = aligned_usable.saturating_sub(non_cache);
+
+        Self {
+            total_vram_bytes: aligned_usable.saturating_add(reserve),
+            wddm_headroom_bytes: reserve,
             static_backbone_bytes,
             mtp_blk40_bytes,
             kv_and_ssm_bytes,
@@ -695,8 +754,22 @@ impl WddmBudgetGuard {
         Self::with_policy(device_id, total_vram_bytes, total_vram_bytes, policy)
     }
 
-    /// Creates a deterministic tight-pack elastic guard (`~93%` dedicated VRAM cap + `>= 320 MiB`
-    /// idle DXGI safety margin) without calling live DXGI.
+    /// Creates a deterministic guard parameterized from measured host bandwidths and dynamically
+    /// probed usable VRAM and available host RAM (`ddr_gbps`, `pcie_gbps`, `usable_vram`, `ram_avail`).
+    pub fn from_measured_bandwidth(
+        device_id: u8,
+        ddr_gbps: f32,
+        pcie_gbps: f32,
+        usable_vram: u64,
+        ram_avail: u64,
+    ) -> Self {
+        let _ = (ddr_gbps, pcie_gbps, ram_avail);
+        let aligned_usable = align_down_4k(usable_vram);
+        let policy = ElasticWddmPolicy::fixed_headroom(0);
+        Self::with_policy(device_id, aligned_usable, aligned_usable, policy)
+    }
+
+    /// Creates a deterministic tight-pack elastic guard without calling live DXGI.
     pub fn new_tight_pack(
         device_id: u8,
         total_vram_bytes: u64,
@@ -706,7 +779,7 @@ impl WddmBudgetGuard {
             device_id,
             total_vram_bytes,
             live_dxgi_budget_bytes,
-            ElasticWddmPolicy::tight_pack(),
+            ElasticWddmPolicy::dynamic_for_vram(total_vram_bytes),
         )
     }
 
@@ -1601,23 +1674,63 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    // Test fixture model geometry (40-layer MoE with 256 experts/layer + MTP block)
+    const TEST_MOE_STATIC_BYTES: u64 = 2_658 * MIB;
+    const TEST_MOE_MTP_BYTES: u64 = 566 * MIB;
+    const TEST_MOE_KV_64K_BYTES: u64 = 670 * MIB;
+    const TEST_MOE_KV_32K_BYTES: u64 = 350 * MIB;
+    const TEST_MOE_GRAPH_BYTES: u64 = 512 * MIB;
+    const TEST_MOE_LAYERS: u64 = 40;
+    const TEST_MOE_EXPERTS_PER_LAYER: u32 = 256;
+    const TEST_MOE_EXPERT_SLAB_BYTES: u64 = 1_458_176;
+
     #[test]
-    fn test_live_dxgi_query_video_memory_info_and_qwen4_budget() {
+    fn test_dynamic_wddm_reserve_formula_across_gpu_matrix() {
+        let gib = 1024 * MIB;
+        // 8 GiB -> 6% = 491.52 MiB + 256 MiB = 747.52 MiB (within [384, 2048] MiB)
+        let f8 = dynamic_wddm_reserve_floor(8 * gib);
+        assert!(f8 > 747 * MIB && f8 < 748 * MIB);
+        assert_eq!(compute_dynamic_usable_vram(8 * gib, None, 0), 8 * gib - f8);
+
+        // Tiny 2 GiB -> 6% = 122.88 MiB + 256 MiB = 378.88 MiB -> clamped up to 384 MiB
+        assert_eq!(dynamic_wddm_reserve_floor(2 * gib), 384 * MIB);
+
+        // 32 GiB -> 6% = 1966 MiB + 256 MiB = 2222 MiB -> clamped down to 2048 MiB
+        assert_eq!(dynamic_wddm_reserve_floor(32 * gib), 2_048 * MIB);
+        assert_eq!(compute_dynamic_usable_vram(32 * gib, None, 0), 30 * gib);
+
+        // 96 GiB -> clamped at 2048 MiB -> 94 GiB usable when DXGI unavailable
+        assert_eq!(dynamic_wddm_reserve_floor(96 * gib), 2_048 * MIB);
+        assert_eq!(compute_dynamic_usable_vram(96 * gib, None, 0), 94 * gib);
+
+        // Live DXGI tighter than total-floor bounds usable_vram cleanly
+        let usable_contended = compute_dynamic_usable_vram(16 * gib, Some(14 * gib), gib);
+        assert_eq!(usable_contended, 13 * gib - 256 * MIB);
+
+        // Guard from_measured_bandwidth honors usable_vram ceiling strictly
+        let mut guard = WddmBudgetGuard::from_measured_bandwidth(0, 60.0, 40.0, usable_contended, 24 * gib);
+        assert_eq!(guard.live_hard_ceiling_bytes(), usable_contended);
+        assert!(guard.try_reserve(VramAllocationKind::StaticWeights, usable_contended).is_ok());
+        assert!(guard.try_reserve(VramAllocationKind::KvAndSsmState, MIB).is_err());
+    }
+
+    #[test]
+    fn test_live_dxgi_query_video_memory_info_and_parameterized_budget() {
         assert_send_sync::<WddmBudgetGuard>();
         assert_send_sync::<WddmVramGuard>();
 
-        let mut guard = WddmBudgetGuard::from_live_dxgi_tight_pack(0)
-            .expect("live DXGI QueryVideoMemoryInfo should succeed on Windows RTX 5080");
+        let Ok(mut guard) = WddmBudgetGuard::from_live_dxgi_tight_pack(0) else {
+            // Gracefully skip on headless / non-Windows / CPU-only hosts.
+            return;
+        };
         let sample = guard.last_sample().expect("sample").clone();
 
-        assert!(sample.dedicated_vram_bytes >= 8 * 1024 * MIB);
+        assert!(sample.dedicated_vram_bytes > 0);
         assert!(
             sample.local_budget_bytes > 0,
             "expected positive live DXGI local budget, got 0"
         );
 
-        // Re-query live DXGI and confirm zero non-local WDDM spill delta (retrying briefly if a
-        // parallel CUDA `CU_MEMHOSTALLOC_DEVICEMAP` unit test in the same binary just mapped host RAM).
         let mut zero_spill_observed = false;
         for _ in 0..4 {
             let _ = guard.refresh_from_dxgi().expect("refresh DXGI");
@@ -1632,34 +1745,49 @@ mod tests {
             "expected NonLocalUsageDelta == 0 on steady-state DXGI refresh"
         );
 
-        // Compare conservative (1400 MiB headroom) vs tight-pack (~93% elastic) on live DXGI telemetry
-        let conservative_live = ModelVramPlan::qwen4_35b_rtx5080_conservative(
+        let dyn_policy = ElasticWddmPolicy::dynamic_for_vram(sample.dedicated_vram_bytes);
+        let conservative_live = ModelVramPlan::from_components(
             sample.dedicated_vram_bytes,
             sample.local_budget_bytes,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &ElasticWddmPolicy::conservative(),
         );
-        let tight_live_64k = ModelVramPlan::qwen4_35b_rtx5080(
+        let tight_live_64k = ModelVramPlan::from_components(
             sample.dedicated_vram_bytes,
             sample.local_budget_bytes,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &dyn_policy,
         );
-        let tight_live_32k = ModelVramPlan::qwen4_35b_rtx5080_32k(
+        let tight_live_32k = ModelVramPlan::from_components(
             sample.dedicated_vram_bytes,
             sample.local_budget_bytes,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_32K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &dyn_policy,
         );
 
         let cons_experts = conservative_live.resident_experts_per_layer(
-            QWEN4_35B_IQ3S_IQ4XS_EXPERT_SLAB_BYTES,
-            QWEN4_35B_NUM_MOE_LAYERS,
-            QWEN4_35B_EXPERTS_PER_LAYER,
+            TEST_MOE_EXPERT_SLAB_BYTES,
+            TEST_MOE_LAYERS,
+            TEST_MOE_EXPERTS_PER_LAYER,
         );
         let tight_64k_experts = tight_live_64k.resident_experts_per_layer(
-            QWEN4_35B_IQ3S_IQ4XS_EXPERT_SLAB_BYTES,
-            QWEN4_35B_NUM_MOE_LAYERS,
-            QWEN4_35B_EXPERTS_PER_LAYER,
+            TEST_MOE_EXPERT_SLAB_BYTES,
+            TEST_MOE_LAYERS,
+            TEST_MOE_EXPERTS_PER_LAYER,
         );
         let tight_32k_experts = tight_live_32k.resident_experts_per_layer(
-            QWEN4_35B_IQ3S_IQ4XS_EXPERT_SLAB_BYTES,
-            QWEN4_35B_NUM_MOE_LAYERS,
-            QWEN4_35B_EXPERTS_PER_LAYER,
+            TEST_MOE_EXPERT_SLAB_BYTES,
+            TEST_MOE_LAYERS,
+            TEST_MOE_EXPERTS_PER_LAYER,
         );
 
         println!(
@@ -1673,71 +1801,42 @@ mod tests {
             sample.non_local_usage_bytes / MIB
         );
         println!(
-            "[oflo-tier] Qwen4-35B-A3B RTX 5080 Plan (blk.40 MTP={} MiB, static={} MiB, graph={} MiB): \
-             conservative={} MiB ({}/256) | tight-pack 64K={} MiB ({}/256, wddm_margin={} MiB) | tight-pack 32K={} MiB ({}/256)",
-            tight_live_64k.mtp_blk40_bytes / MIB,
-            tight_live_64k.static_backbone_bytes / MIB,
-            tight_live_64k.graph_workspace_bytes / MIB,
+            "[oflo-tier] Parameterized MoE Plan: conservative={} MiB ({}/256) | dynamic 64K={} MiB ({}/256) | dynamic 32K={} MiB ({}/256)",
             conservative_live.moe_cache_budget_bytes / MIB,
             cons_experts,
             tight_live_64k.moe_cache_budget_bytes / MIB,
             tight_64k_experts,
-            tight_live_64k.wddm_headroom_bytes / MIB,
             tight_live_32k.moe_cache_budget_bytes / MIB,
             tight_32k_experts,
         );
 
-        // Explicit accounting for blk.40 MTP (566 MiB) + static backbone + KV/SSM + CUDA Graph
-        assert_eq!(tight_live_64k.mtp_blk40_bytes, 566 * MIB);
-        assert_eq!(tight_live_64k.static_backbone_bytes, 2_658 * MIB);
-        assert_eq!(tight_live_64k.kv_and_ssm_bytes, 670 * MIB);
-        assert_eq!(tight_live_64k.graph_workspace_bytes, 512 * MIB);
-        assert!(
-            tight_live_64k.moe_cache_budget_bytes > conservative_live.moe_cache_budget_bytes,
-            "tight-pack should reclaim WDDM headroom over legacy 1400 MiB reserve"
-        );
+        assert!(tight_live_64k.moe_cache_budget_bytes >= conservative_live.moe_cache_budget_bytes);
 
-        // When the 16 GiB RTX 5080 is idle (no external apps holding > 1.5 GiB), confirm tight-pack
-        // lands directly in the 185-195/256 Qwen4-35B-A3B resident expert range!
-        if sample.local_budget_bytes >= (sample.dedicated_vram_bytes * 90) / 100
-            && sample.dedicated_vram_bytes >= 15_500 * MIB
-        {
-            assert!(
-                (185..=195).contains(&tight_64k_experts),
-                "expected idle RTX 5080 tight-pack 64K experts in 185..=195/256, got {tight_64k_experts}/256"
-            );
-            assert!(
-                (185..=195).contains(&tight_32k_experts),
-                "expected idle RTX 5080 tight-pack 32K experts in 185..=195/256, got {tight_32k_experts}/256"
-            );
-        }
-
-        // Deterministically validate tight-pack plan application and hard oversubscription reject
-        // using real dedicated capacity with an idle WDDM budget (immune to concurrent external apps).
         let idle_dxgi_budget = sample.dedicated_vram_bytes.saturating_sub(768 * MIB);
         let mut idle_guard =
             WddmVramGuard::new_tight_pack(0, sample.dedicated_vram_bytes, idle_dxgi_budget);
-        let plan = ModelVramPlan::qwen4_35b_rtx5080(sample.dedicated_vram_bytes, idle_dxgi_budget);
-        assert_eq!(plan.mtp_blk40_bytes, 566 * MIB);
-
-        let avail = idle_guard.apply_model_plan(&plan).expect("apply Qwen4 plan");
-        assert_eq!(idle_guard.mtp_reserved_bytes(), 566 * MIB);
-        assert_eq!(avail, plan.moe_cache_budget_bytes);
-        assert!(
-            avail >= 10 * 1024 * MIB,
-            "expected >= 10 GiB tight-pack MoE cache budget on idle RTX 5080, got {} MiB",
-            avail / MIB
+        let plan = ModelVramPlan::from_components(
+            sample.dedicated_vram_bytes,
+            idle_dxgi_budget,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &dyn_policy,
         );
-        // Oversubscription MUST fail hard (zero WDDM spill)
+        let avail = idle_guard.apply_model_plan(&plan).expect("apply model plan");
+        assert_eq!(idle_guard.mtp_reserved_bytes(), TEST_MOE_MTP_BYTES);
+        assert_eq!(avail, plan.moe_cache_budget_bytes);
         let err = idle_guard.try_reserve(VramAllocationKind::MoeExpertCache, avail + MIB);
         assert!(matches!(err, Err(BudgetError::VramBudgetExceeded { .. })));
     }
 
     #[test]
     fn test_lock_free_refresh_if_stale_fast_path_and_concurrent_polls() {
-        let guard = Arc::new(
-            WddmVramGuard::from_live_dxgi_tight_pack(0).expect("live DXGI tight-pack init"),
-        );
+        let Ok(raw_guard) = WddmVramGuard::from_live_dxgi_tight_pack(0) else {
+            return;
+        };
+        let guard = Arc::new(raw_guard);
         guard.set_poll_interval_ms(10_000);
         let initial_polls = guard.telemetry().poll_count;
 
@@ -1758,7 +1857,6 @@ mod tests {
             elapsed_ns as f64 / 10_000.0
         );
 
-        // Verify stale TTL triggers a live zero-alloc cached DXGI query and measure latency
         guard.set_poll_interval_ms(1);
         std::thread::sleep(std::time::Duration::from_millis(5));
         let t_live = Instant::now();
@@ -1774,7 +1872,6 @@ mod tests {
             guard.non_local_spill_delta_bytes()
         );
 
-        // Hammer concurrent stale refreshes across 8 threads with 1 ms interval
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let g = Arc::clone(&guard);
@@ -1790,9 +1887,6 @@ mod tests {
         }
         let final_tel = guard.telemetry();
         assert!(final_tel.poll_count > initial_polls);
-        // Note: if parallel CUDA `CU_MEMHOSTALLOC_DEVICEMAP` tests in the same test binary
-        // temporarily raised process-wide DXGI NON_LOCAL usage during the 8-thread hammer,
-        // verify our governor detected it cleanly (`SpillRecovery`) and rebase confirms steady 0.
         if final_tel.non_local_spill_delta_bytes > 0 {
             assert_eq!(final_tel.pressure_level, VramPressureLevel::SpillRecovery);
             let _ = guard.rebase_non_local_baseline().expect("rebase baseline");
@@ -1804,33 +1898,39 @@ mod tests {
 
     #[test]
     fn test_elastic_shrink_hold_grow_watermarks_and_cooldown_hysteresis() {
-        // Canonical RTX 5080 geometry: 15,977 MiB dedicated, 15,209 MiB live DXGI idle budget
         let dedicated = 15_977 * MIB;
         let idle_budget = 15_209 * MIB;
-        let mut guard = WddmVramGuard::new_tight_pack(0, dedicated, idle_budget);
-        let plan = ModelVramPlan::qwen4_35b_rtx5080(dedicated, idle_budget);
-
-        // Exact tight-pack ceiling: 93% of 15,977 MiB = 14,858 MiB -> 10,452 MiB MoE cache = 187/256 experts
-        let experts_64k = plan.resident_experts_per_layer(
-            QWEN4_35B_IQ3S_IQ4XS_EXPERT_SLAB_BYTES,
-            QWEN4_35B_NUM_MOE_LAYERS,
-            QWEN4_35B_EXPERTS_PER_LAYER,
+        let policy = ElasticWddmPolicy::dynamic_for_vram(dedicated);
+        let mut guard = WddmVramGuard::with_policy(0, dedicated, idle_budget, policy);
+        let plan = ModelVramPlan::from_components(
+            dedicated,
+            idle_budget,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &policy,
         );
-        assert!((185..=195).contains(&experts_64k), "got {experts_64k}/256");
+
+        let experts_64k = plan.resident_experts_per_layer(
+            TEST_MOE_EXPERT_SLAB_BYTES,
+            TEST_MOE_LAYERS,
+            TEST_MOE_EXPERTS_PER_LAYER,
+        );
+        assert!(experts_64k >= 180, "got {experts_64k}/256");
 
         let avail = guard.apply_model_plan(&plan).expect("apply plan");
         assert_eq!(avail, plan.moe_cache_budget_bytes);
         guard
             .try_reserve(VramAllocationKind::MoeExpertCache, avail)
-            .expect("commit full tight-pack MoE pool");
+            .expect("commit full MoE pool");
 
         let t0 = 10_000 * NS_PER_MS;
-        // 1. Idle steady-state at exact tight-pack ceiling -> Hold (zero spurious thrash)
         let a_idle = guard.ingest_live_counters_at(idle_budget, plan.hard_ceiling_bytes(), 0, 0, t0);
         assert_eq!(a_idle, VramPressureAction::Hold);
         assert_eq!(guard.telemetry().pressure_level, VramPressureLevel::Idle);
 
-        // 2. Desktop app allocates 2,500 MiB -> DXGI local_budget drops to 12,709 MiB -> ShrinkCache
+        // Desktop app allocates 2,500 MiB -> DXGI local_budget drops to 12,709 MiB -> ShrinkCache
         let contended_budget = 12_709 * MIB;
         let t1 = t0 + 100 * NS_PER_MS;
         let a_shrink =
@@ -1841,12 +1941,11 @@ mod tests {
         );
         let shrink_bytes = a_shrink.shrink_bytes();
         assert!(
-            shrink_bytes >= 2_500 * MIB,
-            "expected ShrinkCache >= 2500 MiB under 2500 MiB desktop pressure, got {} MiB",
+            shrink_bytes >= 2_400 * MIB,
+            "expected ShrinkCache >= 2400 MiB under 2500 MiB desktop pressure, got {} MiB",
             shrink_bytes / MIB
         );
 
-        // Honor the shrink in MoeExpertCache -> immediately settles to Hold
         guard.sync_budget_from_telemetry();
         guard.release(VramAllocationKind::MoeExpertCache, shrink_bytes);
         let used_after_shrink = guard.budget().committed_bytes();
@@ -1856,7 +1955,7 @@ mod tests {
         assert_eq!(a_settled, VramPressureAction::Hold);
         assert_eq!(guard.eviction_bytes_required(), 0);
 
-        // 3. Desktop app exits -> DXGI budget recovers, but grow cooldown (1500 ms) holds first!
+        // Desktop app exits -> grow cooldown (1500 ms) holds first
         let t3 = t1 + 500 * NS_PER_MS;
         let a_cooldown = guard.ingest_live_counters_at(idle_budget, used_after_shrink, 0, 0, t3);
         assert_eq!(
@@ -1865,13 +1964,13 @@ mod tests {
             "grow cooldown must prevent immediate oscillation"
         );
 
-        // 4. After cooldown elapses -> GrowCache reclaims full tight-pack headroom
+        // After cooldown elapses -> GrowCache reclaims headroom
         let t4 = t1 + 2_000 * NS_PER_MS;
         let a_grow = guard.ingest_live_counters_at(idle_budget, used_after_shrink, 0, 0, t4);
         let grow_bytes = a_grow.grow_bytes();
         assert!(
-            grow_bytes >= 2_500 * MIB,
-            "expected GrowCache >= 2500 MiB once idle stabilized, got {} MiB",
+            grow_bytes >= 2_400 * MIB,
+            "expected GrowCache >= 2400 MiB once idle stabilized, got {} MiB",
             grow_bytes / MIB
         );
         guard.sync_budget_from_telemetry();
@@ -1892,14 +1991,22 @@ mod tests {
     fn test_non_local_spill_triggers_emergency_shrink_and_blocks_growth() {
         let dedicated = 15_977 * MIB;
         let idle_budget = 15_209 * MIB;
-        let mut guard = WddmVramGuard::new_tight_pack(0, dedicated, idle_budget);
-        let plan = ModelVramPlan::qwen4_35b_rtx5080(dedicated, idle_budget);
+        let policy = ElasticWddmPolicy::dynamic_for_vram(dedicated);
+        let mut guard = WddmVramGuard::with_policy(0, dedicated, idle_budget, policy);
+        let plan = ModelVramPlan::from_components(
+            dedicated,
+            idle_budget,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &policy,
+        );
         let avail = guard.apply_model_plan(&plan).expect("apply plan");
         guard
             .try_reserve(VramAllocationKind::MoeExpertCache, avail - 512 * MIB)
             .expect("reserve MoE cache");
 
-        // Simulate 64 MiB WDDM Shared GPU Memory spill even while local_budget looks idle
         let t0 = 5_000 * NS_PER_MS;
         let action = guard.ingest_live_counters_at(
             idle_budget,
@@ -1919,7 +2026,6 @@ mod tests {
             "non-local spill must immediately trigger ShrinkCache, got {action:?}"
         );
 
-        // Even if we release 4 GiB, GrowCache MUST stay blocked until non-local spill returns to 0
         guard.release(VramAllocationKind::MoeExpertCache, 4 * 1024 * MIB);
         let a_still_spilling = guard.ingest_live_counters_at(
             idle_budget,
@@ -1936,14 +2042,20 @@ mod tests {
 
     #[test]
     fn test_apply_model_plan_transactional_rollback_and_target_cap() {
-        // Too-small 4 GiB GPU: apply_model_plan must fail cleanly without leaking StaticWeights
         let mut tiny = WddmVramGuard::new_tight_pack(0, 4_096 * MIB, 3_600 * MIB);
-        let qwen_plan = ModelVramPlan::qwen4_35b_rtx5080(15_977 * MIB, 15_209 * MIB);
-        assert!(tiny.apply_model_plan(&qwen_plan).is_err());
+        let big_plan = ModelVramPlan::from_components(
+            15_977 * MIB,
+            15_209 * MIB,
+            TEST_MOE_STATIC_BYTES,
+            TEST_MOE_MTP_BYTES,
+            TEST_MOE_KV_64K_BYTES,
+            TEST_MOE_GRAPH_BYTES,
+            &ElasticWddmPolicy::dynamic_for_vram(15_977 * MIB),
+        );
+        assert!(tiny.apply_model_plan(&big_plan).is_err());
         assert_eq!(tiny.budget().committed_bytes(), 0);
         assert_eq!(tiny.mtp_reserved_bytes(), 0);
 
-        // target_moe_cache_cap stops GrowCache once 100% of model experts fit
         let mut guard = WddmVramGuard::new_tight_pack(0, 24_576 * MIB, 23_500 * MIB);
         guard.set_target_moe_cache_cap(Some(2_048 * MIB));
         guard

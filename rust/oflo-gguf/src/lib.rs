@@ -12,8 +12,10 @@ pub mod shards;
 pub mod tokenizer;
 
 pub use chat_template::{
-    format_chat_prompt, format_chat_prompt_with_options, ChatMessage, ChatTemplateKind,
-    FormattedPrompt,
+    extract_bos_eos_tokens, format_chat_prompt, format_chat_prompt_from_header,
+    format_chat_prompt_with_options, format_chat_prompt_with_template, render_jinja_chat_template,
+    ChatMessage, ChatTemplateEvalOptions, ChatTemplateKind, FormattedPrompt, DEFAULT_JINJA_FUEL,
+    DEFAULT_JINJA_RECURSION_LIMIT,
 };
 pub use header::{
     arch_metadata_prefixes, GgufHeader, GgufModelMeta, GgufTensorInfo, GgufValue, GgufValueType,
@@ -21,11 +23,21 @@ pub use header::{
 };
 pub use quant::{
     bf16_to_f32, calc_tensor_byte_len, e8m0_to_f32_half, f16_to_f32, f32_to_bf16, f32_to_f16,
-    f32_to_fp8_e4m3, fp8_e4m3_to_f32, ggml_type_to_quant, FP8_E4M3_TO_F32_LUT, IQ4NL_KVALUES,
-    MXFP4_KVALUES,
+    f32_to_fp8_e4m3, fp8_e4m3_to_f32, ggml_type_to_extended_quant, ggml_type_to_quant,
+    ExtendedQuantFormat, FP8_E4M3_TO_F32_LUT, GGML_TYPE_Q8_1, GGML_TYPE_Q8_K, GGML_TYPE_TQ1_0,
+    GGML_TYPE_TQ2_0, IQ4NL_KVALUES, MXFP4_KVALUES,
 };
-pub use ref_dequant::{dequant_matrix_raw_gguf, dequant_row_raw_gguf};
-pub use shards::{GgufModel, ShardFileInfo, ShardTensorEntry};
+pub use ref_dequant::{
+    dequant_matrix_extended, dequant_matrix_raw_gguf, dequant_matrix_raw_gguf_type,
+    dequant_q8_1_block, dequant_q8_k_block, dequant_row_extended, dequant_row_raw_gguf,
+    dequant_row_raw_gguf_type, dequant_tq1_0_block, dequant_tq2_0_block, quantize_q8_1_block,
+    quantize_q8_k_block, quantize_tq1_0_block, quantize_tq2_0_block,
+};
+pub use shards::{
+    inspect_shard_set_completeness, validate_shard_descriptors, GgufModel, ShardDescriptor,
+    ShardFileInfo, ShardSetCompleteness, ShardTensorEntry, OFLO_ERR_CORRUPT_GGUF,
+    OFLO_ERR_INCOMPLETE_SHARDS,
+};
 pub use tokenizer::{GgufTokenizer, StreamingUtf8Detokenizer, TokenizerModelKind};
 
 use thiserror::Error;

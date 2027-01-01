@@ -1515,8 +1515,13 @@ fn is_non_loopback_ip_str(ip: &str) -> bool {
 }
 
 fn is_direct_ethernet_ip_str(ip: &str) -> bool {
-    let t = ip.trim();
-    t.starts_with("192.168.137.") || t.starts_with("169.254.")
+    ip.trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .is_some_and(|addr| {
+            crate::lan_policy::is_ics_direct_ethernet(addr)
+                || crate::lan_policy::is_rfc3927_link_local(addr)
+        })
 }
 
 fn extract_host_from_url(url: &str) -> Option<String> {
@@ -2850,7 +2855,7 @@ pub struct InferencePoolOptions {
     pub strata_mode: crate::strata::StrataMode,
     /// Active cluster transport mode governing peer filtering in `solve_topology_plan`.
     pub transport_mode: crate::cluster::models::ClusterTransportMode,
-    /// Optional local engine directory so `solve_topology_plan` probes the actual staged `llama-server.exe`.
+    /// Optional local engine directory so `solve_topology_plan` probes the actual staged `oflo-engine`.
     pub engine_dir: Option<std::path::PathBuf>,
     /// Optional local state directory so `solve_topology_plan` loads persisted `strata-calibration.json`.
     pub state_dir: Option<std::path::PathBuf>,

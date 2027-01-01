@@ -118,8 +118,8 @@ impl StrataBinaryCaps {
         }
     }
 
-    /// Capability profile for native clean-slate Oflo v8 Blackwell `oflo-engine` / `oflo-rpc`.
-    pub fn oflo_v8_blackwell(binary_path: PathBuf) -> Self {
+    /// Capability profile for native clean-slate `oflo-engine` / `oflo-rpc`.
+    pub fn oflo_engine_native(binary_path: PathBuf) -> Self {
         Self {
             binary_path,
             is_oflo_v8: true,
@@ -136,7 +136,7 @@ impl StrataBinaryCaps {
             supports_async_dio_qd: true,
             dio_max_qd: 64,
             supported_spec_types: default_b13642_spec_types(),
-            build_signature: "oflo-v8-blackwell".to_string(),
+            build_signature: "oflo-engine".to_string(),
         }
     }
 
@@ -150,102 +150,37 @@ impl StrataBinaryCaps {
 impl Default for StrataBinaryCaps {
     fn default() -> Self {
         let exe = if cfg!(windows) {
-            "llama-server.exe"
+            "oflo-engine.exe"
         } else {
-            "llama-server"
+            "oflo-engine"
         };
-        Self::stock_b13642(PathBuf::from(exe))
+        Self::oflo_engine_native(PathBuf::from(exe))
     }
 }
 
-/// Resolves the preferred `llama-server` executable in strict priority order:
-/// 1. `OFLO_STRATA_LLAMA_SERVER_EXE` environment override (when pointing to an existing file)
-/// 2. `<engine_dir>/strata/llama-server[.exe]` (or `<engine_dir>/strata/bin/llama-server[.exe]`)
-/// 3. Standard `crate::engine::resolve_llama_server_exe(engine_dir)`.
+/// Resolves the native `oflo-engine` executable (never invokes legacy `llama-server`).
 pub fn resolve_strata_or_standard_exe(engine_dir: &Path) -> PathBuf {
-    if let Ok(env_exe) = env::var("OFLO_STRATA_LLAMA_SERVER_EXE") {
-        let p = PathBuf::from(env_exe.trim());
-        if p.is_file() {
-            return p;
-        }
-    }
-    let exe_name = if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
-    let strata_candidates = [
-        engine_dir.join("strata").join(exe_name),
-        engine_dir.join("strata").join("bin").join(exe_name),
-    ];
-    for cand in &strata_candidates {
-        if cand.is_file() {
-            return cand.clone();
-        }
-    }
-    crate::engine::resolve_llama_server_exe(engine_dir)
+    resolve_oflo_v8_or_strata_exe(engine_dir)
 }
 
-/// Resolves the preferred `rpc-server` executable in strict priority order:
-/// 1. `OFLO_STRATA_RPC_SERVER_EXE` environment override (when pointing to an existing file)
-/// 2. `<engine_dir>/strata/rpc-server[.exe]` (or `<engine_dir>/strata/bin/rpc-server[.exe]`)
-/// 3. Standard `crate::engine::resolve_rpc_server_exe(engine_dir)`.
+/// Resolves ONLY native OFRP v2 `oflo-rpc` (never legacy ggml RPC binaries).
 pub fn resolve_strata_or_standard_rpc_exe(engine_dir: &Path) -> PathBuf {
-    if let Ok(env_exe) = env::var("OFLO_STRATA_RPC_SERVER_EXE") {
-        let p = PathBuf::from(env_exe.trim());
-        if p.is_file() {
-            return p;
-        }
-    }
-    let names: [&str; 2] = if cfg!(windows) {
-        ["ggml-rpc-server.exe", "rpc-server.exe"]
-    } else {
-        ["ggml-rpc-server", "rpc-server"]
-    };
-    let strata_dirs = [engine_dir.join("strata"), engine_dir.join("strata").join("bin")];
-    for dir in &strata_dirs {
-        for exe_name in names {
-            let cand = dir.join(exe_name);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    crate::engine::resolve_rpc_server_exe(engine_dir)
+    resolve_oflo_v8_or_strata_rpc_exe(engine_dir)
 }
 
-/// Resolves the preferred inference executable with Oflo v8 preference and full Strata /
-/// `llama-server` fallback:
-/// 1. `OFLO_V8_ENGINE_EXE` environment override
-/// 2. `<engine_dir>/oflo-engine[.exe]`, `<engine_dir>/bin/oflo-engine[.exe]`, `<engine_dir>/v8/oflo-engine[.exe]`
-/// 3. Fallback to [`resolve_strata_or_standard_exe`].
+/// Resolves native `oflo-engine[.exe]`.
 pub fn resolve_oflo_v8_or_strata_exe(engine_dir: &Path) -> PathBuf {
-    if let Ok(env_exe) = env::var("OFLO_V8_ENGINE_EXE") {
-        let p = PathBuf::from(env_exe.trim());
-        if p.is_file() {
-            return p;
-        }
+    if let Some(p) = crate::engine::resolve_oflo_engine_exe(engine_dir) {
+        return p;
     }
-    let exe_name = if cfg!(windows) {
+    PathBuf::from(if cfg!(windows) {
         "oflo-engine.exe"
     } else {
         "oflo-engine"
-    };
-    let candidates = [
-        engine_dir.join(exe_name),
-        engine_dir.join("bin").join(exe_name),
-        engine_dir.join("v8").join(exe_name),
-    ];
-    for cand in &candidates {
-        if cand.is_file() {
-            return cand.clone();
-        }
-    }
-    resolve_strata_or_standard_exe(engine_dir)
+    })
 }
 
-/// Resolves the preferred RPC worker executable with Oflo v8 `oflo-rpc` preference and full
-/// Strata / `ggml-rpc-server` / `rpc-server` fallback.
+/// Resolves ONLY native OFRP v2 `oflo-rpc[.exe]`.
 pub fn resolve_oflo_v8_or_strata_rpc_exe(engine_dir: &Path) -> PathBuf {
     if let Ok(env_exe) = env::var("OFLO_V8_RPC_EXE") {
         let p = PathBuf::from(env_exe.trim());
@@ -253,22 +188,7 @@ pub fn resolve_oflo_v8_or_strata_rpc_exe(engine_dir: &Path) -> PathBuf {
             return p;
         }
     }
-    let exe_name = if cfg!(windows) {
-        "oflo-rpc.exe"
-    } else {
-        "oflo-rpc"
-    };
-    let candidates = [
-        engine_dir.join(exe_name),
-        engine_dir.join("bin").join(exe_name),
-        engine_dir.join("v8").join(exe_name),
-    ];
-    for cand in &candidates {
-        if cand.is_file() {
-            return cand.clone();
-        }
-    }
-    resolve_strata_or_standard_rpc_exe(engine_dir)
+    crate::engine::resolve_rpc_server_exe(engine_dir)
 }
 
 /// Parses JSON output emitted by `oflo-engine --oflo-v8-caps` or `oflo-rpc --oflo-v8-caps`.
@@ -282,13 +202,13 @@ pub fn parse_oflo_v8_caps_json(binary_path: &Path, json_text: &str) -> Option<St
     if !zero_llama && engine != "oflo-engine" && engine != "oflo-rpc" {
         return None;
     }
-    let mut caps = StrataBinaryCaps::oflo_v8_blackwell(binary_path.to_path_buf());
+    let mut caps = StrataBinaryCaps::oflo_engine_native(binary_path.to_path_buf());
     let version = val
         .get("version")
         .and_then(|v| v.as_str())
-        .unwrap_or("8.0.0");
+        .unwrap_or("2.0.0");
     let tag = if engine.is_empty() {
-        "oflo-v8"
+        "oflo-engine"
     } else {
         engine
     };
@@ -530,8 +450,8 @@ mod tests {
     }
 
     #[test]
-    fn oflo_v8_blackwell_caps_and_json_probe_parsing() {
-        let caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+    fn oflo_engine_native_caps_and_json_probe_parsing() {
+        let caps = StrataBinaryCaps::oflo_engine_native(PathBuf::from("oflo-engine.exe"));
         assert!(caps.is_oflo_v8);
         assert!(caps.is_strata_accelerated);
         assert_eq!(caps.dio_max_qd, 64);

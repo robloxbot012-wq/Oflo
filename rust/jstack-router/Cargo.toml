@@ -5,8 +5,6 @@ edition = "2021"
 
 [dependencies]
 oflo-core = { path = "../oflo-core" }
-oflo-engine = { path = "../oflo-engine" }
-oflo-gguf = { path = "../oflo-gguf" }
 axum = "0.8"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

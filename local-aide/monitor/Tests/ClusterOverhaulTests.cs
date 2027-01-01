@@ -385,8 +385,9 @@ public sealed class ClusterOverhaulTests
         }
 
         string fwText = File.ReadAllText(scripts[1]);
-        foreach (string port in new[] { "11434", "11435", "11437", "11438", "11440", "11442", "29500", "50052" })
+        foreach (string port in new[] { "11434", "11435", "11437", "11438", "11442", "29500", "50052" })
             Assert.Contains(port, fwText);
+        Assert.DoesNotContain("11440", fwText); // Legacy Ollama pull port removed
         Assert.Contains("169.254.0.0/16", fwText);
 
         string deployText = File.ReadAllText(scripts[2]);
@@ -401,6 +402,7 @@ public sealed class ClusterOverhaulTests
         }
 
         string batText = File.ReadAllText(IOPath.Combine(repoRoot, "Install-Oflo-Dependencies.bat"));
-        Assert.Contains("-WithUnsloth", batText);
+        Assert.Contains("install-dependencies.ps1", batText);
+        Assert.Contains("-RegisterStartup", batText);
     }
 }

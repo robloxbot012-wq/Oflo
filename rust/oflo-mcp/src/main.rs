@@ -1,6 +1,7 @@
 mod agent_worker;
 mod cli;
 mod cluster_cli;
+mod hooks;
 mod llm_client;
 mod mcp;
 mod strata_cli;
@@ -17,24 +18,28 @@ use telemetry_emit::TelemetryEmitter;
 use tools::ToolDispatcher;
 
 fn print_usage() {
-    eprintln!("oflo-mcp v{} — Native Rust MCP Server, Engine Manager & Harness CLI", env!("CARGO_PKG_VERSION"));
+    eprintln!("oflo-mcp v{} — Native Rust Control Plane, MCP Server, Engine Manager & Hook CLI", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  oflo-mcp [mcp]                                  Start stdio JSON-RPC 2.0 MCP server (default)");
-    eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
-    eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
+    eprintln!("  oflo-mcp daemon [--port 11438] [--bind <ip>]    Run authoritative :11438 control plane daemon (all local roles)");
+    eprintln!("  oflo-mcp models <list|scan|inspect|pull|cancel|use> [flags]  Manage native GGUF models & HF downloads");
+    eprintln!("  oflo-mcp hook <command|read|write|swarm|post-compress|track> [--host ...]  Run pure-Rust harness hook guard");
+    eprintln!("  oflo-mcp update [--check]                       Check native Rust Oflo runtime version & health");
+    eprintln!("  oflo-mcp switch-engine --model <id> [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
+    eprintln!("  oflo-mcp start-engine [--model <id>] [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
     eprintln!("  oflo-mcp strata <plan|bench|status> [--model <path|preset>] [--topology <server-solo|cluster-server24+host16|host-solo>] [--nvme <gen5|gen4|sata>] [--json]");
-    eprintln!("  oflo-mcp stop-engine                            Gracefully stop oflo-engine/llama-server + jstack-router");
+    eprintln!("  oflo-mcp stop-engine                            Gracefully stop oflo-engine + jstack-router");
     eprintln!("  oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>]");
     eprintln!("  oflo-mcp graphify-roi [--dir <repo>] [--query <q>] [--file <rel>]");
     eprintln!("  oflo-mcp bench [--repo <dir>] [--telemetry <path>]");
     eprintln!("  oflo-mcp eval-ab [--dataset <jsonl>] [--live]");
-    eprintln!("  oflo-mcp doctor                                 Run structured native Rust diagnostics");
+    eprintln!("  oflo-mcp doctor                                 Run structured role-aware native Rust diagnostics");
     eprintln!("  oflo-mcp connect <id|all>                       Connect harness(es) via Oflo registry");
     eprintln!("  oflo-mcp disconnect <id|all>                    Disconnect harness(es)");
-    eprintln!("  oflo-mcp status                                 Inspect Oflo config, LAN routes & environment");
+    eprintln!("  oflo-mcp status                                 Inspect Oflo role, control plane snapshot & endpoints");
     eprintln!("  oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench> [--json]");
     eprintln!("  oflo-mcp train <up|join|status|stop|doctor|export> [flags]");
-    eprintln!("  oflo-mcp cluster-daemon [--port 11438]          Run unified LAN Cluster coordinator daemon");
+    eprintln!("  oflo-mcp cluster-daemon [--port 11438]          Alias for 'oflo-mcp daemon'");
     eprintln!("  oflo-mcp worker [--join <ip>] [--port 11438]    Run headless LAN Cluster worker supervisor");
     eprintln!("  oflo-mcp --self-test                            Run isolated self-test suite");
     eprintln!("  oflo-mcp --version                              Print version");
@@ -80,6 +85,9 @@ fn main() {
         "stop-engine" => {
             std::process::exit(switch_engine::run_stop_engine_cli());
         }
+        "hook" => {
+            std::process::exit(hooks::run_hook_cli(&args[1..]));
+        }
         _ => {}
     }
 
@@ -102,6 +110,9 @@ fn main() {
                 }
                 0
             }
+            "daemon" => cluster_cli::run_daemon_cli(&args[1..]).await,
+            "models" => cli::cmd_models(&args[1..]).await,
+            "update" => cli::cmd_update(&args[1..]).await,
             "switch-engine" => switch_engine::run_cli(&args[1..]).await,
             "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
             "strata" => strata_cli::run_strata_cli(&args[1..]).await,
@@ -988,7 +999,10 @@ mod tests {
         let hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
         assert!(hosts.contains(&"10.0.0.25"));
         assert!(hosts.contains(&"192.168.44.10"));
-        assert!(hosts.contains(&"127.0.0.1"));
+        assert!(
+            !hosts.contains(&"127.0.0.1"),
+            "LanClient must NEVER fall back to dead 127.0.0.1:11434"
+        );
         assert!(!hosts.iter().any(|h| h.starts_with("100.")));
     }
 
@@ -1087,15 +1101,16 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/api/chat",
+                "/v1/chat/completions",
                 post(|| async {
                     let body = concat!(
-                        r#"{"message":{"role":"assistant","content":"chunk1 "},"done":false}"#, "\n",
-                        r#"{"message":{"role":"assistant","content":"chunk2"},"done":false}"#, "\n",
-                        r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1200,"eval_count":20,"eval_duration":500000000}"#, "\n"
+                        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"chunk1 \"}}]}\n\n",
+                        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk2\"}}]}\n\n",
+                        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":20},\"timings\":{\"predicted_per_second\":40.0}}\n\n",
+                        "data: [DONE]\n\n"
                     );
                     (
-                        [("x-aide-slot", "2"), ("content-type", "application/x-ndjson")],
+                        [("x-aide-slot", "2"), ("content-type", "text/event-stream")],
                         body,
                     )
                 }),
@@ -1203,15 +1218,8 @@ mod tests {
     #[test]
     fn switch_engine_dry_run_parses_synthetic_gguf_and_computes_slots() {
         let tmp = TempDir::new().unwrap();
-        let models_dir = tmp.path().join("ollama_models");
-        let blobs_dir = models_dir.join("blobs");
-        let manifest_dir = models_dir
-            .join("manifests")
-            .join("registry.ollama.ai")
-            .join("library")
-            .join("test-coder");
-        fs::create_dir_all(&blobs_dir).unwrap();
-        fs::create_dir_all(&manifest_dir).unwrap();
+        let models_dir = tmp.path().join("gguf_models");
+        fs::create_dir_all(&models_dir).unwrap();
 
         // Build minimal valid GGUF v3 header with architecture="qwen2", block_count=28, head_count_kv=4, context_length=32768
         let mut gguf_bytes = Vec::new();
@@ -1223,7 +1231,7 @@ mod tests {
         };
         push_u32(&mut gguf_bytes, 0x4655_4747); // GGUF
         push_u32(&mut gguf_bytes, 3); // version 3
-        push_u64(&mut gguf_bytes, 0); // tensor_count
+        push_u64(&mut gguf_bytes, 1); // tensor_count = 1
         push_u64(&mut gguf_bytes, 4); // kv_count
         push_str(&mut gguf_bytes, "general.architecture");
         push_u32(&mut gguf_bytes, 8); // STRING
@@ -1237,29 +1245,23 @@ mod tests {
         push_str(&mut gguf_bytes, "qwen2.context_length");
         push_u32(&mut gguf_bytes, 4); // UINT32
         push_u32(&mut gguf_bytes, 32768);
+        // 1 valid tensor info record (name, n_dims=2, dims=[64,64], ggml_type=0 (F32), offset=0)
+        push_str(&mut gguf_bytes, "blk.0.attn_q.weight");
+        push_u32(&mut gguf_bytes, 2);
+        push_u64(&mut gguf_bytes, 64);
+        push_u64(&mut gguf_bytes, 64);
+        push_u32(&mut gguf_bytes, 0);
+        push_u64(&mut gguf_bytes, 0);
 
-        let digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        let blob_path = blobs_dir.join(digest.replace(':', "-"));
-        fs::write(&blob_path, &gguf_bytes).unwrap();
-        fs::write(
-            manifest_dir.join("7b"),
-            json!({
-                "layers": [{
-                    "mediaType": "application/vnd.ollama.image.model",
-                    "digest": digest,
-                    "size": gguf_bytes.len()
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let gguf_path = models_dir.join("test-coder-7b-Q4_K_M.gguf");
+        fs::write(&gguf_path, &gguf_bytes).unwrap();
 
         let state_dir = tmp.path().join("state");
         let engine_dir = tmp.path().join("engine");
         let store = Arc::new(OfloConfigStore::new(&state_dir, None));
         let opts = parse_switch_engine_args(&[
             "--model".into(),
-            "test-coder:7b".into(),
+            "test-coder-7b-Q4_K_M".into(),
             "--slots".into(),
             "4".into(),
             "--dry-run".into(),
@@ -1274,12 +1276,12 @@ mod tests {
         assert!(opts.dry_run);
 
         let plan = build_switch_plan(store, &opts).unwrap();
-        assert_eq!(plan.model_tag, "test-coder:7b");
+        assert_eq!(plan.model_tag, "test-coder-7b-Q4_K_M");
         assert_eq!(plan.slot_plan.resolved_count, 4);
         assert_eq!(plan.gguf_header.as_ref().unwrap().architecture, "qwen2");
         assert_eq!(plan.gguf_header.as_ref().unwrap().block_count, 28);
         assert!(plan.llama_server_args.iter().any(|a| a == "--port"));
-        assert!(plan.llama_server_args.iter().any(|a| a == "-np"));
+        assert!(plan.llama_server_args.iter().any(|a| a == "--ctx-size"));
         // Dry-run plan construction must NOT create engine-config.json on disk
         assert!(!plan.engine_config_path.exists());
     }
@@ -1448,13 +1450,13 @@ mod tests {
         let report = execute_doctor_command(&store, Some(&engine_dir));
         assert!(report.ok);
         assert_eq!(report.routing_mode, RoutingMode::Low);
-        assert_eq!(report.checks.len(), 8);
         let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
         for required in [
             "config",
             "lan_policy",
-            "ollama_store",
-            "llama_server",
+            "gguf_models",
+            "oflo_engine",
+            "oflo_rpc",
             "jstack_router",
             "oflo_mcp",
             "jstack_fast",
@@ -1546,7 +1548,9 @@ mod tests {
     }
 
     #[test]
-    fn cluster_and_standalone_endpoint_priority_is_automatic_without_new_settings() {
+    fn role_strict_endpoint_selection_fixes_cluster_server_and_prevents_client_loopback_fallback() {
+        use oflo_core::ConnectivityRole;
+
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("local-aide").join("state");
         fs::create_dir_all(&state_dir).unwrap();
@@ -1558,63 +1562,51 @@ mod tests {
 
         let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
 
-        // 1. Cluster mode MUST prioritize wired Ethernet / LAN cluster host + manual_peer_ips BEFORE loopback
-        let mut cluster_cfg = OfloConfig {
-            role: OfloRole::Cluster,
+        // 1. ClusterServer owns local inference -> MUST route strictly to 127.0.0.1 ONLY
+        //    (fixes the legacy is_cluster_priority inversion where Server tried peer IPs first!)
+        let mut server_cfg = OfloConfig::default();
+        server_cfg.set_connectivity_role(ConnectivityRole::ClusterServer);
+        server_cfg.cluster.manual_peer_ips = vec!["10.0.10.3".into(), "100.88.1.2".into()];
+        store.save(server_cfg, false).unwrap();
+
+        let server_eps = resolve_lan_endpoints(&store);
+        let server_hosts: Vec<&str> = server_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(server_hosts, vec!["127.0.0.1"]);
+
+        // 2. ClusterWorker delegates to paired server -> MUST route to paired peer(s) ONLY,
+        //    NEVER falling back to dead 127.0.0.1:11434!
+        let mut worker_cfg = OfloConfig {
             lan_host: Some(
-                build_lan_host_binding("10.0.10.2", "CLUSTER-COORD", 11434, 11435).unwrap(),
+                build_lan_host_binding("10.0.10.2", "CLUSTER-COORD", 11434, 11438).unwrap(),
             ),
             last_known_lan_host: Some(
-                build_lan_host_binding("10.0.10.4", "LAST-HOST", 11434, 11435).unwrap(),
+                build_lan_host_binding("10.0.10.4", "LAST-HOST", 11434, 11438).unwrap(),
             ),
             ..Default::default()
         };
-        cluster_cfg.cluster.enabled = true;
-        cluster_cfg.cluster.manual_peer_ips = vec!["10.0.10.3".into(), "100.88.1.2".into()];
-        store.save(cluster_cfg, false).unwrap();
+        worker_cfg.set_connectivity_role(ConnectivityRole::ClusterWorker);
+        worker_cfg.cluster.manual_peer_ips = vec!["10.0.10.3".into(), "100.88.1.2".into()];
+        store.save(worker_cfg, false).unwrap();
 
-        let cluster_eps = resolve_lan_endpoints(&store);
-        let cluster_hosts: Vec<&str> = cluster_eps.iter().map(|e| e.host.as_str()).collect();
-        assert_eq!(cluster_hosts[0], "10.0.10.2");
-        assert_eq!(cluster_hosts[1], "10.0.10.3");
-        assert_eq!(*cluster_hosts.last().unwrap(), "127.0.0.1");
-        assert!(!cluster_hosts.iter().any(|h| h.starts_with("100.")));
+        let worker_eps = resolve_lan_endpoints(&store);
+        let worker_hosts: Vec<&str> = worker_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(worker_hosts[0], "10.0.10.2");
+        assert_eq!(worker_hosts[1], "10.0.10.3");
+        assert!(!worker_hosts.contains(&"127.0.0.1"));
+        assert!(!worker_hosts.iter().any(|h| h.starts_with("100.")));
 
-        // 1b. Cluster fallback to last_known_lan_host when lan_host is None
-        let mut cluster_lkh = OfloConfig {
-            role: OfloRole::Cluster,
-            lan_host: None,
-            last_known_lan_host: Some(
-                build_lan_host_binding("10.0.10.4", "LAST-HOST", 11434, 11435).unwrap(),
-            ),
-            ..Default::default()
-        };
-        cluster_lkh.cluster.enabled = true;
-        cluster_lkh.cluster.manual_peer_ips = vec!["10.0.10.3".into()];
-        store.save(cluster_lkh, false).unwrap();
-        let lkh_eps = resolve_lan_endpoints(&store);
-        let lkh_hosts: Vec<&str> = lkh_eps.iter().map(|e| e.host.as_str()).collect();
-        assert_eq!(lkh_hosts[0], "10.0.10.3");
-        assert_eq!(lkh_hosts[1], "10.0.10.4");
-        assert_eq!(*lkh_hosts.last().unwrap(), "127.0.0.1");
+        // 3. Standalone and LanHost own local inference -> strictly 127.0.0.1 ONLY
+        for local_role in [ConnectivityRole::Standalone, ConnectivityRole::LanHost] {
+            let mut cfg = OfloConfig::default();
+            cfg.set_connectivity_role(local_role);
+            store.save(cfg, false).unwrap();
+            let eps = resolve_lan_endpoints(&store);
+            let hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
+            assert_eq!(hosts, vec!["127.0.0.1"]);
+        }
 
-        // 2. Standalone mode without paired LAN host MUST prioritize loopback 127.0.0.1 FIRST
-        let mut standalone_cfg = OfloConfig {
-            role: OfloRole::Standalone,
-            lan_host: None,
-            last_known_lan_host: None,
-            ..Default::default()
-        };
-        standalone_cfg.cluster.enabled = false;
-        store.save(standalone_cfg, false).unwrap();
-
-        let standalone_eps = resolve_lan_endpoints(&store);
-        let standalone_hosts: Vec<&str> = standalone_eps.iter().map(|e| e.host.as_str()).collect();
-        assert_eq!(standalone_hosts[0], "127.0.0.1");
-        assert!(standalone_hosts.contains(&"192.168.50.99"));
-
-        // 3. Host and Client roles over Direct-Ethernet (169.254.0.0/16) resolve 169.254.42.10
-        //    cleanly while Tailscale (100.64/10) and public IPs remain strictly blocked.
+        // 4. LanClient over Direct-Ethernet (169.254.0.0/16) resolves 169.254.42.10 cleanly
+        //    while Tailscale (100.64/10) and public IPs remain strictly blocked.
         let mut client_eth = OfloConfig {
             role: OfloRole::Client,
             network_link_mode: oflo_core::ClusterNetworkLinkMode::Ethernet,
@@ -1623,7 +1615,7 @@ mod tests {
                     "169.254.42.10",
                     "DIRECT-HOST",
                     11434,
-                    11435,
+                    11438,
                     true,
                 )
                 .unwrap(),
@@ -1635,6 +1627,7 @@ mod tests {
         let eth_eps = resolve_lan_endpoints(&store);
         let eth_hosts: Vec<&str> = eth_eps.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(eth_hosts[0], "169.254.42.10");
+        assert!(!eth_hosts.contains(&"127.0.0.1"));
         assert!(!eth_hosts.iter().any(|h| h.starts_with("100.")));
         assert!(crate::llm_client::validate_lan_host_with_link_local("169.254.42.10", true).is_ok());
         assert!(crate::llm_client::validate_lan_host_with_link_local("100.64.0.1", true).is_err());
@@ -2211,19 +2204,19 @@ mod tests {
     static SHARED_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
-    async fn a07_04_stream_ollama_chat_decodes_split_utf8_chunks_without_corruption() {
+    async fn a07_04_stream_openai_chat_decodes_split_utf8_chunks_without_corruption() {
         let _env_guard = SHARED_ENV_LOCK.lock().await;
         use axum::body::Body;
 
         let line1 = concat!(
-            r#"{"message":{"role":"assistant","content":"hello 🚀 漢 world"},"done":false}"#,
-            "\n"
+            r#"data: {"id":"cmpl-utf8","choices":[{"index":0,"delta":{"role":"assistant","content":"hello 🚀 漢 world"}}]}"#,
+            "\n\n"
         )
         .as_bytes()
         .to_vec();
         let line2 = concat!(
-            r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":50,"eval_count":10}"#,
-            "\n"
+            r#"data: {"id":"cmpl-utf8","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":10}}"#,
+            "\n\ndata: [DONE]\n\n"
         )
         .as_bytes()
         .to_vec();
@@ -2246,14 +2239,14 @@ mod tests {
         ];
 
         let app = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(move || {
                 let c = chunks.clone();
                 async move {
                     let stream =
                         futures_util::stream::iter(c.into_iter().map(Ok::<Vec<u8>, std::io::Error>));
                     (
-                        [("content-type", "application/x-ndjson")],
+                        [("content-type", "text/event-stream")],
                         Body::from_stream(stream),
                     )
                 }
@@ -2331,14 +2324,14 @@ mod tests {
         let hits_cb = Arc::new(AtomicUsize::new(0));
         let hits_cb_clone = Arc::clone(&hits_cb);
         let app_cb = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(move || {
                 let h = Arc::clone(&hits_cb_clone);
                 async move {
                     h.fetch_add(1, Ordering::SeqCst);
                     (
-                        [("content-type", "application/x-ndjson")],
-                        r#"{"message":{"role":"assistant","content":"should not run"},"done":true}"#,
+                        [("content-type", "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"should not run\"}}]}\n\ndata: [DONE]\n\n",
                     )
                 }
             }),
@@ -2413,7 +2406,7 @@ mod tests {
         let s_hits_c = Arc::clone(&secondary_hits);
 
         let app_p = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(move || {
                 let h = Arc::clone(&p_hits_c);
                 async move {
@@ -2423,14 +2416,14 @@ mod tests {
             }),
         );
         let app_s = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(move || {
                 let h = Arc::clone(&s_hits_c);
                 async move {
                     h.fetch_add(1, Ordering::SeqCst);
                     (
-                        [("content-type", "application/x-ndjson")],
-                        r#"{"message":{"role":"assistant","content":"secondary"},"done":true}"#,
+                        [("content-type", "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"secondary\"}}]}\n\ndata: [DONE]\n\n",
                     )
                 }
             }),
@@ -2457,7 +2450,7 @@ mod tests {
             ),
             ..Default::default()
         };
-        cfg4.cluster.enabled = true;
+        cfg4.set_connectivity_role(oflo_core::ConnectivityRole::ClusterWorker);
         cfg4.cluster.manual_peer_ips = vec![format!("127.0.0.1:{}", as_.port())];
         store4.save(cfg4, false).unwrap();
 
@@ -2483,25 +2476,46 @@ mod tests {
         sp.abort();
         ss.abort();
 
-        // 4. Two 5xx failures trip circuit-breaker.json atomically; subsequent success clears it
+        // 4. Two 5xx failures trip circuit-breaker.json atomically; daemonEpoch bump resets it immediately
         let mode_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mode_ok_c = Arc::clone(&mode_ok);
-        let app_5xx = Router::new().route(
-            "/api/chat",
-            post(move || {
-                let ok = mode_ok_c.load(Ordering::SeqCst);
-                async move {
-                    if ok {
-                        (
-                            StatusCode::OK,
-                            r#"{"message":{"role":"assistant","content":"recovered"},"done":true,"prompt_eval_count":20,"eval_count":5}"#,
-                        )
-                    } else {
-                        (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+        let mode_ok_h = Arc::clone(&mode_ok);
+        let app_5xx = Router::new()
+            .route(
+                "/v1/health",
+                axum::routing::get(move || {
+                    let ok = mode_ok_h.load(Ordering::SeqCst);
+                    async move {
+                        if ok {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "ok": true, "daemonEpoch": 9 })),
+                            )
+                        } else {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "ok": false, "daemonEpoch": 1 })),
+                            )
+                        }
                     }
-                }
-            }),
-        );
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let ok = mode_ok_c.load(Ordering::SeqCst);
+                    async move {
+                        if ok {
+                            (
+                                StatusCode::OK,
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+                            )
+                        } else {
+                            (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+                        }
+                    }
+                }),
+            );
         let l5 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a5 = l5.local_addr().unwrap();
         let s5 = tokio::spawn(async move {
@@ -2544,13 +2558,15 @@ mod tests {
         assert!(cb_v["consecutiveFailures"].as_u64().unwrap() >= 2);
         assert!(cb_v["openUntilMs"].as_i64().unwrap() > now_ms);
 
-        // Expire cooldown, flip backend to OK, verify circuit breaker clears atomically
+        // Keep cooldown OPEN in the future, flip backend to OK with bumped daemonEpoch=9,
+        // and verify epoch-aware circuit breaker resets immediately without waiting for cooldown!
         fs::write(
             sd5.join("circuit-breaker.json"),
             json!({
                 "consecutiveFailures": 2,
-                "openUntilMs": now_ms - 1000,
-                "lastFailureMs": now_ms - 5000,
+                "openUntilMs": now_ms + 30_000,
+                "lastFailureMs": now_ms,
+                "daemonEpoch": 1,
                 "lastError": "old 503"
             })
             .to_string(),
@@ -2583,15 +2599,14 @@ mod tests {
     async fn a07_06_honest_telemetry_on_repomap_apply_patch_edit_file_and_test_fix_loop_errors() {
         // Mock LLM that always returns invalid JSON so edit_file & test_fix_loop fail post-validation
         let app = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(|| async {
                 (
-                    [("content-type", "application/x-ndjson")],
+                    [("content-type", "text/event-stream")],
                     concat!(
-                        r#"{"message":{"role":"assistant","content":"not valid json at all!"},"done":false}"#,
-                        "\n",
-                        r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":400,"eval_count":50}"#,
-                        "\n"
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"not valid json at all!\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":50}}\n\n",
+                        "data: [DONE]\n\n"
                     ),
                 )
             }),
@@ -2715,17 +2730,17 @@ mod tests {
             ]
         })
         .to_string();
-        let ndjson = format!(
-            "{}\n{}\n",
-            json!({"message":{"role":"assistant","content":reply_json},"done":false}),
-            json!({"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":100,"eval_count":30})
+        let sse_body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":reply_json}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":30}})
         );
 
         let app = Router::new().route(
-            "/api/chat",
+            "/v1/chat/completions",
             post(move || {
-                let body = ndjson.clone();
-                async move { ([("content-type", "application/x-ndjson")], body) }
+                let body = sse_body.clone();
+                async move { ([("content-type", "text/event-stream")], body) }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

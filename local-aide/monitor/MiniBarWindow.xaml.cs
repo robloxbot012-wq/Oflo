@@ -84,7 +84,7 @@ public partial class MiniBarWindow : Window
     {
         var trainState = (_lastStats.TrainingStatus?.State ?? "idle").Trim().ToLowerInvariant();
         bool isTraining = trainState == "running" || trainState == "evaluating";
-        bool hostReachable = (_lastStats.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(_lastStats);
         string dotKey = (isTraining || _lastStats.ActiveLocked) ? "AccentPrimary"
             : (_lastStats.PausedForQuery && _lastStats.ServerOnline ? "SignalWarning"
             : (_lastStats.ServerOnline ? "SignalLocal"

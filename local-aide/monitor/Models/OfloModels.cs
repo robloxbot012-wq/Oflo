@@ -220,12 +220,16 @@ public sealed record OfloConfig
     [JsonPropertyName("training")] public TrainingSelectionConfig Training { get; init; } = TrainingSelectionConfig.Default;
     [JsonPropertyName("routing")] public RoutingPolicyConfig Routing { get; set; } = new();
     [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
+    [JsonPropertyName("ggufModelDirs")] public List<string> GgufModelDirs { get; init; } = new();
     [JsonPropertyName("trainingDir")] public string TrainingDir { get; init; } = "";
     [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();
     [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();
     [JsonPropertyName("serverMode")] public ServerModeConfig ServerMode { get; init; } = ServerModeConfig.Default;
     [JsonPropertyName("cluster")] public ClusterConfigDto Cluster { get; init; } = ClusterConfigDto.Default;
     [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
+
+    [JsonIgnore]
+    public Domain.ConnectivityRole EffectiveConnectivityRole => Domain.ControlPlaneRoleExtensions.FromOfloConfig(this);
 
     public static OfloConfig Default { get; } = new();
 }

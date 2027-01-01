@@ -23,6 +23,7 @@ local-aide/monitor/rust-engine/target/
 
 # Runtime state, logs & secrets
 **/state/
+server-mode/state/
 **/logs/
 **/config.json
 !local-aide/training-staging/config.json

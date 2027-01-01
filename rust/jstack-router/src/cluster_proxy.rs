@@ -13,7 +13,7 @@
 //!   (`X-Oflo-Cluster-Failover: fallback-local`, HTTP 200) or returns structured HTTP 503
 //!   `cluster_backbone_degraded` (`X-Oflo-Cluster-Failover: backbone-lost`).
 
-use crate::embedded_engine::{
+use crate::wire_frame::{
     encode_non_stream_bytes, extract_message_content, extract_prompt_field, StreamFrameEncoder,
     StreamWireKind,
 };
@@ -35,7 +35,7 @@ use oflo_core::cluster::netcode::{
     NetcodeCoordinator, NetcodeCoordinatorConfig,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{
@@ -197,8 +197,6 @@ pub struct ClusterRuntimeConfig {
 pub enum ClusterEndpointKind {
     OpenAiChat,
     OpenAiCompletions,
-    OllamaChat,
-    OllamaGenerate,
 }
 
 impl ClusterEndpointKind {
@@ -206,8 +204,6 @@ impl ClusterEndpointKind {
         match self {
             ClusterEndpointKind::OpenAiChat => "/v1/chat/completions",
             ClusterEndpointKind::OpenAiCompletions => "/v1/completions",
-            ClusterEndpointKind::OllamaChat => "/v1/chat/completions",
-            ClusterEndpointKind::OllamaGenerate => "/v1/chat/completions",
         }
     }
 
@@ -223,8 +219,6 @@ impl ClusterEndpointKind {
         match self {
             ClusterEndpointKind::OpenAiChat => StreamWireKind::OpenAiChat,
             ClusterEndpointKind::OpenAiCompletions => StreamWireKind::OpenAiCompletions,
-            ClusterEndpointKind::OllamaChat => StreamWireKind::OllamaChat,
-            ClusterEndpointKind::OllamaGenerate => StreamWireKind::OllamaGenerate,
         }
     }
 }
@@ -693,6 +687,7 @@ impl ClusterRouterBridge {
 
     /// Registers an embedded `InProcessVerifyBackend` so speculative mode flips happen live
     /// with zero engine kill+reload and zero localhost HTTP hops.
+    #[allow(dead_code)]
     pub fn attach_in_process_verify_backend(
         &self,
         backend: Arc<dyn VerifyBackend>,
@@ -1597,69 +1592,11 @@ impl ClusterRouterBridge {
             }
         }
 
-        let forward_body: Bytes = if kind.is_openai() {
-            if raw_request_body.is_empty() {
-                Bytes::from(serde_json::to_vec(body).unwrap_or_default())
-            } else {
-                // Zero-copy O(1) refcount bump instead of copying the raw prompt buffer!
-                raw_request_body
-            }
+        let forward_body: Bytes = if raw_request_body.is_empty() {
+            Bytes::from(serde_json::to_vec(body).unwrap_or_default())
         } else {
-            // Convert Ollama request into OpenAI chat payload for local llama-server fallback.
-            let mut m = Map::new();
-            m.insert("model".to_string(), json!(model_name));
-            let msgs = if let Some(arr) = body.get("messages").and_then(Value::as_array) {
-                Value::Array(arr.clone())
-            } else {
-                let mut v = Vec::new();
-                if let Some(sys) = body
-                    .get("system")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    v.push(json!({ "role": "system", "content": sys }));
-                }
-                let prompt = extract_prompt_field(body);
-                v.push(json!({ "role": "user", "content": prompt }));
-                Value::Array(v)
-            };
-            m.insert("messages".to_string(), msgs);
-            m.insert("stream".to_string(), json!(want_stream));
-            m.insert("cache_prompt".to_string(), json!(true));
-            m.insert("id_slot".to_string(), json!(slot_id));
-            if let Some(opts) = body.get("options").and_then(Value::as_object) {
-                if let Some(v) = opts.get("temperature").and_then(Value::as_f64) {
-                    m.insert("temperature".to_string(), json!(v));
-                }
-                if let Some(v) = opts.get("top_p").and_then(Value::as_f64) {
-                    m.insert("top_p".to_string(), json!(v));
-                }
-                if let Some(v) = opts.get("top_k").and_then(Value::as_i64) {
-                    m.insert("top_k".to_string(), json!(v));
-                }
-                if let Some(v) = opts.get("repeat_penalty").and_then(Value::as_f64) {
-                    m.insert("repeat_penalty".to_string(), json!(v));
-                }
-                if let Some(v) = opts.get("min_p").and_then(Value::as_f64) {
-                    m.insert("min_p".to_string(), json!(v));
-                }
-                if let Some(v) = opts.get("seed").and_then(Value::as_i64) {
-                    m.insert("seed".to_string(), json!(v));
-                }
-                if let Some(np) = opts.get("num_predict").and_then(Value::as_i64) {
-                    if np > 0 {
-                        m.insert("max_tokens".to_string(), json!(np));
-                    }
-                }
-            }
-            let stops = extract_stop_strings(body);
-            if !stops.is_empty() {
-                m.insert("stop".to_string(), json!(stops));
-            }
-            if want_stream {
-                m.insert("stream_options".to_string(), json!({ "include_usage": true }));
-            }
-            Bytes::from(serde_json::to_vec(&Value::Object(m)).unwrap_or_default())
+            // Zero-copy O(1) refcount bump instead of copying the raw prompt buffer!
+            raw_request_body
         };
 
         let up_res = match req_builder
@@ -1672,142 +1609,46 @@ impl ClusterRouterBridge {
             _ => return backbone_degraded_response(kind, reason),
         };
 
-        // OpenAI endpoints stream directly from fallback llama-server with failover header.
-        if kind.is_openai() {
-            let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
-            let mut builder = Response::builder()
-                .status(status)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header(
-                    HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
-                    HeaderValue::from_static("fallback-local"),
-                );
-            for (k, v) in up_res.headers() {
-                let kl = k.as_str().to_ascii_lowercase();
-                if kl == "transfer-encoding"
-                    || kl == "connection"
-                    || kl == "access-control-allow-origin"
-                {
-                    continue;
-                }
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_str().as_bytes()),
-                    HeaderValue::from_bytes(v.as_bytes()),
-                ) {
-                    builder = builder.header(hn, hv);
-                }
-            }
-            let mut guard_opt = Some(slot_guard);
-            let mut inner_stream = Box::pin(up_res.bytes_stream());
-            let stream = futures_util::stream::poll_fn(move |cx| {
-                match futures_util::Stream::poll_next(inner_stream.as_mut(), cx) {
-                    std::task::Poll::Ready(Some(res)) => std::task::Poll::Ready(Some(
-                        res.map_err(|e| std::io::Error::other(e.to_string())),
-                    )),
-                    std::task::Poll::Ready(None) => {
-                        guard_opt.take();
-                        std::task::Poll::Ready(None)
-                    }
-                    std::task::Poll::Pending => std::task::Poll::Pending,
-                }
-            });
-            return builder.body(Body::from_stream(stream)).unwrap();
-        }
-
-        // Ollama endpoints (/api/chat, /api/generate) translate OpenAI fallback responses back
-        // into native Ollama JSON or NDJSON so Ollama SDK / oflo-mcp callers parse cleanly.
-        let model_owned = model_name.to_string();
-        if !want_stream {
-            let up_val: Value = match up_res.json().await {
-                Ok(v) => v,
-                Err(_) => return backbone_degraded_response(kind, reason),
-            };
-            let body_bytes = if up_val.get("done").is_some()
-                && (up_val.get("message").is_some() || up_val.get("response").is_some())
-            {
-                Bytes::from(serde_json::to_vec(&up_val).unwrap_or_default())
-            } else {
-                let choice = up_val
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let content = choice
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .or_else(|| choice.get("text").and_then(Value::as_str))
-                    .unwrap_or("");
-                let finish_reason = choice
-                    .get("finish_reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stop");
-                let prompt_tokens = up_val
-                    .get("usage")
-                    .and_then(|u| u.get("prompt_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let completion_tokens = up_val
-                    .get("usage")
-                    .and_then(|u| u.get("completion_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let total_ns = t0.elapsed().as_nanos() as u64;
-                let total_ms = (total_ns as f64) / 1_000_000.0;
-                encode_non_stream_bytes(
-                    kind.wire_kind(),
-                    "ollama-fallback",
-                    0,
-                    &model_owned,
-                    content,
-                    finish_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                    0.0,
-                    total_ms,
-                    total_ns,
-                )
-            };
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header(
-                    HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
-                    HeaderValue::from_static("fallback-local"),
-                )
-                .body(Body::from(body_bytes))
-                .unwrap();
-        }
-
-        // Streaming OpenAI SSE -> Ollama NDJSON translation via shared translator
-        let is_generate = matches!(kind, ClusterEndpointKind::OllamaGenerate);
-        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-        tokio::spawn(async move {
-            let _guard = slot_guard;
-            let _ = crate::ollama_compat::translate_openai_sse_to_ollama_ndjson(
-                up_res.bytes_stream(),
-                None,
-                &model_owned,
-                is_generate,
-                t0,
-                None,
-                &tx,
-            )
-            .await;
-        });
-
-        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        // Pure /v1/* endpoints stream directly from fallback `oflo-engine` with failover header.
+        let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+        let mut builder = Response::builder()
+            .status(status)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(
                 HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
                 HeaderValue::from_static("fallback-local"),
-            )
-            .body(Body::from_stream(stream))
-            .unwrap()
+            );
+        for (k, v) in up_res.headers() {
+            let kl = k.as_str().to_ascii_lowercase();
+            if kl == "transfer-encoding"
+                || kl == "connection"
+                || kl == "access-control-allow-origin"
+            {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_str().as_bytes()),
+                HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                builder = builder.header(hn, hv);
+            }
+        }
+        let mut guard_opt = Some(slot_guard);
+        let mut inner_stream = Box::pin(up_res.bytes_stream());
+        let stream = futures_util::stream::poll_fn(move |cx| {
+            match futures_util::Stream::poll_next(inner_stream.as_mut(), cx) {
+                std::task::Poll::Ready(Some(res)) => std::task::Poll::Ready(Some(
+                    res.map_err(|e| std::io::Error::other(e.to_string())),
+                )),
+                std::task::Poll::Ready(None) => {
+                    guard_opt.take();
+                    std::task::Poll::Ready(None)
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        });
+        let _ = (model_name, want_stream, slot_id, t0);
+        builder.body(Body::from_stream(stream)).unwrap()
     }
 }
 

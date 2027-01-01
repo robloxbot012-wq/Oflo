@@ -28,9 +28,8 @@ $script:CoreProtectedProcesses = @(
     'svchost', 'dwm', 'explorer', 'sihost', 'ShellHost', 'ShellExperienceHost',
     'StartMenuExperienceHost', 'TextInputHost', 'RuntimeBroker',
     'taskhostw', 'conhost', 'OpenConsole', 'powershell', 'pwsh', 'cmd',
-    'sshd', 'ssh-agent', 'tailscaled', 'wireguard',
-    'Oflo', 'OfloNode', 'oflo-node', 'oflo-mcp', 'oflo-verifyd', 'rpc-server', 'ggml-rpc-server',
-    'jstack-router', 'jstack-fast', 'llama-server', 'ollama',
+    'sshd', 'ssh-agent', 'wireguard',
+    'Oflo', 'oflo-engine', 'oflo-rpc', 'jstack-router', 'jstack-fast', 'oflo-mcp', 'oflo-verifyd',
     'FanControl', 'NVDisplay.Container'
 )
 
@@ -57,7 +56,6 @@ $script:CoreProtectedServices = @(
 $script:CoreProtectedTasks = @(
     '\LocalAideServerMode\*',
     '*Oflo*',
-    '*OfloNode*',
     '*JStack*',
     '*LocalAideEngineEnsure*',
     '*LocalAideCloudGateway*'
@@ -793,7 +791,7 @@ function Get-DefaultServerModeConfig {
         terminalIdleThresholdMb             = 500
         ramGuardDelaySec                    = 45
         protectedProcesses                  = @($script:CoreProtectedProcesses)
-        protectedCommandLinePatterns        = @('llama-router\.mjs', 'local-aide-mcp\.mjs', 'oflo-mcp', 'oflo-node', 'oflo-verifyd', 'rpc-server', 'ggml-rpc-server', 'cloud-gateway\.mjs')
+        protectedCommandLinePatterns        = @('oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-mcp', 'oflo-verifyd')
         protectedServices                   = @($script:CoreProtectedServices)
         protectedTasks                      = @($script:CoreProtectedTasks)
         clusterApplianceSweepProcesses      = @($script:ClusterApplianceSweepProcesses)
@@ -827,15 +825,15 @@ function Get-DefaultServerModeConfig {
         extraQuarantineStartupFiles    = @()
         defenderExcludePaths           = @()
         defenderExcludeProcesses       = @()
-        firewallPorts                  = @(11434, 11435, 11437, 11438, 11440, 50052)
-        clusterFirewallPorts           = @(11438, 11440, 50052)
+        firewallPorts                  = @(11434, 11435, 11437, 11438, 50052)
+        clusterFirewallPorts           = @(11438, 50052)
         inference                      = [ordered]@{
             endpoint          = 'http://127.0.0.1:11434'
             engineEndpoint    = 'http://127.0.0.1:11436'
             protocol          = 'openai'
             model             = ''
             priorityClass     = 'High'
-            priorityProcesses = @('llama-server', 'jstack-router', 'ollama', 'oflo-node', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd')
+            priorityProcesses = @('oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-mcp', 'oflo-verifyd', 'Oflo')
         }
     }
 }

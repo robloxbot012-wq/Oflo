@@ -463,7 +463,7 @@ public sealed record WorkflowClusterGpuCard(
                 string precise = !contrib
                     ? "Standby · Contribute OFF"
                     : (!status.IsCoordinator && !status.Active
-                        ? "Host PC Ready · Waiting for ServerPC"
+                        ? "Worker PC Ready · Waiting for Main Server"
                         : "Cluster Node Ready · Idle");
                 cards.Add(new WorkflowClusterGpuCard(
                     NodeId: p.NodeId,

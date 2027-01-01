@@ -449,7 +449,7 @@ try {
                 }
             }
 
-            # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 11440/TCP, 50052/TCP on Private profile only)
+            # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 50052/TCP on Private profile only)
             if (-not $SkipFirewall -and ($simOnly -or $failedModules.Count -eq 0)) {
                 $currentModule = 'firewall'
                 $fArgs = @{} + $commonArgs

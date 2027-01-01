@@ -14,9 +14,8 @@ using LocalAideMonitor.Models;
 namespace LocalAideMonitor.Services;
 
 /// <summary>
-/// Thin lifecycle wrapper managing the Rust <c>oflo-mcp.exe cluster-daemon</c>
-/// (or <c>oflo-mcp.exe worker</c>) sidecar on <c>127.0.0.1:11438</c>.
-/// Zero cluster orchestration logic is duplicated in C#.
+/// Lifecycle wrapper managing the authoritative Rust control plane <c>oflo-mcp.exe daemon</c>
+/// on <c>127.0.0.1:11438</c> across ALL local roles (Standalone, LanHost, ClusterServer, ClusterWorker).
 /// </summary>
 public sealed class ClusterDaemonService : IDisposable
 {
@@ -80,17 +79,44 @@ public sealed class ClusterDaemonService : IDisposable
         if (_disposed) return false;
         try
         {
-            using var resp = await _http.GetAsync($"{BaseUrl}/oflo/cluster/status", ct);
-            bool healthy = resp.IsSuccessStatusCode || (int)resp.StatusCode == 401;
-            if (healthy)
+            using var snapResp = await _http.GetAsync($"{BaseUrl}/oflo/control/snapshot", ct);
+            if (snapResp.IsSuccessStatusCode || (int)snapResp.StatusCode == 401)
             {
                 ResetCrashCircuitBreaker();
+                return true;
             }
-            return healthy;
+            if ((int)snapResp.StatusCode == 404 || (int)snapResp.StatusCode == 405)
+            {
+                using var legacyResp = await _http.GetAsync($"{BaseUrl}/oflo/cluster/status", ct);
+                bool legacyOk = legacyResp.IsSuccessStatusCode || (int)legacyResp.StatusCode == 401;
+                if (legacyOk) ResetCrashCircuitBreaker();
+                return legacyOk;
+            }
+            return false;
         }
         catch
         {
             return false;
+        }
+    }
+
+    public async Task<Domain.ControlPlaneSnapshot?> ProbeControlSnapshotAsync(CancellationToken ct = default)
+    {
+        if (_disposed) return null;
+        try
+        {
+            string? token = ResolveLocalControlToken();
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/control/snapshot");
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            return Domain.ControlPlaneSnapshot.ParseFlexibleJson(body);
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -118,10 +144,11 @@ public sealed class ClusterDaemonService : IDisposable
 
     private string? ResolveDaemonToken(OfloConfig cfg, bool isServer)
     {
-        if (!isServer)
+        var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+        if (role == Domain.ConnectivityRole.ClusterWorker)
         {
             string paired = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
-            return string.IsNullOrEmpty(paired) ? null : paired;
+            if (!string.IsNullOrEmpty(paired)) return paired;
         }
         return _configStore.EnsureHostAuthToken();
     }
@@ -138,17 +165,22 @@ public sealed class ClusterDaemonService : IDisposable
         string stateDir,
         string? bundleSourceDir)
     {
-        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool isServer = cluster.EffectiveIsServer();
+        var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
         var args = new System.Collections.Generic.List<string>
         {
-            isServer ? "cluster-daemon" : "worker",
+            "daemon",
             "--port",
             port.ToString(),
-            "--bind-lan"
+            "--role",
+            Domain.ControlPlaneRoleExtensions.ToWireName(role)
         };
 
-        if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        if (role is Domain.ConnectivityRole.LanHost or Domain.ConnectivityRole.ClusterServer or Domain.ConnectivityRole.ClusterWorker)
+        {
+            args.Add("--bind-lan");
+        }
+
+        if (role == Domain.ConnectivityRole.ClusterWorker && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
         {
             args.Add("--join");
             args.Add(cfg.LanHost.Ip.Trim());
@@ -177,15 +209,36 @@ public sealed class ClusterDaemonService : IDisposable
 
     internal static string BuildLaunchSignature(OfloConfig cfg, int port, string? token, string stateDir, string? bundleSourceDir)
     {
+        var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool isServer = cluster.EffectiveIsServer();
-        string joinIp = !isServer && cfg.LanHost != null ? (cfg.LanHost.Ip ?? "").Trim() : "";
+        string joinIp = role == Domain.ConnectivityRole.ClusterWorker && cfg.LanHost != null ? (cfg.LanHost.Ip ?? "").Trim() : "";
         string tokTag = string.IsNullOrWhiteSpace(token) ? "" : token.Trim().GetHashCode(StringComparison.Ordinal).ToString("x");
         string transport = cluster.TransportMode.ToString();
         string nic = (cluster.PreferredNicName ?? "").Trim();
         // NOTE: ContributeHostHardware is intentionally omitted so toggling it applies live via
         // POST /oflo/cluster/config without causing a stale daemon restart.
-        return $"{(isServer ? "server" : "host")}|{port}|{joinIp}|{transport}|{nic}|{tokTag}|{stateDir}|{bundleSourceDir ?? ""}";
+        return $"{Domain.ControlPlaneRoleExtensions.ToWireName(role)}|{port}|{joinIp}|{transport}|{nic}|{tokTag}|{stateDir}|{bundleSourceDir ?? ""}";
+    }
+
+    /// <summary>
+    /// Ensures the authoritative Rust control daemon (<c>oflo-mcp.exe daemon :11438</c>) is running
+    /// in ALL local roles (Standalone, LanHost, ClusterServer, ClusterWorker).
+    /// </summary>
+    public async Task<(bool Ok, string Message)> EnsureDaemonForRoleAsync(OfloConfig? cfg = null, CancellationToken ct = default)
+    {
+        if (_disposed) return (false, "ClusterDaemonService disposed.");
+        cfg ??= _configStore.Load();
+        var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+        if (!Domain.ControlPlaneRoleExtensions.RunsLocalControlDaemon(role))
+        {
+            Stop();
+            return (true, $"Local control daemon not required for {role}.");
+        }
+
+        if (role is Domain.ConnectivityRole.ClusterServer or Domain.ConnectivityRole.ClusterWorker)
+            return await EnsureClusterActiveAsync(cfg, ct).ConfigureAwait(false);
+
+        return await EnsureStartedAsync(cfg, ct).ConfigureAwait(false);
     }
 
     public async Task<(bool Ok, string Message)> EnsureStartedAsync(OfloConfig? cfg = null, CancellationToken ct = default)
@@ -326,7 +379,7 @@ public sealed class ClusterDaemonService : IDisposable
                         _daemonProcess = Process.Start(psi);
                         if (_daemonProcess == null)
                         {
-                            LastError = $"Failed to spawn oflo-mcp.exe {(isServer ? "cluster-daemon" : "worker")}.";
+                            LastError = "Failed to spawn oflo-mcp.exe daemon.";
                             return (false, LastError);
                         }
                         var watchedProc = _daemonProcess;

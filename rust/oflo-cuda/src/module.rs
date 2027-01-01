@@ -189,14 +189,18 @@ pub struct KernelTable {
     // Common kernels
     pub smoke_vector_add: Option<CudaFunction>,
     pub rmsnorm_f32: Option<CudaFunction>,
+    pub layernorm_f32: Option<CudaFunction>,
     pub qk_rmsnorm_rope_kv_write: Option<CudaFunction>,
     pub swiglu_f32: Option<CudaFunction>,
+    pub gelu_tanh_f32: Option<CudaFunction>,
+    pub geglu_f32: Option<CudaFunction>,
     pub hc_pre_mix_f32: Option<CudaFunction>,
     pub hc_post_merge_f32: Option<CudaFunction>,
     pub embed_lookup_f32: Option<CudaFunction>,
     pub deltanet_conv1d_silu: Option<CudaFunction>,
     pub deltanet_recurrent_decode: Option<CudaFunction>,
     pub deltanet_wy_prefill: Option<CudaFunction>,
+    pub deltanet_fused_decode_step: Option<CudaFunction>,
     pub moe_router_mailbox: Option<CudaFunction>,
     pub moe_prefill_bucket_gpu: Option<CudaFunction>,
     pub mailbox_wait_ack: Option<CudaFunction>,
@@ -295,55 +299,85 @@ fn collect_fatbin_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Returns the ordered list of runtime fatbin search locations (with ZERO baked developer paths):
+/// 1. `OFLO_FATBIN_DIR` (preferred environment override; file or directory)
+/// 2. Legacy `OFLO_FATBIN_PATH` / `OFLO_CUDA_BUILD_DIR` (if explicitly set in environment)
+/// 3. `<exe_dir>/fatbins`
+/// 4. `<exe_dir>/../fatbins`
+/// 5. `<exe_dir>`
+pub fn discover_fatbin_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(explicit_dir) = std::env::var("OFLO_FATBIN_DIR") {
+        let trimmed = explicit_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            push_unique(p.clone());
+            push_unique(p.join("fatbins"));
+        }
+    }
+    if let Ok(explicit_path) = std::env::var("OFLO_FATBIN_PATH") {
+        let trimmed = explicit_path.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(build_dir) = std::env::var("OFLO_CUDA_BUILD_DIR") {
+        let trimmed = build_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            push_unique(p.join("fatbins"));
+            push_unique(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            push_unique(exe_dir.join("fatbins"));
+            if let Some(parent) = exe_dir.parent() {
+                push_unique(parent.join("fatbins"));
+            }
+            push_unique(exe_dir.to_path_buf());
+        }
+    }
+
+    dirs
+}
+
 impl KernelLibrary {
-    /// Auto-discovers and loads AOT fatbins from:
-    /// 1. `OFLO_FATBIN_PATH` (file or directory)
-    /// 2. `OFLO_CUDA_BUILD_DIR` (directory)
-    /// 3. Embedded unified `oflo_kernels.fatbin` (if compiled into binary by `build.rs`)
-    /// 4. Sibling executable directory / default `cuda/build/` directory.
+    /// Auto-discovers and loads AOT fatbins strictly via:
+    /// 1. `OFLO_FATBIN_DIR` (or legacy `OFLO_FATBIN_PATH` / `OFLO_CUDA_BUILD_DIR` if set)
+    /// 2. `<exe_dir>/fatbins`
+    /// 3. `<exe_dir>/../fatbins`
+    /// 4. `<exe_dir>`
+    /// 5. Embedded unified fatbin fallback (if compiled in)
+    /// 6. Clean error enabling graceful CPU fallback (ZERO baked developer paths).
     pub fn load_default(ctx: Arc<CudaContext>) -> CudaResult<Arc<Self>> {
-        if let Ok(explicit) = std::env::var("OFLO_FATBIN_PATH") {
-            let p = PathBuf::from(explicit);
-            if p.is_file() {
-                return Self::load_single_file(ctx, &p);
+        for candidate in discover_fatbin_search_dirs() {
+            if candidate.is_file() {
+                return Self::load_single_file(ctx, &candidate);
             }
-            if p.is_dir() {
-                return Self::load_from_dir(ctx, &p);
-            }
-        }
-        if let Ok(build_dir) = std::env::var("OFLO_CUDA_BUILD_DIR") {
-            let p = PathBuf::from(build_dir);
-            if p.is_dir() {
-                return Self::load_from_dir(ctx, &p);
-            }
-        }
-        if let Some(embedded) = EMBEDDED_UNIFIED_FATBIN {
-            let module = CudaModule::load_data(Arc::clone(&ctx), "embedded:oflo_kernels.fatbin", embedded)?;
-            return Self::from_modules(ctx.arch(), vec![module]);
-        }
-
-        // Check sibling executable directory and default repo cuda/build/
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                dirs.push(parent.to_path_buf());
-                dirs.push(parent.join("fatbins"));
-            }
-        }
-        dirs.push(PathBuf::from(DEFAULT_CUDA_BUILD_DIR).join("fatbins"));
-        dirs.push(PathBuf::from(DEFAULT_CUDA_BUILD_DIR));
-
-        for dir in dirs {
-            if dir.is_dir() {
-                if let Ok(lib) = Self::load_from_dir(Arc::clone(&ctx), &dir) {
+            if candidate.is_dir() {
+                if let Ok(lib) = Self::load_from_dir(Arc::clone(&ctx), &candidate) {
                     return Ok(lib);
                 }
             }
         }
 
-        Err(CudaError::Fatbin(format!(
-            "no AOT fatbin found (set OFLO_FATBIN_PATH or OFLO_CUDA_BUILD_DIR, or build into `{DEFAULT_CUDA_BUILD_DIR}`)"
-        )))
+        if let Some(embedded) = EMBEDDED_UNIFIED_FATBIN {
+            let module =
+                CudaModule::load_data(Arc::clone(&ctx), "embedded:oflo_kernels.fatbin", embedded)?;
+            return Self::from_modules(ctx.arch(), vec![module]);
+        }
+
+        Err(CudaError::Fatbin(
+            "no AOT fatbin found (checked OFLO_FATBIN_DIR, <exe_dir>/fatbins, <exe_dir>/../fatbins, and embedded fallback); fall back to CPU".to_string(),
+        ))
     }
 
     pub fn load_single_file(ctx: Arc<CudaContext>, path: &Path) -> CudaResult<Arc<Self>> {
@@ -404,14 +438,18 @@ impl KernelLibrary {
                 arch,
                 smoke_vector_add: resolve(&modules, &mut by_name, &["oflo_smoke_vector_add_f32"])?,
                 rmsnorm_f32: resolve(&modules, &mut by_name, &["oflo_rmsnorm_f32"])?,
+                layernorm_f32: resolve(&modules, &mut by_name, &["oflo_layernorm_f32"])?,
                 qk_rmsnorm_rope_kv_write: resolve(&modules, &mut by_name, &["oflo_qk_rmsnorm_rope_kv_write"])?,
                 swiglu_f32: resolve(&modules, &mut by_name, &["oflo_swiglu_f32"])?,
+                gelu_tanh_f32: resolve(&modules, &mut by_name, &["oflo_gelu_tanh_f32"])?,
+                geglu_f32: resolve(&modules, &mut by_name, &["oflo_geglu_f32"])?,
                 hc_pre_mix_f32: resolve(&modules, &mut by_name, &["oflo_hc_pre_mix_f32"])?,
                 hc_post_merge_f32: resolve(&modules, &mut by_name, &["oflo_hc_post_merge_f32"])?,
                 embed_lookup_f32: resolve(&modules, &mut by_name, &["oflo_embed_lookup_f32"])?,
                 deltanet_conv1d_silu: resolve(&modules, &mut by_name, &["oflo_deltanet_conv1d_silu_f32"])?,
                 deltanet_recurrent_decode: resolve(&modules, &mut by_name, &["oflo_deltanet_recurrent_decode_f32"])?,
                 deltanet_wy_prefill: resolve(&modules, &mut by_name, &["oflo_deltanet_wy_prefill_f32"])?,
+                deltanet_fused_decode_step: resolve(&modules, &mut by_name, &["oflo_deltanet_fused_decode_step_f32"])?,
                 moe_router_mailbox: resolve(&modules, &mut by_name, &["oflo_moe_router_mailbox_f32"])?,
                 moe_prefill_bucket_gpu: resolve(&modules, &mut by_name, &["oflo_moe_prefill_bucket_gpu"])?,
                 mailbox_wait_ack: resolve(&modules, &mut by_name, &["oflo_mailbox_wait_ack"])?,
@@ -463,14 +501,18 @@ impl KernelLibrary {
                 arch,
                 smoke_vector_add: resolve(&modules, &mut by_name, &["oflo_smoke_vector_add_f32"])?,
                 rmsnorm_f32: resolve(&modules, &mut by_name, &["oflo_rmsnorm_f32"])?,
+                layernorm_f32: resolve(&modules, &mut by_name, &["oflo_layernorm_f32"])?,
                 qk_rmsnorm_rope_kv_write: resolve(&modules, &mut by_name, &["oflo_qk_rmsnorm_rope_kv_write"])?,
                 swiglu_f32: resolve(&modules, &mut by_name, &["oflo_swiglu_f32"])?,
+                gelu_tanh_f32: resolve(&modules, &mut by_name, &["oflo_gelu_tanh_f32"])?,
+                geglu_f32: resolve(&modules, &mut by_name, &["oflo_geglu_f32"])?,
                 hc_pre_mix_f32: resolve(&modules, &mut by_name, &["oflo_hc_pre_mix_f32"])?,
                 hc_post_merge_f32: resolve(&modules, &mut by_name, &["oflo_hc_post_merge_f32"])?,
                 embed_lookup_f32: resolve(&modules, &mut by_name, &["oflo_embed_lookup_f32"])?,
                 deltanet_conv1d_silu: resolve(&modules, &mut by_name, &["oflo_deltanet_conv1d_silu_f32"])?,
                 deltanet_recurrent_decode: resolve(&modules, &mut by_name, &["oflo_deltanet_recurrent_decode_f32"])?,
                 deltanet_wy_prefill: resolve(&modules, &mut by_name, &["oflo_deltanet_wy_prefill_f32"])?,
+                deltanet_fused_decode_step: resolve(&modules, &mut by_name, &["oflo_deltanet_fused_decode_step_f32"])?,
                 moe_router_mailbox: resolve(&modules, &mut by_name, &["oflo_moe_router_mailbox_f32"])?,
                 moe_prefill_bucket_gpu: resolve(&modules, &mut by_name, &["oflo_moe_prefill_bucket_gpu"])?,
                 mailbox_wait_ack: resolve(&modules, &mut by_name, &["oflo_mailbox_wait_ack"])?,
@@ -522,14 +564,18 @@ impl KernelLibrary {
                 arch,
                 smoke_vector_add: resolve(&modules, &mut by_name, &["oflo_smoke_vector_add_f32"])?,
                 rmsnorm_f32: resolve(&modules, &mut by_name, &["oflo_rmsnorm_f32"])?,
+                layernorm_f32: resolve(&modules, &mut by_name, &["oflo_layernorm_f32"])?,
                 qk_rmsnorm_rope_kv_write: resolve(&modules, &mut by_name, &["oflo_qk_rmsnorm_rope_kv_write"])?,
                 swiglu_f32: resolve(&modules, &mut by_name, &["oflo_swiglu_f32"])?,
+                gelu_tanh_f32: resolve(&modules, &mut by_name, &["oflo_gelu_tanh_f32"])?,
+                geglu_f32: resolve(&modules, &mut by_name, &["oflo_geglu_f32"])?,
                 hc_pre_mix_f32: resolve(&modules, &mut by_name, &["oflo_hc_pre_mix_f32"])?,
                 hc_post_merge_f32: resolve(&modules, &mut by_name, &["oflo_hc_post_merge_f32"])?,
                 embed_lookup_f32: resolve(&modules, &mut by_name, &["oflo_embed_lookup_f32"])?,
                 deltanet_conv1d_silu: resolve(&modules, &mut by_name, &["oflo_deltanet_conv1d_silu_f32"])?,
                 deltanet_recurrent_decode: resolve(&modules, &mut by_name, &["oflo_deltanet_recurrent_decode_f32"])?,
                 deltanet_wy_prefill: resolve(&modules, &mut by_name, &["oflo_deltanet_wy_prefill_f32"])?,
+                deltanet_fused_decode_step: resolve(&modules, &mut by_name, &["oflo_deltanet_fused_decode_step_f32"])?,
                 moe_router_mailbox: resolve(&modules, &mut by_name, &["oflo_moe_router_mailbox_f32"])?,
                 moe_prefill_bucket_gpu: resolve(&modules, &mut by_name, &["oflo_moe_prefill_bucket_gpu"])?,
                 mailbox_wait_ack: resolve(&modules, &mut by_name, &["oflo_mailbox_wait_ack"])?,

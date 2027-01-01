@@ -13,8 +13,10 @@
 pub mod arch;
 pub mod contract;
 pub mod forward;
+pub mod gpu_moe_pool;
 pub mod graph_compile;
 pub mod http_server;
+pub mod hw_profile;
 pub mod parity_tap;
 pub mod runtime_cpu_typed;
 pub mod runtime_mla_gpu;
@@ -23,6 +25,7 @@ pub mod sampler;
 pub mod scheduler;
 pub mod spec_mtp;
 pub mod spec_ngram;
+pub mod stage_dispatch;
 pub mod startup;
 pub mod verify_adapter;
 
@@ -30,12 +33,15 @@ pub use contract::{
     ContractValidationInput, ContractValidator, ModelContractError, TensorId,
     ValidatedModelContract,
 };
+pub use gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader, GpuWeightSlice, MoeSliceKey};
 pub use parity_tap::{ParityStage, ParityTapEvent, ParityTapSink, RecordingParityTapSink};
 pub use runtime_cpu_typed::{
-    forward_token_typed, CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
+    embed_tokens_typed, forward_contract_layer_range, forward_token_typed, lm_head_typed,
+    CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
 };
 pub use runtime_mla_gpu::MlaGpuRuntime;
 pub use runtime_std_gpu::StandardGpuRuntime;
+pub use stage_dispatch::{forward_layer_range, ActiveStageRuntime, StageDispatchBackend};
 
 pub use forward::{
     compare_logits_parity, dequant_row_f32, ggml_type_to_quant, CudaGpuRuntime,

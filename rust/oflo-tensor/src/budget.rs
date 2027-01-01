@@ -43,7 +43,30 @@ pub struct WddmVramBudget {
 }
 
 impl WddmVramBudget {
-    /// Creates a new WDDM budget with a mandatory headroom floor (`>= 1280 MiB` recommended on Windows).
+    /// Computes a safe dynamic WDDM desktop headroom reservation for any GPU VRAM size:
+    /// `clamp(6% of total_vram + 256 MiB, 384 MiB ..= 2048 MiB)`.
+    #[inline]
+    pub const fn dynamic_wddm_headroom_bytes(total_vram_bytes: u64) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        const MIN_HEADROOM: u64 = 384 * MIB;
+        const MAX_HEADROOM: u64 = 2048 * MIB;
+        let est = (total_vram_bytes / 100) * 6 + 256 * MIB;
+        if est < MIN_HEADROOM {
+            MIN_HEADROOM
+        } else if est > MAX_HEADROOM {
+            MAX_HEADROOM
+        } else {
+            est
+        }
+    }
+
+    /// Creates a new WDDM budget with dynamically scaled headroom for `total_vram_bytes`.
+    pub fn new_dynamic(device_id: u8, total_vram_bytes: u64) -> Self {
+        let headroom = Self::dynamic_wddm_headroom_bytes(total_vram_bytes);
+        Self::new(device_id, total_vram_bytes, headroom)
+    }
+
+    /// Creates a new WDDM budget with an explicit headroom floor.
     pub fn new(device_id: u8, total_vram_bytes: u64, wddm_headroom_bytes: u64) -> Self {
         Self {
             device_id,

@@ -17,8 +17,9 @@ use oflo_cuda::{
     KernelDispatcher, KernelLibrary,
 };
 use oflo_gguf::shards::{
-    compute_fast_shard_fingerprint, FastShardFingerprint, GgufModel, ReadOnlyMmapWindow,
-    HEADER_MMAP_WINDOW_BYTES,
+    compute_fast_shard_fingerprint, validate_shard_descriptors, FastShardFingerprint, GgufModel,
+    ReadOnlyMmapWindow, ShardDescriptor, ShardSetCompleteness, HEADER_MMAP_WINDOW_BYTES,
+    OFLO_ERR_INCOMPLETE_SHARDS,
 };
 use oflo_gguf::{
     calc_tensor_byte_len, ChatTemplateKind, GgufHeader, GgufTokenizer, GgufValue,
@@ -29,7 +30,12 @@ use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+/// Structured error code emitted when multi-shard GGUF discovery detects missing, duplicate,
+/// non-contiguous, or zero-tensor shard caches BEFORE `ContractValidator` runs.
+pub const OFLO_CLI_ERR_INCOMPLETE_SHARDS: &str = OFLO_ERR_INCOMPLETE_SHARDS;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -165,6 +171,20 @@ pub struct DiscoveredGgufModel {
     pub raw_kv: FxHashMap<String, GgufValue>,
     pub validated_contract: Option<ValidatedModelContract>,
     pub total_bytes: u64,
+    /// Optional assigned layer range for distributed `oflo-rpc` workers (`None` = all layers active).
+    pub active_layer_range: Option<Range<usize>>,
+}
+
+impl DiscoveredGgufModel {
+    /// Returns `true` when `layer_idx` falls inside [`Self::active_layer_range`] (or when all
+    /// layers are active).
+    #[inline]
+    pub fn is_layer_active(&self, layer_idx: usize) -> bool {
+        match &self.active_layer_range {
+            Some(range) => range.contains(&layer_idx),
+            None => true,
+        }
+    }
 }
 
 // ============================================================================
@@ -1057,7 +1077,22 @@ fn parse_single_shard(path: &Path, load_vocab: bool) -> Result<ParsedShardBundle
     parse_single_shard_streaming(path, file_len, load_vocab)
 }
 
+fn is_incomplete_download_artifact(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "part" | "tmp" | "partial" | "download" | "crdownload"
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn is_gguf_file(path: &Path) -> bool {
+    if is_incomplete_download_artifact(path) {
+        return false;
+    }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
@@ -1066,11 +1101,27 @@ fn is_gguf_file(path: &Path) -> bool {
 }
 
 /// Discovers and validates all GGUF shards in parallel over read-only memory-mapped header
-/// windows (supporting single files, `-00001-of-0000N.gguf` splits, and Ollama `sha256-*` blob
-/// directories) and extracts [`ModelHyperParams`] + optional [`GgufTokenizer`] in a single pass.
+/// windows (supporting single files, `-00001-of-0000N.gguf` splits, and content-addressed
+/// `sha256-*` blob directories) and extracts [`ModelHyperParams`] + optional [`GgufTokenizer`]
+/// in a single pass.
+///
+/// Enforces strict multi-shard completeness (`split.count`, contiguous `0..split_count`, zero
+/// missing/duplicate shards, non-zero tensor coverage, and `split.tensors.count` consistency)
+/// BEFORE `ContractValidator::validate`, failing fast with [`OFLO_CLI_ERR_INCOMPLETE_SHARDS`].
 pub fn discover_and_parse_gguf(
     input_path: &Path,
     load_vocab: bool,
+) -> Result<DiscoveredGgufModel, String> {
+    discover_and_parse_gguf_for_layers(input_path, load_vocab, None)
+}
+
+/// Same as [`discover_and_parse_gguf`], recording an optional `active_layer_range` so distributed
+/// `oflo-rpc` workers can load/prefetch ONLY their assigned transformer layers while still
+/// producing the identical SHA-256 `ValidatedModelContract::contract_digest` as the coordinator.
+pub fn discover_and_parse_gguf_for_layers(
+    input_path: &Path,
+    load_vocab: bool,
+    active_layer_range: Option<Range<usize>>,
 ) -> Result<DiscoveredGgufModel, String> {
     let mut candidate_paths = Vec::new();
     let mut pre_parsed_first: Option<ParsedShardBundle> = None;
@@ -1167,6 +1218,35 @@ pub fn discover_and_parse_gguf(
     };
 
     parsed.sort_by_key(|b| b.shard.split_no);
+
+    // Enforce strict multi-shard completeness BEFORE merging or ContractValidator::validate!
+    // Prevents incomplete 1-of-5 or 4-of-5 caches (e.g. DeepSeek-V4.1) from crash-looping on
+    // downstream `missing required tensor` errors.
+    let expected_total_tensors = parsed
+        .iter()
+        .find_map(|b| b.kvs.get("split.tensors.count").and_then(GgufVal::as_u64));
+    let shard_descriptors: Vec<ShardDescriptor> = parsed
+        .iter()
+        .map(|b| ShardDescriptor {
+            path: b.shard.path.clone(),
+            byte_len: b.shard.byte_len,
+            split_no: b.shard.split_no,
+            split_count: b.shard.split_count,
+            tensor_count: b.shard.tensor_count,
+            expected_total_tensors,
+        })
+        .collect();
+    let shard_completeness = validate_shard_descriptors(&shard_descriptors);
+    if !matches!(shard_completeness, ShardSetCompleteness::Complete { .. }) {
+        return Err(shard_completeness
+            .format_structured_error(input_path)
+            .unwrap_or_else(|| {
+                format!(
+                    "{OFLO_CLI_ERR_INCOMPLETE_SHARDS}: incomplete GGUF shard set at '{}'",
+                    input_path.display()
+                )
+            }));
+    }
 
     let total_tensors: usize = parsed.iter().map(|b| b.shard.tensors.len()).sum();
     let mut merged_kvs: HashMap<String, GgufVal> = HashMap::with_capacity(128);
@@ -1303,18 +1383,16 @@ pub fn discover_and_parse_gguf(
         .keys()
         .any(|k| k.ends_with(".attn_q_norm.weight") || k.ends_with(".attn_k_norm.weight"));
 
-    let arch = ModelArchKind::from_gguf_arch_with_hints(
-        &raw_arch,
-        GgufArchHints {
-            block_count: explicit_block_count,
-            embedding_length: explicit_embedding_length,
-            head_count: explicit_head_count,
-            expert_count,
-            kv_lora_rank,
-            has_recurrent_layers: recurrent_layers.iter().any(|&b| b),
-            has_qk_norm_tensors,
-        },
-    )?;
+    let arch_hints = GgufArchHints {
+        block_count: explicit_block_count,
+        embedding_length: explicit_embedding_length,
+        head_count: explicit_head_count,
+        expert_count,
+        kv_lora_rank,
+        has_recurrent_layers: recurrent_layers.iter().any(|&b| b),
+        has_qk_norm_tensors,
+    };
+    let arch = ModelArchKind::from_gguf_arch_with_hints(&raw_arch, arch_hints)?;
 
     let block_count = if explicit_block_count > 0 {
         explicit_block_count
@@ -1571,15 +1649,32 @@ pub fn discover_and_parse_gguf(
             .iter()
             .any(|s| s.byte_len > s.data_offset);
     let validated_contract = if has_real_weights && arch != ModelArchKind::Qwen4Exp {
-        let contract = ContractValidator::validate(ContractValidationInput {
-            meta: &gguf_meta,
-            raw_kv: &raw_kv,
-            tensor_index: &tensor_index,
-            eog_tokens: &eog_tokens,
-            backend_quant_caps: oflo_cpu::cpu_quant_capability_mask(),
-        })
+        let contract = ContractValidator::validate_with_hints(
+            ContractValidationInput {
+                meta: &gguf_meta,
+                raw_kv: &raw_kv,
+                tensor_index: &tensor_index,
+                eog_tokens: &eog_tokens,
+                backend_quant_caps: oflo_cpu::cpu_quant_capability_mask(),
+            },
+            Some(arch_hints),
+        )
         .map_err(|e| format!("GGUF model contract validation failed for '{raw_arch}': {e}"))?;
         Some(contract)
+    } else {
+        None
+    };
+
+    let normalized_layer_range = if let Some(range) = active_layer_range {
+        let start = range.start.min(hyper.block_count);
+        let end = range.end.min(hyper.block_count);
+        if start >= end {
+            return Err(format!(
+                "invalid active_layer_range {:?} for model with {} block(s)",
+                range, hyper.block_count
+            ));
+        }
+        Some(start..end)
     } else {
         None
     };
@@ -1597,6 +1692,7 @@ pub fn discover_and_parse_gguf(
         raw_kv,
         validated_contract,
         total_bytes,
+        active_layer_range: normalized_layer_range,
     })
 }
 
@@ -2254,15 +2350,15 @@ pub struct WarmStartupConfig {
     pub max_static_heap_bytes: u64,
     /// Worker thread count for parallel shard parsing & static prefetch.
     pub num_threads: usize,
+    /// Optional assigned layer range for `oflo-rpc` workers (`None` = load all layers).
+    pub active_layer_range: Option<Range<usize>>,
     /// Optional async CUDA Graph pre-warm configuration.
     pub graph_prewarm: GraphPrewarmConfig,
 }
 
 impl Default for WarmStartupConfig {
     fn default() -> Self {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
-            .unwrap_or(8);
+        let num_threads = oflo_cpu::detect_cpu_features().physical_cores.max(1);
         Self {
             bw_cache_dir: None,
             target_track: TargetSmTrack::Sm120GeForce,
@@ -2275,6 +2371,7 @@ impl Default for WarmStartupConfig {
             verify_static_crc: false,
             max_static_heap_bytes: 4 * 1024 * 1024 * 1024,
             num_threads,
+            active_layer_range: None,
             graph_prewarm: GraphPrewarmConfig::default(),
         }
     }
@@ -2356,7 +2453,11 @@ impl WarmStartupLoader {
                 (res, t0.elapsed().as_micros() as u64)
             });
             let t_disc = Instant::now();
-            let disc = discover_and_parse_gguf(model_path, cfg.load_vocab);
+            let disc = discover_and_parse_gguf_for_layers(
+                model_path,
+                cfg.load_vocab,
+                cfg.active_layer_range.clone(),
+            );
             let disc_us = t_disc.elapsed().as_micros() as u64;
             let fp_out = fp_handle
                 .join()
@@ -2594,6 +2695,11 @@ fn prefetch_static_from_oflo_bw(
         {
             continue;
         }
+        if let Some(layer_idx) = parse_blk_layer_index(&entry.name) {
+            if !discovered.is_layer_active(layer_idx) {
+                continue;
+            }
+        }
         jobs.push(PrefetchJob {
             name: entry.name.clone(),
             file_idx: 0,
@@ -2643,7 +2749,7 @@ fn prefetch_static_from_oflo_bw(
             }
 
             let next_idx = AtomicUsize::new(0);
-            let n_workers = cfg.num_threads.clamp(1, 16).min(capped_jobs.len().max(1));
+            let n_workers = cfg.num_threads.max(1).min(capped_jobs.len().max(1));
             let verify_crc = cfg.verify_static_crc;
             let jobs_ref = &capped_jobs;
 
@@ -2720,6 +2826,11 @@ fn prefetch_static_from_gguf(
         if classify_tensor_tier(name, backbone, cfg.preload_mtp) != StartupTensorTier::StaticHot {
             continue;
         }
+        if let Some(layer_idx) = parse_blk_layer_index(name) {
+            if !discovered.is_layer_active(layer_idx) {
+                continue;
+            }
+        }
         let Some(shard) = discovered.shards.get(meta.shard_idx) else {
             continue;
         };
@@ -2778,7 +2889,7 @@ fn prefetch_static_from_gguf(
             }
 
             let next_idx = AtomicUsize::new(0);
-            let n_workers = cfg.num_threads.clamp(1, 16).min(capped_jobs.len().max(1));
+            let n_workers = cfg.num_threads.max(1).min(capped_jobs.len().max(1));
             let jobs_ref = &capped_jobs;
 
             let worker_results: Vec<Result<Vec<PrefetchedTensorEntry>, String>> =
@@ -2938,7 +3049,7 @@ fn warm_spans_mmap_parallel(
     let next_chunk = AtomicUsize::new(0);
     let pages_touched = AtomicU64::new(0);
     let checksum_sink = AtomicU64::new(0);
-    let n_workers = num_threads.clamp(1, 16).min(chunks.len().max(1));
+    let n_workers = num_threads.max(1).min(chunks.len().max(1));
     let chunks_ref = &chunks;
 
     let res: Vec<Result<(), String>> = std::thread::scope(|scope| {
@@ -3016,6 +3127,9 @@ fn build_lazy_cold_tier_manifest(
         experts.reserve(dir.experts.len());
         expert_index.reserve(dir.experts.len());
         for e in &dir.experts {
+            if !discovered.is_layer_active(e.layer_idx as usize) {
+                continue;
+            }
             let idx = experts.len();
             let slab_bytes = e.slab.aligned_4k_bytes as u64;
             deferred_expert_bytes = deferred_expert_bytes.saturating_add(slab_bytes);
@@ -3055,13 +3169,15 @@ fn build_lazy_cold_tier_manifest(
             }
         }
     } else {
-        // Group stacked 3D expert tensors `(gate, up, down)` per layer without reading a single byte.
+        // Group stacked 3D AND unfused per-expert tensors `(gate, up, down)` per active layer
+        // without reading a single byte.
         type LayerTriple<'a> = (
             Option<&'a GgufTensorMeta>,
             Option<&'a GgufTensorMeta>,
             Option<&'a GgufTensorMeta>,
         );
         let mut by_layer: HashMap<u16, LayerTriple<'_>> = HashMap::new();
+        let mut unfused_by_key: HashMap<(u16, u16), LayerTriple<'_>> = HashMap::new();
 
         for (name, meta) in &discovered.tensor_index {
             match classify_tensor_tier(name, backbone, preload_mtp) {
@@ -3106,18 +3222,82 @@ fn build_lazy_cold_tier_manifest(
                 }
                 StartupTensorTier::LazyColdExpert => {
                     if let Some(layer_idx) = parse_blk_layer_index(name) {
-                        let slot = by_layer.entry(layer_idx as u16).or_insert((None, None, None));
+                        if !discovered.is_layer_active(layer_idx) {
+                            continue;
+                        }
                         if name.ends_with("ffn_gate_exps.weight") {
-                            slot.0 = Some(meta);
+                            by_layer.entry(layer_idx as u16).or_insert((None, None, None)).0 =
+                                Some(meta);
                         } else if name.ends_with("ffn_up_exps.weight") {
-                            slot.1 = Some(meta);
+                            by_layer.entry(layer_idx as u16).or_insert((None, None, None)).1 =
+                                Some(meta);
                         } else if name.ends_with("ffn_down_exps.weight") {
-                            slot.2 = Some(meta);
+                            by_layer.entry(layer_idx as u16).or_insert((None, None, None)).2 =
+                                Some(meta);
+                        } else if let Some((slot_kind, eid)) = parse_unfused_expert_suffix(name) {
+                            let entry = unfused_by_key
+                                .entry((layer_idx as u16, eid))
+                                .or_insert((None, None, None));
+                            match slot_kind {
+                                0 => entry.0 = Some(meta),
+                                1 => entry.1 = Some(meta),
+                                _ => entry.2 = Some(meta),
+                            }
                         }
                     }
                 }
                 StartupTensorTier::StaticHot => {}
             }
+        }
+
+        let mut unfused_keys: Vec<(u16, u16)> = unfused_by_key.keys().copied().collect();
+        unfused_keys.sort_unstable();
+        for (layer_idx, eid) in unfused_keys {
+            let (Some(gm), Some(um), Some(dm)) = unfused_by_key[&(layer_idx, eid)] else {
+                continue;
+            };
+            let (Ok(g_len), Ok(u_len), Ok(d_len)) = (
+                calc_tensor_byte_len(&gm.dims, gm.ggml_type),
+                calc_tensor_byte_len(&um.dims, um.ggml_type),
+                calc_tensor_byte_len(&dm.dims, dm.ggml_type),
+            ) else {
+                continue;
+            };
+            let (Some(gs), Some(us), Some(ds)) = (
+                discovered.shards.get(gm.shard_idx),
+                discovered.shards.get(um.shard_idx),
+                discovered.shards.get(dm.shard_idx),
+            ) else {
+                continue;
+            };
+            let total = g_len + u_len + d_len;
+            deferred_expert_bytes = deferred_expert_bytes.saturating_add(total);
+            let idx = experts.len();
+            experts.push(LazyExpertBinding {
+                layer_idx,
+                expert_idx: eid,
+                is_oflo_bw_slab: false,
+                gate_span: TensorFileSpan::new(
+                    gm.shard_idx as u16,
+                    gs.data_offset.saturating_add(gm.rel_offset),
+                    g_len,
+                ),
+                up_span: Some(TensorFileSpan::new(
+                    um.shard_idx as u16,
+                    us.data_offset.saturating_add(um.rel_offset),
+                    u_len,
+                )),
+                down_span: Some(TensorFileSpan::new(
+                    dm.shard_idx as u16,
+                    ds.data_offset.saturating_add(dm.rel_offset),
+                    d_len,
+                )),
+                total_bytes: total,
+                gate_quant: QuantFormat::from_ggml_type(gm.ggml_type),
+                down_quant: QuantFormat::from_ggml_type(dm.ggml_type),
+                materialized_hits: AtomicU64::new(0),
+            });
+            expert_index.insert((layer_idx, eid), idx);
         }
 
         let mut layer_keys: Vec<u16> = by_layer.keys().copied().collect();
@@ -3236,6 +3416,27 @@ fn build_lazy_cold_tier_manifest(
         materialized_expert_ops: AtomicU64::new(0),
         materialized_bytes: AtomicU64::new(0),
     })
+}
+
+fn parse_unfused_expert_suffix(name: &str) -> Option<(u8, u16)> {
+    for (kind, pat) in [
+        (0u8, ".ffn_gate."),
+        (1u8, ".ffn_up."),
+        (2u8, ".ffn_down."),
+        (0u8, ".ffn_gate_exp."),
+        (1u8, ".ffn_up_exp."),
+        (2u8, ".ffn_down_exp."),
+    ] {
+        if let Some(pos) = name.find(pat) {
+            let tail = &name[pos + pat.len()..];
+            if let Some(id_str) = tail.strip_suffix(".weight") {
+                if let Ok(eid) = id_str.parse::<u16>() {
+                    return Some((kind, eid));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -3942,12 +4143,13 @@ mod tests {
 
     #[test]
     fn parses_real_on_disk_qwen4_35b_a3b_when_present() {
-        let qwen4_dir = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
-        );
-        if !qwen4_dir.is_dir() {
+        let Some(qwen4_buf) = std::env::var_os("OFLO_TEST_QWEN4_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
             return;
-        }
+        };
+        let qwen4_dir = qwen4_buf.as_path();
         let discovered = discover_and_parse_gguf(qwen4_dir, false).expect("parse real Qwen4-35B");
         assert_eq!(discovered.shards.len(), 2);
         assert_eq!(discovered.shards[0].split_no, 0);
@@ -3970,18 +4172,18 @@ mod tests {
             .tensor_index
             .contains_key("per_layer_token_embd.weight"));
 
-        // Verify RTX 5080 16,303 MiB budget compiles with 0 MiB WDDM spill and p_nvme == 0.
-        let rtx5080 = crate::graph_compile::HardwareBudgetSpec {
-            device_name: "RTX 5080 16GB".into(),
-            total_vram_bytes: 16_303 * 1024 * 1024,
-            wddm_headroom_bytes: 1_403 * 1024 * 1024,
-            pinned_ram_budget_bytes: 24 * 1024 * 1024 * 1024,
-            has_cuda: true,
-            has_avx512: true,
-            max_context_tokens: 65_536,
-            ..crate::graph_compile::HardwareBudgetSpec::default()
-        };
-        let plan = crate::graph_compile::compile_execution_plan(discovered.hyper, &rtx5080, &[]);
+        // Verify a 16 GiB Blackwell GPU budget compiles dynamically with 0 MiB WDDM spill and p_nvme == 0.
+        let mut gpu16 = crate::graph_compile::HardwareBudgetSpec::from_dynamic_hardware(
+            "16GB Blackwell GPU",
+            16_303 * 1024 * 1024,
+            None,
+            32 * 1024 * 1024 * 1024,
+            8,
+            true,
+            true,
+        );
+        gpu16.max_context_tokens = 65_536;
+        let plan = crate::graph_compile::compile_execution_plan(discovered.hyper, &gpu16, &[]);
         assert_eq!(plan.memory.wddm_spill_bytes, 0);
         assert!(plan.memory.experts_per_layer_in_vram > 100);
         assert_eq!(plan.memory.experts_per_layer_on_nvme, 0);
@@ -3991,12 +4193,13 @@ mod tests {
 
     #[test]
     fn live_qwen4_35b_a3b_warm_startup_under_budget_with_lazy_cold_tier() {
-        let qwen4_dir = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
-        );
-        if !qwen4_dir.is_dir() {
+        let Some(qwen4_buf) = std::env::var_os("OFLO_TEST_QWEN4_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
             return;
-        }
+        };
+        let qwen4_dir = qwen4_buf.as_path();
 
         // Prime OS metadata once, then measure warm startup end-to-end on real 32.03 GB Qwen4-35B-A3B!
         let cfg = WarmStartupConfig {
@@ -4069,5 +4272,175 @@ mod tests {
                 .as_ref()
                 .map(|r| (r.state, r.buckets_warmed.len(), r.elapsed_us / 1000)),
         );
+    }
+
+    #[test]
+    fn incomplete_shards_fail_fast_with_structured_error_before_contract_validation() {
+        let base = std::env::temp_dir().join(format!(
+            "oflo-engine-incomplete-shards-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. 1-of-5 DeepSeek-V4.1 shape (0 tensors in shard 0 + `.part` shard 1)
+        let d1 = base.join("dsv41-1of5");
+        fs::create_dir_all(&d1).unwrap();
+        let mut kv0 = Vec::new();
+        write_kv_u32_raw(&mut kv0, "split.no", 0);
+        write_kv_u32_raw(&mut kv0, "split.count", 5);
+        write_kv_u32_raw(&mut kv0, "split.tensors.count", 1043);
+        write_kv_str_raw(&mut kv0, "general.architecture", "deepseek41");
+        write_kv_u32_raw(&mut kv0, "deepseek41.block_count", 40);
+        write_kv_u32_raw(&mut kv0, "deepseek41.embedding_length", 4096);
+        write_kv_u32_raw(&mut kv0, "deepseek41.attention.head_count", 32);
+        fs::write(
+            d1.join("DeepSeek-V4.1-00001-of-00005.gguf"),
+            build_custom_gguf_bytes(7, &kv0, &[]),
+        )
+        .unwrap();
+        // Partial download file must be ignored rather than corrupting discovery
+        fs::write(
+            d1.join("DeepSeek-V4.1-00002-of-00005.gguf.part"),
+            build_minimal_gguf_shard(1, 5, "blk.0.attn_q.weight", false),
+        )
+        .unwrap();
+
+        let err1 = discover_and_parse_gguf(&d1, false).unwrap_err();
+        assert!(
+            err1.contains(OFLO_CLI_ERR_INCOMPLETE_SHARDS),
+            "expected {OFLO_CLI_ERR_INCOMPLETE_SHARDS}, got: {err1}"
+        );
+        assert!(err1.contains("\"have\":1"), "err={err1}");
+        assert!(err1.contains("\"expected\":5"), "err={err1}");
+        assert!(err1.contains("[1, 2, 3, 4]"), "err={err1}");
+        assert!(
+            !err1.contains("missing required tensor"),
+            "must fail fast BEFORE ContractValidator: {err1}"
+        );
+
+        // 2. 4-of-5 cache missing shard index 4
+        let d4 = base.join("dsv41-4of5");
+        fs::create_dir_all(&d4).unwrap();
+        for idx in 0..4u32 {
+            fs::write(
+                d4.join(format!("sha256-shard{idx}")),
+                build_minimal_gguf_shard(idx, 5, &format!("blk.{idx}.attn_q.weight"), idx == 0),
+            )
+            .unwrap();
+        }
+        let err4 = discover_and_parse_gguf(&d4, false).unwrap_err();
+        assert!(err4.contains(OFLO_CLI_ERR_INCOMPLETE_SHARDS), "err={err4}");
+        assert!(err4.contains("\"have\":4"), "err={err4}");
+        assert!(err4.contains("\"expected\":5"), "err={err4}");
+        assert!(err4.contains("\"missing_indices\":[4]"), "err={err4}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn active_layer_range_filters_warm_prefetch_and_preserves_contract_digest() {
+        let base = std::env::temp_dir().join(format!(
+            "oflo-engine-layer-range-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Build a complete 2-layer unknown custom GGUF with real F32 tensor payloads
+        // so ContractValidator::validate_with_hints runs AND WarmStartupLoader filters layers!
+        let mut kvs = Vec::new();
+        write_kv_str_raw(&mut kvs, "general.architecture", "acme_rpc_worker_arch");
+        write_kv_u32_raw(&mut kvs, "acme_rpc_worker_arch.block_count", 2);
+        write_kv_u32_raw(&mut kvs, "acme_rpc_worker_arch.embedding_length", 16);
+        write_kv_u32_raw(&mut kvs, "acme_rpc_worker_arch.attention.head_count", 2);
+        write_kv_u32_raw(&mut kvs, "acme_rpc_worker_arch.attention.head_count_kv", 2);
+        write_kv_u32_raw(&mut kvs, "acme_rpc_worker_arch.feed_forward_length", 32);
+
+        let tensor_specs: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![16, 32]),
+            ("output_norm.weight".into(), vec![16]),
+            ("blk.0.attn_norm.weight".into(), vec![16]),
+            ("blk.0.ffn_norm.weight".into(), vec![16]),
+            ("blk.0.attn_q.weight".into(), vec![16, 16]),
+            ("blk.0.attn_k.weight".into(), vec![16, 16]),
+            ("blk.0.attn_v.weight".into(), vec![16, 16]),
+            ("blk.0.attn_output.weight".into(), vec![16, 16]),
+            ("blk.0.ffn_gate.weight".into(), vec![16, 32]),
+            ("blk.0.ffn_up.weight".into(), vec![16, 32]),
+            ("blk.0.ffn_down.weight".into(), vec![32, 16]),
+            ("blk.1.attn_norm.weight".into(), vec![16]),
+            ("blk.1.ffn_norm.weight".into(), vec![16]),
+            ("blk.1.attn_q.weight".into(), vec![16, 16]),
+            ("blk.1.attn_k.weight".into(), vec![16, 16]),
+            ("blk.1.attn_v.weight".into(), vec![16, 16]),
+            ("blk.1.attn_output.weight".into(), vec![16, 16]),
+            ("blk.1.ffn_gate.weight".into(), vec![16, 32]),
+            ("blk.1.ffn_up.weight".into(), vec![16, 32]),
+            ("blk.1.ffn_down.weight".into(), vec![32, 16]),
+        ];
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&6u64.to_le_bytes());
+        buf.extend_from_slice(&kvs);
+        let mut rel = 0u64;
+        for (name, dims) in &tensor_specs {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&rel.to_le_bytes());
+            let blen = calc_tensor_byte_len(dims, 0).unwrap();
+            rel = (rel + blen).div_ceil(32) * 32;
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + rel as usize, 0);
+        let p = base.join("custom-2l.gguf");
+        fs::write(&p, &buf).unwrap();
+
+        let full = discover_and_parse_gguf(&p, false).expect("full discovery + contract");
+        let full_digest = full
+            .validated_contract
+            .as_ref()
+            .expect("contract validated for unknown arch")
+            .contract_digest;
+
+        let worker_cfg = WarmStartupConfig {
+            load_vocab: false,
+            static_prefetch_mode: StaticPrefetchMode::HeapCopy,
+            active_layer_range: Some(1..2),
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: false,
+                ..GraphPrewarmConfig::default()
+            },
+            ..WarmStartupConfig::default()
+        };
+        let prog = StartupProgress::new();
+        let worker = WarmStartupLoader::load(&p, &worker_cfg, &prog).expect("worker warm load");
+        assert_eq!(worker.discovered.active_layer_range, Some(1..2));
+        assert!(!worker.discovered.is_layer_active(0));
+        assert!(worker.discovered.is_layer_active(1));
+        assert_eq!(
+            worker
+                .discovered
+                .validated_contract
+                .as_ref()
+                .unwrap()
+                .contract_digest,
+            full_digest,
+            "worker contract_digest must match coordinator bit-for-bit"
+        );
+        // Only layer 1 + non-block static weights (output_norm) should be prefetched!
+        assert!(worker.static_weights.buffers.contains_key("blk.1.attn_q.weight"));
+        assert!(!worker.static_weights.buffers.contains_key("blk.0.attn_q.weight"));
+        assert!(worker.static_weights.buffers.contains_key("output_norm.weight"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -13,7 +13,6 @@
 //! throughput yields 100% to real user/agent requests.
 
 use oflo_core::graph_cues::{CueTier, GraphCueReader, GCUE_MAGIC};
-use oflo_engine::OfloEngine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -371,57 +370,6 @@ pub trait PrewarmExecutor: Send + Sync {
     }
 }
 
-/// Concrete [`PrewarmExecutor`] backed by an in-process `Arc<oflo_engine::OfloEngine>`.
-pub struct OfloEnginePrewarmExecutor(pub Arc<OfloEngine>);
-
-impl OfloEnginePrewarmExecutor {
-    pub fn new(engine: Arc<OfloEngine>) -> Self {
-        Self(engine)
-    }
-
-    pub fn engine(&self) -> &Arc<OfloEngine> {
-        &self.0
-    }
-}
-
-impl PrewarmExecutor for OfloEnginePrewarmExecutor {
-    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
-        Ok(self.0.tokenize_text(text, true))
-    }
-
-    fn prefill_chunk(
-        &self,
-        seq_id: u32,
-        start_pos: usize,
-        chunk_tokens: &[u32],
-    ) -> Result<(), String> {
-        if chunk_tokens.is_empty() {
-            return Ok(());
-        }
-        if start_pos == 0 {
-            self.0.rollback_sequence(seq_id, 0, None)?;
-        }
-        let _ = self
-            .0
-            .forward_tokens_last_logits_local(seq_id, start_pos, chunk_tokens)?;
-        Ok(())
-    }
-
-    fn commit_prefix_to_radix(
-        &self,
-        _prefix_hash: &str,
-        seq_id: u32,
-        _token_count: usize,
-    ) -> Result<(), String> {
-        let _checkpoint_slot = self.0.backend.checkpoint_seq(seq_id)?;
-        Ok(())
-    }
-
-    fn abort_sequence(&self, seq_id: u32) -> Result<(), String> {
-        self.0.rollback_sequence(seq_id, 0, None)
-    }
-}
-
 struct LoadedPrefixPayload {
     prefix_hash: String,
     prompt_text: String,
@@ -593,15 +541,6 @@ impl GraphifyPrefixPrewarmer {
             max_gidx_read_bytes: DEFAULT_MAX_GIDX_READ_BYTES,
             max_rendered_cue_bytes: DEFAULT_MAX_RENDERED_CUE_BYTES,
         }
-    }
-
-    /// Convenience constructor wiring directly to an in-process `Arc<OfloEngine>`.
-    pub fn for_oflo_engine(
-        config: PrewarmConfig,
-        guard: ForegroundActivityGuard,
-        engine: Arc<OfloEngine>,
-    ) -> Self {
-        Self::new(config, guard, Arc::new(OfloEnginePrewarmExecutor(engine)))
     }
 
     /// Overrides the bounded byte caps for `cues.gidx` reads and rendered cue text.
@@ -936,10 +875,6 @@ impl GraphifyPrefixPrewarmer {
 mod tests {
     use super::*;
     use oflo_core::graph_cues::{CueLink, CueSymbol, FileCueRecord};
-    use oflo_engine::{
-        arch::{ModelArchKind, ModelHyperParams},
-        compile_execution_plan, HardwareBudgetSpec, LoadPhase, ReferenceCpuBackend, StartupProgress,
-    };
     use std::fs;
     use std::sync::atomic::AtomicUsize;
 
@@ -986,9 +921,9 @@ mod tests {
                         degree: 8,
                     }],
                     cues: vec![CueLink {
-                        file: "rust/jstack-router/src/embedded_engine.rs".to_string(),
-                        label: "EmbeddedOfloEngine".to_string(),
-                        line: 232,
+                        file: "rust/jstack-router/src/wire_frame.rs".to_string(),
+                        label: "StreamFrameEncoder".to_string(),
+                        line: 100,
                         rel: "importer".to_string(),
                         score: 0.95,
                     }],
@@ -1127,65 +1062,6 @@ mod tests {
             self.aborts.lock().unwrap().push(seq_id);
             Ok(())
         }
-    }
-
-    fn synthetic_oflo_engine() -> Arc<OfloEngine> {
-        let hyper = ModelHyperParams {
-            arch: ModelArchKind::Qwen4Exp,
-            raw_arch_name: "qwen4exp".to_string(),
-            model_name: "qwen4-prewarm-test".to_string(),
-            vocab_size: 64,
-            block_count: 2,
-            backbone_blocks: 2,
-            nextn_predict_layers: 0,
-            context_length: 512,
-            embedding_length: 64,
-            head_count: 4,
-            head_count_kv: 2,
-            key_length: 16,
-            value_length: 16,
-            feed_forward_length: 128,
-            expert_count: 4,
-            expert_used_count: 2,
-            expert_ffn_length: 64,
-            shared_ffn_length: 64,
-            rope_dim: 16,
-            rope_freq_base: 10_000.0,
-            rope_sections: [4, 4, 4, 4],
-            rms_eps: 1e-6,
-            ssm_conv_kernel: 4,
-            ssm_state_size: 16,
-            ssm_group_count: 2,
-            ssm_time_step_rank: 2,
-            ssm_inner_size: 32,
-            recurrent_layers: vec![true, false],
-            full_attention_interval: 2,
-            indexer_head_count: 0,
-            indexer_key_length: 0,
-            indexer_top_k: 0,
-            compress_ratios: Vec::new(),
-            kv_lora_rank: 0,
-            q_lora_rank: 0,
-            leading_dense_blocks: 0,
-            hyper_connection: None,
-            ple: None,
-            engram: None,
-        };
-        let budget = HardwareBudgetSpec::default();
-        let plan = compile_execution_plan(hyper, &budget, &[]);
-        let backend = Arc::new(ReferenceCpuBackend::from_plan(&plan));
-        let vocab: Vec<String> = (0..64)
-            .map(|i| match i {
-                0 => "<bos>".to_string(),
-                1 => "<eos>".to_string(),
-                2 => "Graphify".to_string(),
-                3 => " workspace".to_string(),
-                _ => format!(" t{i}"),
-            })
-            .collect();
-        let startup = Arc::new(StartupProgress::new());
-        startup.set(LoadPhase::Ready);
-        Arc::new(OfloEngine::with_backend(plan, backend, vocab, 0, 1, startup))
     }
 
     #[tokio::test]
@@ -1472,46 +1348,6 @@ mod tests {
         assert!(exec.recorded_commits().is_empty());
         assert!(prewarmer.warmed_prefixes().is_empty());
         assert_eq!(prewarmer.stats_snapshot(), PrewarmStatsSnapshot::default());
-    }
-
-    #[tokio::test]
-    async fn oflo_engine_prewarm_executor_warms_real_synthetic_engine() {
-        let ws = TempWorkspace::new("real_engine");
-        ws.write_gcue_v1(42, "Graphify workspace real engine test");
-
-        let engine = synthetic_oflo_engine();
-        let guard = ForegroundActivityGuard::new();
-        let prewarmer = GraphifyPrefixPrewarmer::for_oflo_engine(
-            PrewarmConfig {
-                idle_delay_ms: 0,
-                chunk_tokens: 4,
-                max_prefix_tokens: 32,
-                max_cached_prefixes: 2,
-                enabled: true,
-            },
-            guard,
-            engine,
-        );
-
-        let outcome = prewarmer
-            .prewarm_workspace_once(&ws.root, Some("Graphify workspace"))
-            .await
-            .expect("OfloEnginePrewarmExecutor prewarm succeeds");
-
-        match outcome {
-            PrewarmOutcome::Warmed {
-                prefix_hash,
-                seq_id,
-                token_count,
-                ..
-            } => {
-                assert_eq!(prefix_hash.len(), 64);
-                assert!(seq_id >= PREWARM_SEQ_ID_BASE);
-                assert!(token_count > 0 && token_count <= 32);
-            }
-            other => panic!("expected Warmed from real OfloEngine, got {other:?}"),
-        }
-        assert_eq!(prewarmer.stats_snapshot().prefixes_warmed, 1);
     }
 
     #[tokio::test]

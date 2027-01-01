@@ -64,6 +64,7 @@ pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 // Device attributes
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: c_int = 41;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
@@ -713,6 +714,7 @@ impl CudaDriver {
         let cc_major = get_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let cc_minor = get_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let sm_count = get_attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+        let is_integrated = get_attr(CU_DEVICE_ATTRIBUTE_INTEGRATED).unwrap_or(0) != 0;
         let max_shared_mem_optin =
             get_attr(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
         let persisting_l2_max_bytes =
@@ -736,6 +738,7 @@ impl CudaDriver {
             cc_major,
             cc_minor,
             sm_count,
+            is_integrated,
             max_shared_mem_optin,
             persisting_l2_max_bytes,
             max_access_policy_window_bytes,
@@ -753,6 +756,7 @@ pub struct CudaDeviceProps {
     pub cc_major: i32,
     pub cc_minor: i32,
     pub sm_count: u32,
+    pub is_integrated: bool,
     pub max_shared_mem_optin: u32,
     pub persisting_l2_max_bytes: usize,
     pub max_access_policy_window_bytes: usize,

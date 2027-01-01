@@ -1452,7 +1452,7 @@ mod tests {
         }
         cache.register_nvme_expert(ExpertKey::new(0, 55), 0, 4096, 4096, 4096);
 
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
         // 3 speculative tokens with overlapping experts (unsorted input order!)
         let t0 = [(20u16, 0.5f32), (5, 0.3), (10, 0.2)];
         let t1 = [(5u16, 0.6f32), (12, 0.25), (20, 0.15)];
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn test_zero_alloc_radix_coalescer_speculative_and_prefill_256_384() {
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
 
         for (num_experts, vram_hot, nvme_tail, mut scratch) in [
             (
@@ -1598,7 +1598,7 @@ mod tests {
         // Prove that permuting top-k order inside every token produces BIT-IDENTICAL FP32 outputs
         // when accumulating per-expert results in `view.all_active` canonical ascending order.
         let cache = make_test_cache(256, 180, 4);
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
         let (eids_a, weights_a) = generate_zipf_batch(256, 64, 8, 0x1234_5678);
 
         // Reverse each token's 8 top-k entries to create a maximally different input order.
@@ -1665,7 +1665,7 @@ mod tests {
             .complete_ram_to_vram(e_hot, p0.target_slot, 10.0)
             .unwrap();
 
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
         let mut scratch = UnionBatchScratch::for_speculative(32);
 
         // 1. Zero-miss fast path: all tokens hit e_hot in VRAM!
@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn test_edge_cases_empty_duplicates_directory_and_dynamic_growth() {
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
         let cache = make_test_cache(64, 32, 4);
         let mut scratch = UnionBatchScratch::for_speculative(64);
 
@@ -1797,7 +1797,7 @@ mod tests {
 
     #[test]
     fn test_coalescing_latency_targets_speculative_and_prefill() {
-        let split = OnlineSplitController::new_rtx5080_zen5();
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024);
         let cache_256 = make_test_cache(256, 188, 4);
         let cache_384 = make_test_cache(384, 240, 8);
 

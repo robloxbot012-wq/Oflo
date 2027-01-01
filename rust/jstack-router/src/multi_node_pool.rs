@@ -1280,7 +1280,7 @@ impl MultiNodeSlotPool {
                 Err(()) => {
                     // Remote worker failed pre-first-token (connect/5xx/401/403/timeout/empty-EOF).
                     // Worker is already degraded & circuit-opened; wait if primary is reconfiguring,
-                    // then transparently retry on ServerPC primary.
+                    // then transparently retry on the primary server backend.
                     self.wait_if_reconfiguring().await?;
                     let primary_guard = self.acquire_primary(lane, prefix_hash).await;
                     return self
@@ -1597,25 +1597,6 @@ pub fn format_post_first_token_sse_error(node_id: &str, detail: &str) -> Bytes {
         }
     });
     Bytes::from(format!("data: {payload}\n\ndata: [DONE]\n\n"))
-}
-
-/// Build a clean structured Ollama NDJSON error termination line when a backend disconnects post-first-token.
-pub fn format_post_first_token_ollama_error(
-    model: &str,
-    created_at: &str,
-    node_id: &str,
-    detail: &str,
-) -> Bytes {
-    let payload = serde_json::json!({
-        "model": model,
-        "created_at": created_at,
-        "error": format!("backend_disconnected ({node_id}): {detail}"),
-        "done": true,
-        "done_reason": "error"
-    });
-    let mut line = serde_json::to_string(&payload).unwrap_or_default();
-    line.push('\n');
-    Bytes::from(line)
 }
 
 #[cfg(test)]

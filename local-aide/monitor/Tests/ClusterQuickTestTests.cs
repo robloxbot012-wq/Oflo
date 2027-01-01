@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
 using LocalAideMonitor.Views;
@@ -264,8 +265,8 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.Equal("OFLO_ERR_ENGINE_UNAVAILABLE", probe.Diagnostic?.ErrorCode);
         Assert.Equal("gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S", probe.ActiveModel);
         Assert.Contains("gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S", probe.Models);
-        Assert.Contains("qwen2.5-coder:14b", probe.Models);
         Assert.Contains("qwen3:32b", probe.Models);
+        Assert.DoesNotContain(handler.Requests, r => r.Uri.AbsolutePath == "/api/tags"); // Zero Ollama /api/tags calls!
         Assert.Contains(handler.Requests, r => r.Uri.AbsolutePath == "/oflo/models" && r.AuthHeader == "Bearer tok-123");
     }
 
@@ -322,62 +323,86 @@ public sealed class ClusterQuickTestTests : IDisposable
     }
 
     [Fact]
-    public void ComputeMetrics_DoesNotProduceFirstTokenSpikeAndComputesClientSideDecodeTpsAccurately()
+    public void ComputeMetrics_HonestMeasuredTelemetry_NeverFabricatesFromChunksAndComputesDecodeTpsFromRealUsage()
     {
-        // On first token arrival (1 token at TTFT 120ms), decode tok/s must NOT spike to 1000 tok/s
-        var firstTok = ClusterPromptStreamingClient.ComputeMetrics(
-            ttftMs: 120.0, lastTokenMs: 120.0, totalElapsedMs: 120.0,
-            streamedChunks: 1, null, null, null, null, null, null, null,
-            "SSE", "http://127.0.0.1:11434", "", false);
-        Assert.Null(firstTok.DecodeTokPerSec);
-        Assert.Equal(120.0, firstTok.TtftMs!.Value, precision: 2);
-
-        // After 11 tokens total (10 decode tokens over 250ms after TTFT) => exact 40.0 tok/s
-        var decoded = ClusterPromptStreamingClient.ComputeMetrics(
+        // When server omits usage/timings, MetricsMeasured MUST be false (never fabricate from streamedChunks!)
+        var unmeasured = ClusterPromptStreamingClient.ComputeMetrics(
             ttftMs: 120.0, lastTokenMs: 370.0, totalElapsedMs: 370.0,
             streamedChunks: 11, null, null, null, null, null, null, null,
             "SSE", "http://127.0.0.1:11434", "", false);
+        Assert.False(unmeasured.MetricsMeasured);
+        Assert.Null(unmeasured.DecodeTokPerSec);
+        Assert.Equal(0, unmeasured.OutputTokens);
+        Assert.Contains("—", unmeasured.FormatBadge());
+        Assert.Equal(120.0, unmeasured.TtftMs!.Value, precision: 2);
+
+        // When real usage completion_tokens=11 is reported over 250ms decode after TTFT => exact 40.0 tok/s
+        var decoded = ClusterPromptStreamingClient.ComputeMetrics(
+            ttftMs: 120.0, lastTokenMs: 370.0, totalElapsedMs: 370.0,
+            streamedChunks: 11, serverCompletionTokens: 11, null, null, null, null, null, null,
+            "SSE", "http://127.0.0.1:11434", "", false);
+        Assert.True(decoded.MetricsMeasured);
         Assert.Equal(40.0, decoded.DecodeTokPerSec!.Value, precision: 2);
+        Assert.Equal(11, decoded.OutputTokens);
     }
 
     [Fact]
-    public async Task StreamChat_FallsBackToOllamaNdjsonWhenOpenAiRouteUnsupported()
+    public async Task StreamChat_PureOpenAiSse_NeverCallsOllamaApiChatAndAutoHealsOnHttp500WithMicroProbe()
     {
-        string ndjson =
-            "{\"model\":\"qwen2.5-coder:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"done\":false}\n" +
-            "{\"model\":\"qwen2.5-coder:14b\",\"message\":{\"role\":\"assistant\",\"content\":\" ready\"},\"done\":false}\n" +
-            "{\"model\":\"qwen2.5-coder:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"eval_count\":20,\"eval_duration\":400000000,\"prompt_eval_count\":10,\"prompt_eval_duration\":50000000}\n";
-
+        int chatAttempts = 0;
+        string? ensureBody = null;
         var handler = new ScriptedHttpHandler((req, _) =>
         {
-            if (req.RequestUri!.AbsolutePath == "/v1/chat/completions")
-                return Task.FromResult(JsonResp(HttpStatusCode.NotFound, "{\"error\":\"404 page not found\"}"));
-            if (req.RequestUri!.AbsolutePath == "/api/chat")
-                return Task.FromResult(StreamResp(ndjson, "application/x-ndjson"));
+            Assert.NotEqual("/api/chat", req.RequestUri!.AbsolutePath); // Zero Ollama /api/chat fallback!
+            if (req.RequestUri.AbsolutePath == "/oflo/engine/ensure")
+            {
+                ensureBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return Task.FromResult(JsonResp(HttpStatusCode.OK, "{\"ok\":true,\"message\":\"Micro-probe passed\"}"));
+            }
+            if (req.RequestUri.AbsolutePath == "/v1/chat/completions")
+            {
+                chatAttempts++;
+                if (chatAttempts == 1)
+                    return Task.FromResult(JsonResp(HttpStatusCode.InternalServerError, "{\"error\":\"engine_500\"}"));
+                string sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n" +
+                    "data: {\"choices\":[{\"delta\":{\"content\":\" ready\"}}]}\n\n" +
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20},\"timings\":{\"predicted_per_second\":50.0}}\n\n" +
+                    "data: [DONE]\n\n";
+                return Task.FromResult(StreamResp(sse, "text/event-stream"));
+            }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
         });
 
         using var http = new HttpClient(handler);
-        var endpoint = ClusterPromptRouter.ResolveEndpoint(OfloConfig.Default with { Role = OfloRole.Standalone });
+        var endpoint = ClusterPromptRouter.ResolveEndpoint(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                LanHost = new LanHostBinding("192.168.1.90", "GPU-SRV", 11434, 11435, DateTimeOffset.UtcNow)
+            },
+            new OfloSecrets { PairedHostToken = "tok" });
 
         var tokens = new List<string>();
         var result = await ClusterPromptStreamingClient.StreamChatAsync(
             endpoint,
-            "qwen2.5-coder:14b",
+            "gguf/Qwen3-8B-Q4_K_M",
             new[] { new Dictionary<string, string> { ["role"] = "user", ["content"] = "Ping" } },
             maxTokens: 64,
-            prefixHash: "ndjson1",
+            prefixHash: "sse500",
             http: http,
             onToken: (p, _) => tokens.Add(p));
 
         Assert.True(result.Ok, result.Error?.FormatSingleLine());
+        Assert.True(result.Metrics.TriggeredSelfHeal);
         Assert.Equal("OK ready", result.AnswerText);
         Assert.Equal(new[] { "OK", " ready" }, tokens);
-        Assert.Equal("NDJSON", result.Metrics.ProtocolUsed);
+        Assert.Equal("SSE", result.Metrics.ProtocolUsed);
         Assert.Equal(20, result.Metrics.OutputTokens);
         Assert.Equal(50.0, result.Metrics.DecodeTokPerSec!.Value, precision: 2);
-        Assert.Contains(handler.Requests, r => r.Uri.AbsolutePath == "/v1/chat/completions");
-        Assert.Contains(handler.Requests, r => r.Uri.AbsolutePath == "/api/chat");
+        Assert.NotNull(ensureBody);
+        Assert.Contains("runMicroProbe", ensureBody!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(handler.Requests, r => r.Uri.AbsolutePath == "/api/chat");
     }
 
     [Fact]
@@ -513,11 +538,11 @@ public sealed class ClusterQuickTestTests : IDisposable
     // ── 4. EngineOrchestratorService clustered switch & RPC pool reconfigure ─
 
     [Fact]
-    public void EngineOrchestrator_NormalizesLegacyLlamaServerAndPassesNativeOfloEngineFlag()
+    public void EngineOrchestrator_AlwaysNormalizesToNativeOfloEngineAndPassesFlag()
     {
         Assert.Equal("oflo-engine", EngineOrchestratorService.NormalizeEngineMode("llama-server"));
         Assert.Equal("oflo-engine", EngineOrchestratorService.NormalizeEngineMode("ollama", "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"));
-        Assert.Equal("ollama", EngineOrchestratorService.NormalizeEngineMode("ollama", "qwen2.5-coder:14b"));
+        Assert.Equal("oflo-engine", EngineOrchestratorService.NormalizeEngineMode("ollama", "qwen2.5-coder:14b"));
 
         var args = EngineOrchestratorService.BuildRustSwitchEngineArgs("gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S", SlotConfig.DefaultAuto);
         int engIdx = Array.IndexOf(args, "--engine");
@@ -558,9 +583,9 @@ public sealed class ClusterQuickTestTests : IDisposable
             ActiveModel = ActiveModelSelection.Empty with { Tag = "old:7b", EngineMode = "llama-server" }
         }, projectCompatFiles: false);
 
-        var catalog = new OllamaCatalogService(store)
+        var catalog = new GgufModelCatalog(store)
         {
-            StandaloneGgufRootsOverride = new[] { ggufDir },
+            ModelDirsOverride = new[] { ggufDir },
             GpuTotalVramMbProbeOverride = () => 24576
         };
 
@@ -643,9 +668,9 @@ public sealed class ClusterQuickTestTests : IDisposable
             ActiveModel = ActiveModelSelection.Empty with { Tag = "old:7b", EngineMode = "oflo-engine" }
         }, projectCompatFiles: false);
 
-        var catalog = new OllamaCatalogService(store)
+        var catalog = new GgufModelCatalog(store)
         {
-            StandaloneGgufRootsOverride = new[] { ggufDir },
+            ModelDirsOverride = new[] { ggufDir },
             GpuTotalVramMbProbeOverride = () => 24576
         };
 

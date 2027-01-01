@@ -189,32 +189,22 @@ impl OfloConfigStore {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    pub fn resolve_default_ollama_models_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
+    pub fn resolve_default_models_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
         if let Some(c) = cfg {
-            if !c.ollama_models_dir.trim().is_empty() {
-                return PathBuf::from(c.ollama_models_dir.trim());
+            if let Some(first) = c
+                .model_dirs
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+            {
+                return PathBuf::from(first);
             }
         }
-        if let Ok(env) = std::env::var("OLLAMA_MODELS") {
-            let trimmed = env.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        let home_default = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".ollama")
-            .join("models");
-        if home_default.join("manifests").is_dir() || home_default.join("manifests-v2").is_dir() {
-            return home_default;
-        }
-        if let Some(discovered) = crate::ollama::default_ollama_model_roots(cfg)
-            .into_iter()
-            .find(|p| p.join("manifests").is_dir() || p.join("manifests-v2").is_dir())
-        {
-            return discovered;
-        }
-        home_default
+        crate::gguf_catalog::default_models_dir()
+    }
+
+    pub fn resolve_default_ollama_models_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
+        self.resolve_default_models_dir(cfg)
     }
 
     pub fn resolve_training_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
@@ -239,9 +229,9 @@ impl OfloConfigStore {
 
     pub fn resolve_engine_dir(&self) -> PathBuf {
         if let Ok(env) = std::env::var("OFLO_ENGINE_DIR") {
-            let p = PathBuf::from(env.trim());
-            if p.is_dir() {
-                return p;
+            let trimmed = env.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
             }
         }
         let user_engine = dirs::home_dir()
@@ -352,11 +342,13 @@ impl OfloConfigStore {
     }
 
     fn bootstrap_default_config(&self) -> OfloConfig {
+        let default_dir = self
+            .resolve_default_models_dir(None)
+            .to_string_lossy()
+            .to_string();
         OfloConfig {
-            ollama_models_dir: self
-                .resolve_default_ollama_models_dir(None)
-                .to_string_lossy()
-                .to_string(),
+            model_dirs: vec![default_dir],
+            ollama_models_dir: String::new(),
             training_dir: self
                 .resolve_training_dir(None)
                 .to_string_lossy()
@@ -1019,6 +1011,49 @@ impl OfloConfigStore {
         };
         cfg.routing.net_token_margin = cfg.routing.net_token_margin.min(2000);
 
+        // Synchronize canonical 5-role `connectivity_role` <-> legacy `{ role, cluster.is_coordinator, cluster.node_mode }`.
+        let legacy_changed = prev.is_some_and(|p| {
+            cfg.role != p.role
+                || cfg.cluster.is_coordinator != p.cluster.is_coordinator
+                || cfg.cluster.node_mode != p.cluster.node_mode
+        });
+        let canonical_explicit = match (cfg.connectivity_role, prev) {
+            (Some(cr), Some(p)) => p.connectivity_role != Some(cr),
+            (Some(cr), None) => {
+                let legacy_derived = crate::models::ConnectivityRole::from_legacy(
+                    cfg.role,
+                    cfg.cluster.is_coordinator,
+                    cfg.cluster.effective_node_mode(),
+                );
+                cr != legacy_derived
+            }
+            (None, _) => false,
+        };
+        if canonical_explicit {
+            if let Some(cr) = cfg.connectivity_role {
+                cfg.set_connectivity_role(cr);
+            }
+        } else if legacy_changed || cfg.connectivity_role.is_none() {
+            // Keep ClusterConfig.node_mode <-> is_coordinator synchronized before deriving canonical role.
+            if let Some(p) = prev {
+                if cfg.cluster.node_mode != p.cluster.node_mode {
+                    cfg.cluster.is_coordinator = cfg.cluster.node_mode.is_server();
+                } else if cfg.cluster.is_coordinator != p.cluster.is_coordinator {
+                    cfg.cluster.node_mode = if cfg.cluster.is_coordinator {
+                        ClusterMachineRole::Server
+                    } else {
+                        ClusterMachineRole::Host
+                    };
+                }
+            }
+            let derived = crate::models::ConnectivityRole::from_legacy(
+                cfg.role,
+                cfg.cluster.is_coordinator,
+                cfg.cluster.effective_node_mode(),
+            );
+            cfg.connectivity_role = Some(derived);
+        }
+
         // Clear stale cluster.enabled whenever role != Cluster so cluster state never leaks onto
         // Standalone, Host, or Client roles.
         if cfg.role != OfloRole::Cluster {
@@ -1050,6 +1085,27 @@ impl OfloConfigStore {
         {
             cfg.cluster.node_mode = ClusterMachineRole::Host;
         }
+
+        // Ensure canonical `connectivity_role` matches final sanitized legacy state.
+        cfg.connectivity_role = Some(crate::models::ConnectivityRole::from_legacy(
+            cfg.role,
+            cfg.cluster.is_coordinator,
+            cfg.cluster.effective_node_mode(),
+        ));
+
+        // Clean and deduplicate configured GGUF model_dirs (no hardcoded legacy paths).
+        let mut clean_dirs = Vec::new();
+        for d in &cfg.model_dirs {
+            let trimmed = d.trim();
+            if !trimmed.is_empty()
+                && !clean_dirs
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                clean_dirs.push(trimmed.to_string());
+            }
+        }
+        cfg.model_dirs = clean_dirs;
 
         // Keep top-level network_link_mode <-> cluster.network_link_mode <-> cluster.transport_mode
         // strictly synchronized using `prev` change detection so Host, Client, and Cluster roles
@@ -1503,8 +1559,27 @@ pub fn parse_oflo_config_tolerant(raw_bytes: &[u8]) -> Option<OfloConfig> {
     if let Some(v) = map.get("configVersion").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         cfg.config_version = v;
     }
-    if let Some(v) = map.get("role").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-        cfg.role = v;
+    if let Some(v) = map.get("role") {
+        if let Ok(parsed) = serde_json::from_value(v.clone()) {
+            cfg.role = parsed;
+        } else if let Some(s) = v.as_str() {
+            cfg.role = match s.trim().to_ascii_lowercase().as_str() {
+                "host" | "lanhost" => OfloRole::Host,
+                "client" | "lanclient" => OfloRole::Client,
+                "cluster" | "clusterserver" | "clusterworker" => OfloRole::Cluster,
+                _ => OfloRole::Standalone,
+            };
+        }
+    }
+    if let Some(v) = map.get("connectivityRole") {
+        if let Ok(parsed) = serde_json::from_value::<crate::models::ConnectivityRole>(v.clone()) {
+            cfg.connectivity_role = Some(parsed);
+        } else if let Some(parsed) = v
+            .as_str()
+            .and_then(crate::models::ConnectivityRole::parse_loose)
+        {
+            cfg.connectivity_role = Some(parsed);
+        }
     }
     if let Some(v) = map.get("networkLinkMode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         cfg.network_link_mode = v;
@@ -1548,6 +1623,21 @@ pub fn parse_oflo_config_tolerant(raw_bytes: &[u8]) -> Option<OfloConfig> {
     }
     if let Some(v) = map.get("cluster").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         cfg.cluster = v;
+    }
+    if let Some(v) = map.get("modelDirs") {
+        match v {
+            Value::Array(arr) => {
+                cfg.model_dirs = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            Value::String(s) if !s.trim().is_empty() => {
+                cfg.model_dirs = vec![s.trim().to_string()];
+            }
+            _ => {}
+        }
     }
     if let Some(v) = map.get("ollamaModelsDir").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         cfg.ollama_models_dir = v;

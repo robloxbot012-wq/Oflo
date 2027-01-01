@@ -25,12 +25,12 @@ fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<Ap
         oflo_store: OfloConfigStore::new(state_dir, None),
         engine_host: "127.0.0.1".into(),
         engine_port,
+        daemon_epoch: 7,
         max_slots: 4,
         slot_ctx_cap: 32768,
         scheduler: SlotScheduler::new(4),
         multi_node_pool: MultiNodeSlotPool::new_solo("127.0.0.1", engine_port, 4),
         client: build_upstream_client(),
-        vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
         active_model_cache: Mutex::new(None),
         mtp_cache: Mutex::new(None),
@@ -38,7 +38,6 @@ fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<Ap
         strata_cal_tx: None,
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge: ClusterRouterBridge::inactive(),
-        embedded_engine: None,
         radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
             radix_affinity::RadixAffinityIndex::new(),
         ))),
@@ -79,25 +78,6 @@ llamacpp:moe_cache_misses_total 288
     assert!((c.prompt_seconds_total - 8.10).abs() < 1e-6);
     assert_eq!(c.moe_cache_hits_total, 912);
     assert_eq!(c.moe_cache_misses_total, 288);
-}
-
-#[test]
-fn ollama_payload_maps_zero_temp_and_think() {
-    let tmp = env::temp_dir().join(format!("jstack-router-payload-{}", std::process::id()));
-    let state = test_state(EngineConfig::default(), 11436, tmp);
-    assert_eq!(state.cfg.kv_unified_per_slot, Some(131072));
-    let body = json!({
-        "model": "qwen4-35b-a3b:iq4xs",
-        "messages": [{"role": "user", "content": "hi"}],
-        "stream": false,
-        "think": false,
-        "options": { "temperature": 0, "num_predict": 256 }
-    });
-    let p = build_llama_payload_from_ollama(&body, 2, &state);
-    assert_eq!(p["id_slot"], 2);
-    assert_eq!(p["max_tokens"], 256);
-    assert_eq!(p["top_k"], 0);
-    assert_eq!(p["chat_template_kwargs"]["enable_thinking"], false);
 }
 
 #[test]
@@ -224,18 +204,7 @@ async fn openai_models_and_tags_merge_oflo_config_and_upstream_models() {
     assert_eq!(models_json["data"][0]["id"], "qwen2.5-coder:14b");
     assert_eq!(models_json["data"][0]["owned_by"], "oflo");
     assert_eq!(models_json["data"][1]["id"], "upstream-gguf-model");
-    assert_eq!(models_json["data"][1]["owned_by"], "llama-server");
-
-    let tags_resp = handle_api_tags(State(state.clone()), HeaderMap::new()).await;
-    assert_eq!(tags_resp.status(), StatusCode::OK);
-    let tags_bytes = axum::body::to_bytes(tags_resp.into_body(), 64 * 1024).await.unwrap();
-    let tags_json: Value = serde_json::from_slice(&tags_bytes).unwrap();
-    assert_eq!(tags_json["models"].as_array().unwrap().len(), 2);
-    assert_eq!(tags_json["models"][0]["name"], "qwen2.5-coder:14b");
-    assert_eq!(tags_json["models"][0]["details"]["family"], "qwen2");
-    assert_eq!(tags_json["models"][0]["details"]["parameter_size"], "14B");
-    assert_eq!(tags_json["models"][0]["details"]["quantization_level"], "Q4_K_M");
-    assert_eq!(tags_json["models"][1]["name"], "upstream-gguf-model");
+    assert_eq!(models_json["data"][1]["owned_by"], "oflo");
 
     assert_eq!(state.effective_role(), "host");
 
@@ -302,20 +271,8 @@ async fn returns_structured_json_503_when_upstream_llama_server_is_restarting() 
     fs::create_dir_all(&tmp).unwrap();
     let state = test_state(EngineConfig::default(), closed_port, tmp.clone());
 
-    let ollama_body = Bytes::from(
-        json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hi" }], "stream": false })
-            .to_string(),
-    );
-    let ollama_resp = handle_ollama_chat(State(state.clone()), HeaderMap::new(), ollama_body).await;
-    assert_eq!(ollama_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let obytes = axum::body::to_bytes(ollama_resp.into_body(), 64 * 1024).await.unwrap();
-    let ojson: Value = serde_json::from_slice(&obytes).unwrap();
-    assert_eq!(ojson["error"], "engine_unavailable");
-    assert_eq!(ojson["code"], "engine_restarting");
-    assert_eq!(ojson["retryable"], true);
-
     let oai_body = Bytes::from(
-        json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hi" }], "stream": false })
+        json!({ "model": "test-model", "messages": [{ "role": "user", "content": "hi" }], "stream": false })
             .to_string(),
     );
     let oai_resp = handle_openai_chat(State(state), HeaderMap::new(), oai_body).await;
@@ -380,22 +337,28 @@ async fn router_status_health_and_proxy_responses_expose_routing_mode_and_tier_h
     )
     .unwrap();
     assert_eq!(h_json["routingMode"], "aggressive");
+    assert_eq!(h_json["daemonEpoch"], 7);
+    assert_eq!(h_json["engine"], "oflo-engine");
 
-    // 2. /api/chat stamps X-Oflo-Route-Mode + default X-Oflo-Task-Tier ("routine")
-    let chat_body = Bytes::from(
-        json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello" }], "stream": false })
-            .to_string(),
-    );
-    let chat_resp = handle_ollama_chat(State(state.clone()), HeaderMap::new(), chat_body).await;
-    assert_eq!(chat_resp.status(), StatusCode::OK);
+    // 2. /v1/health exposes real engine health + daemonEpoch + routing headers
+    let v1h_resp = handle_v1_health(State(state.clone()), HeaderMap::new()).await;
+    assert_eq!(v1h_resp.status(), StatusCode::OK);
     assert_eq!(
-        chat_resp.headers().get("x-oflo-route-mode").and_then(|v| v.to_str().ok()),
+        v1h_resp.headers().get("x-oflo-route-mode").and_then(|v| v.to_str().ok()),
         Some("aggressive")
     );
     assert_eq!(
-        chat_resp.headers().get("x-oflo-task-tier").and_then(|v| v.to_str().ok()),
+        v1h_resp.headers().get("x-oflo-task-tier").and_then(|v| v.to_str().ok()),
         Some("routine")
     );
+    let v1h_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(v1h_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v1h_json["ok"], true);
+    assert_eq!(v1h_json["backendReady"], true);
+    assert_eq!(v1h_json["daemonEpoch"], 7);
+    assert_eq!(v1h_json["engine"], "oflo-engine");
 
     // 3. Switch config to "low" & pass custom X-Oflo-Task-Tier: complex on /v1/chat/completions
     oflo_cfg.routing.mode = RoutingMode::Low;
@@ -441,12 +404,12 @@ fn test_state_with_cluster(
         oflo_store: OfloConfigStore::new(state_dir, None),
         engine_host: "127.0.0.1".into(),
         engine_port,
+        daemon_epoch: 7,
         max_slots: 4,
         slot_ctx_cap: 32768,
         scheduler: SlotScheduler::new(4),
         multi_node_pool: MultiNodeSlotPool::new_solo("127.0.0.1", engine_port, 4),
         client: build_upstream_client(),
-        vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
         active_model_cache: Mutex::new(None),
         mtp_cache: Mutex::new(None),
@@ -454,7 +417,6 @@ fn test_state_with_cluster(
         strata_cal_tx: None,
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
-        embedded_engine: None,
         radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
             radix_affinity::RadixAffinityIndex::new(),
         ))),
@@ -625,35 +587,8 @@ fn parse_openai_completions_sse(raw: &str) -> (String, bool) {
     (out, saw_done)
 }
 
-fn parse_ollama_ndjson(raw: &str, is_generate: bool) -> (String, bool) {
-    let mut out = String::new();
-    let mut saw_done = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let v: Value = serde_json::from_str(trimmed).expect("valid Ollama NDJSON line");
-        if is_generate {
-            if let Some(r) = v.get("response").and_then(Value::as_str) {
-                out.push_str(r);
-            }
-        } else if let Some(c) = v
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-        {
-            out.push_str(c);
-        }
-        if v.get("done").and_then(Value::as_bool) == Some(true) {
-            saw_done = true;
-        }
-    }
-    (out, saw_done)
-}
-
 #[tokio::test]
-async fn cluster_openai_sse_and_ollama_ndjson_exact_lossless_streaming() {
+async fn cluster_openai_sse_exact_lossless_streaming_and_no_ollama_routes() {
     use oflo_core::cluster::netcode::{
         engram_prefetch::OsEngramPrefetcher,
         state::SamplerConfig,
@@ -798,57 +733,23 @@ async fn cluster_openai_sse_and_ollama_ndjson_exact_lossless_streaming() {
     assert!(comp_done);
     assert_eq!(comp_out, ref_comp_text);
 
-    // 3. Ollama /api/chat NDJSON stream + exact lossless check
-    let ochat_prompt = "user: stream ollama chat cleanly";
-    let ochat_toks = verify.tokenize(ochat_prompt).await.unwrap();
-    let (ref_ochat_toks, _) = model.generate_reference_greedy(&ochat_toks, 20, &greedy);
-    let ref_ochat_text = decode_tokens(&ref_ochat_toks);
-
-    let resp3 = client
+    // 3. Legacy Ollama /api/* endpoints are permanently removed (HTTP 404)
+    let dead_api = client
         .post(format!("http://{addr}/api/chat"))
-        .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
-            "messages": [{ "role": "user", "content": "stream ollama chat cleanly" }],
-            "stream": true,
-            "options": { "temperature": 0.0, "num_predict": 20 }
-        }))
+        .json(&json!({ "model": "test-model", "messages": [{ "role": "user", "content": "hi" }] }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp3.status(), reqwest::StatusCode::OK);
-    let ct3 = resp3
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(ct3.contains("application/x-ndjson"), "unexpected content-type: {ct3}");
-    let (ochat_out, ochat_done) = parse_ollama_ndjson(&resp3.text().await.unwrap(), false);
-    assert!(ochat_done);
-    assert_eq!(ochat_out, ref_ochat_text);
+    assert_eq!(dead_api.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 4. Ollama /api/generate NDJSON stream + exact lossless check
-    let ogen_prompt = "user: stream ollama generate cleanly";
-    let ogen_toks = verify.tokenize(ogen_prompt).await.unwrap();
-    let (ref_ogen_toks, _) = model.generate_reference_greedy(&ogen_toks, 16, &greedy);
-    let ref_ogen_text = decode_tokens(&ref_ogen_toks);
-
-    let resp4 = client
-        .post(format!("http://{addr}/api/generate"))
-        .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
-            "prompt": "stream ollama generate cleanly",
-            "stream": true,
-            "options": { "temperature": 0.0, "num_predict": 16 }
-        }))
+    let dead_tags = client
+        .get(format!("http://{addr}/api/tags"))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp4.status(), reqwest::StatusCode::OK);
-    let (ogen_out, ogen_done) = parse_ollama_ndjson(&resp4.text().await.unwrap(), true);
-    assert!(ogen_done);
-    assert_eq!(ogen_out, ref_ogen_text);
+    assert_eq!(dead_tags.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 5. All SlotScheduler slots released cleanly after streams finish
+    // 4. All SlotScheduler slots released cleanly after streams finish
     let (_, _, slots) = state.scheduler.snapshot();
     assert!(
         slots.iter().all(|s| !s.busy),
@@ -1140,90 +1041,30 @@ async fn cluster_backbone_drop_fail_open_fallback_local_and_structured_503() {
     let fb_comp_json: Value = resp_comp.json().await.unwrap();
     assert_eq!(fb_comp_json["choices"][0]["text"], "fallback-completions-ok");
 
-    // Ollama /api/chat (non-stream) fail-open MUST translate OpenAI response -> native Ollama JSON!
-    let resp_ochat_sync = client
-        .post(format!("http://{addr_a}/api/chat"))
+    // Streaming OpenAI /v1/chat/completions fail-open delivers full SSE fallback cleanly!
+    let resp_oai_stream = client
+        .post(format!("http://{addr_a}/v1/chat/completions"))
         .header("x-aide-no-cache", "1")
         .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
-            "messages": [{ "role": "user", "content": "ollama chat fallback sync" }],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp_ochat_sync.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        resp_ochat_sync
-            .headers()
-            .get("x-oflo-cluster-failover")
-            .and_then(|v| v.to_str().ok()),
-        Some("fallback-local")
-    );
-    let ochat_sync_json: Value = resp_ochat_sync.json().await.unwrap();
-    assert!(ochat_sync_json.get("choices").is_none(), "must NOT leak raw OpenAI choices to Ollama client");
-    assert_eq!(ochat_sync_json["message"]["role"], "assistant");
-    assert_eq!(ochat_sync_json["message"]["content"], "fallback-local-ok");
-    assert_eq!(ochat_sync_json["done"], true);
-
-    // Ollama /api/chat (streaming) fail-open MUST translate OpenAI SSE -> native Ollama NDJSON!
-    let resp_ochat_stream = client
-        .post(format!("http://{addr_a}/api/chat"))
-        .header("x-aide-no-cache", "1")
-        .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
-            "messages": [{ "role": "user", "content": "ollama chat fallback stream" }],
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "openai chat fallback stream" }],
             "stream": true
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp_ochat_stream.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp_oai_stream.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        resp_ochat_stream
+        resp_oai_stream
             .headers()
             .get("x-oflo-cluster-failover")
             .and_then(|v| v.to_str().ok()),
         Some("fallback-local")
     );
-    let ochat_ct = resp_ochat_stream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(
-        ochat_ct.contains("application/x-ndjson"),
-        "streaming Ollama fail-open must emit NDJSON, got: {ochat_ct}"
-    );
-    let (ochat_stream_txt, ochat_stream_done) =
-        parse_ollama_ndjson(&resp_ochat_stream.text().await.unwrap(), false);
-    assert!(ochat_stream_done);
-    assert_eq!(ochat_stream_txt, "fallback stream ok");
-
-    // Ollama /api/generate (non-stream) fail-open MUST return Ollama `response` + `done: true`!
-    let resp_ogen_sync = client
-        .post(format!("http://{addr_a}/api/generate"))
-        .header("x-aide-no-cache", "1")
-        .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
-            "prompt": "ollama generate fallback sync",
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp_ogen_sync.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        resp_ogen_sync
-            .headers()
-            .get("x-oflo-cluster-failover")
-            .and_then(|v| v.to_str().ok()),
-        Some("fallback-local")
-    );
-    let ogen_sync_json: Value = resp_ogen_sync.json().await.unwrap();
-    assert!(ogen_sync_json.get("choices").is_none());
-    assert_eq!(ogen_sync_json["response"], "fallback-local-ok");
-    assert_eq!(ogen_sync_json["done"], true);
+    let (oai_stream_txt, _, oai_stream_done) =
+        parse_openai_chat_sse(&resp_oai_stream.text().await.unwrap());
+    assert!(oai_stream_done);
+    assert_eq!(oai_stream_txt, "fallback stream ok");
 
     // Case B: Backbone drops before token 0 with NO fallback -> structured 503 + X-Oflo-Cluster-Failover: backbone-lost
     let failing_verify_b: Arc<dyn VerifyBackend> =
@@ -1699,28 +1540,28 @@ async fn cluster_live_http_detokenize_and_stop_sequences_parsed_and_enforced() {
         "must NOT emit literal fallback ` t{{tok}}` when /detokenize is live"
     );
 
-    // B. Ollama /api/chat non-streaming with `options.stop: ["<EARLY_STOP>"]`
-    let resp_ollama = client
-        .post(format!("http://{addr}/api/chat"))
+    // B. OpenAI /v1/chat/completions non-streaming with `stop: ["<EARLY_STOP>"]`
+    let resp_oai_sync = client
+        .post(format!("http://{addr}/v1/chat/completions"))
         .header("x-aide-no-cache", "1")
         .json(&json!({
-            "model": "qwen4-35b-a3b:iq4xs",
+            "model": "test-model",
             "messages": [{ "role": "user", "content": "test live detokenize and stop" }],
-            "stream": false,
-            "options": {
-                "temperature": 0.0,
-                "num_predict": 20,
-                "stop": ["<EARLY_STOP>"]
-            }
+            "temperature": 0.0,
+            "max_tokens": 20,
+            "stop": ["<EARLY_STOP>"],
+            "stream": false
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp_ollama.status(), reqwest::StatusCode::OK);
-    let ollama_json: Value = resp_ollama.json().await.unwrap();
-    assert_eq!(ollama_json["message"]["content"], expected_stopped_text);
-    assert_eq!(ollama_json["done"], true);
-    assert_eq!(ollama_json["done_reason"], "stop");
+    assert_eq!(resp_oai_sync.status(), reqwest::StatusCode::OK);
+    let oai_sync_json: Value = resp_oai_sync.json().await.unwrap();
+    assert_eq!(
+        oai_sync_json["choices"][0]["message"]["content"],
+        expected_stopped_text
+    );
+    assert_eq!(oai_sync_json["choices"][0]["finish_reason"], "stop");
     assert!(
         detok_calls.load(Ordering::SeqCst) >= 2,
         "live HTTP /detokenize endpoint must have been called for both streaming and sync requests"
@@ -2194,11 +2035,11 @@ async fn multi_node_pool_mid_burst_remote_kill_has_zero_dropped_requests() {
                         .unwrap()
                 }
                 _ => {
-                    c.post(format!("{base}/api/chat"))
+                    c.post(format!("{base}/v1/chat/completions"))
                         .header("x-aide-no-cache", "1")
                         .json(&json!({
-                            "model": "qwen4",
-                            "messages": [{ "role": "user", "content": format!("burst ollama {i}") }],
+                            "model": "test-model",
+                            "messages": [{ "role": "user", "content": format!("burst chat2 {i}") }],
                             "stream": false
                         }))
                         .send()
@@ -2459,29 +2300,17 @@ async fn multi_node_pool_rpc_reconfiguring_hold_queue_releases_on_clear() {
         let c = client.clone();
         let base = format!("http://{router_addr}");
         handles.push(tokio::spawn(async move {
-            let resp = if i % 2 == 0 {
-                c.post(format!("{base}/v1/chat/completions"))
-                    .header("x-aide-no-cache", "1")
-                    .json(&json!({
-                        "model": "qwen4",
-                        "messages": [{ "role": "user", "content": format!("held openai {i}") }],
-                        "stream": false
-                    }))
-                    .send()
-                    .await
-                    .unwrap()
-            } else {
-                c.post(format!("{base}/api/chat"))
-                    .header("x-aide-no-cache", "1")
-                    .json(&json!({
-                        "model": "qwen4",
-                        "messages": [{ "role": "user", "content": format!("held ollama {i}") }],
-                        "stream": false
-                    }))
-                    .send()
-                    .await
-                    .unwrap()
-            };
+            let resp = c
+                .post(format!("{base}/v1/chat/completions"))
+                .header("x-aide-no-cache", "1")
+                .json(&json!({
+                    "model": "test-model",
+                    "messages": [{ "role": "user", "content": format!("held openai {i}") }],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
             (resp.status(), resp.text().await.unwrap())
         }));
     }
@@ -2709,15 +2538,6 @@ async fn router_unavailable_errors_include_structured_oflo_err_code_hint_and_wat
     assert_eq!(openai_json["error"]["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
     assert!(openai_json["hint"].as_str().unwrap_or("").len() > 10);
 
-    let ollama_503 = engine_unavailable_ollama_with_code("engine_restarting", "connection refused");
-    assert_eq!(ollama_503.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let ollama_bytes = axum::body::to_bytes(ollama_503.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let ollama_json: Value = serde_json::from_slice(&ollama_bytes).unwrap();
-    assert_eq!(ollama_json["errorCode"], "OFLO_ERR_ENGINE_UNAVAILABLE");
-    assert!(ollama_json["hint"].as_str().unwrap_or("").len() > 10);
-
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -2911,21 +2731,6 @@ async fn router_routes_all_inference_and_catalog_endpoints_for_ollama_and_multis
         "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
     );
 
-    let tags_resp = handle_api_tags(State(Arc::clone(&state)), HeaderMap::new()).await;
-    assert_eq!(tags_resp.status(), StatusCode::OK);
-    let tags_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(tags_resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        tags_json["models"][0]["name"],
-        "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
-    );
-    assert_eq!(tags_json["models"][0]["size"], 52_000_000_000u64);
-    assert_eq!(tags_json["models"][0]["digest"], "bbbb2222");
-
     // /v1/chat/completions with empty model falls back to live gguf/... active model
     let chat2 = handle_openai_chat(
         State(Arc::clone(&state)),
@@ -2952,58 +2757,52 @@ async fn router_routes_all_inference_and_catalog_endpoints_for_ollama_and_multis
         "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
     );
 
-    // /api/chat non-streaming with gguf/... model
-    let o_chat = handle_ollama_chat(
-        State(Arc::clone(&state)),
-        HeaderMap::new(),
-        Bytes::from(
-            json!({
-                "model": "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
-                "messages": [{ "role": "user", "content": "hello cluster" }],
-                "stream": false
-            })
-            .to_string(),
-        ),
-    )
-    .await;
-    assert_eq!(o_chat.status(), StatusCode::OK);
-    let o_chat_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(o_chat.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        o_chat_json["message"]["content"],
-        "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
-    );
-
-    // /api/generate non-streaming with auto model fallback
-    let o_gen = handle_ollama_generate(
-        State(Arc::clone(&state)),
-        HeaderMap::new(),
-        Bytes::from(
-            json!({
-                "model": "auto",
-                "prompt": "hello generate",
-                "stream": false
-            })
-            .to_string(),
-        ),
-    )
-    .await;
-    assert_eq!(o_gen.status(), StatusCode::OK);
-    let o_gen_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(o_gen.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        o_gen_json["response"],
-        "ok:gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S"
-    );
-
     up_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_loopback() {
+    let tmp = std::env::temp_dir().join(format!(
+        "jstack-router-lan-policy-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let state = test_state(EngineConfig::default(), 11436, tmp.clone());
+
+    // 1. LanHost role permits loopback + RFC1918 + 169.254/16, hard-rejects Tailscale 100.64/10 & WAN 8.8.8.8
+    let mut cfg = OfloConfig::default();
+    cfg.set_connectivity_role(ConnectivityRole::LanHost);
+    state.oflo_store.save(cfg.clone(), false).unwrap();
+
+    assert!(check_router_peer_policy(&state, "127.0.0.1".parse().unwrap()).is_ok());
+    assert!(check_router_peer_policy(&state, "192.168.1.44".parse().unwrap()).is_ok());
+    assert!(check_router_peer_policy(&state, "169.254.42.9".parse().unwrap()).is_ok());
+    assert_eq!(
+        check_router_peer_policy(&state, "100.64.1.2".parse().unwrap())
+            .unwrap_err()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        check_router_peer_policy(&state, "8.8.8.8".parse().unwrap())
+            .unwrap_err()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Standalone role permits ONLY loopback and rejects RFC1918 with 403
+    cfg.set_connectivity_role(ConnectivityRole::Standalone);
+    state.oflo_store.save(cfg, false).unwrap();
+    assert!(check_router_peer_policy(&state, "127.0.0.1".parse().unwrap()).is_ok());
+    assert_eq!(
+        check_router_peer_policy(&state, "192.168.1.44".parse().unwrap())
+            .unwrap_err()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }

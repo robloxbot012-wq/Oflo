@@ -100,6 +100,140 @@ pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
     }
 }
 
+/// Fast header-only per-shard inspection metadata used by `GgufCatalogService` to compute exact
+/// parameter counts, tensor counts, and split completeness across multi-shard GGUF models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufShardHeaderSummary {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub total_param_elements: u64,
+    pub split_no: Option<u16>,
+    pub split_count: Option<u16>,
+    pub split_tensors_count: Option<u64>,
+    pub architecture: String,
+    pub general_name: String,
+    pub quantization: String,
+    pub file_bytes: u64,
+}
+
+/// Reads exact tensor count, summed parameter elements (`sum(prod(dims))`), and split metadata
+/// (`split.no`, `split.count`, `split.tensors.count`) from a single GGUF v2/v3 file header without
+/// touching tensor weights (~<2 ms per file).
+pub fn read_gguf_shard_summary(path: &Path) -> Result<GgufShardHeaderSummary, String> {
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let total_len = file
+        .metadata()
+        .map_err(|e| format!("metadata failed: {e}"))?
+        .len();
+    if total_len < 24 {
+        return Err(format!("file too small ({total_len} bytes) to be valid GGUF"));
+    }
+    let mut reader = BufReader::with_capacity(65536, file);
+    let magic = read_u32(&mut reader).map_err(|e| format!("read magic failed: {e}"))?;
+    if magic != GGUF_MAGIC {
+        return Err(format!("invalid GGUF magic 0x{magic:08x}"));
+    }
+    let version = read_u32(&mut reader).map_err(|e| format!("read version failed: {e}"))?;
+    if !(2..=3).contains(&version) {
+        return Err(format!("unsupported GGUF version {version}"));
+    }
+    let tensor_count = read_u64(&mut reader).map_err(|e| format!("read tensor_count failed: {e}"))?;
+    let kv_count = read_u64(&mut reader).map_err(|e| format!("read kv_count failed: {e}"))?;
+    if kv_count > 100_000 || tensor_count > 200_000 {
+        return Err(format!(
+            "corrupt GGUF header counts (kv={kv_count}, tensors={tensor_count})"
+        ));
+    }
+
+    let mut split_no: Option<u16> = None;
+    let mut split_count: Option<u16> = None;
+    let mut split_tensors_count: Option<u64> = None;
+    let mut architecture = String::new();
+    let mut general_name = String::new();
+    let mut file_type: u32 = u32::MAX;
+
+    for _ in 0..kv_count {
+        let key = read_gguf_string_bounded(&mut reader, 512, total_len)
+            .map_err(|e| format!("corrupt KV key: {e}"))?;
+        let val_type = read_u32(&mut reader).map_err(|e| format!("corrupt KV type: {e}"))?;
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "split.no" {
+            if let Some(v) = try_read_scalar_i64(&mut reader, val_type)
+                .map_err(|e| format!("corrupt split.no: {e}"))?
+            {
+                split_no = u16::try_from(v).ok();
+                continue;
+            }
+        } else if key_lower == "split.count" {
+            if let Some(v) = try_read_scalar_i64(&mut reader, val_type)
+                .map_err(|e| format!("corrupt split.count: {e}"))?
+            {
+                split_count = u16::try_from(v).ok();
+                continue;
+            }
+        } else if key_lower == "split.tensors.count" {
+            if let Some(v) = try_read_scalar_i64(&mut reader, val_type)
+                .map_err(|e| format!("corrupt split.tensors.count: {e}"))?
+            {
+                split_tensors_count = u64::try_from(v).ok();
+                continue;
+            }
+        } else if key_lower == "general.architecture" && val_type == TYPE_STRING {
+            architecture = read_gguf_string_bounded(&mut reader, 128, total_len)
+                .map_err(|e| format!("corrupt general.architecture: {e}"))?
+                .trim()
+                .to_string();
+            continue;
+        } else if key_lower == "general.name" && val_type == TYPE_STRING {
+            general_name = read_gguf_string_bounded(&mut reader, 256, total_len)
+                .map_err(|e| format!("corrupt general.name: {e}"))?
+                .trim()
+                .to_string();
+            continue;
+        } else if key_lower == "general.file_type" {
+            if let Some(ft) = try_read_scalar_i64(&mut reader, val_type)
+                .map_err(|e| format!("corrupt general.file_type: {e}"))?
+            {
+                file_type = ft.max(0) as u32;
+                continue;
+            }
+        }
+        skip_gguf_value_bounded(&mut reader, val_type, total_len, 0)
+            .map_err(|e| format!("corrupt KV value for '{key}': {e}"))?;
+    }
+
+    let mut total_param_elements: u64 = 0;
+    for _ in 0..tensor_count {
+        let _name = read_gguf_string_bounded(&mut reader, 256, total_len)
+            .map_err(|e| format!("corrupt tensor name: {e}"))?;
+        let n_dims = read_u32(&mut reader).map_err(|e| format!("corrupt tensor n_dims: {e}"))?;
+        if n_dims > 16 {
+            return Err(format!("corrupt tensor n_dims={n_dims}"));
+        }
+        let mut n_elem: u64 = if n_dims == 0 { 0 } else { 1 };
+        for _ in 0..n_dims {
+            let d = read_u64(&mut reader).map_err(|e| format!("corrupt tensor dim: {e}"))?;
+            n_elem = n_elem.saturating_mul(d);
+        }
+        let _ggml_type = read_u32(&mut reader).map_err(|e| format!("corrupt ggml_type: {e}"))?;
+        let _rel_offset = read_u64(&mut reader).map_err(|e| format!("corrupt rel_offset: {e}"))?;
+        total_param_elements = total_param_elements.saturating_add(n_elem);
+    }
+
+    Ok(GgufShardHeaderSummary {
+        version,
+        tensor_count,
+        total_param_elements,
+        split_no,
+        split_count,
+        split_tensors_count,
+        architecture,
+        general_name,
+        quantization: map_gguf_file_type(file_type).to_string(),
+        file_bytes: total_len,
+    })
+}
+
 /// Default speculative lookahead depth for embedded Multi-Token Prediction (`--spec-type draft-mtp`).
 pub const DEFAULT_MTP_DRAFT_N_MAX: u32 = 3;
 

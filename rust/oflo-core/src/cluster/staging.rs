@@ -28,26 +28,22 @@ pub const PINNED_CUDART_WIN_CUDA12_URL: &str = "https://github.com/ggml-org/llam
 pub const PINNED_CUDART_WIN_CUDA12_SHA256: &str =
     "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6";
 
-/// Accepted RPC server executable filenames across native Oflo v8 (`oflo-rpc.exe`) and
-/// `llama.cpp` releases (`ggml-rpc-server.exe`, `rpc-server.exe`).
-pub const RPC_SERVER_EXE_NAMES: &[&str] =
-    &["oflo-rpc.exe", "ggml-rpc-server.exe", "rpc-server.exe"];
-pub const LLAMA_SERVER_EXE_NAME: &str = "llama-server.exe";
+/// Accepted native OFRP v2 RPC server executable filenames.
+pub const RPC_SERVER_EXE_NAMES: &[&str] = &["oflo-rpc.exe"];
+pub const LLAMA_SERVER_EXE_NAME: &str = "oflo-engine.exe";
 pub const OFLO_ENGINE_EXE_NAME: &str = "oflo-engine.exe";
 pub const OFLO_RPC_EXE_NAME: &str = "oflo-rpc.exe";
 
-/// Returns `true` if `file_name` matches either `rpc-server.exe` or `ggml-rpc-server.exe`
-/// (case-insensitive).
+/// Returns `true` if `file_name` matches native `oflo-rpc.exe` (case-insensitive).
 pub fn is_valid_rpc_server_exe(file_name: &str) -> bool {
     RPC_SERVER_EXE_NAMES
         .iter()
         .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
 }
 
-/// Resolves a valid RPC server executable (`ggml-rpc-server.exe` or `rpc-server.exe`) inside
-/// `dir`, `dir/bin`, or `dir/llama.cpp`.
+/// Resolves native `oflo-rpc.exe` inside `dir`, `dir/bin`, or `dir/v8`.
 pub fn find_rpc_server_exe(dir: &Path) -> Option<PathBuf> {
-    for base in [dir.to_path_buf(), dir.join("bin"), dir.join("llama.cpp")] {
+    for base in [dir.to_path_buf(), dir.join("bin"), dir.join("v8")] {
         for exe_name in RPC_SERVER_EXE_NAMES {
             let candidate = base.join(exe_name);
             if candidate.is_file() {
@@ -73,7 +69,7 @@ fn normalize_dir_dedup_key(path: &Path) -> String {
 /// 2. `%USERPROFILE%\local-aide\engine` and `%USERPROFILE%\local-aide\engine\bin`
 /// 3. `%LOCALAPPDATA%\llama.cpp` and `%LOCALAPPDATA%\Programs\llama.cpp`
 /// 4. `C:\llama.cpp` and `A:\llama.cpp`
-/// 5. Any directory on `PATH` containing `llama-server.exe`, `rpc-server.exe`, or `ggml-rpc-server.exe`
+/// 5. Any directory on `PATH` containing `oflo-engine.exe` or `oflo-rpc.exe`
 pub fn discover_local_llama_engine_dirs(configured_engine_dir: Option<&Path>) -> Vec<PathBuf> {
     discover_local_llama_engine_dirs_with_env(
         configured_engine_dir,
@@ -189,19 +185,14 @@ impl LlamaReleaseManifest {
                 expected_sha256: PINNED_CUDART_WIN_CUDA12_SHA256.to_string(),
             }),
             required_binaries: vec![
-                "llama-server.exe".to_string(),
-                "llama-server-impl.dll".to_string(),
-                "ggml-rpc-server.exe".to_string(),
-                "llama.dll".to_string(),
-                "ggml.dll".to_string(),
-                "ggml-base.dll".to_string(),
-                "ggml-rpc.dll".to_string(),
+                "oflo-engine.exe".to_string(),
+                "oflo-rpc.exe".to_string(),
+                "jstack-router.exe".to_string(),
             ],
         }
     }
 
-    /// Returns any required binaries missing from `bin_dir`, accepting BOTH `rpc-server.exe` and
-    /// `ggml-rpc-server.exe` as valid RPC server executables.
+    /// Returns any required native binaries missing from `bin_dir`.
     pub fn missing_required_binaries(&self, bin_dir: &Path) -> Vec<String> {
         let mut missing = Vec::new();
         for req in &self.required_binaries {
@@ -718,41 +709,29 @@ mod tests {
         let m = LlamaReleaseManifest::default_windows_cuda12();
         assert_eq!(m.llama_build_rev, "b13642");
         assert!(is_valid_sha256_hex(&m.primary_archive.expected_sha256));
-        assert!(m.required_binaries.contains(&"ggml-rpc-server.exe".to_string()));
-        assert!(m.required_binaries.contains(&"llama-server-impl.dll".to_string()));
-        assert!(m.required_binaries.contains(&"llama.dll".to_string()));
-        assert!(m.required_binaries.contains(&"ggml-rpc.dll".to_string()));
+        assert!(m.required_binaries.contains(&"oflo-engine.exe".to_string()));
+        assert!(m.required_binaries.contains(&"oflo-rpc.exe".to_string()));
+        assert!(m.required_binaries.contains(&"jstack-router.exe".to_string()));
     }
 
     #[test]
-    fn recognizes_both_rpc_server_exe_and_ggml_rpc_server_exe() {
-        assert!(is_valid_rpc_server_exe("rpc-server.exe"));
-        assert!(is_valid_rpc_server_exe("ggml-rpc-server.exe"));
-        assert!(is_valid_rpc_server_exe("RPC-SERVER.EXE"));
-        assert!(!is_valid_rpc_server_exe("llama-server.exe"));
+    fn recognizes_native_oflo_rpc_only() {
+        assert!(is_valid_rpc_server_exe("oflo-rpc.exe"));
+        assert!(is_valid_rpc_server_exe("OFLO-RPC.EXE"));
+        assert!(!is_valid_rpc_server_exe("oflo-engine.exe"));
 
         let manifest = LlamaReleaseManifest::default_windows_cuda12();
-        for rpc_name in ["rpc-server.exe", "ggml-rpc-server.exe"] {
-            let tmp = TempDir::new().unwrap();
-            let bin = tmp.path().join("bin");
-            fs::create_dir_all(&bin).unwrap();
-            for f in [
-                "llama-server.exe",
-                "llama-server-impl.dll",
-                rpc_name,
-                "llama.dll",
-                "ggml.dll",
-                "ggml-base.dll",
-                "ggml-rpc.dll",
-            ] {
-                fs::write(bin.join(f), b"stub").unwrap();
-            }
-            assert!(
-                manifest.missing_required_binaries(&bin).is_empty(),
-                "expected {rpc_name} to satisfy manifest"
-            );
-            assert_eq!(find_rpc_server_exe(tmp.path()), Some(bin.join(rpc_name)));
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for f in ["oflo-engine.exe", "oflo-rpc.exe", "jstack-router.exe"] {
+            fs::write(bin.join(f), b"stub").unwrap();
         }
+        assert!(
+            manifest.missing_required_binaries(&bin).is_empty(),
+            "expected native binaries to satisfy manifest"
+        );
+        assert_eq!(find_rpc_server_exe(tmp.path()), Some(bin.join("oflo-rpc.exe")));
     }
 
     #[test]
@@ -760,15 +739,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let configured = tmp.path().join("configured-engine");
         let path_rpc = tmp.path().join("path-rpc");
-        let path_ggml_rpc = tmp.path().join("path-ggml-rpc");
-        let path_llama = tmp.path().join("path-llama");
+        let path_engine = tmp.path().join("path-engine");
         let path_unrelated = tmp.path().join("path-unrelated");
-        for d in [&path_rpc, &path_ggml_rpc, &path_llama, &path_unrelated] {
+        for d in [&path_rpc, &path_engine, &path_unrelated] {
             fs::create_dir_all(d).unwrap();
         }
-        fs::write(path_rpc.join("rpc-server.exe"), b"stub").unwrap();
-        fs::write(path_ggml_rpc.join("ggml-rpc-server.exe"), b"stub").unwrap();
-        fs::write(path_llama.join("llama-server.exe"), b"stub").unwrap();
+        fs::write(path_rpc.join("oflo-rpc.exe"), b"stub").unwrap();
+        fs::write(path_engine.join("oflo-engine.exe"), b"stub").unwrap();
         fs::write(path_unrelated.join("notepad.exe"), b"stub").unwrap();
 
         let fake_profile = tmp.path().join("UserHome");
@@ -777,8 +754,7 @@ mod tests {
         let joined_path = std::env::join_paths([
             path_unrelated.as_path(),
             path_rpc.as_path(),
-            path_ggml_rpc.as_path(),
-            path_llama.as_path(),
+            path_engine.as_path(),
             path_rpc_trailing.as_path(), // duplicate on PATH with trailing slash
         ])
         .unwrap();
@@ -793,16 +769,11 @@ mod tests {
         assert_eq!(dirs[0], configured);
         assert!(dirs.contains(&fake_profile.join("local-aide").join("engine")));
         assert!(dirs.contains(&fake_profile.join("local-aide").join("engine").join("bin")));
-        assert!(dirs.contains(&fake_local_app.join("llama.cpp")));
-        assert!(dirs.contains(&fake_local_app.join("Programs").join("llama.cpp")));
-        assert!(dirs.contains(&PathBuf::from(r"C:\llama.cpp")));
-        assert!(dirs.contains(&PathBuf::from(r"A:\llama.cpp")));
         assert!(dirs.contains(&path_rpc));
-        assert!(dirs.contains(&path_ggml_rpc));
-        assert!(dirs.contains(&path_llama));
+        assert!(dirs.contains(&path_engine));
         assert!(!dirs.contains(&path_unrelated));
 
-        // Verify trailing-slash & case-insensitive deduplication against static C:\llama.cpp
+        // Verify trailing-slash & case-insensitive deduplication
         let dedup_static = discover_local_llama_engine_dirs_with_env(
             Some(Path::new(r"c:/llama.cpp/")),
             None,
@@ -821,11 +792,9 @@ mod tests {
         let unique_keys: HashSet<String> = dirs.iter().map(|d| normalize_dir_dedup_key(d)).collect();
         assert_eq!(unique_keys.len(), dirs.len());
 
-        // Public wrapper always returns configured dir first plus static candidates
+        // Public wrapper always returns configured dir first
         let pub_dirs = discover_local_llama_engine_dirs(Some(&configured));
         assert_eq!(pub_dirs.first(), Some(&configured));
-        assert!(pub_dirs.contains(&PathBuf::from(r"C:\llama.cpp")));
-        assert!(pub_dirs.contains(&PathBuf::from(r"A:\llama.cpp")));
     }
 
     #[test]

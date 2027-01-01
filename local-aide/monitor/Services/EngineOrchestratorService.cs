@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -21,15 +22,15 @@ public sealed record EngineApplyResult(
 );
 
 /// <summary>
-/// Atomic model &amp; subagent slot switch orchestrator.
-/// Snapshots engine-config.json before mutating, prefers native Rust <c>oflo-mcp.exe switch-engine</c>
-/// (keeping <c>node switch-engine.mjs</c> strictly as cold fallback), probes live router health,
+/// Atomic model &amp; subagent slot switch orchestrator for native <c>oflo-engine</c>.
+/// Snapshots engine-config.json before mutating, invokes pure Rust <c>oflo-mcp.exe switch-engine</c>
+/// (native Rust control-plane only, zero legacy Node/Ollama fallback), probes live router health,
 /// and automatically restores the previous known-good configuration if engine startup fails.
 /// </summary>
 public sealed class EngineOrchestratorService : IDisposable
 {
     private readonly OfloConfigStore _configStore;
-    private readonly OllamaCatalogService _catalog;
+    private readonly GgufModelCatalog _catalog;
     private readonly SemaphoreSlim _applyGate = new(1, 1);
     private readonly HttpClient _http = OfloHttpClients.CreateLanClient(
         timeout: Timeout.InfiniteTimeSpan,
@@ -47,19 +48,7 @@ public sealed class EngineOrchestratorService : IDisposable
     internal int ClusterPipelineMaxPolls { get; set; } = 240;
 
     internal static string NormalizeEngineMode(string? rawMode, string? modelTag = null)
-    {
-        if (!string.IsNullOrWhiteSpace(modelTag)
-            && modelTag.Trim().StartsWith("gguf/", StringComparison.OrdinalIgnoreCase))
-        {
-            return "oflo-engine";
-        }
-        string clean = (rawMode ?? "").Trim().ToLowerInvariant();
-        return clean switch
-        {
-            "ollama" => "ollama",
-            _ => "oflo-engine"
-        };
-    }
+        => "oflo-engine";
 
     internal static (int RouterPort, int EnginePort) ReadConfiguredEnginePorts(string? engineDir)
     {
@@ -166,7 +155,7 @@ public sealed class EngineOrchestratorService : IDisposable
         return 0;
     }
 
-    public EngineOrchestratorService(OfloConfigStore configStore, OllamaCatalogService catalog)
+    public EngineOrchestratorService(OfloConfigStore configStore, GgufModelCatalog catalog)
     {
         _configStore = configStore;
         _catalog = catalog;
@@ -309,11 +298,11 @@ public sealed class EngineOrchestratorService : IDisposable
         SlotAllocationMode? slotMode,
         int? manualSlots,
         string? kvCacheType = null,
-        bool allowOllamaFallback = true,
         bool restartEngine = true,
         CancellationToken ct = default,
         ContextWindowMode? contextMode = null,
-        int? manualContextTokens = null)
+        int? manualContextTokens = null,
+        string? strataMode = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(EngineOrchestratorService));
@@ -334,12 +323,12 @@ public sealed class EngineOrchestratorService : IDisposable
 
             long gpuVramMb = EffectiveVramMbProvider != null ? EffectiveVramMbProvider() : 0;
             if (gpuVramMb <= 0)
-                gpuVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+                gpuVramMb = GgufModelCatalog.ProbeLocalGpuTotalVramMb();
             long freeRamMb = ProbeAvailableSystemRamMb();
 
             ActiveModelSelection targetModel = prevConfig.ActiveModel with
             {
-                EngineMode = NormalizeEngineMode(prevConfig.ActiveModel.EngineMode, prevConfig.ActiveModel.Tag)
+                EngineMode = "oflo-engine"
             };
             GgufHeaderInfo? gguf = prevConfig.ActiveModel.Gguf;
             if (!string.IsNullOrWhiteSpace(modelTag))
@@ -347,16 +336,11 @@ public sealed class EngineOrchestratorService : IDisposable
                 var found = _catalog.FindByTag(modelTag, gpuVramMb);
                 if (found == null)
                 {
-                    return new EngineApplyResult(false, $"Model '{modelTag}' not found in local Ollama or GGUF model catalog.", prevConfig, false, "model_not_found");
+                    return new EngineApplyResult(false, $"Model '{modelTag}' not found in local GGUF model catalog.", prevConfig, false, "model_not_found");
                 }
-                bool isStandaloneGgufModel = found.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
-                bool canStageNativeEngine = isStandaloneGgufModel || found.Capabilities.CanStageForLlamaServer;
-                string engineMode = canStageNativeEngine
-                    ? "oflo-engine"
-                    : (allowOllamaFallback ? "ollama" : "oflo-engine");
-                if (!canStageNativeEngine && !allowOllamaFallback)
+                if (!found.Capabilities.CanStageForLlamaServer)
                 {
-                    return new EngineApplyResult(false, $"Model '{modelTag}' cannot stage into oflo-engine: {found.Capabilities.FallbackReason}", prevConfig, false, found.Capabilities.FallbackReason);
+                    return new EngineApplyResult(false, $"Model '{modelTag}' cannot stage into oflo-engine: {found.Capabilities.FallbackReason}", prevConfig, false, found.Capabilities.FallbackReason ?? "incomplete_shards");
                 }
                 gguf = found.Gguf;
                 targetModel = new ActiveModelSelection(
@@ -369,7 +353,7 @@ public sealed class EngineOrchestratorService : IDisposable
                     NativeContextLength: found.NativeContextLength,
                     GgufPaths: found.ShardPaths,
                     Capabilities: found.Capabilities,
-                    EngineMode: NormalizeEngineMode(engineMode, found.Tag),
+                    EngineMode: "oflo-engine",
                     Gguf: found.Gguf);
             }
 
@@ -380,6 +364,9 @@ public sealed class EngineOrchestratorService : IDisposable
             int? targetManualCtx = targetCtxMode == ContextWindowMode.Manual
                 ? (manualContextTokens ?? prevConfig.Slots.ManualContextTokens ?? prevConfig.Slots.KvPerSlotTokens)
                 : null;
+            string effectiveStrata = !string.IsNullOrWhiteSpace(strataMode)
+                ? StrataPlanClient.NormalizeStrataMode(strataMode)
+                : StrataPlanClient.NormalizeStrataMode(prevConfig.StrataMode);
 
             var computedSlots = StrataPlanClient.BuildPreviewSlotConfig(
                 targetModel.SizeBytes,
@@ -392,12 +379,13 @@ public sealed class EngineOrchestratorService : IDisposable
                 kvCacheType: targetKv,
                 contextMode: targetCtxMode,
                 manualContextTokens: targetManualCtx,
-                strataMode: prevConfig.StrataMode);
+                strataMode: effectiveStrata);
 
             var nextConfig = prevConfig with
             {
                 ActiveModel = targetModel,
                 Slots = computedSlots,
+                StrataMode = effectiveStrata,
                 Training = !string.IsNullOrWhiteSpace(targetModel.Tag)
                     && (!string.IsNullOrWhiteSpace(modelTag) || string.IsNullOrWhiteSpace(prevConfig.Training.BaseModelTag))
                     ? prevConfig.Training with { BaseModelTag = targetModel.Tag, BaseModelDigest = targetModel.Digest }
@@ -441,7 +429,7 @@ public sealed class EngineOrchestratorService : IDisposable
                 {
                     long localSoloVramMb = LocalSoloVramMbProviderOverride != null
                         ? LocalSoloVramMbProviderOverride()
-                        : OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+                        : GgufModelCatalog.ProbeLocalGpuTotalVramMb();
                     bool exceedsSoloVram = localSoloVramMb > 0
                         && saved.ActiveModel.SizeBytes > (long)(localSoloVramMb * 0.85 * 1024.0 * 1024.0);
                     bool forcePool = saved.Cluster?.ForcePipelinePool == true;
@@ -485,34 +473,6 @@ public sealed class EngineOrchestratorService : IDisposable
                         true,
                         $"Engine ready: {saved.ActiveModel.Tag} on {engineTarget} ({saved.Slots.ResolvedCount} slots).",
                         saved);
-                }
-
-                // Optional graceful Ollama fallback if oflo-engine rejected an unsupported GGUF arch.
-                // Never fall back to Ollama for standalone gguf/ models (Ollama has no manifest for them).
-                bool isStandaloneGguf = saved.ActiveModel.Tag.StartsWith("gguf/", StringComparison.OrdinalIgnoreCase);
-                if (engineTarget == "oflo-engine" && allowOllamaFallback && !isStandaloneGguf)
-                {
-                    var fallbackCfg = saved with
-                    {
-                        ActiveModel = saved.ActiveModel with { EngineMode = "ollama" }
-                    };
-                    saved = _configStore.Save(fallbackCfg, projectCompatFiles: true);
-                    var (fbExit, fbErr) = await RunSwitchEngineAsync(
-                        engineDir,
-                        new[] { "--engine", "ollama" },
-                        targetConfig: saved,
-                        engineTarget: "ollama",
-                        ct: ct);
-                    bool fbOk = fbExit == 0 && await ProbeRouterHealthAsync(routerPort, "ollama", ct, enginePort);
-                    if (fbOk)
-                    {
-                        try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
-                        return new EngineApplyResult(
-                            true,
-                            $"{engineTarget} could not load {saved.ActiveModel.Tag}; fell back cleanly to Ollama ({saved.Slots.ResolvedCount} slots).",
-                            saved);
-                    }
-                    stderr = $"{stderr}\nFallback error: {fbErr}".Trim();
                 }
 
                 failureDetail = string.IsNullOrWhiteSpace(stderr)
@@ -608,51 +568,25 @@ public sealed class EngineOrchestratorService : IDisposable
         if (SwitchRunnerOverride != null)
             return await SwitchRunnerOverride(engineDir, nodeFallbackArgs, ct);
 
-        // Native Rust hot path: invoke oflo-mcp.exe switch-engine --model <tag> --slots <auto|N> --engine oflo-engine
-        string normalizedTarget = NormalizeEngineMode(engineTarget, targetConfig?.ActiveModel.Tag);
-        bool useRustHotPath = string.Equals(normalizedTarget, "oflo-engine", StringComparison.OrdinalIgnoreCase)
-            && targetConfig != null
-            && !string.IsNullOrWhiteSpace(targetConfig.ActiveModel.Tag);
-        string? rustMcpExe = useRustHotPath ? ResolveRustMcpExe() : null;
+        // Pure Rust control path: invoke oflo-mcp.exe switch-engine --model <tag> --slots <auto|N> --engine oflo-engine
+        string? rustMcpExe = ResolveRustMcpExe();
+        if (string.IsNullOrWhiteSpace(rustMcpExe))
+            return (1, "oflo-mcp.exe not found; build or stage native Rust binaries first.");
+        if (targetConfig == null || string.IsNullOrWhiteSpace(targetConfig.ActiveModel.Tag))
+            return (1, "No active GGUF model selected for oflo-mcp.exe switch-engine.");
 
-        ProcessStartInfo psi;
-        string runnerLabel;
-        if (!string.IsNullOrWhiteSpace(rustMcpExe))
+        string? modelsDir = targetConfig.GgufModelDirs?.FirstOrDefault(Directory.Exists);
+        string[] rustArgs = BuildRustSwitchEngineArgs(targetConfig.ActiveModel.Tag, targetConfig.Slots, engineDir, modelsDir);
+        var psi = new ProcessStartInfo
         {
-            string modelsDir = _configStore.ResolveDefaultOllamaModelsDir(targetConfig);
-            string[] rustArgs = BuildRustSwitchEngineArgs(targetConfig!.ActiveModel.Tag, targetConfig.Slots, engineDir, modelsDir);
-            psi = new ProcessStartInfo
-            {
-                FileName = rustMcpExe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            foreach (var a in rustArgs) psi.ArgumentList.Add(a);
-            runnerLabel = "oflo-mcp.exe switch-engine";
-        }
-        else
-        {
-            // Cold fallback strictly when oflo-mcp.exe is missing or explicit Ollama fallback is requested
-            string scriptPath = Path.Combine(engineDir, "switch-engine.mjs");
-            if (!File.Exists(scriptPath))
-                scriptPath = Path.Combine(_configStore.ResolveRepoRoot(), "local-aide", "engine", "switch-engine.mjs");
-            if (!File.Exists(scriptPath))
-                return (1, $"Neither oflo-mcp.exe nor switch-engine.mjs found (checked {scriptPath})");
-
-            psi = new ProcessStartInfo
-            {
-                FileName = "node",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            psi.ArgumentList.Add(scriptPath);
-            foreach (var a in nodeFallbackArgs) psi.ArgumentList.Add(a);
-            runnerLabel = "node switch-engine.mjs";
-        }
+            FileName = rustMcpExe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var a in rustArgs) psi.ArgumentList.Add(a);
+        const string runnerLabel = "oflo-mcp.exe switch-engine";
 
         using var p = Process.Start(psi);
         if (p == null) return (1, $"Failed to spawn {runnerLabel}");
@@ -714,34 +648,33 @@ public sealed class EngineOrchestratorService : IDisposable
             return await HealthProbeOverride(routerPort, engineMode, ct);
 
         var http = ClusterHttpClientOverride ?? _http;
-        string normalizedMode = NormalizeEngineMode(engineMode);
-        string primaryUrl = normalizedMode == "ollama"
-            ? $"http://127.0.0.1:{routerPort}/api/tags"
-            : $"http://127.0.0.1:{routerPort}/router/health";
-        string directFallbackUrl = $"http://127.0.0.1:{enginePort}/health";
+        string[] probeUrls =
+        {
+            $"http://127.0.0.1:{routerPort}/v1/health",
+            $"http://127.0.0.1:{routerPort}/router/health"
+        };
 
         for (int i = 0; i < 45; i++)
         {
             ct.ThrowIfCancellationRequested();
-            try
+            foreach (string url in probeUrls)
             {
-                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                reqCts.CancelAfter(TimeSpan.FromSeconds(3));
-                using var resp = await http.GetAsync(primaryUrl, reqCts.Token);
-                if (resp.IsSuccessStatusCode) return true;
-                if (normalizedMode != "ollama"
-                    && (resp.StatusCode == System.Net.HttpStatusCode.NotFound
-                        || resp.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed))
+                try
                 {
-                    using var directResp = await http.GetAsync(directFallbackUrl, reqCts.Token);
-                    if (directResp.IsSuccessStatusCode) return true;
+                    using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    reqCts.CancelAfter(TimeSpan.FromSeconds(3));
+                    using var resp = await http.GetAsync(url, reqCts.Token);
+                    if (resp.IsSuccessStatusCode) return true;
+                    if (resp.StatusCode != System.Net.HttpStatusCode.NotFound
+                        && resp.StatusCode != System.Net.HttpStatusCode.MethodNotAllowed)
+                        break;
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch { }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch { }
             await Task.Delay(500, ct);
         }
         return false;

@@ -1,18 +1,18 @@
-//! Zero-allocation OpenAI + Ollama + Prometheus HTTP server for `oflo-engine.exe`.
+//! Zero-allocation pure `/v1/*` + Prometheus HTTP server for `oflo-engine.exe`.
 //!
 //! Endpoints:
-//! - `GET  /health` — returns HTTP `503 Service Unavailable` (`"Loading model"`) while loading
+//! - `GET  /health` â€” returns HTTP `503 Service Unavailable` (`"Loading model"`) while loading
 //!   (matching `jstack-router/src/multi_node_pool.rs`) and cached zero-alloc HTTP `200 OK` once ready.
-//! - `GET  /metrics` — lock-free atomic Prometheus ring exporter emitting BOTH `oflo:*` counters
+//! - `GET  /metrics` â€” lock-free atomic Prometheus ring exporter emitting BOTH `oflo:*` counters
 //!   (including wait-free TTFT & SSE framing latency rings) AND backward-compatible
 //!   `llamacpp:moe_cache_*` + `llamacpp:spec_decode_*` + `llamacpp:tokens_*` + `llamacpp:requests_processing`.
-//! - `GET  /v1/models` — OpenAI model list.
-//! - `POST /v1/chat/completions` — zero-alloc pre-sized SSE streaming & non-streaming JSON
+//! - `GET  /v1/models` â€” OpenAI model list.
+//! - `POST /v1/chat/completions` â€” zero-alloc pre-sized SSE streaming & non-streaming JSON
 //!   (with OpenAI tool-call streaming parity, immediate first-token flush, `timings` + `usage`).
-//! - `POST /v1/completions` — zero-alloc pre-sized SSE streaming & non-streaming text completions.
-//! - `POST /tokenize` & `POST /v1/tokenize` — zero-DOM integer array serializer.
-//! - `POST /detokenize` & `POST /v1/detokenize` — zero-DOM JSON response serializer.
-//! - `POST /api/chat`, `POST /api/generate`, `GET /api/tags` — Ollama NDJSON streaming & JSON
+//! - `POST /v1/completions` â€” zero-alloc pre-sized SSE streaming & non-streaming text completions.
+//! - `POST /tokenize` & `POST /v1/tokenize` â€” zero-DOM integer array serializer.
+//! - `POST /detokenize` & `POST /v1/detokenize` â€” zero-DOM JSON response serializer.
+//! - `POST /api/chat`, `POST /api/generate`, `GET /api/tags` â€” Ollama NDJSON streaming & JSON
 //!   drop-in compatibility (including Ollama `tool_calls` parity).
 
 use crate::sampler::SamplerConfig;
@@ -221,7 +221,6 @@ fn is_transient_backend_error(msg: &str) -> bool {
 }
 
 const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
-const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -579,7 +578,6 @@ pub struct HttpServerState {
     pub ready_override: Arc<AtomicBool>,
     model_id_json: Bytes,
     health_ok_body: Bytes,
-    ollama_tags_body: Bytes,
 }
 
 impl HttpServerState {
@@ -593,25 +591,16 @@ impl HttpServerState {
 
         let mut health_buf = BytesMut::with_capacity(model_id_json.len() + 96);
         health_buf
-            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2-test.5","model":"#);
+            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2","model":"#);
         health_buf.extend_from_slice(&model_id_json);
         health_buf.put_u8(b'}');
         let health_ok_body = health_buf.freeze();
-
-        let mut tags_buf = BytesMut::with_capacity(model_id_json.len() * 2 + 96);
-        tags_buf.extend_from_slice(br#"{"models":[{"name":"#);
-        tags_buf.extend_from_slice(&model_id_json);
-        tags_buf.extend_from_slice(br#","model":"#);
-        tags_buf.extend_from_slice(&model_id_json);
-        tags_buf.extend_from_slice(br#","details":{"family":"oflo-v8"}}]}"#);
-        let ollama_tags_body = tags_buf.freeze();
 
         Self {
             backend,
             ready_override: Arc::new(AtomicBool::new(init_ready)),
             model_id_json,
             health_ok_body,
-            ollama_tags_body,
         }
     }
 
@@ -624,10 +613,11 @@ impl HttpServerState {
     }
 }
 
-/// Builds the full OpenAI + Ollama + Prometheus Axum [`Router`].
+/// Builds the pure local `/v1/*` + `/health` + `/metrics` Axum [`Router`] (zero Ollama `/api/*` routes).
 pub fn build_http_router(state: HttpServerState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
+        .route("/v1/health", get(handle_v1_health))
         .route("/metrics", get(handle_metrics))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
@@ -636,9 +626,6 @@ pub fn build_http_router(state: HttpServerState) -> Router {
         .route("/v1/tokenize", post(handle_tokenize))
         .route("/detokenize", post(handle_detokenize))
         .route("/v1/detokenize", post(handle_detokenize))
-        .route("/api/tags", get(handle_ollama_tags))
-        .route("/api/chat", post(handle_ollama_chat))
-        .route("/api/generate", post(handle_ollama_generate))
         .with_state(state)
 }
 
@@ -830,67 +817,9 @@ struct DetokenizeRequest {
     tokens: Vec<u32>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct OllamaOptions {
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_k: Option<usize>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    min_p: Option<f32>,
-    #[serde(default)]
-    repeat_penalty: Option<f32>,
-    #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
-    num_predict: Option<i64>,
-    #[serde(default)]
-    stop: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaChatRequest {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    messages: Vec<IncomingChatMessage>,
-    #[serde(default)]
-    stream: Option<bool>,
-    #[serde(default)]
-    think: Option<bool>,
-    #[serde(default)]
-    tools: Option<Vec<Value>>,
-    #[serde(default)]
-    options: Option<OllamaOptions>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaGenerateRequest {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    stream: Option<bool>,
-    #[serde(default)]
-    options: Option<OllamaOptions>,
-}
-
 // ============================================================================
 // Low-level zero-alloc formatting primitives (stack buffers -> BytesMut)
 // ============================================================================
-
-#[inline]
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[inline]
 fn unix_secs() -> u64 {
@@ -901,6 +830,7 @@ fn unix_secs() -> u64 {
 }
 
 /// Formats a UTC millisecond timestamp as RFC-3339 (`YYYY-MM-DDTHH:MM:SS.mmmZ`) into a stack array.
+#[cfg(test)]
 fn format_unix_millis_rfc3339(unix_ms: u64) -> [u8; 24] {
     let secs = (unix_ms / 1000) as i64;
     let millis = (unix_ms % 1000) as u32;
@@ -1250,27 +1180,6 @@ fn safe_prefix_before_any_stop(s: &str, stops: &[String]) -> usize {
     safe
 }
 
-fn build_ollama_sampler(opts: Option<&OllamaOptions>) -> (SamplerConfig, usize) {
-    let Some(o) = opts else {
-        return (SamplerConfig::greedy(), 1024);
-    };
-    let max_tokens = o
-        .num_predict
-        .filter(|&n| n > 0)
-        .map(|n| (n as usize).min(32_768))
-        .unwrap_or(1024);
-    let sampler = SamplerConfig {
-        temperature: o.temperature.unwrap_or(0.0),
-        top_k: o.top_k.unwrap_or(0),
-        top_p: o.top_p.unwrap_or(1.0),
-        min_p: o.min_p.unwrap_or(0.0),
-        repeat_penalty: o.repeat_penalty.unwrap_or(1.0),
-        stop_strings: parse_stop_strings(o.stop.as_ref()),
-        seed: o.seed.unwrap_or(0x517c_c1b7_2722_0a95),
-        ..SamplerConfig::default()
-    };
-    (sampler, max_tokens)
-}
 
 fn should_enable_tool_parsing(tools: Option<&[Value]>, tool_choice: Option<&Value>) -> bool {
     let has_tools = tools.is_some_and(|t| !t.is_empty());
@@ -1346,6 +1255,7 @@ enum ToolStreamAction<'a> {
         delta: &'a str,
     },
     ToolComplete {
+        #[allow(dead_code)]
         index: usize,
         id: &'a str,
         name: &'a str,
@@ -2079,21 +1989,35 @@ impl OpenAiChatSseTemplate {
             slab,
             (stats.prompt_tokens + stats.completion_tokens) as u64,
         );
+        let prompt_n = stats
+            .prompt_tokens
+            .saturating_sub(stats.cached_prompt_tokens) as u64;
+        let prompt_per_second = if stats.prompt_ms > 0.0 && prompt_n > 0 {
+            (prompt_n as f64) / (stats.prompt_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let predicted_per_second = if stats.predicted_ms > 0.0 && stats.completion_tokens > 0 {
+            (stats.completion_tokens as f64) / (stats.predicted_ms / 1000.0)
+        } else {
+            0.0
+        };
         slab.extend_from_slice(br#"},"timings":{"cache_n":"#);
         push_u64_bytes(slab, stats.cached_prompt_tokens as u64);
         slab.extend_from_slice(br#","prompt_n":"#);
-        push_u64_bytes(
-            slab,
-            stats
-                .prompt_tokens
-                .saturating_sub(stats.cached_prompt_tokens) as u64,
-        );
+        push_u64_bytes(slab, prompt_n);
         slab.extend_from_slice(br#","prompt_ms":"#);
         push_ms_f64_bytes(slab, stats.prompt_ms);
+        slab.extend_from_slice(br#","ttft_ms":"#);
+        push_ms_f64_bytes(slab, stats.prompt_ms);
+        slab.extend_from_slice(br#","prompt_per_second":"#);
+        push_ms_f64_bytes(slab, prompt_per_second);
         slab.extend_from_slice(br#","predicted_n":"#);
         push_u64_bytes(slab, stats.completion_tokens as u64);
         slab.extend_from_slice(br#","predicted_ms":"#);
         push_ms_f64_bytes(slab, stats.predicted_ms);
+        slab.extend_from_slice(br#","predicted_per_second":"#);
+        push_ms_f64_bytes(slab, predicted_per_second);
         slab.extend_from_slice(b"}}\n\ndata: [DONE]\n\n");
     }
 
@@ -2164,140 +2088,39 @@ impl OpenAiCompletionSseTemplate {
             slab,
             (stats.prompt_tokens + stats.completion_tokens) as u64,
         );
+        let prompt_n = stats
+            .prompt_tokens
+            .saturating_sub(stats.cached_prompt_tokens) as u64;
+        let prompt_per_second = if stats.prompt_ms > 0.0 && prompt_n > 0 {
+            (prompt_n as f64) / (stats.prompt_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let predicted_per_second = if stats.predicted_ms > 0.0 && stats.completion_tokens > 0 {
+            (stats.completion_tokens as f64) / (stats.predicted_ms / 1000.0)
+        } else {
+            0.0
+        };
         slab.extend_from_slice(br#"},"timings":{"cache_n":"#);
         push_u64_bytes(slab, stats.cached_prompt_tokens as u64);
         slab.extend_from_slice(br#","prompt_n":"#);
-        push_u64_bytes(
-            slab,
-            stats
-                .prompt_tokens
-                .saturating_sub(stats.cached_prompt_tokens) as u64,
-        );
+        push_u64_bytes(slab, prompt_n);
         slab.extend_from_slice(br#","prompt_ms":"#);
         push_ms_f64_bytes(slab, stats.prompt_ms);
+        slab.extend_from_slice(br#","ttft_ms":"#);
+        push_ms_f64_bytes(slab, stats.prompt_ms);
+        slab.extend_from_slice(br#","prompt_per_second":"#);
+        push_ms_f64_bytes(slab, prompt_per_second);
         slab.extend_from_slice(br#","predicted_n":"#);
         push_u64_bytes(slab, stats.completion_tokens as u64);
         slab.extend_from_slice(br#","predicted_ms":"#);
         push_ms_f64_bytes(slab, stats.predicted_ms);
+        slab.extend_from_slice(br#","predicted_per_second":"#);
+        push_ms_f64_bytes(slab, predicted_per_second);
         slab.extend_from_slice(b"}}\n\ndata: [DONE]\n\n");
     }
 }
 
-/// Pre-computed per-request NDJSON envelope for Ollama `/api/chat` and `/api/generate`.
-struct OllamaNdjsonTemplate {
-    is_generate: bool,
-    header_prefix: Bytes,
-    token_prefix: Bytes,
-}
-
-impl OllamaNdjsonTemplate {
-    fn new(model: &str, created_at: &[u8; 24], is_generate: bool) -> Self {
-        let mut header = BytesMut::with_capacity(model.len() + 64);
-        header.extend_from_slice(br#"{"model":"#);
-        push_json_escaped_bytes(&mut header, model);
-        header.extend_from_slice(br#","created_at":""#);
-        header.extend_from_slice(created_at);
-        header.put_u8(b'"');
-
-        let mut token = BytesMut::with_capacity(header.len() + 48);
-        token.extend_from_slice(&header);
-        if is_generate {
-            token.extend_from_slice(br#","response":"#);
-        } else {
-            token.extend_from_slice(br#","message":{"role":"assistant","content":"#);
-        }
-
-        Self {
-            is_generate,
-            header_prefix: header.freeze(),
-            token_prefix: token.freeze(),
-        }
-    }
-
-    #[inline]
-    fn write_token(&self, slab: &mut BytesMut, text: &str) {
-        let est = self.token_prefix.len() + text.len().saturating_mul(6) + 24;
-        ensure_slab_spare(slab, est);
-        slab.extend_from_slice(&self.token_prefix);
-        push_json_escaped_bytes(slab, text);
-        if self.is_generate {
-            slab.extend_from_slice(b",\"done\":false}\n");
-        } else {
-            slab.extend_from_slice(b"},\"done\":false}\n");
-        }
-    }
-
-    /// Emits an Ollama `/api/chat` NDJSON tool-call chunk with JSON-object `function.arguments`.
-    fn write_tool_call(&self, slab: &mut BytesMut, index: usize, id: &str, name: &str, args_json: &str) {
-        let args_obj_json = normalize_ollama_tool_args_json(args_json);
-        let est = self.header_prefix.len() + id.len() + name.len() * 2 + args_obj_json.len() + 144;
-        ensure_slab_spare(slab, est);
-        slab.extend_from_slice(&self.header_prefix);
-        slab.extend_from_slice(
-            br#","message":{"role":"assistant","content":"","tool_calls":[{"id":"#,
-        );
-        push_json_escaped_bytes(slab, id);
-        slab.extend_from_slice(br#","type":"function","function":{"index":"#);
-        push_u64_bytes(slab, index as u64);
-        slab.extend_from_slice(br#","name":"#);
-        push_json_escaped_bytes(slab, name);
-        slab.extend_from_slice(br#","arguments":"#);
-        slab.extend_from_slice(args_obj_json.as_bytes());
-        slab.extend_from_slice(b"}}]},\"done\":false}\n");
-    }
-
-    fn write_done(&self, slab: &mut BytesMut, total_ns: u64, stats: DoneStats<'_>) {
-        let prompt_ns = (stats.prompt_ms.max(0.0) * 1e6).round() as u64;
-        let eval_ns = (stats.predicted_ms.max(0.0) * 1e6).round() as u64;
-        let total = total_ns.max(prompt_ns.saturating_add(eval_ns));
-
-        let est = self.header_prefix.len() + stats.finish_reason.len() + 280;
-        ensure_slab_spare(slab, est);
-        slab.extend_from_slice(&self.header_prefix);
-        if self.is_generate {
-            slab.extend_from_slice(b",\"response\":\"\"");
-        } else {
-            slab.extend_from_slice(br#","message":{"role":"assistant","content":""}"#);
-        }
-        slab.extend_from_slice(br#","done":true,"done_reason":"#);
-        push_json_escaped_bytes(slab, stats.finish_reason);
-        slab.extend_from_slice(br#","total_duration":"#);
-        push_u64_bytes(slab, total);
-        slab.extend_from_slice(br#","load_duration":0,"prompt_eval_count":"#);
-        push_u64_bytes(slab, stats.prompt_tokens as u64);
-        slab.extend_from_slice(br#","prompt_cached_count":"#);
-        push_u64_bytes(slab, stats.cached_prompt_tokens as u64);
-        slab.extend_from_slice(br#","prompt_eval_duration":"#);
-        push_u64_bytes(slab, prompt_ns);
-        slab.extend_from_slice(br#","eval_count":"#);
-        push_u64_bytes(slab, stats.completion_tokens as u64);
-        slab.extend_from_slice(br#","eval_duration":"#);
-        push_u64_bytes(slab, eval_ns);
-        slab.extend_from_slice(b"}\n");
-    }
-
-    fn write_error(slab: &mut BytesMut, err: &str) {
-        ensure_slab_spare(slab, err.len().saturating_mul(6) + 32);
-        slab.extend_from_slice(br#"{"error":"#);
-        push_json_escaped_bytes(slab, err);
-        slab.extend_from_slice(b"}\n");
-    }
-}
-
-/// Ensures Ollama `function.arguments` is always a valid JSON object (matching `ollama_compat.rs`).
-fn normalize_ollama_tool_args_json(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into()),
-        Ok(Value::String(inner)) => match serde_json::from_str::<Value>(&inner) {
-            Ok(Value::Object(map)) => serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into()),
-            _ => json!({ "raw": inner }).to_string(),
-        },
-        Ok(other) => json!({ "value": other }).to_string(),
-        Err(_) => json!({ "raw": raw }).to_string(),
-    }
-}
-
-// ============================================================================
 // Direct-poll zero-backpressure streams with immediate first-token flush
 // ============================================================================
 
@@ -2707,258 +2530,6 @@ impl Stream for OpenAiCompletionSseStream {
     }
 }
 
-struct OllamaNdjsonStream {
-    rx: mpsc::Receiver<GenerationEvent>,
-    template: OllamaNdjsonTemplate,
-    stop_filter: StopStringStreamFilter,
-    parser: ToolCallStreamParser,
-    slab: BytesMut,
-    started_at: Instant,
-    telemetry: Arc<EngineTelemetry>,
-    _guard: ActiveRequestGuard,
-    first_flushed: bool,
-    done: bool,
-}
-
-impl OllamaNdjsonStream {
-    fn new(
-        rx: mpsc::Receiver<GenerationEvent>,
-        model: &str,
-        is_generate: bool,
-        enable_tools: bool,
-        stop_strings: Vec<String>,
-        started_at: Instant,
-        telemetry: Arc<EngineTelemetry>,
-    ) -> Self {
-        let guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
-        let created_at = format_unix_millis_rfc3339(unix_millis());
-        Self {
-            rx,
-            template: OllamaNdjsonTemplate::new(model, &created_at, is_generate),
-            stop_filter: StopStringStreamFilter::new(stop_strings),
-            parser: ToolCallStreamParser::new(enable_tools && !is_generate),
-            slab: BytesMut::with_capacity(SSE_SLAB_BYTES),
-            started_at,
-            telemetry,
-            _guard: guard,
-            first_flushed: false,
-            done: false,
-        }
-    }
-
-    fn handle_event(&mut self, ev: GenerationEvent) {
-        let t0 = Instant::now();
-        let before = self.slab.len();
-        match ev {
-            GenerationEvent::Token { text, .. } => {
-                if self.stop_filter.is_stopped() {
-                    return;
-                }
-                let template = &self.template;
-                let slab = &mut self.slab;
-                let telemetry = &self.telemetry;
-                let parser = &mut self.parser;
-                self.stop_filter.push_text(&text, |safe_chunk| {
-                    parser.push_text(safe_chunk, |action| match action {
-                        ToolStreamAction::Content(piece) => {
-                            template.write_token(slab, piece);
-                        }
-                        ToolStreamAction::ToolComplete {
-                            index,
-                            id,
-                            name,
-                            arguments_json,
-                        } => {
-                            telemetry.record_tool_call();
-                            template.write_tool_call(slab, index, id, name, arguments_json);
-                        }
-                        ToolStreamAction::ToolStart { .. }
-                        | ToolStreamAction::ToolArgsDelta { .. } => {}
-                    });
-                });
-            }
-            GenerationEvent::Done {
-                finish_reason,
-                prompt_tokens,
-                cached_prompt_tokens,
-                completion_tokens,
-                prompt_ms,
-                predicted_ms,
-            } => {
-                let template = &self.template;
-                let slab = &mut self.slab;
-                let telemetry = &self.telemetry;
-                let parser = &mut self.parser;
-                self.stop_filter.finish(|tail| {
-                    parser.push_text(tail, |action| match action {
-                        ToolStreamAction::Content(piece) => {
-                            template.write_token(slab, piece);
-                        }
-                        ToolStreamAction::ToolComplete {
-                            index,
-                            id,
-                            name,
-                            arguments_json,
-                        } => {
-                            telemetry.record_tool_call();
-                            template.write_tool_call(slab, index, id, name, arguments_json);
-                        }
-                        ToolStreamAction::ToolStart { .. }
-                        | ToolStreamAction::ToolArgsDelta { .. } => {}
-                    });
-                });
-                parser.finish(|action| match action {
-                    ToolStreamAction::Content(piece) => {
-                        template.write_token(slab, piece);
-                    }
-                    ToolStreamAction::ToolComplete {
-                        index,
-                        id,
-                        name,
-                        arguments_json,
-                    } => {
-                        telemetry.record_tool_call();
-                        template.write_tool_call(slab, index, id, name, arguments_json);
-                    }
-                    ToolStreamAction::ToolStart { .. }
-                    | ToolStreamAction::ToolArgsDelta { .. } => {}
-                });
-                let effective_reason = if self.parser.has_tool_calls() {
-                    "tool_calls"
-                } else if self.stop_filter.is_stopped() {
-                    "stop"
-                } else {
-                    finish_reason.as_str()
-                };
-                self.template.write_done(
-                    &mut self.slab,
-                    self.started_at.elapsed().as_nanos() as u64,
-                    DoneStats {
-                        finish_reason: effective_reason,
-                        prompt_tokens,
-                        cached_prompt_tokens,
-                        completion_tokens,
-                        prompt_ms,
-                        predicted_ms,
-                    },
-                );
-                self.done = true;
-            }
-            GenerationEvent::Error(e) => {
-                OllamaNdjsonTemplate::write_error(&mut self.slab, &e);
-                self.done = true;
-            }
-        }
-        let produced = self.slab.len().saturating_sub(before) as u64;
-        if produced > 0 {
-            self.telemetry
-                .record_sse_frame(produced, t0.elapsed().as_nanos() as u64);
-        }
-    }
-}
-
-impl Stream for OllamaNdjsonStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(None);
-        }
-        loop {
-            match this.rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(ev)) => {
-                    this.handle_event(ev);
-                    if !this.first_flushed {
-                        if !this.slab.is_empty() {
-                            this.first_flushed = true;
-                            return Poll::Ready(Some(Ok(this.slab.split().freeze())));
-                        }
-                        if this.done {
-                            return Poll::Ready(None);
-                        }
-                        continue;
-                    }
-                    let mut coalesced = 1usize;
-                    while !this.done
-                        && coalesced < MAX_COALESCE_EVENTS
-                        && this.slab.len() < MAX_COALESCE_BYTES
-                    {
-                        match this.rx.try_recv() {
-                            Ok(next_ev) => {
-                                this.handle_event(next_ev);
-                                coalesced += 1;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if !this.slab.is_empty() {
-                        return Poll::Ready(Some(Ok(this.slab.split().freeze())));
-                    }
-                    if this.done {
-                        return Poll::Ready(None);
-                    }
-                }
-                Poll::Ready(None) => {
-                    let template = &this.template;
-                    let slab = &mut this.slab;
-                    let telemetry = &this.telemetry;
-                    let parser = &mut this.parser;
-                    this.stop_filter.finish(|tail| {
-                        parser.push_text(tail, |action| match action {
-                            ToolStreamAction::Content(piece) => template.write_token(slab, piece),
-                            ToolStreamAction::ToolComplete {
-                                index,
-                                id,
-                                name,
-                                arguments_json,
-                            } => {
-                                telemetry.record_tool_call();
-                                template.write_tool_call(slab, index, id, name, arguments_json);
-                            }
-                            ToolStreamAction::ToolStart { .. }
-                            | ToolStreamAction::ToolArgsDelta { .. } => {}
-                        });
-                    });
-                    parser.finish(|action| match action {
-                        ToolStreamAction::Content(piece) => template.write_token(slab, piece),
-                        ToolStreamAction::ToolComplete {
-                            index,
-                            id,
-                            name,
-                            arguments_json,
-                        } => {
-                            telemetry.record_tool_call();
-                            template.write_tool_call(slab, index, id, name, arguments_json);
-                        }
-                        ToolStreamAction::ToolStart { .. }
-                        | ToolStreamAction::ToolArgsDelta { .. } => {}
-                    });
-                    let reason = if this.parser.has_tool_calls() {
-                        "tool_calls"
-                    } else {
-                        "stop"
-                    };
-                    this.template.write_done(
-                        &mut this.slab,
-                        this.started_at.elapsed().as_nanos() as u64,
-                        DoneStats {
-                            finish_reason: reason,
-                            prompt_tokens: 0,
-                            cached_prompt_tokens: 0,
-                            completion_tokens: 0,
-                            prompt_ms: 0.0,
-                            predicted_ms: 0.0,
-                        },
-                    );
-                    this.done = true;
-                    return Poll::Ready(Some(Ok(this.slab.split().freeze())));
-                }
-            }
-        }
-    }
-}
 
 // ============================================================================
 // HTTP route handlers
@@ -3002,6 +2573,37 @@ async fn handle_health(State(state): State<HttpServerState>) -> Response {
         return loading_503_response();
     }
     json_bytes_response(StatusCode::OK, state.health_ok_body.clone())
+}
+
+async fn handle_v1_health(State(state): State<HttpServerState>) -> Response {
+    let ready = state.is_ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let tel = state.backend.telemetry();
+    let req_proc = tel.requests_processing.load(Ordering::Relaxed);
+    let req_total = tel.requests_total.load(Ordering::Relaxed);
+    let last_ttft_ms = tel.last_ttft_us.load(Ordering::Relaxed) as f64 / 1000.0;
+    let prompt_toks = tel.prompt_tokens_total.load(Ordering::Relaxed);
+    let pred_toks = tel.tokens_predicted_total.load(Ordering::Relaxed);
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ok" } else { "loading" },
+            "ready": ready,
+            "engine": "oflo-engine",
+            "version": "8.2.2",
+            "model": state.backend.model_id(),
+            "requests_processing": req_proc,
+            "requests_total": req_total,
+            "prompt_tokens_total": prompt_toks,
+            "tokens_predicted_total": pred_toks,
+            "last_ttft_ms": last_ttft_ms,
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_metrics(State(state): State<HttpServerState>) -> Response {
@@ -3325,8 +2927,19 @@ async fn handle_chat_completions(
                 "cache_n": cached_prompt,
                 "prompt_n": prompt_tokens.saturating_sub(cached_prompt),
                 "prompt_ms": prompt_ms,
+                "ttft_ms": prompt_ms,
+                "prompt_per_second": if prompt_ms > 0.0 {
+                    (prompt_tokens.saturating_sub(cached_prompt) as f64) / (prompt_ms / 1000.0)
+                } else {
+                    0.0
+                },
                 "predicted_n": completion_tokens,
                 "predicted_ms": predicted_ms,
+                "predicted_per_second": if predicted_ms > 0.0 {
+                    (completion_tokens as f64) / (predicted_ms / 1000.0)
+                } else {
+                    0.0
+                },
             }
         })),
     )
@@ -3472,363 +3085,20 @@ async fn handle_completions(
                 "cache_n": cached_prompt,
                 "prompt_n": prompt_tokens.saturating_sub(cached_prompt),
                 "prompt_ms": prompt_ms,
+                "ttft_ms": prompt_ms,
+                "prompt_per_second": if prompt_ms > 0.0 {
+                    (prompt_tokens.saturating_sub(cached_prompt) as f64) / (prompt_ms / 1000.0)
+                } else {
+                    0.0
+                },
                 "predicted_n": completion_tokens,
                 "predicted_ms": predicted_ms,
+                "predicted_per_second": if predicted_ms > 0.0 {
+                    (completion_tokens as f64) / (predicted_ms / 1000.0)
+                } else {
+                    0.0
+                },
             }
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_ollama_tags(State(state): State<HttpServerState>) -> Response {
-    json_bytes_response(StatusCode::OK, state.ollama_tags_body.clone())
-}
-
-async fn handle_ollama_chat(
-    State(state): State<HttpServerState>,
-    ValidatedJson(req): ValidatedJson<OllamaChatRequest>,
-) -> Response {
-    if !state.is_ready() {
-        return loading_503_response();
-    }
-    if req.messages.is_empty() {
-        return structured_error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "OFLO_ERR_EMPTY_MESSAGES",
-            "invalid_request_error",
-            "Request `messages` array must contain at least one message.",
-            "Include at least one message object with `role` and `content` in `messages`.",
-            false,
-        );
-    }
-    if let Some(ref opts) = req.options {
-        if let Err(resp) = validate_sampling_params(
-            opts.temperature,
-            opts.top_p,
-            opts.min_p,
-            opts.repeat_penalty,
-            opts.num_predict.filter(|&n| n > 0).map(|n| n as usize),
-        ) {
-            return resp;
-        }
-    }
-    let t0 = Instant::now();
-    let model = req.model.unwrap_or_else(|| state.backend.model_id());
-    let want_stream = req.stream.unwrap_or(true);
-    let enable_tools = should_enable_tool_parsing(req.tools.as_deref(), None);
-    let messages = prepare_chat_messages(req.messages, req.tools.as_deref(), enable_tools);
-    let formatted = state
-        .backend
-        .format_chat_with_options(&messages, req.think);
-    let (mut sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
-    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
-    let stop_strings = sampler.stop_strings.clone();
-    let telemetry = state.backend.telemetry();
-    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
-        prompt: formatted.text,
-        already_has_bos: formatted.already_has_bos,
-        max_tokens,
-        sampler,
-        stream: want_stream,
-    });
-
-    if want_stream {
-        let stream = OllamaNdjsonStream::new(
-            rx,
-            &model,
-            false,
-            enable_tools,
-            stop_strings,
-            t0,
-            telemetry,
-        );
-        return streaming_response(NDJSON_CONTENT_TYPE, stream);
-    }
-
-    let _guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
-    let mut rx = rx;
-    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
-    let mut parser = ToolCallStreamParser::new(enable_tools);
-    let mut content = String::new();
-    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    let mut finish_reason = "stop".to_string();
-    let mut prompt_tokens = 0usize;
-    let mut cached_prompt = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut prompt_ms = 0.0_f64;
-    let mut predicted_ms = 0.0_f64;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            GenerationEvent::Token { text, .. } => {
-                if !stop_filter.is_stopped() {
-                    stop_filter.push_text(&text, |safe_chunk| {
-                        parser.push_text(safe_chunk, |action| match action {
-                            ToolStreamAction::Content(piece) => content.push_str(piece),
-                            ToolStreamAction::ToolComplete {
-                                id,
-                                name,
-                                arguments_json,
-                                ..
-                            } => {
-                                telemetry.record_tool_call();
-                                tool_calls.push(ParsedToolCall {
-                                    id: id.to_string(),
-                                    name: name.to_string(),
-                                    arguments_json: arguments_json.to_string(),
-                                });
-                            }
-                            ToolStreamAction::ToolStart { .. }
-                            | ToolStreamAction::ToolArgsDelta { .. } => {}
-                        });
-                    });
-                }
-            }
-            GenerationEvent::Done {
-                finish_reason: fr,
-                prompt_tokens: pt,
-                cached_prompt_tokens: cp,
-                completion_tokens: ct,
-                prompt_ms: pm,
-                predicted_ms: dm,
-            } => {
-                finish_reason = fr;
-                prompt_tokens = pt;
-                cached_prompt = cp;
-                completion_tokens = ct;
-                prompt_ms = pm;
-                predicted_ms = dm;
-                break;
-            }
-            GenerationEvent::Error(e) => {
-                let retryable = is_transient_backend_error(&e);
-                return structured_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "OFLO_ERR_GENERATION_FAILED",
-                    "server_error",
-                    e,
-                    if retryable {
-                        "Retry the request with backoff or reduce context length."
-                    } else {
-                        "Inspect oflo-engine stderr logs and verify model integrity."
-                    },
-                    retryable,
-                );
-            }
-        }
-    }
-    stop_filter.finish(|tail| {
-        parser.push_text(tail, |action| match action {
-            ToolStreamAction::Content(piece) => content.push_str(piece),
-            ToolStreamAction::ToolComplete {
-                id,
-                name,
-                arguments_json,
-                ..
-            } => {
-                telemetry.record_tool_call();
-                tool_calls.push(ParsedToolCall {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    arguments_json: arguments_json.to_string(),
-                });
-            }
-            ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
-        });
-    });
-    parser.finish(|action| match action {
-        ToolStreamAction::Content(piece) => content.push_str(piece),
-        ToolStreamAction::ToolComplete {
-            id,
-            name,
-            arguments_json,
-            ..
-        } => {
-            telemetry.record_tool_call();
-            tool_calls.push(ParsedToolCall {
-                id: id.to_string(),
-                name: name.to_string(),
-                arguments_json: arguments_json.to_string(),
-            });
-        }
-        ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
-    });
-
-    if !tool_calls.is_empty() {
-        finish_reason = "tool_calls".to_string();
-    } else if stop_filter.is_stopped() {
-        finish_reason = "stop".to_string();
-    }
-
-    let created_at_bytes = format_unix_millis_rfc3339(unix_millis());
-    let created_at = std::str::from_utf8(&created_at_bytes).unwrap_or("1970-01-01T00:00:00.000Z");
-    let prompt_ns = (prompt_ms.max(0.0) * 1e6).round() as u64;
-    let eval_ns = (predicted_ms.max(0.0) * 1e6).round() as u64;
-    let total_ns = (t0.elapsed().as_nanos() as u64).max(prompt_ns.saturating_add(eval_ns));
-
-    let mut message = serde_json::Map::new();
-    message.insert("role".to_string(), json!("assistant"));
-    message.insert("content".to_string(), Value::String(content));
-    if !tool_calls.is_empty() {
-        let arr: Vec<Value> = tool_calls
-            .into_iter()
-            .enumerate()
-            .map(|(idx, tc)| {
-                let args_val: Value =
-                    serde_json::from_str(&normalize_ollama_tool_args_json(&tc.arguments_json))
-                        .unwrap_or_else(|_| json!({}));
-                json!({
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "index": idx,
-                        "name": tc.name,
-                        "arguments": args_val,
-                    }
-                })
-            })
-            .collect();
-        message.insert("tool_calls".to_string(), Value::Array(arr));
-    }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "model": model,
-            "created_at": created_at,
-            "message": Value::Object(message),
-            "done": true,
-            "done_reason": finish_reason,
-            "total_duration": total_ns,
-            "load_duration": 0,
-            "prompt_eval_count": prompt_tokens,
-            "prompt_cached_count": cached_prompt,
-            "prompt_eval_duration": prompt_ns,
-            "eval_count": completion_tokens,
-            "eval_duration": eval_ns,
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_ollama_generate(
-    State(state): State<HttpServerState>,
-    ValidatedJson(req): ValidatedJson<OllamaGenerateRequest>,
-) -> Response {
-    if !state.is_ready() {
-        return loading_503_response();
-    }
-    if let Some(ref opts) = req.options {
-        if let Err(resp) = validate_sampling_params(
-            opts.temperature,
-            opts.top_p,
-            opts.min_p,
-            opts.repeat_penalty,
-            opts.num_predict.filter(|&n| n > 0).map(|n| n as usize),
-        ) {
-            return resp;
-        }
-    }
-    let t0 = Instant::now();
-    let model = req.model.unwrap_or_else(|| state.backend.model_id());
-    let want_stream = req.stream.unwrap_or(true);
-    let prompt = match req.system.filter(|s| !s.is_empty()) {
-        Some(sys) => format!("{sys}\n\n{}", req.prompt),
-        None => req.prompt,
-    };
-    let (mut sampler, max_tokens) = build_ollama_sampler(req.options.as_ref());
-    merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
-    let stop_strings = sampler.stop_strings.clone();
-    let telemetry = state.backend.telemetry();
-    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
-        prompt,
-        already_has_bos: false,
-        max_tokens,
-        sampler,
-        stream: want_stream,
-    });
-
-    if want_stream {
-        let stream =
-            OllamaNdjsonStream::new(rx, &model, true, false, stop_strings, t0, telemetry);
-        return streaming_response(NDJSON_CONTENT_TYPE, stream);
-    }
-
-    let _guard = ActiveRequestGuard::enter(telemetry);
-    let mut rx = rx;
-    let mut stop_filter = StopStringStreamFilter::new(stop_strings);
-    let mut response = String::new();
-    let mut finish_reason = "stop".to_string();
-    let mut prompt_tokens = 0usize;
-    let mut cached_prompt = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut prompt_ms = 0.0_f64;
-    let mut predicted_ms = 0.0_f64;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            GenerationEvent::Token { text, .. } => {
-                if !stop_filter.is_stopped() {
-                    stop_filter.push_text(&text, |piece| response.push_str(piece));
-                }
-            }
-            GenerationEvent::Done {
-                finish_reason: fr,
-                prompt_tokens: pt,
-                cached_prompt_tokens: cp,
-                completion_tokens: ct,
-                prompt_ms: pm,
-                predicted_ms: dm,
-            } => {
-                finish_reason = fr;
-                prompt_tokens = pt;
-                cached_prompt = cp;
-                completion_tokens = ct;
-                prompt_ms = pm;
-                predicted_ms = dm;
-                break;
-            }
-            GenerationEvent::Error(e) => {
-                let retryable = is_transient_backend_error(&e);
-                return structured_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "OFLO_ERR_GENERATION_FAILED",
-                    "server_error",
-                    e,
-                    if retryable {
-                        "Retry the request with backoff or reduce context length."
-                    } else {
-                        "Inspect oflo-engine stderr logs and verify model integrity."
-                    },
-                    retryable,
-                );
-            }
-        }
-    }
-    stop_filter.finish(|tail| response.push_str(tail));
-    if stop_filter.is_stopped() {
-        finish_reason = "stop".to_string();
-    }
-
-    let created_at_bytes = format_unix_millis_rfc3339(unix_millis());
-    let created_at = std::str::from_utf8(&created_at_bytes).unwrap_or("1970-01-01T00:00:00.000Z");
-    let prompt_ns = (prompt_ms.max(0.0) * 1e6).round() as u64;
-    let eval_ns = (predicted_ms.max(0.0) * 1e6).round() as u64;
-    let total_ns = (t0.elapsed().as_nanos() as u64).max(prompt_ns.saturating_add(eval_ns));
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "model": model,
-            "created_at": created_at,
-            "response": response,
-            "done": true,
-            "done_reason": finish_reason,
-            "total_duration": total_ns,
-            "load_duration": 0,
-            "prompt_eval_count": prompt_tokens,
-            "prompt_cached_count": cached_prompt,
-            "prompt_eval_duration": prompt_ns,
-            "eval_count": completion_tokens,
-            "eval_duration": eval_ns,
         })),
     )
         .into_response()
@@ -4115,15 +3385,25 @@ mod tests {
             .expect("detok json");
         assert_eq!(detok_res["content"], "hi");
 
-        let tags: Value = client
+        let v1_health: Value = client
+            .get(format!("http://{addr}/v1/health"))
+            .send()
+            .await
+            .expect("v1 health")
+            .json()
+            .await
+            .expect("v1 health json");
+        assert_eq!(v1_health["status"], "ok");
+        assert_eq!(v1_health["ready"], true);
+        assert_eq!(v1_health["model"], "Qwen4-35B-A3B");
+
+        // Legacy Ollama `/api/*` routes are deleted (must return 404).
+        let tags_resp = client
             .get(format!("http://{addr}/api/tags"))
             .send()
             .await
-            .expect("tags")
-            .json()
-            .await
-            .expect("tags json");
-        assert_eq!(tags["models"][0]["name"], "Qwen4-35B-A3B");
+            .expect("tags 404");
+        assert_eq!(tags_resp.status(), StatusCode::NOT_FOUND);
 
         server_task.abort();
     }
@@ -4230,7 +3510,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         let mut byte_stream = resp.bytes_stream();
-        // Token 2 is blocked on `gate` until we explicitly notify it — chunk 1 MUST arrive now!
+        // Token 2 is blocked on `gate` until we explicitly notify it â€” chunk 1 MUST arrive now!
         let first_chunk = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             byte_stream.next(),
@@ -4370,67 +3650,18 @@ mod tests {
             "list_dir"
         );
 
-        // 3. Ollama NDJSON streaming `/api/chat` tool calls (arguments MUST be JSON objects!).
-        let ndjson = client
+        // Legacy Ollama `/api/chat` is deleted (must return 404).
+        let ollama_404 = client
             .post(format!("http://{addr}/api/chat"))
             .json(&json!({
                 "model": "Qwen4-35B-A3B",
                 "messages": [{"role": "user", "content": "read lib.rs"}],
-                "tools": tools_spec,
-                "stream": true
-            }))
-            .send()
-            .await
-            .expect("ollama chat stream")
-            .text()
-            .await
-            .expect("ndjson");
-
-        let mut ollama_tcs: Vec<Value> = Vec::new();
-        let mut saw_done = false;
-        let mut done_reason = String::new();
-        for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line).expect("valid ndjson line");
-            if let Some(arr) = v["message"]["tool_calls"].as_array() {
-                ollama_tcs.extend(arr.iter().cloned());
-            }
-            if v["done"].as_bool() == Some(true) {
-                saw_done = true;
-                done_reason = v["done_reason"].as_str().unwrap_or("").to_string();
-            }
-        }
-        assert!(saw_done);
-        assert_eq!(done_reason, "tool_calls");
-        assert_eq!(ollama_tcs.len(), 2);
-        assert_eq!(ollama_tcs[0]["function"]["name"], "read_file");
-        assert_eq!(
-            ollama_tcs[0]["function"]["arguments"],
-            json!({"path": "src/lib.rs", "lines": 42})
-        );
-        assert_eq!(ollama_tcs[1]["function"]["name"], "list_dir");
-        assert_eq!(ollama_tcs[1]["function"]["arguments"], json!({"dir": "src"}));
-
-        // 4. Ollama non-streaming `/api/chat` tool calls.
-        let ollama_json: Value = client
-            .post(format!("http://{addr}/api/chat"))
-            .json(&json!({
-                "model": "Qwen4-35B-A3B",
-                "messages": [{"role": "user", "content": "read lib.rs"}],
-                "tools": tools_spec,
                 "stream": false
             }))
             .send()
             .await
-            .expect("ollama chat json")
-            .json()
-            .await
-            .expect("json");
-        assert_eq!(ollama_json["done"], true);
-        assert_eq!(ollama_json["done_reason"], "tool_calls");
-        assert_eq!(
-            ollama_json["message"]["tool_calls"][0]["function"]["arguments"]["path"],
-            "src/lib.rs"
-        );
+            .expect("ollama 404");
+        assert_eq!(ollama_404.status(), StatusCode::NOT_FOUND);
 
         server_task.abort();
     }
@@ -4490,39 +3721,8 @@ mod tests {
             .expect("json");
         assert_eq!(cmpl_json["choices"][0]["text"], "fn add(a: i32) -> i32");
 
-        // 3. /api/generate streaming NDJSON (default stream=true when omitted).
-        let gen_ndjson = client
-            .post(format!("http://{addr}/api/generate"))
-            .json(&json!({
-                "model": "Qwen4-35B-A3B",
-                "prompt": "write rust",
-                "options": { "temperature": 0.0, "num_predict": 32 }
-            }))
-            .send()
-            .await
-            .expect("gen stream")
-            .text()
-            .await
-            .expect("ndjson");
-        let mut gen_text = String::new();
-        let mut saw_done = false;
-        for line in gen_ndjson.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line).expect("valid generate ndjson");
-            if let Some(r) = v["response"].as_str() {
-                gen_text.push_str(r);
-            }
-            if v["done"].as_bool() == Some(true) {
-                saw_done = true;
-                assert_eq!(v["eval_count"], 2);
-                assert_eq!(v["prompt_eval_count"], 64);
-                assert_eq!(v["prompt_cached_count"], 16);
-            }
-        }
-        assert!(saw_done);
-        assert_eq!(gen_text, "fn add(a: i32) -> i32");
-
-        // 4. /api/generate non-streaming JSON.
-        let gen_json: Value = client
+        // Legacy Ollama `/api/generate` is deleted (must return 404).
+        let gen_404 = client
             .post(format!("http://{addr}/api/generate"))
             .json(&json!({
                 "model": "Qwen4-35B-A3B",
@@ -4531,12 +3731,8 @@ mod tests {
             }))
             .send()
             .await
-            .expect("gen json")
-            .json()
-            .await
-            .expect("json");
-        assert_eq!(gen_json["response"], "fn add(a: i32) -> i32");
-        assert_eq!(gen_json["done"], true);
+            .expect("gen 404");
+        assert_eq!(gen_404.status(), StatusCode::NOT_FOUND);
 
         server_task.abort();
     }
@@ -4601,9 +3797,9 @@ mod tests {
     #[test]
     fn json_escaping_handles_control_chars_quotes_backslashes_and_utf8() {
         let mut buf = BytesMut::new();
-        push_json_escaped_bytes(&mut buf, "a\"b\\c\nd\re\tf\x08g\x0ch\x01🚀");
+        push_json_escaped_bytes(&mut buf, "a\"b\\c\nd\re\tf\x08g\x0ch\x01ðŸš€");
         let parsed: String = serde_json::from_slice(&buf).expect("valid escaped JSON string");
-        assert_eq!(parsed, "a\"b\\c\nd\re\tf\x08g\x0ch\x01🚀");
+        assert_eq!(parsed, "a\"b\\c\nd\re\tf\x08g\x0ch\x01ðŸš€");
     }
 
     #[test]
@@ -4668,8 +3864,6 @@ mod tests {
             ("/v1/completions", json!({"prompt": "x"})),
             ("/v1/tokenize", json!({"text": "hello"})),
             ("/v1/detokenize", json!({"tokens": [104]})),
-            ("/api/chat", json!({"messages": [{"role":"user","content":"x"}]})),
-            ("/api/generate", json!({"prompt": "x"})),
         ] {
             let resp = client
                 .post(format!("http://{addr}{path}"))
@@ -4931,20 +4125,7 @@ mod tests {
             .expect("chat top-level");
         assert_eq!(r2.status(), StatusCode::OK);
 
-        // 3. Ollama /api/chat with think = false
-        let r3 = client
-            .post(format!("http://{addr}/api/chat"))
-            .json(&json!({
-                "messages": [{"role": "user", "content": "hi"}],
-                "think": false,
-                "stream": false
-            }))
-            .send()
-            .await
-            .expect("ollama chat think");
-        assert_eq!(r3.status(), StatusCode::OK);
-
-        // 4. Raw /v1/completions -> already_has_bos = false, still receives backend eog_tokens
+        // 3. Raw /v1/completions -> already_has_bos = false, still receives backend eog_tokens
         let r4 = client
             .post(format!("http://{addr}/v1/completions"))
             .json(&json!({
@@ -4956,23 +4137,11 @@ mod tests {
             .expect("completions");
         assert_eq!(r4.status(), StatusCode::OK);
 
-        // 5. Raw /api/generate -> already_has_bos = false, still receives backend eog_tokens
-        let r5 = client
-            .post(format!("http://{addr}/api/generate"))
-            .json(&json!({
-                "prompt": "fn main() {",
-                "stream": false
-            }))
-            .send()
-            .await
-            .expect("ollama generate");
-        assert_eq!(r5.status(), StatusCode::OK);
-
         let thinking = backend.captured_thinking.lock().unwrap().clone();
-        assert_eq!(thinking, vec![Some(false), Some(true), Some(false)]);
+        assert_eq!(thinking, vec![Some(false), Some(true)]);
 
         let reqs = backend.captured_requests.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs.len(), 3);
         assert!(reqs[0].already_has_bos);
         assert!(reqs[0].prompt.contains("<think>\n\n</think>\n\n"));
         assert_eq!(reqs[0].sampler.eog_tokens, vec![151_643, 151_645]);
@@ -4981,15 +4150,8 @@ mod tests {
         assert!(reqs[1].prompt.ends_with("<think>\n"));
         assert_eq!(reqs[1].sampler.eog_tokens, vec![151_643, 151_645]);
 
-        assert!(reqs[2].already_has_bos);
-        assert!(reqs[2].prompt.contains("<think>\n\n</think>\n\n"));
+        assert!(!reqs[2].already_has_bos);
         assert_eq!(reqs[2].sampler.eog_tokens, vec![151_643, 151_645]);
-
-        assert!(!reqs[3].already_has_bos);
-        assert_eq!(reqs[3].sampler.eog_tokens, vec![151_643, 151_645]);
-
-        assert!(!reqs[4].already_has_bos);
-        assert_eq!(reqs[4].sampler.eog_tokens, vec![151_643, 151_645]);
 
         server_task.abort();
     }
@@ -5061,41 +4223,20 @@ mod tests {
             .expect("json");
         assert_eq!(non_stream["choices"][0]["message"]["content"], "Hello world");
         assert_eq!(non_stream["choices"][0]["finish_reason"], "stop");
-
-        // Streaming Ollama /api/chat NDJSON
-        let ndjson = client
-            .post(format!("http://{addr}/api/chat"))
-            .json(&json!({
-                "messages": [{"role": "user", "content": "hi"}],
-                "options": { "stop": ["\nUser:"] },
-                "stream": true
-            }))
-            .send()
-            .await
-            .expect("ollama stop ndjson")
-            .text()
-            .await
-            .expect("ndjson");
-        let mut ollama_content = String::new();
-        for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line).expect("valid ndjson");
-            if let Some(c) = v["message"]["content"].as_str() {
-                ollama_content.push_str(c);
-            }
-        }
-        assert_eq!(ollama_content, "Hello world");
+        assert!(non_stream["timings"]["ttft_ms"].as_f64().is_some());
+        assert!(non_stream["timings"]["predicted_per_second"].as_f64().is_some());
         server_task.abort();
 
-        // 2. Multi-byte UTF-8 stop strings (`—END—`, `停止`) + empty detokenizer-buffer chunks on /v1/completions SSE
+        // 2. Multi-byte UTF-8 stop strings + empty detokenizer-buffer chunks on /v1/completions SSE
         let backend_utf8 = Arc::new(ScriptedBackend {
             telemetry: Arc::new(EngineTelemetry::default()),
             tokens: vec![
                 "".to_string(),
-                "回答：".to_string(),
-                "42 🚀".to_string(),
-                "—".to_string(),
+                "\u{56de}\u{7b54}\u{ff1a}".to_string(),
+                "42 \u{1f680}".to_string(),
+                "\u{2014}".to_string(),
                 "EN".to_string(),
-                "D—extra".to_string(),
+                "D\u{2014}extra".to_string(),
             ],
             gate_after_first: None,
         });
@@ -5104,7 +4245,7 @@ mod tests {
             .post(format!("http://{addr2}/v1/completions"))
             .json(&json!({
                 "prompt": "calc",
-                "stop": ["—END—", "停止"],
+                "stop": ["\u{2014}END\u{2014}", "\u{505c}\u{6b62}"],
                 "stream": true
             }))
             .send()
@@ -5126,13 +4267,13 @@ mod tests {
                 cmpl_text.push_str(t);
             }
         }
-        assert_eq!(cmpl_text, "回答：42 🚀");
+        assert_eq!(cmpl_text, "\u{56de}\u{7b54}\u{ff1a}42 \u{1f680}");
         server_task2.abort();
 
         // 3. Buffered non-matching partial stop prefix MUST flush cleanly on Done!
         let backend_tail = Arc::new(ScriptedBackend {
             telemetry: Arc::new(EngineTelemetry::default()),
-            tokens: vec!["hi ".to_string(), "🚀".to_string(), "<|im_".to_string()],
+            tokens: vec!["hi ".to_string(), "\u{1f680}".to_string(), "<|im_".to_string()],
             gate_after_first: None,
         });
         let (addr3, _state3, server_task3) = spawn_test_server(backend_tail).await;
@@ -5162,7 +4303,7 @@ mod tests {
                 tail_content.push_str(c);
             }
         }
-        assert_eq!(tail_content, "hi 🚀<|im_");
+        assert_eq!(tail_content, "hi \u{1f680}<|im_");
         server_task3.abort();
     }
 }

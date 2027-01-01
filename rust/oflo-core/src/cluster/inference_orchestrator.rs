@@ -31,8 +31,18 @@ use tokio::sync::mpsc;
 pub const DEFAULT_DRAIN_GRACE_MS: u64 = 6_000;
 /// Polling cadence against `GET /internal/cluster/pool-stats` during `Draining`.
 pub const DRAIN_POLL_INTERVAL_MS: u64 = 150;
-/// Maximum wait for remote workers to transition into `WorkerPhase::RpcServing` after assignment.
-pub const DEFAULT_RPC_WORKER_READY_TIMEOUT_MS: u64 = 8_000;
+/// Base wait for remote workers to transition into `WorkerPhase::RpcServing` after assignment.
+/// Production dynamically scales via [`compute_rpc_worker_ready_timeout`] (`30s + 1s/GiB`, cap `180s`).
+pub const DEFAULT_RPC_WORKER_READY_TIMEOUT_MS: u64 = 30_000;
+
+/// Computes the dynamic `RpcServing` ready timeout: `30s + 1s/GiB`, capped at `180s`,
+/// so large multi-shard models never false-timeout during worker load while small models fail fast.
+pub fn compute_rpc_worker_ready_timeout(model_size_bytes: u64) -> Duration {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let gibs = model_size_bytes / GIB;
+    let secs = 30u64.saturating_add(gibs).min(180);
+    Duration::from_secs(secs)
+}
 /// Minimum speculative tokens before closed-loop acceptance-rate demotion can trigger.
 pub const SPECULATIVE_DEMOTE_MIN_TOKENS: u64 = 200;
 /// Acceptance rate floor below which `SpeculativeDraft` demotes to `ParallelSlots` without restart.
@@ -234,7 +244,7 @@ fn engine_config_has_stale_rpc(state_dir: &std::path::Path, engine_dir: &std::pa
     false
 }
 
-/// Returns `true` iff transitioning from `prev` to `next` requires reloading ServerPC `llama-server`
+/// Returns `true` iff transitioning from `prev` to `next` requires reloading the primary `oflo-engine`
 /// (i.e. `--rpc`, `--device`, `--split-mode`, or `--tensor-split` changed).
 /// Transitions between `Solo <-> ParallelSlots <-> SpeculativeDraft` return `false` for zero downtime.
 pub fn requires_llama_server_restart(prev: &ActiveTopology, next: &InferencePoolPlan) -> bool {
@@ -1196,7 +1206,7 @@ impl InferenceOrchestratorActor {
         // Fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
         if !need_restart {
             if entering_speculative {
-                // Swap ServerPC llama-server (:11436) -> oflo-verifyd (:11441) cleanly while
+                // Swap primary oflo-engine (:11436) -> oflo-verifyd (:11441) cleanly while
                 // keeping jstack-router (:11434) alive with hold-queue buffering!
                 let hold_timeout_ms = 45_000_u64;
                 let _ = self
@@ -1545,7 +1555,7 @@ impl InferenceOrchestratorActor {
         let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 240_000);
 
         // 1) Dispatch WorkUnitSpec::RpcBackbone to target workers and await WorkerPhase::RpcServing
-        // BEFORE freezing jstack-router hold queue or draining ServerPC's healthy engine!
+        // BEFORE freezing jstack-router hold queue or draining the primary server's healthy engine!
         self.hooks.assign_worker_units(&plan);
         let rpc_node_ids: Vec<String> = plan
             .assignments
@@ -1554,7 +1564,16 @@ impl InferenceOrchestratorActor {
             .map(|a| a.node_id.clone())
             .collect();
         if !rpc_node_ids.is_empty() {
-            let ready_deadline = Instant::now() + self.worker_ready_timeout;
+            let model_bytes = plan
+                .remote_rpc_bytes_estimate
+                .max(input.model_gguf_mb.saturating_mul(1024 * 1024));
+            let effective_ready_timeout = if self.worker_ready_timeout < Duration::from_secs(5) {
+                // Respect tight explicit test timeouts (< 5s).
+                self.worker_ready_timeout
+            } else {
+                compute_rpc_worker_ready_timeout(model_bytes).max(self.worker_ready_timeout)
+            };
+            let ready_deadline = Instant::now() + effective_ready_timeout;
             let mut all_rpc_ready = false;
             while Instant::now() < ready_deadline {
                 if self.hooks.is_training_active() {
@@ -1572,7 +1591,7 @@ impl InferenceOrchestratorActor {
                 let err_msg = format!(
                     "RPC worker(s) [{}] did not reach RpcServing within {}s; falling back to Solo Strata.",
                     rpc_node_ids.join(", "),
-                    self.worker_ready_timeout.as_secs()
+                    effective_ready_timeout.as_secs()
                 );
                 self.hooks.clear_inference_work_units();
                 self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);

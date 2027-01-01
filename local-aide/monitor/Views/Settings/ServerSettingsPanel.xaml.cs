@@ -423,7 +423,7 @@ public partial class ServerSettingsPanel : UserControl
 
     public void ApplyCaptureSnapshot(
         ServerModeSnapshot snapshot,
-        string gpuName = "NVIDIA GeForce RTX 4090 (24 GB)",
+        string gpuName = "Discrete GPU (24 GB)",
         int pairedClients = -1)
     {
         if (snapshot == null) return;
@@ -742,7 +742,7 @@ public partial class ServerSettingsPanel : UserControl
         bool hasPairedServer = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
         bool runLocally = ShouldRunServerModeLocally(cfg) && !(_targetPairedMainServer && hasPairedServer);
         var targetMode = runLocally ? EngineTargetMode.LocalEngine : (hasPairedServer ? EngineTargetMode.ClientPaired : EngineTargetMode.ClientUnpaired);
-        string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
+        string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "Main Server");
         string targetLabel = !runLocally && targetMode == EngineTargetMode.ClientPaired
             ? $"Remote GPU Server: {hostName} ({cfg.LanHost!.Ip}:11435)"
             : cfg.Role switch

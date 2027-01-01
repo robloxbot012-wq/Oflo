@@ -2691,8 +2691,7 @@ public partial class LocalTrainingView : UserControl
         string testLossDetail = effDetailTestLoss.HasValue
             ? $"{effDetailTestLoss.Value:0.000} • Best {(effDetailBestTest ?? effDetailTestLoss.Value):0.000} • Live {(ValidLossScalar(ts.LiveTestingLoss) ?? ValidLossScalar(ts.BaseTestingLoss) ?? effDetailTestLoss.Value):0.000}"
             : (ts.LiveTestingLoss.HasValue ? $"Live {ts.LiveTestingLoss.Value:0.000}" : "—");
-        string tagsStr = ts.OllamaQwenTags > 0 ? ts.OllamaQwenTags.ToString(CultureInfo.InvariantCulture) : "—";
-        string storageDetail = $"Freed {ts.DiskFreedGb:0.00} GB • Ollama model tags: {tagsStr}";
+        string storageDetail = $"Freed {ts.DiskFreedGb:0.00} GB";
         string shortDigest = string.IsNullOrWhiteSpace(ts.ActiveModelDigest)
             ? ""
             : " @" + (ts.ActiveModelDigest.Replace("sha256:", "") is { Length: > 10 } ds ? ds[..10] : ts.ActiveModelDigest);
@@ -2842,7 +2841,7 @@ public partial class LocalTrainingView : UserControl
         AddDetailRow("Training Batches", batchesDetail, ts.GlobalStep > 0 ? accentCyan : textSecondary, true);
         AddDetailRow("Current Version", syncDetail, activeVer == "base" ? accentBlue : accentGreen, true);
         AddDetailRow("Latest Version", candidateVer == "—" ? activeVer : $"{candidateVer}{(string.Equals(candidateVer, activeVer, StringComparison.OrdinalIgnoreCase) ? " (live)" : " (candidate)")}", candidateVer == "—" ? textSecondary : accentPurple, true);
-        AddDetailRow("Storage & Ollama", storageDetail, accentBlue, true);
+        AddDetailRow("Disk Cleanup", storageDetail, accentBlue, true);
         AddDetailRow("Intelligence (AA)", intelDisplay, intelBrush, true);
         AddDetailRow("AA Pillars (25% ea)", intelPillars, intelPillars == "—" ? textSecondary : textPrimary, true);
         AddDetailRow("Probe Score", scoreDisplay, scoreBrush, true);

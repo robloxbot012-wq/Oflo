@@ -399,7 +399,6 @@ public sealed class ServerModeController
         AddCand(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "Offload", "server-mode"));
         AddCand(progBin);
         AddCand(Path.Combine(userHome, "local-aide-server"));
-        AddCand(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "JStack", "server-mode"));
 
         // Pass 1: strictly prefer a v2.1+ toolkit supporting -Level Low|Medium|Aggressive
         foreach (var c in candidates)

@@ -154,10 +154,6 @@ public sealed class LossHistoryStore
             {
                 _storagePath = Path.Combine(resolvedTrainingDir, "state", "loss-history.json");
             }
-            else if (Directory.Exists(@"A:\qwen4-lora"))
-            {
-                _storagePath = @"A:\qwen4-lora\state\loss-history.json";
-            }
             else
             {
                 _storagePath = Path.Combine(
@@ -923,7 +919,7 @@ public sealed class LossHistoryStore
             status = $"{FormatFitLabel(liveFit.State, liveFit.Subtype)} • {(int)Math.Round(confidence.Value * 100)}%";
             severity = string.IsNullOrWhiteSpace(liveFit.Severity) ? SeverityForState(liveFit.State) : liveFit.Severity;
             explanation = string.IsNullOrWhiteSpace(liveFit.Explanation)
-                ? "Authoritative verdict from ServerPC fit detector."
+                ? "Authoritative verdict from Main Server fit detector."
                 : liveFit.Explanation;
             authoritative = true;
         }
@@ -934,7 +930,7 @@ public sealed class LossHistoryStore
             status = $"{FormatFitLabel(lastTimelinePt.State, lastTimelinePt.Subtype)} • {(int)Math.Round(confidence.Value * 100)}%";
             severity = SeverityForState(lastTimelinePt.State);
             explanation = string.IsNullOrWhiteSpace(lastTimelinePt.Explanation)
-                ? $"Recorded at Round {lastTimelinePt.Round} by ServerPC fit detector."
+                ? $"Recorded at Round {lastTimelinePt.Round} by Main Server fit detector."
                 : lastTimelinePt.Explanation;
             authoritative = true;
         }
@@ -942,7 +938,7 @@ public sealed class LossHistoryStore
         {
             status = "No Fit Verdict (Pre-Detector)";
             severity = "neutral";
-            explanation = "This saved session predates the ServerPC fit detector. Run a new session to collect authoritative fit verdicts.";
+            explanation = "This saved session predates the Main Server fit detector. Run a new session to collect authoritative fit verdicts.";
         }
 
         return new FitDiagnosis

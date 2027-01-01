@@ -104,10 +104,17 @@ public sealed record ClusterPromptMetrics(
     string ProtocolUsed,
     string EndpointUsed,
     string BackendNode,
-    bool TriggeredSelfHeal)
+    bool TriggeredSelfHeal,
+    bool MetricsMeasured = true)
 {
     public string FormatBadge()
     {
+        if (!MetricsMeasured)
+        {
+            if (TtftMs.HasValue && double.IsFinite(TtftMs.Value))
+                return string.Create(CultureInfo.InvariantCulture, $"TTFT {Math.Max(0, TtftMs.Value):0} ms · —");
+            return "—";
+        }
         var parts = new List<string>(4);
         if (TtftMs.HasValue && double.IsFinite(TtftMs.Value))
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"TTFT {Math.Max(0, TtftMs.Value):0} ms"));
@@ -117,8 +124,20 @@ public sealed record ClusterPromptMetrics(
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{OutputTokens} tok"));
         if (!string.IsNullOrWhiteSpace(ProtocolUsed))
             parts.Add(ProtocolUsed);
-        return parts.Count > 0 ? string.Join(" · ", parts) : "Done (0 tok)";
+        return parts.Count > 0 ? string.Join(" · ", parts) : "—";
     }
+
+    public static ClusterPromptMetrics FromExecutionMetrics(PromptExecutionMetrics m) =>
+        new(
+            TtftMs: m.TtftMs,
+            DecodeTokPerSec: m.MetricsMeasured ? m.DecodeTokPerSec : null,
+            OutputTokens: m.MetricsMeasured ? (m.OutputTokens ?? 0) : 0,
+            PromptTokens: m.PromptTokens,
+            ProtocolUsed: m.ProtocolUsed,
+            EndpointUsed: m.EndpointUsed,
+            BackendNode: m.BackendNode,
+            TriggeredSelfHeal: m.TriggeredSelfHeal,
+            MetricsMeasured: m.MetricsMeasured);
 }
 
 public sealed record ClusterPromptStreamResult(
@@ -141,7 +160,8 @@ public sealed record ClusterModelProbeResult(
     string EngineLabel,
     string PoolMode,
     IReadOnlyList<string> Models,
-    OfloPromptDiagnostic? Diagnostic = null);
+    OfloPromptDiagnostic? Diagnostic = null,
+    IReadOnlyList<UnifiedModelEntry>? UnifiedModels = null);
 
 /// <summary>
 /// Resolves distributed inference endpoints across all Oflo roles (Solo, Host, Cluster Server,
@@ -890,13 +910,17 @@ public static class ClusterModelCatalogReconciler
         OfloConfig? cfg,
         HttpClient http,
         Func<IReadOnlyList<string>>? localCatalogProvider = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<IReadOnlyList<UnifiedModelEntry>>? localUnifiedProvider = null)
     {
         if (endpoint.BlockDiagnostic != null || endpoint.IsUnpaired || string.IsNullOrWhiteSpace(endpoint.PrimaryInferenceUrl))
         {
+            IReadOnlyList<UnifiedModelEntry>? localUnified = !endpoint.IsRemote ? localUnifiedProvider?.Invoke() : null;
             var (_, fallbackModels) = ReconcileModels(
                 cfg?.ActiveModel?.Tag, null, null, null, null,
-                !endpoint.IsRemote ? localCatalogProvider?.Invoke() : null);
+                !endpoint.IsRemote
+                    ? (localUnified?.Select(m => m.Tag) ?? localCatalogProvider?.Invoke())
+                    : null);
             return new ClusterModelProbeResult(
                 ResolvedBaseUrl: endpoint.PrimaryInferenceUrl,
                 RouterReachable: false,
@@ -907,7 +931,8 @@ public static class ClusterModelCatalogReconciler
                 EngineLabel: "",
                 PoolMode: "",
                 Models: fallbackModels,
-                Diagnostic: endpoint.BlockDiagnostic);
+                Diagnostic: endpoint.BlockDiagnostic,
+                UnifiedModels: localUnified);
         }
 
         async Task<(HttpStatusCode? Status, string? Body, Exception? Ex)> TryGetAsync(string url, bool includeBearer)
@@ -945,28 +970,33 @@ public static class ClusterModelCatalogReconciler
         int? lastHttpErr = null;
         string? lastErrBody = null;
 
-        // 1. Probe inference router (with fallback to :11436 on LocalEngine or alternate LAN/Ethernet IPs on remote)
+        // 1. Probe pure local /v1/health + /router/health + /router/status (zero Ollama /api/tags)
         foreach (string candidateBase in endpoint.AllInferenceBaseUrls)
         {
+            var v1HealthTask = TryGetAsync($"{candidateBase}/v1/health", includeBearer: true);
             var healthTask = TryGetAsync($"{candidateBase}/router/health", includeBearer: true);
             var statusTask = TryGetAsync($"{candidateBase}/router/status", includeBearer: true);
-            await Task.WhenAll(healthTask, statusTask).ConfigureAwait(false);
+            await Task.WhenAll(v1HealthTask, healthTask, statusTask).ConfigureAwait(false);
 
+            var v1H = v1HealthTask.Result;
             var hRes = healthTask.Result;
             var sRes = statusTask.Result;
 
-            if (hRes.Status.HasValue)
+            var chosenHealth = (v1H.Status.HasValue && (int)v1H.Status.Value != 404 && (int)v1H.Status.Value != 405)
+                ? v1H
+                : hRes;
+
+            if (chosenHealth.Status.HasValue)
             {
                 routerReachable = true;
                 resolvedBase = candidateBase;
-                int hCode = (int)hRes.Status.Value;
+                int hCode = (int)chosenHealth.Status.Value;
                 if (hCode is >= 200 and < 300)
                 {
                     engineHealthy = true;
                 }
                 else if (hCode == 404 || hCode == 405)
                 {
-                    // Direct oflo-engine (:11436) or plain Ollama (:11434) does not serve /router/health; check /health or /api/tags
                     var directHealth = await TryGetAsync($"{candidateBase}/health", includeBearer: true).ConfigureAwait(false);
                     if (directHealth.Status.HasValue && (int)directHealth.Status.Value is >= 200 and < 300)
                     {
@@ -977,12 +1007,12 @@ public static class ClusterModelCatalogReconciler
                 else
                 {
                     lastHttpErr = hCode;
-                    lastErrBody = hRes.Body;
+                    lastErrBody = chosenHealth.Body;
                 }
             }
-            else if (hRes.Ex != null)
+            else if (chosenHealth.Ex != null)
             {
-                lastTransportEx ??= hRes.Ex;
+                lastTransportEx ??= chosenHealth.Ex;
             }
 
             if (sRes.Status.HasValue && (int)sRes.Status.Value is >= 200 and < 300 && !string.IsNullOrWhiteSpace(sRes.Body))
@@ -1013,15 +1043,30 @@ public static class ClusterModelCatalogReconciler
                 break;
         }
 
-        // 2. Parallel catalog discovery on resolved inference URL + monitor control plane + local catalog
+        // 2. Parallel catalog discovery on resolved inference URL + control snapshot + monitor + local GGUF catalog (zero /api/tags)
         var v1ModelsTask = TryGetAsync($"{resolvedBase}/v1/models", includeBearer: true);
-        var apiTagsTask = TryGetAsync($"{resolvedBase}/api/tags", includeBearer: true);
+        string snapBase = LocalInferenceClient.ResolveControlPlaneEnsureBaseUrl(endpoint, cfg);
+        bool monitorUsesCustomPort = Uri.TryCreate(endpoint.MonitorBaseUrl, UriKind.Absolute, out var monUri)
+            && monUri.Port != LanStatsServer.DefaultPort;
+        string effectiveSnapBase = (endpoint.IsRemote || monitorUsesCustomPort) && !string.IsNullOrWhiteSpace(endpoint.MonitorBaseUrl)
+            ? endpoint.MonitorBaseUrl.TrimEnd('/')
+            : snapBase;
+        var controlSnapTask = !string.IsNullOrWhiteSpace(effectiveSnapBase)
+            ? TryGetAsync($"{effectiveSnapBase}/oflo/control/snapshot", includeBearer: true)
+            : Task.FromResult<(HttpStatusCode? Status, string? Body, Exception? Ex)>((null, null, null));
         var infoTask = !string.IsNullOrWhiteSpace(endpoint.MonitorBaseUrl)
             ? TryGetAsync($"{endpoint.MonitorBaseUrl}/oflo/info", includeBearer: true)
             : Task.FromResult<(HttpStatusCode? Status, string? Body, Exception? Ex)>((null, null, null));
         var syncedModelsTask = !string.IsNullOrWhiteSpace(endpoint.MonitorBaseUrl)
             ? TryGetAsync($"{endpoint.MonitorBaseUrl}/oflo/models", includeBearer: true)
             : Task.FromResult<(HttpStatusCode? Status, string? Body, Exception? Ex)>((null, null, null));
+        var localUnifiedTask = (!endpoint.IsRemote && localUnifiedProvider != null)
+            ? Task.Run(() =>
+            {
+                try { return localUnifiedProvider(); }
+                catch { return Array.Empty<UnifiedModelEntry>(); }
+            }, ct)
+            : Task.FromResult<IReadOnlyList<UnifiedModelEntry>>(Array.Empty<UnifiedModelEntry>());
         var localCatalogTask = (!endpoint.IsRemote && localCatalogProvider != null)
             ? Task.Run(() =>
             {
@@ -1030,30 +1075,40 @@ public static class ClusterModelCatalogReconciler
             }, ct)
             : Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
 
-        await Task.WhenAll(v1ModelsTask, apiTagsTask, infoTask, syncedModelsTask, localCatalogTask).ConfigureAwait(false);
+        await Task.WhenAll(v1ModelsTask, controlSnapTask, infoTask, syncedModelsTask, localUnifiedTask, localCatalogTask).ConfigureAwait(false);
 
         var v1Res = v1ModelsTask.Result;
-        var tagsRes = apiTagsTask.Result;
+        var snapRes = controlSnapTask.Result;
         var infoRes = infoTask.Result;
         var syncedRes = syncedModelsTask.Result;
 
         IReadOnlyList<string> v1Ids = v1Res.Status.HasValue && (int)v1Res.Status.Value is >= 200 and < 300
             ? ParseOpenAiModelIds(v1Res.Body)
             : Array.Empty<string>();
-        IReadOnlyList<string> apiTags = tagsRes.Status.HasValue && (int)tagsRes.Status.Value is >= 200 and < 300
-            ? ParseOllamaTagNames(tagsRes.Body)
-            : Array.Empty<string>();
 
-        // Plain Ollama (:11434) or direct oflo-engine (:11436) responds 200 on /api/tags or /v1/models
-        // without implementing /router/health; do NOT override an explicit 503 from jstack-router /router/health.
+        ControlPlaneSnapshot? controlSnap = null;
+        if (snapRes.Status.HasValue && (int)snapRes.Status.Value is >= 200 and < 300 && !string.IsNullOrWhiteSpace(snapRes.Body))
+        {
+            controlSnap = ControlPlaneSnapshot.ParseFlexibleJson(snapRes.Body);
+            if (controlSnap != null)
+            {
+                if (string.IsNullOrWhiteSpace(routerModel) && !string.IsNullOrWhiteSpace(controlSnap.ActiveModelId))
+                    routerModel = controlSnap.ActiveModelId.Trim();
+                if (controlSnap.Readiness == InferenceReadiness.Ready)
+                {
+                    routerReachable = true;
+                    engineHealthy = true;
+                }
+                else if (controlSnap.Readiness == InferenceReadiness.Loading)
+                {
+                    routerReachable = true;
+                    rpcReconfiguring = true;
+                }
+            }
+        }
+
         bool routerReportedExplicitUnhealthy = lastHttpErr is 502 or 503 or 500 or 401 or 403;
         if (v1Res.Status.HasValue && (int)v1Res.Status.Value is >= 200 and < 300)
-        {
-            routerReachable = true;
-            if (!routerReportedExplicitUnhealthy && !trainingLocked && !rpcReconfiguring)
-                engineHealthy = true;
-        }
-        if (tagsRes.Status.HasValue && (int)tagsRes.Status.Value is >= 200 and < 300)
         {
             routerReachable = true;
             if (!routerReportedExplicitUnhealthy && !trainingLocked && !rpcReconfiguring)
@@ -1073,6 +1128,22 @@ public static class ClusterModelCatalogReconciler
         }
 
         var syncedList = new List<string>();
+        var unifiedByTag = new Dictionary<string, UnifiedModelEntry>(StringComparer.OrdinalIgnoreCase);
+
+        void MergeUnified(IEnumerable<UnifiedModelEntry>? list)
+        {
+            if (list == null) return;
+            foreach (var entry in list)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Tag)) continue;
+                unifiedByTag[entry.Tag] = entry;
+                syncedList.Add(entry.Tag);
+            }
+        }
+
+        MergeUnified(controlSnap?.Models);
+        MergeUnified(localUnifiedTask.Result);
+
         if (syncedRes.Status.HasValue && (int)syncedRes.Status.Value is >= 200 and < 300)
         {
             var (syncedActive, syncedModels) = ParseSyncedOfloModels(syncedRes.Body);
@@ -1088,8 +1159,26 @@ public static class ClusterModelCatalogReconciler
             routerLoadedModel: routerModel,
             infoActiveModel: infoActiveModel,
             v1ModelIds: v1Ids,
-            apiTagModels: apiTags,
+            apiTagModels: null,
             syncedCatalogModels: syncedList);
+
+        var finalUnified = new List<UnifiedModelEntry>(reconciledModels.Count);
+        foreach (string tag in reconciledModels)
+        {
+            if (unifiedByTag.TryGetValue(tag, out var existing))
+            {
+                finalUnified.Add(existing);
+            }
+            else
+            {
+                finalUnified.Add(new UnifiedModelEntry(
+                    Id: tag, Tag: tag, DisplayName: tag, Family: "", Quant: "GGUF",
+                    TotalBytes: 0, ParamBillions: 0, NativeContextLength: 32768,
+                    ShardState: GgufShardState.CompleteSingle(0),
+                    ModelClass: ModelExecutionClass.Unknown,
+                    ShardPaths: Array.Empty<string>()));
+            }
+        }
 
         OfloPromptDiagnostic? diag = null;
         if (!routerReachable)
@@ -1139,15 +1228,15 @@ public static class ClusterModelCatalogReconciler
             EngineLabel: engineLabel,
             PoolMode: poolMode,
             Models: reconciledModels,
-            Diagnostic: diag);
+            Diagnostic: diag,
+            UnifiedModels: finalUnified);
     }
 }
 
 /// <summary>
-/// Dual-protocol streaming prompt client supporting OpenAI SSE (<c>/v1/chat/completions</c>, primary)
-/// and Ollama NDJSON (<c>/api/chat</c>, automatic fallback), with 3s TCP connect timeout, bearer auth,
-/// self-heal trigger via <c>/oflo/engine/ensure</c>, accurate TTFT (ms) and decode tok/s calculation,
-/// cancellation, and structured <c>OFLO_ERR_*</c> diagnostics.
+/// Compatibility facade delegating strictly to pure local <see cref="LocalInferenceClient"/>
+/// (<c>/v1/chat/completions</c> SSE only, zero Ollama <c>/api/chat</c> fallback, honest measured metrics,
+/// micro-probe Self-Heal on both transport failure and HTTP 500).
 /// </summary>
 public static class ClusterPromptStreamingClient
 {
@@ -1168,168 +1257,34 @@ public static class ClusterPromptStreamingClient
         double? serverPredictedTps,
         int? serverPredictedN,
         double? serverPredictedMs,
-        int? ollamaEvalCount,
-        long? ollamaEvalDurationNs,
+        int? legacyEvalCount,
+        long? legacyEvalDurationNs,
         string protocolUsed,
         string endpointUsed,
         string backendNode,
         bool triggeredSelfHeal)
     {
-        int outTokens = serverCompletionTokens
-            ?? ollamaEvalCount
-            ?? serverPredictedN
-            ?? streamedChunks;
-
-        double? decodeTps = null;
-        if (serverPredictedTps.HasValue && double.IsFinite(serverPredictedTps.Value) && serverPredictedTps.Value > 0.0)
-        {
-            decodeTps = serverPredictedTps.Value;
-        }
-        else if (serverPredictedN is > 0 && serverPredictedMs is > 0.1)
-        {
-            decodeTps = serverPredictedN.Value / (serverPredictedMs.Value / 1000.0);
-        }
-        else if (ollamaEvalCount is > 0 && ollamaEvalDurationNs is > 0)
-        {
-            double evalSec = ollamaEvalDurationNs.Value / 1_000_000_000.0;
-            if (evalSec > 0.0001)
-                decodeTps = ollamaEvalCount.Value / evalSec;
-        }
-        else if (ttftMs.HasValue && outTokens >= 2)
-        {
-            double endMs = lastTokenMs ?? totalElapsedMs;
-            double decodeMs = endMs - ttftMs.Value;
-            if (decodeMs >= 1.0)
-                decodeTps = (outTokens - 1) / (decodeMs / 1000.0);
-        }
-        else if (outTokens == 1 && totalElapsedMs > 1.0 && !ttftMs.HasValue)
-        {
-            decodeTps = 1.0 / (totalElapsedMs / 1000.0);
-        }
-
-        return new ClusterPromptMetrics(
-            TtftMs: ttftMs,
-            DecodeTokPerSec: decodeTps,
-            OutputTokens: Math.Max(0, outTokens),
-            PromptTokens: serverPromptTokens,
-            ProtocolUsed: protocolUsed,
-            EndpointUsed: endpointUsed,
-            BackendNode: backendNode,
-            TriggeredSelfHeal: triggeredSelfHeal);
+        var honest = LocalInferenceClient.ComputeHonestMetrics(
+            ttftMs: ttftMs,
+            lastTokenMs: lastTokenMs,
+            totalElapsedMs: totalElapsedMs,
+            usageCompletionTokens: serverCompletionTokens,
+            usagePromptTokens: serverPromptTokens,
+            timingsPredictedPerSecond: serverPredictedTps,
+            timingsPredictedN: serverPredictedN,
+            timingsPredictedMs: serverPredictedMs,
+            protocolUsed: protocolUsed,
+            endpointUsed: endpointUsed,
+            backendNode: backendNode,
+            triggeredSelfHeal: triggeredSelfHeal);
+        return ClusterPromptMetrics.FromExecutionMetrics(honest);
     }
 
-    public static async Task<(bool Ok, string Message)> TrySelfHealEndpointAsync(
+    public static Task<(bool Ok, string Message)> TrySelfHealEndpointAsync(
         ClusterPromptEndpoint endpoint,
         HttpClient http,
         CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(endpoint.MonitorBaseUrl))
-            return (false, "No monitor endpoint configured for self-heal.");
-
-        try
-        {
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpoint.MonitorBaseUrl}/oflo/engine/ensure")
-            {
-                Content = new StringContent("{}", Encoding.UTF8, "application/json")
-            };
-            ClusterPromptRouter.ApplyBearerAuth(req, endpoint.BearerToken);
-            using var healCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            healCts.CancelAfter(TimeSpan.FromSeconds(12));
-            using var resp = await http.SendAsync(req, healCts.Token).ConfigureAwait(false);
-            string body = await resp.Content.ReadAsStringAsync(healCts.Token).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode)
-            {
-                try
-                {
-                    using var doc = JsonDocument.Parse(body.TrimStart('\uFEFF'));
-                    bool ok = !doc.RootElement.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.False;
-                    string msg = doc.RootElement.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String
-                        ? (mEl.GetString() ?? "Self-heal triggered.")
-                        : "Self-heal triggered.";
-                    return (ok, msg);
-                }
-                catch
-                {
-                    return (true, "Self-heal triggered.");
-                }
-            }
-            return (false, $"HTTP {(int)resp.StatusCode}: {body}");
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return (false, ex.Message);
-        }
-    }
-
-    private static bool ShouldFallbackToOllamaNdjson(int statusCode, string errBody)
-    {
-        string lower = (errBody ?? "").ToLowerInvariant();
-        if (statusCode == 405 || statusCode == 501)
-            return true;
-        if (statusCode == 404)
-            return !ClusterPromptDiagnostics.IsModelNotFoundMessage(errBody, lower);
-        if (statusCode is 400 or 422)
-        {
-            return lower.Contains("stream_options", StringComparison.Ordinal)
-                || lower.Contains("chat_template_kwargs", StringComparison.Ordinal)
-                || lower.Contains("reasoning_effort", StringComparison.Ordinal)
-                || lower.Contains("unknown field", StringComparison.Ordinal);
-        }
-        return false;
-    }
-
-    private static bool IsRetryable503(int statusCode, string errBody)
-    {
-        if (statusCode != 503) return false;
-        if (errBody.Contains("training_active", StringComparison.OrdinalIgnoreCase)) return false;
-        return errBody.Contains("engine_restarting", StringComparison.OrdinalIgnoreCase)
-            || errBody.Contains("rpc_reconfiguring", StringComparison.OrdinalIgnoreCase)
-            || errBody.Contains("Loading model", StringComparison.OrdinalIgnoreCase)
-            || errBody.Contains("OFLO_ERR_ENGINE_UNAVAILABLE", StringComparison.OrdinalIgnoreCase)
-            || errBody.Contains("OFLO_ERR_CLUSTER_CONFLICT", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string BuildOpenAiPayload(
-        string model,
-        IReadOnlyList<Dictionary<string, string>> messages,
-        int maxTokens)
-    {
-        return JsonSerializer.Serialize(new
-        {
-            model,
-            messages,
-            stream = true,
-            cache_prompt = true,
-            temperature = 0.6,
-            max_tokens = Math.Max(1, maxTokens),
-            reasoning_effort = "none",
-            chat_template_kwargs = new { enable_thinking = false },
-            stream_options = new { include_usage = true }
-        });
-    }
-
-    private static string BuildOllamaChatPayload(
-        string model,
-        IReadOnlyList<Dictionary<string, string>> messages,
-        int maxTokens)
-    {
-        return JsonSerializer.Serialize(new
-        {
-            model,
-            messages,
-            stream = true,
-            think = false,
-            options = new
-            {
-                temperature = 0.6,
-                num_predict = Math.Max(1, maxTokens)
-            }
-        });
-    }
+        => LocalInferenceClient.TrySelfHealEndpointAsync(endpoint, http, ct);
 
     public static async Task<ClusterPromptStreamResult> StreamChatAsync(
         ClusterPromptEndpoint endpoint,
@@ -1345,583 +1300,33 @@ public static class ClusterPromptStreamingClient
         int retryDelayMs = 1500,
         CancellationToken ct = default)
     {
-        if (endpoint.BlockDiagnostic != null || endpoint.IsUnpaired || string.IsNullOrWhiteSpace(endpoint.PrimaryInferenceUrl))
-        {
-            var diag = endpoint.BlockDiagnostic ?? new OfloPromptDiagnostic(
-                "OFLO_ERR_PAIRING_FAILED",
-                "Inference endpoint is not configured.",
-                "Pair a Main Server PC or select a local model first.",
-                Retryable: false);
-            return new ClusterPromptStreamResult(
-                "", "",
-                new ClusterPromptMetrics(null, null, 0, null, "", endpoint.PrimaryInferenceUrl, "", false),
-                Error: diag);
-        }
+        var res = await LocalInferenceClient.StreamChatAsync(
+            endpoint: endpoint,
+            model: model,
+            messages: messages,
+            maxTokens: maxTokens,
+            prefixHash: prefixHash,
+            http: http,
+            onToken: onToken == null
+                ? null
+                : (piece, m) => onToken(piece, ClusterPromptMetrics.FromExecutionMetrics(m)),
+            onStatus: onStatus,
+            selfHealOverride: selfHealOverride,
+            retryWindowSeconds: retryWindowSeconds,
+            retryDelayMs: retryDelayMs,
+            ct: ct).ConfigureAwait(false);
 
-        string effectiveModel = string.IsNullOrWhiteSpace(model) ? "default" : model.Trim();
-        var candidates = endpoint.AllInferenceBaseUrls;
-        string openAiPayload = BuildOpenAiPayload(effectiveModel, messages, maxTokens);
-        string ollamaPayload = BuildOllamaChatPayload(effectiveModel, messages, maxTokens);
-
-        bool triggeredSelfHeal = false;
-        OfloPromptDiagnostic? lastDiag = null;
-        string lastBaseUsed = endpoint.PrimaryInferenceUrl;
-
-        // Pass 0: primary + fallback candidates; if transport/connect fails, trigger self-heal once and run Pass 1.
-        for (int healPass = 0; healPass < 2; healPass++)
-        {
-            bool sawTransportFailureThisPass = false;
-
-            for (int cIdx = 0; cIdx < candidates.Count; cIdx++)
-            {
-                string baseUrl = candidates[cIdx];
-                lastBaseUsed = baseUrl;
-
-                var attempt = await TryDispatchOnBaseUrlAsync(
-                    baseUrl,
-                    endpoint,
-                    openAiPayload,
-                    ollamaPayload,
-                    prefixHash,
-                    http,
-                    triggeredSelfHeal,
-                    onToken,
-                    onStatus,
-                    retryWindowSeconds,
-                    retryDelayMs,
-                    ct).ConfigureAwait(false);
-
-                if (attempt.Canceled)
-                    return attempt.Result;
-                if (attempt.Succeeded)
-                    return attempt.Result;
-
-                lastDiag = attempt.Diagnostic;
-                if (attempt.TransportFailure)
-                {
-                    sawTransportFailureThisPass = true;
-                    // Try next fallback candidate (e.g. :11436 on Solo/Host/Cluster Server, or alternate LAN IP on paired Client)
-                    continue;
-                }
-
-                // Non-transport HTTP/semantic error (401, 403, 400, 404 model_not_found, 503 training_active): return immediately
-                return new ClusterPromptStreamResult(
-                    attempt.Result.AnswerText,
-                    attempt.Result.ThinkingText,
-                    attempt.Result.Metrics,
-                    Error: lastDiag);
-            }
-
-            if (!sawTransportFailureThisPass || healPass == 1)
-                break;
-
-            // Trigger 1-shot self-heal via /oflo/engine/ensure before retrying primary once
-            triggeredSelfHeal = true;
-            onStatus?.Invoke($"Endpoint unreachable — triggering self-heal on {endpoint.MonitorBaseUrl}...");
-            try
-            {
-                if (selfHealOverride != null)
-                {
-                    await selfHealOverride(endpoint, ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    await TrySelfHealEndpointAsync(endpoint, http, ct).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return new ClusterPromptStreamResult(
-                    "", "",
-                    new ClusterPromptMetrics(null, null, 0, null, "", lastBaseUsed, "", triggeredSelfHeal),
-                    Canceled: true);
-            }
-            catch { }
-        }
-
-        var finalDiag = lastDiag ?? ClusterPromptDiagnostics.ParseOrClassify(
-            null, null, new HttpRequestException("Inference endpoint unreachable"), lastBaseUsed, endpoint.IsRemote);
         return new ClusterPromptStreamResult(
-            "", "",
-            new ClusterPromptMetrics(null, null, 0, null, "", lastBaseUsed, "", triggeredSelfHeal),
-            Error: finalDiag);
-    }
-
-    private sealed record DispatchAttempt(
-        bool Succeeded,
-        bool TransportFailure,
-        bool Canceled,
-        ClusterPromptStreamResult Result,
-        OfloPromptDiagnostic? Diagnostic);
-
-    private static async Task<DispatchAttempt> TryDispatchOnBaseUrlAsync(
-        string baseUrl,
-        ClusterPromptEndpoint endpoint,
-        string openAiPayload,
-        string ollamaPayload,
-        string prefixHash,
-        HttpClient http,
-        bool triggeredSelfHeal,
-        Action<string, ClusterPromptMetrics>? onToken,
-        Action<string>? onStatus,
-        int retryWindowSeconds,
-        int retryDelayMs,
-        CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        HttpResponseMessage? resp = null;
-        string protocolLabel = "SSE";
-        bool usingOllamaEndpoint = false;
-
-        try
-        {
-            var retryDeadline = DateTime.UtcNow.AddSeconds(Math.Max(1, retryWindowSeconds));
-            int retryAttempt = 0;
-
-            while (true)
-            {
-                ct.ThrowIfCancellationRequested();
-                sw.Restart();
-
-                string path = usingOllamaEndpoint ? "/api/chat" : "/v1/chat/completions";
-                string payload = usingOllamaEndpoint ? ollamaPayload : openAiPayload;
-                using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}{path}")
-                {
-                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
-                };
-                req.Headers.TryAddWithoutValidation("Accept", usingOllamaEndpoint ? "application/x-ndjson, application/json" : "text/event-stream, application/json");
-                req.Headers.TryAddWithoutValidation("X-Aide-Priority", "interactive");
-                req.Headers.TryAddWithoutValidation("X-Aide-Prefix-Hash", prefixHash);
-                ClusterPromptRouter.ApplyBearerAuth(req, endpoint.BearerToken);
-
-                onStatus?.Invoke(retryAttempt == 0
-                    ? (usingOllamaEndpoint ? "Fallback /api/chat — waiting for first token..." : "Waiting for first token...")
-                    : $"Engine loading — retrying ({retryAttempt})...");
-
-                try
-                {
-                    resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return new DispatchAttempt(false, false, true,
-                        new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Canceled: true),
-                        null);
-                }
-                catch (Exception ex)
-                {
-                    var diag = ClusterPromptDiagnostics.ParseOrClassify(null, null, ex, baseUrl, endpoint.IsRemote);
-                    return new DispatchAttempt(false, TransportFailure: true, false,
-                        new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Error: diag),
-                        diag);
-                }
-
-                if (resp.IsSuccessStatusCode)
-                {
-                    protocolLabel = usingOllamaEndpoint ? "NDJSON" : "SSE";
-                    break;
-                }
-
-                int code = (int)resp.StatusCode;
-                string errBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                resp.Dispose();
-                resp = null;
-
-                // Dual-protocol fallback: OpenAI /v1/chat/completions -> Ollama /api/chat NDJSON
-                if (!usingOllamaEndpoint && ShouldFallbackToOllamaNdjson(code, errBody))
-                {
-                    usingOllamaEndpoint = true;
-                    protocolLabel = "NDJSON";
-                    retryAttempt = 0;
-                    continue;
-                }
-
-                if (IsRetryable503(code, errBody) && DateTime.UtcNow < retryDeadline)
-                {
-                    retryAttempt++;
-                    if (retryDelayMs > 0)
-                        await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                var httpDiag = ClusterPromptDiagnostics.ParseOrClassify(code, errBody, null, baseUrl, endpoint.IsRemote);
-                return new DispatchAttempt(false, TransportFailure: false, false,
-                    new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Error: httpDiag),
-                    httpDiag);
-            }
-
-            using (resp)
-            {
-                string backendNode = resp.Headers.TryGetValues("X-Oflo-Backend-Node", out var nodeVals)
-                    ? (nodeVals.FirstOrDefault() ?? "")
-                    : "";
-                string mediaType = (resp.Content.Headers.ContentType?.MediaType ?? "").Trim().ToLowerInvariant();
-                bool isNdjsonContent = usingOllamaEndpoint
-                    || mediaType.Contains("ndjson", StringComparison.Ordinal)
-                    || mediaType.Contains("jsonl", StringComparison.Ordinal);
-                bool isBufferedJson = mediaType == "application/json" && !usingOllamaEndpoint;
-
-                if (isBufferedJson)
-                {
-                    string jsonBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                    return ParseBufferedJsonResponse(jsonBody, sw.Elapsed.TotalMilliseconds, baseUrl, backendNode, triggeredSelfHeal, endpoint.IsRemote, onToken);
-                }
-
-                return await ParseStreamResponseAsync(
-                    resp,
-                    sw,
-                    isNdjsonContent,
-                    baseUrl,
-                    backendNode,
-                    triggeredSelfHeal,
-                    endpoint.IsRemote,
-                    onToken,
-                    ct).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return new DispatchAttempt(false, false, true,
-                new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Canceled: true),
-                null);
-        }
-        catch (OfloPromptException pex)
-        {
-            return new DispatchAttempt(false, false, false,
-                new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Error: pex.Diagnostic),
-                pex.Diagnostic);
-        }
-        catch (Exception ex)
-        {
-            var diag = ClusterPromptDiagnostics.ParseOrClassify(null, null, ex, baseUrl, endpoint.IsRemote);
-            return new DispatchAttempt(false, TransportFailure: false, false,
-                new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, protocolLabel, baseUrl, "", triggeredSelfHeal), Error: diag),
-                diag);
-        }
-    }
-
-    private static DispatchAttempt ParseBufferedJsonResponse(
-        string jsonBody,
-        double totalElapsedMs,
-        string baseUrl,
-        string backendNode,
-        bool triggeredSelfHeal,
-        bool isRemote,
-        Action<string, ClusterPromptMetrics>? onToken)
-    {
-        using var doc = JsonDocument.Parse(jsonBody.TrimStart('\uFEFF'));
-        var root = doc.RootElement;
-        if (root.TryGetProperty("error", out var errEl) && errEl.ValueKind != JsonValueKind.Null)
-        {
-            var diag = ClusterPromptDiagnostics.ParseOrClassify(500, jsonBody, null, baseUrl, isRemote);
-            return new DispatchAttempt(false, false, false,
-                new ClusterPromptStreamResult("", "", new ClusterPromptMetrics(null, null, 0, null, "JSON", baseUrl, backendNode, triggeredSelfHeal), Error: diag),
-                diag);
-        }
-
-        string answer = "";
-        string thinking = "";
-        int? completionTokens = null;
-        int? promptTokens = null;
-        double? predTps = null;
-        int? predN = null;
-        double? predMs = null;
-        int? ollamaEvalCount = null;
-        long? ollamaEvalDurNs = null;
-        double? ttftMs = null;
-
-        ExtractOpenAiStats(root, ref completionTokens, ref promptTokens, ref predTps, ref predN, ref predMs, ref ttftMs);
-        ExtractOllamaStats(root, ref ollamaEvalCount, ref ollamaEvalDurNs, ref promptTokens, ref ttftMs);
-
-        if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
-        {
-            var msg = choices[0].TryGetProperty("message", out var mEl) ? mEl : default;
-            if (msg.ValueKind == JsonValueKind.Object)
-            {
-                if (msg.TryGetProperty("content", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
-                    answer = ctEl.GetString() ?? "";
-                if (msg.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
-                    thinking = rcEl.GetString() ?? "";
-            }
-        }
-        else if (root.TryGetProperty("message", out var oMsg) && oMsg.ValueKind == JsonValueKind.Object)
-        {
-            if (oMsg.TryGetProperty("content", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
-                answer = ctEl.GetString() ?? "";
-            if (oMsg.TryGetProperty("thinking", out var thEl) && thEl.ValueKind == JsonValueKind.String)
-                thinking = thEl.GetString() ?? "";
-        }
-        else if (root.TryGetProperty("response", out var rEl) && rEl.ValueKind == JsonValueKind.String)
-        {
-            answer = rEl.GetString() ?? "";
-        }
-
-        string display = !string.IsNullOrEmpty(answer) ? answer : thinking;
-        int estTokens = !string.IsNullOrEmpty(display) ? Math.Max(1, display.Length / 4) : 0;
-        ttftMs ??= totalElapsedMs;
-
-        var metrics = ComputeMetrics(
-            ttftMs, totalElapsedMs, totalElapsedMs, estTokens,
-            completionTokens, promptTokens, predTps, predN, predMs,
-            ollamaEvalCount, ollamaEvalDurNs,
-            "JSON", baseUrl, backendNode, triggeredSelfHeal);
-
-        if (!string.IsNullOrEmpty(display))
-            onToken?.Invoke(display, metrics);
-
-        return new DispatchAttempt(true, false, false,
-            new ClusterPromptStreamResult(answer, thinking, metrics),
-            null);
-    }
-
-    private static async Task<DispatchAttempt> ParseStreamResponseAsync(
-        HttpResponseMessage resp,
-        Stopwatch sw,
-        bool expectNdjson,
-        string baseUrl,
-        string backendNode,
-        bool triggeredSelfHeal,
-        bool isRemote,
-        Action<string, ClusterPromptMetrics>? onToken,
-        CancellationToken ct)
-    {
-        double? ttftMs = null;
-        double? lastTokenMs = null;
-        int streamedChunks = 0;
-        int? completionTokens = null;
-        int? promptTokens = null;
-        double? predTps = null;
-        int? predN = null;
-        double? predMs = null;
-        int? ollamaEvalCount = null;
-        long? ollamaEvalDurNs = null;
-        double? serverPromptMs = null;
-        string protocolLabel = expectNdjson ? "NDJSON" : "SSE";
-
-        var answerBuf = new StringBuilder();
-        var thinkingBuf = new StringBuilder();
-
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-
-        string? line;
-        while ((line = await reader.ReadLineAsync().WaitAsync(ct).ConfigureAwait(false)) != null)
-        {
-            ct.ThrowIfCancellationRequested();
-            string trimmed = line.Trim();
-            if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith(":", StringComparison.Ordinal))
-                continue;
-
-            string jsonLine;
-            bool isSseLine = trimmed.StartsWith("data:", StringComparison.Ordinal);
-            if (isSseLine)
-            {
-                protocolLabel = "SSE";
-                jsonLine = trimmed[5..].Trim();
-                if (string.IsNullOrEmpty(jsonLine) || jsonLine == "[DONE]")
-                    break;
-            }
-            else if (trimmed.StartsWith("{", StringComparison.Ordinal))
-            {
-                // Auto-detect NDJSON even if server sent text/plain or omitted application/x-ndjson
-                protocolLabel = "NDJSON";
-                jsonLine = trimmed;
-            }
-            else
-            {
-                continue;
-            }
-
-            JsonDocument? doc = null;
-            try
-            {
-                doc = JsonDocument.Parse(jsonLine);
-            }
-            catch
-            {
-                continue;
-            }
-
-            using (doc)
-            {
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) continue;
-
-                // Structured error inside SSE or NDJSON frame
-                if (root.TryGetProperty("error", out var errEl) && errEl.ValueKind != JsonValueKind.Null)
-                {
-                    var errDiag = ClusterPromptDiagnostics.ParseOrClassify(500, jsonLine, null, baseUrl, isRemote);
-                    var errMetrics = ComputeMetrics(
-                        ttftMs, lastTokenMs, sw.Elapsed.TotalMilliseconds, streamedChunks,
-                        completionTokens, promptTokens, predTps, predN, predMs,
-                        ollamaEvalCount, ollamaEvalDurNs,
-                        protocolLabel, baseUrl, backendNode, triggeredSelfHeal);
-                    return new DispatchAttempt(false, false, false,
-                        new ClusterPromptStreamResult(answerBuf.ToString(), thinkingBuf.ToString(), errMetrics, Error: errDiag),
-                        errDiag);
-                }
-
-                // Always parse usage/timings BEFORE checking choices (OpenAI trailing usage chunk has choices: [])
-                ExtractOpenAiStats(root, ref completionTokens, ref promptTokens, ref predTps, ref predN, ref predMs, ref serverPromptMs);
-                ExtractOllamaStats(root, ref ollamaEvalCount, ref ollamaEvalDurNs, ref promptTokens, ref serverPromptMs);
-
-                string ansPiece = "";
-                string thinkPiece = "";
-
-                if (root.TryGetProperty("choices", out var choices)
-                    && choices.ValueKind == JsonValueKind.Array
-                    && choices.GetArrayLength() > 0)
-                {
-                    var ch0 = choices[0];
-                    if (ch0.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
-                    {
-                        if (delta.TryGetProperty("content", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
-                            ansPiece = ctEl.GetString() ?? "";
-                        if (delta.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
-                            thinkPiece = rcEl.GetString() ?? "";
-                        else if (delta.TryGetProperty("thinking", out var thEl) && thEl.ValueKind == JsonValueKind.String)
-                            thinkPiece = thEl.GetString() ?? "";
-                    }
-                    else if (ch0.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.Object)
-                    {
-                        if (msg.TryGetProperty("content", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
-                            ansPiece = ctEl.GetString() ?? "";
-                        if (msg.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
-                            thinkPiece = rcEl.GetString() ?? "";
-                    }
-                }
-                else
-                {
-                    // Ollama NDJSON /api/chat or /api/generate shape
-                    if (root.TryGetProperty("message", out var oMsg) && oMsg.ValueKind == JsonValueKind.Object)
-                    {
-                        if (oMsg.TryGetProperty("content", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
-                            ansPiece = ctEl.GetString() ?? "";
-                        if (oMsg.TryGetProperty("thinking", out var thEl) && thEl.ValueKind == JsonValueKind.String)
-                            thinkPiece = thEl.GetString() ?? "";
-                    }
-                    else if (root.TryGetProperty("response", out var respEl) && respEl.ValueKind == JsonValueKind.String)
-                    {
-                        ansPiece = respEl.GetString() ?? "";
-                    }
-                }
-
-                if (!string.IsNullOrEmpty(thinkPiece)) thinkingBuf.Append(thinkPiece);
-                if (!string.IsNullOrEmpty(ansPiece)) answerBuf.Append(ansPiece);
-
-                string displayPiece = !string.IsNullOrEmpty(ansPiece) ? ansPiece : thinkPiece;
-                if (!string.IsNullOrEmpty(displayPiece))
-                {
-                    double nowMs = sw.Elapsed.TotalMilliseconds;
-                    ttftMs ??= nowMs;
-                    lastTokenMs = nowMs;
-                    streamedChunks++;
-
-                    var liveMetrics = ComputeMetrics(
-                        ttftMs, lastTokenMs, nowMs, streamedChunks,
-                        completionTokens, promptTokens, predTps, predN, predMs,
-                        ollamaEvalCount, ollamaEvalDurNs,
-                        protocolLabel, baseUrl, backendNode, triggeredSelfHeal);
-                    onToken?.Invoke(displayPiece, liveMetrics);
-                }
-
-                if (!isSseLine
-                    && root.TryGetProperty("done", out var doneEl)
-                    && doneEl.ValueKind == JsonValueKind.True)
-                {
-                    break;
-                }
-            }
-        }
-
-        double finalElapsedMs = sw.Elapsed.TotalMilliseconds;
-        var finalMetrics = ComputeMetrics(
-            ttftMs ?? serverPromptMs,
-            lastTokenMs,
-            finalElapsedMs,
-            streamedChunks,
-            completionTokens,
-            promptTokens,
-            predTps,
-            predN,
-            predMs,
-            ollamaEvalCount,
-            ollamaEvalDurNs,
-            protocolLabel,
-            baseUrl,
-            backendNode,
-            triggeredSelfHeal);
-
-        return new DispatchAttempt(true, false, false,
-            new ClusterPromptStreamResult(answerBuf.ToString(), thinkingBuf.ToString(), finalMetrics),
-            null);
-    }
-
-    private static void ExtractOpenAiStats(
-        JsonElement root,
-        ref int? completionTokens,
-        ref int? promptTokens,
-        ref double? predTps,
-        ref int? predN,
-        ref double? predMs,
-        ref double? promptMs)
-    {
-        if (root.TryGetProperty("usage", out var uEl) && uEl.ValueKind == JsonValueKind.Object)
-        {
-            if (uEl.TryGetProperty("completion_tokens", out var ctEl) && ctEl.TryGetInt32(out int ctVal) && ctVal > 0)
-                completionTokens = ctVal;
-            if (uEl.TryGetProperty("prompt_tokens", out var ptEl) && ptEl.TryGetInt32(out int ptVal) && ptVal > 0)
-                promptTokens = ptVal;
-        }
-        if (root.TryGetProperty("timings", out var tEl) && tEl.ValueKind == JsonValueKind.Object)
-        {
-            if (tEl.TryGetProperty("predicted_per_second", out var ppsEl) && ppsEl.TryGetDouble(out double pps) && double.IsFinite(pps) && pps > 0)
-                predTps = pps;
-            if (tEl.TryGetProperty("predicted_n", out var pnEl) && pnEl.TryGetInt32(out int pn) && pn > 0)
-                predN = pn;
-            if (tEl.TryGetProperty("predicted_ms", out var pmEl) && pmEl.TryGetDouble(out double pm) && double.IsFinite(pm) && pm > 0)
-                predMs = pm;
-            if (tEl.TryGetProperty("prompt_ms", out var prEl) && prEl.TryGetDouble(out double pr) && double.IsFinite(pr) && pr > 0)
-                promptMs = pr;
-        }
-    }
-
-    private static void ExtractOllamaStats(
-        JsonElement root,
-        ref int? evalCount,
-        ref long? evalDurationNs,
-        ref int? promptTokens,
-        ref double? promptMs)
-    {
-        if (root.TryGetProperty("eval_count", out var ecEl) && ecEl.TryGetInt32(out int ec) && ec > 0)
-            evalCount = ec;
-        if (root.TryGetProperty("eval_duration", out var edEl) && edEl.TryGetInt64(out long ed) && ed > 0)
-            evalDurationNs = ed;
-        if (root.TryGetProperty("prompt_eval_count", out var pcEl) && pcEl.TryGetInt32(out int pc) && pc > 0)
-            promptTokens = pc;
-        if (root.TryGetProperty("prompt_eval_duration", out var pdEl) && pdEl.TryGetInt64(out long pd) && pd > 0)
-            promptMs = pd / 1_000_000.0;
+            AnswerText: res.AnswerText,
+            ThinkingText: res.ThinkingText,
+            Metrics: ClusterPromptMetrics.FromExecutionMetrics(res.Metrics),
+            Error: res.Error,
+            Canceled: res.Canceled);
     }
 }
 
 public partial class QuickTestSettingsPanel : UserControl
 {
-    private static readonly HttpClient SharedHttp = ClusterPromptStreamingClient.CreateStreamingHttpClient();
-
-    private OfloConfigStore? _configStore;
-    private CancellationTokenSource? _activeCts;
-    private CancellationTokenSource? _probeCts;
-    private long _probeSeq;
-    private long _activeRequestId;
-    private readonly List<Dictionary<string, string>> _history = new();
-    private string _sessionPrefixHash = NewSessionHash();
-    private ClusterPromptEndpoint _resolvedEndpoint = ClusterPromptRouter.ResolveEndpoint(null);
-    private string _lastAutoModel = "";
-    private string _historyModel = "";
-    private bool _suppressPickerSync;
-
-    private static string NewSessionHash() => Guid.NewGuid().ToString("N")[..16];
-
     public QuickTestSettingsPanel()
     {
         InitializeComponent();
@@ -1929,491 +1334,11 @@ public partial class QuickTestSettingsPanel : UserControl
     }
 
     public void Configure(OfloConfigStore? configStore)
-    {
-        if (_configStore != null)
-            _configStore.ConfigChanged -= OnConfigChanged;
-        _configStore = configStore;
-        if (_configStore != null)
-            _configStore.ConfigChanged += OnConfigChanged;
-    }
-
-    private void OnConfigChanged(OfloConfig cfg)
-    {
-        _ = Dispatcher.BeginInvoke(RefreshView);
-    }
+        => PromptControl?.Configure(configStore);
 
     public void CancelActive()
-    {
-        Interlocked.Increment(ref _activeRequestId);
-        try { _activeCts?.Cancel(); } catch { }
-        try { _probeCts?.Cancel(); } catch { }
-    }
+        => PromptControl?.CancelActive();
 
     public void RefreshView()
-    {
-        ResolveTargetFromConfig();
-        _ = ProbeEndpointAsync();
-    }
-
-    private void ResolveTargetFromConfig()
-    {
-        var store = _configStore ?? App.Instance?.OfloConfigStore;
-        var cfg = store?.Load();
-        _resolvedEndpoint = ClusterPromptRouter.ResolveLiveEndpoint(store);
-
-        bool canSend = _activeCts == null && _resolvedEndpoint.CanSendPrompts;
-        SetSendControlsEnabled(canSend);
-
-        if (_resolvedEndpoint.BlockDiagnostic != null)
-        {
-            TargetEndpointText.Text = $"{_resolvedEndpoint.RoleLabel} · {_resolvedEndpoint.BlockDiagnostic.Summary}";
-            MetricsBadgeText.Text = _resolvedEndpoint.IsUnpaired ? "Unpaired" : "Blocked";
-            ShowDiagnostic(_resolvedEndpoint.BlockDiagnostic, showSelfHeal: false);
-            return;
-        }
-
-        HideDiagnostic();
-        string cfgModel = cfg?.ActiveModel.Tag?.Trim() ?? "";
-        if (!string.IsNullOrWhiteSpace(cfgModel))
-            ApplyAutoSelectedModel(cfgModel);
-    }
-
-    private void ApplyAutoSelectedModel(string modelTag)
-    {
-        string clean = (modelTag ?? "").Trim();
-        if (string.IsNullOrEmpty(clean)) return;
-        if (string.IsNullOrWhiteSpace(ModelTagBox.Text)
-            || string.Equals(ModelTagBox.Text.Trim(), _lastAutoModel, StringComparison.OrdinalIgnoreCase))
-        {
-            ModelTagBox.Text = clean;
-            _lastAutoModel = clean;
-            SyncPickerSelectionToTag(clean);
-        }
-    }
-
-    private void PopulateModelPicker(IReadOnlyList<string> models, string preferredActive)
-    {
-        if (ModelPickerCombo == null) return;
-        _suppressPickerSync = true;
-        try
-        {
-            ModelPickerCombo.Items.Clear();
-            foreach (var m in models)
-                ModelPickerCombo.Items.Add(m);
-
-            string currentText = (ModelTagBox?.Text ?? "").Trim();
-            string target = !string.IsNullOrEmpty(currentText)
-                && !string.Equals(currentText, _lastAutoModel, StringComparison.OrdinalIgnoreCase)
-                ? currentText
-                : (!string.IsNullOrWhiteSpace(preferredActive) ? preferredActive : (models.Count > 0 ? models[0] : currentText));
-
-            if (!string.IsNullOrWhiteSpace(target))
-            {
-                int idx = -1;
-                for (int i = 0; i < ModelPickerCombo.Items.Count; i++)
-                {
-                    if (string.Equals(ModelPickerCombo.Items[i]?.ToString(), target, StringComparison.OrdinalIgnoreCase))
-                    {
-                        idx = i;
-                        break;
-                    }
-                }
-                if (idx >= 0)
-                    ModelPickerCombo.SelectedIndex = idx;
-                else if (ModelPickerCombo.Items.Count > 0)
-                    ModelPickerCombo.SelectedIndex = 0;
-
-                if (ModelTagBox != null
-                    && (string.IsNullOrWhiteSpace(ModelTagBox.Text)
-                        || string.Equals(ModelTagBox.Text.Trim(), _lastAutoModel, StringComparison.OrdinalIgnoreCase)))
-                {
-                    ModelTagBox.Text = target;
-                    _lastAutoModel = target;
-                }
-            }
-        }
-        finally
-        {
-            _suppressPickerSync = false;
-        }
-    }
-
-    private void SyncPickerSelectionToTag(string tag)
-    {
-        if (ModelPickerCombo == null || string.IsNullOrWhiteSpace(tag)) return;
-        _suppressPickerSync = true;
-        try
-        {
-            for (int i = 0; i < ModelPickerCombo.Items.Count; i++)
-            {
-                if (string.Equals(ModelPickerCombo.Items[i]?.ToString(), tag, StringComparison.OrdinalIgnoreCase))
-                {
-                    ModelPickerCombo.SelectedIndex = i;
-                    return;
-                }
-            }
-        }
-        finally
-        {
-            _suppressPickerSync = false;
-        }
-    }
-
-    private void ModelPickerCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressPickerSync) return;
-        if (ModelPickerCombo?.SelectedItem is string selected && !string.IsNullOrWhiteSpace(selected))
-        {
-            ModelTagBox.Text = selected;
-            _lastAutoModel = selected;
-        }
-    }
-
-    private void ShowDiagnostic(OfloPromptDiagnostic diag, bool showSelfHeal)
-    {
-        if (DiagnosticBanner != null && DiagnosticBannerText != null)
-        {
-            DiagnosticBannerText.Text = diag.FormatSingleLine();
-            DiagnosticBanner.Visibility = Visibility.Visible;
-        }
-        if (DiagnosticSelfHealBtn != null)
-            DiagnosticSelfHealBtn.Visibility = showSelfHeal ? Visibility.Visible : Visibility.Collapsed;
-        if (SelfHealBtn != null)
-            SelfHealBtn.Visibility = showSelfHeal ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private void HideDiagnostic()
-    {
-        if (DiagnosticBanner != null)
-            DiagnosticBanner.Visibility = Visibility.Collapsed;
-        if (SelfHealBtn != null)
-            SelfHealBtn.Visibility = Visibility.Collapsed;
-    }
-
-    private void SetSendControlsEnabled(bool enabled)
-    {
-        if (SendBtn != null) SendBtn.IsEnabled = enabled;
-        if (PresetPingBtn != null) PresetPingBtn.IsEnabled = enabled;
-        if (PresetCodeBtn != null) PresetCodeBtn.IsEnabled = enabled;
-        if (PresetMathBtn != null) PresetMathBtn.IsEnabled = enabled;
-    }
-
-    private async Task ProbeEndpointAsync()
-    {
-        if (!IsInitialized || !_resolvedEndpoint.CanSendPrompts) return;
-        long seq = Interlocked.Increment(ref _probeSeq);
-        try { _probeCts?.Cancel(); } catch { }
-        try { _probeCts?.Dispose(); } catch { }
-        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        _probeCts = cts;
-
-        var endpoint = _resolvedEndpoint;
-        var store = _configStore ?? App.Instance?.OfloConfigStore;
-        var cfg = store?.Load();
-        TargetEndpointText.Text = $"Probing {endpoint.RoleLabel} ({endpoint.PrimaryInferenceUrl})...";
-
-        Func<IReadOnlyList<string>>? localCatalogProvider = !endpoint.IsRemote && store != null
-            ? () => new OllamaCatalogService(store).ScanInstalledModels().Select(m => m.Tag).ToList()
-            : null;
-
-        ClusterModelProbeResult probe;
-        try
-        {
-            probe = await ClusterModelCatalogReconciler.ProbeEndpointAndCatalogAsync(
-                endpoint, cfg, SharedHttp, localCatalogProvider, cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (seq != Interlocked.Read(ref _probeSeq) || cts.IsCancellationRequested) return;
-
-        await Dispatcher.InvokeAsync(() =>
-        {
-            if (seq != Interlocked.Read(ref _probeSeq)) return;
-
-            PopulateModelPicker(probe.Models, probe.ActiveModel);
-
-            string poolSuffix = !string.IsNullOrWhiteSpace(probe.PoolMode) ? $" · {probe.PoolMode}" : "";
-            string countSuffix = probe.Models.Count > 0 ? $" · {probe.Models.Count} {(probe.Models.Count == 1 ? "model" : "models")}" : "";
-            if (probe.TrainingLocked)
-            {
-                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Paused (LoRA training active)";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: false);
-            }
-            else if (probe.RpcReconfiguring)
-            {
-                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Engine loading / RPC reconfiguring...";
-                HideDiagnostic();
-            }
-            else if (probe.EngineHealthy)
-            {
-                TargetEndpointText.Text = !string.IsNullOrWhiteSpace(probe.ActiveModel)
-                    ? $"Connected ({endpoint.RoleLabel}) · {probe.ResolvedBaseUrl} · {probe.ActiveModel}{poolSuffix}{countSuffix}"
-                    : $"Connected ({endpoint.RoleLabel}) · {probe.ResolvedBaseUrl} · Ready{poolSuffix}{countSuffix}";
-                if (probe.Diagnostic != null)
-                    ShowDiagnostic(probe.Diagnostic, showSelfHeal: false);
-                else
-                    HideDiagnostic();
-            }
-            else if (probe.RouterReachable)
-            {
-                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Engine starting or offline ({(string.IsNullOrWhiteSpace(probe.ActiveModel) ? "no model" : probe.ActiveModel)})";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: true);
-            }
-            else
-            {
-                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Inference endpoint unreachable";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: true);
-            }
-        });
-    }
-
-    private void ProbeBtn_Click(object sender, RoutedEventArgs e) => RefreshView();
-
-    private async void SelfHealBtn_Click(object sender, RoutedEventArgs e)
-    {
-        ResolveTargetFromConfig();
-        if (!_resolvedEndpoint.CanSendPrompts) return;
-
-        if (SelfHealBtn != null) SelfHealBtn.IsEnabled = false;
-        if (DiagnosticSelfHealBtn != null) DiagnosticSelfHealBtn.IsEnabled = false;
-        MetricsBadgeText.Text = "Self-healing...";
-        TargetEndpointText.Text = $"Triggering self-heal on {_resolvedEndpoint.MonitorBaseUrl}/oflo/engine/ensure...";
-
-        try
-        {
-            var (ok, msg) = await ClusterPromptStreamingClient.TrySelfHealEndpointAsync(_resolvedEndpoint, SharedHttp, CancellationToken.None);
-            MetricsBadgeText.Text = ok ? "Self-healed" : "Heal failed";
-            if (!ok)
-            {
-                ShowDiagnostic(
-                    new OfloPromptDiagnostic(
-                        "OFLO_ERR_ENGINE_UNAVAILABLE",
-                        $"Self-heal request failed: {msg}",
-                        "Verify Oflo monitor (:11435) is running and paired bearer token is valid.",
-                        Retryable: true),
-                    showSelfHeal: true);
-            }
-            await ProbeEndpointAsync();
-        }
-        finally
-        {
-            if (SelfHealBtn != null) SelfHealBtn.IsEnabled = true;
-            if (DiagnosticSelfHealBtn != null) DiagnosticSelfHealBtn.IsEnabled = true;
-        }
-    }
-
-    private void ClearBtn_Click(object sender, RoutedEventArgs e)
-    {
-        Interlocked.Increment(ref _activeRequestId);
-        try { _activeCts?.Cancel(); } catch { }
-        _history.Clear();
-        _sessionPrefixHash = NewSessionHash();
-        TranscriptBox.Text = "";
-        MetricsBadgeText.Text = "Cleared";
-    }
-
-    private void PresetPing_Click(object sender, RoutedEventArgs e) => _ = SendPromptAsync("Reply with OK and your model name in one short sentence.", 64, clearComposer: false);
-    private void PresetCode_Click(object sender, RoutedEventArgs e) => _ = SendPromptAsync("Write a concise Python FizzBuzz function for 1..20.", 256, clearComposer: false);
-    private void PresetMath_Click(object sender, RoutedEventArgs e) => _ = SendPromptAsync("What is 37 * 43? Show one short line of work.", 128, clearComposer: false);
-
-    private void PromptBox_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
-        {
-            e.Handled = true;
-            if (_activeCts == null && _resolvedEndpoint.CanSendPrompts)
-                _ = SendPromptAsync(PromptBox.Text, 1024, clearComposer: true);
-        }
-    }
-
-    private void SendBtn_Click(object sender, RoutedEventArgs e) => _ = SendPromptAsync(PromptBox.Text, 1024, clearComposer: true);
-    private void StopBtn_Click(object sender, RoutedEventArgs e) => _activeCts?.Cancel();
-
-    private async Task SendPromptAsync(string rawPrompt, int maxTokens, bool clearComposer = true)
-    {
-        string prompt = (rawPrompt ?? "").Trim();
-        if (string.IsNullOrEmpty(prompt) || _activeCts != null) return;
-
-        ResolveTargetFromConfig();
-        if (!_resolvedEndpoint.CanSendPrompts) return;
-
-        string model = string.IsNullOrWhiteSpace(ModelTagBox.Text)
-            ? (ModelPickerCombo?.SelectedItem?.ToString() ?? "default")
-            : ModelTagBox.Text.Trim();
-        if (!string.IsNullOrEmpty(_historyModel) && !string.Equals(_historyModel, model, StringComparison.OrdinalIgnoreCase))
-        {
-            _history.Clear();
-            _sessionPrefixHash = NewSessionHash();
-        }
-        _historyModel = model;
-
-        if (clearComposer) PromptBox.Text = "";
-        var userTurn = new Dictionary<string, string> { ["role"] = "user", ["content"] = prompt };
-        _history.Add(userTurn);
-        while (_history.Count > 16)
-            _history.RemoveAt(0);
-
-        var sb = new StringBuilder(TranscriptBox.Text.StartsWith("Send a prompt", StringComparison.Ordinal) ? "" : TranscriptBox.Text);
-        if (sb.Length > 0) sb.AppendLine().AppendLine();
-        sb.AppendLine($"YOU: {prompt}").Append("MODEL: ");
-        TranscriptBox.Text = sb.ToString();
-        TranscriptBox.ScrollToEnd();
-
-        long reqId = Interlocked.Increment(ref _activeRequestId);
-        SetSendControlsEnabled(false);
-        StopBtn.Visibility = Visibility.Visible;
-        MetricsBadgeText.Text = "Connecting...";
-        HideDiagnostic();
-
-        var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        _activeCts = cts;
-
-        var pendingUiText = new StringBuilder();
-        var uiSw = Stopwatch.StartNew();
-        long lastUiFlushMs = 0;
-        bool flushedFirstToken = false;
-        ClusterPromptMetrics? latestMetrics = null;
-        var endpoint = _resolvedEndpoint;
-        string prefixHash = _sessionPrefixHash;
-        var historySnapshot = new List<Dictionary<string, string>>(_history);
-
-        void FlushBufferedUi(bool force, ClusterPromptMetrics? metrics)
-        {
-            string deltaText;
-            lock (pendingUiText)
-            {
-                if (!force && pendingUiText.Length == 0) return;
-                deltaText = pendingUiText.ToString();
-                pendingUiText.Clear();
-            }
-            var priority = !flushedFirstToken
-                ? System.Windows.Threading.DispatcherPriority.Render
-                : System.Windows.Threading.DispatcherPriority.Background;
-            flushedFirstToken = true;
-            _ = Dispatcher.BeginInvoke(new Action(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeRequestId)) return;
-                if (!string.IsNullOrEmpty(deltaText))
-                {
-                    TranscriptBox.AppendText(deltaText);
-                    TranscriptBox.ScrollToEnd();
-                }
-                if (metrics != null)
-                    MetricsBadgeText.Text = metrics.FormatBadge();
-            }), priority);
-        }
-
-        try
-        {
-            var result = await ClusterPromptStreamingClient.StreamChatAsync(
-                endpoint: endpoint,
-                model: model,
-                messages: historySnapshot,
-                maxTokens: maxTokens,
-                prefixHash: prefixHash,
-                http: SharedHttp,
-                onToken: (piece, m) =>
-                {
-                    latestMetrics = m;
-                    lock (pendingUiText) pendingUiText.Append(piece);
-                    long nowMs = uiSw.ElapsedMilliseconds;
-                    if (!flushedFirstToken || nowMs - lastUiFlushMs >= 33)
-                    {
-                        lastUiFlushMs = nowMs;
-                        FlushBufferedUi(false, m);
-                    }
-                },
-                onStatus: status =>
-                {
-                    _ = Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if (reqId == Interlocked.Read(ref _activeRequestId))
-                            MetricsBadgeText.Text = status;
-                    }));
-                },
-                ct: cts.Token).ConfigureAwait(false);
-
-            FlushBufferedUi(true, result.Metrics);
-
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeRequestId)) return;
-
-                if (result.Canceled)
-                {
-                    if (string.IsNullOrEmpty(result.AnswerText)
-                        && string.IsNullOrEmpty(result.ThinkingText)
-                        && _history.Count > 0
-                        && ReferenceEquals(_history[^1], userTurn))
-                    {
-                        _history.RemoveAt(_history.Count - 1);
-                    }
-                    TranscriptBox.AppendText(" [stopped]");
-                    MetricsBadgeText.Text = "Stopped";
-                    return;
-                }
-
-                if (result.Error != null)
-                {
-                    if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
-                        _history.RemoveAt(_history.Count - 1);
-                    TranscriptBox.AppendText($"\n{result.Error.FormatTranscriptBlock()}");
-                    TranscriptBox.ScrollToEnd();
-                    MetricsBadgeText.Text = result.Error.ErrorCode;
-                    ShowDiagnostic(result.Error, showSelfHeal: result.Error.Retryable);
-                    return;
-                }
-
-                string finalAssistant = !string.IsNullOrEmpty(result.AnswerText)
-                    ? result.AnswerText
-                    : result.ThinkingText;
-                _history.Add(new Dictionary<string, string> { ["role"] = "assistant", ["content"] = finalAssistant });
-                MetricsBadgeText.Text = result.Metrics.FormatBadge();
-                if (!string.IsNullOrWhiteSpace(result.Metrics.EndpointUsed))
-                {
-                    string healTag = result.Metrics.TriggeredSelfHeal ? " · Self-Healed" : "";
-                    TargetEndpointText.Text = $"Connected ({endpoint.RoleLabel}) · {result.Metrics.EndpointUsed} · {model} ({result.Metrics.ProtocolUsed}{healTag})";
-                }
-            });
-        }
-        catch (OperationCanceledException)
-        {
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeRequestId)) return;
-                if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
-                    _history.RemoveAt(_history.Count - 1);
-                TranscriptBox.AppendText(" [stopped]");
-                MetricsBadgeText.Text = "Stopped";
-            });
-        }
-        catch (Exception ex)
-        {
-            var diag = ClusterPromptDiagnostics.ParseOrClassify(null, null, ex, endpoint.PrimaryInferenceUrl, endpoint.IsRemote);
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeRequestId)) return;
-                if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
-                    _history.RemoveAt(_history.Count - 1);
-                TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
-                TranscriptBox.ScrollToEnd();
-                MetricsBadgeText.Text = diag.ErrorCode;
-                ShowDiagnostic(diag, showSelfHeal: diag.Retryable);
-            });
-        }
-        finally
-        {
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (ReferenceEquals(_activeCts, cts))
-                    _activeCts = null;
-                cts.Dispose();
-                SetSendControlsEnabled(_resolvedEndpoint.CanSendPrompts);
-                StopBtn.Visibility = Visibility.Collapsed;
-            });
-        }
-    }
+        => PromptControl?.RefreshView();
 }

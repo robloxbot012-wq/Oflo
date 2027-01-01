@@ -44,138 +44,26 @@ public sealed class OfloV21CoreTests : IDisposable
     }
 
     // =========================================================================
-    // 1. Complete Ollama / Llama Model Discovery
+    // 1. Pure GGUF Multi-Shard Model Discovery & Completeness Validation
     // =========================================================================
 
-    [Theory]
-    [InlineData("registry.ollama.ai/library/qwen3/8b", "qwen3:8b")]
-    [InlineData("registry.ollama.ai/library/qwen3/8b-500k", "qwen3:8b-500k")]
-    [InlineData("registry.ollama.ai/customns/huihui-bannerlord/latest", "customns/huihui-bannerlord:latest")]
-    [InlineData("ollama.com/library/qwen4-35b-a3b/iq4xs", "qwen4-35b-a3b:iq4xs")]
-    [InlineData("ollama.com/huihui_ai/Qwen3.8-abliterated/latest", "huihui_ai/Qwen3.8-abliterated:latest")]
-    [InlineData("hf.co/bartowski/Qwen3-30B-GGUF/Q4_K_M", "hf.co/bartowski/Qwen3-30B-GGUF:Q4_K_M")]
-    [InlineData("registry.ollama.ai/library/nested/model/v2", "nested/model:v2")]
-    [InlineData("localmodel/latest", "localmodel:latest")]
-    [InlineData("single", "")]
-    public void NormalizeTagFromRelativeManifestPath_SupportsAllRegistryLayouts(string relPath, string expected)
-    {
-        Assert.Equal(expected, OllamaCatalogService.NormalizeTagFromRelativeManifestPath(relPath));
-    }
-
     [Fact]
-    public void TryParseOllamaTagsPayload_RejectsNonOllamaRouterPayload()
+    public void GgufHeaderReader_DetectsIncompleteMultiShardSetAndExcludesFromReadyExecution()
     {
-        // jstack-router or OpenAI-style response lacking size/digest
-        string fake1 = "{\"data\":[{\"id\":\"qwen4\"}]}";
-        Assert.False(OllamaCatalogService.TryParseOllamaTagsPayload(fake1, out _));
+        string dsDir = Path.Combine(_root, "incomplete-ds");
+        Directory.CreateDirectory(dsDir);
 
-        string fake2 = "{\"models\":[{\"name\":\"fake-router-model\"}]}";
-        Assert.False(OllamaCatalogService.TryParseOllamaTagsPayload(fake2, out _));
+        string s1 = Path.Combine(dsDir, "DeepSeek-V4.1-Flash-UD-IQ1_S-00001-of-00005.gguf");
+        WriteTinyValidGguf(s1, "deepseek41");
 
-        string real = "{\"models\":[{\"name\":\"C:\\\\Users\\\\TestUser\\\\.ollama\\\\models\\\\blobs\\\\sha256-1bd88598\",\"size\":4683073664,\"digest\":\"sha256:bad\"},{\"name\":\"qwen3:8b\",\"size\":5200000000,\"digest\":\"sha256:abc123\",\"details\":{\"family\":\"qwen3\",\"parameter_size\":\"8B\",\"quantization_level\":\"Q4_K_M\"}}]}";
-        Assert.True(OllamaCatalogService.TryParseOllamaTagsPayload(real, out var entries));
-        Assert.Single(entries);
-        Assert.Equal("qwen3:8b", entries[0].Tag);
-        Assert.Equal("sha256:abc123", entries[0].Digest);
-        Assert.Equal(5200000000L, entries[0].SizeBytes);
-    }
-
-    [Fact]
-    public void ParseManifestFile_PreservesNonStandardEmbeddingManifestWithFallbackReason()
-    {
-        string modelsDir = Path.Combine(_root, "ollama-models");
-        string manifestsRoot = Path.Combine(modelsDir, "manifests");
-        string blobsRoot = Path.Combine(modelsDir, "blobs");
-        string manifestPath = Path.Combine(manifestsRoot, "registry.ollama.ai", "library", "nomic-embed", "latest");
-        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-        Directory.CreateDirectory(blobsRoot);
-
-        string blobPath = Path.Combine(blobsRoot, "sha256-deadbeef");
-        File.WriteAllBytes(blobPath, new byte[] { 1, 2, 3, 4 }); // non-GGUF bytes
-
-        File.WriteAllText(manifestPath, "{\n  \"schemaVersion\": 2,\n  \"layers\": [\n    { \"mediaType\": \"application/vnd.ollama.image.embed\", \"digest\": \"sha256:deadbeef\", \"size\": 4 }\n  ]\n}\n");
-
-        var desc = OllamaCatalogService.ParseManifestFile(manifestsRoot, blobsRoot, manifestPath, 24576);
-        Assert.NotNull(desc);
-        Assert.Equal("nomic-embed:latest", desc!.Tag);
-        Assert.False(string.IsNullOrWhiteSpace(desc.Capabilities.FallbackReason));
-    }
-
-    [Fact]
-    public void ScanInstalledModels_UnionsDiskLiveApiAndPersistsCacheForOfflineFallback()
-    {
-        var (store, stateDir, _, _) = CreateIsolatedEnv();
-        string modelsDir = Path.Combine(_root, "models-union");
-        string manifestsRoot = Path.Combine(modelsDir, "manifests");
-        string blobsRoot = Path.Combine(modelsDir, "blobs");
-        Directory.CreateDirectory(blobsRoot);
-
-        // Disk manifest #1: disk-only:latest
-        string m1 = Path.Combine(manifestsRoot, "registry.ollama.ai", "library", "disk-only", "latest");
-        Directory.CreateDirectory(Path.GetDirectoryName(m1)!);
-        File.WriteAllBytes(Path.Combine(blobsRoot, "sha256-1111"), new byte[] { 0, 1, 2, 3 });
-        File.WriteAllText(m1, "{\n  \"layers\": [\n    { \"mediaType\": \"application/vnd.ollama.image.model\", \"digest\": \"sha256:1111\", \"size\": 4 }\n  ]\n}\n");
-
-        // Mock HTTP server exposing /api/tags (with extra tag missing from manifests/) and /api/show
-        string showBlobPath = Path.Combine(blobsRoot, "sha256-2222");
-        File.WriteAllBytes(showBlobPath, new byte[] { 9, 8, 7, 6 });
-
-        using var server = new MiniHttpServer((method, path, _) =>
-        {
-            if (method == "GET" && path == "/api/tags")
-            {
-                return (200, "{\"models\":[" +
-                    "{\"name\":\"disk-only:latest\",\"size\":4,\"digest\":\"sha256:1111\",\"details\":{\"family\":\"llama\",\"parameter_size\":\"3B\",\"quantization_level\":\"Q4_K_M\"}}," +
-                    "{\"name\":\"api-only-model:27b\",\"size\":16000000000,\"digest\":\"sha256:2222\",\"details\":{\"family\":\"qwen3\",\"parameter_size\":\"27B\",\"quantization_level\":\"IQ4_XS\"}}" +
-                    "]}");
-            }
-            if (method == "POST" && path == "/api/show")
-            {
-                string escapedBlob = showBlobPath.Replace("\\", "\\\\");
-                return (200, "{\"modelfile\":\"FROM " + escapedBlob + "\\nPARAMETER temperature 0.7\"," +
-                    "\"details\":{\"family\":\"qwen3\",\"parameter_size\":\"27B\",\"quantization_level\":\"IQ4_XS\"}," +
-                    "\"model_info\":{\"qwen3.context_length\":131072}}");
-            }
-            return (404, "{}");
-        });
-
-        string cachePath = Path.Combine(stateDir, "ollama-catalog-cache.json");
-        var catalog = new OllamaCatalogService(store)
-        {
-            TagsApiBaseUrlOverride = server.BaseUrl,
-            CatalogCachePathOverride = cachePath,
-            GpuTotalVramMbProbeOverride = () => 24576
-        };
-
-        var online = catalog.ScanInstalledModels(24576, modelsDir, forceRefresh: false);
-        Assert.Equal(2, online.Count);
-        var apiModel = online.Single(m => m.Tag == "api-only-model:27b");
-        Assert.Equal("qwen3", apiModel.Family);
-        Assert.Equal("27B", apiModel.ParamSize);
-        Assert.Equal("IQ4_XS", apiModel.Quant);
-        Assert.Equal(131072, apiModel.NativeContextLength);
-        Assert.Contains(showBlobPath, apiModel.ShardPaths);
-        Assert.True(File.Exists(cachePath));
-
-        // Now simulate :11434 taken over by llama-server / offline Ollama -> cache must preserve api-only-model:27b
-        var offlineCatalog = new OllamaCatalogService(store)
-        {
-            TagsApiBaseUrlOverride = "http://127.0.0.1:1",
-            CatalogCachePathOverride = cachePath,
-            GpuTotalVramMbProbeOverride = () => 24576,
-            OllamaListRunnerOverride = _ => Task.FromResult<string?>(
-                "NAME                 ID          SIZE     MODIFIED\n" +
-                "cli-fallback:8b      deadbeef01  4.9 GB   2 days ago\n")
-        };
-
-        var fromCache = offlineCatalog.ScanInstalledModels(24576, modelsDir, forceRefresh: false);
-        Assert.Contains(fromCache, m => m.Tag == "disk-only:latest");
-        Assert.Contains(fromCache, m => m.Tag == "api-only-model:27b");
-        Assert.DoesNotContain(fromCache, m => m.Tag == "cli-fallback:8b");
-
-        // On forceRefresh = true, ollama list CLI fallback adds cli-fallback:8b
-        var withCli = offlineCatalog.ScanInstalledModels(24576, modelsDir, forceRefresh: true);
-        Assert.Contains(withCli, m => m.Tag == "cli-fallback:8b");
+        var (state, meta, totalBytes, _) = GgufHeaderReader.InspectShardSet(new[] { s1 }, dsDir);
+        Assert.Equal(GgufShardStateKind.IncompleteShards, state.Kind);
+        Assert.False(state.IsComplete);
+        Assert.Equal(1, state.Have);
+        Assert.Equal(5, state.Expected);
+        Assert.Equal(new[] { 1, 2, 3, 4 }, state.MissingIndices);
+        Assert.NotNull(meta);
+        Assert.True(totalBytes > 0);
     }
 
     [Fact]
@@ -186,7 +74,7 @@ public sealed class OfloV21CoreTests : IDisposable
     }
 
     [Fact]
-    public void OllamaCatalogService_DiscoversMultishardStandaloneGgufDirectories_AndExcludesLoraAndMmproj()
+    public void GgufModelCatalog_DiscoversMultishardStandaloneGgufDirectories_AndExcludesLoraAndMmproj()
     {
         var (store, _, _, _) = CreateIsolatedEnv();
         string ggufRoot = Path.Combine(_root, "standalone-models");
@@ -194,25 +82,48 @@ public sealed class OfloV21CoreTests : IDisposable
         Directory.CreateDirectory(dsDir);
         string s2 = Path.Combine(dsDir, "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00002.gguf");
         string s1 = Path.Combine(dsDir, "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00002.gguf");
-        File.WriteAllBytes(s2, new byte[64]);
-        File.WriteAllBytes(s1, new byte[128]);
-        File.WriteAllBytes(Path.Combine(dsDir, "mmproj-BF16.gguf"), new byte[32]);
-        File.WriteAllBytes(Path.Combine(dsDir, "adapter-lora-f16.gguf"), new byte[32]);
+        WriteTinyValidGguf(s2, "deepseek41");
+        WriteTinyValidGguf(s1, "deepseek41");
+        WriteTinyValidGguf(Path.Combine(dsDir, "mmproj-BF16.gguf"), "clip");
+        WriteTinyValidGguf(Path.Combine(dsDir, "adapter-lora-f16.gguf"), "lora");
 
-        var catalog = new OllamaCatalogService(store)
+        var catalog = new GgufModelCatalog(store)
         {
-            StandaloneGgufRootsOverride = new[] { ggufRoot },
+            ModelDirsOverride = new[] { ggufRoot },
+            MinStandaloneGgufBytesOverride = 16,
             GpuTotalVramMbProbeOverride = () => 24576
         };
-        var emptyOllama = Path.Combine(_root, "empty-ollama");
-        Directory.CreateDirectory(emptyOllama);
 
-        var models = catalog.ScanInstalledModels(24576, modelsDirOverride: emptyOllama);
+        var models = catalog.ScanInstalledModels(24576);
         Assert.Single(models);
         Assert.Equal("gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S", models[0].Tag);
         Assert.Equal(2, models[0].ShardPaths.Length);
         Assert.EndsWith("00001-of-00002.gguf", models[0].ShardPaths[0]);
-        Assert.Equal(192, models[0].SizeBytes);
+        Assert.True(models[0].Capabilities.CanStageForLlamaServer);
+    }
+
+    private static void WriteTinyValidGguf(string path, string arch)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs);
+        bw.Write(0x46554747u); // "GGUF"
+        bw.Write(3u);
+        bw.Write(1UL);
+        bw.Write(1UL);
+        byte[] k = Encoding.UTF8.GetBytes("general.architecture");
+        bw.Write((ulong)k.Length);
+        bw.Write(k);
+        bw.Write(8u);
+        byte[] v = Encoding.UTF8.GetBytes(arch);
+        bw.Write((ulong)v.Length);
+        bw.Write(v);
+        byte[] t = Encoding.UTF8.GetBytes("blk.0.attn_k.weight");
+        bw.Write((ulong)t.Length);
+        bw.Write(t);
+        bw.Write(1u);
+        bw.Write(16UL);
+        bw.Write(0u);
+        bw.Write(0UL);
     }
 
     // =========================================================================

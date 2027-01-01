@@ -22,7 +22,7 @@ fn portable_workspace_picks_fastest_drive_without_hardcodes() {
         },
     ];
     let picked = select_worker_workspace_root(&drives, 25, tmp.path());
-    assert_eq!(picked, PathBuf::from("E:\\").join("OfloClusterWorker"));
+    assert_eq!(picked, PathBuf::from("E:\\").join("OffloadWorker"));
 
     // Falls back cleanly when no drive has enough space
     let fallback = select_worker_workspace_root(&drives, 10_000, tmp.path());
@@ -361,7 +361,7 @@ fn build_python_worker_args_forwards_all_train_shard_hyperparameters() {
 }
 
 #[test]
-fn resolve_rpc_server_exe_finds_both_names_in_workspace_engine_and_sub_bin() {
+fn resolve_rpc_server_exe_resolves_only_oflo_rpc_in_workspace_engine_and_sub_bin() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     let cfg_engine = tmp.path().join("cfg-engine");
@@ -370,49 +370,58 @@ fn resolve_rpc_server_exe_finds_both_names_in_workspace_engine_and_sub_bin() {
     fs::create_dir_all(&ws_engine_bin).unwrap();
     fs::create_dir_all(&cfg_engine).unwrap();
 
-    let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
-    let ggml_rpc_name = if cfg!(windows) {
+    let legacy_rpc = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+    let legacy_ggml = if cfg!(windows) {
         "ggml-rpc-server.exe"
     } else {
         "ggml-rpc-server"
     };
-    let llama_name = if cfg!(windows) {
-        "llama-server.exe"
+    let oflo_rpc_name = if cfg!(windows) { "oflo-rpc.exe" } else { "oflo-rpc" };
+    let oflo_eng_name = if cfg!(windows) {
+        "oflo-engine.exe"
     } else {
-        "llama-server"
+        "oflo-engine"
     };
 
-    // 1) Finds rpc-server.exe inside <workspace>/engine/ and prioritizes it over <cfg.engine_dir>
-    let ws_rpc = ws_engine.join(rpc_name);
-    let cfg_ggml = cfg_engine.join(ggml_rpc_name);
-    fs::write(&ws_rpc, b"MZ-rpc").unwrap();
-    fs::write(&cfg_ggml, b"MZ-cfg-ggml").unwrap();
+    // Legacy ggml RPC binaries must NEVER be selected
+    fs::write(ws_engine.join(legacy_rpc), b"MZ-legacy").unwrap();
+    fs::write(cfg_engine.join(legacy_ggml), b"MZ-ggml").unwrap();
+    if let Some(found) = resolve_rpc_server_exe(&ws, &cfg_engine) {
+        assert_eq!(
+            found.file_name().and_then(|s| s.to_str()),
+            Some(oflo_rpc_name),
+            "must never resolve legacy rpc-server.exe or ggml-rpc-server.exe"
+        );
+    }
+
+    // 1) Finds oflo-rpc.exe inside <workspace>/engine/ and prioritizes it over <cfg.engine_dir>
+    let ws_rpc = ws_engine.join(oflo_rpc_name);
+    let cfg_rpc = cfg_engine.join(oflo_rpc_name);
+    fs::write(&ws_rpc, b"MZ-oflo-rpc").unwrap();
+    fs::write(&cfg_rpc, b"MZ-cfg-oflo-rpc").unwrap();
     assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_rpc.clone()));
 
-    // 2) Finds ggml-rpc-server.exe inside <workspace>/engine/ when rpc-server.exe is absent
+    // 2) Finds oflo-rpc.exe inside <workspace>/engine/bin/ before falling back to <cfg.engine_dir>
     fs::remove_file(&ws_rpc).unwrap();
-    let ws_ggml = ws_engine.join(ggml_rpc_name);
-    fs::write(&ws_ggml, b"MZ-ggml").unwrap();
-    assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_ggml.clone()));
+    let ws_bin_rpc = ws_engine_bin.join(oflo_rpc_name);
+    fs::write(&ws_bin_rpc, b"MZ-bin-oflo-rpc").unwrap();
+    assert_eq!(
+        resolve_rpc_server_exe(&ws, &cfg_engine),
+        Some(ws_bin_rpc.clone())
+    );
 
-    // 3) Finds rpc-server.exe inside <workspace>/engine/bin/ before falling back to <cfg.engine_dir>
-    fs::remove_file(&ws_ggml).unwrap();
-    let ws_bin_rpc = ws_engine_bin.join(rpc_name);
-    fs::write(&ws_bin_rpc, b"MZ-bin-rpc").unwrap();
-    assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_bin_rpc.clone()));
-
-    // 4) Falls back to <cfg.engine_dir> when <workspace>/engine is empty
+    // 3) Falls back to <cfg.engine_dir> when <workspace>/engine is empty
     fs::remove_file(&ws_bin_rpc).unwrap();
-    assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(cfg_ggml));
+    assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(cfg_rpc));
 
-    // 5) resolve_llama_server_exe finds llama-server.exe inside <workspace>/engine/ and bin/
-    let ws_llama = ws_engine.join(llama_name);
-    fs::write(&ws_llama, b"MZ-llama").unwrap();
-    assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_llama.clone()));
-    fs::remove_file(&ws_llama).unwrap();
-    let ws_bin_llama = ws_engine_bin.join(llama_name);
-    fs::write(&ws_bin_llama, b"MZ-bin-llama").unwrap();
-    assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_bin_llama));
+    // 4) resolve_llama_server_exe resolves native oflo-engine.exe inside <workspace>/engine/ and bin/
+    let ws_eng = ws_engine.join(oflo_eng_name);
+    fs::write(&ws_eng, b"MZ-oflo-eng").unwrap();
+    assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_eng.clone()));
+    fs::remove_file(&ws_eng).unwrap();
+    let ws_bin_eng = ws_engine_bin.join(oflo_eng_name);
+    fs::write(&ws_bin_eng, b"MZ-bin-oflo-eng").unwrap();
+    assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_bin_eng));
 }
 
 #[test]

@@ -56,10 +56,20 @@ public sealed partial class LanStatsServer : IDisposable
     internal Func<string?>? RustMcpExeResolverOverride { get; set; }
     internal Func<string>? EngineModeOverride { get; set; }
     internal Func<CancellationToken, Task<bool>>? InferenceHealthProbeOverride { get; set; }
-    internal string RouterHealthUrlOverride { get; set; } = "http://127.0.0.1:11434/router/health";
-    internal string EngineHealthUrlOverride { get; set; } = "http://127.0.0.1:11436/health";
+    internal string RouterHealthUrlOverride { get; set; } = "http://127.0.0.1:11434/v1/health";
     internal string RouterStatusUrlOverride { get; set; } = "http://127.0.0.1:11434/router/status";
-    internal string ClusterDaemonBaseUrlOverride { get; set; } = "http://127.0.0.1:11438";
+    private string _clusterDaemonBaseUrl = "http://127.0.0.1:11438";
+    private bool _clusterDaemonBaseUrlExplicitlySet;
+    internal string ClusterDaemonBaseUrlOverride
+    {
+        get => _clusterDaemonBaseUrl;
+        set
+        {
+            _clusterDaemonBaseUrl = string.IsNullOrWhiteSpace(value) ? "http://127.0.0.1:11438" : value.TrimEnd('/');
+            _clusterDaemonBaseUrlExplicitlySet = true;
+        }
+    }
+    internal bool ControlPlaneProxyEnabled { get; set; }
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
     internal Func<Task>? FirewallEnsureOverride { get; set; }
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
@@ -92,7 +102,7 @@ public sealed partial class LanStatsServer : IDisposable
 
     public OfloConfigStore? OfloConfigStore { get; set; }
     public LanPairingManager? PairingManager { get; set; }
-    public OllamaCatalogService? OllamaCatalog { get; set; }
+    public GgufModelCatalog? ModelCatalog { get; set; }
     public EngineOrchestratorService? EngineOrchestrator { get; set; }
     public AutoUpdateService? AutoUpdateService { get; set; }
     public Func<OfloConfig, TrainingAdvisorRecommendation>? TrainingAdvisorOverride { get; set; }
@@ -105,7 +115,8 @@ public sealed partial class LanStatsServer : IDisposable
         set => _latestGpu = value ?? new GpuInfo();
     }
     private List<OllamaModelInfo> _latestModels = new();
-    private bool _ollamaOnline;
+    private bool _inferenceOnline;
+    private ControlPlaneSnapshot? _latestControlSnapshot;
 
     private readonly object _trainLock = new();
     private readonly LossHistoryStore _lossHistory;
@@ -351,16 +362,17 @@ public sealed partial class LanStatsServer : IDisposable
         LossHistoryStore? lossHistoryOverride = null,
         OfloConfigStore? ofloConfigStore = null,
         LanPairingManager? pairingManager = null,
-        OllamaCatalogService? ollamaCatalog = null,
+        GgufModelCatalog? modelCatalog = null,
         EngineOrchestratorService? engineOrchestrator = null)
     {
         _store = store;
         _port = port;
         _enableBackgroundServices = enableBackgroundServices;
+        ControlPlaneProxyEnabled = enableBackgroundServices;
         _lossHistory = lossHistoryOverride ?? new LossHistoryStore(isServerHost: true);
         OfloConfigStore = ofloConfigStore;
         PairingManager = pairingManager ?? (ofloConfigStore != null ? new LanPairingManager(ofloConfigStore) : null);
-        OllamaCatalog = ollamaCatalog;
+        ModelCatalog = modelCatalog;
         EngineOrchestrator = engineOrchestrator;
     }
 
@@ -521,30 +533,20 @@ public sealed partial class LanStatsServer : IDisposable
         catch { }
     }
 
-    internal static DateTimeOffset ToShanghaiTime(DateTimeOffset utc)
-    {
-        try
-        {
-            var tz = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time");
-            return TimeZoneInfo.ConvertTime(utc, tz);
-        }
-        catch
-        {
-            return utc.ToOffset(TimeSpan.FromHours(8));
-        }
-    }
+    internal static DateTimeOffset ToLocalWallTime(DateTimeOffset utc)
+        => TimeZoneInfo.ConvertTime(utc, TimeZoneInfo.Local);
 
     internal static bool IsInNightlyTrainingWindow(DateTimeOffset utcNow)
     {
-        var shanghai = ToShanghaiTime(utcNow);
-        int hm = shanghai.Hour * 100 + shanghai.Minute;
+        var local = ToLocalWallTime(utcNow);
+        int hm = local.Hour * 100 + local.Minute;
         return hm >= 30 && hm < 550;
     }
 
     internal static bool IsBeforeNightlyWindowEnd(DateTimeOffset utcNow)
     {
-        var shanghai = ToShanghaiTime(utcNow);
-        int hm = shanghai.Hour * 100 + shanghai.Minute;
+        var local = ToLocalWallTime(utcNow);
+        int hm = local.Hour * 100 + local.Minute;
         return hm < 550;
     }
 
@@ -1277,14 +1279,16 @@ public sealed partial class LanStatsServer : IDisposable
         var lockState = EvaluateTrainingLockState();
         bool isTrainingActive = lockState.ActiveLocked;
         bool isClusterReconfiguring = IsClusterReconfiguringNow();
-        bool serverOnline = _ollamaOnline || _llamaLoading || isTrainingActive || isClusterReconfiguring;
+        var ctrlSnap = Volatile.Read(ref _latestControlSnapshot);
+        bool controlSaysOnline = ctrlSnap != null && ctrlSnap.EffectiveServerOnline;
+        bool serverOnline = controlSaysOnline || _inferenceOnline || _llamaLoading || isTrainingActive || isClusterReconfiguring;
         var ofloCfg = OfloConfigStore?.Load();
         var contributingNodes = BuildClusterContributingNodes(ofloCfg);
         var pendingNodes = BuildConfiguredPendingNodes(ofloCfg);
         var effectiveGpu = contributingNodes.Count > 0
             ? AggregatePooledGpu(contributingNodes, _latestGpu)
             : _latestGpu;
-        var snap = _store.BuildSnapshot("serverpc-host", Environment.MachineName, serverOnline, effectiveGpu, _latestModels);
+        var snap = _store.BuildSnapshot("local-host", Environment.MachineName, serverOnline, effectiveGpu, _latestModels);
         snap.ContributingNodes = contributingNodes;
         snap.ConfiguredPendingNodes = pendingNodes;
         try
@@ -1831,7 +1835,6 @@ public sealed partial class LanStatsServer : IDisposable
         }
         s.TestRows = GetInt("testRows") ?? 0;
         s.DiskFreedGb = GetDbl("diskFreedGb") ?? 0;
-        s.OllamaQwenTags = GetInt("ollamaQwenTags") ?? 1;
         s.ActiveModelDigest = GetStr("activeModelDigest");
         s.WeightDecay = GetDbl("weightDecay");
         s.RoundSteps = GetInt("roundSteps");
@@ -2932,10 +2935,7 @@ public sealed partial class LanStatsServer : IDisposable
     }
 
     private int _ollamaRecoveryInFlight = 0;
-    private int _prewarmInFlight = 0;
     private DateTime _lastRecoveryAttemptUtc = DateTime.MinValue;
-    private DateTime _lastPrewarmAttemptUtc = DateTime.MinValue;
-    private readonly HttpClient _prewarmHttp = new() { Timeout = TimeSpan.FromSeconds(90) };
 
     internal static string ResolvePrewarmModelName(string? configPath = null)
     {
@@ -2970,7 +2970,7 @@ public sealed partial class LanStatsServer : IDisposable
 
         try
         {
-            var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
+            var catalog = ModelCatalog ?? (OfloConfigStore != null ? new GgufModelCatalog(OfloConfigStore) : null);
             if (catalog != null)
             {
                 var firstNonEmbed = catalog.ScanInstalledModels(_latestGpu.VramTotalMb)
@@ -2986,33 +2986,7 @@ public sealed partial class LanStatsServer : IDisposable
 
     private bool IsTrainingLocked() => EvaluateTrainingLockState().ActiveLocked;
 
-    private async Task PrewarmActiveModelAsync(CancellationToken ct)
-    {
-        if (ct.IsCancellationRequested || IsTrainingLocked()) return;
-        string modelName = ResolveActivePrewarmModelName();
-        if (string.IsNullOrWhiteSpace(modelName)) return;
-        if ((DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds < 90) return;
-        if (Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
-        _lastPrewarmAttemptUtc = DateTime.UtcNow;
-        try
-        {
-            var bodyJson = JsonSerializer.Serialize(new
-            {
-                model = modelName,
-                prompt = "",
-                keep_alive = "60m"
-            });
-            using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
-            using var resp = await _prewarmHttp.PostAsync("http://127.0.0.1:11434/api/generate", content, ct);
-        }
-        catch { }
-        finally
-        {
-            Interlocked.Exchange(ref _prewarmInFlight, 0);
-        }
-    }
-
-    private string _cachedEngineMode = "ollama";
+    private string _cachedEngineMode = "oflo-engine";
     private DateTimeOffset _engineModeReadUtc = DateTimeOffset.MinValue;
     private int _loraDrainDoneForWindow = 0;
 
@@ -3069,10 +3043,9 @@ public sealed partial class LanStatsServer : IDisposable
     {
         if (EngineModeOverride != null)
         {
-            var overridden = (EngineModeOverride() ?? "ollama").Trim().ToLowerInvariant();
-            if (overridden is "ollama" or "oflo-engine" or "llama-server" or "canary")
-                return overridden;
-            return "ollama";
+            var overridden = (EngineModeOverride() ?? "oflo-engine").Trim().ToLowerInvariant();
+            if (overridden == "canary") return "canary";
+            return "oflo-engine";
         }
 
         var now = UtcNow();
@@ -3087,26 +3060,23 @@ public sealed partial class LanStatsServer : IDisposable
                 using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(cfgPath, Encoding.UTF8)));
                 if (doc.RootElement.TryGetProperty("mode", out var mProp) && mProp.ValueKind == JsonValueKind.String)
                 {
-                    var m = (mProp.GetString() ?? "ollama").Trim().ToLowerInvariant();
-                    if (m is "ollama" or "oflo-engine" or "llama-server" or "canary")
+                    var m = (mProp.GetString() ?? "oflo-engine").Trim().ToLowerInvariant();
+                    if (m == "canary")
                     {
-                        _cachedEngineMode = m;
+                        _cachedEngineMode = "canary";
                         return _cachedEngineMode;
                     }
                 }
             }
         }
         catch { }
-        _cachedEngineMode = "ollama";
+        _cachedEngineMode = "oflo-engine";
         return _cachedEngineMode;
     }
 
-    private static void StopLocalInferenceProcesses(bool includeOllama)
+    private static void StopLocalInferenceProcesses()
     {
-        string[] names = includeOllama
-            ? new[] { "oflo-engine", "oflo-rpc", "llama-server", "jstack-router", "ollama", "ollama app" }
-            : new[] { "oflo-engine", "oflo-rpc", "llama-server", "jstack-router" };
-        foreach (string procName in names)
+        foreach (string procName in new[] { "oflo-engine", "oflo-rpc", "jstack-router" })
         {
             try
             {
@@ -3127,6 +3097,45 @@ public sealed partial class LanStatsServer : IDisposable
         }
     }
 
+    private bool ShouldProxyControlPlane() => ControlPlaneProxyEnabled || _clusterDaemonBaseUrlExplicitlySet;
+
+    private async Task<(bool Reached, string HttpStatus, string Body)> TryProxyControlPlaneJsonAsync(
+        string method,
+        string pathWithQuery,
+        string? jsonBody,
+        CancellationToken ct,
+        TimeSpan? timeout = null)
+    {
+        if (!ShouldProxyControlPlane())
+            return (false, "503 Service Unavailable", "");
+
+        string targetUrl = $"{_clusterDaemonBaseUrl}{pathWithQuery}";
+        try
+        {
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
+            using var req = new HttpRequestMessage(new HttpMethod(method), targetUrl);
+            string? token = ResolveExpectedHostToken();
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            if (!string.IsNullOrEmpty(jsonBody) || method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+                req.Content = new StringContent(string.IsNullOrEmpty(jsonBody) ? "{}" : jsonBody, Encoding.UTF8, "application/json");
+
+            using var resp = await _clusterProxyHttp.SendAsync(req, reqCts.Token).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(reqCts.Token).ConfigureAwait(false);
+            string statusLine = $"{(int)resp.StatusCode} {resp.ReasonPhrase ?? "OK"}";
+            return (true, statusLine, body);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return (false, "503 Service Unavailable", "");
+        }
+    }
+
     private async Task<bool> InvokeSwitchEngineAsync(string switchArgs, CancellationToken ct)
     {
         if (EngineEnsureRunnerOverride != null)
@@ -3142,18 +3151,22 @@ public sealed partial class LanStatsServer : IDisposable
             }
         }
 
-        // Native Rust/C# engine lifecycle (zero Node.js switch-engine.mjs / llama-router.mjs dependency).
         if (switchArgs.Contains("drain-for-lora", StringComparison.OrdinalIgnoreCase))
         {
-            StopLocalInferenceProcesses(includeOllama: true);
+            StopLocalInferenceProcesses();
             try { await Task.Delay(500, ct); } catch { }
             return true;
         }
 
-        if (switchArgs.Contains("ollama", StringComparison.OrdinalIgnoreCase))
+        // Delegate Self-Heal / ensure cleanly to authoritative Rust control plane :11438
+        if (ShouldProxyControlPlane())
         {
-            StopLocalInferenceProcesses(includeOllama: false);
-            return await RecoverOllamaProcessDirectAsync(ct);
+            bool forceCpu = switchArgs.Contains("--force-track cpu", StringComparison.OrdinalIgnoreCase);
+            string payload = JsonSerializer.Serialize(new { runMicroProbe = true, forceCpu });
+            var (reached, statusLine, body) = await TryProxyControlPlaneJsonAsync(
+                "POST", "/oflo/engine/ensure", payload, ct, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            if (reached)
+                return statusLine.StartsWith("200", StringComparison.Ordinal);
         }
 
         string? rustMcpExe = ResolveRustMcpExe();
@@ -3288,33 +3301,40 @@ public sealed partial class LanStatsServer : IDisposable
             catch { return false; }
         }
 
-        if (engineMode == "oflo-engine" || engineMode == "llama-server")
+        // Prefer authoritative :11438 control-plane snapshot when available
+        if (ShouldProxyControlPlane())
+        {
+            var (reached, statusLine, body) = await TryProxyControlPlaneJsonAsync(
+                "GET", "/oflo/control/snapshot", null, ct, TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
+            if (reached && statusLine.StartsWith("200", StringComparison.Ordinal))
+            {
+                var snap = ControlPlaneSnapshot.ParseFlexibleJson(body);
+                if (snap != null)
+                {
+                    Volatile.Write(ref _latestControlSnapshot, snap);
+                    return snap.Readiness == InferenceReadiness.Ready;
+                }
+            }
+        }
+
+        // Fallback: probe jstack-router /v1/health or /router/health (zero :11436 direct probe, zero /api/tags Ollama probe)
+        foreach (string url in new[] { RouterHealthUrlOverride, "http://127.0.0.1:11434/router/health" }.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             try
             {
-                return await ProbeLlamaServerHealthAsync(_livenessHttp, RouterHealthUrlOverride, EngineHealthUrlOverride, ct);
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                using var resp = await _livenessHttp.GetAsync(url, probeCts.Token);
+                if (resp.IsSuccessStatusCode) return true;
+                if (resp.StatusCode != HttpStatusCode.NotFound && resp.StatusCode != HttpStatusCode.MethodNotAllowed)
+                    return false;
             }
             catch
             {
                 return false;
             }
         }
-
-        if (_ollamaOnline)
-            return true;
-
-        // Truthful on-demand probe for Ollama fallback mode when background hardware poll hasn't marked online yet.
-        try
-        {
-            using var ollamaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            ollamaCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-            using var resp = await _livenessHttp.GetAsync("http://127.0.0.1:11434/api/tags", ollamaCts.Token);
-            return resp.IsSuccessStatusCode;
-        }
-        catch
-        {
-            return false;
-        }
+        return false;
     }
 
     internal async Task<bool> RunInferenceWatchdogTickAsync(bool probeHealthy, CancellationToken ct = default)
@@ -3351,9 +3371,6 @@ public sealed partial class LanStatsServer : IDisposable
         if (ct.IsCancellationRequested || !IsHostOrStandaloneRole() || IsTrainingLocked())
             return false;
 
-        // In Cluster Server Mode with active orchestration, Rust oflo-mcp (InferenceOrchestratorActor)
-        // is the sole owner of llama-server and jstack-router. Never kill llama-server mid-load or
-        // force-failover engine-config.json back to Ollama.
         if (IsClusterOrchestratedInference())
             return false;
 
@@ -3369,7 +3386,7 @@ public sealed partial class LanStatsServer : IDisposable
 
         int attemptNumber = 1;
         string switchArgs = "--ensure";
-        bool isFailoverToOllama = false;
+        bool escalatedToCpu = false;
         try
         {
             lock (_watchdogLock)
@@ -3381,33 +3398,28 @@ public sealed partial class LanStatsServer : IDisposable
                 _inferenceRecoveryAttempt++;
                 attemptNumber = _inferenceRecoveryAttempt;
 
-                if (!fromStaleLockReap && mode is "oflo-engine" or "llama-server")
+                if (!fromStaleLockReap)
                 {
                     PruneLlamaFailureWindowLocked(now);
                     _llamaFailureTimestamps.Enqueue(now);
                     if (_llamaFailureTimestamps.Count >= LlamaCrashLoopThreshold)
                     {
-                        switchArgs = "--engine ollama";
-                        isFailoverToOllama = true;
+                        // Escalate cleanly to native CPU fallback on repeated GPU init failures (zero Ollama failover)
+                        switchArgs = "--ensure --force-track cpu";
+                        escalatedToCpu = true;
                     }
                 }
             }
 
             _lastRecoveryAttemptUtc = DateTime.UtcNow;
             bool ok = await InvokeSwitchEngineAsync(switchArgs, ct);
-            if (!ok && EngineEnsureRunnerOverride == null && mode == "ollama" && !isFailoverToOllama)
-            {
-                ok = await RecoverOllamaProcessDirectAsync(ct);
-            }
 
             var doneNow = UtcNow();
             lock (_watchdogLock)
             {
-                if (isFailoverToOllama && ok)
+                if (escalatedToCpu && ok)
                 {
                     _llamaFailureTimestamps.Clear();
-                    _cachedEngineMode = "ollama";
-                    _engineModeReadUtc = doneNow;
                     Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
                 }
                 _nextInferenceRecoveryAllowedUtc = doneNow + ComputeRecoveryBackoff(attemptNumber);
@@ -3424,117 +3436,6 @@ public sealed partial class LanStatsServer : IDisposable
         {
             Interlocked.Exchange(ref _inferenceRecoveryInFlight, 0);
         }
-    }
-
-    private async Task<bool> RecoverOllamaProcessDirectAsync(CancellationToken ct)
-    {
-        bool alreadyUp = false;
-        try
-        {
-            using var resp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
-            alreadyUp = resp.IsSuccessStatusCode;
-        }
-        catch { }
-
-        if (!alreadyUp && !ct.IsCancellationRequested)
-        {
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var ollamaCliExe = Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe");
-            var ollamaAppExe = Path.Combine(localAppData, "Programs", "Ollama", "ollama app.exe");
-
-            static ProcessStartInfo MakeServePsi(string fileName)
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = fileName,
-                    Arguments = "serve",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                psi.Environment["OLLAMA_HOST"] = "0.0.0.0:11434";
-                return psi;
-            }
-
-            try
-            {
-                string exeToStart = File.Exists(ollamaCliExe) ? ollamaCliExe : "ollama";
-                using var started = Process.Start(MakeServePsi(exeToStart));
-                if (started == null)
-                    RecordRecoveryError("RecoverOllamaProcessDirectAsync", null, $"Process.Start returned null for {exeToStart} serve");
-            }
-            catch (Exception ex)
-            {
-                RecordRecoveryError("RecoverOllamaProcessDirectAsync(ollama serve)", ex);
-            }
-
-            for (int i = 0; i < 10 && !ct.IsCancellationRequested; i++)
-            {
-                await Task.Delay(1000, ct);
-                try
-                {
-                    using var verifyResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
-                    if (verifyResp.IsSuccessStatusCode) { alreadyUp = true; break; }
-                }
-                catch { }
-            }
-
-            if (!alreadyUp && !ct.IsCancellationRequested && File.Exists(ollamaAppExe))
-            {
-                try
-                {
-                    using var startedApp = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = ollamaAppExe,
-                        WorkingDirectory = Path.GetDirectoryName(ollamaAppExe) ?? "",
-                        UseShellExecute = true
-                    });
-                    if (startedApp == null)
-                        RecordRecoveryError("RecoverOllamaProcessDirectAsync", null, $"Process.Start returned null for {ollamaAppExe}");
-                    for (int i = 0; i < 8 && !ct.IsCancellationRequested; i++)
-                    {
-                        await Task.Delay(1000, ct);
-                        try
-                        {
-                            using var verifyResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
-                            if (verifyResp.IsSuccessStatusCode) { alreadyUp = true; break; }
-                        }
-                        catch { }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    RecordRecoveryError("RecoverOllamaProcessDirectAsync(ollama app)", ex);
-                }
-            }
-        }
-
-        if (alreadyUp && !ct.IsCancellationRequested && !IsTrainingLocked())
-        {
-            _ = Task.Run(() => PrewarmActiveModelAsync(ct), ct);
-        }
-        return alreadyUp;
-    }
-
-    private async Task<bool> AnyLlamaSlotProcessingAsync(CancellationToken ct)
-    {
-        try
-        {
-            using var resp = await _livenessHttp.GetAsync("http://127.0.0.1:11436/slots", ct);
-            if (!resp.IsSuccessStatusCode) return false;
-            var json = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return false;
-            foreach (var slot in doc.RootElement.EnumerateArray())
-            {
-                if (slot.TryGetProperty("is_processing", out var ip) && ip.ValueKind == JsonValueKind.True)
-                    return true;
-                if (slot.TryGetProperty("state", out var st) && st.ValueKind == JsonValueKind.Number && st.GetInt32() != 0)
-                    return true;
-            }
-        }
-        catch { }
-        return false;
     }
 
     private async Task RecoverOllamaAfterStopAsync(CancellationToken ct)
@@ -3565,58 +3466,22 @@ public sealed partial class LanStatsServer : IDisposable
     private DateTime _lastLivenessProbeUtc = DateTime.UtcNow;
     private readonly HttpClient _livenessHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
 
-    internal static async Task<bool> ProbeLlamaServerHealthAsync(
-        HttpClient http,
-        string routerHealthUrl,
-        string engineHealthUrl,
-        CancellationToken ct)
-    {
-        using var routerResp = await http.GetAsync(routerHealthUrl, ct);
-        if (!routerResp.IsSuccessStatusCode) return false;
-        using var engineResp = await http.GetAsync(engineHealthUrl, ct);
-        return engineResp.IsSuccessStatusCode;
-    }
-
     private async Task CheckInferenceLivenessAsync(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested || IsTrainingLocked() || IsClusterOrchestratedInference() || _llamaLoading) return;
+        if (ct.IsCancellationRequested || IsTrainingLocked() || _llamaLoading) return;
         var mode = GetConfiguredEngineMode();
         if (mode == "canary") return;
-        if (!_ollamaOnline || _latestModels.Count == 0 || _latestGpu.UtilizationPct >= 5) return;
+        if (!_inferenceOnline || _latestModels.Count == 0 || _latestGpu.UtilizationPct >= 5) return;
         if (Interlocked.CompareExchange(ref _livenessInFlight, 1, 0) != 0) return;
         _lastLivenessProbeUtc = DateTime.UtcNow;
         try
         {
-            if (mode == "oflo-engine" || mode == "llama-server")
+            if (await ProbeInferenceHealthAsync(mode, ct))
             {
-                // Zero-token health probe: NEVER POST /api/chat in native engine mode (prevents Slot 0 KV-cache eviction).
-                if (await ProbeLlamaServerHealthAsync(_livenessHttp, RouterHealthUrlOverride, EngineHealthUrlOverride, ct))
-                {
-                    _livenessFailStreak = 0;
-                    return;
-                }
-                _livenessFailStreak++;
+                _livenessFailStreak = 0;
+                return;
             }
-            else
-            {
-                var bodyJson = JsonSerializer.Serialize(new
-                {
-                    model = ResolvePrewarmModelName(),
-                    messages = new[] { new { role = "user", content = "1" } },
-                    stream = false,
-                    think = false,
-                    keep_alive = "60m",
-                    options = new { num_predict = 1, temperature = 0 }
-                });
-                using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
-                using var resp = await _livenessHttp.PostAsync("http://127.0.0.1:11434/api/chat", content, ct);
-                if (resp.IsSuccessStatusCode)
-                {
-                    _livenessFailStreak = 0;
-                    return;
-                }
-                _livenessFailStreak++;
-            }
+            _livenessFailStreak++;
         }
         catch
         {
@@ -3633,28 +3498,7 @@ public sealed partial class LanStatsServer : IDisposable
             (DateTime.UtcNow - _lastRecoveryAttemptUtc).TotalSeconds >= 60)
         {
             _livenessFailStreak = 0;
-            if (mode == "llama-server")
-            {
-                await TryAutoRecoverInferenceAsync(ct);
-                return;
-            }
-            try
-            {
-                foreach (var pname in new[] { "llama-server", "ollama" })
-                {
-                    foreach (var p in Process.GetProcessesByName(pname))
-                    {
-                        try { p.Kill(entireProcessTree: true); } catch { }
-                        finally { p.Dispose(); }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                RecordRecoveryError("CheckInferenceLivenessAsync(kill)", ex);
-            }
-            await Task.Delay(1500, ct);
-            await TryAutoRecoverInferenceAsync(ct, bypassBackoff: true);
+            await TryAutoRecoverInferenceAsync(ct);
         }
     }
 
@@ -3662,25 +3506,10 @@ public sealed partial class LanStatsServer : IDisposable
     {
         try
         {
-            string? body = null;
-            foreach (var url in new[] { "http://127.0.0.1:11436/metrics", "http://127.0.0.1:11434/metrics" })
-            {
-                try
-                {
-                    using var resp = await LlamaMetricsHttp.GetAsync(url, ct).ConfigureAwait(false);
-                    if (resp.IsSuccessStatusCode)
-                    {
-                        string text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                        if (text.Contains("llamacpp:tokens_predicted_total", StringComparison.Ordinal))
-                        {
-                            body = text;
-                            break;
-                        }
-                    }
-                }
-                catch { }
-            }
-            if (string.IsNullOrEmpty(body)) return;
+            using var resp = await LlamaMetricsHttp.GetAsync("http://127.0.0.1:11434/metrics", ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return;
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!body.Contains("llamacpp:tokens_predicted_total", StringComparison.Ordinal)) return;
 
             double predTokens = -1;
             double predSec = -1;
@@ -3773,12 +3602,7 @@ public sealed partial class LanStatsServer : IDisposable
                             if (inferenceHealthy)
                             {
                                 RecordHealthyInferenceProbe();
-                                if (engineMode == "ollama" && _latestModels.Count == 0 && _latestGpu.Available && _latestGpu.VramTotalMb >= 20000 &&
-                                    (DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds >= 90)
-                                {
-                                    _ = Task.Run(() => PrewarmActiveModelAsync(ct), ct);
-                                }
-                                else if (!_llamaLoading && _latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
+                                if (!_llamaLoading && _latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
                                     (DateTime.UtcNow - _lastLivenessProbeUtc).TotalSeconds >= 60 &&
                                     GetSnapshot().ActiveSlots == 0)
                                 {
@@ -3804,8 +3628,7 @@ public sealed partial class LanStatsServer : IDisposable
                     {
                         Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
                         _livenessFailStreak = 0;
-                        if (engineMode == "llama-server"
-                            && !File.Exists(EffectiveStopFlagPath)
+                        if (!File.Exists(EffectiveStopFlagPath)
                             && !File.Exists(EffectivePauseForQueryPath)
                             && Interlocked.CompareExchange(ref _loraDrainDoneForWindow, 1, 0) == 0)
                         {
@@ -3830,154 +3653,68 @@ public sealed partial class LanStatsServer : IDisposable
         bool loadingNow = false;
         List<OllamaModelInfo>? discoveredModels = null;
 
-        // 1. Check jstack-router first (authoritative when running llama-server or cluster pipeline)
-        try
+        // 1. Authoritative Rust control plane (:11438/oflo/control/snapshot)
+        if (ShouldProxyControlPlane())
         {
-            using var routerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            routerCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
-            using var routerResp = await _http.GetAsync("http://127.0.0.1:11434/router/status", routerCts.Token);
-            if (routerResp.IsSuccessStatusCode)
+            var (reached, statusLine, body) = await TryProxyControlPlaneJsonAsync(
+                "GET", "/oflo/control/snapshot", null, ct, TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
+            if (reached && statusLine.StartsWith("200", StringComparison.Ordinal))
             {
-                onlineNow = true;
-                var routerJson = await routerResp.Content.ReadAsStringAsync(routerCts.Token);
-                string routerEngine = "";
-                try
+                var ctrlSnap = ControlPlaneSnapshot.ParseFlexibleJson(body);
+                if (ctrlSnap != null)
                 {
-                    using var doc = JsonDocument.Parse(routerJson);
-                    if (doc.RootElement.TryGetProperty("engine", out var engEl) && engEl.ValueKind == JsonValueKind.String)
-                        routerEngine = engEl.GetString() ?? "";
-                }
-                catch { }
-
-                // Check llama-server (:11436) OR oflo-verifyd (:11441) directly for loaded model + loading state.
-                // Never claim online when jstack-router is alive but both local GPU backends are dead.
-                if (string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
-                {
-                    // Never trust HTTP 200 /router/status alone when router is in Ollama mode:
-                    // verify /router/health or /api/tags responds 2xx so dead Ollama is never false-green.
-                    bool ollamaHealthy = false;
-                    try
+                    Volatile.Write(ref _latestControlSnapshot, ctrlSnap);
+                    onlineNow = ctrlSnap.EffectiveServerOnline;
+                    loadingNow = ctrlSnap.IsStartingEngine;
+                    if (!string.IsNullOrWhiteSpace(ctrlSnap.ActiveModelId))
                     {
-                        using var rhCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        rhCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-                        using var rhResp = await _http.GetAsync(RouterHealthUrlOverride, rhCts.Token);
-                        if (rhResp.IsSuccessStatusCode)
+                        discoveredModels = new List<OllamaModelInfo>
                         {
-                            ollamaHealthy = true;
-                        }
-                        else if (rhResp.StatusCode == HttpStatusCode.NotFound || rhResp.StatusCode == HttpStatusCode.MethodNotAllowed)
-                        {
-                            using var tagsResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", rhCts.Token);
-                            ollamaHealthy = tagsResp.IsSuccessStatusCode;
-                        }
-                    }
-                    catch { }
-                    onlineNow = ollamaHealthy;
-                }
-                else
-                {
-                    bool engineAlive = false;
-                    bool verifydActive = false;
-                    if (string.Equals(routerEngine, "oflo-netcode-cluster", StringComparison.OrdinalIgnoreCase))
-                    {
-                        verifydActive = await TryProbeVerifydHealthAsync(ct);
-                        if (verifydActive)
-                        {
-                            engineAlive = true;
-                            loadingNow = false;
-                        }
-                    }
-                    if (!engineAlive)
-                    {
-                        try
-                        {
-                            using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                            healthCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-                            using var healthResp = await _http.GetAsync("http://127.0.0.1:11436/health", healthCts.Token);
-                            int code = (int)healthResp.StatusCode;
-                            if (healthResp.IsSuccessStatusCode)
+                            new()
                             {
-                                engineAlive = true;
-                                loadingNow = false;
+                                Name = ctrlSnap.ActiveModelId,
+                                SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
+                                ContextLength = 32768
                             }
-                            else if (code == 503)
-                            {
-                                engineAlive = true;
-                                loadingNow = true;
-                            }
-                        }
-                        catch { }
-                    }
-                    if (!engineAlive)
-                    {
-                        verifydActive = await TryProbeVerifydHealthAsync(ct);
-                        if (verifydActive)
-                        {
-                            engineAlive = true;
-                            loadingNow = false;
-                        }
-                    }
-
-                    onlineNow = engineAlive;
-                    if (engineAlive && !loadingNow)
-                    {
-                        discoveredModels = verifydActive
-                            ? BuildVerifydConfiguredModelList()
-                            : await TryReadLlamaServerModelsAsync(ct);
+                        };
                     }
                 }
             }
         }
-        catch { }
 
-        // 2. Check Ollama /api/ps (standalone Ollama or router proxying Ollama)
-        if (!onlineNow || discoveredModels == null)
-        {
-            try
-            {
-                using var psCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                psCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
-                using var psResp = await _http.GetAsync("http://127.0.0.1:11434/api/ps", psCts.Token);
-                if (psResp.IsSuccessStatusCode)
-                {
-                    onlineNow = true;
-                    var resp = await psResp.Content.ReadAsStringAsync(psCts.Token);
-                    var parsed = ParseOllamaPs(resp);
-                    if (parsed.Count > 0 || discoveredModels == null)
-                        discoveredModels = parsed;
-                }
-            }
-            catch { }
-        }
-
-        // 3. Fallback: probe llama-server :11436/health OR oflo-verifyd :11441/health directly
-        if (!onlineNow)
-        {
-            if (await TryProbeVerifydHealthAsync(ct))
-            {
-                onlineNow = true;
-                loadingNow = false;
-                discoveredModels = BuildVerifydConfiguredModelList();
-            }
-        }
+        // 2. Pure /v1/* jstack-router health fallback (zero :11436 direct engine probe, zero Ollama /api/ps)
         if (!onlineNow)
         {
             try
             {
-                using var llamaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                llamaCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
-                using var llamaResp = await _http.GetAsync("http://127.0.0.1:11436/health", llamaCts.Token);
-                int code = (int)llamaResp.StatusCode;
-                if (llamaResp.IsSuccessStatusCode)
+                using var routerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                routerCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                using var healthResp = await _http.GetAsync(RouterHealthUrlOverride, routerCts.Token);
+                if (healthResp.IsSuccessStatusCode)
                 {
                     onlineNow = true;
                     loadingNow = false;
-                    discoveredModels = await TryReadLlamaServerModelsAsync(ct);
+                    discoveredModels = await TryReadRouterV1ModelsAsync(ct);
                 }
-                else if (code == 503)
+                else if (healthResp.StatusCode == HttpStatusCode.ServiceUnavailable)
                 {
-                    onlineNow = true;
-                    loadingNow = true;
+                    string hBody = await healthResp.Content.ReadAsStringAsync(routerCts.Token);
+                    if (hBody.Contains("loading", StringComparison.OrdinalIgnoreCase)
+                        || hBody.Contains("reconfiguring", StringComparison.OrdinalIgnoreCase))
+                    {
+                        onlineNow = true;
+                        loadingNow = true;
+                    }
+                }
+                else if (healthResp.StatusCode == HttpStatusCode.NotFound || healthResp.StatusCode == HttpStatusCode.MethodNotAllowed)
+                {
+                    using var fallbackResp = await _http.GetAsync("http://127.0.0.1:11434/router/health", routerCts.Token);
+                    if (fallbackResp.IsSuccessStatusCode)
+                    {
+                        onlineNow = true;
+                        loadingNow = false;
+                        discoveredModels = await TryReadRouterV1ModelsAsync(ct);
+                    }
                 }
             }
             catch { }
@@ -3987,7 +3724,7 @@ public sealed partial class LanStatsServer : IDisposable
         if (onlineNow)
         {
             _inferenceOnlineMissStreak = 0;
-            _ollamaOnline = true;
+            _inferenceOnline = true;
             if (discoveredModels != null && discoveredModels.Count > 0)
                 _latestModels = discoveredModels;
             else if (!loadingNow && discoveredModels != null && _latestModels.Count == 0)
@@ -3995,7 +3732,6 @@ public sealed partial class LanStatsServer : IDisposable
         }
         else if (IsClusterReconfiguringNow())
         {
-            // Keep online state stable while Rust orchestrator restarts llama-server
             _inferenceOnlineMissStreak = 0;
         }
         else
@@ -4003,7 +3739,7 @@ public sealed partial class LanStatsServer : IDisposable
             _inferenceOnlineMissStreak++;
             if (_inferenceOnlineMissStreak >= 3)
             {
-                _ollamaOnline = false;
+                _inferenceOnline = false;
                 _latestModels = new();
             }
         }
@@ -4022,50 +3758,13 @@ public sealed partial class LanStatsServer : IDisposable
         }
     }
 
-    private async Task<bool> TryProbeVerifydHealthAsync(CancellationToken ct)
-    {
-        try
-        {
-            using var vCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            vCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
-            using var resp = await _http.GetAsync("http://127.0.0.1:11441/health", vCts.Token);
-            if (!resp.IsSuccessStatusCode) return false;
-            var json = await resp.Content.ReadAsStringAsync(vCts.Token);
-            using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.TryGetProperty("available", out var av)
-                && av.ValueKind == JsonValueKind.True;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private List<OllamaModelInfo> BuildVerifydConfiguredModelList()
-    {
-        string activeAlias = (OfloConfigStore?.Load()?.ActiveModel?.Tag ?? "").Trim();
-        if (string.IsNullOrEmpty(activeAlias) && _latestModels.Count > 0)
-            activeAlias = _latestModels[0].Name;
-        if (string.IsNullOrEmpty(activeAlias))
-            activeAlias = "local-speculative-model";
-        return new List<OllamaModelInfo>
-        {
-            new OllamaModelInfo
-            {
-                Name = activeAlias,
-                SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
-                ContextLength = 32768
-            }
-        };
-    }
-
-    private async Task<List<OllamaModelInfo>?> TryReadLlamaServerModelsAsync(CancellationToken ct)
+    private async Task<List<OllamaModelInfo>?> TryReadRouterV1ModelsAsync(CancellationToken ct)
     {
         try
         {
             using var modelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             modelCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-            using var resp = await _http.GetAsync("http://127.0.0.1:11436/v1/models", modelCts.Token);
+            using var resp = await _http.GetAsync("http://127.0.0.1:11434/v1/models", modelCts.Token);
             if (!resp.IsSuccessStatusCode) return null;
             var json = await resp.Content.ReadAsStringAsync(modelCts.Token);
             using var doc = JsonDocument.Parse(json);
@@ -4932,66 +4631,104 @@ public sealed partial class LanStatsServer : IDisposable
             return ("200 OK", JsonSerializer.Serialize(OfloConfigStore.Load()));
         }
 
-        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models")
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/control/snapshot")
         {
-            var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
-            if (catalog == null)
-                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
-            bool forceRefresh = rawQuery.Contains("refresh=1", StringComparison.OrdinalIgnoreCase)
-                || rawQuery.Contains("refresh=true", StringComparison.OrdinalIgnoreCase);
-            var cfg = OfloConfigStore?.Load();
-            long vramMb = ResolveEffectiveContributingVramMb(cfg);
-            var models = catalog.ScanInstalledModels(vramMb, modelsDirOverride: null, forceRefresh: forceRefresh).ToList();
-            string activeTag = cfg?.ActiveModel.Tag ?? "";
-            return ("200 OK", JsonSerializer.Serialize(new OfloModelsResponse(models, activeTag, vramMb)));
+            var (reached, proxyStatus, proxyBody) = await TryProxyControlPlaneJsonAsync(
+                "GET", "/oflo/control/snapshot", null, ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (reached)
+                return (proxyStatus, proxyBody);
+
+            var cfgNow = OfloConfigStore?.Load() ?? OfloConfig.Default;
+            var role = ControlPlaneRoleExtensions.FromOfloConfig(cfgNow);
+            bool healthy = await ProbeInferenceHealthAsync("oflo-engine", ct);
+            var lockState = EvaluateTrainingLockState();
+            var readiness = lockState.ActiveLocked
+                ? InferenceReadiness.TrainingLocked
+                : (_llamaLoading ? InferenceReadiness.Loading : (healthy ? InferenceReadiness.Ready : InferenceReadiness.Stopped));
+            var fallbackSnap = new ControlPlaneSnapshot(
+                StateVersion: (ulong)Math.Max(1, cfgNow.ConfigVersion),
+                DaemonEpoch: 1,
+                Role: role,
+                Readiness: readiness,
+                ControlOnline: true,
+                MachineName: string.IsNullOrWhiteSpace(cfgNow.MachineName) ? Environment.MachineName : cfgNow.MachineName,
+                LocalUtcOffsetSec: (int)TimeZoneInfo.Local.GetUtcOffset(DateTimeOffset.Now).TotalSeconds,
+                ActiveModelId: cfgNow.ActiveModel?.Tag ?? "",
+                RouterUrl: "http://127.0.0.1:11434",
+                CatalogVersion: 1,
+                Models: new List<UnifiedModelEntry>(),
+                ActiveDownloads: new List<HfDownloadProgress>(),
+                ClusterPeers: new List<ClusterPeerSummary>(),
+                UpdatedUtc: UtcNow());
+            return ("200 OK", JsonSerializer.Serialize(fallbackSnap));
         }
 
-        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/pull")
+        if (cleanPath.StartsWith("/oflo/models", StringComparison.OrdinalIgnoreCase))
         {
-            var catalog = OllamaCatalog;
-            if (catalog == null)
-                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
+            // Proxy all /oflo/models* routes cleanly to authoritative Rust control plane :11438
+            string fullPath = string.IsNullOrWhiteSpace(rawQuery) ? cleanPath : $"{cleanPath}?{rawQuery}";
+            var (reached, proxyStatus, proxyBody) = await TryProxyControlPlaneJsonAsync(
+                method, fullPath, bodyPart, ct, TimeSpan.FromSeconds(25)).ConfigureAwait(false);
+            if (reached)
+                return (proxyStatus, proxyBody);
 
-            OfloModelPullRequest? pullReq = null;
-            try { pullReq = JsonSerializer.Deserialize<OfloModelPullRequest>(bodyPart, _jsonOpts); }
-            catch { }
-            if (pullReq == null || string.IsNullOrWhiteSpace(pullReq.Tag))
-                return ("400 Bad Request", "{\"ok\":false,\"error\":\"model_tag_required\"}");
-
-            bool started = catalog.TryStartPullModel(pullReq.Tag, out var pullErr);
-            var pullState = catalog.GetPullState();
-            if (!started)
+            // Fast local fallback when :11438 is not running (e.g. offline/hermetic tests)
+            if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models")
             {
-                string st = pullErr.StartsWith("Already pulling", StringComparison.OrdinalIgnoreCase)
-                    ? "409 Conflict"
-                    : "400 Bad Request";
-                return (st, JsonSerializer.Serialize(new OfloModelPullStartResponse(false, pullReq.Tag, pullErr, pullState)));
+                var cfg = OfloConfigStore?.Load();
+                long vramMb = ResolveEffectiveContributingVramMb(cfg);
+                var models = new List<OllamaModelDescriptor>();
+                var unified = new List<UnifiedModelEntry>();
+                if (ModelCatalog != null && (ModelCatalog.ModelDirsOverride != null || (cfg?.GgufModelDirs?.Count ?? 0) > 0))
+                {
+                    unified = ModelCatalog.ScanUnifiedModels(vramMb).ToList();
+                    models = unified.Select(u => u.ToDescriptor(vramMb)).ToList();
+                }
+                string activeTag = cfg?.ActiveModel.Tag ?? "";
+                if (!string.IsNullOrWhiteSpace(activeTag)
+                    && !models.Any(m => m.Tag.Equals(activeTag, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var am = cfg!.ActiveModel;
+                    var slotPreview = StrataPlanClient.BuildPreviewSlotConfig(
+                        am.SizeBytes, am.Gguf, vramMb,
+                        mode: SlotAllocationMode.Auto, manualCount: 4, kvCacheType: "auto");
+                    models.Insert(0, new OllamaModelDescriptor(
+                        Tag: am.Tag,
+                        Digest: am.Digest ?? "",
+                        Family: string.IsNullOrWhiteSpace(am.Family) ? "unknown" : am.Family,
+                        ParamSize: string.IsNullOrWhiteSpace(am.ParamSize) ? "unknown" : am.ParamSize,
+                        Quant: string.IsNullOrWhiteSpace(am.Quant) ? "GGUF" : am.Quant,
+                        SizeBytes: am.SizeBytes,
+                        NativeContextLength: am.NativeContextLength > 0 ? am.NativeContextLength : 32768,
+                        ShardPaths: am.GgufPaths ?? Array.Empty<string>(),
+                        ShardDigests: string.IsNullOrWhiteSpace(am.Digest) ? Array.Empty<string>() : new[] { am.Digest },
+                        Capabilities: am.Capabilities ?? ModelCapabilityFlags.SafeDefault,
+                        Gguf: am.Gguf,
+                        AutoSlotPreview: slotPreview));
+                }
+                return ("200 OK", JsonSerializer.Serialize(new OfloModelsResponse(models, activeTag, vramMb, 1, unified)));
             }
-            return ("200 OK", JsonSerializer.Serialize(new OfloModelPullStartResponse(true, pullReq.Tag, $"Started pull for {pullReq.Tag}.", pullState)));
-        }
 
-        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/pull-status")
-        {
-            var state = OllamaCatalog?.GetPullState()
-                ?? new ModelPullState(false, "", "Idle", null, null, UtcNow());
-            return ("200 OK", JsonSerializer.Serialize(state));
-        }
+            if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/downloads")
+            {
+                return ("200 OK", "{\"downloads\":[]}");
+            }
 
-        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/delete")
-        {
-            var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
-            if (catalog == null)
-                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
+            if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/delete")
+            {
+                var catalog = ModelCatalog ?? (OfloConfigStore != null ? new GgufModelCatalog(OfloConfigStore) : null);
+                if (catalog == null)
+                    return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"model_catalog_unavailable\"}");
+                OfloModelPullRequest? delReq = null;
+                try { delReq = JsonSerializer.Deserialize<OfloModelPullRequest>(bodyPart, _jsonOpts); } catch { }
+                if (delReq == null || string.IsNullOrWhiteSpace(delReq.Tag))
+                    return ("400 Bad Request", "{\"ok\":false,\"error\":\"model_tag_required\"}");
+                bool ok = catalog.DeleteModel(delReq.Tag, out var delMsg);
+                string status = ok ? "200 OK" : (delMsg.Contains("not found", StringComparison.OrdinalIgnoreCase) ? "404 Not Found" : "409 Conflict");
+                return (status, JsonSerializer.Serialize(new { ok, tag = delReq.Tag, message = delMsg }));
+            }
 
-            OfloModelPullRequest? delReq = null;
-            try { delReq = JsonSerializer.Deserialize<OfloModelPullRequest>(bodyPart, _jsonOpts); }
-            catch { }
-            if (delReq == null || string.IsNullOrWhiteSpace(delReq.Tag))
-                return ("400 Bad Request", "{\"ok\":false,\"error\":\"model_tag_required\"}");
-
-            bool ok = catalog.DeleteModel(delReq.Tag, out var delMsg);
-            string status = ok ? "200 OK" : (delMsg.Contains("not found", StringComparison.OrdinalIgnoreCase) ? "404 Not Found" : "409 Conflict");
-            return (status, JsonSerializer.Serialize(new { ok, tag = delReq.Tag, message = delMsg }));
+            return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"control_plane_unavailable\",\"message\":\"Local Rust control plane (:11438) is not reachable.\"}");
         }
 
         if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/model")
@@ -5010,11 +4747,11 @@ public sealed partial class LanStatsServer : IDisposable
                 slotMode: modelReq.SlotMode,
                 manualSlots: modelReq.ManualSlots,
                 kvCacheType: modelReq.KvCacheType,
-                allowOllamaFallback: modelReq.AllowOllamaFallback,
                 restartEngine: modelReq.RestartEngine,
                 ct: ct,
                 contextMode: modelReq.ContextMode,
-                manualContextTokens: modelReq.ManualContextTokens);
+                manualContextTokens: modelReq.ManualContextTokens,
+                strataMode: modelReq.StrataMode);
 
             string st = res.Ok
                 ? "200 OK"
@@ -5040,11 +4777,11 @@ public sealed partial class LanStatsServer : IDisposable
                 slotMode: slotsReq.Mode,
                 manualSlots: slotsReq.ManualCount,
                 kvCacheType: slotsReq.KvCacheType,
-                allowOllamaFallback: true,
                 restartEngine: slotsReq.RestartEngine,
                 ct: ct,
                 contextMode: slotsReq.ContextMode,
-                manualContextTokens: slotsReq.ManualContextTokens);
+                manualContextTokens: slotsReq.ManualContextTokens,
+                strataMode: slotsReq.StrataMode);
 
             return (res.Ok ? "200 OK" : "500 Internal Server Error", JsonSerializer.Serialize(res));
         }
@@ -6506,6 +6243,19 @@ public sealed partial class LanStatsServer : IDisposable
             return;
         }
 
+        // Proxy /oflo/engine/ensure cleanly to authoritative Rust control plane :11438 forwarding runMicroProbe: true
+        if (ShouldProxyControlPlane())
+        {
+            string forwardPayload = "{\"runMicroProbe\":true}";
+            var (reached, proxyStatus, proxyBody) = await TryProxyControlPlaneJsonAsync(
+                "POST", "/oflo/engine/ensure", forwardPayload, _cts.Token, TimeSpan.FromSeconds(45)).ConfigureAwait(false);
+            if (reached)
+            {
+                await WriteResponseAsync(stream, proxyStatus, proxyBody);
+                return;
+            }
+        }
+
         string engineMode = GetConfiguredEngineMode();
         bool healthy = await ProbeInferenceHealthAsync(engineMode, _cts.Token);
         if (!healthy)
@@ -6523,6 +6273,7 @@ public sealed partial class LanStatsServer : IDisposable
             ok = healthy,
             routerHealthy = healthy,
             engineMode,
+            runMicroProbe = true,
             message = healthy
                 ? $"Inference router healthy ({engineMode})."
                 : $"Inference router did not respond after ensure ({engineMode}); check local firewall or engine logs."
@@ -6801,7 +6552,6 @@ public sealed partial class LanStatsServer : IDisposable
         var listener = Interlocked.Exchange(ref _listener, null);
         try { listener?.Stop(); } catch { }
         _http.Dispose();
-        _prewarmHttp.Dispose();
         _livenessHttp.Dispose();
         _clusterProxyHttp.Dispose();
         _clusterTrainHttp.Dispose();

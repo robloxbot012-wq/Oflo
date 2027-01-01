@@ -13,17 +13,26 @@ pub mod hybrid_exec;
 pub mod ple_gather;
 pub mod pool;
 
-pub use detect::{detect_cpu_features, CpuFeatures, CpuVendor, SimdTier};
+pub use detect::{
+    detect_cpu_features, query_physical_core_topology, CpuFeatures, CpuVendor,
+    PhysicalCoreAffinity, SimdTier,
+};
 pub use hybrid_exec::{
-    compute_dense_split, execute_dense_cpu_split, CpuExpertTask, DenseSplitPlan,
-    ExpertWeightsView, HybridMoeExecutor,
+    compute_dense_col_split, compute_dense_split, compute_optimal_dense_col_split,
+    compute_optimal_dense_split, execute_dense_cpu_col_split, execute_dense_cpu_col_split_batch,
+    execute_dense_cpu_split, execute_dense_cpu_split_batch, execute_dense_layer_strip_gemv,
+    execute_dense_layer_strip_gemv_m1, merge_dense_col_split, CpuExpertTask, DenseColSplitPlan,
+    DenseLayerStripDesc, DenseSplitBandwidthProfile, DenseSplitPlan, ExpertWeightsView,
+    HybridMoeExecutor,
 };
 pub use ple_gather::{
     dequant_iq4nl_row, gather_engram_ngram, gather_ple_iq4nl_16head_reduced,
     gather_ple_iq4nl_heads, hash_ngram_head, EngramTableConfig, LookupQuant, PleTableConfig,
     IQ4_NL_BLOCK_BYTES, QWEN4_PLE_HEADS, QWEN4_PLE_ROW_DIM,
 };
-pub use pool::{cpu_pause, PoolConfig, SpinPool};
+pub use pool::{
+    calibrate_hot_spin_iters_uncached, calibrated_hot_spin_iters, cpu_pause, PoolConfig, SpinPool,
+};
 
 pub use oflo_tensor::{QuantCapabilityMask, QuantFormat};
 
@@ -1128,7 +1137,8 @@ mod tests {
         let elapsed = t0.elapsed().as_secs_f64();
         let gbps = ((tiled.len() * iters) as f64) / elapsed / 1e9;
         assert!(y.iter().all(|v| v.is_finite()));
-        assert!(gbps > 0.1, "unexpectedly low throughput: {gbps:.2} GB/s");
+        let min_gbps = if cfg!(debug_assertions) { 0.01 } else { 0.1 };
+        assert!(gbps > min_gbps, "unexpectedly low throughput: {gbps:.2} GB/s");
     }
 
     #[test]

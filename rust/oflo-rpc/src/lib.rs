@@ -210,4 +210,159 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
     }
+
+    #[tokio::test]
+    async fn load_plan_strict_digest_stage_range_and_explicit_framing_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct MismatchDigestExecutor;
+        impl StageExecutor for MismatchDigestExecutor {
+            fn device_name(&self) -> String {
+                "TestWorker".to_string()
+            }
+            fn free_vram_mb(&self) -> u64 {
+                8192
+            }
+            fn load_plan(
+                &self,
+                plan: &LoadPlanRequest,
+            ) -> Result<LoadPlanResponse, (RpcErrorCode, String)> {
+                Ok(LoadPlanResponse {
+                    stage_id: plan.stage_id,
+                    layer_start: plan.layer_start,
+                    layer_end: plan.layer_end,
+                    hidden_dim: 2048,
+                    vocab_size: 32000,
+                    arch_name: "test".to_string(),
+                    device_name: "TestWorker".to_string(),
+                    ready: true,
+                    // Intentionally return a different contract_digest than requested.
+                    contract_digest: [0x22; 32],
+                })
+            }
+            fn forward_stage(
+                &self,
+                header: &RpcStageFrameHeader,
+                input_payload: &[u8],
+                out_payload: &mut Vec<u8>,
+            ) -> Result<RpcStageFrameHeader, (RpcErrorCode, String)> {
+                out_payload.clear();
+                out_payload.extend_from_slice(input_payload);
+                let mut resp = *header;
+                resp.op_kind = OpKind::ResponseOk;
+                resp.flags |= flags::IS_RESPONSE;
+                resp.payload_bytes = input_payload.len() as u32;
+                Ok(resp)
+            }
+            fn kv_rollback(
+                &self,
+                _seq_id: u32,
+                _payload: KvRollbackPayload,
+            ) -> Result<(), (RpcErrorCode, String)> {
+                Ok(())
+            }
+            fn checkpoint_ssm(
+                &self,
+                _seq_id: u32,
+                _payload: CheckpointSsmPayload,
+            ) -> Result<u16, (RpcErrorCode, String)> {
+                Ok(0)
+            }
+        }
+
+        let server = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                min_cluster_epoch: 1,
+                ratchet_epoch: true,
+                ..RpcServerConfig::default()
+            },
+            Arc::new(MismatchDigestExecutor),
+        )
+        .await
+        .expect("spawn server");
+
+        let mut client = OfloRpcClient::connect(server.local_addr, 1)
+            .await
+            .expect("connect");
+
+        // 1. Invalid layer_start >= layer_end is rejected cleanly.
+        let bad_range = client
+            .load_plan(&LoadPlanRequest {
+                stage_id: 1,
+                model_path: "model.gguf".into(),
+                layer_start: 20,
+                layer_end: 20,
+                max_context: 8192,
+                wire_dtype: WireDtype::F32,
+                device_hint: "CPU".into(),
+                vram_budget_mb: 0,
+                contract_digest: [0x11; 32],
+            })
+            .await;
+        assert!(
+            matches!(bad_range, Err(ProtocolError::InvalidPayload(_))),
+            "expected InvalidPayload for empty layer range, got {bad_range:?}"
+        );
+
+        // 2. Strict contract_digest mismatch returns ContractMismatch (OFLO_ERR_CONTRACT_MISMATCH).
+        let mismatch = client
+            .load_plan(&LoadPlanRequest {
+                stage_id: 1,
+                model_path: "model.gguf".into(),
+                layer_start: 10,
+                layer_end: 20,
+                max_context: 8192,
+                wire_dtype: WireDtype::F32,
+                device_hint: "CPU".into(),
+                vram_budget_mb: 0,
+                contract_digest: [0x11; 32],
+            })
+            .await;
+        match mismatch {
+            Err(ProtocolError::RemoteError(err)) => {
+                assert_eq!(err.code, RpcErrorCode::ContractMismatch);
+                assert_eq!(err.code.diagnostic_code(), "OFLO_ERR_CONTRACT_MISMATCH");
+            }
+            other => panic!("expected RemoteError(ContractMismatch), got {other:?}"),
+        }
+
+        // 3. Malformed wire header receives an explicit ResponseErr frame instead of silent EOF.
+        let mut raw = tokio::net::TcpStream::connect(server.local_addr)
+            .await
+            .expect("raw connect");
+        let mut bad_hdr = [0u8; OFRP_HEADER_BYTES];
+        bad_hdr[0..4].copy_from_slice(b"NOPE");
+        raw.write_all(&bad_hdr).await.unwrap();
+        let mut resp_hdr_bytes = [0u8; OFRP_HEADER_BYTES];
+        raw.read_exact(&mut resp_hdr_bytes)
+            .await
+            .expect("server must send explicit error frame on bad magic");
+        let resp_hdr = RpcStageFrameHeader::decode(&resp_hdr_bytes).expect("decode error header");
+        assert_eq!(resp_hdr.op_kind, OpKind::ResponseErr);
+        assert!(
+            server
+                .metrics
+                .protocol_errors
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        );
+
+        // 4. Truncated mid-frame drop (recv returned 0) increments unexpected_eof_drops.
+        let mut trunc = tokio::net::TcpStream::connect(server.local_addr)
+            .await
+            .expect("trunc connect");
+        trunc.write_all(b"OFRP\x02\x00").await.unwrap();
+        drop(trunc);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            server
+                .metrics
+                .unexpected_eof_drops
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        );
+
+        server.shutdown().await;
+    }
 }

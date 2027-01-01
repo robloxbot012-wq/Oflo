@@ -96,7 +96,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "Rust toolchain ('cargo') not found on PATH. Install rustup from https://rustup.rs/ and retry."
 }
 
-Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node..." -ForegroundColor Cyan
+Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-engine, oflo-rpc, oflo-bench..." -ForegroundColor Cyan
 $prevRustFlags = $env:RUSTFLAGS
 try {
     if (-not $DebugBuild -and [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {

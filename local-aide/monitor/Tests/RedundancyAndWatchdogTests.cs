@@ -202,11 +202,10 @@ public sealed class RedundancyAndWatchdogTests
             Assert.False(await srv.RunInferenceWatchdogTickAsync(probeHealthy: false));
             Assert.Equal(2, calls.Count);
 
-            // Past 30s backoff (+11s = +31s total) -> 3rd llama-server failure within 10 minutes -> automatic failover to "--engine ollama"!
+            // Past 30s backoff (+11s = +31s total) -> 3rd failure within 10 minutes -> automatic escalation to "--ensure --force-track cpu"!
             fakeNow = fakeNow.AddSeconds(11);
             Assert.True(await srv.RunInferenceWatchdogTickAsync(probeHealthy: false));
-            Assert.Equal(new[] { "--ensure", "--ensure", "--engine ollama" }, calls);
-            Assert.Equal("ollama", activeEngineMode);
+            Assert.Equal(new[] { "--ensure", "--ensure", "--ensure --force-track cpu" }, calls);
             Assert.Equal(0, srv.ConsecutiveInferenceFailures);
             Assert.Equal(0, srv.RecentLlamaFailureCount);
         }
@@ -256,12 +255,12 @@ public sealed class RedundancyAndWatchdogTests
             await srv.RunInferenceWatchdogTickAsync(true);
             Assert.Equal(0, srv.ConsecutiveInferenceFailures);
 
-            // Crash 3 at t=6m (3 crashes within 10 minutes!) -> fails over to --engine ollama
+            // Crash 3 at t=6m (3 crashes within 10 minutes!) -> escalates to --ensure --force-track cpu
             fakeNow = fakeNow.AddMinutes(3);
             await srv.RunInferenceWatchdogTickAsync(false);
             await srv.RunInferenceWatchdogTickAsync(false);
 
-            Assert.Equal(new[] { "--ensure", "--ensure", "--engine ollama" }, calls);
+            Assert.Equal(new[] { "--ensure", "--ensure", "--ensure --force-track cpu" }, calls);
 
             // Rolling 10-minute window ages out old failures: 2 failures > 10m apart stay on --ensure
             var agingCalls = new List<string>();

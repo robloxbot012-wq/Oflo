@@ -89,8 +89,8 @@ Assert-Equal -Actual $parsedGpus[0]['eventReasons'] -Expected 'clocks_event_reas
 
 Write-Host '=== 4. Allowlist, CommandLine Protection & Boundary Validation ===' -ForegroundColor Cyan
 $cfg = Get-DefaultServerModeConfig
-Assert-True -Condition (Test-ProtectedProcess -ProcessName 'llama-server' -CommandLine '' -Config $cfg) -Message 'Protects llama-server process'
-Assert-True -Condition (Test-ProtectedProcess -ProcessName 'node' -CommandLine 'node C:\local-aide\engine\llama-router.mjs' -Config $cfg) -Message 'Protects node.exe running llama-router.mjs via CmdLine regex'
+Assert-True -Condition (Test-ProtectedProcess -ProcessName 'oflo-engine' -CommandLine '' -Config $cfg) -Message 'Protects oflo-engine process'
+Assert-True -Condition (Test-ProtectedProcess -ProcessName 'oflo-rpc' -CommandLine '' -Config $cfg) -Message 'Protects oflo-rpc process'
 Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'node' -CommandLine '"C:\Program Files\Adobe\Adobe Creative Cloud Experience\libs\node.exe" main.js' -Config $cfg)) -Message 'Does NOT falsely protect Adobe Creative Cloud node.exe'
 Assert-True -Condition (Test-ProtectedService -ServiceName 'sshd' -Config $cfg) -Message 'Protects sshd service'
 Assert-True -Condition (Test-ProtectedService -ServiceName 'WireGuardTunnel$iphone' -Config $cfg) -Message 'Protects WireGuard* wildcard service'
@@ -99,10 +99,10 @@ Assert-True -Condition (-not (Test-ValidDefenderPath 'C:\')) -Message 'Rejects b
 Assert-True -Condition (-not (Test-ValidDefenderPath 'C:\Windows\System32')) -Message 'Rejects C:\Windows Defender exclusion'
 Assert-True -Condition (Test-ValidDefenderPath 'D:\ai-models\training') -Message 'Accepts targeted AI folder Defender exclusion'
 Assert-True -Condition (-not (Test-ValidDefenderProcess 'C:\Program Files\nodejs\node.exe')) -Message 'Rejects generic interpreter node.exe Defender exclusion'
-Assert-True -Condition (Test-ValidDefenderProcess 'C:\Ollama\llama-server.exe') -Message 'Accepts targeted llama-server.exe Defender exclusion'
+Assert-True -Condition (Test-ValidDefenderProcess 'C:\Oflo\rust\bin\oflo-engine.exe') -Message 'Accepts targeted oflo-engine.exe Defender exclusion'
 
 # Core Oflo & inference protected processes
-foreach ($coreProc in @('Oflo', 'oflo-mcp', 'jstack-router', 'llama-server', 'ollama')) {
+foreach ($coreProc in @('Oflo', 'oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-mcp', 'oflo-verifyd')) {
     Assert-True -Condition (Test-ProtectedProcess -ProcessName $coreProc -CommandLine '' -Config $cfg) -Message "CoreProtectedProcesses protects $coreProc"
 }
 
@@ -253,8 +253,8 @@ try {
     $requiredProtected = @(
         'explorer', 'dwm', 'csrss', 'wininit', 'winlogon', 'lsass', 'services', 'smss',
         'svchost', 'sihost', 'ShellExperienceHost', 'StartMenuExperienceHost', 'TextInputHost',
-        'RuntimeBroker', 'sshd', 'tailscaled', 'wireguard', 'Oflo', 'oflo-mcp',
-        'jstack-router', 'jstack-fast', 'llama-server', 'ollama'
+        'RuntimeBroker', 'sshd', 'wireguard', 'Oflo', 'oflo-engine', 'oflo-rpc', 'oflo-mcp',
+        'oflo-verifyd', 'jstack-router', 'jstack-fast'
     )
     foreach ($pp in $requiredProtected) {
         Assert-True -Condition (Test-ProtectedProcess -ProcessName $pp -CommandLine '' -Config $cfg) -Message "Protected allowlist includes $pp"
@@ -340,19 +340,19 @@ try {
         }
     }
 
-    Write-Host '=== 9. Cluster Appliance (OfloNode) Protected Binaries, Private Firewall Ports & Sweeper ===' -ForegroundColor Cyan
+    Write-Host '=== 9. Cluster Appliance Protected Binaries, Private Firewall Ports & Sweeper ===' -ForegroundColor Cyan
 
     # 9a. Cluster binaries strictly protected (with and without .exe)
-    foreach ($clusterBin in @('oflo-node.exe', 'OfloNode.exe', 'rpc-server.exe', 'ggml-rpc-server.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'oflo-node', 'OfloNode', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd')) {
+    foreach ($clusterBin in @('Oflo.exe', 'oflo-engine.exe', 'oflo-rpc.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'Oflo', 'oflo-engine', 'oflo-rpc', 'oflo-verifyd', 'oflo-mcp', 'jstack-router')) {
         Assert-True -Condition (Test-ProtectedProcess -ProcessName $clusterBin -CommandLine '' -Config $cfg) -Message "Strict Protected Allowlist protects $clusterBin"
     }
 
-    # 9b. Private LAN cluster firewall ports (:11438, :50052, :11440) open; loopback-only ports never exposed; strictly Private profile
-    foreach ($cPort in @(11434, 11435, 11437, 11438, 11440, 50052)) {
+    # 9b. Private LAN cluster firewall ports (:11438, :50052) open; loopback-only and legacy :11440 never exposed; strictly Private profile
+    foreach ($cPort in @(11434, 11435, 11437, 11438, 50052)) {
         Assert-True -Condition (@($cfg['firewallPorts']) -contains $cPort) -Message "Default firewallPorts includes Private LAN port $cPort"
     }
-    foreach ($loopbackPort in @(11436, 11439, 11441, 50053)) {
-        Assert-True -Condition (@($cfg['firewallPorts']) -notcontains $loopbackPort) -Message "Default firewallPorts NEVER opens loopback-only port $loopbackPort"
+    foreach ($loopbackPort in @(11436, 11439, 11440, 11441, 50053)) {
+        Assert-True -Condition (@($cfg['firewallPorts']) -notcontains $loopbackPort) -Message "Default firewallPorts NEVER opens loopback/legacy port $loopbackPort"
     }
     $fwPath = Join-Path $repoRoot 'scripts\configure-firewall.ps1'
     $fwSrc = [System.IO.File]::ReadAllText($fwPath, [System.Text.Encoding]::UTF8)
@@ -422,10 +422,10 @@ try {
         allowThisHost            = $true
         protectedProcesses       = @('firefox.exe')
         customAllowlistProcesses = @('spotify.exe', 'discord.exe')
-        extraKillProcesses       = @('oflo-node', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd', 'OfloNode', 'oflo-mcp', 'jstack-router', 'explorer')
+        extraKillProcesses       = @('oflo-engine', 'oflo-rpc', 'oflo-verifyd', 'Oflo', 'oflo-mcp', 'jstack-router', 'explorer')
     })
     $customCfg = Import-ServerModeConfig -ConfigPath $customLocalCfgPath
-    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'oflo-node.exe' -CommandLine '' -Config $customCfg) -Message 'Custom server-mode.local.json CANNOT weaken core protection of oflo-node.exe'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'oflo-engine.exe' -CommandLine '' -Config $customCfg) -Message 'Custom server-mode.local.json CANNOT weaken core protection of oflo-engine.exe'
     Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Spotify' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (spotify.exe) protects bare process name Spotify'
     Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Spotify.exe' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (spotify.exe) protects Spotify.exe'
     Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Discord' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (discord.exe) protects bare process name Discord'
@@ -447,7 +447,7 @@ try {
         }
         $nextPid++
     }
-    foreach ($prot in @('oflo-node.exe', 'OfloNode.exe', 'rpc-server.exe', 'ggml-rpc-server.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'llama-server.exe', 'explorer.exe', 'dwm.exe', 'NVDisplay.Container.exe')) {
+    foreach ($prot in @('oflo-engine.exe', 'oflo-rpc.exe', 'Oflo.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'explorer.exe', 'dwm.exe', 'NVDisplay.Container.exe')) {
         [void]$mockSweepProcs.Add([pscustomobject]@{
             ProcessId       = $nextPid
             ParentProcessId = 4
@@ -470,10 +470,10 @@ try {
     Assert-Equal -Actual ([double]$drySweep['estimatedReclaimedMb']) -Expected 2650.0 -Message 'ClusterAppliance sweep estimates exact total reclaim (2650 MB)'
     $wouldKillNames = @($drySweep['wouldKill'] | ForEach-Object { [string]$_['name'] })
     Assert-True -Condition ($wouldKillNames -notcontains 'spotify' -and $wouldKillNames -notcontains 'discord' -and $wouldKillNames -notcontains 'firefox') -Message 'User .exe-suffixed allowlist (spotify.exe, discord.exe, firefox.exe) excluded from wouldKill'
-    foreach ($neverKill in @('oflo-node', 'OfloNode', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd', 'oflo-mcp', 'jstack-router', 'llama-server', 'explorer', 'dwm', 'NVDisplay.Container')) {
+    foreach ($neverKill in @('oflo-engine', 'oflo-rpc', 'Oflo', 'oflo-verifyd', 'oflo-mcp', 'jstack-router', 'explorer', 'dwm', 'NVDisplay.Container')) {
         Assert-True -Condition ($wouldKillNames -notcontains $neverKill) -Message "Protected binary '$neverKill' NEVER appears in wouldKill even when injected in extraKillProcesses"
     }
-    Assert-True -Condition ([int]$drySweep['skippedProtectedCount'] -ge 10) -Message 'ClusterAppliance sweep reports skippedProtected entries for blocked binaries and .exe-suffixed user allowlist'
+    Assert-True -Condition ([int]$drySweep['skippedProtectedCount'] -ge 9) -Message 'ClusterAppliance sweep reports skippedProtected entries for blocked binaries and .exe-suffixed user allowlist'
 
     # 9e. End-to-end controller DryRun tests for Apply -ClusterAppliance, SweepProcesses, Reconcile, and Restore (zero disk mutations!)
     $clusterDryStateDir = Join-Path $tmpState 'cluster-dry'
@@ -506,7 +506,7 @@ try {
     $rollbackStateDir = Join-Path $tmpState 'rollback-check'
     $rbBase = Read-BaselineSnapshot -StateDir $rollbackStateDir
     $null = Save-BaselineKeyOnce -Baseline $rbBase -PathSegments @('power', 'originalSchemeGuid') -Value 'orig-scheme-guid-aaa'
-    $rbBase['firewallRulesAdded'] = @('ServerModeLanPort-11438', 'ServerModeLanPort-11440', 'ServerModeLanPort-50052')
+    $rbBase['firewallRulesAdded'] = @('ServerModeLanPort-11438', 'ServerModeLanPort-50052')
     Write-BaselineSnapshot -StateDir $rollbackStateDir -Baseline $rbBase
     $rbHashBefore = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $rollbackStateDir)
     $null = & (Join-Path $repoRoot 'restore-server-mode.ps1') -DryRun -ConfigPath $customLocalCfgPath -StateDir $rollbackStateDir -Json 2>&1
@@ -687,8 +687,8 @@ try {
     # 10d. Test-ProtectedProcess with real command lines & ram-optimizer.ps1 AST verification (-CommandLineByPid, never -CommandLine '')
     Assert-True -Condition (Test-ProtectedProcess -ProcessName 'python' -CommandLine 'C:\Offload\local-aide\training-staging\.venv\Scripts\python.exe -m torchrun train_sft.py --lora' -Config $cfg) -Message 'Test-ProtectedProcess protects python with real training CommandLine'
     Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'python' -CommandLine '' -Config $cfg)) -Message 'Test-ProtectedProcess returns false for python with empty CommandLine (proving real cmdline is required)'
-    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'node' -CommandLine 'node.exe C:\Offload\local-aide\engine\llama-router.mjs --port 11435' -Config $cfg) -Message 'Test-ProtectedProcess protects node with real llama-router.mjs CommandLine'
-    Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'node' -CommandLine '' -Config $cfg)) -Message 'Test-ProtectedProcess returns false for node with empty CommandLine (proving real cmdline is required)'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'wrapper' -CommandLine 'wrapper.exe --target oflo-engine --port 11436' -Config $cfg) -Message 'Test-ProtectedProcess protects process with oflo-engine CommandLine'
+    Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'wrapper' -CommandLine '' -Config $cfg)) -Message 'Test-ProtectedProcess returns false for wrapper with empty CommandLine (proving real cmdline is required)'
 
     $ramOptPath = Join-Path $repoRoot 'scripts\ram-optimizer.ps1'
     $ramTokens = $null

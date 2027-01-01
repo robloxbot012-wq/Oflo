@@ -1457,32 +1457,7 @@ public sealed class AutoUpdateService : IDisposable
                     }
                 }
 
-                // 7. Engine orchestrator + local-aide runtime scripts + full training-staging pipeline
-                string engDir = Path.Combine(installRoot, "local-aide", "engine");
-                if (Directory.Exists(engDir))
-                {
-                    foreach (string f in Directory.EnumerateFiles(engDir, "*", SearchOption.AllDirectories))
-                    {
-                        string rel = Path.GetRelativePath(engDir, f);
-                        AddFile(archive, f, $"local-aide/engine/{rel}");
-                    }
-                }
-                // 7b. Optional ggml-rpc & OpenMP runtime files (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe, libomp.dll)
-                // placed under engine-runtime/ so older appliers never invoke blocking llama-server probes.
-                string userEngineDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    "local-aide", "engine");
-                if (Directory.Exists(userEngineDir)
-                    && File.Exists(Path.Combine(userEngineDir, "ggml-rpc.dll")))
-                {
-                    foreach (string rpcFile in new[] { "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe", "libomp.dll" })
-                    {
-                        string rp = Path.Combine(userEngineDir, rpcFile);
-                        if (File.Exists(rp))
-                            AddFile(archive, rp, $"engine-runtime/{rpcFile}");
-                    }
-                }
-
+                // 7. Full training-staging pipeline (pure Rust engine binaries ship in rust/bin; zero legacy engine wrappers)
                 string tsDir = Path.Combine(installRoot, "local-aide", "training-staging");
                 if (Directory.Exists(tsDir))
                 {
@@ -2502,6 +2477,29 @@ function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
     return $false
 }}
 
+function Copy-CleanTree([string]$SrcRoot, [string]$DstRoot, [string[]]$ExcludeNames = @(), [string[]]$ExcludePatterns = @()) {{
+    if (-not $SrcRoot -or -not (Test-Path -LiteralPath $SrcRoot)) {{ return }}
+    New-Item -ItemType Directory -Path $DstRoot -Force | Out-Null
+    $srcFull = [System.IO.Path]::GetFullPath($SrcRoot).TrimEnd('\','/')
+    Get-ChildItem -LiteralPath $srcFull -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {{
+        $rel = $_.FullName.Substring($srcFull.Length).TrimStart('\','/')
+        if ([string]::IsNullOrWhiteSpace($rel)) {{ return }}
+        $segments = $rel -split '[\\/]'
+        $skip = $false
+        foreach ($seg in $segments) {{
+            if ($ExcludeNames -contains $seg) {{ $skip = $true; break }}
+        }}
+        if (-not $skip) {{
+            foreach ($pat in $ExcludePatterns) {{
+                if ($_.Name -like $pat) {{ $skip = $true; break }}
+            }}
+        }}
+        if ($skip) {{ return }}
+        $dstPath = Join-Path $DstRoot $rel
+        [void](Copy-WithRetry $_.FullName $dstPath)
+    }}
+}}
+
 $stagedExe = Get-ChildItem -LiteralPath $extractDir -Filter 'Oflo.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 
@@ -2625,66 +2623,25 @@ $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Rec
 if ($smEntry) {{
     $smSrcDir = $smEntry.DirectoryName
     $smDstDir = Join-Path $primaryRoot 'server-mode'
-    New-Item -ItemType Directory -Path $smDstDir -Force | Out-Null
-    Get-ChildItem -LiteralPath $smSrcDir | ForEach-Object {{
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $smDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
-    }}
-}}
-
-$engEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'switch-engine.mjs' -Recurse -File | Select-Object -First 1
-if ($engEntry) {{
-    $engTargets = New-Object 'System.Collections.Generic.List[string]'
-    $engTargets.Add((Join-Path $primaryRoot 'local-aide\engine'))
-    $userEngDir = Join-Path $env:USERPROFILE 'local-aide\engine'
-    if (-not $engTargets.Contains($userEngDir)) {{ $engTargets.Add($userEngDir) }}
-    foreach ($engDstDir in $engTargets) {{
-        New-Item -ItemType Directory -Path $engDstDir -Force | Out-Null
-        Get-ChildItem -LiteralPath $engEntry.DirectoryName | Where-Object {{ $_.Name -notlike 'engine-config.json*' }} | ForEach-Object {{
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $engDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
-        }}
-    }}
-}}
-
-# 4b. Install missing ggml-rpc & OpenMP runtime files (fast zero-spawn copy; never blocks Oflo.exe relaunch)
-$rpcStageDir = Join-Path $extractDir 'engine-runtime'
-if (Test-Path -LiteralPath $rpcStageDir) {{
-    $userEngineDir = Join-Path $env:USERPROFILE 'local-aide\engine'
-    $rpcDstDirs = @($userEngineDir)
-    foreach ($sub in @('cuda_v13','cuda_v12')) {{
-        $subPath = Join-Path $userEngineDir $sub
-        if (Test-Path -LiteralPath $subPath) {{ $rpcDstDirs += $subPath }}
-    }}
-    foreach ($dstDir in $rpcDstDirs) {{
-        if (-not (Test-Path -LiteralPath $dstDir)) {{ continue }}
-        foreach ($rf in Get-ChildItem -LiteralPath $rpcStageDir -File) {{
-            $isRpcHelper = $rf.Name -in @('ggml-rpc.dll','rpc-server.exe','ggml-rpc-server.exe','libomp.dll')
-            if (-not $isRpcHelper) {{ continue }}
-            $dstFile = Join-Path $dstDir $rf.Name
-            if (-not (Test-Path -LiteralPath $dstFile)) {{
-                $okRpc = Copy-WithRetry $rf.FullName $dstFile
-                Write-ApplyLog ""Synced engine-runtime $($rf.Name) -> $dstDir : ok=$okRpc""
-            }}
-        }}
-    }}
+    Copy-CleanTree -SrcRoot $smSrcDir -DstRoot $smDstDir -ExcludeNames @('state','logs')
 }}
 
 $tsEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cluster_trainer.py' -Recurse -File | Select-Object -First 1
 if ($tsEntry) {{
     $tsSrcDir = $tsEntry.DirectoryName
     $tsDstDir = Join-Path $primaryRoot 'local-aide\training-staging'
-    New-Item -ItemType Directory -Path $tsDstDir -Force | Out-Null
-    Get-ChildItem -LiteralPath $tsSrcDir | Where-Object {{ $_.Name -notin @('.venv','__pycache__','tests','logs','state','reports') }} | ForEach-Object {{
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tsDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
-    }}
+    Copy-CleanTree -SrcRoot $tsSrcDir -DstRoot $tsDstDir -ExcludeNames @('.venv','__pycache__','tests','logs','state','reports')
 
     $syncFiles = Get-ChildItem -LiteralPath $tsSrcDir -File | Where-Object {{
         $_.Extension -in @('.py','.ps1','.json','.txt') -and $_.Name -notin @('config.json','gold.jsonl')
     }} | ForEach-Object {{ $_.Name }}
     $activeTrainDirs = New-Object 'System.Collections.Generic.List[string]'
     $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
-    $activeTrainDirs.Add('A:\qwen4-lora')
     try {{
-        if ($cfgObj -and $cfgObj.paths -and $cfgObj.paths.trainingDir -and -not [string]::IsNullOrWhiteSpace([string]$cfgObj.paths.trainingDir)) {{
+        if ($cfgObj -and $cfgObj.trainingDir -and -not [string]::IsNullOrWhiteSpace([string]$cfgObj.trainingDir)) {{
+            $cfgTrainDir = [string]$cfgObj.trainingDir
+            if (-not $activeTrainDirs.Contains($cfgTrainDir)) {{ $activeTrainDirs.Add($cfgTrainDir) }}
+        }} elseif ($cfgObj -and $cfgObj.paths -and $cfgObj.paths.trainingDir -and -not [string]::IsNullOrWhiteSpace([string]$cfgObj.paths.trainingDir)) {{
             $cfgTrainDir = [string]$cfgObj.paths.trainingDir
             if (-not $activeTrainDirs.Contains($cfgTrainDir)) {{ $activeTrainDirs.Add($cfgTrainDir) }}
         }}
@@ -2692,8 +2649,6 @@ if ($tsEntry) {{
     try {{
         foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
             if ($drv.IsReady -and $drv.DriveType -ne [System.IO.DriveType]::CDRom -and $drv.DriveType -ne [System.IO.DriveType]::NoRootDirectory) {{
-                $cand = Join-Path $drv.RootDirectory.FullName 'qwen4-lora'
-                if (-not $activeTrainDirs.Contains($cand)) {{ $activeTrainDirs.Add($cand) }}
                 $candOflo = Join-Path $drv.RootDirectory.FullName 'oflo\training'
                 if (-not $activeTrainDirs.Contains($candOflo)) {{ $activeTrainDirs.Add($candOflo) }}
             }}
@@ -2720,10 +2675,7 @@ if ($tcCliEntry) {{
     $tcTargets = @((Join-Path $primaryRoot 'training-cluster'), (Join-Path $env:USERPROFILE 'local-aide\training-cluster'))
     foreach ($tcDstDir in $tcTargets) {{
         if (-not $tcDstDir) {{ continue }}
-        New-Item -ItemType Directory -Path $tcDstDir -Force | Out-Null
-        Get-ChildItem -LiteralPath $tcSrcRoot | Where-Object {{ $_.Name -notin @('.venv','venv','__pycache__','.pytest_cache','.git','dist','build') }} | ForEach-Object {{
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tcDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
-        }}
+        Copy-CleanTree -SrcRoot $tcSrcRoot -DstRoot $tcDstDir -ExcludeNames @('.venv','venv','__pycache__','.pytest_cache','.git','dist','build')
         Write-ApplyLog ""Synced training-cluster -> $tcDstDir""
     }}
 }}
@@ -2762,7 +2714,7 @@ try {{
         Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {{
             try {{
                 $lnk = $wsh.CreateShortcut($_.FullName)
-                if ($_.Name -match '^(Oflo|Offload).*\.lnk$' -or ([System.IO.Path]::GetFileName($lnk.TargetPath) -ieq 'Oflo.exe')) {{
+                if ($_.Name -match '^(Oflo|Offload)\.lnk$') {{
                     $lnk.TargetPath = $primaryExe
                     $lnk.WorkingDirectory = $primaryDir
                     $lnk.IconLocation = ($iconFile + ',0')

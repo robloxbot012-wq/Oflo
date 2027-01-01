@@ -98,24 +98,287 @@ pub fn cmd_disconnect(args: &[String]) -> i32 {
 pub fn cmd_status() -> i32 {
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
     let cfg = store.load();
+    let conn_role = cfg.effective_connectivity_role();
     let endpoints = resolve_lan_endpoints(&store);
     let report = discover_environment(Arc::clone(&store), None);
+
+    // Probe live `:11438/oflo/control/snapshot` and `:11434/v1/health` if reachable
+    let (control_host, control_port, router_host, router_port, bearer) = endpoints
+        .first()
+        .map(|e| {
+            (
+                e.host.as_str(),
+                e.monitor_port,
+                e.host.as_str(),
+                e.router_port,
+                e.bearer_token.as_deref(),
+            )
+        })
+        .unwrap_or(("127.0.0.1", 11438, "127.0.0.1", 11434, None));
+
+    let control_snapshot =
+        http_get_json_fast(control_host, control_port, "/oflo/control/snapshot", 250, bearer);
+    let router_health =
+        http_get_json_fast(router_host, router_port, "/v1/health", 250, bearer);
 
     let out = json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "stateDir": store.state_dir(),
         "role": cfg.role,
+        "connectivityRole": conn_role,
+        "ownsLocalInference": conn_role.owns_local_inference(),
+        "delegatesToRemoteServer": conn_role.delegates_to_remote_server(),
         "routingMode": cfg.routing.mode.as_str(),
         "routing": cfg.routing,
         "activeModel": cfg.active_model.tag,
         "slots": cfg.slots.resolved_count,
+        "controlOnline": control_snapshot.is_some(),
+        "routerHealthy": router_health.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false),
+        "controlSnapshot": control_snapshot,
+        "routerHealth": router_health,
         "endpoints": endpoints.iter().map(|e| json!({
             "host": e.host,
-            "ollamaBaseUrl": e.ollama_base_url,
-            "monitorBaseUrl": e.monitor_base_url,
+            "routerBaseUrl": e.router_base_url,
+            "controlBaseUrl": e.monitor_base_url,
         })).collect::<Vec<_>>(),
         "discovery": report,
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    0
+}
+
+/// Pure-Rust native GGUF model manager CLI:
+/// `oflo-mcp models <list|scan|inspect|pull|cancel|use> [flags]`
+pub async fn cmd_models(args: &[String]) -> i32 {
+    use oflo_core::models::{HfDownloadRequest, HfRepoInspectRequest};
+    use oflo_core::{GgufCatalogService, HfDownloadManager};
+
+    let sub = args.first().map(String::as_str).unwrap_or("list").trim();
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
+    let endpoints = resolve_lan_endpoints(&store);
+    let flag_of = |key: &str| -> Option<String> {
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == key {
+                return rest.get(i + 1).cloned();
+            }
+            if let Some(val) = rest[i].strip_prefix(&format!("{key}=")) {
+                return Some(val.to_string());
+            }
+            i += 1;
+        }
+        None
+    };
+
+    let (default_ctrl_base, bearer) = endpoints
+        .first()
+        .map(|e| (e.monitor_base_url.clone(), e.bearer_token.clone()))
+        .unwrap_or_else(|| ("http://127.0.0.1:11438".to_string(), None));
+    let host_override = flag_of("--host");
+    let port_override = flag_of("--port")
+        .or_else(|| env::var("OFLO_CONTROL_PORT").ok())
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    let ctrl_base = if host_override.is_some() || port_override.is_some() {
+        let h = host_override.unwrap_or_else(|| "127.0.0.1".to_string());
+        let p = port_override.unwrap_or(11438);
+        format!("http://{h}:{p}")
+    } else {
+        default_ctrl_base
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    match sub {
+        "list" | "ls" => {
+            let mut rb = http.get(format!("{ctrl_base}/oflo/models"));
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            if let Ok(resp) = rb.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        return 0;
+                    }
+                }
+            }
+            let catalog = GgufCatalogService::new(Arc::clone(&store));
+            let snap = catalog.snapshot(true);
+            println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+            0
+        }
+        "scan" => {
+            let mut rb = http.post(format!("{ctrl_base}/oflo/models/scan"));
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            if let Ok(resp) = rb.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        return 0;
+                    }
+                }
+            }
+            let catalog = GgufCatalogService::new(Arc::clone(&store));
+            let snap = catalog.rescan(None, None);
+            println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+            0
+        }
+        "inspect" => {
+            let Some(repo) = rest
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .cloned()
+                .or_else(|| flag_of("--repo"))
+            else {
+                eprintln!("Usage: oflo-mcp models inspect <hf-repo-id> [--token <hf_token>]");
+                return 2;
+            };
+            let req = HfRepoInspectRequest {
+                repo_id: repo,
+                revision: flag_of("--revision").unwrap_or_else(|| "main".to_string()),
+                hf_token: flag_of("--token"),
+            };
+            let mut rb = http.post(format!("{ctrl_base}/oflo/models/hf/inspect")).json(&req);
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            if let Ok(resp) = rb.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                        return 0;
+                    }
+                }
+            }
+            let catalog = Arc::new(GgufCatalogService::new(Arc::clone(&store)));
+            let dl = HfDownloadManager::new(Arc::clone(&store), catalog);
+            let res = dl.inspect(&req).await;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            if res.ok { 0 } else { 1 }
+        }
+        "pull" | "download" => {
+            let Some(repo) = rest
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .cloned()
+                .or_else(|| flag_of("--repo"))
+            else {
+                eprintln!("Usage: oflo-mcp models pull <hf-repo-id> [--variant <quant>] [--file <name.gguf>] [--dir <target_dir>] [--token <hf_token>]");
+                return 2;
+            };
+            let req = HfDownloadRequest {
+                repo_id: repo,
+                revision: flag_of("--revision").unwrap_or_else(|| "main".to_string()),
+                variant_id: flag_of("--variant").or_else(|| flag_of("--quant")),
+                filename: flag_of("--file"),
+                target_dir: flag_of("--dir"),
+                hf_token: flag_of("--token"),
+            };
+            let mut rb = http.post(format!("{ctrl_base}/oflo/models/download")).json(&req);
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            if let Ok(resp) = rb.send().await {
+                let ok = resp.status().is_success();
+                let text = resp.text().await.unwrap_or_default();
+                println!("{text}");
+                return if ok { 0 } else { 1 };
+            }
+            let catalog = Arc::new(GgufCatalogService::new(Arc::clone(&store)));
+            let dl = HfDownloadManager::new(Arc::clone(&store), catalog);
+            match dl.start_download(req).await {
+                Ok(prog) => {
+                    let job_id = prog.job_id.clone();
+                    // Wait for direct CLI download completion when daemon isn't hosting it
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if let Some(cur) = dl.get_download(&job_id) {
+                            if cur.status == "completed" {
+                                println!("{}", serde_json::to_string_pretty(&cur).unwrap_or_default());
+                                return 0;
+                            } else if cur.status == "failed" || cur.status == "cancelled" {
+                                println!("{}", serde_json::to_string_pretty(&cur).unwrap_or_default());
+                                return 1;
+                            }
+                        } else {
+                            return 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("models pull failed: {e}");
+                    1
+                }
+            }
+        }
+        "cancel" => {
+            let Some(job_id) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("Usage: oflo-mcp models cancel <job_id>");
+                return 2;
+            };
+            let mut rb = http.post(format!("{ctrl_base}/oflo/models/download/{job_id}/cancel"));
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            match rb.send().await {
+                Ok(resp) => {
+                    let ok = resp.status().is_success();
+                    println!("{}", resp.text().await.unwrap_or_default());
+                    if ok { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("models cancel failed (daemon offline?): {e}");
+                    1
+                }
+            }
+        }
+        "use" | "select" => {
+            let Some(model_id) = rest.iter().find(|a| !a.starts_with('-')).cloned() else {
+                eprintln!("Usage: oflo-mcp models use <model_id>");
+                return 2;
+            };
+            let mut rb = http
+                .post(format!("{ctrl_base}/oflo/models/select"))
+                .json(&json!({ "id": model_id, "restartEngine": !rest.iter().any(|a| a == "--no-restart") }));
+            if let Some(ref tok) = bearer {
+                rb = rb.bearer_auth(tok);
+            }
+            if let Ok(resp) = rb.send().await {
+                let ok = resp.status().is_success();
+                println!("{}", resp.text().await.unwrap_or_default());
+                return if ok { 0 } else { 1 };
+            }
+            // Local fallback: switch engine directly
+            crate::switch_engine::run_cli(&["--model".into(), model_id]).await
+        }
+        other => {
+            eprintln!("Unknown 'oflo-mcp models' subcommand '{other}'. Expected: list|scan|inspect|pull|cancel|use");
+            2
+        }
+    }
+}
+
+/// Pure-Rust self-update checker (`oflo-mcp update [--check]`).
+pub async fn cmd_update(args: &[String]) -> i32 {
+    let check_only = args.iter().any(|a| a == "--check");
+    let current = env!("CARGO_PKG_VERSION");
+    let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
+    let report = run_doctor(store.state_dir(), &store.load());
+    let out = json!({
+        "ok": true,
+        "checkOnly": check_only,
+        "currentVersion": current,
+        "engineStack": "native-rust-oflo-engine",
+        "doctorOk": report.ok,
+        "message": format!("oflo-mcp v{current} is running the native Rust control plane stack."),
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     0
@@ -279,10 +542,19 @@ pub fn probe_or_load_runtime_health(store: &OfloConfigStore) -> (RuntimeHealth, 
         let val = http_get_json_fast(
             &ep.host,
             ep.router_port,
-            "/router/status",
+            "/v1/health",
             ROUTER_PROBE_TIMEOUT_MS,
             tok,
         )
+        .or_else(|| {
+            http_get_json_fast(
+                &ep.host,
+                ep.router_port,
+                "/router/status",
+                ROUTER_PROBE_TIMEOUT_MS,
+                tok,
+            )
+        })
         .or_else(|| {
             http_get_json_fast(
                 &ep.host,
@@ -332,7 +604,7 @@ pub fn probe_or_load_runtime_health(store: &OfloConfigStore) -> (RuntimeHealth, 
                 live_slot_ctx_cap,
                 backend_ready,
             };
-            probed = Some((health, ep.ollama_base_url.clone()));
+            probed = Some((health, ep.router_base_url.clone()));
             break;
         }
     }
@@ -554,7 +826,7 @@ pub fn execute_route_command(
 
         let endpoints: Vec<String> = resolve_lan_endpoints(store)
             .into_iter()
-            .map(|e| e.ollama_base_url)
+            .map(|e| e.router_base_url)
             .collect();
 
         return Ok(json!({
@@ -588,7 +860,7 @@ pub fn execute_route_command(
         let calibration = CalibrationStore::new(store.state_dir()).load_snapshot();
         let endpoints: Vec<String> = resolve_lan_endpoints(store)
             .into_iter()
-            .map(|e| e.ollama_base_url)
+            .map(|e| e.router_base_url)
             .collect();
         return Ok(json!({
             "ok": true,

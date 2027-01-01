@@ -156,10 +156,6 @@
                         </Grid.RowDefinitions>
                         <Grid Grid.Row="0" Margin="0,0,0,8">
                             <TextBlock Text="Favorite Models" Style="{DynamicResource TypeHeadline}" VerticalAlignment="Center"/>
-                            <controls:SegmentedControl x:Name="OverviewWindowSegmented"
-                                                       Visibility="Collapsed"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"/>
                         </Grid>
                         <StackPanel x:Name="FavoriteModelsPanel" Grid.Row="1"/>
                     </Grid>

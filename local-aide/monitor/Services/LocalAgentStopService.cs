@@ -163,7 +163,7 @@ public sealed class LocalAgentStopService
             }
         }
 
-        // 3. Also match any active ServerPC jobs from poller snapshot so ServerPC clears slot immediately
+        // 3. Also match any active host jobs from poller snapshot so the host clears slot immediately
         if (poller != null)
         {
             var snapJobs = poller.Latest?.ActiveJobs ?? new List<Models.ActiveJob>();

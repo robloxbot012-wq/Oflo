@@ -2222,19 +2222,19 @@ mod tests {
         let geom = preset_by_name("deepseek-v4.1-flash-1214:ud-iq1_s").unwrap();
         let plan = solve_topology_plan(&geom, &topo, &win_policy(), &stock_caps(), None);
         assert!(plan.is_server_primary);
-        assert_eq!(plan.primary_node_id, "server-blackwell-24g");
+        assert_eq!(plan.primary_node_id, "primary-gpu-node");
 
-        // Take Server PC offline -> clean fallback to Host PC solo Strata.
+        // Take Server PC offline -> clean fallback to peer solo Strata.
         let fallback_plan = rebalance_topology_after_node_drop(
             &geom,
             &topo,
-            "server-blackwell-24g",
+            "primary-gpu-node",
             &win_policy(),
             &stock_caps(),
             None,
         );
         assert!(!fallback_plan.is_server_primary);
-        assert_eq!(fallback_plan.primary_node_id, "host-rtx5080-16g");
+        assert_eq!(fallback_plan.primary_node_id, "peer-gpu-node");
         assert_eq!(fallback_plan.fit_tier, StrataFitTier::VramRamNvmeStream);
         assert!(fallback_plan.rpc_endpoints.is_empty());
     }
@@ -2313,7 +2313,7 @@ mod tests {
         let after = rebalance_topology_after_node_drop(
             &geom,
             &cluster,
-            "host-rtx5080-16g",
+            "peer-gpu-node",
             &win_policy(),
             &stock_caps(),
             None,
@@ -2640,7 +2640,7 @@ mod tests {
 
         let geom = qwen4_35b_a3b_test_geometry();
         let topo = hardware_preset_host_5080_solo().with_nvme_override(NvmeGen::Gen4);
-        let v8_caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let v8_caps = StrataBinaryCaps::oflo_engine_native(PathBuf::from("oflo-engine.exe"));
         let v7_caps = strata_caps();
 
         let plan = solve_topology_plan(&geom, &topo, &win_policy(), &v8_caps, None);
@@ -2694,7 +2694,7 @@ mod tests {
             hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen5);
         let cluster_gen4 =
             hardware_preset_cluster_server24_host16().with_nvme_override(NvmeGen::Gen4);
-        let v8_caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let v8_caps = StrataBinaryCaps::oflo_engine_native(PathBuf::from("oflo-engine.exe"));
         let v7_caps = strata_caps();
 
         let v8_solo = solve_topology_plan(&geom, &solo_gen5, &win_policy(), &v8_caps, None);

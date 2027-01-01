@@ -42,7 +42,7 @@ $verified = $true
 function Get-ServerModePortSquatters {
     param([int[]]$CheckPorts)
     $found = New-Object System.Collections.ArrayList
-    $ofloProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+    $ofloProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-mcp|oflo-verifyd|oflo)$'
     $procNames = @{}
     try {
         foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
@@ -108,12 +108,12 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterAllPorts = @(11434, 11435, 11436, 11437, 11438, 11440, 11441, 11442, 50052)
+    $clusterAllPorts = @(11434, 11435, 11436, 11437, 11438, 11441, 11442, 50052)
 
     # Remove any conflicting inbound Block rules for Oflo executables (Windows Firewall evaluates Block before Allow)
     if (-not $simOnly) {
         try {
-            $ofloBlockPat = '(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode)\.exe$'
+            $ofloBlockPat = '(jstack-router|oflo-engine|oflo-rpc|oflo-mcp|oflo-verifyd|oflo)\.exe$'
             foreach ($br in (Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)) {
                 try {
                     $af = $br | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
@@ -134,7 +134,7 @@ if ($Remove) {
         $ruleName = "$RulePrefix-$port"
         $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
         if ($simOnly) {
-            Write-Host "[DryRun] Would ensure subnet-scoped $proto firewall rule $ruleName (port $port, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+            Write-Host "[DryRun] Would ensure subnet-scoped $proto firewall rule $ruleName (port $port, Profile Private, RFC1918+169.254/16)" -ForegroundColor Cyan
             $changes++
             continue
         }
@@ -147,14 +147,14 @@ if ($Remove) {
                     -LocalPort $port `
                     -RemoteAddress $clusterPrivateSubnets `
                     -Action Allow `
-                    -Profile Any `
+                    -Profile Private `
                     -Description "Offload Cluster private-subnet LAN/direct-Ethernet access for $proto/$port" `
                     -ErrorAction Stop | Out-Null
                 if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
                 $changes++
             } else {
                 try {
-                    Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                    Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Profile Private -Action Allow -ErrorAction Stop | Out-Null
                     $existing | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction Stop | Out-Null
                 } catch {
                     # Self-heal corrupt or mismatched existing rule by removing and recreating cleanly
@@ -166,7 +166,7 @@ if ($Remove) {
                         -LocalPort $port `
                         -RemoteAddress $clusterPrivateSubnets `
                         -Action Allow `
-                        -Profile Any `
+                        -Profile Private `
                         -Description "Offload Cluster private-subnet LAN/direct-Ethernet access for $proto/$port" `
                         -ErrorAction Stop | Out-Null
                     if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
@@ -183,7 +183,7 @@ if ($Remove) {
     $trainRangeRule = "$RulePrefix-29500-29520"
     $existingTrainRange = Get-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue
     if ($simOnly) {
-        Write-Host "[DryRun] Would ensure subnet-scoped TCP firewall rule $trainRangeRule (ports 29500-29520, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+        Write-Host "[DryRun] Would ensure subnet-scoped TCP firewall rule $trainRangeRule (ports 29500-29520, Profile Private, RFC1918+169.254/16)" -ForegroundColor Cyan
         $changes++
     } else {
         try {
@@ -195,14 +195,14 @@ if ($Remove) {
                     -LocalPort '29500-29520' `
                     -RemoteAddress $clusterPrivateSubnets `
                     -Action Allow `
-                    -Profile Any `
+                    -Profile Private `
                     -Description "Offload Cluster distributed training TCP ports 29500-29520" `
                     -ErrorAction Stop | Out-Null
                 if ($addedList -notcontains $trainRangeRule) { [void]$addedList.Add($trainRangeRule); $baselineDirty = $true }
                 $changes++
             } else {
                 try {
-                    Set-NetFirewallRule -DisplayName $trainRangeRule -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                    Set-NetFirewallRule -DisplayName $trainRangeRule -Enabled True -Profile Private -Action Allow -ErrorAction Stop | Out-Null
                     $existingTrainRange | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction Stop | Out-Null
                 } catch {
                     Remove-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue
@@ -213,7 +213,7 @@ if ($Remove) {
                         -LocalPort '29500-29520' `
                         -RemoteAddress $clusterPrivateSubnets `
                         -Action Allow `
-                        -Profile Any `
+                        -Profile Private `
                         -Description "Offload Cluster distributed training TCP ports 29500-29520" `
                         -ErrorAction Stop | Out-Null
                     if ($addedList -notcontains $trainRangeRule) { [void]$addedList.Add($trainRangeRule); $baselineDirty = $true }
@@ -230,15 +230,11 @@ if ($Remove) {
     $userLocalAide = Join-Path $env:USERPROFILE 'local-aide'
     $programRuleSpecs = @(
         @{ Name = "$RulePrefix-Prog-oflo-mcp"; Paths = @((Join-Path $userLocalAide 'bin\oflo-mcp.exe'), (Join-Path $repoRoot 'rust\bin\oflo-mcp.exe'), (Join-Path $repoRoot 'oflo-mcp.exe')) },
-        @{ Name = "$RulePrefix-Prog-oflo-node"; Paths = @((Join-Path $userLocalAide 'bin\oflo-node.exe'), (Join-Path $repoRoot 'rust\bin\oflo-node.exe'), (Join-Path $repoRoot 'oflo-node.exe'), (Join-Path $repoRoot 'dist-node\oflo-node.exe')) },
         @{ Name = "$RulePrefix-Prog-jstack-router"; Paths = @((Join-Path $userLocalAide 'bin\jstack-router.exe'), (Join-Path $repoRoot 'rust\bin\jstack-router.exe'), (Join-Path $repoRoot 'dist\jstack-router.exe'), (Join-Path $userLocalAide 'engine\jstack-router.exe')) },
         @{ Name = "$RulePrefix-Prog-oflo-engine"; Paths = @((Join-Path $userLocalAide 'bin\oflo-engine.exe'), (Join-Path $repoRoot 'rust\bin\oflo-engine.exe'), (Join-Path $repoRoot 'dist\oflo-engine.exe'), (Join-Path $userLocalAide 'engine\oflo-engine.exe')) },
-        @{ Name = "$RulePrefix-Prog-oflo-rpc"; Paths = @((Join-Path $userLocalAide 'bin\oflo-rpc.exe'), (Join-Path $repoRoot 'rust\bin\oflo-rpc.exe'), (Join-Path $repoRoot 'dist-node\oflo-rpc.exe'), (Join-Path $userLocalAide 'engine\oflo-rpc.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-rpc"; Paths = @((Join-Path $userLocalAide 'bin\oflo-rpc.exe'), (Join-Path $repoRoot 'rust\bin\oflo-rpc.exe'), (Join-Path $userLocalAide 'engine\oflo-rpc.exe')) },
         @{ Name = "$RulePrefix-Prog-oflo-verifyd"; Paths = @((Join-Path $userLocalAide 'bin\oflo-verifyd.exe'), (Join-Path $repoRoot 'rust\bin\oflo-verifyd.exe')) },
-        @{ Name = "$RulePrefix-Prog-llama-server"; Paths = @((Join-Path $userLocalAide 'engine\llama-server.exe'), (Join-Path $userLocalAide 'llama-cpp\llama-server.exe'), (Join-Path $userLocalAide 'bin\llama-server.exe')) },
-        @{ Name = "$RulePrefix-Prog-rpc-server"; Paths = @((Join-Path $userLocalAide 'engine\rpc-server.exe'), (Join-Path $userLocalAide 'engine\ggml-rpc-server.exe'), (Join-Path $userLocalAide 'llama-cpp\rpc-server.exe'), 'C:\OfloClusterWorker\engine\rpc-server.exe') },
         @{ Name = "$RulePrefix-Prog-Oflo"; Paths = @((Join-Path $repoRoot 'Oflo.exe'), (Join-Path $repoRoot 'dist\Oflo.exe')) },
-        @{ Name = "$RulePrefix-Prog-OfloNode"; Paths = @((Join-Path $repoRoot 'OfloNode.exe'), (Join-Path $repoRoot 'dist-node\OfloNode.exe')) },
         @{ Name = "$RulePrefix-Prog-PythonVenv"; Paths = @((Join-Path $repoRoot 'local-aide\training-staging\.venv\Scripts\python.exe'), (Join-Path $userLocalAide 'training-staging\.venv\Scripts\python.exe'), (Join-Path $env:USERPROFILE 'oflo\training\.venv\Scripts\python.exe')) }
     )
     foreach ($pr in $programRuleSpecs) {
@@ -247,7 +243,7 @@ if ($Remove) {
         $ruleName = $pr.Name
         $existingProg = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
         if ($simOnly) {
-            Write-Host "[DryRun] Would ensure program firewall rule $ruleName ($progPath, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+            Write-Host "[DryRun] Would ensure program firewall rule $ruleName ($progPath, Profile Private, RFC1918+169.254/16)" -ForegroundColor Cyan
             $changes++
             continue
         }
@@ -259,13 +255,13 @@ if ($Remove) {
                     -Program $progPath `
                     -RemoteAddress $clusterPrivateSubnets `
                     -Action Allow `
-                    -Profile Any `
+                    -Profile Private `
                     -Description "Offload Cluster program allow rule for $progPath" `
                     -ErrorAction Stop | Out-Null
                 if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
                 $changes++
             } else {
-                Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Program $progPath -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                Set-NetFirewallRule -DisplayName $ruleName -Enabled True -Program $progPath -Profile Private -Action Allow -ErrorAction Stop | Out-Null
                 $existingProg | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
             }
         } catch {
@@ -285,13 +281,13 @@ if ($Remove) {
         foreach ($port in $effectivePorts) {
             $ruleName = "$RulePrefix-$port"
             $chk = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -eq $chk -or $chk.Enabled -ne 'True' -or $chk.Action -ne 'Allow' -or $chk.Profile -ne 'Any') {
+            if ($null -eq $chk -or $chk.Enabled -ne 'True' -or $chk.Action -ne 'Allow' -or $chk.Profile -ne 'Private') {
                 $verified = $false
                 $errors += "Post-apply verification failed for firewall rule $ruleName."
             }
         }
         $chkTrain = Get-NetFirewallRule -DisplayName $trainRangeRule -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $chkTrain -or $chkTrain.Enabled -ne 'True' -or $chkTrain.Action -ne 'Allow' -or $chkTrain.Profile -ne 'Any') {
+        if ($null -eq $chkTrain -or $chkTrain.Enabled -ne 'True' -or $chkTrain.Action -ne 'Allow' -or $chkTrain.Profile -ne 'Private') {
             $verified = $false
             $errors += "Post-apply verification failed for firewall rule $trainRangeRule."
         }

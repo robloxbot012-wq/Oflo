@@ -9,11 +9,14 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::abi::{
-    gpu_quant_capability_mask, CudaDevicePtr, CudaStreamHandle, OfloFlashAttnDesc, OfloGemmDesc,
-    OfloGemvDesc, OfloMlaHeadProjDesc, OfloMoeExpertDesc, OfloRopeV2Params,
+    gpu_quant_capability_mask, CudaDevicePtr, CudaStreamHandle, OfloDeltaNetDesc,
+    OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloMlaHeadProjDesc, OfloMoeExpertDesc,
+    OfloQuantFormat, OfloRopeV2Params, OfloWeightLayout,
 };
+use crate::allocator::CudaDeviceBuffer;
 use crate::driver::{CudaContext, CudaError, CudaResult};
 use crate::module::{CudaFunction, KernelLibrary};
+use crate::streams::CudaStream;
 use oflo_tensor::QuantCapabilityMask;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -55,6 +58,33 @@ impl KernelDispatcher {
     /// Returns the bitmask of `QuantFormat`s supported on this dispatcher's GPU track.
     pub fn gpu_quant_capability_mask(&self) -> QuantCapabilityMask {
         gpu_quant_capability_mask(self.ctx.arch())
+    }
+
+    #[inline]
+    pub fn has_layernorm_and_gelu(&self) -> bool {
+        let t = self.lib.table();
+        t.layernorm_f32.is_some() && t.gelu_tanh_f32.is_some() && t.geglu_f32.is_some()
+    }
+
+    #[inline]
+    pub fn has_deltanet_fused_decode(&self) -> bool {
+        self.lib.table().deltanet_fused_decode_step.is_some()
+    }
+
+    #[inline]
+    pub fn has_gemv_fused2(&self) -> bool {
+        self.lib.table().gemv_fused2.is_some()
+    }
+
+    #[inline]
+    pub fn has_mla_splitkv(&self) -> bool {
+        let t = self.lib.table();
+        t.mla_decode_splitkv.is_some() && t.mla_splitkv_reduce.is_some()
+    }
+
+    #[inline]
+    pub fn has_mla_prefill_tc(&self) -> bool {
+        self.lib.table().mla_prefill.is_some()
     }
 
     pub unsafe fn smoke_vector_add(
@@ -499,7 +529,7 @@ impl KernelDispatcher {
         quant_format: u16,
         weight_layout: u8,
     ) -> CudaResult<()> {
-        let f = require(self.lib.table().dequant_to_f32, "oflo_dequant_to_f32_sm120")?;
+        let f = require(self.lib.table().dequant_to_f32, "oflo_dequant_to_f32")?;
         let mut src_weights = src_weights.as_raw();
         let mut dst_f32 = dst_f32.as_raw();
         let mut rows = rows;
@@ -2126,5 +2156,484 @@ impl KernelDispatcher {
             ptr_arg(&mut local_window),
         ];
         f.launch(&self.ctx, (q_len, 1, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    // -----------------------------------------------------------------------
+    // Universal LayerNorm (with optional bias/residual), GELU-tanh, GeGLU,
+    // DeltaNet fused decode/descriptor dispatch, and safe buffer-checked wrappers
+    // -----------------------------------------------------------------------
+
+    /// Standard FP32 LayerNorm with optional residual add, optional weight (`gamma`),
+    /// and optional bias (`beta`):
+    /// `out[t, d] = ((v[d] - mean(v)) / sqrt(var(v) + eps)) * weight[d] + bias[d]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn layernorm_f32(
+        &self,
+        stream: CudaStreamHandle,
+        x: CudaDevicePtr,
+        residual_in: CudaDevicePtr,
+        weight: CudaDevicePtr,
+        bias: CudaDevicePtr,
+        out: CudaDevicePtr,
+        residual_out: CudaDevicePtr,
+        batch_tokens: u32,
+        hidden_dim: u32,
+        eps: f32,
+    ) -> CudaResult<()> {
+        if batch_tokens == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let f = require(self.lib.table().layernorm_f32, "oflo_layernorm_f32")?;
+        let mut x = x.as_raw();
+        let mut residual_in = residual_in.as_raw();
+        let mut weight = weight.as_raw();
+        let mut bias = bias.as_raw();
+        let mut out = out.as_raw();
+        let mut residual_out = residual_out.as_raw();
+        let mut batch_tokens = batch_tokens;
+        let mut hidden_dim = hidden_dim;
+        let mut eps = eps;
+        let mut params = [
+            ptr_arg(&mut x),
+            ptr_arg(&mut residual_in),
+            ptr_arg(&mut weight),
+            ptr_arg(&mut bias),
+            ptr_arg(&mut out),
+            ptr_arg(&mut residual_out),
+            ptr_arg(&mut batch_tokens),
+            ptr_arg(&mut hidden_dim),
+            ptr_arg(&mut eps),
+        ];
+        let block = hidden_dim.next_power_of_two().clamp(32, 1024);
+        f.launch(
+            &self.ctx,
+            (batch_tokens, 1, 1),
+            (block, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Safe buffer-checked wrapper around [`Self::layernorm_f32`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_layernorm_f32(
+        &self,
+        stream: &CudaStream,
+        x: &CudaDeviceBuffer,
+        residual_in: Option<&CudaDeviceBuffer>,
+        weight: Option<&CudaDeviceBuffer>,
+        bias: Option<&CudaDeviceBuffer>,
+        out: &mut CudaDeviceBuffer,
+        residual_out: Option<&mut CudaDeviceBuffer>,
+        batch_tokens: u32,
+        hidden_dim: u32,
+        eps: f32,
+    ) -> CudaResult<()> {
+        let act_bytes = (batch_tokens as usize)
+            .checked_mul(hidden_dim as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CudaError::InvalidArgument("layernorm activation size overflow".into()))?;
+        let dim_bytes = (hidden_dim as usize)
+            .checked_mul(4)
+            .ok_or_else(|| CudaError::InvalidArgument("layernorm hidden_dim overflow".into()))?;
+        if x.len() < act_bytes || out.len() < act_bytes {
+            return Err(CudaError::InvalidArgument(format!(
+                "layernorm_f32: need >= {act_bytes} B for x/out, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        if let Some(r) = residual_in {
+            if r.len() < act_bytes {
+                return Err(CudaError::InvalidArgument(format!(
+                    "layernorm_f32: residual_in {} < {act_bytes}",
+                    r.len()
+                )));
+            }
+        }
+        if let Some(ro) = residual_out.as_deref() {
+            if ro.len() < act_bytes {
+                return Err(CudaError::InvalidArgument(format!(
+                    "layernorm_f32: residual_out {} < {act_bytes}",
+                    ro.len()
+                )));
+            }
+        }
+        if let Some(w) = weight {
+            if w.len() < dim_bytes {
+                return Err(CudaError::InvalidArgument(format!(
+                    "layernorm_f32: weight {} < {dim_bytes}",
+                    w.len()
+                )));
+            }
+        }
+        if let Some(b) = bias {
+            if b.len() < dim_bytes {
+                return Err(CudaError::InvalidArgument(format!(
+                    "layernorm_f32: bias {} < {dim_bytes}",
+                    b.len()
+                )));
+            }
+        }
+        unsafe {
+            self.layernorm_f32(
+                stream.raw(),
+                x.dev_ptr(),
+                residual_in.map_or(CudaDevicePtr::null(), CudaDeviceBuffer::dev_ptr),
+                weight.map_or(CudaDevicePtr::null(), CudaDeviceBuffer::dev_ptr),
+                bias.map_or(CudaDevicePtr::null(), CudaDeviceBuffer::dev_ptr),
+                out.dev_ptr(),
+                residual_out.map_or(CudaDevicePtr::null(), |b| b.dev_ptr()),
+                batch_tokens,
+                hidden_dim,
+                eps,
+            )
+        }
+    }
+
+    /// Tanh-approximated GELU: `out[i] = 0.5 * x[i] * (1 + tanh(sqrt(2/pi) * (x[i] + 0.044715 * x[i]^3)))`.
+    pub unsafe fn gelu_tanh_f32(
+        &self,
+        stream: CudaStreamHandle,
+        x: CudaDevicePtr,
+        out: CudaDevicePtr,
+        total_elems: u32,
+    ) -> CudaResult<()> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let f = require(self.lib.table().gelu_tanh_f32, "oflo_gelu_tanh_f32")?;
+        let mut x = x.as_raw();
+        let mut out = out.as_raw();
+        let mut total_elems = total_elems;
+        let mut params = [
+            ptr_arg(&mut x),
+            ptr_arg(&mut out),
+            ptr_arg(&mut total_elems),
+        ];
+        f.launch(
+            &self.ctx,
+            (div_ceil(total_elems, 256).max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Safe buffer-checked wrapper around [`Self::gelu_tanh_f32`].
+    pub fn launch_gelu_tanh_f32(
+        &self,
+        stream: &CudaStream,
+        x: &CudaDeviceBuffer,
+        out: &mut CudaDeviceBuffer,
+        total_elems: u32,
+    ) -> CudaResult<()> {
+        let bytes = (total_elems as usize)
+            .checked_mul(4)
+            .ok_or_else(|| CudaError::InvalidArgument("gelu_tanh_f32 size overflow".into()))?;
+        if x.len() < bytes || out.len() < bytes {
+            return Err(CudaError::InvalidArgument(format!(
+                "gelu_tanh_f32: need >= {bytes} B, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        unsafe { self.gelu_tanh_f32(stream.raw(), x.dev_ptr(), out.dev_ptr(), total_elems) }
+    }
+
+    /// Fused GeGLU activation: `out[i] = gelu_tanh(gate[i]) * up[i]`.
+    pub unsafe fn geglu_f32(
+        &self,
+        stream: CudaStreamHandle,
+        gate: CudaDevicePtr,
+        up: CudaDevicePtr,
+        out: CudaDevicePtr,
+        total_elems: u32,
+    ) -> CudaResult<()> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let f = require(self.lib.table().geglu_f32, "oflo_geglu_f32")?;
+        let mut gate = gate.as_raw();
+        let mut up = up.as_raw();
+        let mut out = out.as_raw();
+        let mut total_elems = total_elems;
+        let mut params = [
+            ptr_arg(&mut gate),
+            ptr_arg(&mut up),
+            ptr_arg(&mut out),
+            ptr_arg(&mut total_elems),
+        ];
+        f.launch(
+            &self.ctx,
+            (div_ceil(total_elems, 256).max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Safe buffer-checked wrapper around [`Self::geglu_f32`].
+    pub fn launch_geglu_f32(
+        &self,
+        stream: &CudaStream,
+        gate: &CudaDeviceBuffer,
+        up: &CudaDeviceBuffer,
+        out: &mut CudaDeviceBuffer,
+        total_elems: u32,
+    ) -> CudaResult<()> {
+        let bytes = (total_elems as usize)
+            .checked_mul(4)
+            .ok_or_else(|| CudaError::InvalidArgument("geglu_f32 size overflow".into()))?;
+        if gate.len() < bytes || up.len() < bytes || out.len() < bytes {
+            return Err(CudaError::InvalidArgument(format!(
+                "geglu_f32: need >= {bytes} B, got gate={} up={} out={}",
+                gate.len(),
+                up.len(),
+                out.len()
+            )));
+        }
+        unsafe {
+            self.geglu_f32(
+                stream.raw(),
+                gate.dev_ptr(),
+                up.dev_ptr(),
+                out.dev_ptr(),
+                total_elems,
+            )
+        }
+    }
+
+    /// Single-launch GPU-resident `T == 1` Gated DeltaNet decode step (conv1d + SiLU + L2-norm +
+    /// beta/alpha/dt_bias/ssm_a + recurrent state update + optional RMSNorm(ssm_norm)*sigmoid(gate)).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn deltanet_fused_decode_step_f32(
+        &self,
+        stream: CudaStreamHandle,
+        qkv_gate: CudaDevicePtr,
+        ba: CudaDevicePtr,
+        conv_state: CudaDevicePtr,
+        conv_weight: CudaDevicePtr,
+        ssm_a: CudaDevicePtr,
+        dt_bias: CudaDevicePtr,
+        ssm_norm: CudaDevicePtr,
+        state: CudaDevicePtr,
+        out: CudaDevicePtr,
+        n_qk_groups: u32,
+        n_v_heads: u32,
+        state_size: u32,
+        value_dim: u32,
+        conv_kernel: u32,
+        eps: f32,
+    ) -> CudaResult<()> {
+        let f = require(
+            self.lib.table().deltanet_fused_decode_step,
+            "oflo_deltanet_fused_decode_step_f32",
+        )?;
+        let mut qkv_gate = qkv_gate.as_raw();
+        let mut ba = ba.as_raw();
+        let mut conv_state = conv_state.as_raw();
+        let mut conv_weight = conv_weight.as_raw();
+        let mut ssm_a = ssm_a.as_raw();
+        let mut dt_bias = dt_bias.as_raw();
+        let mut ssm_norm = ssm_norm.as_raw();
+        let mut state = state.as_raw();
+        let mut out = out.as_raw();
+        let mut n_qk_groups = n_qk_groups;
+        let mut n_v_heads = n_v_heads;
+        let mut state_size = state_size;
+        let mut value_dim = value_dim;
+        let mut conv_kernel = conv_kernel;
+        let mut eps = eps;
+        let mut params = [
+            ptr_arg(&mut qkv_gate),
+            ptr_arg(&mut ba),
+            ptr_arg(&mut conv_state),
+            ptr_arg(&mut conv_weight),
+            ptr_arg(&mut ssm_a),
+            ptr_arg(&mut dt_bias),
+            ptr_arg(&mut ssm_norm),
+            ptr_arg(&mut state),
+            ptr_arg(&mut out),
+            ptr_arg(&mut n_qk_groups),
+            ptr_arg(&mut n_v_heads),
+            ptr_arg(&mut state_size),
+            ptr_arg(&mut value_dim),
+            ptr_arg(&mut conv_kernel),
+            ptr_arg(&mut eps),
+        ];
+        f.launch(
+            &self.ctx,
+            (n_qk_groups.max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Unified descriptor-based DeltaNet SSM forward dispatcher (`OfloDeltaNetDesc`):
+    /// routes `seq_len > 1 && state_size <= 128` to chunked-parallel WY prefill (`C=64`)
+    /// when available and device supports >= 91,392 B opt-in SMEM, otherwise executes
+    /// register-resident recurrent decode.
+    pub unsafe fn deltanet_forward(
+        &self,
+        stream: CudaStreamHandle,
+        desc: OfloDeltaNetDesc,
+    ) -> CudaResult<()> {
+        if desc.seq_len == 0 || desc.group_count == 0 || desc.state_size == 0 || desc.value_dim == 0
+        {
+            return Ok(());
+        }
+        let can_wy = desc.seq_len > 1
+            && desc.state_size <= 128
+            && self.lib.table().deltanet_wy_prefill.is_some()
+            && self.ctx.props().max_shared_mem_optin >= 91_392;
+        if can_wy {
+            self.deltanet_wy_prefill(
+                stream,
+                CudaDevicePtr(desc.q_ptr),
+                CudaDevicePtr(desc.k_ptr),
+                CudaDevicePtr(desc.v_ptr),
+                CudaDevicePtr(desc.beta_ptr),
+                CudaDevicePtr(desc.decay_ptr),
+                CudaDevicePtr(desc.state_ptr),
+                CudaDevicePtr(desc.out_ptr),
+                desc.seq_len,
+                desc.group_count,
+                desc.state_size,
+                desc.value_dim,
+                desc.apply_l2_norm,
+                desc.eps,
+            )
+        } else {
+            self.deltanet_recurrent_decode(
+                stream,
+                CudaDevicePtr(desc.q_ptr),
+                CudaDevicePtr(desc.k_ptr),
+                CudaDevicePtr(desc.v_ptr),
+                CudaDevicePtr(desc.beta_ptr),
+                CudaDevicePtr(desc.decay_ptr),
+                CudaDevicePtr(desc.state_ptr),
+                CudaDevicePtr(desc.out_ptr),
+                desc.seq_len,
+                desc.group_count,
+                desc.state_size,
+                desc.value_dim,
+                desc.apply_l2_norm,
+                desc.eps,
+            )
+        }
+    }
+
+    /// Safe buffer-checked wrapper for parameterized 3D MLA query absorption
+    /// (`q_abs[t, h] = W_UK[h] @ q_nope[t, h]`), supporting arbitrary `(n_head, qk_nope_dim, kv_lora_rank)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_head_absorb_q_f32(
+        &self,
+        stream: &CudaStream,
+        weight: &CudaDeviceBuffer,
+        head_weight_stride_bytes: u64,
+        q_nope: &CudaDeviceBuffer,
+        q_absorbed_out: &mut CudaDeviceBuffer,
+        batch_tokens: u32,
+        n_head: u32,
+        qk_nope_dim: u32,
+        kv_lora_rank: u32,
+        quant_format: OfloQuantFormat,
+        weight_layout: OfloWeightLayout,
+        weight_transposed: bool,
+        scale: f32,
+    ) -> CudaResult<()> {
+        let in_bytes = (batch_tokens as usize)
+            .checked_mul(n_head as usize)
+            .and_then(|n| n.checked_mul(qk_nope_dim as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CudaError::InvalidArgument("mla_head_absorb_q input size overflow".into()))?;
+        let out_bytes = (batch_tokens as usize)
+            .checked_mul(n_head as usize)
+            .and_then(|n| n.checked_mul(kv_lora_rank as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CudaError::InvalidArgument("mla_head_absorb_q output size overflow".into()))?;
+        if q_nope.len() < in_bytes || q_absorbed_out.len() < out_bytes {
+            return Err(CudaError::InvalidArgument(format!(
+                "mla_head_absorb_q: need in>={in_bytes} out>={out_bytes}, got in={} out={}",
+                q_nope.len(),
+                q_absorbed_out.len()
+            )));
+        }
+        let desc = OfloMlaHeadProjDesc {
+            weight_ptr: weight.dev_ptr().as_raw(),
+            head_weight_stride_bytes,
+            in_ptr: q_nope.dev_ptr().as_raw(),
+            out_ptr: q_absorbed_out.dev_ptr().as_raw(),
+            batch_tokens,
+            n_head,
+            in_dim: qk_nope_dim,
+            out_dim: kv_lora_rank,
+            quant_format: quant_format as u16,
+            weight_layout: weight_layout as u8,
+            weight_transposed: u8::from(weight_transposed),
+            scale,
+            _pad: 0,
+        };
+        unsafe { self.mla_head_absorb_q_f32(stream.raw(), desc) }
+    }
+
+    /// Safe buffer-checked wrapper for parameterized 3D MLA value expansion
+    /// (`out_v[t, h] = W_UV[h] @ ctx_latent[t, h]`), supporting arbitrary `(n_head, kv_lora_rank, v_head_dim)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_head_expand_v_f32(
+        &self,
+        stream: &CudaStream,
+        weight: &CudaDeviceBuffer,
+        head_weight_stride_bytes: u64,
+        ctx_latent: &CudaDeviceBuffer,
+        out_v: &mut CudaDeviceBuffer,
+        batch_tokens: u32,
+        n_head: u32,
+        kv_lora_rank: u32,
+        v_head_dim: u32,
+        quant_format: OfloQuantFormat,
+        weight_layout: OfloWeightLayout,
+        weight_transposed: bool,
+        scale: f32,
+    ) -> CudaResult<()> {
+        let in_bytes = (batch_tokens as usize)
+            .checked_mul(n_head as usize)
+            .and_then(|n| n.checked_mul(kv_lora_rank as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CudaError::InvalidArgument("mla_head_expand_v input size overflow".into()))?;
+        let out_bytes = (batch_tokens as usize)
+            .checked_mul(n_head as usize)
+            .and_then(|n| n.checked_mul(v_head_dim as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CudaError::InvalidArgument("mla_head_expand_v output size overflow".into()))?;
+        if ctx_latent.len() < in_bytes || out_v.len() < out_bytes {
+            return Err(CudaError::InvalidArgument(format!(
+                "mla_head_expand_v: need in>={in_bytes} out>={out_bytes}, got in={} out={}",
+                ctx_latent.len(),
+                out_v.len()
+            )));
+        }
+        let desc = OfloMlaHeadProjDesc {
+            weight_ptr: weight.dev_ptr().as_raw(),
+            head_weight_stride_bytes,
+            in_ptr: ctx_latent.dev_ptr().as_raw(),
+            out_ptr: out_v.dev_ptr().as_raw(),
+            batch_tokens,
+            n_head,
+            in_dim: kv_lora_rank,
+            out_dim: v_head_dim,
+            quant_format: quant_format as u16,
+            weight_layout: weight_layout as u8,
+            weight_transposed: u8::from(weight_transposed),
+            scale,
+            _pad: 0,
+        };
+        unsafe { self.mla_head_expand_v_f32(stream.raw(), desc) }
     }
 }

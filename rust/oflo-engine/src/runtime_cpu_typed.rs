@@ -29,10 +29,12 @@ use crate::arch::{
     MoeGatingFunc, MoeRouterScratch,
 };
 use crate::contract::{
-    DeltaNetLayerBinding, DeltaNetLayout, DenseFfnBinding, ExpertStorageBinding, GqaLayerBinding,
-    MlaKvUpBinding, MlaLayerBinding, MlaQueryBinding, PostNormMode, QkNormSpec, TensorId,
-    ValidatedFfn, ValidatedLayerContract, ValidatedMixer, ValidatedModelContract,
+    DeltaNetLayerBinding, DeltaNetLayout, DenseFfnBinding, ExpertStorageBinding, FfnActivationKind,
+    GqaLayerBinding, MlaKvUpBinding, MlaLayerBinding, MlaQueryBinding, NormKind, PostNormMode,
+    QkNormSpec, TensorId, ValidatedFfn, ValidatedLayerContract, ValidatedMixer,
+    ValidatedModelContract,
 };
+use std::ops::Range;
 use crate::parity_tap::{
     emit_moe_router_tap, emit_parity_tap, ParityStage, ParityTapSink,
 };
@@ -47,6 +49,12 @@ pub trait CpuTypedWeightReader {
 
     /// Copies a 1D tensor (norm / bias / sink / scale) into `out`.
     fn read_1d_f32(&self, id: TensorId, out: &mut [f32]) -> Result<(), String>;
+
+    /// Optional length (first dim) of a 1D tensor, used to distinguish full-vector QK-Norm
+    /// (`[n_head * head_dim]`, e.g. OLMoE/OLMo2) from per-head QK-Norm (`[head_dim]`, e.g. Qwen3).
+    fn tensor_1d_len(&self, _id: TensorId) -> Option<usize> {
+        None
+    }
 
     /// Computes `out = W @ x` for a 2D weight matrix `[in_dim, out_dim]` (GGML `[ne0, ne1]`).
     fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String>;
@@ -110,9 +118,10 @@ pub trait CpuTypedWeightReader {
 /// Per-layer recurrent or KV cache state for [`CpuTypedState`].
 #[derive(Debug, Clone)]
 pub enum LayerKvState {
+    /// FP16 (`u16` IEEE-754 binary16) GQA KV cache — halves host RAM usage vs FP32.
     Gqa {
-        k: Vec<f32>,
-        v: Vec<f32>,
+        k: Vec<u16>,
+        v: Vec<u16>,
         k_stride: usize,
         v_stride: usize,
         max_len: usize,
@@ -148,38 +157,52 @@ pub struct CpuTypedState {
 
 impl CpuTypedState {
     pub fn new(contract: &ValidatedModelContract, max_seq_len: usize) -> Self {
+        Self::new_for_layer_range(contract, max_seq_len, None)
+    }
+
+    /// Allocates per-layer KV/SSM state only for layers inside `active_layers` (or all layers
+    /// when `None`), saving host RAM on `oflo-rpc` stage workers.
+    pub fn new_for_layer_range(
+        contract: &ValidatedModelContract,
+        max_seq_len: usize,
+        active_layers: Option<Range<usize>>,
+    ) -> Self {
         let mut layers = Vec::with_capacity(contract.n_layer);
-        for l in &contract.layers {
+        for (il, l) in contract.layers.iter().enumerate() {
+            let is_active = active_layers
+                .as_ref()
+                .is_none_or(|r| r.contains(&il));
+            let layer_max = if is_active { max_seq_len } else { 0 };
             match &l.mixer {
                 ValidatedMixer::Gqa(g) => {
                     let ks = g.n_kv_head * g.key_head_dim;
                     let vs = g.n_kv_head * g.value_head_dim;
                     layers.push(LayerKvState::Gqa {
-                        k: vec![0.0; max_seq_len * ks],
-                        v: vec![0.0; max_seq_len * vs],
+                        k: vec![0u16; layer_max * ks],
+                        v: vec![0u16; layer_max * vs],
                         k_stride: ks,
                         v_stride: vs,
-                        max_len: max_seq_len,
+                        max_len: layer_max,
                         len: 0,
                     });
                 }
                 ValidatedMixer::Mla(m) => {
                     let idx_dim = m.csa2.map_or(0, |c| c.head_dim);
                     layers.push(LayerKvState::Mla {
-                        c_kv: vec![0.0; max_seq_len * m.kv_lora_rank],
-                        k_pe: vec![0.0; max_seq_len * m.rope_dim],
-                        idx_k: vec![0.0; max_seq_len * idx_dim],
+                        c_kv: vec![0.0; layer_max * m.kv_lora_rank],
+                        k_pe: vec![0.0; layer_max * m.rope_dim],
+                        idx_k: vec![0.0; layer_max * idx_dim],
                         kv_lora_rank: m.kv_lora_rank,
                         rope_dim: m.rope_dim,
                         idx_dim,
-                        max_len: max_seq_len,
+                        max_len: layer_max,
                         len: 0,
                     });
                 }
                 ValidatedMixer::DeepSeek41(d) => {
                     let ratio = (d.compress_ratio as usize).max(1);
-                    let max_comp = if d.compress_ratio > 0 {
-                        max_seq_len.div_ceil(ratio)
+                    let max_comp = if d.compress_ratio > 0 && layer_max > 0 {
+                        layer_max.div_ceil(ratio)
                     } else {
                         0
                     };
@@ -187,18 +210,27 @@ impl CpuTypedState {
                         DeepSeek41LayerKvCache::new(
                             d.head_dim,
                             d.indexer_head_size,
-                            max_seq_len,
+                            layer_max,
                             max_comp,
                             ratio,
                         ),
                     )));
                 }
                 ValidatedMixer::DeltaNet(dn) => {
-                    let rec_len = dn.time_step_rank * dn.state_size * dn.state_size;
+                    let rec_len = if is_active {
+                        dn.time_step_rank * dn.state_size * dn.state_size
+                    } else {
+                        0
+                    };
                     let qkv_dim = (2 * dn.group_count + dn.time_step_rank) * dn.state_size;
+                    let conv_len = if is_active {
+                        dn.conv_kernel * qkv_dim
+                    } else {
+                        0
+                    };
                     layers.push(LayerKvState::DeltaNet {
                         recurrent: vec![0.0; rec_len],
-                        conv_ring: vec![0.0; dn.conv_kernel * qkv_dim],
+                        conv_ring: vec![0.0; conv_len],
                         conv_pos: 0,
                     });
                 }
@@ -219,6 +251,18 @@ impl CpuTypedState {
                 }
                 (LayerKvState::DeepSeek41(c), ValidatedMixer::DeepSeek41(d)) => {
                     c.rollback(new_len, d.compress_ratio as usize);
+                }
+                (
+                    LayerKvState::DeltaNet {
+                        recurrent,
+                        conv_ring,
+                        conv_pos,
+                    },
+                    _,
+                ) if new_len == 0 => {
+                    recurrent.fill(0.0);
+                    conv_ring.fill(0.0);
+                    *conv_pos = 0;
                 }
                 _ => {}
             }
@@ -428,8 +472,8 @@ impl CpuTypedScratch {
             q_gate: vec![0.0; max_q],
             k_buf: vec![0.0; max_k.max(max_hd)],
             v_buf: vec![0.0; max_v],
-            q_norm_w: vec![0.0; max_hd],
-            k_norm_w: vec![0.0; max_hd],
+            q_norm_w: vec![0.0; max_q.max(max_hd)],
+            k_norm_w: vec![0.0; max_k.max(max_hd)],
             attn_ctx: vec![0.0; max_q],
             q_latent: vec![0.0; max_qlora],
             q_latent_norm: vec![0.0; max_qlora],
@@ -514,6 +558,471 @@ impl CpuTypedScratch {
 // Top-Level Canonical Token Forward Pass (Zero Heap Allocations!)
 // ============================================================================
 
+/// Applies either RMSNorm (with optional weight offset) or mean-centering LayerNorm (with optional bias).
+#[inline]
+pub(crate) fn apply_norm_kind_f32<W: CpuTypedWeightReader>(
+    x: &[f32],
+    weight_id: TensorId,
+    norm_kind: NormKind,
+    weights: &W,
+    norm_w: &mut [f32],
+    bias_tmp: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    let n = x.len();
+    weights.read_1d_f32(weight_id, &mut norm_w[..n])?;
+    match norm_kind {
+        NormKind::RmsNorm { eps, weight_offset } => {
+            rms_norm_offset_f32(x, &norm_w[..n], eps, weight_offset, &mut out[..n]);
+        }
+        NormKind::LayerNorm { eps, bias } => {
+            let mut mean = 0.0_f64;
+            for &v in x {
+                mean += v as f64;
+            }
+            mean /= n.max(1) as f64;
+            let mut var = 0.0_f64;
+            for &v in x {
+                let d = (v as f64) - mean;
+                var += d * d;
+            }
+            var /= n.max(1) as f64;
+            let inv_std = (1.0_f64 / (var + eps as f64).sqrt()) as f32;
+            let mean_f32 = mean as f32;
+            if let Some(bias_id) = bias {
+                weights.read_1d_f32(bias_id, &mut bias_tmp[..n])?;
+                for i in 0..n {
+                    out[i] = (x[i] - mean_f32) * inv_std * norm_w[i] + bias_tmp[i];
+                }
+            } else {
+                for i in 0..n {
+                    out[i] = (x[i] - mean_f32) * inv_std * norm_w[i];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tanh-approximated GELU activation matching PyTorch/GGML `gelu_tanh`.
+#[inline]
+pub(crate) fn gelu_tanh_f32(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    const COEFF: f32 = 0.044_715;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + COEFF * x * x * x)).tanh())
+}
+
+/// Applies the layer's FFN activation function (`SwiGlu`, `GeGlu`, `Gelu`, `Silu`).
+#[inline]
+pub(crate) fn apply_ffn_activation_f32(
+    kind: FfnActivationKind,
+    gate: f32,
+    up: f32,
+    swiglu_clamp: f32,
+) -> f32 {
+    match kind {
+        FfnActivationKind::SwiGlu => swiglu_clamp_f32(gate, up, swiglu_clamp),
+        FfnActivationKind::GeGlu => {
+            let mut g = gelu_tanh_f32(gate);
+            let mut u = up;
+            if swiglu_clamp > 0.0 {
+                g = g.min(swiglu_clamp);
+                u = u.clamp(-swiglu_clamp, swiglu_clamp);
+            }
+            g * u
+        }
+        FfnActivationKind::Gelu => gelu_tanh_f32(gate) * up,
+        FfnActivationKind::Silu => silu_f32(gate) * up,
+    }
+}
+
+/// Embeds `tokens` into `hidden_out[..tokens.len() * stream_w]` using the validated contract
+/// (applying `embd_scale`, Muse-Glimmer unweighted RMSNorm, or DeepSeek-V4.1 4-stream mHC init).
+pub fn embed_tokens_typed<W: CpuTypedWeightReader>(
+    contract: &ValidatedModelContract,
+    weights: &W,
+    tokens: &[u32],
+    hidden_out: &mut [f32],
+) -> Result<(), String> {
+    let d_emb = contract.d_emb;
+    let hc_mult = contract.dsv41_hc_mult.unwrap_or(1);
+    let stream_w = d_emb * hc_mult;
+    if hidden_out.len() < tokens.len() * stream_w {
+        return Err(format!(
+            "embed_tokens_typed: hidden_out len {} < {}",
+            hidden_out.len(),
+            tokens.len() * stream_w
+        ));
+    }
+    let mut row = vec![0.0_f32; d_emb];
+    for (ti, &tok) in tokens.iter().enumerate() {
+        weights.gather_row_f32(contract.tok_embd, tok as usize, &mut row)?;
+        if (contract.embd_scale - 1.0).abs() > 0.0 {
+            for v in &mut row {
+                *v *= contract.embd_scale;
+            }
+        }
+        if contract.embd_unweighted_rms_norm {
+            let mut ssq = 0.0_f64;
+            for &v in &row {
+                ssq += (v as f64) * (v as f64);
+            }
+            let inv = (1.0_f64 / ((ssq / (d_emb as f64)) + (contract.rms_eps as f64)).sqrt()) as f32;
+            for v in &mut row {
+                *v *= inv;
+            }
+        }
+        if hc_mult == 4 {
+            dsv41_hc_init(&row, &mut hidden_out[ti * stream_w..(ti + 1) * stream_w]);
+        } else {
+            hidden_out[ti * stream_w..ti * stream_w + d_emb].copy_from_slice(&row);
+        }
+    }
+    Ok(())
+}
+
+/// Computes final output norm + LM head + `logit_scale` + `final_logit_softcap` over `hidden_in`.
+pub fn lm_head_typed<W: CpuTypedWeightReader>(
+    contract: &ValidatedModelContract,
+    weights: &W,
+    scratch: &mut CpuTypedScratch,
+    hidden_in: &[f32],
+    batch_tokens: usize,
+    logits_out: &mut [f32],
+) -> Result<(), String> {
+    let d_emb = contract.d_emb;
+    let hc_mult = contract.dsv41_hc_mult.unwrap_or(1);
+    let stream_w = d_emb * hc_mult;
+    let vocab = contract.vocab_size;
+    if hidden_in.len() < batch_tokens * stream_w {
+        return Err(format!(
+            "lm_head_typed: hidden_in len {} < {}",
+            hidden_in.len(),
+            batch_tokens * stream_w
+        ));
+    }
+    if logits_out.len() < batch_tokens * vocab {
+        return Err(format!(
+            "lm_head_typed: logits_out len {} < {}",
+            logits_out.len(),
+            batch_tokens * vocab
+        ));
+    }
+    for ti in 0..batch_tokens {
+        let h_slice = &hidden_in[ti * stream_w..ti * stream_w + d_emb];
+        apply_norm_kind_f32(
+            h_slice,
+            contract.output_norm,
+            contract.output_norm_kind,
+            weights,
+            &mut scratch.norm_w,
+            &mut scratch.bias_tmp,
+            &mut scratch.normed,
+        )?;
+        let logits = &mut logits_out[ti * vocab..(ti + 1) * vocab];
+        weights.matvec_2d(contract.lm_head, &scratch.normed[..d_emb], logits)?;
+        logit_scale_softcap_f32(logits, contract.logit_scale, contract.final_logit_softcap);
+    }
+    Ok(())
+}
+
+/// Executes a contiguous slice of validated layers `layer_range` in-place on `hidden_io`
+/// (`[batch_tokens * stream_w]`) for distributed `--rpc` stages and local stage dispatch.
+///
+/// Supports ALL validated architectures (GQA, MLA, DeepSeek-V4.1 mHC, DeltaNet, Dense, MoE).
+/// When `compute_lm_head` is `true` and `logits_out` is `Some`, writes `[batch_tokens * vocab]`
+/// logits after executing `layer_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_contract_layer_range<W: CpuTypedWeightReader>(
+    contract: &ValidatedModelContract,
+    weights: &W,
+    state: &mut CpuTypedState,
+    scratch: &mut CpuTypedScratch,
+    start_pos: usize,
+    layer_range: Range<usize>,
+    hidden_io: &mut [f32],
+    batch_tokens: usize,
+    compute_lm_head: bool,
+    logits_out: Option<&mut Vec<f32>>,
+) -> Result<(), String> {
+    if batch_tokens == 0 {
+        if let Some(out) = logits_out {
+            out.clear();
+        }
+        return Ok(());
+    }
+    let d_emb = contract.d_emb;
+    let hc_mult = contract.dsv41_hc_mult.unwrap_or(1);
+    let stream_w = d_emb * hc_mult;
+    if hidden_io.len() < batch_tokens * stream_w {
+        return Err(format!(
+            "forward_contract_layer_range: hidden_io len {} < {} (batch={batch_tokens}, stream_w={stream_w})",
+            hidden_io.len(),
+            batch_tokens * stream_w
+        ));
+    }
+    let lo = layer_range.start.min(contract.n_layer);
+    let hi = layer_range.end.min(contract.n_layer);
+
+    if contract.dsv41_hc_mult.is_some() {
+        let hc_dim = 4 * d_emb;
+        for ti in 0..batch_tokens {
+            let pos = start_pos + ti;
+            let token_id = state.token_history.get(pos).copied().unwrap_or(0) as u32;
+            scratch.hc_streams[..hc_dim]
+                .copy_from_slice(&hidden_io[ti * stream_w..ti * stream_w + hc_dim]);
+            forward_dsv41_layer_range(
+                contract,
+                weights,
+                state,
+                scratch,
+                token_id,
+                pos,
+                lo..hi,
+                &mut None,
+            )?;
+            hidden_io[ti * stream_w..ti * stream_w + hc_dim]
+                .copy_from_slice(&scratch.hc_streams[..hc_dim]);
+            if hi == contract.n_layer {
+                // Collapsed single-stream hidden state placed in stream 0 for lm_head
+                hidden_io[ti * stream_w..ti * stream_w + d_emb]
+                    .copy_from_slice(&scratch.hidden[..d_emb]);
+            }
+        }
+    } else {
+        for ti in 0..batch_tokens {
+            let pos = start_pos + ti;
+            scratch.hidden[..d_emb]
+                .copy_from_slice(&hidden_io[ti * stream_w..ti * stream_w + d_emb]);
+            for il in lo..hi {
+                forward_standard_layer(
+                    &contract.layers[il],
+                    weights,
+                    &mut state.layers[il],
+                    scratch,
+                    pos,
+                    &mut None,
+                )?;
+            }
+            hidden_io[ti * stream_w..ti * stream_w + d_emb]
+                .copy_from_slice(&scratch.hidden[..d_emb]);
+        }
+    }
+
+    if compute_lm_head {
+        if let Some(out) = logits_out {
+            out.resize(batch_tokens * contract.vocab_size, 0.0);
+            lm_head_typed(contract, weights, scratch, hidden_io, batch_tokens, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Executes a single token through a subset of DeepSeek-V4.1 mHC layers `layer_range`
+/// starting from `scratch.hc_streams[..4 * d_emb]`.
+#[allow(clippy::too_many_arguments)]
+fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
+    contract: &ValidatedModelContract,
+    weights: &W,
+    state: &mut CpuTypedState,
+    scratch: &mut CpuTypedScratch,
+    token_id: u32,
+    pos: usize,
+    layer_range: Range<usize>,
+    tap: &mut Option<&mut dyn ParityTapSink>,
+) -> Result<(), String> {
+    let d_emb = contract.d_emb;
+    let hc_dim = 4 * d_emb;
+    let mut pre_prev = [0.25_f32; 4];
+    let mut has_pre_prev = layer_range.start > 0;
+    let mut attn_pre = [0.0_f32; 4];
+    let mut attn_post = [0.0_f32; 4];
+    let mut attn_comb = [0.0_f32; 16];
+    let mut ffn_pre = [0.0_f32; 4];
+    let mut ffn_post = [0.0_f32; 4];
+    let mut ffn_comb = [0.0_f32; 16];
+
+    for il in layer_range.clone() {
+        let layer = &contract.layers[il];
+        let ValidatedMixer::DeepSeek41(ref d41) = layer.mixer else {
+            return Err(format!("expected DeepSeek41 mixer at layer {il}"));
+        };
+
+        // 1. Attention mHC mix
+        scratch.hc_residual[..hc_dim].copy_from_slice(&scratch.hc_streams[..hc_dim]);
+        rms_norm_unweighted_f32(
+            &scratch.hc_streams[..hc_dim],
+            contract.rms_eps,
+            &mut scratch.hc_flat_norm[..hc_dim],
+        );
+        weights.matvec_2d(
+            d41.hc_attn_fn,
+            &scratch.hc_flat_norm[..hc_dim],
+            &mut scratch.hc_mixes[..24],
+        )?;
+        weights.read_1d_f32(d41.hc_attn_scale, &mut scratch.hc_scale[..3])?;
+        weights.read_1d_f32(d41.hc_attn_base, &mut scratch.hc_base[..24])?;
+        dsv41_hc_mix_f32(
+            &scratch.hc_mixes[..24],
+            &scratch.hc_scale[..3],
+            &scratch.hc_base[..24],
+            contract.dsv41_hc_eps,
+            contract.dsv41_hc_sinkhorn_iters,
+            &mut attn_pre,
+            &mut attn_post,
+            &mut attn_comb,
+        );
+        if has_pre_prev {
+            dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &pre_prev, &mut scratch.hidden[..d_emb]);
+        } else {
+            scratch.hidden[..d_emb].copy_from_slice(&scratch.hc_streams[..d_emb]);
+        }
+
+        // 2. Attention RMSNorm + Q/KV projections
+        apply_norm_kind_f32(
+            &scratch.hidden[..d_emb],
+            layer.attn_norm,
+            layer.attn_norm_kind,
+            weights,
+            &mut scratch.norm_w,
+            &mut scratch.bias_tmp,
+            &mut scratch.normed,
+        )?;
+        let ql = d41.q_lora_rank;
+        let hd = d41.head_dim;
+        let nh = d41.n_head;
+        weights.matvec_2d(d41.wq_a, &scratch.normed[..d_emb], &mut scratch.q_latent[..ql])?;
+        weights.read_1d_f32(d41.attn_q_a_norm, &mut scratch.norm_w[..ql])?;
+        rms_norm_offset_f32(
+            &scratch.q_latent[..ql],
+            &scratch.norm_w[..ql],
+            contract.rms_eps,
+            0.0,
+            &mut scratch.q_latent_norm[..ql],
+        );
+        weights.matvec_2d(d41.wq_b, &scratch.q_latent_norm[..ql], &mut scratch.q_buf[..nh * hd])?;
+        apply_rope_f32(&mut scratch.q_buf[..nh * hd], nh, hd, pos, &d41.rope_fwd);
+
+        weights.matvec_2d(d41.wkv, &scratch.normed[..d_emb], &mut scratch.k_buf[..hd])?;
+        weights.read_1d_f32(d41.attn_kv_norm, &mut scratch.k_norm_w[..hd])?;
+        rms_norm_offset_f32(
+            &scratch.k_buf[..hd],
+            &scratch.k_norm_w[..hd],
+            contract.rms_eps,
+            0.0,
+            &mut scratch.v_buf[..hd],
+        );
+        apply_rope_f32(&mut scratch.v_buf[..hd], 1, hd, pos, &d41.rope_fwd);
+
+        let kv_src_idx = if d41.kv_source_layer >= 0 {
+            d41.kv_source_layer as usize
+        } else {
+            il
+        };
+        if kv_src_idx == il {
+            if let LayerKvState::DeepSeek41(ref mut cache) = state.layers[il] {
+                if pos < cache.max_raw_len {
+                    cache.raw_k[pos * hd..(pos + 1) * hd].copy_from_slice(&scratch.v_buf[..hd]);
+                    if pos + 1 > cache.raw_len {
+                        cache.raw_len = pos + 1;
+                    }
+                }
+            }
+        }
+        weights.read_1d_f32(d41.attn_sinks, &mut scratch.attn_sinks[..nh])?;
+        if let LayerKvState::DeepSeek41(ref raw_c) = state.layers[kv_src_idx] {
+            dsv41_mqa_sinks_and_derope_f32(
+                &scratch.q_buf[..nh * hd],
+                &raw_c.raw_k[..raw_c.raw_len * hd],
+                pos,
+                d41.swa_window,
+                None,
+                &[],
+                &scratch.attn_sinks[..nh],
+                nh,
+                hd,
+                &d41.rope_inv,
+                &mut scratch.attn_ctx[..nh * hd],
+            );
+        }
+        let og = d41.o_group_count;
+        let ol = d41.o_lora_rank;
+        let g_in = (nh / og) * hd;
+        for g in 0..og {
+            weights.matvec_3d_slice(
+                d41.wo_a,
+                g,
+                false,
+                &scratch.attn_ctx[g * g_in..(g + 1) * g_in],
+                &mut scratch.wo_a_out[g * ol..(g + 1) * ol],
+            )?;
+        }
+        weights.matvec_2d(
+            d41.wo_b,
+            &scratch.wo_a_out[..og * ol],
+            &mut scratch.proj_out[..d_emb],
+        )?;
+        dsv41_hc_post_f32(
+            &scratch.proj_out[..d_emb],
+            &scratch.hc_residual[..hc_dim],
+            &attn_post,
+            &attn_comb,
+            &mut scratch.hc_streams[..hc_dim],
+        );
+
+        // 4. FFN mHC mix + FFN
+        scratch.hc_residual[..hc_dim].copy_from_slice(&scratch.hc_streams[..hc_dim]);
+        rms_norm_unweighted_f32(
+            &scratch.hc_streams[..hc_dim],
+            contract.rms_eps,
+            &mut scratch.hc_flat_norm[..hc_dim],
+        );
+        weights.matvec_2d(
+            d41.hc_ffn_fn,
+            &scratch.hc_flat_norm[..hc_dim],
+            &mut scratch.hc_mixes[..24],
+        )?;
+        weights.read_1d_f32(d41.hc_ffn_scale, &mut scratch.hc_scale[..3])?;
+        weights.read_1d_f32(d41.hc_ffn_base, &mut scratch.hc_base[..24])?;
+        dsv41_hc_mix_f32(
+            &scratch.hc_mixes[..24],
+            &scratch.hc_scale[..3],
+            &scratch.hc_base[..24],
+            contract.dsv41_hc_eps,
+            contract.dsv41_hc_sinkhorn_iters,
+            &mut ffn_pre,
+            &mut ffn_post,
+            &mut ffn_comb,
+        );
+        pre_prev = ffn_pre;
+        has_pre_prev = true;
+        dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &attn_pre, &mut scratch.hidden[..d_emb]);
+        apply_norm_kind_f32(
+            &scratch.hidden[..d_emb],
+            layer.ffn_norm,
+            layer.ffn_norm_kind,
+            weights,
+            &mut scratch.norm_w,
+            &mut scratch.bias_tmp,
+            &mut scratch.normed,
+        )?;
+        execute_ffn(layer, weights, scratch, d_emb, pos, tap)?;
+        dsv41_hc_post_f32(
+            &scratch.ffn_acc[..d_emb],
+            &scratch.hc_residual[..hc_dim],
+            &ffn_post,
+            &ffn_comb,
+            &mut scratch.hc_streams[..hc_dim],
+        );
+        let _ = token_id;
+    }
+
+    if layer_range.end >= contract.n_layer {
+        dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &pre_prev, &mut scratch.hidden[..d_emb]);
+    }
+    Ok(())
+}
+
 /// Executes a full canonical CPU forward pass for a single token `token_id` at sequence position
 /// `pos`, writing vocabulary logits into `logits_out[..contract.vocab_size]`.
 ///
@@ -595,15 +1104,16 @@ pub fn forward_token_typed<W: CpuTypedWeightReader>(
         }
     }
 
-    // 3. Final output RMSNorm + LM Head + logit_scale + final_logit_softcap
-    weights.read_1d_f32(contract.output_norm, &mut scratch.norm_w[..d_emb])?;
-    rms_norm_offset_f32(
+    // 3. Final output RMSNorm / LayerNorm + LM Head + logit_scale + final_logit_softcap
+    apply_norm_kind_f32(
         &scratch.hidden[..d_emb],
-        &scratch.norm_w[..d_emb],
-        contract.output_norm_spec.eps,
-        contract.output_norm_spec.weight_offset,
-        &mut scratch.normed[..d_emb],
-    );
+        contract.output_norm,
+        contract.output_norm_kind,
+        weights,
+        &mut scratch.norm_w,
+        &mut scratch.bias_tmp,
+        &mut scratch.normed,
+    )?;
     emit_parity_tap(
         &mut tap,
         ParityStage::T6Logits,
@@ -1768,15 +2278,16 @@ pub(crate) fn forward_standard_layer<W: CpuTypedWeightReader>(
     let d_emb = scratch.hidden.len();
     scratch.residual[..d_emb].copy_from_slice(&scratch.hidden[..d_emb]);
 
-    // 1. Pre-attention RMSNorm
-    weights.read_1d_f32(layer.attn_norm, &mut scratch.norm_w[..d_emb])?;
-    rms_norm_offset_f32(
+    // 1. Pre-attention RMSNorm / LayerNorm
+    apply_norm_kind_f32(
         &scratch.residual[..d_emb],
-        &scratch.norm_w[..d_emb],
-        layer.attn_norm_spec.eps,
-        layer.attn_norm_spec.weight_offset,
-        &mut scratch.normed[..d_emb],
-    );
+        layer.attn_norm,
+        layer.attn_norm_kind,
+        weights,
+        &mut scratch.norm_w,
+        &mut scratch.bias_tmp,
+        &mut scratch.normed,
+    )?;
     emit_parity_tap(
         tap,
         ParityStage::T2PostNorm,
@@ -1823,10 +2334,20 @@ pub(crate) fn forward_standard_layer<W: CpuTypedWeightReader>(
             ValidatedMixer::DeltaNet(dn),
             LayerKvState::DeltaNet {
                 recurrent,
-                ..
+                conv_ring,
+                conv_pos,
             },
         ) => {
-            execute_deltanet(dn, weights, recurrent, scratch, d_emb, layer.attn_norm_spec.eps)?;
+            execute_deltanet(
+                dn,
+                weights,
+                recurrent,
+                conv_ring,
+                conv_pos,
+                scratch,
+                d_emb,
+                layer.attn_norm_spec.eps,
+            )?;
         }
         _ => return Err(format!("mismatched mixer/state at layer {}", layer.layer_idx)),
     }
@@ -1866,16 +2387,17 @@ pub(crate) fn forward_standard_layer<W: CpuTypedWeightReader>(
         }
     }
 
-    // 4. Pre-FFN RMSNorm + FFN execution -> `scratch.ffn_acc[..d_emb]`
+    // 4. Pre-FFN RMSNorm / LayerNorm + FFN execution -> `scratch.ffn_acc[..d_emb]`
     scratch.residual[..d_emb].copy_from_slice(&scratch.hidden[..d_emb]);
-    weights.read_1d_f32(layer.ffn_norm, &mut scratch.norm_w[..d_emb])?;
-    rms_norm_offset_f32(
+    apply_norm_kind_f32(
         &scratch.residual[..d_emb],
-        &scratch.norm_w[..d_emb],
-        layer.ffn_norm_spec.eps,
-        layer.ffn_norm_spec.weight_offset,
-        &mut scratch.normed[..d_emb],
-    );
+        layer.ffn_norm,
+        layer.ffn_norm_kind,
+        weights,
+        &mut scratch.norm_w,
+        &mut scratch.bias_tmp,
+        &mut scratch.normed,
+    )?;
     emit_parity_tap(
         tap,
         ParityStage::T2PostNorm,
@@ -1921,8 +2443,8 @@ pub(crate) fn forward_standard_layer<W: CpuTypedWeightReader>(
 fn execute_gqa<W: CpuTypedWeightReader>(
     g: &GqaLayerBinding,
     weights: &W,
-    k_cache: &mut [f32],
-    v_cache: &mut [f32],
+    k_cache: &mut [u16],
+    v_cache: &mut [u16],
     k_stride: usize,
     v_stride: usize,
     max_len: usize,
@@ -1982,28 +2504,56 @@ fn execute_gqa<W: CpuTypedWeightReader>(
             eps,
             weight_offset,
         } => {
-            weights.read_1d_f32(q_norm, &mut scratch.q_norm_w[..khd])?;
-            weights.read_1d_f32(k_norm, &mut scratch.k_norm_w[..khd])?;
-            for h in 0..g.n_head {
-                let qh = &mut scratch.q_buf[h * khd..(h + 1) * khd];
+            let full_vec_q = weights.tensor_1d_len(q_norm) == Some(q_dim) && q_dim > khd;
+            let full_vec_k = weights.tensor_1d_len(k_norm) == Some(k_dim) && k_dim > khd;
+            if full_vec_q {
+                // Full-vector Q-RMSNorm across all `q_dim = n_head * head_dim` (OLMoE / OLMo2)
+                weights.read_1d_f32(q_norm, &mut scratch.q_norm_w[..q_dim])?;
                 let mut ssq = 0.0_f64;
-                for &x in qh.iter() {
+                for &x in &scratch.q_buf[..q_dim] {
                     ssq += (x as f64) * (x as f64);
                 }
-                let inv = (1.0_f64 / ((ssq / (khd as f64)) + (eps as f64)).sqrt()) as f32;
-                for (d, qv) in qh.iter_mut().enumerate().take(khd) {
-                    *qv *= inv * (scratch.q_norm_w[d] + weight_offset);
+                let inv = (1.0_f64 / ((ssq / (q_dim as f64)) + (eps as f64)).sqrt()) as f32;
+                for d in 0..q_dim {
+                    scratch.q_buf[d] *= inv * (scratch.q_norm_w[d] + weight_offset);
+                }
+            } else {
+                weights.read_1d_f32(q_norm, &mut scratch.q_norm_w[..khd])?;
+                for h in 0..g.n_head {
+                    let qh = &mut scratch.q_buf[h * khd..(h + 1) * khd];
+                    let mut ssq = 0.0_f64;
+                    for &x in qh.iter() {
+                        ssq += (x as f64) * (x as f64);
+                    }
+                    let inv = (1.0_f64 / ((ssq / (khd as f64)) + (eps as f64)).sqrt()) as f32;
+                    for (d, qv) in qh.iter_mut().enumerate().take(khd) {
+                        *qv *= inv * (scratch.q_norm_w[d] + weight_offset);
+                    }
                 }
             }
-            for h in 0..g.n_kv_head {
-                let kh = &mut scratch.k_buf[h * khd..(h + 1) * khd];
+            if full_vec_k {
+                // Full-vector K-RMSNorm across all `k_dim = n_kv_head * head_dim` (OLMoE / OLMo2)
+                weights.read_1d_f32(k_norm, &mut scratch.k_norm_w[..k_dim])?;
                 let mut ssq = 0.0_f64;
-                for &x in kh.iter() {
+                for &x in &scratch.k_buf[..k_dim] {
                     ssq += (x as f64) * (x as f64);
                 }
-                let inv = (1.0_f64 / ((ssq / (khd as f64)) + (eps as f64)).sqrt()) as f32;
-                for (d, kv) in kh.iter_mut().enumerate().take(khd) {
-                    *kv *= inv * (scratch.k_norm_w[d] + weight_offset);
+                let inv = (1.0_f64 / ((ssq / (k_dim as f64)) + (eps as f64)).sqrt()) as f32;
+                for d in 0..k_dim {
+                    scratch.k_buf[d] *= inv * (scratch.k_norm_w[d] + weight_offset);
+                }
+            } else {
+                weights.read_1d_f32(k_norm, &mut scratch.k_norm_w[..khd])?;
+                for h in 0..g.n_kv_head {
+                    let kh = &mut scratch.k_buf[h * khd..(h + 1) * khd];
+                    let mut ssq = 0.0_f64;
+                    for &x in kh.iter() {
+                        ssq += (x as f64) * (x as f64);
+                    }
+                    let inv = (1.0_f64 / ((ssq / (khd as f64)) + (eps as f64)).sqrt()) as f32;
+                    for (d, kv) in kh.iter_mut().enumerate().take(khd) {
+                        *kv *= inv * (scratch.k_norm_w[d] + weight_offset);
+                    }
                 }
             }
         }
@@ -2039,9 +2589,15 @@ fn execute_gqa<W: CpuTypedWeightReader>(
         apply_rope_f32(&mut scratch.k_buf[..k_dim], g.n_kv_head, khd, pos, &g.rope);
     }
 
-    // Write KV cache
-    k_cache[pos * k_stride..pos * k_stride + k_dim].copy_from_slice(&scratch.k_buf[..k_dim]);
-    v_cache[pos * v_stride..pos * v_stride + v_dim].copy_from_slice(&scratch.v_buf[..v_dim]);
+    // Write FP16 KV cache (2 bytes/elem — halves host RAM vs FP32)
+    let k_dst = &mut k_cache[pos * k_stride..pos * k_stride + k_dim];
+    for (dst, &val) in k_dst.iter_mut().zip(scratch.k_buf[..k_dim].iter()) {
+        *dst = oflo_cpu::f32_to_f16(val);
+    }
+    let v_dst = &mut v_cache[pos * v_stride..pos * v_stride + v_dim];
+    for (dst, &val) in v_dst.iter_mut().zip(scratch.v_buf[..v_dim].iter()) {
+        *dst = oflo_cpu::f32_to_f16(val);
+    }
     if pos + 1 > *cache_len {
         *cache_len = pos + 1;
     }
@@ -2074,7 +2630,7 @@ fn execute_gqa<W: CpuTypedWeightReader>(
             let vp = &v_cache[p * v_stride + kvh * vhd..p * v_stride + (kvh + 1) * vhd];
             let mut dot = 0.0_f64;
             for d in 0..khd {
-                dot += (qh[d] as f64) * (kp[d] as f64);
+                dot += (qh[d] as f64) * (oflo_cpu::f16_to_f32(kp[d]) as f64);
             }
             let mut logit = dot * scale;
             if softcap > 0.0 {
@@ -2085,7 +2641,7 @@ fn execute_gqa<W: CpuTypedWeightReader>(
                 r_sum = r_sum * sc + 1.0;
                 let scf = sc as f32;
                 for d in 0..vhd {
-                    oh[d] = oh[d] * scf + vp[d];
+                    oh[d] = oh[d] * scf + oflo_cpu::f16_to_f32(vp[d]);
                 }
                 r_max = logit;
             } else {
@@ -2093,7 +2649,7 @@ fn execute_gqa<W: CpuTypedWeightReader>(
                 r_sum += w;
                 let wf = w as f32;
                 for d in 0..vhd {
-                    oh[d] += wf * vp[d];
+                    oh[d] += wf * oflo_cpu::f16_to_f32(vp[d]);
                 }
             }
         }
@@ -2338,10 +2894,13 @@ fn execute_mla<W: CpuTypedWeightReader>(
     weights.matvec_2d(m.wo, &scratch.attn_ctx[..nh * vhd], &mut scratch.proj_out[..d_emb])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_deltanet<W: CpuTypedWeightReader>(
     dn: &DeltaNetLayerBinding,
     weights: &W,
     recurrent: &mut [f32],
+    conv_ring: &mut [f32],
+    conv_pos: &mut usize,
     scratch: &mut CpuTypedScratch,
     d_emb: usize,
     rms_eps: f32,
@@ -2384,6 +2943,29 @@ fn execute_deltanet<W: CpuTypedWeightReader>(
             false
         }
     };
+
+    // Causal depthwise Conv1D with persistent `conv_ring` / `conv_pos` state across tokens
+    if let Some(conv_id) = dn.conv1d {
+        let k_sz = dn.conv_kernel;
+        if k_sz > 0 && conv_ring.len() >= k_sz * qkv_total {
+            let slot = *conv_pos % k_sz;
+            conv_ring[slot * qkv_total..(slot + 1) * qkv_total]
+                .copy_from_slice(&scratch.ssm_qkv[..qkv_total]);
+            let mut conv_w = vec![0.0_f32; k_sz * qkv_total];
+            if weights.read_1d_f32(conv_id, &mut conv_w).is_ok() {
+                for ch in 0..qkv_total {
+                    let mut acc = 0.0_f32;
+                    for tap in 0..k_sz {
+                        // Oldest tap is `(slot + 1 + tap) % k_sz`, newest is `slot` (tap = k_sz - 1)
+                        let ring_slot = (slot + 1 + tap) % k_sz;
+                        acc += conv_ring[ring_slot * qkv_total + ch] * conv_w[ch * k_sz + tap];
+                    }
+                    scratch.ssm_qkv[ch] = silu_f32(acc);
+                }
+            }
+            *conv_pos = (slot + 1) % k_sz;
+        }
+    }
 
     weights.read_1d_f32(dn.ssm_a, &mut scratch.ssm_a[..r_cnt])?;
     weights.read_1d_f32(dn.ssm_dt_bias, &mut scratch.ssm_dt_bias[..r_cnt])?;
@@ -2467,6 +3049,7 @@ fn execute_ffn<W: CpuTypedWeightReader>(
     tap: &mut Option<&mut dyn ParityTapSink>,
 ) -> Result<(), String> {
     scratch.ffn_acc[..d_emb].fill(0.0);
+    let act_kind = layer.ffn_activation;
     match &layer.ffn {
         ValidatedFfn::Dense {
             binding,
@@ -2479,12 +3062,46 @@ fn execute_ffn<W: CpuTypedWeightReader>(
                 ffn_dim,
             } => {
                 weights.matvec_2d(gate, &scratch.normed[..d_emb], &mut scratch.ffn_gate[..ffn_dim])?;
-                weights.matvec_2d(up, &scratch.normed[..d_emb], &mut scratch.ffn_up[..ffn_dim])?;
-                for i in 0..ffn_dim {
-                    scratch.ffn_gate[i] =
-                        swiglu_clamp_f32(scratch.ffn_gate[i], scratch.ffn_up[i], *swiglu_clamp);
+                if let Some(gb) = layer.ffn_gate_bias {
+                    let mut b = vec![0.0_f32; ffn_dim];
+                    weights.read_1d_f32(gb, &mut b)?;
+                    for (dst, &bv) in scratch.ffn_gate[..ffn_dim].iter_mut().zip(b.iter()) {
+                        *dst += bv;
+                    }
+                }
+                if gate == up && matches!(act_kind, FfnActivationKind::Gelu | FfnActivationKind::Silu) {
+                    // Single-projection GELU/SiLU MLP (e.g., GPT-2/Falcon/BERT-style)
+                    for i in 0..ffn_dim {
+                        scratch.ffn_gate[i] = match act_kind {
+                            FfnActivationKind::Gelu => gelu_tanh_f32(scratch.ffn_gate[i]),
+                            _ => silu_f32(scratch.ffn_gate[i]),
+                        };
+                    }
+                } else {
+                    weights.matvec_2d(up, &scratch.normed[..d_emb], &mut scratch.ffn_up[..ffn_dim])?;
+                    if let Some(ub) = layer.ffn_up_bias {
+                        let mut b = vec![0.0_f32; ffn_dim];
+                        weights.read_1d_f32(ub, &mut b)?;
+                        for (dst, &bv) in scratch.ffn_up[..ffn_dim].iter_mut().zip(b.iter()) {
+                            *dst += bv;
+                        }
+                    }
+                    for i in 0..ffn_dim {
+                        scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                            act_kind,
+                            scratch.ffn_gate[i],
+                            scratch.ffn_up[i],
+                            *swiglu_clamp,
+                        );
+                    }
                 }
                 weights.matvec_2d(down, &scratch.ffn_gate[..ffn_dim], &mut scratch.ffn_acc[..d_emb])?;
+                if let Some(db) = layer.ffn_down_bias {
+                    weights.read_1d_f32(db, &mut scratch.bias_tmp[..d_emb])?;
+                    for i in 0..d_emb {
+                        scratch.ffn_acc[i] += scratch.bias_tmp[i];
+                    }
+                }
             }
             DenseFfnBinding::FusedGateUp {
                 gate_up,
@@ -2497,13 +3114,20 @@ fn execute_ffn<W: CpuTypedWeightReader>(
                     &mut scratch.ffn_fused_gu[..2 * ffn_dim],
                 )?;
                 for i in 0..ffn_dim {
-                    scratch.ffn_gate[i] = swiglu_clamp_f32(
+                    scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                        act_kind,
                         scratch.ffn_fused_gu[i],
                         scratch.ffn_fused_gu[ffn_dim + i],
                         *swiglu_clamp,
                     );
                 }
                 weights.matvec_2d(down, &scratch.ffn_gate[..ffn_dim], &mut scratch.ffn_acc[..d_emb])?;
+                if let Some(db) = layer.ffn_down_bias {
+                    weights.read_1d_f32(db, &mut scratch.bias_tmp[..d_emb])?;
+                    for i in 0..d_emb {
+                        scratch.ffn_acc[i] += scratch.bias_tmp[i];
+                    }
+                }
             }
         },
         ValidatedFfn::Moe {

@@ -1,7 +1,7 @@
 use oflo_core::cluster::compute_planner::plan_cluster_training_shards;
 use oflo_core::strata::{
-    find_moe_preset as find_preset, lookup_gpu_bandwidth_gbps,
-    preset_deepseek_v4_1_flash_ud_iq2_xxs, solve_placement, RooflineParams,
+    find_moe_preset as find_preset, preset_deepseek_v4_1_flash_ud_iq2_xxs, solve_placement,
+    RooflineParams,
 };
 use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
@@ -20,14 +20,14 @@ use oflo_core::cluster::netcode::{NetcodeCoordinator, NetcodeCoordinatorConfig};
 use oflo_core::cluster::profiler::probe_local_node_hardware;
 use oflo_core::cluster::staging::PINNED_LLAMA_BUILD_REV;
 use oflo_core::cluster::supervisor::{
-    start_cluster_daemon, start_cluster_daemon_multi_bind, ClusterPlanRequest,
-    ClusterRebalanceRequest, ClusterSupervisorState,
+    start_cluster_daemon, start_control_plane_daemon, ClusterPlanRequest, ClusterRebalanceRequest,
+    ClusterSupervisorState,
 };
 use oflo_core::cluster::worker_agent::{
     parse_endpoint_ip, spawn_worker_agent, WorkerAgentConfig,
 };
 use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
-use oflo_core::models::LanBeaconPacket;
+use oflo_core::models::{ConnectivityRole, LanBeaconPacket};
 use oflo_core::{
     gguf, lan_policy, LanPairingManager, OfloConfigStore, OfloControlClient, ServerModeController,
 };
@@ -106,14 +106,14 @@ fn build_synthetic_topology(
 ) -> Vec<NodeHardwareProfile> {
     let n_wired = wired_nodes.clamp(1, 16);
     let mut nodes = Vec::with_capacity(n_wired + wifi_helpers);
-    let gpu_name = if vram_per_node_gb >= 24 {
-        "RTX PRO 4000 Blackwell"
+    let gpu_name = format!("Discrete GPU ({vram_per_node_gb}GB)");
+    let gpu_bw = if vram_per_node_gb >= 24 {
+        672.0
     } else if vram_per_node_gb >= 16 {
-        "RTX 5080"
+        960.0
     } else {
-        "RTX 4070"
+        504.0
     };
-    let gpu_bw = lookup_gpu_bandwidth_gbps(gpu_name);
 
     for i in 0..n_wired {
         let is_coord = i == 0;
@@ -195,7 +195,7 @@ fn build_synthetic_topology(
             link_speed_mbps: 600,
             gpus: vec![GpuDeviceSpec {
                 index: 0,
-                name: "RTX 5070 Ti Laptop".to_string(),
+                name: "Mobile Discrete GPU (12GB)".to_string(),
                 vram_total_mb: 12 * 1024,
                 vram_free_mb: 12 * 1024,
                 mem_bw_gbps: 672.0,
@@ -1016,13 +1016,28 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
     }
 }
 
-/// Runs `oflo-mcp cluster-daemon` or headless `oflo-mcp worker` hosting the `:11438` control plane.
-/// In worker mode, spawns the exact same shared `worker_agent` FSM used by `oflo-node`.
+/// Authoritative single control plane daemon (`oflo-mcp daemon [--port 11438]`).
+/// Runs in ALL local roles (`Standalone`, `LanHost`, `ClusterServer`, `ClusterWorker`),
+/// enforcing `0.0.0.0` + per-connection `LanAddressPolicy` on LAN/Cluster roles (loopback-only
+/// on Standalone), supervising `oflo-engine :11436`, `jstack-router :11434`, and `oflo-rpc :50053`
+/// inside Win32 Job Objects (`ZeroZombieChildGuard`) so daemon exit guarantees zero zombie engines.
+pub async fn run_daemon_cli(args: &[String]) -> i32 {
+    let state_dir = flag_value(args, "--state-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
+    let store = OfloConfigStore::new(&state_dir, None);
+    let role = store.load().effective_connectivity_role();
+    let is_worker = matches!(role, ConnectivityRole::ClusterWorker) || has_flag(args, "--worker");
+    run_cluster_daemon_cli(args, is_worker).await
+}
+
+/// Runs `oflo-mcp daemon`, `oflo-mcp cluster-daemon`, or headless `oflo-mcp worker` hosting
+/// the authoritative `:11438` control plane with live GGUF catalog watcher and Win32 Job Object
+/// child process supervision.
 pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     let port = flag_value(args, "--port")
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
-    let bind_lan = has_flag(args, "--bind-lan");
     let explicit_bind: Option<IpAddr> = flag_value(args, "--bind")
         .and_then(|s| s.parse::<IpAddr>().ok());
     let state_dir = flag_value(args, "--state-dir")
@@ -1058,8 +1073,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                 return 2;
             }
             let mut cfg = store.load();
-            cfg.cluster.enabled = true;
-            cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+            cfg.set_connectivity_role(ConnectivityRole::ClusterWorker);
             cfg.cluster.manual_peer_ips.retain(|ip| ip != &join_ip);
             cfg.cluster.manual_peer_ips.insert(0, join_ip);
             let _ = store.save(cfg, false);
@@ -1070,6 +1084,10 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     let sm = Arc::new(ServerModeController::new(None, None).with_repo_root(store.resolve_repo_root()));
     let sup = Arc::new(ClusterSupervisorState::new(Arc::clone(&store), Arc::clone(&pairing), sm));
     sup.enable_live_container_training(true);
+
+    // Start live 500ms debounced GGUF directory watcher (`notify`) and perform initial scan.
+    let _ = sup.catalog.rescan(None, None);
+    let _ = sup.catalog.start_watcher();
 
     // Register training-staging bundle and active base model on coordinator when available
     let bundle_dir = flag_value(args, "--bundle-source")
@@ -1082,41 +1100,52 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         sup.register_active_model_for_relay();
     }
 
-    // Bind ALL trusted wired/LAN IPs + 127.0.0.1 (never 0.0.0.0, public, or Tailscale)
+    // Bind `0.0.0.0` + per-connection `LanAddressPolicy` on LAN/Cluster roles (or `127.0.0.1`
+    // in Standalone), unless caller provided an explicit `--bind <ip>`.
     let (bound_label, tx, handle) = if let Some(bind_ip) = explicit_bind {
         match start_cluster_daemon(Arc::clone(&sup), bind_ip, port).await {
             Ok((addr, tx, handle)) => (format!("http://{addr}"), tx, handle),
             Err(e) => {
-                eprintln!("Failed starting cluster daemon on {bind_ip}:{port}: {e}");
+                eprintln!("Failed starting control plane daemon on {bind_ip}:{port}: {e}");
                 return 1;
             }
         }
     } else {
-        let cfg = store.load();
-        let ips = lan_policy::resolve_cluster_bind_ips(
-            cfg.cluster.transport_mode,
-            cfg.cluster.preferred_nic_name.as_deref(),
-        );
-        let _ = bind_lan;
-        match start_cluster_daemon_multi_bind(Arc::clone(&sup), &ips, port).await {
-            Ok((addrs, tx, handle)) => {
-                let label = addrs
-                    .iter()
-                    .map(|a| format!("http://{a}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                (label, tx, handle)
-            }
+        match start_control_plane_daemon(Arc::clone(&sup), port).await {
+            Ok((addr, tx, handle)) => (format!("http://{addr}"), tx, handle),
             Err(e) => {
-                eprintln!("Failed starting cluster daemon (multi-bind) on :{port}: {e}");
+                eprintln!("Failed starting control plane daemon on :{port}: {e}");
                 return 1;
             }
         }
     };
 
-    // Advertise coordinator over multi-NIC UDP :11437 beacons so every active private wired +
-    // Wi-Fi NIC broadcasts its own IP (matching oflo-node/src/main.rs).
-    let discovery_opt = if !is_worker {
+    // If this node owns local inference (`Standalone | LanHost | ClusterServer`) and has a
+    // complete active GGUF model, ensure the supervised Job-Object stack (`oflo-engine` +
+    // `jstack-router`) is warm in the background unless `--no-autostart-engine` is set.
+    let active_role = store.load().effective_connectivity_role();
+    if active_role.owns_local_inference() && !has_flag(args, "--no-autostart-engine") {
+        let sup_bg = Arc::clone(&sup);
+        tokio::spawn(async move {
+            let cfg_now = sup_bg.config_store.load();
+            if !cfg_now.active_model.tag.trim().is_empty() {
+                let _ = oflo_core::control_plane::ensure_engine_with_self_heal(
+                    &sup_bg,
+                    oflo_core::models::EngineEnsureRequest {
+                        run_micro_probe: false,
+                        force_restart: false,
+                        force_cpu: false,
+                        model_id: None,
+                        timeout_secs: None,
+                    },
+                )
+                .await;
+            }
+        });
+    }
+
+    // Advertise over multi-NIC UDP :11437 beacons only in LAN-hosting roles (never Standalone).
+    let discovery_opt = if !is_worker && active_role.binds_lan() {
         let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
         let beacon_profile = sup
             .local_profile
@@ -1309,11 +1338,13 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     }
 
     eprintln!(
-        "oflo-mcp {} listening on {}",
-        if is_worker { "worker" } else { "cluster-daemon" },
-        bound_label
+        "oflo-mcp {} listening on {} (role={:?})",
+        if is_worker { "worker" } else { "daemon" },
+        bound_label,
+        active_role
     );
     let _ = tokio::signal::ctrl_c().await;
+    sup.process_supervisor.stop_all();
     let _ = sup.stop_container_training("daemon_shutdown", None).await;
     if let Some(discovery) = discovery_opt {
         discovery.stop_host_beacon();

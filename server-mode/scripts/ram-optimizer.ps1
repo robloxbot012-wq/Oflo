@@ -574,9 +574,9 @@ if ($CloseRunningBloat) {
         }
     }
     if ([bool]$plan['standbyPurge']) {
-        $activeInference = @(Get-Process -Name 'llama-server', 'oflo-verifyd' -ErrorAction SilentlyContinue)
+        $activeInference = @(Get-Process -Name 'oflo-engine', 'oflo-rpc', 'oflo-verifyd' -ErrorAction SilentlyContinue)
         if ($activeInference.Count -gt 0) {
-            Write-RamLog 'Skipping standby list purge while llama-server/oflo-verifyd is active to protect warmed mmap GGUF pages.'
+            Write-RamLog 'Skipping standby list purge while oflo-engine/oflo-rpc/oflo-verifyd is active to protect warmed mmap GGUF pages.'
         } else {
             $standbyPurged = Invoke-StandbyListPurge -DryRunMode:$simOnly
             if ($standbyPurged) {

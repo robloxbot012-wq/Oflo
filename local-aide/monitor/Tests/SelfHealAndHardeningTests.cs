@@ -176,12 +176,12 @@ public sealed class SelfHealAndHardeningTests
                 EngineEnsureRunnerOverride = (args, _) =>
                 {
                     calls.Add(args);
-                    if (args == "--engine ollama") activeMode = "ollama";
+                    if (args.Contains("--force-track cpu", StringComparison.Ordinal)) activeMode = "cpu";
                     return Task.FromResult(true);
                 }
             };
 
-            // 3 crash-loop failures under "oflo-engine" mode should invoke --ensure, --ensure, then --engine ollama
+            // 3 crash-loop failures under "oflo-engine" mode should invoke --ensure, --ensure, then --ensure --force-track cpu
             await srv.RunInferenceWatchdogTickAsync(false);
             await srv.RunInferenceWatchdogTickAsync(false);
             fakeNow = fakeNow.AddSeconds(15);
@@ -189,8 +189,8 @@ public sealed class SelfHealAndHardeningTests
             fakeNow = fakeNow.AddSeconds(35);
             await srv.RunInferenceWatchdogTickAsync(false);
 
-            Assert.Equal(new[] { "--ensure", "--ensure", "--engine ollama" }, calls);
-            Assert.Equal("ollama", activeMode);
+            Assert.Equal(new[] { "--ensure", "--ensure", "--ensure --force-track cpu" }, calls);
+            Assert.Equal("cpu", activeMode);
         }
         finally
         {

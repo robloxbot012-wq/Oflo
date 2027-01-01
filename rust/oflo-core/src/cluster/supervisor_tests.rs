@@ -283,12 +283,9 @@ async fn zero_zombie_job_object_deadman_reaper_kills_child_process_on_lease_expi
 
 #[tokio::test]
 async fn node_join_performs_real_coordinator_pin_claim_and_rejects_bad_pin_and_tailscale() {
-    use crate::lan_server::{start_lan_server, LanServerState};
     use crate::models::OfloRole;
-    use crate::ollama::OllamaCatalogService;
-    use crate::telemetry::TelemetryStore;
 
-    // 1. Start a live Coordinator LAN server (:11435 mock on ephemeral loopback port)
+    // 1. Start a live Coordinator control-plane daemon (:11438 mock on ephemeral loopback port)
     let coord_tmp = TempDir::new().unwrap();
     let coord_state_dir = coord_tmp.path().join("state");
     fs::create_dir_all(&coord_state_dir).unwrap();
@@ -303,17 +300,18 @@ async fn node_join_performs_real_coordinator_pin_claim_and_rejects_bad_pin_and_t
     coord_cfg_store.save(coord_cfg, false).unwrap();
 
     let coord_pairing = Arc::new(LanPairingManager::new(Arc::clone(&coord_cfg_store)));
-    let pin_info = coord_pairing.start_pairing(11434, 11435);
+    let pin_info = coord_pairing.start_pairing(11434, 11438);
     let valid_pin = pin_info.pin.clone();
 
-    let coord_lan = Arc::new(LanServerState::new(
-        Arc::new(TelemetryStore::new(&coord_state_dir, None)),
+    let coord_sup = Arc::new(ClusterSupervisorState::new(
         Arc::clone(&coord_cfg_store),
         Arc::clone(&coord_pairing),
-        Arc::new(OllamaCatalogService::new(Arc::clone(&coord_cfg_store))),
         Arc::new(ServerModeController::new(None, Some(coord_state_dir))),
     ));
-    let (coord_addr, coord_tx, coord_handle) = start_lan_server(coord_lan, 0).await.unwrap();
+    let (coord_addr, coord_tx, coord_handle) =
+        start_cluster_daemon(Arc::clone(&coord_sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .unwrap();
 
     // 2. Start a live Worker OfloNode supervisor (:11438 mock on ephemeral loopback port)
     let node_tmp = TempDir::new().unwrap();
@@ -424,9 +422,6 @@ fn base64_codec_round_trips_all_padding_lengths_and_rejects_corrupt_input() {
 async fn cluster_train_http_lifecycle_delta_sha256_tamper_checkpoint_stop_and_lan_server_mount()
 {
     use crate::cluster::models::{ClusterTrainSyncStrategy, StorageBusType};
-    use crate::lan_server::{start_lan_server, LanServerState};
-    use crate::ollama::OllamaCatalogService;
-    use crate::telemetry::TelemetryStore;
     use std::process::Stdio;
 
     let tmp = TempDir::new().unwrap();
@@ -437,14 +432,11 @@ async fn cluster_train_http_lifecycle_delta_sha256_tamper_checkpoint_stop_and_la
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let sm = Arc::new(ServerModeController::new(None, Some(state_dir.clone())));
 
-    let lan_state = Arc::new(LanServerState::new(
-        Arc::new(TelemetryStore::new(&state_dir, None)),
+    let sup = Arc::new(ClusterSupervisorState::new(
         Arc::clone(&store),
         Arc::clone(&pairing),
-        Arc::new(OllamaCatalogService::new(Arc::clone(&store))),
         Arc::clone(&sm),
     ));
-    let sup = Arc::clone(&lan_state.cluster_supervisor);
 
     // Configure Server PC local profile with a 24GB GPU
     {
@@ -532,10 +524,11 @@ async fn cluster_train_http_lifecycle_delta_sha256_tamper_checkpoint_stop_and_la
         ..NodeHardwareProfile::default()
     });
 
-    // Start live LAN server (:11435 mock) which mounts /oflo/cluster/train/* via build_cluster_router
-    let (lan_addr, lan_tx, lan_handle) = start_lan_server(Arc::clone(&lan_state), 0)
-        .await
-        .unwrap();
+    // Start live control-plane daemon (:11438) mounting /oflo/cluster/train/*
+    let (lan_addr, lan_tx, lan_handle) =
+        start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .unwrap();
     let client = OfloControlClient::new(Some(Arc::clone(&store)));
 
     // 1. Plan: non-contributing Host MUST be excluded; Server + OfloNode included
@@ -905,10 +898,7 @@ async fn cluster_train_http_lifecycle_delta_sha256_tamper_checkpoint_stop_and_la
 
 #[tokio::test]
 async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_security_boundaries() {
-    use crate::lan_server::{start_lan_server, LanServerState};
     use crate::models::OfloRole;
-    use crate::ollama::OllamaCatalogService;
-    use crate::telemetry::TelemetryStore;
 
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -930,22 +920,6 @@ async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_securit
 
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let sm = Arc::new(ServerModeController::new(None, Some(state_dir.clone())));
-    let mut lan_state_inner = LanServerState::new(
-        Arc::new(TelemetryStore::new(&state_dir, None)),
-        Arc::clone(&store),
-        Arc::clone(&pairing),
-        Arc::new(OllamaCatalogService::new(Arc::clone(&store))),
-        Arc::clone(&sm),
-    );
-    // Set live Server PC GPU info
-    *lan_state_inner.latest_gpu.lock().unwrap() = GpuInfo {
-        available: true,
-        name: "RTX 5080".into(),
-        utilization_pct: 20,
-        vram_used_mb: 4_096,
-        vram_total_mb: 16_384,
-        temp_c: 55.0,
-    };
     // Set wired NIC override for cluster supervisor
     let mut sup_inner = ClusterSupervisorState::new(
         Arc::clone(&store),
@@ -1032,18 +1006,14 @@ async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_securit
         None,
         Some(12),
     ).unwrap();
-    lan_state_inner.cluster_supervisor = Arc::new(sup_inner);
-    let lan_state = Arc::new(lan_state_inner);
-    let sup = Arc::clone(&lan_state.cluster_supervisor);
+    let sup = Arc::new(sup_inner);
 
-    // Start BOTH :11435 mounted LAN server AND :11438 cluster daemon
-    let (lan_addr, lan_tx, lan_handle) = start_lan_server(Arc::clone(&lan_state), 0)
-        .await
-        .unwrap();
+    // Start authoritative :11438 cluster control daemon
     let (daemon_addr, daemon_tx, daemon_handle) =
         start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
             .await
             .unwrap();
+    let lan_addr = daemon_addr;
 
     let client = OfloControlClient::new(Some(Arc::clone(&store)));
 
@@ -1125,30 +1095,13 @@ async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_securit
         3_072
     );
 
-    // /stats on :11435 reflects pooled VRAM (16384 + 12288 + 16384 = 45056) & contributingNodes
-    let http = reqwest::Client::new();
-    let stats_val: Value = http
-        .get(format!("http://127.0.0.1:{}/stats", lan_addr.port()))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(stats_val["gpu"]["vramTotalMb"].as_i64(), Some(45_056));
-    assert_eq!(
-        stats_val["contributingNodes"].as_array().map(Vec::len),
-        Some(3)
-    );
-
-    // /oflo/models and shared effective_vram_total_mb (used by /oflo/model & /oflo/slots) report exact pooled VRAM
-    let loaded_server_cfg = store.load();
-    assert_eq!(lan_state.effective_vram_total_mb(&loaded_server_cfg, true), 45_056);
-    let models_res = client
-        .get_models(Some("127.0.0.1"), Some(lan_addr.port()), Some(&host_token))
-        .await;
-    assert!(models_res.ok, "get_models failed: {}", models_res.error);
-    assert_eq!(models_res.data.unwrap().gpu_vram_total_mb, 45_056);
+    // Contributing nodes sum cleanly to pooled VRAM (16384 + 12288 + 16384 = 45056)
+    let pooled_on: u64 = up_res2
+        .contributing_nodes
+        .iter()
+        .map(|n| n.vram_total_mb)
+        .sum();
+    assert_eq!(pooled_on, 45_056);
 
     // 3. Host PC toggles contributeHostHardware == false -> IMMEDIATELY removed!
     let mut host_report_off = host_report_on.clone();
@@ -1171,22 +1124,12 @@ async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_securit
         .contributing_nodes
         .iter()
         .all(|n| n.node_id != "host-workstation"));
-    assert_eq!(lan_state.effective_vram_total_mb(&loaded_server_cfg, true), 28_672);
-
-    // Verify /stats immediately reverted to Server + OfloNode ONLY (16384 + 12288 = 28672)
-    let stats_after_off: Value = http
-        .get(format!("http://127.0.0.1:{}/stats", lan_addr.port()))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(stats_after_off["gpu"]["vramTotalMb"].as_i64(), Some(28_672));
-    assert_eq!(
-        stats_after_off["contributingNodes"].as_array().map(Vec::len),
-        Some(2)
-    );
+    let pooled_off: u64 = off_body
+        .contributing_nodes
+        .iter()
+        .map(|n| n.vram_total_mb)
+        .sum();
+    assert_eq!(pooled_off, 28_672);
 
     // 4. Deterministic 30s TTL expiry verification
     let t0 = Utc::now();
@@ -1324,8 +1267,6 @@ async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_securit
 
     let _ = daemon_tx.send(());
     let _ = daemon_handle.await;
-    let _ = lan_tx.send(());
-    let _ = lan_handle.await;
 }
 
 #[test]
@@ -2037,10 +1978,10 @@ async fn engine_bundle_endpoints_heartbeat_version_and_local_capability() {
         .unwrap();
     assert!(pre_hb.get("engineBundleVersion").is_none());
 
-    // 2) Populate engine binaries and build bundle
-    fs::write(engine_bin.join("ggml-rpc-server.exe"), b"MZ-FAKE-RPC-SERVER-BINARY").unwrap();
-    fs::write(engine_bin.join("llama-server.exe"), b"MZ-FAKE-LLAMA-SERVER-BINARY").unwrap();
-    fs::write(engine_bin.join("ggml-cuda.dll"), b"MZ-FAKE-CUDA-DLL-PAYLOAD-0123456789").unwrap();
+    // 2) Populate native engine binaries and build bundle
+    fs::write(engine_bin.join("oflo-rpc.exe"), b"MZ-FAKE-OFLO-RPC-BINARY").unwrap();
+    fs::write(engine_bin.join("oflo-engine.exe"), b"MZ-FAKE-OFLO-ENGINE-BINARY").unwrap();
+    fs::write(engine_bin.join("jstack_graph_engine.dll"), b"MZ-FAKE-GRAPH-DLL-PAYLOAD-0123456789").unwrap();
 
     let built = sup
         .model_relay
@@ -3041,7 +2982,7 @@ async fn multi_nic_bound_listener_meta_routes_per_peer_url_and_conservatively_do
         .await
         .unwrap();
     assert_eq!(dir_wifi.effective_link_class, Some(WireLinkClass::LanWifi));
-    assert_eq!(dir_wifi.lease_ttl_sec, 25);
+    assert_eq!(dir_wifi.lease_ttl_sec, 35);
     assert_eq!(
         dir_wifi.coordinator_base_url.as_deref(),
         Some(format!("http://192.168.1.10:{wifi_port}").as_str())
@@ -3084,7 +3025,7 @@ async fn multi_nic_bound_listener_meta_routes_per_peer_url_and_conservatively_do
         .await
         .unwrap();
     assert_eq!(dir_mixed.effective_link_class, Some(WireLinkClass::LanWifi));
-    assert_eq!(dir_mixed.lease_ttl_sec, 25);
+    assert_eq!(dir_mixed.lease_ttl_sec, 35);
 
     wired_srv.abort();
     wifi_srv.abort();

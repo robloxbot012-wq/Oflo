@@ -12,9 +12,11 @@ use crate::streams::CudaStream;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-/// Default target persisting L2 partition on RTX 5080 Blackwell (40 MiB hardware L2;
-/// automatically clamped to `CU_DEVICE_ATTRIBUTE_PERSISTING_L2_CACHE_MAX_SIZE`).
-pub const BLACKWELL_RTX5080_L2_TARGET_BYTES: usize = 40 * 1024 * 1024;
+/// Fallback L2 persistence ceiling (40 MiB); always clamped at runtime to each GPU's
+/// hardware `CU_DEVICE_ATTRIBUTE_PERSISTING_L2_CACHE_MAX_SIZE`.
+pub const BLACKWELL_DEFAULT_L2_TARGET_BYTES: usize = 40 * 1024 * 1024;
+#[deprecated(note = "use BLACKWELL_DEFAULT_L2_TARGET_BYTES or L2PersistenceManager::init_auto")]
+pub const BLACKWELL_RTX5080_L2_TARGET_BYTES: usize = BLACKWELL_DEFAULT_L2_TARGET_BYTES;
 
 /// Owned device VRAM buffer allocated via `cuMemAlloc_v2`.
 pub struct CudaDeviceBuffer {
@@ -702,9 +704,17 @@ impl L2PersistenceManager {
         })
     }
 
-    /// Convenience initializer targeting the RTX 5080 40 MiB L2 persistence ceiling.
+    /// Automatically sizes persisting L2 reservation to the device's probed hardware
+    /// `persisting_l2_max_bytes` (works dynamically from RTX 5050 through RTX PRO 6000 / B200 / GB10).
+    pub fn init_auto(ctx: Arc<CudaContext>) -> CudaResult<Self> {
+        let max_bytes = ctx.props().persisting_l2_max_bytes;
+        Self::init(ctx, max_bytes)
+    }
+
+    /// Deprecated compatibility alias — delegates to [`Self::init_auto`].
+    #[deprecated(note = "use L2PersistenceManager::init_auto")]
     pub fn init_rtx5080_default(ctx: Arc<CudaContext>) -> CudaResult<Self> {
-        Self::init(ctx, BLACKWELL_RTX5080_L2_TARGET_BYTES)
+        Self::init_auto(ctx)
     }
 
     #[inline]

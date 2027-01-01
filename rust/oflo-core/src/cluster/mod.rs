@@ -137,10 +137,10 @@ pub use staging::{
 };
 pub use supervisor::{
     build_cluster_router, check_cluster_auth, check_cluster_lan_boundary, start_cluster_daemon,
-    start_cluster_daemon_multi_bind, ClusterActionResponse, ClusterPeerSummary, ClusterPlanRequest,
-    ClusterRebalanceRequest, ClusterRoleUpdateRequest, ClusterStatusSnapshot,
-    ClusterSupervisorState, NodeApplianceStatusDto, NodeCommandResultDto, NodeGpuCapabilitiesDto,
-    WorkerLeaseRequest, WorkerLeaseResponse, ZeroZombieChildGuard,
+    start_cluster_daemon_multi_bind, start_control_plane_daemon, ClusterActionResponse,
+    ClusterPeerSummary, ClusterPlanRequest, ClusterRebalanceRequest, ClusterRoleUpdateRequest,
+    ClusterStatusSnapshot, ClusterSupervisorState, NodeApplianceStatusDto, NodeCommandResultDto,
+    NodeGpuCapabilitiesDto, WorkerLeaseRequest, WorkerLeaseResponse, ZeroZombieChildGuard,
 };
 pub use target_spec::{
     ClusterTargetOverrides, ClusterTargetSpec, EndpointSource, NodeEndpointSpec,

@@ -112,7 +112,7 @@ public sealed class HarnessRegistryService
 
         return new HarnessRegistryDocument(
             SchemaVersion: 2,
-            Universal: new UniversalHarnessTemplate("http://{hostIp}:{routerPort}/v1", "oflo-local", "oflo-local-aide", "local-aide/scripts/local-aide-mcp.mjs", "oflo-mcp.exe"),
+            Universal: new UniversalHarnessTemplate("http://{hostIp}:{routerPort}/v1", "oflo-local", "local-aide", "", "oflo-mcp.exe"),
             Harnesses: new List<HarnessDescriptor>());
     }
 

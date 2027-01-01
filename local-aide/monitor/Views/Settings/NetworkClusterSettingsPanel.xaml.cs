@@ -2150,7 +2150,6 @@ public partial class NetworkClusterSettingsPanel : UserControl
                     slotMode: slots.Mode,
                     manualSlots: slots.ManualCount,
                     kvCacheType: slots.KvCacheType,
-                    allowOllamaFallback: true,
                     restartEngine: true,
                     ct: CancellationToken.None,
                     contextMode: _selectedClusterContextMode,
@@ -2563,8 +2562,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
         return peer.LinkClass switch
         {
             ClusterLinkClass.WiredEthernet =>
-                (peer.LanIp.StartsWith("169.254.", StringComparison.Ordinal)
-                    || peer.LanIp.StartsWith("192.168.137.", StringComparison.Ordinal))
+                peer.LanIp.StartsWith("169.254.", StringComparison.Ordinal)
                     ? "ethernetDirect"
                     : "ethernetSwitch",
             ClusterLinkClass.Wifi => "lanWifi",

@@ -260,7 +260,7 @@ public class HarnessRegistryIdempotencyTests : IDisposable
         Assert.Equal("http://127.0.0.1:11434/v1", standalone.OpenAiBaseUrl);
         Assert.Equal("http://127.0.0.1:11434", standalone.OllamaBaseUrl);
         var sJson = JsonNode.Parse(standalone.McpJson) as JsonObject;
-        Assert.Equal("127.0.0.1", sJson!["mcpServers"]?["oflo-local-aide"]?["env"]?["OFLO_HOST"]?.GetValue<string>());
+        Assert.Equal("127.0.0.1", sJson!["mcpServers"]?["local-aide"]?["env"]?["OFLO_HOST"]?.GetValue<string>());
 
         var client = svc.BuildUniversalSnippet(OfloConfig.Default with
         {
@@ -272,8 +272,8 @@ public class HarnessRegistryIdempotencyTests : IDisposable
         Assert.Equal("http://10.0.0.77:11434", client.OllamaBaseUrl);
         Assert.Equal("llama3.3:70b-q4", client.ActiveModelTag);
         var cJson = JsonNode.Parse(client.McpJson) as JsonObject;
-        Assert.Equal("10.0.0.77", cJson!["mcpServers"]?["oflo-local-aide"]?["env"]?["OFLO_HOST"]?.GetValue<string>());
-        Assert.Equal("10.0.0.77,127.0.0.1", cJson["mcpServers"]?["oflo-local-aide"]?["env"]?["LOCAL_AIDE_HOSTS"]?.GetValue<string>());
+        Assert.Equal("10.0.0.77", cJson!["mcpServers"]?["local-aide"]?["env"]?["OFLO_HOST"]?.GetValue<string>());
+        Assert.Equal("10.0.0.77,127.0.0.1", cJson["mcpServers"]?["local-aide"]?["env"]?["LOCAL_AIDE_HOSTS"]?.GetValue<string>());
     }
 
     [Fact]

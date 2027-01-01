@@ -1,6 +1,6 @@
 #![allow(clippy::field_reassign_with_default)]
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use oflo_core::config::OfloConfigStore;
 use oflo_core::connectors::contrast_ratio;
 use oflo_core::discovery::discover_environment;
@@ -9,15 +9,11 @@ use oflo_core::harnesses::{
     embedded_registry, strip_json_comments_and_trailing_commas, EnvPathOverrides,
     HarnessRegistryService,
 };
+use oflo_core::cluster::supervisor::{start_cluster_daemon, ClusterSupervisorState};
 use oflo_core::lan_discovery::try_parse_beacon_datagram;
 use oflo_core::lan_pairing::{LanPairingManager, PairClaimOutcome};
-use oflo_core::lan_policy;
-use oflo_core::lan_server::{
-    check_lan_boundary, start_lan_server, InferenceWatchdogState, LanServerState,
-    WatchdogRecoveryDecision,
-};
+use oflo_core::lan_policy::{self, check_lan_boundary};
 use oflo_core::models::*;
-use oflo_core::ollama::OllamaCatalogService;
 use oflo_core::pricing::ModelPricingService;
 use oflo_core::server_mode::ServerModeController;
 use oflo_core::sessions::SessionUsageScanner;
@@ -26,7 +22,7 @@ use oflo_core::usage::aggregate_dashboard;
 use oflo_core::OfloControlClient;
 use rusqlite::Connection;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -386,21 +382,18 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
     assert_eq!(rl.status_code, 429);
     assert!(rl.retry_after_seconds.unwrap_or(0) >= 1);
 
-    // 3. Live Axum server end-to-end test via OfloControlClient!
-    let store = Arc::new(TelemetryStore::new(tmp.path().join("state"), None));
-    let catalog = Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store)));
+    // 3. Live authoritative :11438 Control Plane server end-to-end test via OfloControlClient!
     let sm = Arc::new(ServerModeController::new(None, Some(tmp.path().join("sm_state"))));
-    let srv_state = Arc::new(LanServerState::new(
-        Arc::clone(&store),
+    let srv_state = Arc::new(ClusterSupervisorState::new(
         Arc::clone(&cfg_store),
         Arc::clone(&pairing),
-        catalog,
         sm,
     ));
 
-    let (bound, shutdown_tx, srv_handle) = start_lan_server(Arc::clone(&srv_state), 0)
-        .await
-        .expect("bind axum server");
+    let (bound, shutdown_tx, srv_handle) =
+        start_cluster_daemon(Arc::clone(&srv_state), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .expect("bind axum server");
     let port = bound.port();
 
     let info = client.get_info(Some("127.0.0.1"), Some(port)).await;
@@ -437,43 +430,6 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
     tr.schedule.end_time_local = "12:00".into();
     let tr_saved = authed_client.apply_training_config(&tr, None, None, None).await;
     assert!(tr_saved.ok);
-
-    // Stale lock reaper & Watchdog 3-strike Ollama failover
-    let mut wd = InferenceWatchdogState::default();
-    let t0 = Utc::now();
-    assert_eq!(wd.tick("llama-server", false, t0), WatchdogRecoveryDecision::WaitMoreFailures);
-    assert_eq!(wd.tick("llama-server", false, t0), WatchdogRecoveryDecision::RecoverEnsure);
-    assert_eq!(
-        wd.tick("llama-server", false, t0 + Duration::seconds(15)),
-        WatchdogRecoveryDecision::RecoverEnsure
-    );
-    assert_eq!(
-        wd.tick("llama-server", false, t0 + Duration::seconds(50)),
-        WatchdogRecoveryDecision::FailoverToOllama
-    );
-    assert!(wd.failed_over_to_ollama);
-
-    // Stale lock reaper test (15s grace period with dead PID)
-    let dead_dir = tmp.path().join("train_state");
-    fs::create_dir_all(&dead_dir).unwrap();
-    fs::write(dead_dir.join("run-lock.json"), r#"{"pid":999999}"#).unwrap();
-    let mut reaper_state = LanServerState::new(
-        store,
-        cfg_store,
-        pairing,
-        OllamaCatalogService::new(Arc::new(OfloConfigStore::new(
-            tmp.path().join("s2"),
-            Some(tmp.path().to_path_buf()),
-        )))
-        .into(),
-        Arc::new(ServerModeController::new(None, None)),
-    );
-    reaper_state.training_state_dir_override = Some(dead_dir.clone());
-    reaper_state.pid_alive_override = Some(Arc::new(|_| false));
-    assert!(!reaper_state.reap_stale_training_lock_if_dead(t0));
-    assert!(!reaper_state.reap_stale_training_lock_if_dead(t0 + Duration::seconds(10)));
-    assert!(reaper_state.reap_stale_training_lock_if_dead(t0 + Duration::seconds(20)));
-    assert!(!dead_dir.join("run-lock.json").exists());
 
     let _ = shutdown_tx.send(());
     let _ = srv_handle.await;

@@ -31,8 +31,6 @@ public partial class LocalView : UserControl
     private bool _userOverrodeToInference;
     private bool _persistedContinuous;
 
-    public event Action? OpenTrainingScheduleSettingsRequested;
-
     public LocalView()
     {
         InitializeComponent();
@@ -61,20 +59,10 @@ public partial class LocalView : UserControl
         {
             ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
             ThemeManager.Instance.ThemeChanged += OnThemeChanged;
-            var cfgStore = _ofloConfigStore ?? App.Instance?.OfloConfigStore;
-            if (cfgStore != null)
-            {
-                cfgStore.ConfigChanged -= OnOfloConfigChanged;
-                cfgStore.ConfigChanged += OnOfloConfigChanged;
-            }
-            RenderSchedulePill();
         };
         Unloaded += (_, _) =>
         {
             ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
-            var cfgStore = _ofloConfigStore ?? App.Instance?.OfloConfigStore;
-            if (cfgStore != null)
-                cfgStore.ConfigChanged -= OnOfloConfigChanged;
         };
     }
 
@@ -83,15 +71,8 @@ public partial class LocalView : UserControl
         RenderSnapshot(_lastSnap);
     }
 
-    private void OnOfloConfigChanged(OfloConfig _)
-    {
-        if (!Dispatcher.CheckAccess())
-        {
-            Dispatcher.BeginInvoke(new Action(RenderSchedulePill));
-            return;
-        }
-        RenderSchedulePill();
-    }
+    public void RefreshPromptNow()
+        => InferencePanel?.RefreshPromptNow();
 
     private async System.Threading.Tasks.Task StopLocalAgentFromInferenceAsync(string? jobId, int? slot, bool stopAll)
     {
@@ -126,14 +107,9 @@ public partial class LocalView : UserControl
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
         if (orchestrator == null) throw new ArgumentNullException(nameof(orchestrator));
 
-        if (_ofloConfigStore != null)
-            _ofloConfigStore.ConfigChanged -= OnOfloConfigChanged;
-
         _ofloConfigStore = configStore;
         _trainingOrchestrator = orchestrator;
-        _ofloConfigStore.ConfigChanged += OnOfloConfigChanged;
         TrainingPanel.ConfigureOflo(configStore, orchestrator);
-        RenderSchedulePill();
     }
 
     public void SetSubView(LocalSubView subView, bool userInitiated = false)
@@ -225,8 +201,7 @@ public partial class LocalView : UserControl
         _wasTrainingActive = isActive;
         ApplySubView();
 
-        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(s)
-            || (s.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(s);
 
         if (isActive || s.ActiveLocked)
         {
@@ -275,61 +250,8 @@ public partial class LocalView : UserControl
         SubtitleText.Text = $"·  {sourceLabel} · {gpuName} · {loadedStr}";
 
         RenderTrainingControls(ts);
-        RenderSchedulePill();
         InferencePanel.Render(s);
         TrainingPanel.Render(s);
-    }
-
-    private void SchedulePillBtn_Click(object sender, RoutedEventArgs e)
-    {
-        OpenTrainingScheduleSettingsRequested?.Invoke();
-    }
-
-    private void RenderSchedulePill()
-    {
-        if (SchedulePillBtn == null || SchedulePillDot == null || SchedulePillLabel == null) return;
-
-        var cfgStore = _ofloConfigStore ?? App.Instance?.OfloConfigStore;
-        var orch = _trainingOrchestrator ?? App.Instance?.TrainingOrchestrator;
-        var cfg = cfgStore?.Load() ?? OfloConfig.Default;
-        var sched = cfg.Training?.EffectiveSchedule ?? TrainingScheduleConfig.Default;
-        var status = orch != null
-            ? orch.GetScheduleStatus(DateTime.Now, cfg)
-            : TrainingScheduleEvaluator.EvaluateStatus(sched, DateTime.Now);
-
-        string start = TrainingScheduleEvaluator.TryParseHhmm(sched.StartTimeLocal, out int sh, out int sm)
-            ? $"{sh:00}:{sm:00}" : (sched.StartTimeLocal ?? "08:00").Trim();
-        string end = TrainingScheduleEvaluator.TryParseHhmm(sched.EndTimeLocal, out int eh, out int em)
-            ? $"{eh:00}:{em:00}" : (sched.EndTimeLocal ?? "12:00").Trim();
-
-        if (sched.Enabled)
-        {
-            SchedulePillLabel.Text = $"Schedule · {start}–{end}";
-            SchedulePillBtn.Background = Brushes.Transparent;
-            SchedulePillBtn.BorderBrush = Brushes.Transparent;
-            SchedulePillDot.Fill = (Brush)FindResource("SignalLocal");
-            SchedulePillLabel.Foreground = (Brush)FindResource("SignalLocal");
-
-            if (status.Active)
-            {
-                int remH = status.RemainingSeconds / 3600;
-                int remM = (status.RemainingSeconds % 3600) / 60;
-                SchedulePillBtn.ToolTip = $"Dedicated training window active now ({remH:00}h {remM:00}m remaining · {start}–{end}).\nClick to adjust schedule in Settings -> Training & Server.";
-            }
-            else
-            {
-                SchedulePillBtn.ToolTip = $"Dedicated training schedule on ({start}–{end}) · {status.NextStartLabel}.\nClick to adjust schedule in Settings -> Training & Server.";
-            }
-        }
-        else
-        {
-            SchedulePillLabel.Text = "Train Window";
-            SchedulePillBtn.Background = Brushes.Transparent;
-            SchedulePillBtn.BorderBrush = Brushes.Transparent;
-            SchedulePillDot.Fill = (Brush)FindResource("TextTertiary");
-            SchedulePillLabel.Foreground = (Brush)FindResource("TextSecondary");
-            SchedulePillBtn.ToolTip = "Dedicated training schedule is off.\nClick to configure your daily training time frame in Settings -> Training & Server.";
-        }
     }
 
     private void ApplySubView()
@@ -372,8 +294,7 @@ public partial class LocalView : UserControl
             var ts = _lastSnap.TrainingStatus;
             var state = (ts?.State ?? "idle").Trim().ToLowerInvariant();
             bool monitorConnected = _poller.IsServerHostMode
-                || StatsPoller.IsRemoteHostSnapshot(_lastSnap)
-                || (_lastSnap.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+                || StatsPoller.IsRemoteHostSnapshot(_lastSnap);
             bool isRunning = state is "running" or "evaluating" or "preflight" or "calibrating" or "starting" or "preparing";
             bool isContinuousArmed = ts?.ContinuousEnabled == true || (!monitorConnected && _persistedContinuous);
             bool isFinalizing = ts?.StopRequested == true && isRunning;
@@ -527,12 +448,8 @@ public partial class LocalView : UserControl
     {
         if (string.IsNullOrWhiteSpace(raw)) return "Host PC (Local)";
         string s = raw.Trim();
-        if (s.Equals("serverpc-host", StringComparison.OrdinalIgnoreCase))
+        if (s.Equals("local-host", StringComparison.OrdinalIgnoreCase))
             return "Host PC (Local)";
-        if (s.StartsWith("serverpc-lan", StringComparison.OrdinalIgnoreCase))
-            return "Host LAN" + s.Substring("serverpc-lan".Length);
-        if (s.StartsWith("serverpc-", StringComparison.OrdinalIgnoreCase))
-            return "Host " + s.Substring("serverpc-".Length);
         return s;
     }
 
@@ -540,14 +457,12 @@ public partial class LocalView : UserControl
     {
         if (_poller == null) return;
         var state = (ts?.State ?? "idle").Trim().ToLowerInvariant();
-        var stage = (ts?.Stage ?? "").Trim();
         var activeVer = string.IsNullOrWhiteSpace(ts?.ActiveVersion) ? "base" : ts!.ActiveVersion;
         var lastResult = ts?.LastResult ?? "";
         var scoreStr = ts?.LastScore.HasValue == true ? $"{ts.LastScore.Value:0.##}" : "—";
 
         bool monitorConnected = _poller.IsServerHostMode
-            || StatsPoller.IsRemoteHostSnapshot(_lastSnap)
-            || (_lastSnap.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+            || StatsPoller.IsRemoteHostSnapshot(_lastSnap);
 
         if (monitorConnected && ts != null)
         {
@@ -562,30 +477,22 @@ public partial class LocalView : UserControl
         if (isFinalizing)
         {
             StyleTrainBtn("Finalizing...", "TintWarningBg", "SignalWarning");
-            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
         else if (continuousArmed || isRunning)
         {
             StyleTrainBtn("Stop Training", "TintDangerBg", "SignalDanger");
-            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
         else if (state == "promoted")
         {
             StyleTrainBtn("Train Now", "TintLocalBg", "SignalLocal");
-            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
         else if (state == "failed")
         {
             StyleTrainBtn("Retry Training", "TintWarningBg", "SignalWarning");
-            TrainingStagePill.Visibility = Visibility.Collapsed;
-            var errShort = string.IsNullOrWhiteSpace(lastResult) ? "Training failed" : lastResult.Replace("\r", " ").Replace("\n", " ");
-            if (errShort.Length > 44) errShort = errShort[..41] + "...";
-            TrainingStageLabel.Text = errShort;
         }
         else
         {
             StyleTrainBtn("Train Now", "TintBlueBg", "AccentPrimary");
-            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
 
         var tipLines = new List<string> { $"LoRA Training • State: {state} • Active: {activeVer} • Score: {scoreStr}" };

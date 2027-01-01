@@ -4,22 +4,23 @@ pub mod confidence_escalation;
 pub mod config;
 pub mod connectors;
 pub mod control_client;
+pub mod control_plane;
 pub mod diagnostics;
 pub mod discovery;
 pub mod dpapi;
 pub mod engine;
 pub mod gguf;
+pub mod gguf_catalog;
 pub mod github;
 pub mod graph_cues;
 pub mod graph_engine;
 pub mod harnesses;
+pub mod hf_downloader;
 pub mod http_clients;
 pub mod lan_discovery;
 pub mod lan_pairing;
 pub mod lan_policy;
-pub mod lan_server;
 pub mod models;
-pub mod ollama;
 pub mod pricing;
 pub mod python_env;
 pub mod resilience;
@@ -58,6 +59,10 @@ pub use connectors::{
     SlotAnchor,
 };
 pub use control_client::{OfloApiResult, OfloControlClient};
+pub use control_plane::{
+    build_control_plane_snapshot, ensure_engine_with_self_heal, live_os_machine_name,
+    run_real_micro_probe, ControlPlaneEventHub, DaemonProcessSupervisor,
+};
 pub use diagnostics::{OfloDiagnosticError, OfloErrorCode};
 pub use discovery::discover_environment;
 pub use engine::{
@@ -71,11 +76,16 @@ pub use engine::{
 };
 pub use github::{DeviceFlowPollOutcome, DeviceFlowStartResponse, GitHubAuthService, GitHubCollector};
 pub use harnesses::{embedded_registry, EnvPathOverrides, HarnessRegistryService};
+pub use gguf_catalog::{
+    default_models_dir, inspect_shard_paths_state, parse_split_gguf_filename,
+    resolve_configured_model_dirs, scan_gguf_directories, GgufCatalogService,
+};
+pub use hf_downloader::{inspect_hf_repo, HfDownloadManager, DEFAULT_HF_BASE_URL};
 pub use lan_discovery::LanDiscoveryService;
 pub use lan_pairing::{LanPairingManager, PairClaimOutcome, PairClaimResult};
-pub use lan_server::{
-    build_lan_router, start_lan_server, start_lan_server_on_ips, InferenceWatchdogState,
-    LanServerState, WatchdogRecoveryDecision, DEFAULT_LAN_PORT,
+pub use lan_policy::{
+    check_lan_boundary, check_loopback_only, check_policy_oflo_auth, check_strict_oflo_auth,
+    filter_advertisable_peer_ips, LanAddressPolicy,
 };
 pub use graph_cues::{
     estimate_code_tokens, evaluate_warm_pre_grep, evaluate_warm_pre_read,
@@ -86,14 +96,14 @@ pub use graph_cues::{
     GCUE_MAGIC, GCUE_VERSION,
 };
 pub use models::*;
-pub use ollama::{pull_via_http_endpoint, OllamaCatalogService, PipeRingBuffer};
 pub use pricing::ModelPricingService;
 pub use resilience::{
-    cleanup_stale_pid_file, is_pid_alive, probe_port_bindable, read_json_or_restore_backup,
-    remediate_port_squatter, write_atomic_file_safe, write_atomic_with_backup, write_pid_file,
-    CachedJsonFile, CircuitBreaker, CircuitState, CrashWatchdog, CrashWatchdogConfig,
-    CrashWatchdogSnapshot, PidFileCleanupResult, PortRemediationOutcome, PortSquatterProcess,
-    WatchdogDecision,
+    cleanup_stale_pid_file, is_pid_alive, is_process_alive, probe_port_bindable,
+    read_json_or_restore_backup, remediate_port_squatter, spawn_child_pipe_drainers,
+    write_atomic_file_safe, write_atomic_with_backup, write_pid_file, CachedJsonFile,
+    CircuitBreaker, CircuitState, CrashWatchdog, CrashWatchdogConfig, CrashWatchdogSnapshot,
+    PidFileCleanupResult, PipeRingBuffer, PortRemediationOutcome, PortSquatterProcess,
+    TrainingLockState, WatchdogDecision,
 };
 pub use routing::{
     classify_prompt_class, classify_task_class, classify_task_prompt, classify_tool_call,

@@ -121,117 +121,81 @@ public sealed class OfloV2Tests : IDisposable
         Assert.Equal(EngineTargetMode.ClientPaired, OfloConfigStore.ResolveEngineTargetMode(pairedCfg));
 
         store.SaveConfig(unpairedCfg, projectCompatFiles: false);
-        var catalog = new OllamaCatalogService(store);
-        var orch = new EngineOrchestratorService(store, catalog);
-        var res = await orch.ApplyModelAndSlotsAsync("qwen2.5-coder:14b", SlotAllocationMode.Auto, 4);
+        var catalog = new GgufModelCatalog(store) { ModelDirsOverride = Array.Empty<string>() };
+        using var orch = new EngineOrchestratorService(store, catalog);
+        var res = await orch.ApplyModelAndSlotsAsync("gguf/qwen2.5-coder-14b-Q4_K_M", SlotAllocationMode.Auto, 4);
 
         Assert.False(res.Ok);
         Assert.Equal("client_unpaired", res.ErrorDetail);
     }
 
     // -------------------------------------------------------------------------
-    // BUG 3: OllamaCatalogService upfront check, HTTP /api/pull NDJSON streaming,
-    //        and >64 KB stdout/stderr pipe draining without deadlock
+    // Native HuggingFace Multi-Shard Download + Cancel on :11438 Control Plane
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void Bug3_OllamaPull_FailsFastWhenOllamaExecutableMissing()
+    public async Task ControlClient_NativeHfInspectDownloadAndCancel_RoundTripsViaControlPlane()
     {
-        var store = new OfloConfigStore(MakeSubdir("bug3-missing"));
-        var catalog = new OllamaCatalogService(store)
-        {
-            OllamaExeResolverOverride = () => null
-        };
-
-        bool started = catalog.TryStartPullModel("qwen2.5-coder:7b", out string err);
-        Assert.False(started);
-        Assert.Contains("ollama.exe", err, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(false, catalog.GetPullState().Succeeded);
-    }
-
-    [Fact]
-    public async Task Bug3_OllamaPull_StreamsHttpNdjsonProgressAndUpdatesPullState()
-    {
-        var store = new OfloConfigStore(MakeSubdir("bug3-ndjson"));
-        var catalog = new OllamaCatalogService(store);
-
+        var seen = new List<string>();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var serverTask = Task.Run(async () =>
+        {
+            for (int i = 0; i < 4 && !cts.IsCancellationRequested; i++)
+            {
+                using var client = await listener.AcceptTcpClientAsync(cts.Token);
+                using var stream = client.GetStream();
+                var buf = new byte[8192];
+                int read = await stream.ReadAsync(buf, cts.Token);
+                string req = Encoding.UTF8.GetString(buf, 0, read);
+                string line = req.Split("\r\n")[0];
+                lock (seen) seen.Add(line);
+
+                string json = line.Contains("/oflo/models/hf/inspect")
+                    ? "{\"ok\":true,\"repoId\":\"bartowski/OLMoE-1B-7B-0924-Instruct-GGUF\",\"files\":[{\"filename\":\"OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf\",\"quant\":\"Q4_K_M\",\"totalBytes\":4213513024,\"shardCount\":1}]}"
+                    : line.Contains("/oflo/models/download/job-42/cancel")
+                        ? "{\"ok\":true,\"cancelled\":true}"
+                        : line.Contains("/oflo/models/downloads")
+                            ? "{\"downloads\":[{\"jobId\":\"job-42\",\"repoId\":\"bartowski/OLMoE-1B-7B-0924-Instruct-GGUF\",\"filename\":\"OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf\",\"phase\":\"downloading\",\"inProgress\":true,\"completedBytes\":2000000000,\"totalBytes\":4213513024,\"progressPct\":47.5,\"speedMbps\":85.0,\"shardsDone\":0,\"shardsTotal\":1}]}"
+                            : "{\"ok\":true,\"message\":\"Download queued\",\"tag\":\"job-42\"}";
+
+                byte[] body = Encoding.UTF8.GetBytes(json);
+                string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(hdr), cts.Token);
+                await stream.WriteAsync(body, cts.Token);
+            }
+        });
+
         try
         {
-            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var store = new OfloConfigStore(MakeSubdir("hf-ctrl"));
+            using var ctrl = new OfloControlClient(store);
 
-            var serverTask = Task.Run(async () =>
-            {
-                using var client = await listener.AcceptTcpClientAsync();
-                using var stream = client.GetStream();
-                var buf = new byte[4096];
-                _ = await stream.ReadAsync(buf);
+            var insp = await ctrl.InspectHfModelAsync("bartowski/OLMoE-1B-7B-0924-Instruct-GGUF", hostIp: "127.0.0.1", monitorPort: port, bearerToken: "t");
+            Assert.True(insp.Ok);
+            Assert.Single(insp.Data!.Files!);
+            Assert.Equal("Q4_K_M", insp.Data.Files![0].Quant);
 
-                string ndjson =
-                    "{\"status\":\"pulling manifest\"}\n" +
-                    "{\"status\":\"pulling sha256:abc\",\"total\":10000000,\"completed\":2500000}\n" +
-                    "{\"status\":\"pulling sha256:abc\",\"total\":10000000,\"completed\":7500000}\n" +
-                    "{\"status\":\"verifying sha256 digest\"}\n" +
-                    "{\"status\":\"success\"}\n";
+            var start = await ctrl.StartHfDownloadAsync(new HfDownloadRequest("bartowski/OLMoE-1B-7B-0924-Instruct-GGUF", Quant: "Q4_K_M"), hostIp: "127.0.0.1", monitorPort: port, bearerToken: "t");
+            Assert.True(start.Ok);
 
-                byte[] bodyBytes = Encoding.UTF8.GetBytes(ndjson);
-                string headers =
-                    "HTTP/1.1 200 OK\r\n" +
-                    "Content-Type: application/x-ndjson\r\n" +
-                    $"Content-Length: {bodyBytes.Length}\r\n" +
-                    "Connection: close\r\n\r\n";
-                byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
-                await stream.WriteAsync(headerBytes);
-                await stream.WriteAsync(bodyBytes);
-                await stream.FlushAsync();
-            });
+            var dls = await ctrl.GetHfDownloadsAsync(hostIp: "127.0.0.1", monitorPort: port, bearerToken: "t");
+            Assert.True(dls.Ok);
+            Assert.Single(dls.Data!);
+            Assert.True(dls.Data![0].IsActive);
+            Assert.Equal(47.5, dls.Data[0].ProgressPct, 1);
 
-            catalog.PullApiBaseUrlOverride = $"http://127.0.0.1:{port}";
-            await catalog.RunIsolatedPullAsync("qwen2.5-coder:7b", null, CancellationToken.None);
+            var cancel = await ctrl.CancelHfDownloadAsync("job-42", hostIp: "127.0.0.1", monitorPort: port, bearerToken: "t");
+            Assert.True(cancel.Ok);
             await serverTask;
         }
         finally
         {
             listener.Stop();
         }
-
-        var state = catalog.GetPullState();
-        Assert.False(state.InProgress);
-        Assert.Equal(true, state.Succeeded);
-        Assert.Equal(10_000_000L, state.TotalBytes);
-        Assert.Equal(10_000_000L, state.CompletedBytes);
-        Assert.Equal(100.0, state.ProgressPct);
-        Assert.Equal("success", state.Phase);
-    }
-
-    [Fact]
-    public async Task Bug3_OllamaDaemonPipeDrain_HandlesOver64KbOutputWithoutDeadlock()
-    {
-        var store = new OfloConfigStore(MakeSubdir("bug3-pipe"));
-        var catalog = new OllamaCatalogService(store);
-
-        // Emit >128 KB across stdout & stderr via cmd/powershell to verify zero 64 KB pipe deadlock
-        var psi = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = "-NoProfile -NonInteractive -Command \"$line = 'X' * 500; for ($i=0; $i -lt 160; $i++) { Write-Output $line; [Console]::Error.WriteLine($line) }\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using var proc = Process.Start(psi)!;
-        catalog.AttachDaemonPipeDrain(proc);
-
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await proc.WaitForExitAsync(cts.Token);
-
-        Assert.True(proc.HasExited);
-        Assert.Equal(0, proc.ExitCode);
-        Assert.NotEmpty(catalog.GetRecentDaemonLogs());
-        Assert.True(catalog.GetRecentDaemonLogs().Count <= 80);
     }
 
     // -------------------------------------------------------------------------

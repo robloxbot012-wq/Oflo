@@ -41,7 +41,6 @@ public partial class HarnessesSettingsPanel : UserControl
         var doc = _registry.LoadRegistry();
         var snippet = _registry.BuildUniversalSnippet(cfg);
         OpenAiUrlBox.Text = snippet.OpenAiBaseUrl;
-        OllamaUrlBox.Text = snippet.OllamaBaseUrl;
         ApiKeyBox.Text = snippet.ApiKeyPlaceholder;
         UniversalMcpJsonBox.Text = snippet.McpJson;
 
@@ -286,8 +285,8 @@ public partial class HarnessesSettingsPanel : UserControl
         }
     }
 
-    private void CopyOpenAiUrl_Click(object sender, RoutedEventArgs e) => CopyText(OpenAiUrlBox.Text, "Copied OpenAI Base URL to clipboard.");
-    private void CopyOllamaUrl_Click(object sender, RoutedEventArgs e) => CopyText(OllamaUrlBox.Text, "Copied Ollama URL to clipboard.");
+    private void CopyOpenAiUrl_Click(object sender, RoutedEventArgs e) => CopyText(OpenAiUrlBox.Text, "Copied Local /v1 Router URL to clipboard.");
+    private void CopyApiKey_Click(object sender, RoutedEventArgs e) => CopyText(ApiKeyBox.Text, "Copied API Key to clipboard.");
     private void CopyMcpJson_Click(object sender, RoutedEventArgs e) => CopyText(UniversalMcpJsonBox.Text, "Copied Universal MCP JSON to clipboard.");
 
     private void CopyText(string text, string confirmation)

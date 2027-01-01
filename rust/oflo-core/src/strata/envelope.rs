@@ -498,7 +498,16 @@ impl TopologyNode {
         let link_class = match p.link_class {
             LinkClass::Loopback => WireLinkClass::EthernetDirect,
             LinkClass::WiredEthernet => {
-                if p.lan_ip.starts_with("169.254.") || p.lan_ip.starts_with("192.168.137.") {
+                let is_direct = p
+                    .lan_ip
+                    .trim()
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .is_some_and(|addr| {
+                        crate::lan_policy::is_rfc3927_link_local(addr)
+                            || crate::lan_policy::is_ics_direct_ethernet(addr)
+                    });
+                if is_direct {
                     WireLinkClass::EthernetDirect
                 } else {
                     WireLinkClass::EthernetSwitch
@@ -955,8 +964,8 @@ pub fn select_coordinator_drive(
 
 fn server_blackwell_node(lan_ip: &str, is_local: bool) -> TopologyNode {
     TopologyNode {
-        node_id: "server-blackwell-24g".to_string(),
-        host_name: "SERVER-PC".to_string(),
+        node_id: "primary-gpu-node".to_string(),
+        host_name: "oflo-primary".to_string(),
         lan_ip: lan_ip.to_string(),
         role: ClusterMachineRole::Server,
         is_local,
@@ -996,8 +1005,8 @@ fn server_blackwell_node(lan_ip: &str, is_local: bool) -> TopologyNode {
 
 fn host_5080_node(lan_ip: &str, is_local: bool, rtt_ms: f64, goodput_mbps: f64) -> TopologyNode {
     TopologyNode {
-        node_id: "host-rtx5080-16g".to_string(),
-        host_name: "HOST-PC".to_string(),
+        node_id: "peer-gpu-node".to_string(),
+        host_name: "oflo-peer".to_string(),
         lan_ip: lan_ip.to_string(),
         role: ClusterMachineRole::Host,
         is_local,
@@ -1049,8 +1058,8 @@ pub fn hardware_preset_cluster_server24_host16() -> ClusterTopology {
         transport_mode: ClusterTransportMode::EthernetDirect,
         drive_policy: FastestDrivePolicy::Auto,
         nodes: vec![
-            server_blackwell_node("169.254.10.1", true),
-            host_5080_node("169.254.10.2", false, 0.375, 2_350.0),
+            server_blackwell_node("169.254.42.1", true),
+            host_5080_node("169.254.42.2", false, 0.375, 2_350.0),
         ],
     }
 }

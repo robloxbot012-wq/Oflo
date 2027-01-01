@@ -6,12 +6,10 @@ use oflo_core::cluster::models::LinkClass;
 use oflo_core::cluster::netcode::engram_prefetch::{EngramPrefetchHook, ReadOnlyFileSpanPrefetcher};
 use oflo_core::cluster::profiler::probe_peer_link;
 use oflo_core::cluster::rpc_guard::{start_rpc_guard, RpcGuardConfig};
+use oflo_core::cluster::supervisor::{start_cluster_daemon, ClusterSupervisorState};
 use oflo_core::lan_pairing::LanPairingManager;
-use oflo_core::lan_server::{start_lan_server, LanServerState};
-use oflo_core::ollama::OllamaCatalogService;
 use oflo_core::server_mode::ServerModeController;
 use oflo_core::strata::{ExternalLookupKind, TensorFileSpan};
-use oflo_core::telemetry::TelemetryStore;
 use oflo_core::OfloConfigStore;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -188,17 +186,18 @@ async fn transfer_microbench_suite() {
         );
         srv.abort();
 
-        // Live start_lan_server + probe_peer_link RTT
+        // Live start_cluster_daemon + probe_peer_link RTT
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         let cfg_store = Arc::new(OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf())));
-        let tel_store = Arc::new(TelemetryStore::new(&state_dir, None));
         let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
-        let catalog = Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store)));
         let sm = Arc::new(ServerModeController::new(None, Some(state_dir)));
-        let lan_state = Arc::new(LanServerState::new(tel_store, cfg_store, pairing, catalog, sm));
-        let (lan_addr, shutdown_tx, lan_handle) = start_lan_server(lan_state, 0).await.unwrap();
+        let sup_state = Arc::new(ClusterSupervisorState::new(cfg_store, pairing, sm));
+        let (lan_addr, shutdown_tx, lan_handle) =
+            start_cluster_daemon(sup_state, IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let metrics = probe_peer_link(
             "coord",

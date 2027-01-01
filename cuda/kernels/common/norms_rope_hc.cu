@@ -2397,3 +2397,248 @@ extern "C" __global__ void oflo_dsv41_hc_post_f32(
         o_base[3u * d_model + d] = fmaf(c33, v3, fmaf(c23, v2, fmaf(c13, v1, fmaf(c03, v0, p3 * xv))));
     }
 }
+
+namespace {
+
+__device__ __forceinline__ float gelu_tanh_scalar_f32(float x) {
+    // Exact Hendrycks & Gimpel (2016) tanh GELU approximation:
+    // 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCubicCoeff  = 0.044715f;
+    const float inner = kSqrt2OverPi * fmaf(kCubicCoeff * x * x, x, x);
+    return 0.5f * x * (1.0f + tanhf(inner));
+}
+
+} // namespace
+
+// ===========================================================================
+// 19. [Additive] Standard LayerNorm (FP32 exact 2-pass mean + variance, optional
+//     residual add, optional weight, optional bias).
+//     In-place safe (`out == x` or `out == residual_in`).
+//     128-bit `float4` register-cached single-read fast path up to hidden_dim <= 4 * blockDim.x,
+//     separate SMEM reduction slots for mean & variance (zero barrier hazards), STACK:0 LOCAL:0.
+//     Grid: (batch_tokens, 1, 1), Block: (min(1024, next_pow2(hidden_dim)).clamp(32, 1024), 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_layernorm_f32(
+    const float* __restrict__ x,            // [batch_tokens, hidden_dim]
+    const float* __restrict__ residual_in,  // [batch_tokens, hidden_dim] nullable
+    const float* __restrict__ weight,       // [hidden_dim] nullable (if null, weight = 1.0)
+    const float* __restrict__ bias,         // [hidden_dim] nullable (if null, bias = 0.0)
+    float* __restrict__ out,                // [batch_tokens, hidden_dim]
+    float* __restrict__ residual_out,       // [batch_tokens, hidden_dim] nullable
+    uint32_t batch_tokens,
+    uint32_t hidden_dim,
+    float eps) {
+    const uint32_t tok = blockIdx.x;
+    if (tok >= batch_tokens || hidden_dim == 0u) return;
+
+    __shared__ float s_red_mean[32];
+    __shared__ float s_red_var[32];
+
+    const size_t row_off = static_cast<size_t>(tok) * hidden_dim;
+    const float* x_row   = x + row_off;
+    const float* r_row   = (residual_in  != nullptr) ? (residual_in  + row_off) : nullptr;
+    float*       o_row   = out + row_off;
+    float*       ro_row  = (residual_out != nullptr) ? (residual_out + row_off) : nullptr;
+    const float  inv_h   = 1.0f / static_cast<float>(hidden_dim);
+
+    const bool can_vec4 = ((hidden_dim & 3u) == 0u)
+        && is_aligned_16(x_row)
+        && is_aligned_16(o_row)
+        && (r_row  == nullptr || is_aligned_16(r_row))
+        && (weight == nullptr || is_aligned_16(weight))
+        && (bias   == nullptr || is_aligned_16(bias))
+        && (ro_row == nullptr || is_aligned_16(ro_row));
+
+    if (can_vec4) {
+        const uint32_t vec_dim = hidden_dim >> 2;
+        const uint32_t tid     = threadIdx.x;
+        const uint32_t bdim    = blockDim.x;
+        const float4* x4  = reinterpret_cast<const float4*>(x_row);
+        const float4* r4  = reinterpret_cast<const float4*>(r_row);
+        const float4* w4  = reinterpret_cast<const float4*>(weight);
+        const float4* b4  = reinterpret_cast<const float4*>(bias);
+        float4*       o4  = reinterpret_cast<float4*>(o_row);
+        float4*       ro4 = reinterpret_cast<float4*>(ro_row);
+        const bool has_res = (r4 != nullptr);
+        const bool wr_res  = has_res && (ro4 != nullptr);
+        const bool has_w   = (w4 != nullptr);
+        const bool has_b   = (b4 != nullptr);
+
+        if (vec_dim <= bdim) {
+            // 1 float4/thread register-cached fast path (covers hidden_dim <= 4096 at 1024t)
+            float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 w0 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float sum_v = 0.0f;
+            if (tid < vec_dim) {
+                v0 = x4[tid];
+                if (has_res) {
+                    v0 = add_f4(v0, r4[tid]);
+                    if (wr_res) ro4[tid] = v0;
+                }
+                sum_v = (v0.x + v0.y) + (v0.z + v0.w);
+                if (has_w) w0 = __ldg(w4 + tid);
+                if (has_b) b0 = __ldg(b4 + tid);
+            }
+            const float mean = block_reduce_sum_1sync(sum_v, s_red_mean) * inv_h;
+
+            float sum_sq = 0.0f;
+            float4 d0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (tid < vec_dim) {
+                d0 = make_float4(v0.x - mean, v0.y - mean, v0.z - mean, v0.w - mean);
+                sum_sq = sum_sq_f4(d0, 0.0f);
+            }
+            const float inv_std = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red_var) * inv_h + eps);
+            if (tid < vec_dim) {
+                o4[tid] = make_float4(
+                    fmaf(d0.x * inv_std, w0.x, b0.x),
+                    fmaf(d0.y * inv_std, w0.y, b0.y),
+                    fmaf(d0.z * inv_std, w0.z, b0.z),
+                    fmaf(d0.w * inv_std, w0.w, b0.w));
+            }
+            return;
+        }
+
+        // Streaming float4 path for hidden_dim > 4 * blockDim.x
+        float sum_v = 0.0f;
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_dim; i += bdim) {
+            float4 v = x4[i];
+            if (has_res) {
+                v = add_f4(v, r4[i]);
+                if (wr_res) ro4[i] = v;
+            }
+            sum_v += (v.x + v.y) + (v.z + v.w);
+        }
+        const float mean = block_reduce_sum_1sync(sum_v, s_red_mean) * inv_h;
+
+        float sum_sq = 0.0f;
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_dim; i += bdim) {
+            float4 v = has_res ? (wr_res ? ro4[i] : add_f4(x4[i], r4[i])) : x4[i];
+            float4 d = make_float4(v.x - mean, v.y - mean, v.z - mean, v.w - mean);
+            sum_sq = sum_sq_f4(d, sum_sq);
+        }
+        const float inv_std = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red_var) * inv_h + eps);
+
+        #pragma unroll 1
+        for (uint32_t i = tid; i < vec_dim; i += bdim) {
+            float4 v = has_res ? (wr_res ? ro4[i] : add_f4(x4[i], r4[i])) : x4[i];
+            float4 w = has_w ? __ldg(w4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 b = has_b ? __ldg(b4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            o4[i] = make_float4(
+                fmaf((v.x - mean) * inv_std, w.x, b.x),
+                fmaf((v.y - mean) * inv_std, w.y, b.y),
+                fmaf((v.z - mean) * inv_std, w.z, b.z),
+                fmaf((v.w - mean) * inv_std, w.w, b.w));
+        }
+        return;
+    }
+
+    // Scalar fallback for unaligned pointers or non-multiple-of-4 hidden_dim
+    float sum_v = 0.0f;
+    for (uint32_t i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        float v = x_row[i];
+        if (r_row != nullptr) {
+            v += r_row[i];
+            if (ro_row != nullptr) ro_row[i] = v;
+        }
+        sum_v += v;
+    }
+    const float mean = block_reduce_sum_1sync(sum_v, s_red_mean) * inv_h;
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        float v = (r_row != nullptr)
+            ? ((ro_row != nullptr) ? ro_row[i] : (x_row[i] + r_row[i]))
+            : x_row[i];
+        float d = v - mean;
+        sum_sq = fmaf(d, d, sum_sq);
+    }
+    const float inv_std = rsqrtf(block_reduce_sum_1sync(sum_sq, s_red_var) * inv_h + eps);
+
+    for (uint32_t i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        float v = (r_row != nullptr)
+            ? ((ro_row != nullptr) ? ro_row[i] : (x_row[i] + r_row[i]))
+            : x_row[i];
+        float w = (weight != nullptr) ? __ldg(&weight[i]) : 1.0f;
+        float b = (bias   != nullptr) ? __ldg(&bias[i])   : 0.0f;
+        o_row[i] = fmaf((v - mean) * inv_std, w, b);
+    }
+}
+
+// ===========================================================================
+// 20. [Additive] Tanh-Approximated GELU (`out[i] = gelu_tanh(x[i])`)
+//     In-place safe (`out == x`). 128-bit float4 vectorized, STACK:0 LOCAL:0.
+//     Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_gelu_tanh_f32(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    uint32_t total_elems) {
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+
+    if (is_aligned_16(x) && is_aligned_16(out)) {
+        const uint32_t vec_n = total_elems >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        float4*       o4 = reinterpret_cast<float4*>(out);
+        for (uint32_t i = tid; i < vec_n; i += stride) {
+            const float4 v = x4[i];
+            o4[i] = make_float4(
+                gelu_tanh_scalar_f32(v.x),
+                gelu_tanh_scalar_f32(v.y),
+                gelu_tanh_scalar_f32(v.z),
+                gelu_tanh_scalar_f32(v.w));
+        }
+        const uint32_t tail_start = vec_n << 2;
+        for (uint32_t i = tail_start + tid; i < total_elems; i += stride) {
+            out[i] = gelu_tanh_scalar_f32(x[i]);
+        }
+        return;
+    }
+
+    for (uint32_t i = tid; i < total_elems; i += stride) {
+        out[i] = gelu_tanh_scalar_f32(x[i]);
+    }
+}
+
+// ===========================================================================
+// 21. [Additive] Fused GeGLU (`out[i] = gelu_tanh(gate[i]) * up[i]`)
+//     In-place safe (`out == gate` or `out == up`). 128-bit float4 vectorized, STACK:0 LOCAL:0.
+//     Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)
+// ===========================================================================
+extern "C" __global__ void oflo_geglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    uint32_t total_elems) {
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+
+    if (is_aligned_16(gate) && is_aligned_16(up) && is_aligned_16(out)) {
+        const uint32_t vec_n = total_elems >> 2;
+        const float4* g4 = reinterpret_cast<const float4*>(gate);
+        const float4* u4 = reinterpret_cast<const float4*>(up);
+        float4*       o4 = reinterpret_cast<float4*>(out);
+        for (uint32_t i = tid; i < vec_n; i += stride) {
+            const float4 gv = g4[i];
+            const float4 uv = u4[i];
+            o4[i] = make_float4(
+                gelu_tanh_scalar_f32(gv.x) * uv.x,
+                gelu_tanh_scalar_f32(gv.y) * uv.y,
+                gelu_tanh_scalar_f32(gv.z) * uv.z,
+                gelu_tanh_scalar_f32(gv.w) * uv.w);
+        }
+        const uint32_t tail_start = vec_n << 2;
+        for (uint32_t i = tail_start + tid; i < total_elems; i += stride) {
+            out[i] = gelu_tanh_scalar_f32(gate[i]) * up[i];
+        }
+        return;
+    }
+
+    for (uint32_t i = tid; i < total_elems; i += stride) {
+        out[i] = gelu_tanh_scalar_f32(gate[i]) * up[i];
+    }
+}

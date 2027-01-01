@@ -1,7 +1,7 @@
 use crate::config::OfloConfigStore;
+use crate::gguf_catalog::resolve_configured_model_dirs;
 use crate::harnesses::{EnvPathOverrides, HarnessRegistryService};
 use crate::models::{DiscoveredPathItem, DiscoveryStatus, EnvironmentDiscoveryReport};
-use crate::ollama;
 use crate::server_mode::ServerModeController;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,45 +55,53 @@ pub fn discover_environment(
         },
     });
 
-    // 3. Ollama Models Dir
-    let ollama_models = config_store.resolve_default_ollama_models_dir(Some(&cfg));
-    let ollama_has_manifests =
-        ollama_models.join("manifests").is_dir() || ollama_models.join("manifests-v2").is_dir();
+    // 3. Native GGUF Models Dir
+    let model_dirs = resolve_configured_model_dirs(&cfg);
+    let primary_models_dir = model_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(crate::gguf_catalog::default_models_dir);
+    let found_ggufs = crate::gguf_catalog::scan_gguf_directories(&model_dirs, 0, 0);
     items.push(DiscoveredPathItem {
-        id: "ollama_models".to_string(),
-        label: "Ollama Models Store".to_string(),
-        path: ollama_models.to_string_lossy().to_string(),
-        status: if ollama_has_manifests {
+        id: "gguf_models".to_string(),
+        label: "GGUF Models Library".to_string(),
+        path: primary_models_dir.to_string_lossy().to_string(),
+        status: if !found_ggufs.is_empty() {
             DiscoveryStatus::Verified
-        } else if ollama_models.is_dir() {
+        } else if primary_models_dir.is_dir() {
             DiscoveryStatus::AutoDetected
         } else {
             DiscoveryStatus::NotFound
         },
-        detail: if ollama_has_manifests {
-            "Verified manifests/ and blobs/ directories".to_string()
-        } else if ollama_models.is_dir() {
-            "Directory exists (no models pulled yet)".to_string()
+        detail: if !found_ggufs.is_empty() {
+            format!(
+                "Discovered {} GGUF model(s) across {} folder(s)",
+                found_ggufs.len(),
+                model_dirs.len()
+            )
+        } else if primary_models_dir.is_dir() {
+            "GGUF models directory exists (no models downloaded yet)".to_string()
         } else {
-            "Ollama models directory not found".to_string()
+            "GGUF models directory not created yet".to_string()
         },
     });
 
-    // 4. Ollama Executable
-    items.push(match ollama::resolve_validated_ollama_exe() {
+    // 4. Native Oflo Engine Executable (`oflo-engine`)
+    let engine_dir = config_store.resolve_engine_dir();
+    items.push(match crate::engine::resolve_oflo_engine_exe(&engine_dir) {
         Some(exe) => DiscoveredPathItem {
-            id: "ollama_exe".to_string(),
-            label: "Ollama CLI".to_string(),
+            id: "oflo_engine_exe".to_string(),
+            label: "Oflo Inference Engine".to_string(),
             path: exe.to_string_lossy().to_string(),
             status: DiscoveryStatus::Verified,
-            detail: "ollama.exe ready for isolated :11440 pulls".to_string(),
+            detail: "oflo-engine ready for isolated :11436 inference".to_string(),
         },
         None => DiscoveredPathItem {
-            id: "ollama_exe".to_string(),
-            label: "Ollama CLI".to_string(),
+            id: "oflo_engine_exe".to_string(),
+            label: "Oflo Inference Engine".to_string(),
             path: String::new(),
             status: DiscoveryStatus::NotFound,
-            detail: "ollama.exe not detected (only needed on GPU Server / Standalone)".to_string(),
+            detail: "oflo-engine not detected in engine or rust/bin directory".to_string(),
         },
     });
 

@@ -43,7 +43,48 @@ pub struct VramBalanceConfig {
 }
 
 impl VramBalanceConfig {
-    /// Tuned RTX 5080 16 GB preset for `Qwen4-35B-A3B` (~11.5 GiB shared KV+MoE pool).
+    /// Dynamic hardware-agnostic preset scaling `min_kv_bytes`, `min_moe_bytes`, and
+    /// transfer granularity proportionally to `total_shared_pool_bytes` (8 GB to 96+ GB GPUs).
+    pub const fn dynamic_default(total_shared_pool_bytes: u64) -> Self {
+        let min_kv = {
+            let pct = total_shared_pool_bytes / 16; // ~6.25%
+            if pct < 64 * MIB {
+                64 * MIB
+            } else if pct > 512 * MIB {
+                512 * MIB
+            } else {
+                pct
+            }
+        };
+        let min_moe = {
+            let pct = total_shared_pool_bytes / 10; // ~10%
+            if pct < 128 * MIB {
+                128 * MIB
+            } else if pct > 1024 * MIB {
+                1024 * MIB
+            } else {
+                pct
+            }
+        };
+        let slab = if total_shared_pool_bytes < 4096 * MIB {
+            32 * MIB
+        } else {
+            64 * MIB
+        };
+        Self {
+            total_shared_pool_bytes,
+            min_kv_bytes: min_kv,
+            min_moe_bytes: min_moe,
+            slab_granularity_bytes: slab,
+            kv_headroom_ratio: 0.25,
+            moe_miss_donate_threshold: 0.03,
+            moe_miss_evict_radix_threshold: 0.12,
+            cooldown_steps: 32,
+            min_transfer_bytes: slab,
+        }
+    }
+
+    /// Backwards-compatible preset for ~11.5 GiB shared KV+MoE pools (kept for existing callers).
     pub const fn rtx5080_qwen4_default(total_shared_pool_bytes: u64) -> Self {
         Self {
             total_shared_pool_bytes,

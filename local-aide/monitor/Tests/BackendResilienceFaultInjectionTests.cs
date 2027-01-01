@@ -578,17 +578,37 @@ public sealed class BackendResilienceFaultInjectionTests
                 : 0;
 
             var realTpsEvents = realEvents.Where(e => e.TokensPerSec > 0.1).ToList();
-            double expectedAvgTps = realTpsEvents.Count > 0
-                ? Math.Round(realTpsEvents.Average(e => e.TokensPerSec), 1)
-                : 0;
+            double expectedWeightedTokens = 0;
+            double expectedWeightedSec = 0;
+            foreach (var ev in realEvents)
+            {
+                if (ev.TokensPerSec > 0.1 && ev.CompletionTokens > 0)
+                {
+                    expectedWeightedTokens += ev.CompletionTokens;
+                    expectedWeightedSec += ev.CompletionTokens / ev.TokensPerSec;
+                }
+                else if (ev.TokensPerSec <= 0.1 && ev.CompletionTokens > 0 && ev.DurationMs > 0)
+                {
+                    double sec = ev.DurationMs / 1000.0;
+                    if (sec > 0.001)
+                    {
+                        expectedWeightedTokens += ev.CompletionTokens;
+                        expectedWeightedSec += sec;
+                    }
+                }
+            }
+            double expectedAvgTps = expectedWeightedSec > 0.001
+                ? Math.Round(expectedWeightedTokens / expectedWeightedSec, 1)
+                : (realTpsEvents.Count > 0 ? Math.Round(realTpsEvents.Average(e => e.TokensPerSec), 1) : 0);
             double expectedPeakTps = Math.Max(
                 realTpsEvents.Count > 0 ? Math.Round(realTpsEvents.Max(e => e.TokensPerSec), 1) : 0,
                 snap.TpsHistory.Count > 0 ? snap.TpsHistory.Max() : 0);
 
             long expectedTotalSaved = realEvents.Sum(TelemetryStore.ComputeNetCloudTokensSaved);
+            var localToday = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, TimeZoneInfo.Local).Date;
             long expectedTodaySaved = realEvents
                 .Where(e => DateTimeOffset.TryParse(e.Ts, out var dto)
-                            && dto.ToOffset(TimeSpan.FromHours(8)).Date == snap.GeneratedUtc.AddHours(8).Date)
+                            && TimeZoneInfo.ConvertTime(dto, TimeZoneInfo.Local).Date == localToday)
                 .Sum(TelemetryStore.ComputeNetCloudTokensSaved);
 
             var expectedModes = realEvents

@@ -8,10 +8,10 @@ use crate::driver::{
     CUDA_SUCCESS, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING,
 };
 use crate::module::{
-    CudaFunction, CudaModule, DEFAULT_CUDA_BUILD_DIR, EMBEDDED_UNIFIED_FATBIN,
+    discover_fatbin_search_dirs, CudaFunction, CudaModule, EMBEDDED_UNIFIED_FATBIN,
 };
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Owned non-blocking CUDA stream.
@@ -220,48 +220,16 @@ impl Qwen4MegaKernels {
     /// discovery hierarchy as [`crate::module::KernelLibrary::load_default`].
     pub fn load_default(ctx: Arc<CudaContext>) -> CudaResult<Self> {
         let mut modules: Vec<CudaModule> = Vec::new();
-
-        let try_load_dir = |dir: &std::path::Path, out: &mut Vec<CudaModule>| {
-            let unified = dir.join("oflo_kernels.fatbin");
-            if unified.is_file() {
-                if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &unified) {
-                    out.push(m);
-                    return;
-                }
-            }
-            for rel in [
-                "common/norms_rope_hc.fatbin",
-                "common/deltanet_ssm.fatbin",
-                "norms_rope_hc.fatbin",
-                "deltanet_ssm.fatbin",
-            ] {
-                let p = dir.join(rel);
-                if p.is_file() {
-                    if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
-                        out.push(m);
-                    }
-                }
-            }
-        };
-
-        if let Ok(explicit) = std::env::var("OFLO_FATBIN_PATH") {
-            let p = PathBuf::from(explicit);
-            if p.is_file() {
-                if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &p) {
+        for candidate in discover_fatbin_search_dirs() {
+            if candidate.is_file() {
+                if let Ok(m) = CudaModule::load_file(Arc::clone(&ctx), &candidate) {
                     modules.push(m);
+                    break;
                 }
-            } else if p.is_dir() {
-                try_load_dir(&p, &mut modules);
-            }
-        }
-        if modules.is_empty() {
-            if let Ok(build_dir) = std::env::var("OFLO_CUDA_BUILD_DIR") {
-                let p = PathBuf::from(build_dir);
-                if p.is_dir() {
-                    try_load_dir(&p.join("fatbins"), &mut modules);
-                    if modules.is_empty() {
-                        try_load_dir(&p, &mut modules);
-                    }
+            } else if candidate.is_dir() {
+                Self::collect_dir_modules(&ctx, &candidate, &mut modules);
+                if !modules.is_empty() {
+                    break;
                 }
             }
         }
@@ -276,26 +244,46 @@ impl Qwen4MegaKernels {
                 }
             }
         }
+        Ok(Self::from_modules(ctx, modules))
+    }
+
+    /// Loads common mega-kernel fatbins directly from `dir`.
+    pub fn load_from_dir(ctx: Arc<CudaContext>, dir: &Path) -> CudaResult<Self> {
+        let mut modules: Vec<CudaModule> = Vec::new();
+        Self::collect_dir_modules(&ctx, dir, &mut modules);
         if modules.is_empty() {
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(parent) = exe.parent() {
-                    dirs.push(parent.join("fatbins"));
-                    dirs.push(parent.to_path_buf());
-                }
+            return Err(CudaError::Fatbin(format!(
+                "no mega-kernel fatbins found under `{}`",
+                dir.display()
+            )));
+        }
+        Ok(Self::from_modules(ctx, modules))
+    }
+
+    fn collect_dir_modules(ctx: &Arc<CudaContext>, dir: &Path, out: &mut Vec<CudaModule>) {
+        let unified = dir.join("oflo_kernels.fatbin");
+        if unified.is_file() {
+            if let Ok(m) = CudaModule::load_file(Arc::clone(ctx), &unified) {
+                out.push(m);
+                return;
             }
-            dirs.push(PathBuf::from(DEFAULT_CUDA_BUILD_DIR).join("fatbins"));
-            dirs.push(PathBuf::from(DEFAULT_CUDA_BUILD_DIR));
-            for d in dirs {
-                if d.is_dir() {
-                    try_load_dir(&d, &mut modules);
-                    if !modules.is_empty() {
-                        break;
-                    }
+        }
+        for rel in [
+            "common/norms_rope_hc.fatbin",
+            "common/deltanet_ssm.fatbin",
+            "norms_rope_hc.fatbin",
+            "deltanet_ssm.fatbin",
+        ] {
+            let p = dir.join(rel);
+            if p.is_file() {
+                if let Ok(m) = CudaModule::load_file(Arc::clone(ctx), &p) {
+                    out.push(m);
                 }
             }
         }
+    }
 
+    fn from_modules(ctx: Arc<CudaContext>, modules: Vec<CudaModule>) -> Self {
         let find = |sym: &str| -> Option<CudaFunction> {
             for m in &modules {
                 if let Ok(Some(f)) = m.try_get_function(sym) {
@@ -305,7 +293,7 @@ impl Qwen4MegaKernels {
             None
         };
 
-        Ok(Self {
+        Self {
             ctx,
             hc_post_merge_branchwise_rmsnorm: find("oflo_hc_post_merge_branchwise_rmsnorm_f32"),
             hc_down_inject_act: find("oflo_hc_down_inject_act_f32"),
@@ -314,7 +302,7 @@ impl Qwen4MegaKernels {
             attn_gate_sigmoid: find("oflo_attn_gate_sigmoid_f32"),
             deltanet_fused_decode_step: find("oflo_deltanet_fused_decode_step_f32"),
             _modules: modules,
-        })
+        }
     }
 
     /// True if all 6 Wave 1 Qwen4 GPU-resident mega-kernels resolved cleanly.
@@ -915,7 +903,14 @@ mod tests {
             Err(_) => return,
         };
         let mega = Qwen4MegaKernels::load_default(Arc::clone(&ctx))
-            .expect("Qwen4MegaKernels::load_default");
+            .ok()
+            .filter(|m| m.has_all_qwen4_kernels())
+            .or_else(|| {
+                let dev_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../cuda/build/fatbins");
+                Qwen4MegaKernels::load_from_dir(Arc::clone(&ctx), &dev_dir).ok()
+            })
+            .expect("Qwen4MegaKernels fatbin load");
         assert!(
             mega.has_all_qwen4_kernels(),
             "expected all 6 Wave 1 Qwen4 GPU-resident mega-kernels to resolve from fatbins"

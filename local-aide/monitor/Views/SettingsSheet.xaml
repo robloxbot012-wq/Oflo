@@ -109,7 +109,7 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- Left Fixed 5-Section Sidebar -->
+                    <!-- Left Fixed 7-Section Sidebar -->
                     <Border Grid.Column="0"
                             Background="{DynamicResource SurfaceSidebar}"
                             BorderBrush="{DynamicResource BorderHairline}"
@@ -263,7 +263,7 @@
                                                             Content="Install Wizard"
                                                             Style="{DynamicResource AppleSecondaryButton}"
                                                             Margin="8,0,0,0"
-                                                            ToolTip="Run the bundled Oflo Dependency Install Wizard (llama.cpp, CUDA/Python training venv, huggingface_hub, gguf, firewall rules)"
+                                                            ToolTip="Run the bundled Oflo Dependency Install Wizard (VC++ Redist, bundled Rust runtime, optional Python training venv, Private LAN firewall rules)"
                                                             motion:FluidBehaviors.PressScaleEnabled="True"
                                                             Click="RunInstallWizard_Click"/>
                                                 </StackPanel>
@@ -353,8 +353,16 @@
                                                 </UniformGrid>
                                                 <UniformGrid Columns="2" Margin="0,0,0,8">
                                                     <StackPanel Margin="0,0,8,0">
-                                                        <TextBlock Text="Ollama Models Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
-                                                        <TextBox x:Name="OllamaModelsDirBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                        <TextBlock Text="GGUF Model Directories (one per line)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                        <TextBox x:Name="GgufModelDirsList"
+                                                                 Style="{StaticResource TerminalInputStyle}"
+                                                                 FontFamily="{StaticResource MonoFontFamily}"
+                                                                 AcceptsReturn="True"
+                                                                 TextWrapping="NoWrap"
+                                                                 MinHeight="54"
+                                                                 MaxHeight="96"
+                                                                 VerticalScrollBarVisibility="Auto"
+                                                                 ToolTip="Extra directories scanned for local .gguf models (one folder path per line)"/>
                                                     </StackPanel>
                                                     <StackPanel Margin="8,0,0,0">
                                                         <TextBlock Text="Local Training Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>

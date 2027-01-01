@@ -227,41 +227,31 @@ public sealed class MonitorOverhaulTests
     // ── 3. Zero-token Slot-0 liveness health probe test ─────────────────────
 
     [Fact]
-    public async Task LanStatsServer_LlamaServerHealthProbe_UsesOnlyGetHealthEndpoints_ZeroPostChat()
+    public async Task OfloControlClient_RouterHealthProbe_UsesOnlyGetHealthEndpoints_ZeroPostChatOrApiTags()
     {
         var seenRequests = new List<string>();
         using var mock = new TinyHttpServer((method, path) =>
         {
             lock (seenRequests) seenRequests.Add($"{method} {path}");
-            if (method == "GET" && path == "/router/health")
-                return ("200 OK", "{\"ok\":true,\"router\":\"rust\"}");
-            if (method == "GET" && path == "/health")
-                return ("200 OK", "{\"status\":\"ok\"}");
+            if (method == "GET" && path == "/v1/health")
+                return ("200 OK", "{\"ok\":true,\"engine\":\"oflo-engine\"}");
             return ("500 Internal Server Error", "{\"error\":\"unexpected\"}");
         });
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-        bool ok = await LanStatsServer.ProbeLlamaServerHealthAsync(
-            http,
-            $"{mock.BaseUrl}/router/health",
-            $"{mock.BaseUrl}/health",
-            CancellationToken.None);
+        int port = new Uri(mock.BaseUrl).Port;
+        bool ok = await OfloControlClient.ProbeInferenceRouterHealthAsync("127.0.0.1", port, CancellationToken.None);
 
         Assert.True(ok);
-        Assert.Equal(new[] { "GET /router/health", "GET /health" }, seenRequests);
+        Assert.Contains("GET /v1/health", seenRequests);
         Assert.DoesNotContain(seenRequests, r => r.Contains("/api/chat", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(seenRequests, r => r.Contains("/api/tags", StringComparison.OrdinalIgnoreCase));
 
-        // Returns false if engine health returns 503
+        // Returns false if both /v1/health and /router/health return 503
         using var unhealthyMock = new TinyHttpServer((method, path) =>
-            path == "/router/health"
-                ? ("200 OK", "{\"ok\":true}")
-                : ("503 Service Unavailable", "{\"status\":\"loading\"}"));
+            ("503 Service Unavailable", "{\"status\":\"loading\"}"));
 
-        bool notOk = await LanStatsServer.ProbeLlamaServerHealthAsync(
-            http,
-            $"{unhealthyMock.BaseUrl}/router/health",
-            $"{unhealthyMock.BaseUrl}/health",
-            CancellationToken.None);
+        int badPort = new Uri(unhealthyMock.BaseUrl).Port;
+        bool notOk = await OfloControlClient.ProbeInferenceRouterHealthAsync("127.0.0.1", badPort, CancellationToken.None);
         Assert.False(notOk);
     }
 

@@ -49,6 +49,8 @@ public partial class WorkflowView : UserControl
 
     public void CancelActivePrompt() => ChatBody.CancelActivePrompt();
 
+    public void RefreshPromptNow() => ChatBody.RefreshPromptNow();
+
     public void SetExpandIdleSlots(bool expand) => ChatBody.SetExpandIdleSlots(expand);
 
     public void UpdateLiveStats(StatsSnapshot snap)

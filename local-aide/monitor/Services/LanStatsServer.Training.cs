@@ -42,7 +42,7 @@ public sealed partial class LanStatsServer
         }
 
         // Merge live contributing Host PCs reported via /oflo/cluster/host-contribution (:11435)
-        // so paired workstations (e.g. RTX 5080 Host) are ALWAYS pooled with ServerPC even when
+        // so paired workstations are ALWAYS pooled with the cluster coordinator even when
         // they report on :11435 rather than the :11438 Rust supervisor.
         var now = DateTime.UtcNow;
         foreach (var kv in _hostContributions)
@@ -70,7 +70,7 @@ public sealed partial class LanStatsServer
                 Online = true,
                 Healthy = true,
                 TrainingCapable = true,
-                LinkClass = lanIp.StartsWith("192.168.137.", StringComparison.Ordinal) || lanIp.StartsWith("169.254.", StringComparison.Ordinal)
+                LinkClass = lanIp.StartsWith("169.254.", StringComparison.Ordinal)
                     ? ClusterLinkClass.WiredEthernet
                     : ClusterLinkClass.WiredEthernet,
                 Gpus = new List<GpuDeviceSpecDto>
@@ -637,7 +637,6 @@ public sealed partial class LanStatsServer
                     TestRows = current.TestRows,
                     PromotedCount = current.PromotedCount,
                     DiskFreedGb = current.DiskFreedGb,
-                    OllamaQwenTags = current.OllamaQwenTags > 0 ? current.OllamaQwenTags : 1,
                     ActiveModelDigest = current.ActiveModelDigest ?? "",
                     ContinuousEnabled = enableContinuous,
                     StopRequested = false,
@@ -1327,7 +1326,6 @@ public sealed partial class LanStatsServer
                 PromotedCount = current.PromotedCount,
                 ImprovedSincePromote = current.ImprovedSincePromote,
                 DiskFreedGb = current.DiskFreedGb,
-                OllamaQwenTags = current.OllamaQwenTags,
                 ActiveModelDigest = current.ActiveModelDigest ?? "",
                 ContinuousEnabled = false,
                 StopRequested = false,

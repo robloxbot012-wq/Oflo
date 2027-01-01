@@ -80,7 +80,7 @@ function Copy-CleanTrainingClusterBundle {
 }
 
 if (-not $SkipRustBuild) {
-    Write-Host '[1/4] Building Rust native stack (jstack_graph_engine.dll, oflo-mcp.exe, jstack-fast.exe, jstack-router.exe, oflo-verifyd.exe, oflo-node.exe)...' -ForegroundColor Cyan
+    Write-Host '[1/4] Building Rust native stack (jstack_graph_engine.dll, oflo-mcp.exe, jstack-fast.exe, jstack-router.exe, oflo-verifyd.exe, oflo-engine.exe, oflo-rpc.exe, oflo-bench.exe)...' -ForegroundColor Cyan
     if (-not (Test-Path -LiteralPath $BuildRustScript)) {
         throw "Rust build script not found at $BuildRustScript"
     }

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Zero-dependency pure PowerShell 5.1 inference throughput benchmark for OpenAI / llama-server endpoints.
+    Zero-dependency pure PowerShell 5.1 inference throughput benchmark for OpenAI / oflo-engine endpoints.
     Runs discarded warmup + N timed uncached-prefill & decode trials and emits JSON stats.
 #>
 [CmdletBinding()]

@@ -2051,12 +2051,17 @@ fn build_gpt2_byte_tables() -> ([char; 256], [u16; 324]) {
 mod tests {
     use super::*;
     use crate::shards::GgufModel;
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::Instant;
 
-    const QWEN4_MODEL_DIR: &str = r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265";
     const QWEN4_EXPECTED_SHA256: &str =
         "aa1916148a7cce199170cbdcda2c8ae5af247bcaea271e01332c727d2980d2dd";
+
+    fn opt_in_qwen4_model_dir() -> Option<PathBuf> {
+        std::env::var_os("OFLO_TEST_QWEN4_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    }
 
     fn build_synthetic_bpe(
         vocab: Vec<String>,
@@ -2504,10 +2509,9 @@ mod tests {
 
     #[test]
     fn live_qwen4_bpe_tokenizer_roundtrips_prompt() {
-        let path = Path::new(QWEN4_MODEL_DIR);
-        if !path.exists() {
+        let Some(path) = opt_in_qwen4_model_dir() else {
             return;
-        }
+        };
         let model = GgufModel::open(path).unwrap();
         let tok = GgufTokenizer::from_gguf_header(&model.primary_header).unwrap();
         assert!(tok.vocab_size() > 100_000);
@@ -2521,10 +2525,9 @@ mod tests {
 
     #[test]
     fn live_qwen4_p1_p2_p3_exact_baseline_parity() {
-        let path = Path::new(QWEN4_MODEL_DIR);
-        if !path.exists() {
+        let Some(path) = opt_in_qwen4_model_dir() else {
             return;
-        }
+        };
         let model = GgufModel::open(path).unwrap();
         let tok = GgufTokenizer::from_gguf_header(&model.primary_header).unwrap();
 
@@ -2591,10 +2594,9 @@ mod tests {
 
     #[test]
     fn live_qwen4_4k_8k_coding_prompt_benchmark_and_parity() {
-        let path = Path::new(QWEN4_MODEL_DIR);
-        if !path.exists() {
+        let Some(path) = opt_in_qwen4_model_dir() else {
             return;
-        }
+        };
         let model = GgufModel::open(path).unwrap();
         let t_load = Instant::now();
         let tok = GgufTokenizer::from_gguf_header(&model.primary_header).unwrap();

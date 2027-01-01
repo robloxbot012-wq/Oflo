@@ -13,6 +13,7 @@
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto" MinHeight="144" MaxHeight="178"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
         <!-- Engine Unavailable Honest Banner -->
@@ -98,6 +99,14 @@
                 <TextBlock x:Name="PromptStatusText" Text=""/>
             </StackPanel>
         </Border>
+
+        <!-- Unified Compact Interactive Prompt (shared across all 3 prompt surfaces) -->
+        <controls:UnifiedPromptControl x:Name="ClusterPromptControl"
+                                       Grid.Row="6"
+                                       Margin="0,10,0,2"
+                                       ShowPresets="False"
+                                       CompactMode="True"
+                                       HeaderTitle="Cluster Quick Prompt"/>
         </Grid>
     </ScrollViewer>
 </UserControl>

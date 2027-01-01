@@ -39,11 +39,13 @@ public sealed class TelemetryStore
     private int _realEventCount;
     private int _realTpsCount;
     private double _realTpsSum;
+    private double _realCompletionTokensSum;
+    private double _realEvalSecondsSum;
     private double _realTpsPeak;
     private long _totalTokensSaved;
     private int _realCacheHits;
     private readonly Dictionary<string, (int count, long saved)> _modeStats = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<DateTime, long> _savedByUtc8Date = new();
+    private readonly Dictionary<DateTime, long> _savedByLocalDate = new();
 
     private void ResetAggregatesLocked()
     {
@@ -56,11 +58,13 @@ public sealed class TelemetryStore
         _realEventCount = 0;
         _realTpsCount = 0;
         _realTpsSum = 0;
+        _realCompletionTokensSum = 0;
+        _realEvalSecondsSum = 0;
         _realTpsPeak = 0;
         _totalTokensSaved = 0;
         _realCacheHits = 0;
         _modeStats.Clear();
-        _savedByUtc8Date.Clear();
+        _savedByLocalDate.Clear();
     }
 
     private void IngestEventLocked(TelemetryEvent ev)
@@ -85,10 +89,24 @@ public sealed class TelemetryStore
         {
             _realTpsCount++;
             _realTpsSum += ev.TokensPerSec;
+            if (ev.CompletionTokens > 0)
+            {
+                _realCompletionTokensSum += ev.CompletionTokens;
+                _realEvalSecondsSum += ev.CompletionTokens / ev.TokensPerSec;
+            }
             if (ev.TokensPerSec > _realTpsPeak)
                 _realTpsPeak = ev.TokensPerSec;
             _lastRealNonZeroTpsEvent = ev;
             _lastRealNonZeroTpsUtc = parsedUtc;
+        }
+        else if (ev.CompletionTokens > 0 && ev.DurationMs > 0)
+        {
+            double evalSec = ev.DurationMs / 1000.0;
+            if (evalSec > 0.001)
+            {
+                _realCompletionTokensSum += ev.CompletionTokens;
+                _realEvalSecondsSum += evalSec;
+            }
         }
 
         long saved = ComputeNetCloudTokensSaved(ev);
@@ -98,8 +116,8 @@ public sealed class TelemetryStore
 
         if (saved > 0 && hasTs)
         {
-            var utc8Date = dto.ToOffset(TimeSpan.FromHours(8)).Date;
-            _savedByUtc8Date[utc8Date] = _savedByUtc8Date.TryGetValue(utc8Date, out var existing)
+            var localDate = TimeZoneInfo.ConvertTime(dto, TimeZoneInfo.Local).Date;
+            _savedByLocalDate[localDate] = _savedByLocalDate.TryGetValue(localDate, out var existing)
                 ? existing + saved
                 : saved;
         }
@@ -195,9 +213,8 @@ public sealed class TelemetryStore
             _externalActiveSlots = Math.Max(0, activeRequests);
             if (clamped > 0.1)
             {
+                // Live 1s poll updates CurrentLiveTps / PeakTps ONLY — never pollutes weighted completed-job AvgTps!
                 _realTpsPeak = Math.Max(_realTpsPeak, clamped);
-                _realTpsSum += clamped;
-                _realTpsCount++;
             }
         }
     }
@@ -507,11 +524,13 @@ public sealed class TelemetryStore
                 && _lastRealNonZeroTpsUtc.HasValue
                 && (now - _lastRealNonZeroTpsUtc.Value).TotalSeconds <= 2.5;
             double currentTps = streamingTps > 0.1 ? Math.Round(streamingTps, 1) : (recentlyActive ? lastTps : 0);
-            double avgTps = _realTpsCount > 0 ? Math.Round(_realTpsSum / _realTpsCount, 1) : 0;
-            double peakTps = Math.Max(_realTpsCount > 0 ? Math.Round(_realTpsPeak, 1) : 0, tpsHistory.Count > 0 ? tpsHistory.Max() : 0);
+            double avgTps = _realEvalSecondsSum > 0.001
+                ? Math.Round(_realCompletionTokensSum / _realEvalSecondsSum, 1)
+                : (_realTpsCount > 0 ? Math.Round(_realTpsSum / _realTpsCount, 1) : 0);
+            double peakTps = Math.Max(_realTpsPeak > 0.1 ? Math.Round(_realTpsPeak, 1) : 0, tpsHistory.Count > 0 ? tpsHistory.Max() : 0);
 
-            var todayUtc8 = now.AddHours(8).Date;
-            long todaySaved = _savedByUtc8Date.TryGetValue(todayUtc8, out var savedToday) ? savedToday : 0;
+            var todayLocal = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, TimeZoneInfo.Local).Date;
+            long todaySaved = _savedByLocalDate.TryGetValue(todayLocal, out var savedToday) ? savedToday : 0;
             long totalSaved = _totalTokensSaved;
             int cacheHits = _realCacheHits;
             int totalCalls = _realEventCount;

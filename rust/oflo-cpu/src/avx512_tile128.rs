@@ -4882,7 +4882,8 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff <= 1e-4, "M=4 vs M=1 drift {max_diff} > 1e-4");
         assert!(y1.iter().all(|v| v.is_finite()));
-        assert!(gbps_m1 > 0.1);
+        let min_gbps = if cfg!(debug_assertions) { 0.01 } else { 0.1 };
+        assert!(gbps_m1 > min_gbps, "unexpectedly low debug/release throughput: {gbps_m1:.3} GB/s");
         if !cfg!(debug_assertions) {
             assert!(
                 speedup_m4 > 1.2,

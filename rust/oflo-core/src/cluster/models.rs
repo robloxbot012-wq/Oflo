@@ -1563,14 +1563,15 @@ pub const DEFAULT_RPC_BACKEND_PORT: u16 = 50053;
 pub const DEFAULT_HELPER_DRAFT_PORT: u16 = 11440;
 pub const DEFAULT_VERIFYD_PORT: u16 = 11441;
 pub const DEFAULT_SLOT_GUARD_PORT: u16 = 11442;
-pub const DEFAULT_CLUSTER_LEASE_TTL_MS: u64 = 15_000;
+pub const DEFAULT_CLUSTER_LEASE_TTL_MS: u64 = 20_000;
 pub const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 3;
-pub const MIN_LEASE_TTL_SEC: u64 = 6;
-pub const MAX_LEASE_TTL_SEC: u64 = 15;
-pub const DEFAULT_LEASE_TTL_SEC: u64 = 12;
-pub const MIN_WIFI_LEASE_TTL_SEC: u64 = 15;
-pub const DEFAULT_WIFI_LEASE_TTL_SEC: u64 = 25;
-pub const MAX_WIFI_LEASE_TTL_SEC: u64 = 30;
+pub const DEFAULT_HEARTBEAT_TIMEOUT_SEC: u64 = 5;
+pub const MIN_LEASE_TTL_SEC: u64 = 10;
+pub const MAX_LEASE_TTL_SEC: u64 = 30;
+pub const DEFAULT_LEASE_TTL_SEC: u64 = 20;
+pub const MIN_WIFI_LEASE_TTL_SEC: u64 = 20;
+pub const DEFAULT_WIFI_LEASE_TTL_SEC: u64 = 35;
+pub const MAX_WIFI_LEASE_TTL_SEC: u64 = 45;
 pub const WIFI_GRACE_RECONNECT_WINDOW_SEC: i64 = 20;
 pub const DEFAULT_MAX_ASYNC_STALENESS: u32 = 2;
 pub const DEFAULT_MODEL_CACHE_CAP_GB: u64 = 100;
@@ -3024,7 +3025,23 @@ pub struct ClusterLeaseRecord {
     pub last_rtt_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_slot_id: Option<String>,
+    /// Number of consecutive healthy heartbeats since the node joined or reconnected.
+    /// Workers require >= 2 consecutive healthy heartbeats before promotion into active RPC placement.
+    #[serde(default)]
+    pub consecutive_healthy_heartbeats: u32,
     pub capability: ClusterNodeCapability,
+}
+
+impl ClusterLeaseRecord {
+    /// 2-heartbeat promotion hysteresis: coordinator/server nodes promote immediately;
+    /// remote worker nodes must sustain >= 2 consecutive healthy heartbeats before RPC placement.
+    pub fn is_promoted_for_placement(&self) -> bool {
+        if self.lease_state != LeaseState::Active {
+            return false;
+        }
+        self.capability.role.eq_ignore_ascii_case("server")
+            || self.consecutive_healthy_heartbeats >= 2
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

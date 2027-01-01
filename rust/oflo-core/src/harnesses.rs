@@ -2,7 +2,7 @@ use crate::config::{write_atomic, OfloConfigStore};
 use crate::lan_policy;
 use crate::models::{
     HarnessActionResult, HarnessConfigTarget, HarnessDescriptor, HarnessRegistryDocument,
-    HarnessStatus, OfloConfig, OfloRole, OpenAiEndpointTestResult, UniversalHarnessSnippet,
+    HarnessStatus, OfloConfig, OpenAiEndpointTestResult, UniversalHarnessSnippet,
 };
 use chrono::Utc;
 use serde_json::{Map, Value};
@@ -291,7 +291,6 @@ impl HarnessRegistryService {
             .openai_base_url_template
             .replace("{hostIp}", &host_ip)
             .replace("{routerPort}", &router_port.to_string());
-        let ollama_url = format!("http://{host_ip}:{router_port}");
         let api_key = if doc.universal.api_key_placeholder.trim().is_empty() {
             "oflo-local".to_string()
         } else {
@@ -333,12 +332,12 @@ impl HarnessRegistryService {
 
         let mcp_json = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
         let openai_env_snippet = format!(
-            "OPENAI_BASE_URL={openai_url}\nOPENAI_API_KEY={api_key}\nOLLAMA_HOST={ollama_url}\nOFLO_HOST={host_ip}"
+            "OPENAI_BASE_URL={openai_url}\nOPENAI_API_KEY={api_key}\nOFLO_HOST={host_ip}"
         );
 
         UniversalHarnessSnippet {
             openai_base_url: openai_url,
-            ollama_base_url: ollama_url,
+            ollama_base_url: String::new(),
             api_key_placeholder: api_key,
             active_model_tag: active_model,
             mcp_json,
@@ -548,9 +547,13 @@ impl HarnessRegistryService {
     }
 
     fn resolve_mcp_command(&self, doc: &HarnessRegistryDocument) -> (String, Vec<String>) {
-        // Prefer native Rust `oflo-mcp.exe` if installed next to exe or in repo target/release
+        // Pure native Rust `oflo-mcp.exe` (zero Node.js script fallback)
         let bin_name = if doc.universal.mcp_binary_name.trim().is_empty() {
-            "oflo-mcp.exe"
+            if cfg!(windows) {
+                "oflo-mcp.exe"
+            } else {
+                "oflo-mcp"
+            }
         } else {
             doc.universal.mcp_binary_name.trim()
         };
@@ -562,25 +565,31 @@ impl HarnessRegistryService {
                 }
             }
         }
-        let repo_bin = self
-            .config_store
-            .resolve_repo_root()
-            .join("rust")
-            .join("target")
-            .join("release")
-            .join(bin_name);
-        if repo_bin.is_file() {
-            return (repo_bin.to_string_lossy().to_string(), Vec::new());
+        let repo_root = self.config_store.resolve_repo_root();
+        for candidate in [
+            repo_root.join("rust").join("bin").join(bin_name),
+            repo_root
+                .join("rust")
+                .join("target")
+                .join("release")
+                .join(bin_name),
+            repo_root
+                .join("rust")
+                .join("target")
+                .join("debug")
+                .join(bin_name),
+        ] {
+            if candidate.is_file() {
+                return (candidate.to_string_lossy().to_string(), Vec::new());
+            }
         }
-
-        let script = self
-            .config_store
-            .resolve_repo_root()
-            .join(&doc.universal.mcp_script_rel_path);
-        (
-            "node".to_string(),
-            vec![script.to_string_lossy().to_string()],
-        )
+        if let Some(home) = dirs::home_dir() {
+            let user_bin = home.join("local-aide").join("bin").join(bin_name);
+            if user_bin.is_file() {
+                return (user_bin.to_string_lossy().to_string(), Vec::new());
+            }
+        }
+        (bin_name.to_string(), Vec::new())
     }
 
     fn create_backup(&self, harness_id: &str, action: &str, config_path: &Path) -> Option<String> {
@@ -1179,18 +1188,20 @@ pub fn resolve_host_endpoint(cfg: &OfloConfig) -> (String, u16, String) {
         .map(|h| h.router_port)
         .filter(|&p| p > 0)
         .unwrap_or(11434);
-    if cfg.role != OfloRole::Standalone {
-        if let Some(ref lh) = cfg.lan_host {
-            let allow_ll = crate::config::allows_wired_link_local(cfg);
-            let validated = if allow_ll {
-                lan_policy::validate_cluster_peer_ip(&lh.ip, true)
-            } else {
-                lan_policy::validate_manual_lan_ip(&lh.ip)
-            };
-            if let Ok(lan_ip) = validated {
-                if lan_ip != "127.0.0.1" {
-                    return (lan_ip.clone(), router_port, format!("{lan_ip},127.0.0.1"));
-                }
+    let role = cfg.effective_connectivity_role();
+    if role.owns_local_inference() {
+        return ("127.0.0.1".to_string(), router_port, "127.0.0.1".to_string());
+    }
+    if let Some(lh) = cfg.lan_host.as_ref().or(cfg.last_known_lan_host.as_ref()) {
+        let allow_ll = crate::config::allows_wired_link_local(cfg);
+        let validated = if allow_ll {
+            lan_policy::validate_cluster_peer_ip(&lh.ip, true)
+        } else {
+            lan_policy::validate_manual_lan_ip(&lh.ip)
+        };
+        if let Ok(lan_ip) = validated {
+            if lan_ip != "127.0.0.1" {
+                return (lan_ip.clone(), router_port, lan_ip);
             }
         }
     }

@@ -149,4 +149,17 @@ mod tests {
         assert_eq!(slab.up_offset % 64, 0);
         assert_eq!(slab.down_offset % 64, 0);
     }
+
+    #[test]
+    fn test_dynamic_wddm_headroom_scales_across_8gb_to_96gb_gpus() {
+        let mib = 1024u64 * 1024;
+        for &vram_gb in &[8u64, 12, 16, 24, 32, 48, 96] {
+            let total = vram_gb * 1024 * mib;
+            let budget = WddmVramBudget::new_dynamic(0, total);
+            assert!(budget.wddm_headroom_bytes >= 384 * mib);
+            assert!(budget.wddm_headroom_bytes <= 2048 * mib);
+            assert!(budget.hard_ceiling_bytes() < total);
+            assert!(budget.hard_ceiling_bytes() > total - 2049 * mib);
+        }
+    }
 }

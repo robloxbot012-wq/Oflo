@@ -394,6 +394,289 @@ pub fn get_local_cluster_ips(mode: ClusterTransportMode, preferred_nic_name: Opt
         .collect()
 }
 
+/// Per-connection accept-filter policy for `0.0.0.0`-bound `:11438` and `:11434` servers.
+///
+/// - Permits loopback (`127.0.0.1`, `::1`), RFC1918 private LAN (`10/8`, `172.16/12`, `192.168/16`),
+///   and (when `allow_wired_link_local == true` and a physical wired NIC is present or explicitly enabled)
+///   RFC 3927 `169.254.0.0/16` direct Ethernet.
+/// - Hard-rejects Tailscale/CGNAT (`100.64.0.0/10`), WAN/public IPs, multicast, and non-mapped IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanAddressPolicy {
+    pub allow_lan_peers: bool,
+    pub allow_wired_link_local: bool,
+}
+
+impl Default for LanAddressPolicy {
+    fn default() -> Self {
+        Self {
+            allow_lan_peers: true,
+            allow_wired_link_local: true,
+        }
+    }
+}
+
+impl LanAddressPolicy {
+    pub const fn loopback_only() -> Self {
+        Self {
+            allow_lan_peers: false,
+            allow_wired_link_local: false,
+        }
+    }
+
+    pub const fn private_lan_and_direct_ethernet() -> Self {
+        Self {
+            allow_lan_peers: true,
+            allow_wired_link_local: true,
+        }
+    }
+
+    pub fn permits_peer_ip(self, remote_ip: IpAddr) -> bool {
+        let norm = normalize_ip(remote_ip);
+        if is_tailscale_cgnat(norm) {
+            return false;
+        }
+        if is_loopback(norm) {
+            return true;
+        }
+        if !self.allow_lan_peers {
+            return false;
+        }
+        if is_rfc1918_lan(norm) {
+            return true;
+        }
+        self.allow_wired_link_local && is_rfc3927_link_local(norm)
+    }
+
+    pub fn check_http_peer(self, remote_ip: IpAddr) -> Result<(), axum::response::Response> {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::Json;
+        if self.permits_peer_ip(remote_ip) {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "forbidden",
+                    "detail": "Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied)."
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Checks standard private LAN + loopback boundary for HTTP endpoints (rejects `100.64.0.0/10` + WAN).
+pub fn check_lan_boundary(remote_ip: IpAddr) -> Result<(), axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    if !is_trusted_lan_or_loopback(remote_ip) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Checks loopback-only boundary for local-only administrative endpoints.
+pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    if !is_loopback(remote_ip) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "loopback_only" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Extracts Bearer token from `Authorization: Bearer <tok>` or `X-Local-Aide-Token`.
+pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            return Some(tok.trim().to_string());
+        }
+    }
+    headers
+        .get("x-local-aide-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+}
+
+/// Strict LAN boundary + loopback-or-Bearer-token check migrated out of legacy `lan_server.rs`.
+pub fn check_strict_oflo_auth(
+    remote_ip: IpAddr,
+    headers: &axum::http::HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    check_lan_boundary(remote_ip)?;
+    verify_loopback_or_bearer(remote_ip, headers, expected_token)
+}
+
+/// Strict policy-checked boundary (allowing physical wired `169.254/16` when configured) +
+/// loopback-or-Bearer-token verification.
+pub fn check_policy_oflo_auth(
+    policy: LanAddressPolicy,
+    remote_ip: IpAddr,
+    headers: &axum::http::HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    policy.check_http_peer(remote_ip)?;
+    verify_loopback_or_bearer(remote_ip, headers, expected_token)
+}
+
+pub fn verify_loopback_or_bearer(
+    remote_ip: IpAddr,
+    headers: &axum::http::HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    if is_loopback(remote_ip) {
+        return Ok(());
+    }
+    let expected = expected_token.unwrap_or("").trim();
+    if expected.len() < 24 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "host_token_not_configured" })),
+        )
+            .into_response());
+    }
+    let provided = extract_bearer_token(headers).unwrap_or_default();
+    if provided.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "bearer_token_required" })),
+        )
+            .into_response());
+    }
+    if !crate::lan_pairing::constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "invalid_bearer_token" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Enumerates local IPv4 addresses belonging to virtual adapters (WSL, Hyper-V, Docker, VMware,
+/// VirtualBox, VPN/Tailscale) so peer advertisement and manual peer lists can filter them out
+/// (e.g. Windows WSL `vEthernet (WSL)` `172.25.32.1`).
+#[cfg(windows)]
+pub fn enumerate_virtual_adapter_ipv4s() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let mut out = Vec::new();
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_INCLUDE_PREFIX,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+        if rc == NO_ERROR {
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len < 4 * 1024 * 1024 {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        return out;
+    }
+
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        let desc = unsafe { wide_ptr_to_string(adapter.Description) };
+        let name = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
+        let mut uni = adapter.FirstUnicastAddress;
+        while !uni.is_null() {
+            let ua = unsafe { &*uni };
+            if !ua.Address.lpSockaddr.is_null() {
+                let sa_family = unsafe { (*ua.Address.lpSockaddr).sa_family };
+                if sa_family == AF_INET {
+                    let sin = unsafe { &*(ua.Address.lpSockaddr as *const SOCKADDR_IN) };
+                    let raw_u32 = unsafe { sin.sin_addr.S_un.S_addr };
+                    let ip = Ipv4Addr::from(raw_u32.to_ne_bytes());
+                    if !ip.is_loopback()
+                        && is_virtual_or_vpn_adapter(&name, &desc, IpAddr::V4(ip))
+                        && !out.contains(&ip)
+                    {
+                        out.push(ip);
+                    }
+                }
+            }
+            uni = ua.Next;
+        }
+        cur = adapter.Next;
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_virtual_adapter_ipv4s() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+/// Filters candidate peer IPs to exclude virtual NICs (WSL/Hyper-V/Docker), Tailscale `100.64/10`,
+/// and non-private WAN addresses.
+pub fn filter_advertisable_peer_ips(
+    candidates: &[String],
+    allow_wired_link_local: bool,
+) -> Vec<String> {
+    let virtual_ips = enumerate_virtual_adapter_ipv4s();
+    let mut out = Vec::new();
+    for raw in candidates {
+        let trimmed = raw.trim();
+        let Ok(ip) = trimmed.parse::<IpAddr>() else {
+            continue;
+        };
+        let norm = normalize_ip(ip);
+        if is_loopback(norm) || is_tailscale_cgnat(norm) {
+            continue;
+        }
+        if let IpAddr::V4(v4) = norm {
+            let b = v4.octets();
+            if b[0] == 172 && b[1] == 17 {
+                continue;
+            }
+            if virtual_ips.contains(&v4) {
+                continue;
+            }
+        }
+        if !is_trusted_cluster_peer_ip(norm, allow_wired_link_local) {
+            continue;
+        }
+        let s = norm.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Permits loopback and RFC1918 private LAN; explicitly rejects Tailscale `100.64.0.0/10`,
 /// APIPA link-local `169.254.0.0/16`, multicast, and all public IPv4/IPv6 addresses.
 pub fn is_trusted_lan_or_loopback(ip: IpAddr) -> bool {

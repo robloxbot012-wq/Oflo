@@ -432,7 +432,7 @@ public sealed class LanPairingAndPolicyTests
                 TrainingDir = trainingDir
             }, projectCompatFiles: false);
             var pairing = new LanPairingManager(cfgStore);
-            var catalog = new OllamaCatalogService(cfgStore);
+            var catalog = new GgufModelCatalog(cfgStore) { ModelDirsOverride = Array.Empty<string>() };
             var engine = new EngineOrchestratorService(cfgStore, catalog);
             var telStore = new TelemetryStore(stateDir);
             IPAddress simulatedRemoteIp = IPAddress.Loopback;
@@ -457,7 +457,7 @@ public sealed class LanPairingAndPolicyTests
                 enableBackgroundServices: false,
                 ofloConfigStore: cfgStore,
                 pairingManager: pairing,
-                ollamaCatalog: catalog,
+                modelCatalog: catalog,
                 engineOrchestrator: engine)
             {
                 RemoteIpResolverOverride = _ => simulatedRemoteIp,
@@ -490,7 +490,7 @@ public sealed class LanPairingAndPolicyTests
             {
                 (HttpMethod.Get, "/oflo/config", null),
                 (HttpMethod.Get, "/oflo/models", null),
-                (HttpMethod.Get, "/oflo/models/pull-status", null),
+                (HttpMethod.Get, "/oflo/control/snapshot", null),
                 (HttpMethod.Get, "/oflo/training/advisor", null),
                 (HttpMethod.Post, "/oflo/model", JsonSerializer.Serialize(new OfloApplyModelRequest("missing-model:1b", RestartEngine: false))),
                 (HttpMethod.Post, "/oflo/slots", JsonSerializer.Serialize(new OfloApplySlotsRequest(SlotAllocationMode.Manual, 3, "q8_0", RestartEngine: false))),
@@ -522,9 +522,9 @@ public sealed class LanPairingAndPolicyTests
             Assert.True(modelsRes.Ok);
             Assert.NotNull(modelsRes.Data!.Models);
 
-            var pullStatusRes = await control.GetPullStatusAsync("127.0.0.1", srv.BoundPort, token);
-            Assert.True(pullStatusRes.Ok);
-            Assert.False(pullStatusRes.Data!.InProgress);
+            var snapRes = await control.GetControlSnapshotAsync("127.0.0.1", srv.BoundPort, token);
+            Assert.True(snapRes.Ok);
+            Assert.NotNull(snapRes.Data);
 
             var advisorRes = await control.GetTrainingAdvisorAsync("127.0.0.1", srv.BoundPort, token);
             Assert.True(advisorRes.Ok);

@@ -193,7 +193,7 @@ if (-not $usedComScheduler) {
 }
 
 # --- Protected Services Health (single batched Get-Service call) ---
-$protectedOrder = @('sshd', 'Tailscale', 'SharedAccess', 'NVDisplay.ContainerLocalSystem')
+$protectedOrder = @('sshd', 'SharedAccess', 'NVDisplay.ContainerLocalSystem')
 $svcByLower = @{}
 $batchedSvcs = @(Get-Service -Name $protectedOrder -ErrorAction SilentlyContinue)
 foreach ($svc in $batchedSvcs) {
@@ -219,7 +219,7 @@ $protectedHealth = @($protectedHealthList.ToArray())
 
 # --- Core Oflo Port Listeners & Squatter Diagnostics ---
 $ofloCorePorts = @(11434, 11435, 11436, 11438, 50052)
-$ofloExpectedProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
+$ofloExpectedProcRx = '^(jstack-router|oflo-engine|oflo-rpc|oflo-mcp|oflo-verifyd|oflo)$'
 $procNameByPid = @{}
 foreach ($psItem in $procSnapshots) {
     $procNameByPid[[int]$psItem.pid] = [string]$psItem.name

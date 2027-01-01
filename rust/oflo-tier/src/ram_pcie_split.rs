@@ -1,35 +1,34 @@
-//! Closed-Loop Online `c*` Dual-Channel DDR5 AVX-512 vs PCIe Gen 5 DMA Split Controller.
+//! Closed-Loop Online `c*` Host DDR vs PCIe DMA Split Controller.
 //!
-//! Dynamically balances cold-expert MoE execution and dense split rows between host Zen 5 AVX-512
-//! DDR5 GEMV (`B_ram_gemv`) and RTX 5080 PCIe Gen 5 H2D DMA + GPU compute (`B_pcie_eff`):
+//! Dynamically balances cold-expert MoE execution and dense split rows between host CPU
+//! DDR GEMV (`B_ram_gemv`) and GPU PCIe H2D DMA + compute (`B_pcie_eff`):
 //!
 //! ```text
 //!     c*_bw = B_ram_gemv / (B_ram_gemv + B_pcie_eff)
 //!     c*    = clamp(c*_bw + wait_trim, min_cpu_fraction, max_cpu_fraction)
 //! ```
 //!
-//! Calibrated initially from real hardware envelopes (`Ryzen 7 9800X3D ~53 GB/s` DDR5 AVX-512 vs
-//! `RTX 5080 PCIe Gen 5 ~45 GB/s` effective H2D -> `c* = 0.54`) and continuously adapted from real
+//! Parameterized from measured startup DDR & PCIe bandwidths plus probed VRAM/RAM budgets via
+//! [`OnlineSplitController::from_measured_bandwidth`], and continuously adapted from real
 //! per-step microsecond execution and barrier-wait telemetry (`gpu_wait_us` vs `cpu_wait_us`) with:
-//! - Winsorized outlier clamping (immune to single-step Windows 11 WDDM/DPC preemption spikes
+//! - Winsorized outlier clamping (immune to single-step OS/WDDM/DPC preemption spikes
 //!   while still converging rapidly on genuine thermal/bandwidth regime shifts),
 //! - Wait-imbalance deadband + anti-windup bounded trim (eliminates micro-oscillation and
 //!   captures GPU hot-expert overlap headroom),
-//! - Slew-rate bounded EWMA smoothing so neither Ryzen 7 9800X3D nor RTX 5080 PCIe DMA ever
-//!   stalls the critical path,
+//! - Slew-rate bounded EWMA smoothing so neither host DDR nor PCIe DMA stalls the critical path,
 //! - Exact discrete makespan minimizer (`partition_cold_makespan`) for small cold-expert counts
-//!   (`N_cold = 1..8`) accounting for Zen 5 `0.25 us` wake vs PCIe WDDM DMA launch latency.
+//!   (`N_cold = 1..32`) accounting for CPU pool wake vs PCIe DMA launch latency.
 
 use oflo_tensor::OFLO_TILE128_ROWS;
 use serde::{Deserialize, Serialize};
 
-/// Hardware-calibrated initial Zen 5 dual-channel DDR5 AVX-512 GEMV bandwidth (`GB/s`).
-pub const DEFAULT_ZEN5_RAM_GEMV_GBPS: f32 = 53.0;
-/// Hardware-calibrated initial RTX 5080 PCIe Gen 5 effective H2D+compute bandwidth (`GB/s`).
-pub const DEFAULT_RTX5080_PCIE_EFF_GBPS: f32 = 45.0;
-/// Measured Zen 5 `SpinPool` physical-core wakeup overhead (microseconds).
-pub const DEFAULT_CPU_WAKE_US: f32 = 0.25;
-/// Typical Windows WDDM PCIe Gen 5 H2D DMA + kernel launch latency floor (microseconds).
+/// Generic neutral fallback host DDR GEMV bandwidth (`GB/s`) when unmeasured.
+pub const DEFAULT_FALLBACK_RAM_GEMV_GBPS: f32 = 40.0;
+/// Generic neutral fallback PCIe effective H2D+compute bandwidth (`GB/s`) when unmeasured.
+pub const DEFAULT_FALLBACK_PCIE_EFF_GBPS: f32 = 32.0;
+/// Default CPU `SpinPool` physical-core wakeup overhead (microseconds).
+pub const DEFAULT_CPU_WAKE_US: f32 = 0.5;
+/// Default PCIe H2D DMA + kernel launch latency floor (microseconds).
 pub const DEFAULT_PCIE_LAUNCH_US: f32 = 6.0;
 
 const MIN_BW_GBPS: f32 = 1.0;
@@ -38,10 +37,10 @@ const MAX_WAIT_TRIM: f32 = 0.30;
 const OUTLIER_WARMUP_STEPS: u64 = 4;
 
 fn default_b_ram_gbps() -> f32 {
-    DEFAULT_ZEN5_RAM_GEMV_GBPS
+    DEFAULT_FALLBACK_RAM_GEMV_GBPS
 }
 fn default_b_pcie_gbps() -> f32 {
-    DEFAULT_RTX5080_PCIE_EFF_GBPS
+    DEFAULT_FALLBACK_PCIE_EFF_GBPS
 }
 fn default_deadband_us() -> f32 {
     2.0
@@ -78,25 +77,92 @@ pub struct SplitControllerConfig {
 
 impl Default for SplitControllerConfig {
     fn default() -> Self {
-        Self::rtx5080_zen5()
+        Self::from_measured_bandwidth(
+            DEFAULT_FALLBACK_RAM_GEMV_GBPS,
+            DEFAULT_FALLBACK_PCIE_EFF_GBPS,
+            12 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        )
     }
 }
 
 impl SplitControllerConfig {
-    /// Hardware-calibrated profile for AMD Ryzen 7 9800X3D (`~53 GB/s` DDR5 AVX-512) +
-    /// NVIDIA RTX 5080 (`~45 GB/s` effective PCIe Gen 5 H2D) -> `c* = 0.54`.
-    pub const fn rtx5080_zen5() -> Self {
+    /// Builds a hardware-calibrated split controller configuration from live measured host DDR
+    /// and PCIe H2D bandwidths (`GB/s`) plus dynamically probed usable VRAM and available host RAM
+    /// budgets (`bytes`).
+    ///
+    /// - When `usable_vram == 0` (CPU-only host) or `pcie_gbps <= 0.0`, pins `c* = 1.0`.
+    /// - When `ram_avail == 0` or `ddr_gbps <= 0.0`, pins `c* = 0.0`.
+    /// - Otherwise computes `c* = clamp(ddr_gbps / (ddr_gbps + pcie_gbps), min, max)`.
+    pub fn from_measured_bandwidth(
+        ddr_gbps: f32,
+        pcie_gbps: f32,
+        usable_vram: u64,
+        ram_avail: u64,
+    ) -> Self {
+        let b_ram_raw = sanitize_finite(ddr_gbps, 0.0).max(0.0);
+        let b_pcie_raw = sanitize_finite(pcie_gbps, 0.0).max(0.0);
+
+        if usable_vram == 0 || b_pcie_raw <= 0.0 {
+            let b_ram = if b_ram_raw > 0.0 {
+                b_ram_raw.clamp(MIN_BW_GBPS, MAX_BW_GBPS)
+            } else {
+                DEFAULT_FALLBACK_RAM_GEMV_GBPS
+            };
+            return Self {
+                initial_c_star: 1.0,
+                min_cpu_fraction: 1.0,
+                max_cpu_fraction: 1.0,
+                ema_alpha: 0.20,
+                wait_gain: 0.15,
+                deadband_us: 2.0,
+                max_slew_per_step: 0.06,
+                outlier_clamp_ratio: 4.0,
+                initial_b_ram_gbps: b_ram,
+                initial_b_pcie_gbps: MIN_BW_GBPS,
+                cpu_wake_us: DEFAULT_CPU_WAKE_US,
+                pcie_launch_us: DEFAULT_PCIE_LAUNCH_US,
+            };
+        }
+
+        if ram_avail == 0 || b_ram_raw <= 0.0 {
+            let b_pcie = b_pcie_raw.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+            return Self {
+                initial_c_star: 0.0,
+                min_cpu_fraction: 0.0,
+                max_cpu_fraction: 0.0,
+                ema_alpha: 0.20,
+                wait_gain: 0.15,
+                deadband_us: 2.0,
+                max_slew_per_step: 0.06,
+                outlier_clamp_ratio: 4.0,
+                initial_b_ram_gbps: MIN_BW_GBPS,
+                initial_b_pcie_gbps: b_pcie,
+                cpu_wake_us: DEFAULT_CPU_WAKE_US,
+                pcie_launch_us: DEFAULT_PCIE_LAUNCH_US,
+            };
+        }
+
+        let b_ram = b_ram_raw.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let b_pcie = b_pcie_raw.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let max_cpu_fraction = if ram_avail < 2 * 1024 * 1024 * 1024 {
+            0.50
+        } else {
+            0.85
+        };
+        let c_bw = (b_ram / (b_ram + b_pcie)).clamp(0.0, max_cpu_fraction);
+
         Self {
-            initial_c_star: 0.54,
+            initial_c_star: c_bw,
             min_cpu_fraction: 0.0,
-            max_cpu_fraction: 0.85,
+            max_cpu_fraction,
             ema_alpha: 0.20,
             wait_gain: 0.15,
             deadband_us: 2.0,
             max_slew_per_step: 0.06,
             outlier_clamp_ratio: 4.0,
-            initial_b_ram_gbps: DEFAULT_ZEN5_RAM_GEMV_GBPS,
-            initial_b_pcie_gbps: DEFAULT_RTX5080_PCIE_EFF_GBPS,
+            initial_b_ram_gbps: b_ram,
+            initial_b_pcie_gbps: b_pcie,
             cpu_wake_us: DEFAULT_CPU_WAKE_US,
             pcie_launch_us: DEFAULT_PCIE_LAUNCH_US,
         }
@@ -225,20 +291,38 @@ pub struct OnlineSplitController {
 }
 
 impl OnlineSplitController {
-    /// Hardware-calibrated initial default for AMD Ryzen 7 9800X3D (`~53 GB/s` DDR5) +
-    /// NVIDIA RTX 5080 PCIe Gen 5 (`~45 GB/s` effective H2D) -> `c* = 0.54`.
+    /// Primary parameterized constructor calibrated from measured host DDR bandwidth (`GB/s`),
+    /// measured PCIe H2D bandwidth (`GB/s`), usable GPU VRAM (`bytes`), and available host RAM (`bytes`).
+    pub fn from_measured_bandwidth(
+        ddr_gbps: f32,
+        pcie_gbps: f32,
+        usable_vram: u64,
+        ram_avail: u64,
+    ) -> Self {
+        Self::from_config(SplitControllerConfig::from_measured_bandwidth(
+            ddr_gbps,
+            pcie_gbps,
+            usable_vram,
+            ram_avail,
+        ))
+    }
+
+    /// Deprecated compatibility alias retained until `oflo-engine/src/forward.rs` migrates
+    /// to [`Self::from_measured_bandwidth`].
+    #[deprecated(note = "use OnlineSplitController::from_measured_bandwidth(ddr_gbps, pcie_gbps, usable_vram, ram_avail)")]
     pub fn new_rtx5080_zen5() -> Self {
-        Self::from_config(SplitControllerConfig::rtx5080_zen5())
+        Self::from_config(SplitControllerConfig::default())
     }
 
     pub fn from_config(cfg: SplitControllerConfig) -> Self {
         let min_f = sanitize_finite(cfg.min_cpu_fraction, 0.0).clamp(0.0, 1.0);
         let max_f = sanitize_finite(cfg.max_cpu_fraction, 0.85).clamp(min_f, 1.0);
-        let c_init = sanitize_finite(cfg.initial_c_star, 0.54).clamp(min_f, max_f);
-        let b_ram = sanitize_finite(cfg.initial_b_ram_gbps, DEFAULT_ZEN5_RAM_GEMV_GBPS)
+        let b_ram = sanitize_finite(cfg.initial_b_ram_gbps, DEFAULT_FALLBACK_RAM_GEMV_GBPS)
             .clamp(MIN_BW_GBPS, MAX_BW_GBPS);
-        let b_pcie = sanitize_finite(cfg.initial_b_pcie_gbps, DEFAULT_RTX5080_PCIE_EFF_GBPS)
+        let b_pcie = sanitize_finite(cfg.initial_b_pcie_gbps, DEFAULT_FALLBACK_PCIE_EFF_GBPS)
             .clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let fallback_c = (b_ram / (b_ram + b_pcie)).clamp(min_f, max_f);
+        let c_init = sanitize_finite(cfg.initial_c_star, fallback_c).clamp(min_f, max_f);
 
         Self {
             c_star: c_init,
@@ -275,9 +359,8 @@ impl OnlineSplitController {
     ) -> Self {
         let min_f = sanitize_finite(min_cpu_fraction, 0.0).clamp(0.0, 1.0);
         let max_f = sanitize_finite(max_cpu_fraction, 0.85).clamp(min_f, 1.0);
-        let c_init = sanitize_finite(initial_c_star, 0.54).clamp(min_f, max_f);
-        // Scale hardware priors consistently with the requested initial c*
-        let total_bw = DEFAULT_ZEN5_RAM_GEMV_GBPS + DEFAULT_RTX5080_PCIE_EFF_GBPS;
+        let c_init = sanitize_finite(initial_c_star, 0.50).clamp(min_f, max_f);
+        let total_bw = DEFAULT_FALLBACK_RAM_GEMV_GBPS + DEFAULT_FALLBACK_PCIE_EFF_GBPS;
         let b_ram = (total_bw * c_init).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
         let b_pcie = (total_bw * (1.0 - c_init)).clamp(MIN_BW_GBPS, MAX_BW_GBPS);
         Self::from_config(SplitControllerConfig {
@@ -288,7 +371,7 @@ impl OnlineSplitController {
             wait_gain: gain,
             initial_b_ram_gbps: b_ram,
             initial_b_pcie_gbps: b_pcie,
-            ..SplitControllerConfig::rtx5080_zen5()
+            ..SplitControllerConfig::default()
         })
     }
 
@@ -794,10 +877,33 @@ fn sanitize_finite(v: f32, fallback: f32) -> f32 {
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn test_from_measured_bandwidth_across_hardware_profiles() {
+        // 1. CPU-only host (usable_vram == 0) -> c* pinned to 1.0
+        let cpu_only = OnlineSplitController::from_measured_bandwidth(42.0, 0.0, 0, 32 * GIB);
+        assert_eq!(cpu_only.c_star(), 1.0);
+        assert_eq!(cpu_only.partition_cold_count(8), (8, 0));
+
+        // 2. GPU-only host (ram_avail == 0) -> c* pinned to 0.0
+        let gpu_only = OnlineSplitController::from_measured_bandwidth(50.0, 48.0, 30 * GIB, 0);
+        assert_eq!(gpu_only.c_star(), 0.0);
+        assert_eq!(gpu_only.partition_cold_count(8), (0, 8));
+
+        // 3. Fast DDR5 (80 GB/s) + PCIe Gen4 (20 GB/s) -> c* = 0.80
+        let gen4 = OnlineSplitController::from_measured_bandwidth(80.0, 20.0, 8 * GIB, 48 * GIB);
+        assert!((gen4.c_star() - 0.80).abs() < 1e-4);
+
+        // 4. Slower DDR4 (25 GB/s) + PCIe Gen5 (50 GB/s) -> c* = 0.3333
+        let ddr4 = OnlineSplitController::from_measured_bandwidth(25.0, 50.0, 14 * GIB, 16 * GIB);
+        assert!((ddr4.c_star() - (25.0 / 75.0)).abs() < 1e-4);
+    }
+
     #[test]
     fn test_online_split_controller_converges_to_equal_times() {
-        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
-        assert!((ctrl.c_star() - 0.54).abs() < 1e-6);
+        let mut ctrl = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
+        assert!((ctrl.c_star() - (53.0 / 98.0)).abs() < 1e-4);
 
         // Simulate CPU faster (2x BW) than PCIe+GPU -> c* should increase toward ~0.67
         let true_cpu_rate = 60.0f32;
@@ -822,7 +928,7 @@ mod tests {
 
     #[test]
     fn test_ram_pcie_split_closed_loop_microsecond_bandwidth_and_stall_elimination() {
-        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let mut ctrl = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
         // True system: Zen 5 IQ3_S GEMV = 56 GB/s, RTX 5080 PCIe Gen 5 effective = 38 GB/s
         // -> exact physical optimum c* = 56 / (56 + 38) = 0.5957
         let true_b_ram = 56.0f32;
@@ -873,7 +979,7 @@ mod tests {
 
     #[test]
     fn test_ram_pcie_split_one_sided_steps_and_outlier_spike_rejection() {
-        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let mut ctrl = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
         // Warm up with balanced 54 / 46 GB/s steps
         for _ in 0..10 {
             let s = StepSplitTelemetry::from_bytes_and_us(
@@ -929,7 +1035,7 @@ mod tests {
 
     #[test]
     fn test_ram_pcie_split_gpu_hot_overlap_headroom_and_makespan_partitioner() {
-        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let mut ctrl = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
         // With 100 us of GPU hot-expert compute overlapping CPU, 2 cold experts @ 1.5 MiB (~28.3 us each
         // on 53 GB/s Zen 5) finish in 56.85 us < 100 us -> 100% hidden on CPU with ZERO PCIe traffic!
         let d2 = ctrl.partition_cold_makespan(2, 1_500_000, 100.0);
@@ -981,7 +1087,7 @@ mod tests {
         assert_serde::<OnlineSplitController>();
         assert_serde::<SplitControllerConfig>();
 
-        let mut ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let mut ctrl = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
         let total_cold_bytes = 8 * 1_536_000u64;
 
         // Regime 1: Zen 5 55 GB/s vs PCIe Gen5 45 GB/s -> c* ~ 0.55

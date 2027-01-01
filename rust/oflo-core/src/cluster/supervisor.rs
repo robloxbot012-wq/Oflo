@@ -59,12 +59,15 @@ use crate::cluster::train_coordinator::{
 use crate::cluster::worker_agent::WorkerControlHandle;
 use crate::config::OfloConfigStore;
 use crate::control_client::OfloControlClient;
-use crate::engine::{resolve_llama_server_exe, resolve_rpc_server_exe};
+use crate::control_plane::{ControlPlaneEventHub, DaemonProcessSupervisor};
+use crate::engine::{resolve_llama_server_exe, resolve_oflo_engine_exe, resolve_rpc_server_exe};
 use crate::gguf;
+use crate::gguf_catalog::GgufCatalogService;
+use crate::hf_downloader::HfDownloadManager;
 use crate::lan_pairing::{constant_time_eq, LanPairingManager};
 use crate::lan_policy;
-use crate::lan_server::{is_process_alive, TrainingLockState};
-use crate::models::{GpuInfo, OfloConfig, ServerModeActionKind};
+use crate::models::{ControlPlaneEvent, GpuInfo, OfloConfig, ServerModeActionKind};
+use crate::resilience::{is_process_alive, TrainingLockState};
 use crate::server_mode::ServerModeController;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
@@ -822,51 +825,11 @@ impl NodeGpuCapabilitiesDto {
     }
 }
 
-fn infer_gpu_compute_cap(device_name: &str) -> (u32, u32) {
+fn infer_gpu_compute_cap(_device_name: &str) -> (u32, u32) {
     static CACHED_CAP: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-    if let Some((maj, min)) = *CACHED_CAP.get_or_init(query_primary_nvidia_compute_cap) {
-        return (maj, min);
-    }
-    let lower = device_name.to_ascii_lowercase();
-    if lower.contains("5090")
-        || lower.contains("5080")
-        || lower.contains("5070")
-        || lower.contains("5060")
-        || lower.contains("rtx pro 6000")
-        || lower.contains("gb10")
-    {
-        (12, 0)
-    } else if lower.contains("b300")
-        || lower.contains("b200")
-        || lower.contains("b100")
-        || lower.contains("gb200")
-    {
-        (10, 0)
-    } else if lower.contains("h100") || lower.contains("h200") {
-        (9, 0)
-    } else if lower.contains("4090")
-        || lower.contains("4080")
-        || lower.contains("4070")
-        || lower.contains("4060")
-        || lower.contains("4050")
-        || lower.contains("l40")
-        || lower.contains("ada")
-    {
-        (8, 9)
-    } else if lower.contains("3090")
-        || lower.contains("3080")
-        || lower.contains("3070")
-        || lower.contains("3060")
-        || lower.contains("3050")
-        || lower.contains("a100")
-        || lower.contains("a6000")
-        || lower.contains("a40")
-        || lower.contains("a10")
-    {
-        (8, 6)
-    } else {
-        (0, 0)
-    }
+    CACHED_CAP
+        .get_or_init(query_primary_nvidia_compute_cap)
+        .unwrap_or((0, 0))
 }
 
 fn query_primary_nvidia_compute_cap() -> Option<(u32, u32)> {
@@ -1101,6 +1064,10 @@ pub struct ClusterSupervisorState {
     pub config_store: Arc<OfloConfigStore>,
     pub pairing: Arc<LanPairingManager>,
     pub server_mode: Arc<ServerModeController>,
+    pub catalog: Arc<GgufCatalogService>,
+    pub hf_downloads: Arc<HfDownloadManager>,
+    pub event_hub: Arc<ControlPlaneEventHub>,
+    pub process_supervisor: Arc<DaemonProcessSupervisor>,
     pub artifact_relay: ArtifactRelayStore,
     pub lease_registry: Arc<ClusterLeaseRegistry>,
     pub model_relay: Arc<ModelRelayStore>,
@@ -1200,11 +1167,44 @@ impl ClusterSupervisorState {
             None
         };
 
+        let event_hub = Arc::new(ControlPlaneEventHub::new());
+        let catalog = Arc::new(GgufCatalogService::new(Arc::clone(&config_store)));
+        {
+            let hub_cb = Arc::clone(&event_hub);
+            catalog.set_change_callback(Arc::new(move |catalog_version, models| {
+                let ver = hub_cb.next_version();
+                hub_cb.publish(ControlPlaneEvent::CatalogUpdated {
+                    state_version: ver,
+                    catalog_version,
+                    models,
+                });
+            }));
+        }
+        let hf_downloads = Arc::new(HfDownloadManager::new(
+            Arc::clone(&config_store),
+            Arc::clone(&catalog),
+        ));
+        {
+            let hub_cb = Arc::clone(&event_hub);
+            hf_downloads.set_progress_callback(Arc::new(move |download| {
+                let ver = hub_cb.next_version();
+                hub_cb.publish(ControlPlaneEvent::DownloadProgress {
+                    state_version: ver,
+                    download: Box::new(download),
+                });
+            }));
+        }
+        let process_supervisor = Arc::new(DaemonProcessSupervisor::new());
+
         Self {
             node_id: local_profile.node_id.clone(),
             config_store,
             pairing,
             server_mode,
+            catalog,
+            hf_downloads,
+            event_hub,
+            process_supervisor,
             artifact_relay: ArtifactRelayStore::new(&engine_dir),
             lease_registry,
             model_relay,
@@ -2985,8 +2985,14 @@ impl ClusterSupervisorState {
                         (name, total, used, util)
                     }
                     _ => {
-                        let (_, live_total, live_free, live_util, live_name) =
-                            crate::cluster::profiler::probe_live_gpus_telemetry();
+                        let (live_total, live_free, live_util, live_name) =
+                            if cfg!(test) && local.total_vram_mb() > 0 {
+                                (0u64, 0u64, 0.0f64, String::new())
+                            } else {
+                                let (_, t, f, u, n) =
+                                    crate::cluster::profiler::probe_live_gpus_telemetry();
+                                (t, f, u, n)
+                            };
                         let name = if !live_name.trim().is_empty() {
                             live_name
                         } else {
@@ -4153,28 +4159,29 @@ impl ClusterSupervisorState {
         let engine_manifest = self.model_relay.get_engine_bundle_manifest();
         let discovered_dirs = discover_local_llama_engine_dirs(Some(&engine_dir));
         let rpc_names: &[&str] = if cfg!(windows) {
-            &["ggml-rpc-server.exe", "rpc-server.exe"]
+            &["oflo-rpc.exe"]
         } else {
-            &["ggml-rpc-server", "rpc-server"]
+            &["oflo-rpc"]
         };
-        let llama_names: &[&str] = if cfg!(windows) {
-            &["llama-server.exe"]
+        let engine_names: &[&str] = if cfg!(windows) {
+            &["oflo-engine.exe"]
         } else {
-            &["llama-server"]
+            &["oflo-engine"]
         };
         let rpc_ready = resolve_rpc_server_exe(&engine_dir).is_file()
             || engine_manifest.as_ref().is_some_and(|m| m.has_rpc_server)
             || discovered_dirs
                 .iter()
                 .any(|d| dir_has_any_engine_exe(d, rpc_names));
-        let llama_ready = resolve_llama_server_exe(&engine_dir).is_file()
+        let engine_ready = resolve_oflo_engine_exe(&engine_dir).is_some()
+            || resolve_llama_server_exe(&engine_dir).is_file()
             || engine_manifest.as_ref().is_some_and(|m| m.has_llama_server)
             || discovered_dirs
                 .iter()
-                .any(|d| dir_has_any_engine_exe(d, llama_names));
+                .any(|d| dir_has_any_engine_exe(d, engine_names));
         cap.training_venv_ready = self.training_capable;
         cap.unsloth_available = self.training_capable;
-        cap.llama_cpp_ready = llama_ready || rpc_ready;
+        cap.llama_cpp_ready = engine_ready || rpc_ready;
         cap.rpc_server_ready = rpc_ready;
         let (phase, err, sync_pct) = self
             .local_worker_phase
@@ -4469,8 +4476,7 @@ impl ClusterSupervisorState {
             }
         }
 
-        let catalog = crate::ollama::OllamaCatalogService::new(Arc::clone(&self.config_store));
-        crate::engine::switch_engine_atomic(&self.config_store, &model_tag, None, &catalog, None)
+        crate::engine::switch_engine_atomic(&self.config_store, &model_tag, None, &self.catalog, None)
             .await
             .map(|_| ())
     }
@@ -4512,7 +4518,7 @@ impl ClusterSupervisorState {
                     .lease_registry
                     .active_leases(now)
                     .into_iter()
-                    .filter(|l| l.node_id != st_collect.node_id)
+                    .filter(|l| l.node_id != st_collect.node_id && l.is_promoted_for_placement())
                     .map(|l| l.capability)
                     .collect();
                 let model_tag = if !cfg.active_model.tag.trim().is_empty() {
@@ -5424,7 +5430,77 @@ fn guard_loopback_only(remote_ip: IpAddr) -> Result<(), Response> {
 // ============================================================================
 
 pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
+    let policy_state = Arc::clone(&state);
     Router::new()
+        // Authoritative Control Plane v3 routes (:11438)
+        .route("/pair/claim", post(crate::control_plane::handle_pair_claim))
+        .route("/oflo/info", get(crate::control_plane::handle_oflo_info))
+        .route(
+            "/oflo/routing",
+            get(crate::control_plane::handle_routing_get)
+                .post(crate::control_plane::handle_routing_post),
+        )
+        .route(
+            "/oflo/training/config",
+            post(crate::control_plane::handle_training_config_post),
+        )
+        .route(
+            "/oflo/control/snapshot",
+            get(crate::control_plane::handle_control_snapshot),
+        )
+        .route(
+            "/oflo/events",
+            get(crate::control_plane::handle_control_events_sse),
+        )
+        .route(
+            "/oflo/models",
+            get(crate::control_plane::handle_models_list),
+        )
+        .route(
+            "/oflo/models/scan",
+            post(crate::control_plane::handle_models_scan),
+        )
+        .route(
+            "/oflo/models/select",
+            post(crate::control_plane::handle_models_select),
+        )
+        .route(
+            "/oflo/models/use",
+            post(crate::control_plane::handle_models_select),
+        )
+        .route(
+            "/oflo/models/apply",
+            post(crate::control_plane::handle_models_select),
+        )
+        .route(
+            "/oflo/models/dirs",
+            post(crate::control_plane::handle_models_dirs_update),
+        )
+        .route(
+            "/oflo/models/hf/inspect",
+            post(crate::control_plane::handle_hf_inspect),
+        )
+        .route(
+            "/oflo/models/download",
+            post(crate::control_plane::handle_hf_download_start),
+        )
+        .route(
+            "/oflo/models/downloads",
+            get(crate::control_plane::handle_hf_downloads_list),
+        )
+        .route(
+            "/oflo/models/download/{id}/cancel",
+            post(crate::control_plane::handle_hf_download_cancel),
+        )
+        .route(
+            "/oflo/engine/ensure",
+            post(crate::control_plane::handle_engine_ensure),
+        )
+        .route(
+            "/oflo/config",
+            get(crate::control_plane::handle_config_get)
+                .post(crate::control_plane::handle_config_post),
+        )
         // Coordinator & Peer Cluster routes
         .route("/oflo/cluster/profile", get(handle_cluster_profile))
         .route("/oflo/cluster/ping", get(handle_cluster_ping))
@@ -5605,6 +5681,10 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
             "/oflo/backend/training/supervisor/stop",
             post(handle_backend_training_supervisor_stop),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            policy_state,
+            crate::control_plane::lan_address_policy_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(DEFAULT_CLUSTER_BODY_LIMIT_BYTES))
         .with_state(state)
 }
@@ -5660,6 +5740,33 @@ fn build_bound_listener_meta(
 /// Conservative end-to-end link classification: downgrades to the weaker of listener NIC and peer NIC.
 pub fn min_wire_link_class(listener: WireLinkClass, peer: WireLinkClass) -> WireLinkClass {
     listener.min_conservative(peer)
+}
+
+/// Starts the authoritative `:11438` Control Plane Daemon in ANY local role
+/// (`Standalone`, `LanHost`, `ClusterServer`, `ClusterWorker`):
+/// - Starts the 500 ms `notify` GGUF catalog watcher on configured `modelDirs`
+/// - Binds `0.0.0.0:<port>` on LAN/Cluster roles (surviving DHCP renewals automatically with
+///   per-connection `LanAddressPolicy` accept-filtering rejecting Tailscale `100.64/10` + WAN)
+///   or `127.0.0.1:<port>` on `Standalone`
+/// - Supervises `oflo-engine :11436`, `jstack-router :11434`, and `oflo-rpc :50053` inside Win32 Job Objects
+pub async fn start_control_plane_daemon(
+    state: Arc<ClusterSupervisorState>,
+    port: u16,
+) -> std::io::Result<(
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let _ = state.catalog.rescan(None, None);
+    let _ = state.catalog.start_watcher();
+    let cfg = state.config_store.load();
+    let role = cfg.effective_connectivity_role();
+    let bind_ip: IpAddr = if role.binds_lan() {
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    start_cluster_daemon(state, bind_ip, port).await
 }
 
 /// Starts the `:11438` unified Cluster Daemon / Worker Supervisor server on a single bind IP
@@ -9224,7 +9331,7 @@ function Write-ApplyLog([string]$msg) {{
 }}
 
 function Stop-NodeWorkers {{
-    foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd','llama-server','rpc-server','ggml-rpc-server')) {{
+    foreach ($pn in @('Oflo','oflo-engine','oflo-rpc','jstack-router','oflo-verifyd')) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
 }}

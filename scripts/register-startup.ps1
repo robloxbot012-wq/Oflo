@@ -188,9 +188,10 @@ New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWo
 New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
 Write-Host "Registered Windows Apps entry: Oflo v$DisplayVersion ($uninstallKey)"
 
-# 5. Add LAN inbound firewall rules when elevated (used in GPU SERVER mode)
+# 5. Add Private-profile LAN inbound firewall rules when elevated (used in GPU SERVER mode)
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) {
+    $privateSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
     $rules = @(
         @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
         @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
@@ -199,10 +200,11 @@ if ($isAdmin) {
     foreach ($r in $rules) {
         $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
         if (-not $existingRule) {
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress LocalSubnet -Action Allow -Profile Private,Domain,Public | Out-Null
-            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (LocalSubnet on Private/Domain/Public Ethernet)."
+            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress $privateSubnets -Action Allow -Profile Private | Out-Null
+            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (RFC1918 + 169.254/16 on Private profile)."
         } else {
-            Set-NetFirewallRule -DisplayName $r.Name -RemoteAddress LocalSubnet -Profile Private,Domain,Public -ErrorAction SilentlyContinue | Out-Null
+            Set-NetFirewallRule -DisplayName $r.Name -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
+            $existingRule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $privateSubnets -ErrorAction SilentlyContinue | Out-Null
         }
     }
 } else {

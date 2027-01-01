@@ -121,7 +121,7 @@ public class VramSlotCalculatorAndGgufTests
         Assert.True(raw.Length > 1_500_000, "Synthetic GGUF header must exceed 1.5 MB to verify streaming seek");
 
         using var ms = new MemoryStream(raw);
-        var info = OllamaModelClassifier.ReadGgufHeader(ms);
+        var info = GgufHeaderReader.ReadGgufHeader(ms);
 
         Assert.NotNull(info);
         Assert.Equal("qwen35moe", info!.Architecture);
@@ -148,7 +148,7 @@ public class VramSlotCalculatorAndGgufTests
             tensorNames: tensors);
 
         using var ms = new MemoryStream(raw);
-        var info = OllamaModelClassifier.ReadGgufHeader(ms);
+        var info = GgufHeaderReader.ReadGgufHeader(ms);
 
         Assert.NotNull(info);
         Assert.Equal("llama", info!.Architecture);

@@ -11,21 +11,21 @@ use oflo_core::engine::{
     run_doctor_with_options, switch_engine_atomic_with_starter, write_engine_config_with_backup,
     DoctorStatus, EnginePlanOptions, EngineStackStartResult,
 };
+use oflo_core::cluster::supervisor::{start_cluster_daemon, ClusterSupervisorState};
+use oflo_core::gguf_catalog::GgufCatalogService;
 use oflo_core::lan_pairing::LanPairingManager;
-use oflo_core::lan_server::{check_strict_oflo_auth, start_lan_server, LanServerState};
+use oflo_core::lan_policy::check_strict_oflo_auth;
 use oflo_core::models::*;
-use oflo_core::ollama::OllamaCatalogService;
 use oflo_core::routing::{
     classify_task_prompt, classify_tool_call, decide_route, decide_route_for_tier,
     has_hard_reasoning_keywords, is_high_risk_path, EscalationTracker, HookAction, RouteTarget,
     RuntimeHealth, TaskTier, ToolCallContext,
 };
 use oflo_core::server_mode::ServerModeController;
-use oflo_core::telemetry::TelemetryStore;
 use oflo_core::OfloControlClient;
 use serde_json::json;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,6 +82,7 @@ fn build_synthetic_gguf_v3(with_mtp: bool) -> Vec<u8> {
     buf
 }
 
+#[allow(dead_code)]
 fn seed_mock_ollama_store(models_dir: &Path, name: &str, tag: &str, with_mtp: bool) -> String {
     let manifest_dir = models_dir
         .join("manifests")
@@ -622,20 +623,17 @@ async fn live_axum_routing_endpoints_control_client_and_lan_auth() {
         Some(tmp.path().to_path_buf()),
     ));
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
-    let store = Arc::new(TelemetryStore::new(&host_state_dir, None));
-    let catalog = Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store)));
     let sm = Arc::new(ServerModeController::new(None, Some(tmp.path().join("sm"))));
-    let srv_state = Arc::new(LanServerState::new(
-        store,
+    let srv_state = Arc::new(ClusterSupervisorState::new(
         Arc::clone(&cfg_store),
         Arc::clone(&pairing),
-        catalog,
         sm,
     ));
 
-    let (bound, shutdown_tx, srv_handle) = start_lan_server(Arc::clone(&srv_state), 0)
-        .await
-        .expect("bind axum server");
+    let (bound, shutdown_tx, srv_handle) =
+        start_cluster_daemon(Arc::clone(&srv_state), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .expect("bind axum server");
     let port = bound.port();
 
     // Start pairing & claim token into a Client config store
@@ -728,23 +726,29 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     let state_dir = tmp.path().join("local-aide").join("state");
     let engine_dir = tmp.path().join("local-aide").join("engine");
     let bin_dir = tmp.path().join("local-aide").join("bin");
-    let models_dir = tmp.path().join("ollama_models");
+    let models_dir = tmp.path().join("gguf_models");
     let repo_root = tmp.path().join("repo");
     fs::create_dir_all(&state_dir).unwrap();
     fs::create_dir_all(&engine_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&models_dir).unwrap();
     fs::create_dir_all(repo_root.join("graphify-out")).unwrap();
 
-    // Seed mock Ollama model with synthetic GGUF v3 header (hybrid SSM + MTP draft head)
-    let model_tag = seed_mock_ollama_store(&models_dir, "qwen4-test", "q4", true);
+    // Seed native synthetic GGUF v3 file (hybrid SSM + MTP draft head) directly in models_dir
+    let model_tag = "qwen4-test-q4".to_string();
+    fs::write(
+        models_dir.join(format!("{model_tag}.gguf")),
+        build_synthetic_gguf_v3(true),
+    )
+    .unwrap();
 
     let store = Arc::new(OfloConfigStore::new(&state_dir, Some(repo_root.clone())));
     let mut cfg = OfloConfig::default();
-    cfg.ollama_models_dir = models_dir.to_string_lossy().into_owned();
+    cfg.model_dirs = vec![models_dir.to_string_lossy().into_owned()];
     cfg.routing.mode = RoutingMode::Medium;
     store.save(cfg.clone(), false).unwrap();
 
-    let catalog = OllamaCatalogService::new(Arc::clone(&store));
+    let catalog = GgufCatalogService::new(Arc::clone(&store));
 
     // 1. Dry-run build_engine_plan_with_options does NOT write engine-config.json!
     let dry_opts = EnginePlanOptions {
@@ -760,12 +764,13 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
         .expect("dry-run engine plan");
     assert!(!dry_plan.wrote_config);
     assert!(!engine_dir.join("engine-config.json").exists());
-    assert_eq!(dry_plan.model_tag, "qwen4-test:q4");
+    assert_eq!(dry_plan.model_tag, model_tag);
     assert_eq!(dry_plan.slot_plan.resolved_count, 4);
     assert!(dry_plan.capabilities.supports_draft_mtp);
     assert_eq!(dry_plan.engine_config["specType"], "draft-mtp");
     assert_eq!(dry_plan.engine_config["nParallel"], 4);
-    assert!(dry_plan.llama_server_args.iter().any(|a| a == "--spec-type"));
+    assert_eq!(dry_plan.engine_mode, "oflo-engine");
+    assert!(dry_plan.llama_server_args.iter().any(|a| a == "--ctx-size"));
 
     // 2. Atomic .bak backup & automatic rollback on failed engine switch!
     let eng_cfg_path = engine_dir.join("engine-config.json");
@@ -832,11 +837,11 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     .expect("ok switch");
     assert!(ok_switch.ok);
     assert!(!ok_switch.rolled_back);
-    assert_eq!(store.load().active_model.tag, "qwen4-test:q4");
+    assert_eq!(store.load().active_model.tag, model_tag);
     assert_eq!(store.load().slots.resolved_count, 5);
     let updated_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&eng_cfg_path).unwrap()).unwrap();
-    assert_eq!(updated_json["modelTag"], "qwen4-test:q4");
+    assert_eq!(updated_json["modelTag"], model_tag);
     assert_eq!(updated_json["nParallel"], 5);
 
     // 4. Health probe test against mock :11436/health & :11434/router/health server
@@ -853,9 +858,10 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     assert!(!probe_http_health(&format!("http://{addr}/missing"), std::time::Duration::from_secs(2)).await);
     srv.abort();
 
-    // 5. Structured run_doctor diagnostics across all 8 required checks!
+    // 5. Structured run_doctor diagnostics across all required checks (pure oflo-engine + GGUF catalog)!
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    fs::write(engine_dir.join(format!("llama-server{exe_suffix}")), b"stub").unwrap();
+    fs::write(engine_dir.join(format!("oflo-engine{exe_suffix}")), b"stub").unwrap();
+    fs::write(engine_dir.join(format!("oflo-rpc{exe_suffix}")), b"stub").unwrap();
     fs::write(bin_dir.join(format!("jstack-router{exe_suffix}")), b"stub").unwrap();
     fs::write(bin_dir.join(format!("oflo-mcp{exe_suffix}")), b"stub").unwrap();
     fs::write(bin_dir.join(format!("jstack-fast{exe_suffix}")), b"stub").unwrap();
@@ -868,8 +874,9 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     let expected_ids = [
         "config",
         "lan_policy",
-        "ollama_store",
-        "llama_server",
+        "gguf_models",
+        "oflo_engine",
+        "oflo_rpc",
         "jstack_router",
         "oflo_mcp",
         "jstack_fast",
@@ -894,7 +901,7 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     let default_report = run_doctor(&state_dir, &latest_cfg);
     let serialized = serde_json::to_value(&default_report).unwrap();
     assert_eq!(serialized["routingMode"], "medium");
-    assert_eq!(serialized["checks"].as_array().unwrap().len(), 8);
+    assert_eq!(serialized["checks"].as_array().unwrap().len(), 9);
 }
 
 #[test]

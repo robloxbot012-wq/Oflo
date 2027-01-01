@@ -330,10 +330,10 @@ impl ModelRelayStore {
         self.training_bundle.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(m, p)| (m.version_sha256.clone(), p.clone()))
     }
 
-    /// Searches `search_dirs` (and `<dir>/bin`, `<dir>/llama.cpp`) for the first directory containing
-    /// `rpc-server.exe`, `ggml-rpc-server.exe`, or `llama-server.exe`, stream-packages those
-    /// executables plus all companion `*.dll` files into `<cache_dir>/engine-bundle.tar`, computes
-    /// its streaming SHA-256, and caches the resulting manifest and archive path.
+    /// Searches `search_dirs` (and `<dir>/bin`, `<dir>/v8`) for the first directory containing
+    /// native `oflo-rpc.exe` or `oflo-engine.exe`, stream-packages those executables plus all
+    /// companion `*.dll` files into `<cache_dir>/engine-bundle.tar`, computes its streaming
+    /// SHA-256, and caches the resulting manifest and archive path.
     pub fn build_or_refresh_engine_bundle(
         &self,
         search_dirs: &[PathBuf],
@@ -563,12 +563,10 @@ const USTAR_MAX_FILE_SIZE: u64 = 0o77_777_777_777; // 8 GiB - 1 (11 octal digits
 
 fn is_rpc_server_exe_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("oflo-rpc.exe")
-        || name.eq_ignore_ascii_case("rpc-server.exe")
-        || name.eq_ignore_ascii_case("ggml-rpc-server.exe")
 }
 
 fn is_llama_server_exe_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("llama-server.exe")
+    name.eq_ignore_ascii_case("oflo-engine.exe")
 }
 
 fn is_oflo_engine_exe_name(name: &str) -> bool {
@@ -577,8 +575,8 @@ fn is_oflo_engine_exe_name(name: &str) -> bool {
 
 fn is_engine_executable_name(name: &str) -> bool {
     is_rpc_server_exe_name(name)
-        || is_llama_server_exe_name(name)
         || is_oflo_engine_exe_name(name)
+        || name.eq_ignore_ascii_case("jstack-router.exe")
 }
 
 fn is_companion_dll_name(name: &str) -> bool {
@@ -620,7 +618,7 @@ fn find_engine_binary_dir(search_dirs: &[PathBuf]) -> Option<PathBuf> {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        for candidate in [dir.clone(), dir.join("bin"), dir.join("llama.cpp")] {
+        for candidate in [dir.clone(), dir.join("bin"), dir.join("v8")] {
             if dir_contains_engine_binary(&candidate) {
                 return Some(candidate);
             }
@@ -1204,15 +1202,15 @@ mod tests {
         let engine_root = tmp.path().join("engine-root");
         let bin_dir = engine_root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        let rpc_bytes = b"mock-rpc-server-exe-payload";
-        let llama_bytes = b"mock-llama-server-exe-payload";
+        let rpc_bytes = b"mock-oflo-rpc-exe-payload";
+        let engine_bytes = b"mock-oflo-engine-exe-payload";
         // Multi-chunk (> STREAM_CHUNK_BYTES) mock DLL to exercise streaming copy & SHA-256
         let dll_bytes: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 2 + 1234))
             .map(|i| ((i * 17 + 5) % 251) as u8)
             .collect();
-        fs::write(bin_dir.join("rpc-server.exe"), rpc_bytes).unwrap();
-        fs::write(bin_dir.join("llama-server.exe"), llama_bytes).unwrap();
-        fs::write(bin_dir.join("ggml-rpc.dll"), &dll_bytes).unwrap();
+        fs::write(bin_dir.join("oflo-rpc.exe"), rpc_bytes).unwrap();
+        fs::write(bin_dir.join("oflo-engine.exe"), engine_bytes).unwrap();
+        fs::write(bin_dir.join("jstack_graph_engine.dll"), &dll_bytes).unwrap();
         fs::write(bin_dir.join("README.txt"), b"should-not-be-bundled").unwrap();
 
         let manifest = store
@@ -1220,12 +1218,14 @@ mod tests {
             .expect("should build engine bundle from <dir>/bin");
         assert!(manifest.has_rpc_server);
         assert!(manifest.has_llama_server);
+        assert!(manifest.has_oflo_v8_engine());
+        assert!(manifest.has_oflo_v8_rpc());
         assert_eq!(
             manifest.files,
             vec![
-                "ggml-rpc.dll".to_string(),
-                "llama-server.exe".to_string(),
-                "rpc-server.exe".to_string(),
+                "jstack_graph_engine.dll".to_string(),
+                "oflo-engine.exe".to_string(),
+                "oflo-rpc.exe".to_string(),
             ]
         );
         assert_eq!(manifest.version_sha256.len(), 64);
@@ -1247,28 +1247,31 @@ mod tests {
         let out_dir = tmp.path().join("extracted-engine");
         let extracted = extract_ustar_archive(&tar_path, &out_dir).unwrap();
         assert_eq!(extracted.len(), 3);
-        assert_eq!(fs::read(out_dir.join("rpc-server.exe")).unwrap(), rpc_bytes);
-        assert_eq!(fs::read(out_dir.join("llama-server.exe")).unwrap(), llama_bytes);
-        assert_eq!(fs::read(out_dir.join("ggml-rpc.dll")).unwrap(), dll_bytes);
+        assert_eq!(fs::read(out_dir.join("oflo-rpc.exe")).unwrap(), rpc_bytes);
+        assert_eq!(fs::read(out_dir.join("oflo-engine.exe")).unwrap(), engine_bytes);
+        assert_eq!(
+            fs::read(out_dir.join("jstack_graph_engine.dll")).unwrap(),
+            dll_bytes
+        );
         assert!(!out_dir.join("README.txt").exists());
 
-        // Also recognizes ggml-rpc-server.exe inside <dir>/llama.cpp
+        // Also recognizes native oflo-rpc.exe inside <dir>/v8 alongside companion DLL
         let alt_root = tmp.path().join("alt");
-        let alt_llama = alt_root.join("llama.cpp");
-        fs::create_dir_all(&alt_llama).unwrap();
-        fs::write(alt_llama.join("ggml-rpc-server.exe"), b"modern-rpc").unwrap();
-        fs::write(alt_llama.join("cudart64_12.DLL"), b"cuda-rt").unwrap();
+        let alt_v8 = alt_root.join("v8");
+        fs::create_dir_all(&alt_v8).unwrap();
+        fs::write(alt_v8.join("oflo-rpc.exe"), b"native-rpc").unwrap();
+        fs::write(alt_v8.join("cudart64_12.DLL"), b"cuda-rt").unwrap();
         let alt_manifest = store
             .build_or_refresh_engine_bundle(&[alt_root])
-            .expect("should discover ggml-rpc-server.exe in <dir>/llama.cpp");
+            .expect("should discover oflo-rpc.exe in <dir>/v8");
         assert!(alt_manifest.has_rpc_server);
         assert!(!alt_manifest.has_llama_server);
         assert_eq!(
             alt_manifest.files,
-            vec!["cudart64_12.DLL".to_string(), "ggml-rpc-server.exe".to_string()]
+            vec!["cudart64_12.DLL".to_string(), "oflo-rpc.exe".to_string()]
         );
 
-        // Also recognizes native Oflo v8 oflo-engine.exe + oflo-rpc.exe (zero DLLs required)
+        // Also recognizes native oflo-engine.exe + oflo-rpc.exe (zero DLLs required)
         let v8_root = tmp.path().join("v8-engine");
         let v8_bin = v8_root.join("bin");
         fs::create_dir_all(&v8_bin).unwrap();
@@ -1278,7 +1281,7 @@ mod tests {
             .build_or_refresh_engine_bundle(&[v8_root])
             .expect("should bundle oflo-engine.exe + oflo-rpc.exe");
         assert!(v8_manifest.has_rpc_server);
-        assert!(!v8_manifest.has_llama_server);
+        assert!(v8_manifest.has_llama_server);
         assert!(v8_manifest.has_oflo_v8_engine());
         assert!(v8_manifest.has_oflo_v8_rpc());
         assert_eq!(

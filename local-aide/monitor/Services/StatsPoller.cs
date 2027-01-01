@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
@@ -39,9 +40,13 @@ public sealed partial class StatsPoller : IDisposable
     private readonly OfloControlClient _controlClient;
     private readonly bool _ownsControlClient;
     private LanPairingManager? _pairingManager;
-    private OllamaCatalogService? _ollamaCatalog;
+    private GgufModelCatalog? _modelCatalog;
     private EngineOrchestratorService? _engineOrchestrator;
     private AutoUpdateService? _autoUpdateService;
+    private ControlPlaneSnapshot? _latestControlSnapshot;
+    private long _latestCatalogVersion;
+    private string _lastSseEventId = "";
+    private int _sseLoopStarted;
     private Func<OfloConfig, TrainingAdvisorRecommendation>? _trainingAdvisorOverride;
     private Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? _trainingApplyOverride;
     private static readonly string PrefsPath = Path.Combine(
@@ -105,6 +110,9 @@ public sealed partial class StatsPoller : IDisposable
     public event Action<OfloConfig>? RemoteConfigSynced;
     public event Action<string, string>? RemotePairingRevoked;
     public event Action? ForceRefreshRequested;
+    public event Action<ControlPlaneSnapshot>? ControlSnapshotUpdated;
+    public event Action<ulong>? CatalogVersionChanged;
+    public event Action<HfDownloadProgress>? DownloadProgressUpdated;
 
     /// <summary>
     /// Optional test override to intercept poll execution and verify coalesced RequestSync behavior.
@@ -128,18 +136,20 @@ public sealed partial class StatsPoller : IDisposable
     public StatsSnapshot Latest { get; private set; } = new();
     public ConnectionHealthSnapshot LatestConnectionHealth { get; private set; } = new();
     public RouterStatusSnapshot? LatestRouterStatus => _latestRouterStatus;
+    public ControlPlaneSnapshot? LatestControlSnapshot => Volatile.Read(ref _latestControlSnapshot);
+    public ulong LatestCatalogVersion => (ulong)Math.Max(0L, Interlocked.Read(ref _latestCatalogVersion));
     public string ActiveServerHost => _activeServerHost;
 
     public void ConfigureHostServices(
         LanPairingManager? pairingManager = null,
-        OllamaCatalogService? ollamaCatalog = null,
+        GgufModelCatalog? modelCatalog = null,
         EngineOrchestratorService? engineOrchestrator = null,
         Func<OfloConfig, TrainingAdvisorRecommendation>? trainingAdvisorOverride = null,
         Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? trainingApplyOverride = null,
         AutoUpdateService? autoUpdateService = null)
     {
         if (pairingManager != null) _pairingManager = pairingManager;
-        if (ollamaCatalog != null) _ollamaCatalog = ollamaCatalog;
+        if (modelCatalog != null) _modelCatalog = modelCatalog;
         if (engineOrchestrator != null) _engineOrchestrator = engineOrchestrator;
         if (trainingAdvisorOverride != null) _trainingAdvisorOverride = trainingAdvisorOverride;
         if (trainingApplyOverride != null) _trainingApplyOverride = trainingApplyOverride;
@@ -156,11 +166,102 @@ public sealed partial class StatsPoller : IDisposable
             srv.PairingManager = _pairingManager;
         else if (srv.PairingManager == null)
             srv.PairingManager = _pairingManager = new LanPairingManager(_ofloStore);
-        if (_ollamaCatalog != null) srv.OllamaCatalog = _ollamaCatalog;
+        if (_modelCatalog != null) srv.ModelCatalog = _modelCatalog;
         if (_engineOrchestrator != null) srv.EngineOrchestrator = _engineOrchestrator;
         if (_trainingAdvisorOverride != null) srv.TrainingAdvisorOverride = _trainingAdvisorOverride;
         if (_trainingApplyOverride != null) srv.TrainingApplyOverride = _trainingApplyOverride;
         if (_autoUpdateService != null) srv.AutoUpdateService = _autoUpdateService;
+    }
+
+    internal void ApplyControlPlaneEvent(ControlPlaneSseEvent ev)
+    {
+        if (ev == null) return;
+        if (!string.IsNullOrWhiteSpace(ev.EventId))
+            _lastSseEventId = ev.EventId;
+
+        if (ev.Snapshot != null)
+        {
+            Volatile.Write(ref _latestControlSnapshot, ev.Snapshot);
+            try { ControlSnapshotUpdated?.Invoke(ev.Snapshot); } catch { }
+        }
+        else if (ev.ReadinessDelta.HasValue || ev.ModelsDelta != null || ev.RoleDelta.HasValue || !string.IsNullOrWhiteSpace(ev.ActiveModelIdDelta))
+        {
+            var prevSnap = Volatile.Read(ref _latestControlSnapshot);
+            if (prevSnap != null)
+            {
+                var mergedSnap = prevSnap with
+                {
+                    StateVersion = ev.StateVersion > 0 ? ev.StateVersion : prevSnap.StateVersion,
+                    CatalogVersion = ev.CatalogVersion > 0 ? ev.CatalogVersion : prevSnap.CatalogVersion,
+                    Readiness = ev.ReadinessDelta ?? prevSnap.Readiness,
+                    LastError = ev.ReadinessDetailDelta ?? prevSnap.LastError,
+                    Models = ev.ModelsDelta ?? prevSnap.Models,
+                    Role = ev.RoleDelta ?? prevSnap.Role,
+                    ActiveModelId = !string.IsNullOrWhiteSpace(ev.ActiveModelIdDelta) ? ev.ActiveModelIdDelta : prevSnap.ActiveModelId,
+                    UpdatedUtc = DateTimeOffset.UtcNow
+                };
+                Volatile.Write(ref _latestControlSnapshot, mergedSnap);
+                try { ControlSnapshotUpdated?.Invoke(mergedSnap); } catch { }
+            }
+        }
+
+        ulong nextCatalog = ev.Snapshot?.CatalogVersion ?? ev.CatalogVersion;
+        if (nextCatalog > 0)
+        {
+            long prev = Interlocked.Read(ref _latestCatalogVersion);
+            if ((long)nextCatalog > prev)
+            {
+                Interlocked.Exchange(ref _latestCatalogVersion, (long)nextCatalog);
+                try { CatalogVersionChanged?.Invoke(nextCatalog); } catch { }
+            }
+        }
+
+        if (ev.Download != null)
+        {
+            try { DownloadProgressUpdated?.Invoke(ev.Download); } catch { }
+        }
+        else if (ev.Snapshot?.ActiveDownloads is { Count: > 0 } dls)
+        {
+            foreach (var dl in dls)
+            {
+                try { DownloadProgressUpdated?.Invoke(dl); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Computes authoritative <see cref="StatsSnapshot.ServerOnline"/> enforcing Invariant 1:
+    /// when <paramref name="role"/> owns local inference, derives strictly from <paramref name="controlSnap"/>
+    /// (and never blocks local router recovery behind a <c>_hostServer == null</c> check).
+    /// </summary>
+    public static bool ResolveServerOnline(
+        ConnectivityRole role,
+        ControlPlaneSnapshot? controlSnap,
+        bool currentServerOnline,
+        RouterStatusSnapshot? routerSnap,
+        ConnectionHealthSnapshot? connHealth,
+        bool isCachedFallback)
+    {
+        if (role.OwnsLocalInference())
+        {
+            if (controlSnap != null)
+            {
+                if (controlSnap.EffectiveServerOnline)
+                    return true;
+                // If control plane explicitly reports Degraded/Stopped, only allow healthy router recovery
+                // when router reports active un-locked slots.
+                return routerSnap != null && !routerSnap.Locked && routerSnap.Slots.Count > 0;
+            }
+            if (currentServerOnline)
+                return true;
+            return routerSnap != null && !routerSnap.Locked && routerSnap.Slots.Count > 0;
+        }
+
+        // Remote roles (LanClient / ClusterWorker): honor paired host health & router reachability
+        if (isCachedFallback) return false;
+        if (connHealth != null && connHealth.MonitorReachable && !connHealth.RouterReachable)
+            return false;
+        return currentServerOnline || (connHealth?.RouterReachable == true);
     }
 
     public async Task<SavedLossHistory> SyncLossHistoryAsync()
@@ -1454,6 +1555,46 @@ public sealed partial class StatsPoller : IDisposable
         NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
         _ = Task.Run(() => PollLoopAsync(_cts.Token));
+        StartControlPlaneSseLoop();
+    }
+
+    private void StartControlPlaneSseLoop()
+    {
+        if (Interlocked.CompareExchange(ref _sseLoopStarted, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            while (!_cts.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                var cfg = _ofloStore.Load();
+                var role = ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+                if (!role.RunsLocalControlDaemon())
+                {
+                    try { await Task.Delay(2000, _cts.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                    continue;
+                }
+
+                int port = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                    ? cfg.Cluster.CoordinatorPort
+                    : ClusterConfigDto.DefaultCoordinatorPort;
+                string token = _ofloStore.EnsureHostAuthToken();
+                try
+                {
+                    await OfloControlClient.SubscribeControlEventsAsync(
+                        baseUrl: $"http://127.0.0.1:{port}",
+                        bearerToken: token,
+                        onEvent: ApplyControlPlaneEvent,
+                        ct: _cts.Token,
+                        lastEventIdGetter: () => _lastSseEventId,
+                        lastEventIdSetter: id => _lastSseEventId = id).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { }
+
+                try { await Task.Delay(1500, _cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }, _cts.Token);
     }
 
     private void OnNetworkChanged(object? sender, EventArgs e)
@@ -1650,7 +1791,7 @@ public sealed partial class StatsPoller : IDisposable
                     lossHistoryOverride: null,
                     ofloConfigStore: _ofloStore,
                     pairingManager: pairing,
-                    ollamaCatalog: _ollamaCatalog,
+                    modelCatalog: _modelCatalog,
                     engineOrchestrator: _engineOrchestrator);
                 ApplyHostServicesToServer(srv);
                 if (FirewallEnsureOverride != null)
@@ -1785,10 +1926,7 @@ public sealed partial class StatsPoller : IDisposable
     public static bool IsRemoteHostSnapshot(StatsSnapshot? snap)
     {
         if (snap == null) return false;
-        if (snap.SourceKind == SnapshotSourceKind.RemoteLanHost) return true;
-        // Backwards compatibility only when deserializing a pre-V2 peer snapshot without sourceKind
-        return snap.SourceKind == SnapshotSourceKind.Local
-               && (snap.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+        return snap.SourceKind == SnapshotSourceKind.RemoteLanHost;
     }
 
     /// <summary>
@@ -1940,24 +2078,17 @@ public sealed partial class StatsPoller : IDisposable
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
         await EvaluateConnectionHealthAndSelfHealAsync(snap, pollCfg);
-        if (routerSnap != null && snap.SourceKind != SnapshotSourceKind.CachedFallback)
-        {
-            // Never mark ServerOnline=true solely from HTTP 200 /router/status when remote :11434 health probe
-            // failed (503 / firewalled) or when local host server already determined the inference backend is dead.
-            bool routerHealthAllowsOnline = OfloConfigStore.UsesRemoteServerEngine(pollCfg)
-                ? LatestConnectionHealth.RouterReachable
-                : (snap.ServerOnline || (!routerSnap.Locked && Volatile.Read(ref _hostServer) == null && routerSnap.Slots.Count > 0));
-            if (routerHealthAllowsOnline)
-                snap.ServerOnline = true;
-            if (snap.CurrentTps <= 0.1 && routerSnap.Mtp != null && routerSnap.Mtp.StrataDecodeTps > 0.1)
-                snap.CurrentTps = routerSnap.Mtp.StrataDecodeTps;
-        }
-        if (OfloConfigStore.UsesRemoteServerEngine(pollCfg)
-            && LatestConnectionHealth.MonitorReachable
-            && !LatestConnectionHealth.RouterReachable)
-        {
-            snap.ServerOnline = false;
-        }
+        var connectivityRole = ControlPlaneRoleExtensions.FromOfloConfig(pollCfg);
+        var ctrlSnap = Volatile.Read(ref _latestControlSnapshot);
+        snap.ServerOnline = ResolveServerOnline(
+            connectivityRole,
+            ctrlSnap,
+            snap.ServerOnline,
+            routerSnap,
+            LatestConnectionHealth,
+            isCachedFallback: snap.SourceKind == SnapshotSourceKind.CachedFallback);
+        if (routerSnap != null && snap.CurrentTps <= 0.1 && routerSnap.Mtp != null && routerSnap.Mtp.StrataDecodeTps > 0.1)
+            snap.CurrentTps = routerSnap.Mtp.StrataDecodeTps;
         Latest = snap;
         SnapshotUpdated?.Invoke(snap);
     }
@@ -2176,7 +2307,7 @@ public sealed partial class StatsPoller : IDisposable
             {
                 string srvName = !string.IsNullOrWhiteSpace(remote.ServerHost)
                     ? remote.ServerHost.Trim()
-                    : (cfg.LanHost?.HostName ?? cfg.LanHost?.Ip ?? "ServerPC");
+                    : (cfg.LanHost?.HostName ?? cfg.LanHost?.Ip ?? "Main Server");
                 normalized.Add(new ContributingGpuNodeDto
                 {
                     NodeId = $"server-{srvName.ToLowerInvariant()}",

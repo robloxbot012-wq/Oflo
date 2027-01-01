@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use oflo_core::lan_policy;
-use oflo_core::lan_server::check_lan_boundary;
+use oflo_core::lan_policy::check_lan_boundary;
 use oflo_core::resilience::{
     backup_path_for, is_valid_json_bytes, read_json_or_restore_backup, write_atomic_with_backup,
     write_json_atomic_with_backup, CircuitBreaker, CircuitState,

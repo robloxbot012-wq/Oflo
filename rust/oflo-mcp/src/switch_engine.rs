@@ -3,7 +3,7 @@ use oflo_core::engine::{
     switch_engine_atomic_with_recovery, EnginePlanOptions, EngineRuntimePlan,
 };
 use oflo_core::{
-    ActiveModelSelection, ContextWindowMode, OfloConfigStore, OllamaCatalogService,
+    ActiveModelSelection, ContextWindowMode, GgufCatalogService, OfloConfigStore,
     SlotAllocationMode,
 };
 use serde_json::{json, Value};
@@ -86,27 +86,28 @@ pub fn parse_engine_args(
             "--prefer-v8" => {
                 prefer_v8 = Some(true);
             }
-            "--legacy-engine" => {
-                prefer_v8 = Some(false);
-            }
             "--engine" => {
                 i += 1;
                 if i < args.len() {
                     let raw = args[i].trim().to_ascii_lowercase();
-                    prefer_v8 = match raw.as_str() {
-                        "oflo-engine" | "oflo-engine-v8" | "v8" => Some(true),
-                        "llama-server" | "ollama" | "legacy" => Some(false),
-                        _ => prefer_v8,
-                    };
+                    if matches!(raw.as_str(), "oflo-engine" | "oflo-engine-v8" | "v8") {
+                        prefer_v8 = Some(true);
+                    } else {
+                        return Err(format!(
+                            "Unsupported --engine '{raw}'. Oflo uses pure native `oflo-engine`."
+                        ));
+                    }
                 }
             }
             other if other.starts_with("--engine=") => {
                 let raw = other["--engine=".len()..].trim().to_ascii_lowercase();
-                prefer_v8 = match raw.as_str() {
-                    "oflo-engine" | "oflo-engine-v8" | "v8" => Some(true),
-                    "llama-server" | "ollama" | "legacy" => Some(false),
-                    _ => prefer_v8,
-                };
+                if matches!(raw.as_str(), "oflo-engine" | "oflo-engine-v8" | "v8") {
+                    prefer_v8 = Some(true);
+                } else {
+                    return Err(format!(
+                        "Unsupported --engine '{raw}'. Oflo uses pure native `oflo-engine`."
+                    ));
+                }
             }
             "--strata" => {
                 i += 1;
@@ -309,7 +310,7 @@ pub fn build_switch_plan(
             cfg.slots.manual_count = m.clamp(1, 8);
         }
     }
-    let catalog = OllamaCatalogService::new(Arc::clone(&store));
+    let catalog = GgufCatalogService::new(Arc::clone(&store));
     let plan_opts = to_engine_plan_options(&store, opts);
     build_engine_plan_with_options(&cfg, &opts.model_tag, opts.manual_slots, &catalog, &plan_opts)
 }
@@ -367,7 +368,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
         };
     }
 
-    let catalog = OllamaCatalogService::new(Arc::clone(&store));
+    let catalog = GgufCatalogService::new(Arc::clone(&store));
     let has_extended_overrides = opts.models_dir_override.is_some()
         || opts.vram_mb_override.is_some()
         || opts.kv_cache_type.is_some()

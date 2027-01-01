@@ -167,9 +167,9 @@ pub async fn run_strata_cli(args: &[String]) -> i32 {
                 ..Default::default()
             };
             let caps = if has_flag(rest, "--accelerated") {
-                StrataBinaryCaps::strata_accelerated(PathBuf::from("engine/strata/llama-server.exe"))
+                StrataBinaryCaps::strata_accelerated(PathBuf::from("engine/oflo-engine.exe"))
             } else {
-                StrataBinaryCaps::stock_b13642(PathBuf::from("engine/llama-server.exe"))
+                StrataBinaryCaps::stock_b13642(PathBuf::from("engine/oflo-engine.exe"))
             };
             let plan = solve_topology_plan(&geom, &topo, &policy, &caps, None);
             let cli_args = emit_llama_server_args(&plan, "127.0.0.1", 11436, "<model.gguf>", None);
@@ -195,18 +195,18 @@ pub async fn run_strata_cli(args: &[String]) -> i32 {
                 "deepseek-v4.1-flash-1214:q4_k_xl",
             ];
             let scenarios: [(&str, ClusterTopology, bool); 4] = [
-                ("ServerPC Solo (PRO 4000 BW 24G/32G)", hardware_preset_server_blackwell_solo(), false),
-                ("2-PC Cluster Stock b13642 (24G+5080)", hardware_preset_cluster_server24_host16(), false),
-                ("2-PC Cluster Strata C++/MB (24G+5080)", hardware_preset_cluster_server24_host16(), true),
-                ("HostPC Fallback Solo (RTX 5080 16G/32G)", hardware_preset_host_5080_solo(), false),
+                ("Primary Workstation Solo (24G/32G)", hardware_preset_server_blackwell_solo(), false),
+                ("2-Node Cluster Baseline (24G+16G)", hardware_preset_cluster_server24_host16(), false),
+                ("2-Node Cluster Strata Native (24G+16G)", hardware_preset_cluster_server24_host16(), true),
+                ("Peer Workstation Solo (16G/32G)", hardware_preset_host_5080_solo(), false),
             ];
             let policy = StrataSolvePolicy::default();
             let mut rows = Vec::new();
             for (label, topo, accel) in &scenarios {
                 let caps = if *accel {
-                    StrataBinaryCaps::strata_accelerated(PathBuf::from("engine/strata/llama-server.exe"))
+                    StrataBinaryCaps::oflo_engine_native(PathBuf::from("engine/oflo-engine.exe"))
                 } else {
-                    StrataBinaryCaps::stock_b13642(PathBuf::from("engine/llama-server.exe"))
+                    StrataBinaryCaps::stock_b13642(PathBuf::from("engine/oflo-engine.exe"))
                 };
                 for q in &quants {
                     if let Some(geom) = preset_by_name(q) {

@@ -628,4 +628,111 @@ mod tests {
         assert_eq!(fp8_e4m3_to_f32(f32_to_fp8_e4m3(1.0 / 512.0)), 1.0 / 512.0);
         assert!(fp8_e4m3_to_f32(0x7F).is_nan());
     }
+
+    #[test]
+    fn arbitrary_ctx_4k_to_128k_multi_seq_quantized_kv_mla_radix_ssm_and_dynamic_balancer() {
+        use std::sync::Arc;
+
+        // 1. PagedKvPool: verify Q8_0, Fp8E4M3, and Fp16 across arbitrary ctx_size up to 131,072
+        //    (8192 pages * 16 tok/page) and multi-sequence slots (seq_id >= 1) + prefix rollback.
+        for &dtype in &[KvDtype::Q8_0, KvDtype::Fp8E4M3, KvDtype::Fp16] {
+            let cfg = PagedKvConfig {
+                num_attn_layers: 2,
+                n_kv_heads: 2,
+                head_dim: 64,
+                dtype,
+                max_pages: 8192, // 131,072 tokens capacity (zero 4096 cap!)
+            };
+            let backend = Arc::new(HostMemoryBackend::new());
+            let mut pool = PagedKvPool::new(backend, cfg).expect("create 128K PagedKvPool");
+            let k = vec![0.25f32; 2 * 64];
+            let v = vec![-0.5f32; 2 * 64];
+            for raw_id in [1u64, 2u64, 3u64] {
+                let seq_id = SeqId(raw_id);
+                pool.create_sequence(seq_id).expect("create seq");
+                pool.reserve_for_tokens(seq_id, 32, StreamHandle::DEFAULT)
+                    .expect("reserve 32 tokens");
+                for pos in 0..32usize {
+                    pool.write_token_kv(seq_id, 0, pos, &k, &v, StreamHandle::DEFAULT)
+                        .expect("append kv");
+                    pool.write_token_kv(seq_id, 1, pos, &k, &v, StreamHandle::DEFAULT)
+                        .expect("append kv");
+                }
+                let prompt: Vec<i32> = (1..=32).collect();
+                pool.commit_prefill(seq_id, &prompt, 100)
+                    .expect("commit prefill");
+                let freed = pool.rollback(seq_id, 16).expect("prefix rollback");
+                assert_eq!(freed, 1);
+            }
+        }
+
+        // 2. MlaCache: arbitrary ctx_size (131,072 tokens = 8192 pages), non-default latent dims,
+        //    Fp8E4M3 & Fp16, multi-sequence slots (seq_id >= 1), and rollback.
+        for &mla_dtype in &[MlaDtype::Fp8E4M3, MlaDtype::Fp16] {
+            let mla_cfg = MlaConfig {
+                num_layers: 2,
+                kv_lora_rank: 128,
+                qk_rope_head_dim: 32,
+                indexer_heads: 2,
+                indexer_dim: 16,
+                csa2_top_k: 64,
+                local_window: 32,
+                sink_tokens: 4,
+                dtype: mla_dtype,
+                max_pages: 8192, // 131,072 tokens
+            };
+            let backend = Arc::new(HostMemoryBackend::new());
+            let mut mla = MlaCache::new(backend, mla_cfg).expect("create 128K MlaCache");
+            let c_kv = vec![0.5f32; 128];
+            let k_r = vec![-0.25f32; 32];
+            for raw_id in [1u64, 2u64] {
+                let seq_id = SeqId(raw_id);
+                mla.create_sequence(seq_id).expect("create mla seq");
+                for pos in 0..24usize {
+                    mla.write_token_latent(seq_id, 0, pos, &c_kv, &k_r, None, StreamHandle::DEFAULT)
+                        .expect("append mla");
+                }
+                assert_eq!(mla.kv_len(seq_id).unwrap(), 24);
+                let _ = mla.rollback(seq_id, 12).expect("mla rollback");
+                assert_eq!(mla.kv_len(seq_id).unwrap(), 12);
+            }
+        }
+
+        // 3. RadixPrefixTree: supports 131,072 tokens (> 4096) cleanly.
+        let tree = RadixPrefixTree::new(131_072);
+        let tokens: Vec<i32> = (0..8192).collect();
+        let pages: Vec<PageId> = (0..512).map(|i| PageId(i as u32)).collect();
+        let _ = tree.insert_prefix(&tokens, &pages, &[]);
+        let m = tree.match_prefix(&tokens);
+        assert_eq!(m.matched_kv_tokens, 8192);
+
+        // 4. SsmSnapshotRing: arbitrary layer count + F16 + multi-sequence rollback.
+        let ssm_backend = Arc::new(HostMemoryBackend::new());
+        let ssm_spec = SsmLayerSpec {
+            num_ssm_layers: 4,
+            num_heads: 4,
+            state_dim_k: 32,
+            state_dim_v: 32,
+            conv_taps: 4,
+            conv_channels: 128,
+            dtype: SsmStateDtype::F16,
+        };
+        let mut ssm = SsmSnapshotRing::new(ssm_backend, ssm_spec, 16, 4)
+            .expect("create SsmSnapshotRing");
+        for raw_id in [1u64, 2u64] {
+            let seq_id = SeqId(raw_id);
+            ssm.alloc_sequence(seq_id, StreamHandle::DEFAULT)
+                .expect("alloc ssm seq");
+            let snap = ssm.take_snapshot(seq_id, 16, raw_id).expect("take snapshot");
+            let restored = ssm.rollback(seq_id, 16).expect("rollback ssm");
+            assert_eq!(restored, snap.slot);
+        }
+
+        // 5. Dynamic VramBalanceConfig scales cleanly from 4 GiB to 80 GiB shared pools.
+        let mib = 1024u64 * 1024;
+        for &pool_gib in &[4u64, 8, 12, 24, 48, 80] {
+            let cfg = VramBalanceConfig::dynamic_default(pool_gib * 1024 * mib);
+            assert!(cfg.min_kv_bytes + cfg.min_moe_bytes < cfg.total_shared_pool_bytes);
+        }
+    }
 }

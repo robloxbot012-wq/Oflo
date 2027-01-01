@@ -93,8 +93,8 @@ public static class LanAddressPolicy
 
     /// <summary>
     /// Extracts an IPv4 address and optional port from user input such as
-    /// <c>192.168.137.1</c>, <c>192.168.137.1:11435</c>, <c>http://192.168.137.1:11435</c>,
-    /// or a pasted readout line like <c>192.168.137.1:11435 (Ethernet · 2.5 Gbps)</c>.
+    /// <c>192.168.1.10</c>, <c>192.168.1.10:11435</c>, <c>http://192.168.1.10:11435</c>,
+    /// or a pasted readout line like <c>192.168.1.10:11435 (Ethernet · 2.5 Gbps)</c>.
     /// </summary>
     public static void ExtractIpAndOptionalPort(string? raw, out string ipPart, out int? port)
     {
@@ -142,7 +142,7 @@ public static class LanAddressPolicy
         ExtractIpAndOptionalPort(raw, out string trimmed, out _);
         if (string.IsNullOrEmpty(trimmed))
         {
-            error = "Enter a private LAN IPv4 address (e.g. 192.168.137.1 or direct Ethernet 169.254.x.x).";
+            error = "Enter a private LAN IPv4 address (e.g. 192.168.1.10 or direct Ethernet 169.254.x.x).";
             return false;
         }
         if (trimmed.Equals("localhost", StringComparison.OrdinalIgnoreCase))
@@ -668,7 +668,7 @@ public static class LanAddressPolicy
         catch { }
 
         // 2. Add direct-Ethernet /24 common host endpoints (.1 and .2) for each wired Ethernet NIC
-        //    so direct PC-to-PC links (e.g. 192.168.137.1 <-> 192.168.137.2) discover immediately
+        //    so direct PC-to-PC links (e.g. 192.168.10.1 <-> 192.168.10.2) discover immediately
         //    even before ARP is populated!
         foreach (var iface in allowedInterfaces)
         {

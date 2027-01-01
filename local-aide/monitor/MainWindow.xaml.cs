@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private readonly GitHubCollector? _githubCollector;
     private readonly JStackWorkflowCoordinator? _workflowCoord;
     private OfloConfigStore? _ofloConfigStore;
+    private OfloControlClient? _controlClient;
 
     private readonly SpringChannel _sidebarWidthSpring;
     private readonly FluidGlassLensController _navLens;
@@ -73,7 +74,6 @@ public partial class MainWindow : Window
         };
 
         LocalPanel.AttachPoller(_poller);
-        LocalPanel.OpenTrainingScheduleSettingsRequested += () => OpenSettings("training");
         if (_workflowCoord != null)
         {
             WorkflowPanel.AttachCoordinator(_workflowCoord);
@@ -120,23 +120,6 @@ public partial class MainWindow : Window
                 Dispatcher.BeginInvoke(new Action(RenderCloudAndGitHub), System.Windows.Threading.DispatcherPriority.Loaded);
         };
 
-        OverviewPanel.NavigateRequested += sec => NavigateTo(sec);
-        OverviewPanel.TimeWindowSelected += win =>
-        {
-            _activeWindow = win;
-            int idx = win switch
-            {
-                TimeWindow.Today => 0,
-                TimeWindow.Days7 => 1,
-                TimeWindow.Days30 => 2,
-                _ => 3
-            };
-            TimeWindowSegmented.SelectIndex(idx, raiseEvent: false);
-            if (ThemeManager.Instance.IsHeadlessCapture)
-                RenderCloudAndGitHub();
-            else
-                Dispatcher.BeginInvoke(new Action(RenderCloudAndGitHub), System.Windows.Threading.DispatcherPriority.Loaded);
-        };
         GitHubPanel.RefreshRequested += async () =>
         {
             if (_githubCollector != null)
@@ -191,7 +174,7 @@ public partial class MainWindow : Window
         LanPairingManager? pairingManager = null,
         OfloControlClient? controlClient = null,
         HarnessRegistryService? harnessRegistry = null,
-        OllamaCatalogService? ollamaCatalog = null,
+        GgufModelCatalog? modelCatalog = null,
         EngineOrchestratorService? engineOrchestrator = null,
         TrainingOrchestratorService? trainingOrchestrator = null,
         Func<long>? gpuVramMbProvider = null,
@@ -203,11 +186,12 @@ public partial class MainWindow : Window
         ClusterDaemonService? clusterDaemonService = null)
     {
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
+        _controlClient = controlClient;
 
         Func<long> vramProvider = gpuVramMbProvider ?? (() =>
         {
             long observed = _poller.Latest?.Gpu?.Available == true ? _poller.Latest.Gpu.VramTotalMb : 0;
-            return observed > 0 ? observed : OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+            return observed > 0 ? observed : GgufModelCatalog.ProbeLocalGpuTotalVramMb();
         });
 
         SettingsOverlay.ConfigureOflo(
@@ -216,7 +200,7 @@ public partial class MainWindow : Window
             pairingManager: pairingManager,
             controlClient: controlClient,
             harnessRegistry: harnessRegistry,
-            ollamaCatalog: ollamaCatalog,
+            modelCatalog: modelCatalog,
             engineOrchestrator: engineOrchestrator,
             gpuVramMbProvider: vramProvider,
             envDiscovery: envDiscovery,
@@ -322,7 +306,6 @@ public partial class MainWindow : Window
     private void NavGitHub_Click(object sender, RoutedEventArgs e) => NavigateTo(NavSection.GitHub);
     private void SettingsButton_Click(object sender, RoutedEventArgs e) => OpenSettings();
     private void SidebarRoleButton_Click(object sender, RoutedEventArgs e) => OpenSettings("network");
-    private void MiniBarButton_Click(object sender, RoutedEventArgs e) => (System.Windows.Application.Current as App)?.ToggleMiniBar();
 
     private void OnOfloStoreConfigChanged(OfloConfig cfg)
     {
@@ -483,18 +466,38 @@ public partial class MainWindow : Window
 
     private async Task RefreshAllAsync()
     {
-        // Bug 5 fix: use coalesced RequestSyncAsync(forceRefresh: true) so repeated clicks never drop
         static async Task SafeRunAsync(Task task, string label)
         {
             try { await task; }
             catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[MainWindow] RefreshAllAsync({label}) error: {ex.Message}"); }
         }
 
+        // Trigger authoritative :11438 model rescan + fresh snapshot alongside telemetry/cloud/workflow polls
+        var ctrl = _controlClient ?? App.Instance?.OfloControlClient;
+        var t0 = ctrl != null
+            ? SafeRunAsync(Task.WhenAll(ctrl.RescanModelsAsync(), ctrl.GetControlSnapshotAsync()), "control-plane")
+            : Task.CompletedTask;
         var t1 = SafeRunAsync(_poller.RequestSyncAsync(forceRefresh: true), "poller");
         var t2 = _cloudCoord != null ? SafeRunAsync(_cloudCoord.RefreshAsync(), "cloud") : Task.CompletedTask;
         var t3 = _githubCollector != null ? SafeRunAsync(_githubCollector.RefreshAsync(), "github") : Task.CompletedTask;
         var t4 = _workflowCoord != null ? SafeRunAsync(_workflowCoord.PollOnceAsync(), "workflow") : Task.CompletedTask;
-        await Task.WhenAll(t1, t2, t3, t4);
+        await Task.WhenAll(t0, t1, t2, t3, t4);
+
+        // Refresh active panels & open settings overlay cleanly
+        LocalPanel?.RefreshPromptNow();
+        WorkflowPanel?.RefreshPromptNow();
+        if (SettingsOverlay.Visibility == Visibility.Visible)
+        {
+            switch (SettingsOverlay.ActiveTabKey)
+            {
+                case "models": SettingsOverlay.EnginePanel.RefreshView(); break;
+                case "network": SettingsOverlay.NetworkClusterPanel.RefreshView(); break;
+                case "harnesses": SettingsOverlay.HarnessesPanel.RefreshView(); break;
+                case "training": SettingsOverlay.TrainingPanel.RefreshFromConfig(); break;
+                case "server": SettingsOverlay.ServerPanel.RefreshView(); break;
+                case "quick-test": SettingsOverlay.QuickTestPanel.RefreshView(); break;
+            }
+        }
     }
 
     private void SidebarToggle_Click(object sender, RoutedEventArgs e)
@@ -780,8 +783,7 @@ public partial class MainWindow : Window
 
         var trainState = (s.TrainingStatus?.State ?? "idle").Trim().ToLowerInvariant();
         bool isTraining = trainState == "running" || trainState == "evaluating";
-        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(s)
-            || (s.Source ?? "").StartsWith("serverpc", StringComparison.OrdinalIgnoreCase);
+        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(s);
 
         if (isTraining || s.ActiveLocked)
         {

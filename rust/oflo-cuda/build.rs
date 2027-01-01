@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=OFLO_FATBIN_DIR");
     println!("cargo:rerun-if-env-changed=OFLO_FATBIN_PATH");
     println!("cargo:rerun-if-env-changed=OFLO_CUDA_BUILD_DIR");
 
@@ -11,32 +12,23 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .unwrap_or(&manifest_dir);
-    let cuda_dir = repo_root.join("cuda");
-    let default_build_dir = cuda_dir.join("build");
+    let build_time_cuda_dir = repo_root.join("cuda").join("build");
 
-    // Track kernel build outputs when present so rebuilding fatbins re-embeds them cleanly.
+    // Track optional unified fatbin rebuilds if present at build time.
     println!(
         "cargo:rerun-if-changed={}",
-        default_build_dir.join("oflo_kernels.fatbin").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        default_build_dir.join("oflo_common.fatbin").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        default_build_dir.join("oflo_sm120.fatbin").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        default_build_dir.join("oflo_sm100.fatbin").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        default_build_dir.join("oflo_sm8x.fatbin").display()
+        build_time_cuda_dir.join("oflo_kernels.fatbin").display()
     );
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit_dir) = env::var("OFLO_FATBIN_DIR") {
+        let p = PathBuf::from(explicit_dir);
+        if p.is_file() {
+            candidates.push(p);
+        } else {
+            candidates.push(p.join("oflo_kernels.fatbin"));
+        }
+    }
     if let Ok(explicit) = env::var("OFLO_FATBIN_PATH") {
         candidates.push(PathBuf::from(explicit));
     }
@@ -45,8 +37,12 @@ fn main() {
         candidates.push(d.join("oflo_kernels.fatbin"));
         candidates.push(d.join("Release").join("oflo_kernels.fatbin"));
     }
-    candidates.push(default_build_dir.join("oflo_kernels.fatbin"));
-    candidates.push(default_build_dir.join("Release").join("oflo_kernels.fatbin"));
+    candidates.push(build_time_cuda_dir.join("oflo_kernels.fatbin"));
+    candidates.push(
+        build_time_cuda_dir
+            .join("Release")
+            .join("oflo_kernels.fatbin"),
+    );
     candidates.push(repo_root.join("target").join("oflo_kernels.fatbin"));
 
     let found_unified = candidates.into_iter().find(|p| p.is_file());
@@ -54,19 +50,17 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let generated = out_dir.join("embedded_fatbins.rs");
 
-    let default_dir_escaped = default_build_dir.to_string_lossy().replace('\\', "\\\\");
+    // STRICT INVARIANT: Never bake developer/build-machine absolute filesystem paths into
+    // compiled binaries. Runtime fatbin lookup resolves strictly via:
+    // OFLO_FATBIN_DIR -> <exe_dir>/fatbins -> <exe_dir>/../fatbins -> embedded fallback -> CPU fallback.
     let content = match found_unified {
         Some(path) => {
             let escaped = path.to_string_lossy().replace('\\', "\\\\");
             format!(
-                "pub const EMBEDDED_UNIFIED_FATBIN: Option<&'static [u8]> = Some(include_bytes!(\"{escaped}\"));\n\
-                 pub const DEFAULT_CUDA_BUILD_DIR: &str = \"{default_dir_escaped}\";\n"
+                "pub const EMBEDDED_UNIFIED_FATBIN: Option<&'static [u8]> = Some(include_bytes!(\"{escaped}\"));\n"
             )
         }
-        None => format!(
-            "pub const EMBEDDED_UNIFIED_FATBIN: Option<&'static [u8]> = None;\n\
-             pub const DEFAULT_CUDA_BUILD_DIR: &str = \"{default_dir_escaped}\";\n"
-        ),
+        None => "pub const EMBEDDED_UNIFIED_FATBIN: Option<&'static [u8]> = None;\n".to_string(),
     };
 
     fs::write(&generated, content).expect("failed to write embedded_fatbins.rs");

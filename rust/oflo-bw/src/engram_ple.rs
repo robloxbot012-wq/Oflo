@@ -2702,9 +2702,10 @@ mod tests {
 
     #[test]
     fn test_live_qwen4_11gb_ple_pre_layer0_batch_and_hot_cache_latency() {
-        let shard1 = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265\sha256-419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-        );
+        let Ok(shard1_str) = std::env::var("OFLO_TEST_PLE_SHARD") else {
+            return;
+        };
+        let shard1 = Path::new(&shard1_str);
         if !shard1.exists() {
             return;
         }

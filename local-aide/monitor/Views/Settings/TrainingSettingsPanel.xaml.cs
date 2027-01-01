@@ -1120,7 +1120,7 @@ public partial class TrainingSettingsPanel : UserControl
             }
             else if (targetMode == EngineTargetMode.LocalEngine)
             {
-                var catalog = new OllamaCatalogService(store);
+                var catalog = new GgufModelCatalog(store);
                 long vramMb = App.Instance?.StatsPoller?.Latest?.Gpu?.Available == true
                     ? App.Instance!.StatsPoller!.Latest.Gpu.VramTotalMb : 0;
                 var scanned = await Task.Run(() => catalog.ScanInstalledModels(vramMb, forceRefresh: forceRefresh));

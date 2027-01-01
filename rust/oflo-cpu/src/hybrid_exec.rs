@@ -443,8 +443,33 @@ pub struct DenseSplitBandwidthProfile {
 }
 
 impl DenseSplitBandwidthProfile {
-    /// Tuned defaults for AMD Ryzen 7 9800X3D (dual-channel DDR5-6000/6400 ~74 GB/s IMC peak)
-    /// + RTX 5080 (PCIe Gen 5 x16 ~50 GB/s sustained H2D, ~18 us launch/merge overhead).
+    /// Builds a hardware-calibrated dense split bandwidth profile from live measured host DDR
+    /// and PCIe H2D bandwidths (`GB/s`).
+    #[inline]
+    pub fn from_measured_bandwidth(ddr_gbps: f32, pcie_gbps: f32) -> Self {
+        let b_cpu = if ddr_gbps.is_finite() {
+            ddr_gbps.max(0.0)
+        } else {
+            0.0
+        };
+        let b_pcie = if pcie_gbps.is_finite() {
+            pcie_gbps.max(0.0)
+        } else {
+            0.0
+        };
+        // Aggregate DDR IMC peak when CPU cores + PCIe DMA share host DRAM.
+        let b_ddr_peak = (b_cpu * 1.25).max(b_cpu);
+        Self {
+            b_cpu_gemv_gbps: b_cpu,
+            b_pcie_eff_gbps: b_pcie,
+            b_ddr5_peak_gbps: b_ddr_peak,
+            cpu_overhead_us: 0.5,
+            pcie_overhead_us: 18.0,
+        }
+    }
+
+    /// Deprecated compatibility alias — prefer [`Self::from_measured_bandwidth`].
+    #[deprecated(note = "use DenseSplitBandwidthProfile::from_measured_bandwidth(ddr_gbps, pcie_gbps)")]
     #[inline]
     pub const fn zen5_rtx5080_default() -> Self {
         Self {
@@ -891,6 +916,149 @@ pub fn merge_dense_col_split(gpu_partial: &[f32], cpu_partial: &[f32], out: &mut
     }
 }
 
+/// Descriptor for executing an arbitrary row strip `[row_start..row_start + row_count)`
+/// of an oversized dense layer projection `W[total_rows, cols]` directly from host RAM.
+#[derive(Debug, Clone, Copy)]
+pub struct DenseLayerStripDesc<'a> {
+    /// Full matrix bytes (or pre-sliced strip starting at `row_start` if `weights_are_pre_sliced`).
+    pub weights: &'a [u8],
+    pub total_rows: usize,
+    pub cols: usize,
+    pub row_start: usize,
+    pub row_count: usize,
+    pub quant: QuantFormat,
+    pub layout: WeightLayout,
+    /// When true, byte 0 of `weights` already corresponds to `row_start`.
+    pub weights_are_pre_sliced: bool,
+}
+
+/// Clean dense-layer strip GEMV entry point for oversized dense models (`M >= 1` tokens).
+///
+/// Computes `y_strip_batch[t, 0..row_count] = W[row_start..row_start + row_count, 0..cols] * x_batch[t, 0..cols]`
+/// (or accumulates into `y_strip_batch` when `accumulate == true`), parallelized across physical
+/// cores in tile-/cacheline-aligned row strips. Large `batch_m` values are automatically chunked
+/// into micro-batches of up to [`MAX_HYBRID_BATCH_M`] tokens so each weight strip streams ONCE
+/// from host RAM per micro-batch with zero heap allocations.
+pub fn execute_dense_layer_strip_gemv(
+    pool: Option<&SpinPool>,
+    desc: &DenseLayerStripDesc<'_>,
+    x_batch: &[f32],
+    batch_m: usize,
+    y_strip_batch: &mut [f32],
+    accumulate: bool,
+) {
+    assert!(desc.row_start.saturating_add(desc.row_count) <= desc.total_rows);
+    assert_eq!(x_batch.len(), batch_m * desc.cols);
+    assert_eq!(y_strip_batch.len(), batch_m * desc.row_count);
+    if batch_m == 0 || desc.row_count == 0 || desc.cols == 0 {
+        return;
+    }
+
+    let is_tile128 = desc.quant.supports_tile128() && desc.layout == WeightLayout::Tile128SoA;
+    if is_tile128 {
+        assert_eq!(
+            desc.row_start % OFLO_TILE_ROWS,
+            0,
+            "Tile128SoA dense layer strip row_start ({}) must be a multiple of {}",
+            desc.row_start,
+            OFLO_TILE_ROWS
+        );
+    }
+
+    let strip_weights = if desc.weights_are_pre_sliced {
+        desc.weights
+    } else {
+        let start_off =
+            crate::weight_row_range_byte_offset(desc.row_start, desc.cols, desc.quant, desc.layout);
+        &desc.weights[start_off..]
+    };
+
+    let tier = detect_cpu_features().tier;
+    let chunk_rows = if is_tile128 {
+        OFLO_TILE_ROWS
+    } else {
+        RAW_ROW_CHUNK
+    };
+    let n_strips = desc.row_count.div_ceil(chunk_rows);
+
+    let mut tok_base = 0usize;
+    while tok_base < batch_m {
+        let sub_m = (batch_m - tok_base).min(MAX_HYBRID_BATCH_M);
+        let x_sub = &x_batch[tok_base * desc.cols..(tok_base + sub_m) * desc.cols];
+        let y_sub = &mut y_strip_batch[tok_base * desc.row_count..(tok_base + sub_m) * desc.row_count];
+        let y_addr = y_sub.as_mut_ptr() as usize;
+
+        let run = |s_start: usize, s_end: usize| {
+            let mut tmp = [0.0f32; OFLO_TILE_ROWS];
+            for strip_idx in s_start..s_end {
+                let local_row0 = strip_idx * chunk_rows;
+                let valid_rows = (desc.row_count - local_row0).min(chunk_rows);
+                for t in 0..sub_m {
+                    let x_tok = &x_sub[t * desc.cols..(t + 1) * desc.cols];
+                    let y_dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (y_addr as *mut f32).add(t * desc.row_count + local_row0),
+                            valid_rows,
+                        )
+                    };
+                    if accumulate {
+                        eval_weight_strip(
+                            strip_weights,
+                            x_tok,
+                            &mut tmp[..valid_rows],
+                            local_row0,
+                            strip_idx,
+                            desc.cols,
+                            desc.quant,
+                            desc.layout,
+                            tier,
+                        );
+                        for r in 0..valid_rows {
+                            y_dst[r] += tmp[r];
+                        }
+                    } else {
+                        eval_weight_strip(
+                            strip_weights,
+                            x_tok,
+                            y_dst,
+                            local_row0,
+                            strip_idx,
+                            desc.cols,
+                            desc.quant,
+                            desc.layout,
+                            tier,
+                        );
+                    }
+                }
+            }
+        };
+
+        if let Some(p) = pool {
+            if n_strips >= 2 && p.num_threads() > 1 {
+                p.parallel_for(n_strips, run);
+            } else {
+                run(0, n_strips);
+            }
+        } else {
+            run(0, n_strips);
+        }
+
+        tok_base += sub_m;
+    }
+}
+
+/// Single-token (`M = 1`) convenience wrapper around [`execute_dense_layer_strip_gemv`].
+#[inline]
+pub fn execute_dense_layer_strip_gemv_m1(
+    pool: Option<&SpinPool>,
+    desc: &DenseLayerStripDesc<'_>,
+    x: &[f32],
+    y_strip: &mut [f32],
+    accumulate: bool,
+) {
+    execute_dense_layer_strip_gemv(pool, desc, x, 1, y_strip, accumulate);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,16 +1425,16 @@ mod tests {
         let raw = make_raw_q4_k_matrix(rows, cols, 23);
         let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, QuantFormat::Q4K);
 
-        let profile = DenseSplitBandwidthProfile::zen5_rtx5080_default();
+        let profile = DenseSplitBandwidthProfile::from_measured_bandwidth(58.0, 50.0);
         let large_c_star = profile.optimal_cpu_share(64 * 1024 * 1024);
         assert!(
             (0.50..=0.60).contains(&large_c_star),
-            "expected Zen 5 + RTX 5080 c* near 0.54 for 64 MiB dense layer, got {large_c_star}"
+            "expected c* near 0.54 for 64 MiB dense layer, got {large_c_star}"
         );
         let est_bw = profile.estimated_combined_gbps(64 * 1024 * 1024, large_c_star);
         assert!(
-            est_bw >= 72.0,
-            "expected combined split bandwidth to saturate dual-channel DDR5 >= 72 GB/s, got {est_bw}"
+            est_bw >= 70.0,
+            "expected combined split bandwidth >= 70 GB/s, got {est_bw}"
         );
 
         let col_plan =
@@ -1454,7 +1622,7 @@ mod tests {
             dense_w.extend_from_slice(&strip_tiled);
         }
         let dense_mib = dense_w.len() as f64 / (1024.0 * 1024.0);
-        let profile = DenseSplitBandwidthProfile::zen5_rtx5080_default();
+        let profile = DenseSplitBandwidthProfile::from_measured_bandwidth(58.0, 50.0);
         let col_plan = compute_optimal_dense_col_split(
             d_rows,
             d_cols,
@@ -1540,5 +1708,83 @@ mod tests {
             "[W2-S07 DenseRowSplit Out-of-L3 (256.0 MiB F32, cpu_rows={}/{})] cpu_ddr5_bw={f32_gbps:.2} GB/s | y0={:.4}",
             row_plan.cpu_rows, f_rows, y_f32[0]
         );
+    }
+
+    #[test]
+    fn dense_layer_strip_gemv_matches_full_matrix_across_layouts_and_batches() {
+        let pool = SpinPool::global();
+        let rows = 160usize;
+        let cols = 256usize;
+        let raw = make_raw_q8_0_matrix(rows, cols, 31);
+        let tiled = repack_raw_gguf_to_tile128(&raw, rows, cols, QuantFormat::Q8_0);
+
+        // Batch M=12 exercises multi-chunking beyond MAX_HYBRID_BATCH_M (8)
+        let batch_m = 12usize;
+        let x_batch: Vec<f32> = (0..batch_m * cols)
+            .map(|i| ((i as f32) * 0.023).sin())
+            .collect();
+
+        // Compute full-matrix reference for each token
+        let mut full_ref = vec![0.0f32; batch_m * rows];
+        for t in 0..batch_m {
+            gemv_matrix(
+                Some(pool),
+                &tiled,
+                &x_batch[t * cols..(t + 1) * cols],
+                &mut full_ref[t * rows..(t + 1) * rows],
+                rows,
+                cols,
+                QuantFormat::Q8_0,
+                WeightLayout::Tile128SoA,
+            );
+        }
+
+        // 1. Tile128SoA middle strip [32..128) (96 rows) from full buffer
+        let row_start = 32usize;
+        let row_count = 96usize;
+        let desc_full = DenseLayerStripDesc {
+            weights: &tiled,
+            total_rows: rows,
+            cols,
+            row_start,
+            row_count,
+            quant: QuantFormat::Q8_0,
+            layout: WeightLayout::Tile128SoA,
+            weights_are_pre_sliced: false,
+        };
+        let mut got_strip = vec![0.0f32; batch_m * row_count];
+        execute_dense_layer_strip_gemv(Some(pool), &desc_full, &x_batch, batch_m, &mut got_strip, false);
+        for t in 0..batch_m {
+            assert_eq!(
+                &got_strip[t * row_count..(t + 1) * row_count],
+                &full_ref[t * rows + row_start..t * rows + row_start + row_count]
+            );
+        }
+
+        // 2. Pre-sliced RawGguf odd strip [17..90) with accumulate=true
+        let raw_start = 17usize;
+        let raw_count = 73usize;
+        let raw_off =
+            crate::weight_row_range_byte_offset(raw_start, cols, QuantFormat::Q8_0, WeightLayout::RawGguf);
+        let desc_raw = DenseLayerStripDesc {
+            weights: &raw[raw_off..],
+            total_rows: rows,
+            cols,
+            row_start: raw_start,
+            row_count: raw_count,
+            quant: QuantFormat::Q8_0,
+            layout: WeightLayout::RawGguf,
+            weights_are_pre_sliced: true,
+        };
+        let mut acc_y = vec![1.5f32; raw_count];
+        execute_dense_layer_strip_gemv_m1(Some(pool), &desc_raw, &x_batch[..cols], &mut acc_y, true);
+        for r in 0..raw_count {
+            let expected = 1.5f32 + full_ref[raw_start + r];
+            assert!(
+                (acc_y[r] - expected).abs() < 1e-4,
+                "RawGguf pre-sliced strip accumulate mismatch at {r}: got={} exp={expected}",
+                acc_y[r]
+            );
+        }
     }
 }

@@ -166,7 +166,6 @@ public sealed class TrainingStatus
     [JsonPropertyName("aaProbeDelta")] public AaProbeDeltaModel? AaProbeDelta { get; set; }
     [JsonPropertyName("testRows")] public int TestRows { get; set; }
     [JsonPropertyName("diskFreedGb")] public double DiskFreedGb { get; set; }
-    [JsonPropertyName("ollamaQwenTags")] public int OllamaQwenTags { get; set; } = 0;
     [JsonPropertyName("activeModelDigest")] public string ActiveModelDigest { get; set; } = "";
     [JsonPropertyName("weightDecay")] public double? WeightDecay { get; set; }
     [JsonPropertyName("roundSteps")] public int? RoundSteps { get; set; }

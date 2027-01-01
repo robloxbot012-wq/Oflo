@@ -1,17 +1,15 @@
-//! jstack-router — Zero-GC native Rust 5-slot HTTP streaming gateway for llama-server.
-//! Drop-in replacement for local-aide/engine/llama-router.mjs:
+//! jstack-router — Zero-GC native Rust HTTP streaming gateway for `oflo-engine`.
+//! Pure OpenAI-compatible `/v1/*` inference router fronting external `oflo-engine :11436`:
 //! - Priority Lane 0 (interactive with work-stealing) + sticky X-Aide-Prefix-Hash -> id_slot affinity
 //! - RAII SlotGuard guarantees instant slot release and upstream abort on client disconnect
-//! - 100% Ollama-compatible /api/chat, /api/generate, /api/ps, /api/tags, /api/show, /api/version
-//! - Zero-copy streaming /v1/* + /slots + /metrics + /health + /props pass-through
+//! - Pure `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/health` (zero `/api/*` Ollama compat)
+//! - Per-connection `LanAddressPolicy` accept-filter (loopback + RFC1918 + physical 169.254/16 only; blocks Tailscale & WAN)
 //! - Honest 503 during OS-verified active LoRA training (no static quiet-hours blackout)
 //! - In-memory LRU response cache (512 entries, 128 MiB cap) keyed by activeModelDigest + prompt / X-Aide-Cache-Key
 
 mod cluster_proxy;
-mod embedded_engine;
 mod lock_state;
 mod multi_node_pool;
-mod ollama_compat;
 #[allow(dead_code)]
 mod prefix_prewarmer;
 #[allow(dead_code)]
@@ -20,37 +18,33 @@ mod pressure_steering;
 mod radix_affinity;
 #[allow(dead_code)]
 mod swarm_microbatch;
+mod wire_frame;
 
 use crate::cluster_proxy::{
     ClusterEndpointKind, ClusterRouterBridge, ClusterRuntimeConfig,
 };
-use crate::embedded_engine::EmbeddedOfloEngine;
 use crate::lock_state::get_quiet_or_training_lock;
 #[cfg(test)]
 use crate::lock_state::{check_training_lock_paths, is_pid_alive};
-use crate::ollama_compat::{
-    convert_tool_calls_to_ollama, iso_now, ollama_timing_fields,
-    translate_openai_sse_to_ollama_ndjson,
-};
 use crate::multi_node_pool::{
-    extract_tok_per_sec_from_json, format_post_first_token_ollama_error,
-    format_post_first_token_sse_error, ClusterBackendsUpdate, MultiNodeSlotPool,
-    PoolDispatchError, PoolUpstreamResponse,
+    extract_tok_per_sec_from_json, format_post_first_token_sse_error, ClusterBackendsUpdate,
+    MultiNodeSlotPool, PoolDispatchError, PoolUpstreamResponse,
 };
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
     Router,
 };
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::StreamExt;
-use oflo_core::{OfloConfig, OfloConfigStore, OfloRole, RoutingMode};
+use oflo_core::lan_policy::LanAddressPolicy;
+use oflo_core::{ConnectivityRole, OfloConfig, OfloConfigStore, OfloRole, RoutingMode};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -93,8 +87,6 @@ struct EngineConfig {
     kv_unified_per_slot: Option<u64>,
     #[serde(default = "default_active_model_file")]
     active_model_file: String,
-    #[serde(default = "default_ollama_blobs_dir")]
-    ollama_blobs_dir: String,
     #[serde(default = "default_load_mode")]
     load_mode: String,
     #[serde(default)]
@@ -105,10 +97,6 @@ struct EngineConfig {
     moe_cache_cpu_share: f32,
     #[serde(default)]
     topology_fingerprint: String,
-    #[serde(default)]
-    engine_mode: String,
-    #[serde(default)]
-    model_path: String,
     #[serde(default)]
     cluster: Option<ClusterRuntimeConfig>,
 }
@@ -134,10 +122,6 @@ fn default_active_model_file() -> String {
     let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join("local-aide").join("state").join("active-model.json").to_string_lossy().into_owned()
 }
-fn default_ollama_blobs_dir() -> String {
-    let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".ollama").join("models").join("blobs").to_string_lossy().into_owned()
-}
 fn default_load_mode() -> String { "none".to_string() }
 
 impl Default for EngineConfig {
@@ -155,14 +139,11 @@ impl Default for EngineConfig {
             ctx_total: default_ctx_total(),
             kv_unified_per_slot: default_kv_unified_per_slot(),
             active_model_file: default_active_model_file(),
-            ollama_blobs_dir: default_ollama_blobs_dir(),
             load_mode: default_load_mode(),
             cache_ram_mib: 0,
             spec_type: String::new(),
             moe_cache_cpu_share: 0.0,
             topology_fingerprint: String::new(),
-            engine_mode: String::new(),
-            model_path: String::new(),
             cluster: None,
         }
     }
@@ -620,11 +601,6 @@ impl ResponseCache {
     }
 }
 
-struct VramCache {
-    bytes: u64,
-    sampled_at: Instant,
-}
-
 struct RoutingModeCache {
     mtime: Option<SystemTime>,
     len: Option<u64>,
@@ -657,12 +633,12 @@ struct AppState {
     oflo_store: OfloConfigStore,
     engine_host: String,
     engine_port: u16,
+    daemon_epoch: u64,
     max_slots: usize,
     slot_ctx_cap: u64,
     scheduler: Arc<SlotScheduler>,
     multi_node_pool: Arc<MultiNodeSlotPool>,
     client: reqwest::Client,
-    vram_cache: Mutex<Option<VramCache>>,
     routing_cache: Mutex<RoutingModeCache>,
     active_model_cache: Mutex<Option<ActiveModelCache>>,
     mtp_cache: Mutex<Option<MtpTelemetryCache>>,
@@ -670,7 +646,6 @@ struct AppState {
     strata_cal_tx: Option<tokio::sync::mpsc::Sender<StrataCalMsg>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
-    embedded_engine: Option<Arc<EmbeddedOfloEngine>>,
     radix_affinity: Arc<radix_affinity::RadixAffinityRouter>,
     local_pressure: Arc<pressure_steering::AtomicEnginePressure>,
     prewarm_guard: Arc<prefix_prewarmer::ForegroundActivityGuard>,
@@ -679,6 +654,7 @@ struct AppState {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct EffectiveModelMeta {
     tag: String,
     family: String,
@@ -1055,11 +1031,11 @@ fn read_active_model_info(state: &AppState) -> ActiveModelInfo {
                     if digest.is_empty() {
                         continue;
                     }
-                    let blob =
-                        Path::new(&state.cfg.ollama_blobs_dir).join(format!("sha256-{digest}"));
-                    let size_bytes = fs::metadata(&blob)
-                        .map(|m| m.len())
-                        .unwrap_or(21_474_836_480);
+                    let size_bytes = j
+                        .get("sizeBytes")
+                        .or_else(|| j.get("totalBytes"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
                     let version = j
                         .get("version")
                         .and_then(|x| x.as_str())
@@ -1094,26 +1070,6 @@ fn read_active_model_info(state: &AppState) -> ActiveModelInfo {
         size_bytes: resolved.size_bytes,
     });
     resolved
-}
-
-fn sample_vram_bytes(state: &AppState) -> u64 {
-    if let Ok(guard) = state.vram_cache.lock() {
-        if let Some(ref cached) = *guard {
-            if cached.sampled_at.elapsed() < Duration::from_secs(2) {
-                return cached.bytes;
-            }
-        }
-    }
-    let (total_mb, free_mb, _, _) = oflo_core::cluster::profiler::probe_live_gpu_telemetry();
-    let used_mb = total_mb.saturating_sub(free_mb);
-    let bytes = used_mb.saturating_mul(1024 * 1024);
-    if let Ok(mut guard) = state.vram_cache.lock() {
-        *guard = Some(VramCache {
-            bytes,
-            sampled_at: Instant::now(),
-        });
-    }
-    bytes
 }
 
 fn extract_message_text_into(msg: &Value, dst: &mut String, max_chars: usize, current_chars: &mut usize) {
@@ -1233,85 +1189,6 @@ fn stamp_routing_headers(resp: &mut Response, mode: RoutingMode, task_tier: &str
     }
 }
 
-#[cfg(test)]
-fn build_llama_payload_from_ollama(o_body: &Value, slot_id: usize, state: &AppState) -> Value {
-    build_llama_payload_from_ollama_opt(o_body, Some(slot_id), state)
-}
-
-fn build_llama_payload_from_ollama_opt(
-    o_body: &Value,
-    slot_id: Option<usize>,
-    state: &AppState,
-) -> Value {
-    let opts = o_body.get("options").and_then(|v| v.as_object());
-    let stream = o_body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let model = state.effective_request_model(o_body);
-    let messages = o_body
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut payload = Map::new();
-    payload.insert("model".to_string(), json!(model));
-    payload.insert("messages".to_string(), Value::Array(messages));
-    payload.insert("stream".to_string(), json!(stream));
-    payload.insert("cache_prompt".to_string(), json!(true));
-    if let Some(sid) = slot_id {
-        payload.insert("id_slot".to_string(), json!(sid));
-    }
-
-    if let Some(o) = opts {
-        if let Some(temp) = o.get("temperature").and_then(|v| v.as_f64()) {
-            payload.insert("temperature".to_string(), json!(temp));
-            if temp == 0.0 {
-                payload.insert("top_p".to_string(), json!(o.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0)));
-                payload.insert("top_k".to_string(), json!(o.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0)));
-                payload.insert("repeat_penalty".to_string(), json!(o.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0)));
-                payload.insert("min_p".to_string(), json!(o.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0)));
-            }
-        }
-        if let Some(v) = o.get("top_p").and_then(|v| v.as_f64()) { payload.insert("top_p".to_string(), json!(v)); }
-        if let Some(v) = o.get("top_k").and_then(|v| v.as_i64()) { payload.insert("top_k".to_string(), json!(v)); }
-        if let Some(v) = o.get("repeat_penalty").and_then(|v| v.as_f64()) { payload.insert("repeat_penalty".to_string(), json!(v)); }
-        if let Some(v) = o.get("min_p").and_then(|v| v.as_f64()) { payload.insert("min_p".to_string(), json!(v)); }
-        if let Some(v) = o.get("seed").and_then(|v| v.as_i64()) { payload.insert("seed".to_string(), json!(v)); }
-        if let Some(np) = o.get("num_predict").and_then(|v| v.as_i64()) {
-            if np > 0 {
-                payload.insert("max_tokens".to_string(), json!((np as u64).min(state.slot_ctx_cap)));
-            }
-        }
-        if let Some(stop) = o.get("stop").and_then(|v| v.as_array()) {
-            if !stop.is_empty() {
-                payload.insert("stop".to_string(), Value::Array(stop.clone()));
-            }
-        }
-    }
-
-    if let Some(tools) = o_body.get("tools").and_then(|v| v.as_array()) {
-        if !tools.is_empty() {
-            payload.insert("tools".to_string(), Value::Array(tools.clone()));
-        }
-    }
-    if let Some(fmt) = o_body.get("format") {
-        if fmt.as_str() == Some("json") {
-            payload.insert("response_format".to_string(), json!({ "type": "json_object" }));
-        } else if fmt.is_object() {
-            payload.insert(
-                "response_format".to_string(),
-                json!({ "type": "json_schema", "json_schema": { "name": "schema", "schema": fmt } }),
-            );
-        }
-    }
-    if let Some(think) = o_body.get("think").and_then(|v| v.as_bool()) {
-        payload.insert("chat_template_kwargs".to_string(), json!({ "enable_thinking": think }));
-    }
-    if stream {
-        payload.insert("stream_options".to_string(), json!({ "include_usage": true }));
-    }
-    Value::Object(payload)
-}
-
 const UPSTREAM_RETRY_DELAYS_MS: [u64; 3] = [0, 25, 150];
 
 fn build_upstream_client() -> reqwest::Client {
@@ -1349,20 +1226,6 @@ where
             Err(err) => return Err(err),
         }
     }
-}
-
-fn engine_unavailable_ollama_with_code(code: &str, detail: &str) -> Response {
-    json_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({
-            "error": "engine_unavailable",
-            "code": code,
-            "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
-            "message": format!("oflo-engine unavailable or restarting: {detail}"),
-            "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint(),
-            "retryable": true
-        }),
-    )
 }
 
 fn engine_unavailable_openai_with_code(code: &str, detail: &str) -> Response {
@@ -1436,13 +1299,6 @@ async fn fetch_engine_json(state: &AppState, path: &str, timeout_ms: u64) -> Res
     res.json::<Value>().await.map_err(|e| e.to_string())
 }
 
-async fn handle_api_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let tier = extract_task_tier_header(&headers);
-    let mut resp = json_response(StatusCode::OK, json!({ "version": "0.40.22-jstack-router" }));
-    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
-    resp
-}
-
 async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let tier = extract_task_tier_header(&headers);
     let created = SystemTime::now()
@@ -1451,7 +1307,7 @@ async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: Heade
         .unwrap_or(0);
     let meta = state.effective_model_meta();
     let mut ids: Vec<String> = Vec::new();
-    if !meta.tag.trim().is_empty() {
+    if !meta.tag.trim().is_empty() && !meta.tag.eq_ignore_ascii_case("auto") {
         ids.push(meta.tag.clone());
     }
     for up_id in fetch_upstream_model_ids(&state).await {
@@ -1461,13 +1317,12 @@ async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: Heade
     }
     let data: Vec<Value> = ids
         .into_iter()
-        .enumerate()
-        .map(|(idx, id)| {
+        .map(|id| {
             json!({
                 "id": id,
                 "object": "model",
                 "created": created,
-                "owned_by": if idx == 0 { "oflo" } else { "llama-server" }
+                "owned_by": "oflo"
             })
         })
         .collect();
@@ -1482,137 +1337,114 @@ async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: Heade
     resp
 }
 
-async fn handle_api_tags(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn handle_v1_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let tier = extract_task_tier_header(&headers);
-    let meta = state.effective_model_meta();
-    let now = iso_now();
-    let mut models: Vec<Value> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-
-    if !meta.tag.trim().is_empty() {
-        seen.push(meta.tag.clone());
-        models.push(json!({
-            "name": meta.tag,
-            "model": meta.tag,
-            "modified_at": now,
-            "size": meta.size_bytes,
-            "digest": meta.digest,
-            "details": {
-                "format": "gguf",
-                "family": meta.family,
-                "parameter_size": meta.param_size,
-                "quantization_level": meta.quant
-            }
-        }));
-    }
-
-    for up_id in fetch_upstream_model_ids(&state).await {
-        if !seen.iter().any(|x| x.eq_ignore_ascii_case(&up_id)) {
-            seen.push(up_id.clone());
-            models.push(json!({
-                "name": up_id,
-                "model": up_id,
-                "modified_at": now,
-                "size": meta.size_bytes,
-                "digest": meta.digest,
-                "details": {
-                    "format": "gguf",
-                    "family": meta.family,
-                    "parameter_size": meta.param_size,
-                    "quantization_level": meta.quant
-                }
-            }));
-        }
-    }
-
-    let mut resp = json_response(StatusCode::OK, json!({ "models": models }));
-    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
-    resp
-}
-
-async fn handle_api_ps(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let tier = extract_task_tier_header(&headers);
-    let routing_mode = state.effective_routing_mode();
-    let mut resp = handle_api_ps_inner(&state).await;
-    stamp_routing_headers(&mut resp, routing_mode, &tier);
-    resp
-}
-
-async fn handle_api_ps_inner(state: &Arc<AppState>) -> Response {
+    let routing_mode = state.refresh_routing_mode();
     let lock = get_quiet_or_training_lock(&state.oflo_store);
-    if lock.locked {
-        return json_response(StatusCode::OK, json!({ "models": [] }));
-    }
-    let health = match fetch_engine_json(state, "/health", 3000).await {
-        Ok(h) => h,
-        Err(_) => return json_response(StatusCode::OK, json!({ "models": [] })),
-    };
-    if health.get("status").and_then(|v| v.as_str()) != Some("ok") {
-        return json_response(StatusCode::OK, json!({ "models": [] }));
-    }
-    let live_slots = fetch_engine_json(state, "/slots", 3000)
-        .await
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let role = state.effective_role();
     let meta = state.effective_model_meta();
-    let vram = sample_vram_bytes(state);
-    let vram_bytes = if vram > 0 { vram } else { meta.size_bytes };
-    let ctx_len = if !live_slots.is_empty() {
-        let per = live_slots[0]
-            .get("n_ctx")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(state.slot_ctx_cap);
-        per * (live_slots.len() as u64)
+    let cluster_active = state.cluster_bridge.is_active();
+    let (total_slots, free_slots) = if cluster_active {
+        let (total, _q, slots) = state.scheduler.snapshot();
+        (total, slots.iter().filter(|s| !s.busy).count())
     } else {
-        state.cfg.ctx_total
+        let (total, _q, slots) = state.multi_node_pool.primary_slot_snapshot();
+        (total, slots.iter().filter(|s| !s.busy).count())
     };
-    let expires = (Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    json_response(
-        StatusCode::OK,
-        json!({
-            "models": [{
-                "name": meta.tag,
+    let mut resp = if lock.locked {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ok": false,
+                "status": "training_locked",
+                "backendReady": false,
+                "engine": "oflo-engine",
+                "router": "jstack-router",
+                "daemonEpoch": state.daemon_epoch,
+                "role": role,
+                "routingMode": routing_mode.as_str(),
                 "model": meta.tag,
-                "size": meta.size_bytes,
-                "digest": meta.digest,
-                "size_vram": vram_bytes,
-                "context_length": ctx_len,
-                "expires_at": expires,
-                "details": {
-                    "format": "gguf",
-                    "family": meta.family,
-                    "parameter_size": meta.param_size,
-                    "quantization_level": meta.quant
-                }
-            }]
-        }),
-    )
-}
-
-async fn handle_api_show(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let tier = extract_task_tier_header(&headers);
-    let meta = state.effective_model_meta();
-    let mut resp = json_response(
-        StatusCode::OK,
-        json!({
-            "details": {
-                "format": "gguf",
-                "family": meta.family,
-                "parameter_size": meta.param_size,
-                "quantization_level": meta.quant
-            },
-            "parameters": format!("num_ctx {}\nnum_parallel {}", state.cfg.ctx_total, state.max_slots),
-            "model_info": {
-                "general.architecture": meta.family,
-                "local_aide.engine": "llama-server",
-                "local_aide.router": "jstack-router-rust",
-                "local_aide.digest": meta.digest
+                "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                "freeSlots": free_slots,
+                "totalSlots": total_slots,
+                "locked": true,
+                "lockReason": lock.reason,
+            }),
+        )
+    } else if cluster_active {
+        json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "status": "ok",
+                "backendReady": true,
+                "engine": "oflo-netcode-cluster",
+                "router": "jstack-router",
+                "daemonEpoch": state.daemon_epoch,
+                "role": role,
+                "routingMode": routing_mode.as_str(),
+                "model": meta.tag,
+                "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                "freeSlots": free_slots,
+                "totalSlots": total_slots,
+                "locked": false,
+            }),
+        )
+    } else {
+        match fetch_engine_json(&state, "/health", 2500).await {
+            Ok(h) => {
+                let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok")
+                    || h.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                let st_label = h
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(if ok { "ok" } else { "loading" });
+                json_response(
+                    if ok {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    json!({
+                        "ok": ok,
+                        "status": st_label,
+                        "backendReady": ok,
+                        "engine": "oflo-engine",
+                        "router": "jstack-router",
+                        "daemonEpoch": state.daemon_epoch,
+                        "role": role,
+                        "routingMode": routing_mode.as_str(),
+                        "model": meta.tag,
+                        "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                        "freeSlots": free_slots,
+                        "totalSlots": total_slots,
+                        "locked": false,
+                    }),
+                )
             }
-        }),
-    );
-    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+            Err(e) => json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "status": "unavailable",
+                    "backendReady": false,
+                    "engine": "oflo-engine",
+                    "router": "jstack-router",
+                    "daemonEpoch": state.daemon_epoch,
+                    "role": role,
+                    "routingMode": routing_mode.as_str(),
+                    "model": meta.tag,
+                    "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                    "freeSlots": free_slots,
+                    "totalSlots": total_slots,
+                    "locked": false,
+                    "error": e,
+                    "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
+                }),
+            ),
+        }
+    };
+    stamp_routing_headers(&mut resp, routing_mode, &tier);
     resp
 }
 
@@ -1643,6 +1475,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 "ok": !lock.locked,
                 "engine": "oflo-netcode-cluster",
                 "router": "rust",
+                "daemonEpoch": state.daemon_epoch,
                 "role": role,
                 "routingMode": routing_mode.as_str(),
                 "model": meta.tag,
@@ -1666,38 +1499,6 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
             }),
         );
     }
-    if let Some(ref embedded) = state.embedded_engine {
-        let info = read_active_model_info(&state);
-        let meta = state.effective_model_meta();
-        return json_response(
-            if lock.locked { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK },
-            json!({
-                "ok": !lock.locked,
-                "engine": "oflo-engine-in-process-v8",
-                "router": "rust",
-                "role": role,
-                "routingMode": routing_mode.as_str(),
-                "model": meta.tag,
-                "arch": embedded.engine().plan.hyper.raw_arch_name,
-                "upstream": "in-process-v8",
-                "digest": meta.digest,
-                "version": info.version,
-                "freeSlots": free_slots,
-                "totalSlots": total_slots,
-                "slotCtxCap": state.slot_ctx_cap,
-                "locked": lock.locked,
-                "lockReason": lock.reason,
-                "trainingPid": lock.training_pid,
-                "trainingPidAlive": lock.training_pid_alive,
-                "cacheHits": cache_hits,
-                "cacheMisses": cache_misses,
-                "cacheEntries": cache_entries,
-                "cacheBytes": cache_bytes,
-                "clusterActive": false,
-                "cluster": cluster_json
-            }),
-        );
-    }
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
             let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok")
@@ -1713,8 +1514,9 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
                 json!({
                     "ok": ok,
-                    "engine": if pool_clustered { "oflo-cluster-pool" } else { "llama-server" },
+                    "engine": if pool_clustered { "oflo-cluster-pool" } else { "oflo-engine" },
                     "router": "rust",
+                    "daemonEpoch": state.daemon_epoch,
                     "role": role,
                     "routingMode": routing_mode.as_str(),
                     "model": meta.tag,
@@ -1745,6 +1547,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 "ok": false,
                 "engine": "oflo-engine",
                 "router": "rust",
+                "daemonEpoch": state.daemon_epoch,
                 "role": role,
                 "routingMode": routing_mode.as_str(),
                 "freeSlots": free_slots,
@@ -2091,18 +1894,16 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
         .and_then(|v| v.get("loadMode").and_then(Value::as_str).map(str::to_string))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.cfg.load_mode.clone());
-    let embedded_active = state.embedded_engine.is_some();
     json_response(
         StatusCode::OK,
         json!({
             "engine": if cluster_active {
                 "oflo-netcode-cluster"
-            } else if embedded_active {
-                "oflo-engine-in-process-v8"
             } else {
-                "llama-server"
+                "oflo-engine"
             },
-            "engineMode": if embedded_active { "in-process-v8" } else { "external-http" },
+            "engineMode": "external-http",
+            "daemonEpoch": state.daemon_epoch,
             "inProcessVerifyReady": state.cluster_bridge.has_in_process_verify_backend(),
             "router": "rust",
             "role": role,
@@ -2328,353 +2129,6 @@ async fn handle_router_cluster_config(
     )
 }
 
-async fn handle_ollama_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_ollama_common(state, headers, body, false).await
-}
-
-async fn handle_ollama_generate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_ollama_common(state, headers, body, true).await
-}
-
-async fn handle_ollama_common(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    raw_body: Bytes,
-    is_generate: bool,
-) -> Response {
-    let tier = extract_task_tier_header(&headers);
-    let routing_mode = state.effective_routing_mode();
-    let mut resp = handle_ollama_common_inner(state, headers, raw_body, is_generate).await;
-    stamp_routing_headers(&mut resp, routing_mode, &tier);
-    resp
-}
-
-async fn handle_ollama_common_inner(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    raw_body: Bytes,
-    is_generate: bool,
-) -> Response {
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
-    if lock.locked {
-        return json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({
-                "error": "training_active",
-                "code": "training_active",
-                "reason": lock.reason,
-                "retryable": true
-            }),
-        );
-    }
-    let mut body: Value = if raw_body.is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_slice(&raw_body) {
-            Ok(v) => v,
-            Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
-        }
-    };
-
-    let req_model = state.effective_request_model(&body);
-
-    // Empty prewarm request on /api/generate
-    if is_generate {
-        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-        if prompt.is_empty() {
-            if state.embedded_engine.is_some() || state.cluster_bridge.is_active() {
-                return json_response(
-                    StatusCode::OK,
-                    json!({
-                        "model": req_model,
-                        "created_at": iso_now(),
-                        "response": "",
-                        "done": true,
-                        "done_reason": "load"
-                    }),
-                );
-            }
-            return match fetch_engine_json(&state, "/health", 3000).await {
-                Ok(_) => json_response(
-                    StatusCode::OK,
-                    json!({
-                        "model": req_model,
-                        "created_at": iso_now(),
-                        "response": "",
-                        "done": true,
-                        "done_reason": "load"
-                    }),
-                ),
-                Err(_) => json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({
-                        "error": "oflo-engine offline",
-                        "errorCode": oflo_core::OfloErrorCode::EngineUnavailable.as_str(),
-                        "hint": oflo_core::OfloErrorCode::EngineUnavailable.default_hint(),
-                        "retryable": true
-                    }),
-                ),
-            };
-        }
-        let mut msgs = Vec::new();
-        if let Some(sys) = body.get("system").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            msgs.push(json!({ "role": "system", "content": sys }));
-        }
-        msgs.push(json!({ "role": "user", "content": prompt }));
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("messages".to_string(), Value::Array(msgs));
-        }
-    }
-
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let active_digest = state.effective_cache_digest();
-    let endpoint_tag = if is_generate { "ollama_generate" } else { "ollama_chat" };
-    let cache_key = build_cache_key(endpoint_tag, &headers, &body, &active_digest, want_stream);
-    if let Some(ref ck) = cache_key {
-        if let Some(hit) = state.response_cache.get(ck) {
-            return cached_http_response(hit);
-        }
-    }
-
-    let max_tokens = body
-        .get("options")
-        .and_then(|o| o.get("num_predict"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let lane = resolve_lane(&headers, max_tokens);
-    let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
-
-    if state.cluster_bridge.is_active() {
-        if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
-            return json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({ "error": err.code(), "message": err.to_string() }),
-            );
-        }
-        let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        let slot_id = slot_guard.slot_id();
-        let cache_arc = Arc::clone(&state.response_cache);
-        let cache_cb = cache_key.map(|ck| {
-            move |ct: String, bytes: Bytes| {
-                cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
-            }
-        });
-        let kind = if is_generate {
-            ClusterEndpointKind::OllamaGenerate
-        } else {
-            ClusterEndpointKind::OllamaChat
-        };
-        return state
-            .cluster_bridge
-            .handle_cluster_inference(
-                kind,
-                &body,
-                raw_body,
-                &headers,
-                req_model,
-                want_stream,
-                state.slot_ctx_cap as usize,
-                slot_id,
-                slot_guard,
-                &state.client,
-                cache_cb,
-            )
-            .await;
-    }
-
-    if let Some(ref embedded) = state.embedded_engine {
-        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        return embedded
-            .dispatch_ollama(&body, is_generate, want_stream, &req_model, max_tokens as usize)
-            .await;
-    }
-
-    let has_sticky_prefix = prefix_hash.is_some();
-    let t0 = Instant::now();
-    let dispatch_res = state
-        .multi_node_pool
-        .dispatch_upstream(
-            &state.client,
-            lane,
-            prefix_hash.as_deref(),
-            "/v1/chat/completions",
-            want_stream,
-            |slot_id| {
-                build_llama_payload_from_ollama_opt(
-                    &body,
-                    has_sticky_prefix.then_some(slot_id),
-                    &state,
-                )
-            },
-        )
-        .await;
-
-    let up = match dispatch_res {
-        Ok(u) => u,
-        Err(e) => return engine_unavailable_ollama_with_code(e.code(), &e.detail()),
-    };
-
-    match up {
-        PoolUpstreamResponse::Buffered {
-            guard,
-            status,
-            body: resp_bytes,
-            elapsed,
-            ..
-        } => {
-            if !status.is_success() {
-                drop(guard);
-                let err_text = String::from_utf8_lossy(&resp_bytes);
-                let trimmed: String = err_text.chars().take(500).collect();
-                return json_response(
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                    json!({ "error": trimmed }),
-                );
-            }
-            let node_id = guard.node_id().to_string();
-            let j: Value = match serde_json::from_slice(&resp_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    drop(guard);
-                    return json_response(
-                        StatusCode::BAD_GATEWAY,
-                        json!({ "error": format!("Upstream parse error: {e}") }),
-                    );
-                }
-            };
-            if let Some(tps) = extract_tok_per_sec_from_json(&j, elapsed) {
-                guard.record_tok_per_sec(tps);
-            }
-            drop(guard);
-
-            let choice = j.get("choices").and_then(|c| c.get(0)).cloned().unwrap_or_else(|| json!({}));
-            let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
-            let total_ns = t0.elapsed().as_nanos() as u64;
-            let mut out = ollama_timing_fields(j.get("timings"), j.get("usage"), total_ns);
-            out.insert("model".to_string(), json!(req_model));
-            out.insert("created_at".to_string(), json!(iso_now()));
-            out.insert("done".to_string(), json!(true));
-            out.insert(
-                "done_reason".to_string(),
-                json!(choice.get("finish_reason").and_then(|v| v.as_str()).unwrap_or("stop")),
-            );
-            if is_generate {
-                out.insert("response".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
-            } else {
-                let mut out_msg = Map::new();
-                out_msg.insert("role".to_string(), json!(msg.get("role").and_then(|v| v.as_str()).unwrap_or("assistant")));
-                out_msg.insert("content".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
-                if let Some(think) = msg.get("reasoning_content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    out_msg.insert("thinking".to_string(), json!(think));
-                }
-                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()).and_then(|a| convert_tool_calls_to_ollama(a)) {
-                    out_msg.insert("tool_calls".to_string(), tcs);
-                }
-                out.insert("message".to_string(), Value::Object(out_msg));
-            }
-            let out_val = Value::Object(out);
-            if let Some(ck) = cache_key {
-                if let Ok(bytes) = serde_json::to_vec(&out_val) {
-                    state.response_cache.put(
-                        ck,
-                        CachedResponse {
-                            content_type: "application/json; charset=utf-8".to_string(),
-                            body: Bytes::from(bytes),
-                        },
-                    );
-                }
-            }
-            let mut resp = json_response(StatusCode::OK, out_val);
-            resp.headers_mut().insert("X-Aide-Cache", HeaderValue::from_static("MISS"));
-            if let Ok(hv) = HeaderValue::from_str(&node_id) {
-                resp.headers_mut().insert("X-Oflo-Backend-Node", hv);
-            }
-            resp
-        }
-        PoolUpstreamResponse::Stream {
-            guard,
-            first_chunk,
-            stream,
-            started_at,
-            ..
-        } => {
-            let node_id = guard.node_id().to_string();
-            // Streaming SSE -> Ollama NDJSON via shared translator; dropping receiver cancels task & drops BackendSlotGuard immediately!
-            let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-            let cache_arc = Arc::clone(&state.response_cache);
-            tokio::spawn(async move {
-                let summary = translate_openai_sse_to_ollama_ndjson(
-                    stream,
-                    first_chunk,
-                    &req_model,
-                    is_generate,
-                    t0,
-                    cache_key.as_ref().map(|_| CACHE_MAX_ENTRY_BYTES),
-                    &tx,
-                )
-                .await;
-
-                if let Some(err_detail) = summary.stream_err {
-                    guard.mark_degraded();
-                    let err_line = format_post_first_token_ollama_error(
-                        &req_model,
-                        &iso_now(),
-                        guard.node_id(),
-                        &err_detail,
-                    );
-                    let _ = tx.send(Ok(err_line)).await;
-                    return;
-                }
-
-                let elapsed = started_at.elapsed();
-                if let Some(tps) = summary
-                    .last_timings
-                    .as_ref()
-                    .and_then(|t| t.get("predicted_per_second"))
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .or_else(|| {
-                        let toks = summary
-                            .last_usage
-                            .as_ref()
-                            .and_then(|u| u.get("completion_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(summary.token_events);
-                        let secs = elapsed.as_secs_f64();
-                        (toks > 0 && secs > 1e-4).then_some(toks as f64 / secs)
-                    })
-                {
-                    guard.record_tok_per_sec(tps);
-                }
-
-                if let (Some(ck), Some(cached_bytes)) = (cache_key, summary.cached_bytes) {
-                    cache_arc.put(
-                        ck,
-                        CachedResponse {
-                            content_type: "application/x-ndjson; charset=utf-8".to_string(),
-                            body: Bytes::from(cached_bytes),
-                        },
-                    );
-                }
-                drop(guard);
-            });
-
-            let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header("X-Aide-Cache", "MISS");
-            if let Ok(hv) = HeaderValue::from_str(&node_id) {
-                builder = builder.header("X-Oflo-Backend-Node", hv);
-            }
-            builder.body(Body::from_stream(stream)).unwrap_or_else(|e| {
-                engine_unavailable_ollama_with_code("response_build_error", &e.to_string())
-            })
-        }
-    }
-}
-
 fn forward_openai_pool_response(
     state: &Arc<AppState>,
     dispatch_res: Result<PoolUpstreamResponse, PoolDispatchError>,
@@ -2898,7 +2352,7 @@ fn forward_openai_pool_response(
             });
             let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
             builder.body(Body::from_stream(stream)).unwrap_or_else(|e| {
-                engine_unavailable_ollama_with_code("response_build_error", &e.to_string())
+                engine_unavailable_openai_with_code("response_build_error", &e.to_string())
             })
         }
     }
@@ -2979,14 +2433,6 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
                 &state.client,
                 cache_cb,
             )
-            .await;
-    }
-
-    if let Some(ref embedded) = state.embedded_engine {
-        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        let req_model = state.effective_request_model(&body);
-        return embedded
-            .dispatch_openai(&body, true, want_stream, &req_model, max_tokens as usize)
             .await;
     }
 
@@ -3111,14 +2557,6 @@ async fn handle_openai_completions_inner(
             .await;
     }
 
-    if let Some(ref embedded) = state.embedded_engine {
-        let _slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
-        let req_model = state.effective_request_model(&body);
-        return embedded
-            .dispatch_openai(&body, false, want_stream, &req_model, max_tokens as usize)
-            .await;
-    }
-
     let has_sticky_prefix = prefix_hash.is_some();
     let resolved_model = state.effective_request_model(&body);
     let dispatch_res = state
@@ -3171,7 +2609,7 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         .unwrap_or_else(|| "/".to_string());
     let pathname = req.uri().path().to_string();
     let tier = extract_task_tier_header(req.headers());
-    let stamp_proxied = pathname.starts_with("/v1/") || pathname.starts_with("/api/");
+    let stamp_proxied = pathname.starts_with("/v1/");
     let allow_passthrough = pathname.starts_with("/v1/")
         || matches!(
             pathname.as_str(),
@@ -3179,29 +2617,6 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         );
     if !allow_passthrough {
         return json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }));
-    }
-
-    if let Some(ref embedded) = state.embedded_engine {
-        if pathname == "/metrics" {
-            let body = embedded.render_prometheus_metrics();
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Body::from(body))
-                .unwrap();
-        }
-        if pathname == "/health" {
-            return json_response(
-                StatusCode::OK,
-                json!({
-                    "status": "ok",
-                    "engine": "oflo-engine-in-process-v8",
-                    "model": embedded.model_tag(),
-                    "arch": embedded.engine().plan.hyper.raw_arch_name,
-                }),
-            );
-        }
     }
 
     let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path_and_query);
@@ -3364,33 +2779,11 @@ async fn main() {
         }
     });
 
-    let want_in_process_v8 = cfg.engine_mode.eq_ignore_ascii_case("in-process-v8")
-        || env::var("OFLO_ROUTER_IN_PROCESS_V8")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on"));
-    let embedded_engine = if want_in_process_v8 {
-        let model_path = env::var("OFLO_ROUTER_MODEL_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| cfg.model_path.clone());
-        if !model_path.trim().is_empty() && Path::new(&model_path).exists() {
-            match EmbeddedOfloEngine::load_from_gguf(Path::new(&model_path), cfg.model_tag.clone())
-            {
-                Ok(eng) => {
-                    cluster_bridge
-                        .attach_in_process_verify_backend(eng.verify_backend(), eng.token_decoder());
-                    Some(eng)
-                }
-                Err(e) => {
-                    eprintln!("[jstack-router] in-process-v8 load failed (falling back to external HTTP): {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let daemon_epoch: u64 = env::var("OFLO_DAEMON_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
 
     let state = Arc::new(AppState {
         cfg,
@@ -3398,12 +2791,12 @@ async fn main() {
         oflo_store,
         engine_host: engine_host.clone(),
         engine_port,
+        daemon_epoch,
         max_slots,
         slot_ctx_cap,
         scheduler: SlotScheduler::new(max_slots),
         multi_node_pool: MultiNodeSlotPool::new_solo(&engine_host, engine_port, max_slots),
         client,
-        vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
         active_model_cache: Mutex::new(None),
         mtp_cache: Mutex::new(None),
@@ -3411,7 +2804,6 @@ async fn main() {
         strata_cal_tx: Some(strata_cal_tx),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
-        embedded_engine,
         radix_affinity: Arc::new(radix_affinity::RadixAffinityRouter::new(Arc::new(
             radix_affinity::RadixAffinityIndex::new(),
         ))),
@@ -3439,7 +2831,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("jstack-router failed to bind {sock_addr}: {e}"));
     let actual_addr = listener.local_addr().unwrap_or(sock_addr);
     println!(
-        "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots})"
+        "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots}, daemon_epoch={daemon_epoch})"
     );
     use axum::serve::ListenerExt;
     let tuned = listener.tap_io(|stream| {
@@ -3453,15 +2845,36 @@ async fn main() {
     .expect("axum serve failed");
 }
 
+fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Result<(), Response> {
+    let role = state
+        .load_live_oflo_config()
+        .map(|c| c.effective_connectivity_role())
+        .unwrap_or(ConnectivityRole::LanHost);
+    let policy = if role == ConnectivityRole::Standalone {
+        LanAddressPolicy::loopback_only()
+    } else {
+        LanAddressPolicy::private_lan_and_direct_ethernet()
+    };
+    policy.check_http_peer(peer_ip)
+}
+
+async fn router_lan_policy_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
 fn build_router_app(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/api/version", get(handle_api_version))
-        .route("/api/tags", get(handle_api_tags))
-        .route("/api/ps", get(handle_api_ps))
-        .route("/api/show", post(handle_api_show))
-        .route("/api/chat", post(handle_ollama_chat))
-        .route("/api/generate", post(handle_ollama_generate))
         .route("/v1/models", get(handle_openai_models))
+        .route("/v1/health", get(handle_v1_health))
         .route("/v1/chat/completions", post(handle_openai_chat))
         .route("/v1/completions", post(handle_openai_completions))
         .route("/router/health", get(handle_router_health))
@@ -3471,6 +2884,10 @@ fn build_router_app(state: Arc<AppState>) -> Router {
         .route("/internal/cluster/reconfiguring", post(handle_internal_cluster_reconfiguring))
         .route("/internal/cluster/pool-stats", get(handle_internal_cluster_pool_stats))
         .fallback(any(handle_fallback))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            router_lan_policy_middleware,
+        ))
         .with_state(state)
 }
 

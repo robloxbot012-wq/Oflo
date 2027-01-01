@@ -197,7 +197,7 @@
                            Margin="0,0,0,8"/>
 
                 <TextBlock x:Name="UnpairedGateBodyText"
-                           Text="Local Ollama models and GPU slots are hidden while this PC runs in Client mode so you never edit the wrong computer. Pair your Main Server in Network &amp; Cluster to manage its models and context window."
+                           Text="Local GGUF models and GPU slots are hidden while this PC runs in Client mode so you never edit the wrong computer. Pair your Main Server in Network &amp; Cluster to manage its models and context window."
                            Style="{DynamicResource TypeCallout}"
                            TextAlignment="Center"
                            TextWrapping="Wrap"/>
@@ -279,7 +279,7 @@
                         <Button x:Name="RefreshModelsBtn"
                                 Grid.Column="2"
                                 Content="Refresh"
-                                ToolTip="Rescan Ollama, Hugging Face, LM Studio, and local GGUF model folders"
+                                ToolTip="Rescan configured GGUF model folders and sync with :11438 control plane"
                                 Style="{DynamicResource AppleSecondaryButton}"
                                 Padding="12,5"
                                 MinHeight="28"
@@ -376,37 +376,80 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Clean Orthographic Inline Model Pull -->
+                    <!-- Incomplete Multi-Shard Warning Banner -->
+                    <Border x:Name="IncompleteShardsBanner"
+                            Background="{DynamicResource TintWarningBg}"
+                            BorderBrush="{DynamicResource SignalWarning}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="12,8"
+                            Margin="0,10,0,0"
+                            Visibility="Collapsed">
+                        <TextBlock x:Name="IncompleteShardsBannerText"
+                                   Text=""
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource SignalWarning}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
+                    <!-- Native HuggingFace GGUF Inspect + Resumable Multi-Shard Download -->
                     <Border BorderBrush="{DynamicResource BorderHairline}" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,12,0,0">
                         <StackPanel>
                             <Grid>
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="110"/>
+                                    <ColumnDefinition Width="116"/>
                                     <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="6"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0"
-                                           Text="Pull Model"
+                                           Text="HuggingFace GGUF"
                                            Style="{DynamicResource TypeBody}"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center"/>
                                 <TextBox x:Name="PullTagBox"
                                          Grid.Column="1"
                                          Style="{StaticResource TerminalInputStyle}"
-                                         ToolTip="Example: qwen2.5-coder:14b or llama3.2:3b"/>
-                                <Button x:Name="PullModelBtn"
+                                         ToolTip="Enter a HuggingFace repo ID (e.g. bartowski/OLMoE-1B-7B-0924-Instruct-GGUF or Qwen/Qwen2.5-Coder-7B-Instruct-GGUF)"/>
+                                <Button x:Name="InspectHfBtn"
                                         Grid.Column="3"
-                                        Content="Pull Model"
+                                        Content="Inspect"
                                         Style="{DynamicResource AppleSecondaryButton}"
+                                        motion:FluidBehaviors.PressScaleEnabled="True"
+                                        Click="InspectHf_Click"/>
+                                <Button x:Name="PullModelBtn"
+                                        Grid.Column="5"
+                                        Content="Download"
+                                        Style="{DynamicResource ApplePrimaryButton}"
                                         motion:FluidBehaviors.PressScaleEnabled="True"
                                         Click="PullModel_Click"/>
                             </Grid>
-                            <TextBlock Text="Downloads on CPU port :11440 without interrupting active GPU inference."
+
+                            <!-- Selectable Quant / Multi-Shard Picker populated by Inspect -->
+                            <Grid x:Name="HfQuantPickerRow" Margin="0,8,0,0" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="116"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="Quantization"
+                                           Style="{DynamicResource TypeCaption}"
+                                           VerticalAlignment="Center"/>
+                                <ComboBox x:Name="HfQuantPickerCombo"
+                                          Grid.Column="1"
+                                          Style="{StaticResource TerminalComboBoxStyle}"
+                                          FontFamily="{StaticResource MonoFontFamily}"
+                                          FontSize="11.5"/>
+                            </Grid>
+
+                            <TextBlock Text="Downloads all required GGUF shards natively via :11438 with HTTP Range resume and SHA-256 verification without interrupting active inference."
                                        theming:SettingsDisclosure.IsAdvanced="True"
                                        Visibility="Collapsed"
                                        Style="{DynamicResource TypeCaption}"
-                                       Margin="110,6,0,0"
+                                       Margin="116,6,0,0"
                                        TextWrapping="Wrap"/>
 
                             <Border x:Name="PullProgressPanel"
@@ -618,6 +661,42 @@
                         </StackPanel>
                     </Border>
                 </StackPanel>
+            </Border>
+
+            <!-- Explicit Unsaved Pending Changes Bar (Replaces silent close-to-save) -->
+            <Border x:Name="PendingChangesBar"
+                    Background="{DynamicResource TintWarningBg}"
+                    BorderBrush="{DynamicResource SignalWarning}"
+                    BorderThickness="1"
+                    CornerRadius="{StaticResource RadiusControl}"
+                    Padding="14,9"
+                    Margin="0,0,0,8"
+                    Visibility="Collapsed">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="DiscardPendingBtn"
+                                Content="Discard"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="10,4"
+                                MinHeight="26"
+                                Margin="0,0,8,0"
+                                Click="DiscardPending_Click"/>
+                        <Button x:Name="ApplyPendingBtn"
+                                Content="Apply Changes"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                Padding="12,4"
+                                MinHeight="26"
+                                Click="ApplyEngine_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="PendingChangesText"
+                               Text="Unsaved model or engine settings — click Apply Changes or Discard."
+                               Style="{DynamicResource TypeCaption}"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource SignalWarning}"
+                               VerticalAlignment="Center"
+                               TextWrapping="Wrap"
+                               Margin="0,0,12,0"/>
+                </DockPanel>
             </Border>
 
             <!-- Apply & Rollback Status Bar -->

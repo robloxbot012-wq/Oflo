@@ -739,7 +739,7 @@ mod tests {
             &preset_qwen3_30b_a3b_iq4_xs(),
         );
         let topo = hardware_preset_cluster_server24_host16();
-        let caps = StrataBinaryCaps::oflo_v8_blackwell(PathBuf::from("oflo-engine.exe"));
+        let caps = StrataBinaryCaps::oflo_engine_native(PathBuf::from("oflo-engine.exe"));
         let plan = solve_topology_plan(&geom, &topo, &StrataSolvePolicy::default(), &caps, None);
 
         let args = emit_oflo_v8_engine_args(&plan, "127.0.0.1", 11436, "model.gguf");

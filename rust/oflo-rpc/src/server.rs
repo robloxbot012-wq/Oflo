@@ -949,6 +949,15 @@ impl StageExecutor for PassthroughStageExecutor {
     }
 
     fn load_plan(&self, plan: &LoadPlanRequest) -> Result<LoadPlanResponse, (RpcErrorCode, String)> {
+        if plan.layer_start >= plan.layer_end {
+            return Err((
+                RpcErrorCode::InvalidRequest,
+                format!(
+                    "invalid stage layer range [{}..{}): layer_start must be < layer_end",
+                    plan.layer_start, plan.layer_end
+                ),
+            ));
+        }
         let resp = LoadPlanResponse {
             stage_id: plan.stage_id,
             layer_start: plan.layer_start,
@@ -1034,12 +1043,15 @@ impl StageExecutor for PassthroughStageExecutor {
 #[derive(Debug, Default)]
 pub struct RpcServerMetrics {
     pub connections_accepted: AtomicU64,
+    pub connections_rejected_untrusted: AtomicU64,
     pub active_connections: AtomicU64,
     pub frames_processed: AtomicU64,
     pub forward_stage_frames: AtomicU64,
     pub kv_rollback_frames: AtomicU64,
     pub checkpoint_ssm_frames: AtomicU64,
     pub frames_rejected_epoch: AtomicU64,
+    pub protocol_errors: AtomicU64,
+    pub unexpected_eof_drops: AtomicU64,
     pub bytes_rx: AtomicU64,
     pub bytes_tx: AtomicU64,
     pub hops_zero_alloc: AtomicU64,
@@ -1140,6 +1152,9 @@ pub async fn spawn_rpc_server(
                     match accepted {
                         Ok((stream, peer)) => {
                             if !is_trusted_rpc_peer_ip(peer.ip()) {
+                                metrics_clone
+                                    .connections_rejected_untrusted
+                                    .fetch_add(1, Ordering::Relaxed);
                                 drop(stream);
                                 continue;
                             }
@@ -1203,8 +1218,47 @@ async fn handle_connection(
         let tx_reallocs_before = tx_buf.realloc_count();
         let scratch_cap_before = legacy_scratch.capacity();
 
-        let Some(header) = rx_reader.next_frame(&mut stream, &mut shutdown_rx).await? else {
-            return Ok(());
+        let header = match rx_reader.next_frame(&mut stream, &mut shutdown_rx).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                match &err {
+                    ProtocolError::Io(io_err)
+                        if io_err.kind() == io::ErrorKind::UnexpectedEof =>
+                    {
+                        metrics
+                            .unexpected_eof_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    ProtocolError::BadMagic(_)
+                    | ProtocolError::UnsupportedVersion(_)
+                    | ProtocolError::UnknownOpKind(_)
+                    | ProtocolError::UnknownWireDtype(_)
+                    | ProtocolError::PayloadTooLarge { .. }
+                    | ProtocolError::InvalidPayload(_) => {
+                        metrics.protocol_errors.fetch_add(1, Ordering::Relaxed);
+                        let synth = RpcStageFrameHeader::new(
+                            OpKind::ResponseErr,
+                            epoch.load(Ordering::Acquire),
+                        );
+                        let _ = write_error_frame(
+                            &mut stream,
+                            &synth,
+                            epoch.load(Ordering::Acquire),
+                            RpcErrorCode::InvalidRequest,
+                            format!("OFRP framing error: {err}"),
+                            tx_buf,
+                            legacy_scratch,
+                            &metrics,
+                        )
+                        .await;
+                    }
+                    _ => {
+                        metrics.protocol_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return Err(err);
+            }
         };
         let plen = header.payload_bytes as usize;
         metrics
@@ -1264,8 +1318,65 @@ async fn handle_connection(
                 write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
             }
             OpKind::LoadPlan => match serde_json::from_slice::<LoadPlanRequest>(req_payload) {
+                Ok(plan_req) if plan_req.layer_start >= plan_req.layer_end => {
+                    write_error_frame(
+                        &mut stream,
+                        &header,
+                        active_epoch,
+                        RpcErrorCode::InvalidRequest,
+                        format!(
+                            "invalid LoadPlan stage layer range [{}..{}): layer_start must be < layer_end",
+                            plan_req.layer_start, plan_req.layer_end
+                        ),
+                        tx_buf,
+                        legacy_scratch,
+                        &metrics,
+                    )
+                    .await?;
+                }
                 Ok(plan_req) => match executor.load_plan(&plan_req) {
                     Ok(plan_resp) => {
+                        if plan_resp.layer_start != plan_req.layer_start
+                            || plan_resp.layer_end != plan_req.layer_end
+                        {
+                            write_error_frame(
+                                &mut stream,
+                                &header,
+                                active_epoch,
+                                RpcErrorCode::InvalidRequest,
+                                format!(
+                                    "LoadPlan stage range mismatch: requested [{}..{}), worker returned [{}..{})",
+                                    plan_req.layer_start,
+                                    plan_req.layer_end,
+                                    plan_resp.layer_start,
+                                    plan_resp.layer_end
+                                ),
+                                tx_buf,
+                                legacy_scratch,
+                                &metrics,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        if plan_req.contract_digest != [0u8; 32]
+                            && plan_resp.contract_digest != plan_req.contract_digest
+                        {
+                            write_error_frame(
+                                &mut stream,
+                                &header,
+                                active_epoch,
+                                RpcErrorCode::ContractMismatch,
+                                format!(
+                                    "LoadPlan contract_digest mismatch for stage {}: worker digest does not match coordinator contract",
+                                    plan_req.stage_id
+                                ),
+                                tx_buf,
+                                legacy_scratch,
+                                &metrics,
+                            )
+                            .await?;
+                            continue;
+                        }
                         legacy_scratch.clear();
                         let _ = serde_json::to_writer(&mut *legacy_scratch, &plan_resp);
                         tx_buf.write_payload(legacy_scratch)?;

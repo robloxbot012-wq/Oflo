@@ -17,6 +17,9 @@ use tokio::sync::broadcast;
 /// Background lease reaper tick interval (250 ms guarantees sub-second expiry detection).
 pub const REAPER_INTERVAL_MS: u64 = 250;
 
+/// Minimum consecutive healthy heartbeats before promoting a remote worker into RPC placement.
+pub const PROMOTION_HYSTERESIS_HEARTBEATS: u32 = 2;
+
 /// Grace window during which a momentarily expired wired training lease can reconnect and retain
 /// its in-flight `TrainShard`/`TrainPipelineStage`/`TrainEvalOffload` without killing its worker.
 pub const GRACE_RECONNECT_WINDOW_SEC: i64 = 10;
@@ -416,6 +419,7 @@ impl ClusterLeaseRegistry {
                     coordinator_route_ip: coordinator_route_ip.or_else(|| prev.as_ref().and_then(|p| p.coordinator_route_ip.clone())),
                     last_rtt_ms: last_rtt_ms.or_else(|| prev.as_ref().and_then(|p| p.last_rtt_ms)),
                     device_slot_id,
+                    consecutive_healthy_heartbeats: 0,
                     capability: cap.clone(),
                 };
                 map.insert(cap.node_id.clone(), rec.clone());
@@ -468,6 +472,13 @@ impl ClusterLeaseRegistry {
                 };
 
                 let sync_coupling = infer_sync_coupling(effective_link_class, &work_unit);
+                let next_healthy_streak = if was_active {
+                    prev.as_ref()
+                        .map(|p| p.consecutive_healthy_heartbeats.saturating_add(1))
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
                 let rec = ClusterLeaseRecord {
                     node_id: cap.node_id.clone(),
                     lease_state: LeaseState::Active,
@@ -485,6 +496,7 @@ impl ClusterLeaseRegistry {
                     coordinator_route_ip: coordinator_route_ip.or_else(|| prev.as_ref().and_then(|p| p.coordinator_route_ip.clone())),
                     last_rtt_ms: last_rtt_ms.or_else(|| prev.as_ref().and_then(|p| p.last_rtt_ms)),
                     device_slot_id,
+                    consecutive_healthy_heartbeats: next_healthy_streak,
                     capability: cap.clone(),
                 };
                 map.insert(cap.node_id.clone(), rec.clone());
@@ -544,6 +556,7 @@ impl ClusterLeaseRegistry {
                 rec.assigned_inference_role = InferenceRole::Offline;
                 rec.active_work_unit_id = None;
                 rec.assigned_work_unit = WorkUnitSpec::Standby;
+                rec.consecutive_healthy_heartbeats = 0;
                 rec.capability.contribute_hardware = false;
                 rec.capability.last_heartbeat_utc = now;
                 Some(rec.clone())
@@ -935,26 +948,34 @@ mod tests {
     }
 
     #[test]
-    fn lease_ttl_clamps_6_to_15_and_enforces_epoch_409_fencing() {
-        let reg = ClusterLeaseRegistry::new(12);
-        assert_eq!(clamp_lease_ttl_sec(1), 6);
-        assert_eq!(clamp_lease_ttl_sec(12), 12);
-        assert_eq!(clamp_lease_ttl_sec(90), 15);
+    fn lease_ttl_clamps_10_to_30_and_enforces_epoch_409_fencing() {
+        let reg = ClusterLeaseRegistry::new(20);
+        assert_eq!(clamp_lease_ttl_sec(1), 10);
+        assert_eq!(clamp_lease_ttl_sec(20), 20);
+        assert_eq!(clamp_lease_ttl_sec(90), 30);
 
         let now = Utc::now();
         let rec = reg
             .upsert_heartbeat(now, make_cap("w1", true), Some(1), Some(60))
             .expect("heartbeat ok");
         assert_eq!(rec.lease_state, LeaseState::Active);
-        assert_eq!(rec.lease_ttl_sec, 15);
-        assert_eq!(rec.expires_utc, now + ChronoDuration::seconds(15));
+        assert_eq!(rec.lease_ttl_sec, 30);
+        assert_eq!(rec.expires_utc, now + ChronoDuration::seconds(30));
+        assert_eq!(rec.consecutive_healthy_heartbeats, 1);
+        assert!(!rec.is_promoted_for_placement(), "1st heartbeat must require 2-heartbeat promotion hysteresis");
+
+        let rec2 = reg
+            .upsert_heartbeat(now + ChronoDuration::seconds(3), make_cap("w1", true), Some(1), Some(20))
+            .expect("2nd heartbeat ok");
+        assert_eq!(rec2.consecutive_healthy_heartbeats, 2);
+        assert!(rec2.is_promoted_for_placement(), "2nd consecutive healthy heartbeat must promote node");
 
         let next_epoch = reg.advance_epoch();
         assert_eq!(next_epoch, 2);
 
         // Stale epoch 1 must be fenced with LeaseFenceError (HTTP 409)
         let err = reg
-            .upsert_heartbeat(now, make_cap("w1", true), Some(1), Some(12))
+            .upsert_heartbeat(now, make_cap("w1", true), Some(1), Some(20))
             .expect_err("stale epoch must fail");
         assert_eq!(err.current_epoch, 2);
         assert_eq!(err.requested_epoch, 1);
@@ -1019,17 +1040,17 @@ mod tests {
 
     #[tokio::test]
     async fn background_250ms_reaper_expires_lease_automatically() {
-        let reg = Arc::new(ClusterLeaseRegistry::new(6));
+        let reg = Arc::new(ClusterLeaseRegistry::new(10));
         let mut rx = reg.subscribe();
         let now = Utc::now();
 
-        // Insert a lease that expires in 400ms by backdating issued time
+        // Insert a lease that expires in 400ms by backdating issued time (10s TTL - 9600ms = 400ms)
         let _ = reg
             .upsert_heartbeat(
-                now - ChronoDuration::milliseconds(5600),
+                now - ChronoDuration::milliseconds(9600),
                 make_cap("fast-drop", true),
                 None,
-                Some(6),
+                Some(10),
             )
             .unwrap();
         let _ = rx.try_recv(); // consume NodeJoined
@@ -1119,25 +1140,25 @@ mod tests {
     }
 
     #[test]
-    fn wifi_lease_ttl_25s_survives_18s_while_wired_12s_expires_at_13s_and_20s_wifi_grace() {
-        // v2.7 wired constants & clamp_lease_ttl_sec untouched
-        assert_eq!(MIN_LEASE_TTL_SEC, 6);
-        assert_eq!(DEFAULT_LEASE_TTL_SEC, 12);
-        assert_eq!(MAX_LEASE_TTL_SEC, 15);
-        assert_eq!(clamp_lease_ttl_sec(25), 15);
+    fn wifi_lease_ttl_35s_survives_25s_while_wired_20s_expires_at_21s_and_20s_wifi_grace() {
+        // Link-aware lease TTLs: Wired 20s (10..=30s), Wi-Fi 35s (20..=45s)
+        assert_eq!(MIN_LEASE_TTL_SEC, 10);
+        assert_eq!(DEFAULT_LEASE_TTL_SEC, 20);
+        assert_eq!(MAX_LEASE_TTL_SEC, 30);
+        assert_eq!(clamp_lease_ttl_sec(40), 30);
 
-        // Link-class TTL resolution: Wi-Fi 25s (15..=30s), Wired 6..=15s
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, None, 12), 25);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(12), 12), 25);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(18), 12), 18);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(60), 12), 30);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, None, 12), 12);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, Some(30), 12), 15);
-        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetSwitch, Some(4), 12), 6);
+        // Link-class TTL resolution: Wi-Fi 35s (20..=45s), Wired 10..=30s
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, None, 20), 35);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(12), 20), 35);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(28), 20), 28);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(60), 20), 45);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, None, 20), 20);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, Some(40), 20), 30);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetSwitch, Some(4), 20), 10);
         assert_eq!(grace_reconnect_window_for_link(WireLinkClass::LanWifi), 20);
         assert_eq!(grace_reconnect_window_for_link(WireLinkClass::EthernetDirect), 10);
 
-        let reg = ClusterLeaseRegistry::new(12);
+        let reg = ClusterLeaseRegistry::new(20);
         let t0 = Utc::now();
 
         let wired_cap = make_cap("wired-peer", true);
@@ -1145,12 +1166,12 @@ mod tests {
         wifi_cap.link_class = WireLinkClass::LanWifi;
         wifi_cap.preferred_ip = "192.168.1.44".to_string();
 
-        let wired_rec = reg.upsert_heartbeat(t0, wired_cap.clone(), None, Some(12)).unwrap();
-        let wifi_rec = reg.upsert_heartbeat(t0, wifi_cap.clone(), None, Some(12)).unwrap();
-        assert_eq!(wired_rec.lease_ttl_sec, 12);
+        let wired_rec = reg.upsert_heartbeat(t0, wired_cap.clone(), None, Some(20)).unwrap();
+        let wifi_rec = reg.upsert_heartbeat(t0, wifi_cap.clone(), None, Some(20)).unwrap();
+        assert_eq!(wired_rec.lease_ttl_sec, 20);
         assert_eq!(wired_rec.effective_link_class, WireLinkClass::EthernetDirect);
         assert_eq!(wired_rec.sync_coupling, SyncCoupling::SynchronousWired);
-        assert_eq!(wifi_rec.lease_ttl_sec, 25);
+        assert_eq!(wifi_rec.lease_ttl_sec, 35);
         assert_eq!(wifi_rec.effective_link_class, WireLinkClass::LanWifi);
         assert_eq!(wifi_rec.sync_coupling, SyncCoupling::BoundedAsyncWifi);
 
@@ -1169,26 +1190,26 @@ mod tests {
         reg.assign_work_unit("wired-peer", TrainingTier::FullGpu, InferenceRole::Offline, Some("w1".into()), wu.clone());
         reg.assign_work_unit("wifi-peer", TrainingTier::FullGpu, InferenceRole::Offline, Some("w2".into()), wu.clone());
 
-        // At t0 + 13s: wired lease (12s) expires, Wi-Fi lease (25s) stays Active!
-        let exp_13 = reg.reap_expired(t0 + ChronoDuration::seconds(13));
-        assert_eq!(exp_13, vec!["wired-peer".to_string()]);
+        // At t0 + 21s: wired lease (20s) expires, Wi-Fi lease (35s) stays Active!
+        let exp_21 = reg.reap_expired(t0 + ChronoDuration::seconds(21));
+        assert_eq!(exp_21, vec!["wired-peer".to_string()]);
         assert_eq!(reg.get_lease("wired-peer").unwrap().lease_state, LeaseState::Expired);
         assert_eq!(reg.get_lease("wifi-peer").unwrap().lease_state, LeaseState::Active);
 
-        // At t0 + 18s: Wi-Fi lease still survives 18s silence!
-        assert!(reg.reap_expired(t0 + ChronoDuration::seconds(18)).is_empty());
-        assert_eq!(reg.active_leases(t0 + ChronoDuration::seconds(18)).len(), 1);
+        // At t0 + 28s: Wi-Fi lease still survives 28s silence!
+        assert!(reg.reap_expired(t0 + ChronoDuration::seconds(28)).is_empty());
+        assert_eq!(reg.active_leases(t0 + ChronoDuration::seconds(28)).len(), 1);
 
-        // At t0 + 25s: Wi-Fi lease expires into 20s grace window.
-        let exp_25 = reg.reap_expired(t0 + ChronoDuration::seconds(25));
-        assert_eq!(exp_25, vec!["wifi-peer".to_string()]);
+        // At t0 + 35s: Wi-Fi lease expires into 20s grace window.
+        let exp_35 = reg.reap_expired(t0 + ChronoDuration::seconds(35));
+        assert_eq!(exp_35, vec!["wifi-peer".to_string()]);
 
-        // Wired reconnects at t0 + 25s (12s after its expiry at t0+13s > 10s wired grace) -> Standby
-        let wired_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(25), wired_cap, None, Some(12)).unwrap();
+        // Wired reconnects at t0 + 35s (14s after its expiry at t0+21s > 10s wired grace) -> Standby
+        let wired_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(35), wired_cap, None, Some(20)).unwrap();
         assert_eq!(wired_rejoined.assigned_work_unit, WorkUnitSpec::Standby);
 
-        // Wi-Fi reconnects at t0 + 40s (15s after its expiry at t0+25s <= 20s Wi-Fi grace) -> work unit preserved!
-        let wifi_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(40), wifi_cap, None, None).unwrap();
+        // Wi-Fi reconnects at t0 + 50s (15s after its expiry at t0+35s <= 20s Wi-Fi grace) -> work unit preserved!
+        let wifi_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(50), wifi_cap, None, None).unwrap();
         assert_eq!(wifi_rejoined.assigned_work_unit, wu);
 
         // HeartbeatDirective emits coordinatorBaseUrl, effectiveLinkClass, and preferredDeltaFormat
@@ -1203,7 +1224,7 @@ mod tests {
         assert_eq!(dir.coordinator_base_url.as_deref(), Some("http://192.168.1.10:11438"));
         assert_eq!(dir.effective_link_class, Some(WireLinkClass::LanWifi));
         assert_eq!(dir.preferred_delta_format.as_deref(), Some("safetensors+zstd"));
-        assert_eq!(dir.lease_ttl_sec, 25);
+        assert_eq!(dir.lease_ttl_sec, 35);
     }
 
     #[test]

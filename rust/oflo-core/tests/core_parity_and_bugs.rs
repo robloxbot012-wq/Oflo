@@ -14,8 +14,8 @@ use oflo_core::graph_engine::{
     TelemetryEngine, TelemetryPollRequest,
 };
 use oflo_core::models::*;
-use oflo_core::ollama::{pull_via_http_endpoint, spawn_child_pipe_drainers, OllamaCatalogService, PipeRingBuffer};
 use oflo_core::pricing::ModelPricingService;
+use oflo_core::resilience::{spawn_child_pipe_drainers, PipeRingBuffer};
 use oflo_core::schedule::{
     is_within_window_naive, schedule_status_naive, ScheduleAction, ScheduleSupervisor,
 };
@@ -171,51 +171,8 @@ fn client_safe_remote_merge_preserves_client_local_fields() {
 }
 
 // ============================================================================
-// Bug 3: Native HTTP /api/pull NDJSON + >64 KB Pipe Drain + Upfront Exe Check
+// Bug 3: >64 KB Pipe Drain + Native GGUF Catalog Validation (Zero Ollama)
 // ============================================================================
-
-#[tokio::test]
-async fn bug3_mock_http_pull_ndjson_progress_and_cancel() {
-    use axum::{routing::post, Router};
-
-    let app = Router::new().route(
-        "/api/pull",
-        post(|| async {
-            let body = concat!(
-                r#"{"status":"pulling manifest"}"#, "\n",
-                r#"{"status":"pulling abc123","digest":"sha256:abc123","total":1000,"completed":250}"#, "\n",
-                r#"{"status":"pulling abc123","digest":"sha256:abc123","total":1000,"completed":750}"#, "\n",
-                r#"{"status":"verifying sha256 digest"}"#, "\n",
-                r#"{"status":"success"}"#, "\n"
-            );
-            body
-        }),
-    );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    let mut updates = Vec::new();
-    let res = pull_via_http_endpoint(
-        &format!("http://{addr}"),
-        "qwen2.5-coder:7b",
-        rx,
-        |st| updates.push(st),
-    )
-    .await;
-    assert!(res.is_ok(), "NDJSON pull failed: {res:?}");
-    assert!(updates.len() >= 4);
-    assert!(updates.iter().any(|u| u.completed_bytes == 250 && u.total_bytes == 1000 && (u.progress_pct - 25.0).abs() < 0.2));
-    assert!(updates.iter().any(|u| u.completed_bytes == 750 && (u.progress_pct - 75.0).abs() < 0.2));
-    assert_eq!(updates.last().unwrap().phase, "done");
-    assert_eq!(updates.last().unwrap().succeeded, Some(true));
-
-    srv.abort();
-}
 
 #[tokio::test]
 async fn bug3_pipe_drainer_handles_over_64kb_output_without_deadlock() {
@@ -250,13 +207,12 @@ async fn bug3_pipe_drainer_handles_over_64kb_output_without_deadlock() {
 }
 
 #[test]
-fn bug3_upfront_missing_ollama_exe_fails_synchronously() {
+fn bug3_native_gguf_catalog_rejects_empty_and_unknown_models() {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
-    // Validating invalid tags & missing binary
-    let cat = OllamaCatalogService::new(store);
-    assert!(cat.try_start_pull_model("bad;tag").is_err());
-    assert!(cat.try_start_pull_model("").is_err());
+    let cat = oflo_core::GgufCatalogService::new(store);
+    assert!(cat.find_model("", None, None).is_none());
+    assert!(cat.find_model("nonexistent-model", None, None).is_none());
 }
 
 // ============================================================================

@@ -6,9 +6,10 @@ using System.Threading.Tasks;
 namespace LocalAideMonitor.Services;
 
 /// <summary>
-/// Locates the bundled <c>scripts\install-dependencies.ps1</c> bootstrapper and runs the
-/// automated dependency setup wizard when core runtimes (llama-server.exe or training .venv)
-/// are missing on first launch or on demand from Settings -> General.
+/// Locates the bundled <c>scripts\install-dependencies.ps1</c> bootstrapper and checks ONLY core
+/// native Rust inference binaries (<c>oflo-engine.exe</c>, <c>oflo-rpc.exe</c>, <c>jstack-router.exe</c>,
+/// <c>oflo-mcp.exe</c>), <c>fatbins/</c>, and VC++ Redistributable. Python / PyTorch training venv
+/// is strictly opt-in via <see cref="IsTrainingRuntimePresent"/>.
 /// </summary>
 public static class DependencySetupService
 {
@@ -36,7 +37,10 @@ public static class DependencySetupService
         return null;
     }
 
-    public static bool AreCoreRuntimesPresent(string? userProfile = null, string? appBaseDirOverride = null)
+    public static bool AreCoreRuntimesPresent(
+        string? userProfile = null,
+        string? appBaseDirOverride = null,
+        string? systemDirOverride = null)
     {
         string home = !string.IsNullOrWhiteSpace(userProfile)
             ? userProfile!
@@ -47,15 +51,40 @@ public static class DependencySetupService
             ? appBaseDirOverride!
             : AppContext.BaseDirectory;
 
-        bool hasOfloEngine = ValidateOfloEngineRuntimes(home, exeDir);
-        bool hasVenv = PythonLocator.HasAnyTrainingVenv(home, exeDir);
-
-        return hasOfloEngine && hasVenv;
+        // Core runtime check: ONLY native Rust binaries + fatbins/ + VC++ Redist (Python training venv is strictly opt-in!)
+        bool hasRustCore = ValidateOfloEngineRuntimes(home, exeDir);
+        bool hasVcRedist = IsVcRedistPresent(exeDir, systemDirOverride);
+        return hasRustCore && hasVcRedist;
     }
 
     /// <summary>
-    /// Validates Oflo v8.1+ native inference runtimes (<c>oflo-engine.exe</c>, <c>oflo-rpc.exe</c>, and <c>fatbins/</c>)
-    /// without requiring legacy <c>strata/llama-server.exe</c> or <c>strata/ggml-rpc-server.exe</c>.
+    /// Checks opt-in Python/PyTorch LoRA training venv presence (only needed when user starts training).
+    /// </summary>
+    public static bool IsTrainingRuntimePresent(string? userProfile = null, string? appBaseDirOverride = null)
+    {
+        string home = !string.IsNullOrWhiteSpace(userProfile)
+            ? userProfile!
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string exeDir = !string.IsNullOrWhiteSpace(appBaseDirOverride)
+            ? appBaseDirOverride!
+            : AppContext.BaseDirectory;
+        return PythonLocator.HasAnyTrainingVenv(home, exeDir);
+    }
+
+    public static bool IsVcRedistPresent(string? appBaseDir = null, string? systemDirOverride = null)
+    {
+        string sysDir = !string.IsNullOrWhiteSpace(systemDirOverride)
+            ? systemDirOverride!
+            : Environment.SystemDirectory;
+        if (!string.IsNullOrWhiteSpace(sysDir) && File.Exists(Path.Combine(sysDir, "vcruntime140.dll")))
+            return true;
+        string exeDir = !string.IsNullOrWhiteSpace(appBaseDir) ? appBaseDir! : AppContext.BaseDirectory;
+        return !string.IsNullOrWhiteSpace(exeDir) && File.Exists(Path.Combine(exeDir, "vcruntime140.dll"));
+    }
+
+    /// <summary>
+    /// Validates Oflo native Rust inference &amp; control-plane runtimes
+    /// (<c>oflo-engine.exe</c>, <c>oflo-rpc.exe</c>, <c>jstack-router.exe</c>, <c>oflo-mcp.exe</c>, and <c>fatbins/</c>).
     /// </summary>
     public static bool ValidateOfloEngineRuntimes(string userProfile, string? appBaseDir = null)
     {
@@ -71,6 +100,8 @@ public static class DependencySetupService
 
         bool hasEngine = false;
         bool hasRpc = false;
+        bool hasRouter = false;
+        bool hasMcp = false;
         bool hasFatbins = false;
 
         foreach (string dir in searchDirs)
@@ -84,6 +115,10 @@ public static class DependencySetupService
                 hasEngine = true;
             if (!hasRpc && File.Exists(Path.Combine(full, "oflo-rpc.exe")))
                 hasRpc = true;
+            if (!hasRouter && File.Exists(Path.Combine(full, "jstack-router.exe")))
+                hasRouter = true;
+            if (!hasMcp && File.Exists(Path.Combine(full, "oflo-mcp.exe")))
+                hasMcp = true;
             if (!hasFatbins)
             {
                 string fbDir = Path.Combine(full, "fatbins");
@@ -116,7 +151,7 @@ public static class DependencySetupService
             }
         }
 
-        return hasEngine && hasRpc && hasFatbins;
+        return hasEngine && hasRpc && hasRouter && hasMcp && hasFatbins;
     }
 
     public static (bool Started, string Message) LaunchInstallWizard(string? scriptPathOverride = null)
@@ -148,7 +183,7 @@ public static class DependencySetupService
     }
 
     /// <summary>
-    /// True when the startup read-only check detected missing core runtimes (llama-server or training .venv).
+    /// True when the startup read-only check detected missing core Rust/VC++ runtimes.
     /// Startup never auto-launches winget/UAC; users can explicitly launch the wizard from Settings -> General.
     /// </summary>
     public static bool MissingCoreRuntimesDetected { get; private set; }

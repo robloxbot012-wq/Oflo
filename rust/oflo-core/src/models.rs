@@ -10,6 +10,30 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn de_string_or_vec_default<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub(crate) fn de_opt_lossy<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     T: for<'a> Deserialize<'a>,
@@ -268,7 +292,7 @@ pub struct ActiveModelSelection {
 }
 
 fn default_engine_mode() -> String {
-    "llama-server".to_string()
+    "oflo-engine".to_string()
 }
 
 impl Default for ActiveModelSelection {
@@ -739,6 +763,8 @@ pub struct OfloConfig {
     pub config_version: u64,
     #[serde(default)]
     pub role: OfloRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectivity_role: Option<ConnectivityRole>,
     #[serde(default)]
     pub network_link_mode: crate::cluster::models::ClusterNetworkLinkMode,
     #[serde(default = "default_machine_name")]
@@ -765,12 +791,43 @@ pub struct OfloConfig {
     pub strata_mode: crate::strata::StrataMode,
     #[serde(default)]
     pub cluster: crate::cluster::models::ClusterConfig,
+    #[serde(default, deserialize_with = "de_string_or_vec_default")]
+    pub model_dirs: Vec<String>,
     #[serde(default)]
     pub ollama_models_dir: String,
     #[serde(default)]
     pub training_dir: String,
     #[serde(default = "Utc::now")]
     pub updated_utc: DateTime<Utc>,
+}
+
+impl OfloConfig {
+    /// Returns the canonical 5-role [`ConnectivityRole`], migrating seamlessly from legacy
+    /// `{ role, cluster.isCoordinator, cluster.nodeMode }` fields when `connectivityRole` is absent.
+    pub fn effective_connectivity_role(&self) -> ConnectivityRole {
+        if let Some(role) = self.connectivity_role {
+            return role;
+        }
+        ConnectivityRole::from_legacy(
+            self.role,
+            self.cluster.is_coordinator,
+            self.cluster.effective_node_mode(),
+        )
+    }
+
+    /// Updates `connectivity_role` and keeps legacy `{ role, cluster.enabled, cluster.is_coordinator,
+    /// cluster.node_mode }` fields synchronized for full backwards compatibility.
+    pub fn set_connectivity_role(&mut self, role: ConnectivityRole) {
+        self.connectivity_role = Some(role);
+        let (legacy_role, is_coord, node_mode) = role.to_legacy();
+        self.role = legacy_role;
+        self.cluster.enabled = matches!(
+            role,
+            ConnectivityRole::ClusterServer | ConnectivityRole::ClusterWorker
+        );
+        self.cluster.set_node_mode(node_mode);
+        self.cluster.is_coordinator = is_coord;
+    }
 }
 
 fn default_schema_v2() -> u32 {
@@ -793,6 +850,7 @@ impl Default for OfloConfig {
             schema_version: 2,
             config_version: 1,
             role: OfloRole::Standalone,
+            connectivity_role: None,
             network_link_mode: crate::cluster::models::ClusterNetworkLinkMode::Lan,
             machine_name: default_machine_name(),
             lan_host: None,
@@ -806,6 +864,7 @@ impl Default for OfloConfig {
             routing: RoutingConfig::default(),
             strata_mode: crate::strata::StrataMode::default(),
             cluster: crate::cluster::models::ClusterConfig::default(),
+            model_dirs: Vec::new(),
             ollama_models_dir: String::new(),
             training_dir: String::new(),
             updated_utc: Utc::now(),
@@ -849,6 +908,8 @@ pub struct OfloSecrets {
     pub github_auth_mode: String,
     #[serde(default, alias = "GithubLogin")]
     pub github_login: String,
+    #[serde(default, alias = "HfToken", alias = "HuggingFaceToken")]
+    pub hf_token: String,
     #[serde(default, flatten)]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
@@ -1179,6 +1240,7 @@ pub struct UniversalHarnessTemplate {
     pub mcp_server_name: String,
     #[serde(default)]
     pub mcp_binary_name: String,
+    #[serde(default)]
     pub mcp_script_rel_path: String,
 }
 
@@ -3018,4 +3080,557 @@ pub struct DiscoveredPathItem {
 pub struct EnvironmentDiscoveryReport {
     pub items: Vec<DiscoveredPathItem>,
     pub harnesses: Vec<HarnessStatus>,
+}
+
+// ============================================================================
+// Canonical 5-Role Control Plane, Native GGUF Catalog & HF Downloader Models
+// ============================================================================
+
+/// Canonical 5-role connectivity model replacing ambiguous `{ role, isCoordinator, nodeMode }` combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ConnectivityRole {
+    #[default]
+    Standalone,
+    LanHost,
+    LanClient,
+    ClusterServer,
+    ClusterWorker,
+}
+
+impl ConnectivityRole {
+    /// Returns `true` when this PC owns and serves local inference (`:11434` -> `:11436`).
+    /// Invariant: when true, `controlOnline` is derived strictly from local `:11438` and
+    /// inference traffic targets `127.0.0.1:11434` ONLY (never gated by remote peers).
+    pub const fn owns_local_inference(self) -> bool {
+        matches!(
+            self,
+            ConnectivityRole::Standalone
+                | ConnectivityRole::LanHost
+                | ConnectivityRole::ClusterServer
+        )
+    }
+
+    /// Returns `true` when this PC delegates inference prompts to a paired remote host/server.
+    /// Invariant: never falls back to dead `127.0.0.1:11434`.
+    pub const fn delegates_to_remote_server(self) -> bool {
+        matches!(
+            self,
+            ConnectivityRole::LanClient | ConnectivityRole::ClusterWorker
+        )
+    }
+
+    /// Returns `true` when this PC runs the authoritative Rust control daemon (`oflo-mcp daemon :11438`).
+    pub const fn runs_local_daemon(self) -> bool {
+        matches!(
+            self,
+            ConnectivityRole::Standalone
+                | ConnectivityRole::LanHost
+                | ConnectivityRole::ClusterServer
+                | ConnectivityRole::ClusterWorker
+        )
+    }
+
+    /// Returns `true` when `:11438` and `:11434` bind `0.0.0.0` with `LanAddressPolicy` accept-filtering.
+    pub const fn binds_lan(self) -> bool {
+        matches!(
+            self,
+            ConnectivityRole::LanHost
+                | ConnectivityRole::ClusterServer
+                | ConnectivityRole::ClusterWorker
+        )
+    }
+
+    /// Returns `true` when the desktop Settings -> Server tab is available.
+    pub const fn should_show_server_tab(self) -> bool {
+        !matches!(self, ConnectivityRole::LanClient)
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            ConnectivityRole::Standalone => "STANDALONE",
+            ConnectivityRole::LanHost => "LAN HOST",
+            ConnectivityRole::LanClient => "LAN CLIENT",
+            ConnectivityRole::ClusterServer => "CLUSTER SERVER",
+            ConnectivityRole::ClusterWorker => "CLUSTER WORKER",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_', ' '], "")
+            .as_str()
+        {
+            "standalone" | "solo" | "local" => Some(ConnectivityRole::Standalone),
+            "lanhost" | "host" | "gpuserver" => Some(ConnectivityRole::LanHost),
+            "lanclient" | "client" | "clientpc" => Some(ConnectivityRole::LanClient),
+            "clusterserver" | "coordinator" | "server" => Some(ConnectivityRole::ClusterServer),
+            "clusterworker" | "worker" | "node" => Some(ConnectivityRole::ClusterWorker),
+            _ => None,
+        }
+    }
+
+    pub fn from_legacy(
+        role: OfloRole,
+        is_coordinator: bool,
+        node_mode: crate::cluster::models::ClusterMachineRole,
+    ) -> Self {
+        match role {
+            OfloRole::Standalone => ConnectivityRole::Standalone,
+            OfloRole::Host => ConnectivityRole::LanHost,
+            OfloRole::Client => ConnectivityRole::LanClient,
+            OfloRole::Cluster => {
+                if is_coordinator || node_mode == crate::cluster::models::ClusterMachineRole::Server
+                {
+                    ConnectivityRole::ClusterServer
+                } else {
+                    ConnectivityRole::ClusterWorker
+                }
+            }
+        }
+    }
+
+    pub fn to_legacy(self) -> (OfloRole, bool, crate::cluster::models::ClusterMachineRole) {
+        use crate::cluster::models::ClusterMachineRole;
+        match self {
+            ConnectivityRole::Standalone => (OfloRole::Standalone, false, ClusterMachineRole::Host),
+            ConnectivityRole::LanHost => (OfloRole::Host, false, ClusterMachineRole::Server),
+            ConnectivityRole::LanClient => (OfloRole::Client, false, ClusterMachineRole::Host),
+            ConnectivityRole::ClusterServer => {
+                (OfloRole::Cluster, true, ClusterMachineRole::Server)
+            }
+            ConnectivityRole::ClusterWorker => {
+                (OfloRole::Cluster, false, ClusterMachineRole::Host)
+            }
+        }
+    }
+}
+
+/// Real observable readiness of the local inference stack supervised by `:11438`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum InferenceReadiness {
+    Ready,
+    Loading,
+    Degraded,
+    #[default]
+    Stopped,
+    TrainingLocked,
+}
+
+/// Compile-time explicit completeness state of a discovered GGUF model (single or multi-shard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum GgufShardSetState {
+    Complete {
+        split_count: u16,
+        present_count: u16,
+        total_bytes: u64,
+        verified_tensor_count: u64,
+    },
+    IncompleteShards {
+        have: u16,
+        expected: u16,
+        missing_indices: Vec<u16>,
+        present_bytes: u64,
+        root_dir: String,
+    },
+    CorruptHeader {
+        path: String,
+        reason: String,
+    },
+}
+
+impl Default for GgufShardSetState {
+    fn default() -> Self {
+        Self::Complete {
+            split_count: 1,
+            present_count: 0,
+            total_bytes: 0,
+            verified_tensor_count: 0,
+        }
+    }
+}
+
+impl GgufShardSetState {
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete { present_count, .. } if *present_count > 0)
+    }
+
+    pub fn diagnostic_summary(&self) -> String {
+        match self {
+            Self::Complete {
+                split_count,
+                verified_tensor_count,
+                ..
+            } => format!("Complete ({split_count} shard(s), {verified_tensor_count} tensors)"),
+            Self::IncompleteShards {
+                have,
+                expected,
+                missing_indices,
+                ..
+            } => format!(
+                "Incomplete shards ({have}/{expected} present; missing shards {:?})",
+                missing_indices
+            ),
+            Self::CorruptHeader { path, reason } => {
+                format!("Corrupt GGUF header ({path}): {reason}")
+            }
+        }
+    }
+}
+
+/// Four canonical model execution classes relative to local GPU VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ModelExecutionClass {
+    RegularDense,
+    RegularMoe,
+    OversizedDense,
+    OversizedMoe,
+    #[default]
+    Unknown,
+}
+
+/// Unified GGUF model catalog entry returned by `:11438` (`GET /oflo/models`, `GET /oflo/control/snapshot`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedModelEntry {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub quant: String,
+    pub total_bytes: u64,
+    pub param_count: u64,
+    pub param_billions: f64,
+    pub context_length: i32,
+    pub block_count: i32,
+    pub expert_count: i32,
+    pub expert_used_count: i32,
+    pub is_moe: bool,
+    pub primary_path: String,
+    #[serde(default)]
+    pub shard_paths: Vec<String>,
+    pub root_dir: String,
+    pub shard_state: GgufShardSetState,
+    pub model_class: ModelExecutionClass,
+    pub fit_status: VramFitStatus,
+    pub has_chat_template: bool,
+    pub has_mtp_tensors: bool,
+    pub modified_utc: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf: Option<GgufHeaderInfo>,
+    pub auto_slot_preview: SlotConfig,
+}
+
+impl UnifiedModelEntry {
+    /// Converts into a legacy-compatible `OllamaModelDescriptor` projection for existing callers
+    /// that still inspect basic tag/size/shard/slot metadata.
+    pub fn to_legacy_descriptor(&self) -> OllamaModelDescriptor {
+        let param_size = if self.param_billions > 0.0 {
+            format!("{:.1}B", self.param_billions).replace(".0B", "B")
+        } else {
+            "unknown".to_string()
+        };
+        OllamaModelDescriptor {
+            tag: self.id.clone(),
+            digest: String::new(),
+            family: self.family.clone(),
+            param_size,
+            quant: self.quant.clone(),
+            size_bytes: self.total_bytes as i64,
+            native_context_length: self.context_length,
+            shard_paths: self.shard_paths.clone(),
+            shard_digests: Vec::new(),
+            capabilities: ModelCapabilityFlags {
+                supports_draft_mtp: self.has_mtp_tensors,
+                supports_flash_attn: true,
+                supports_unified_kv: true,
+                can_stage_for_llama_server: self.shard_state.is_complete(),
+                is_instruct: true,
+                is_base_model: false,
+                is_moe: self.is_moe,
+                fallback_reason: if self.shard_state.is_complete() {
+                    None
+                } else {
+                    Some(self.shard_state.diagnostic_summary())
+                },
+            },
+            gguf: self.gguf.clone(),
+            auto_slot_preview: self.auto_slot_preview.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsCatalogResponse {
+    pub catalog_version: u64,
+    pub model_dirs: Vec<String>,
+    pub active_model_id: String,
+    pub gpu_vram_total_mb: i64,
+    pub models: Vec<UnifiedModelEntry>,
+}
+
+/// Metadata for a single GGUF shard file discovered in a HuggingFace repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfShardInfo {
+    pub path: String,
+    pub filename: String,
+    pub shard_index: u16,
+    pub shard_count: u16,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub download_url: String,
+}
+
+/// Selectable single-file or multi-shard GGUF variant inside a HuggingFace repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfModelVariant {
+    pub variant_id: String,
+    pub display_name: String,
+    pub quant: String,
+    pub total_bytes: u64,
+    pub shard_count: u16,
+    pub complete_on_remote: bool,
+    pub shards: Vec<HfShardInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfRepoInspectRequest {
+    pub repo_id: String,
+    #[serde(default = "default_hf_revision")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_token: Option<String>,
+}
+
+fn default_hf_revision() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfRepoInspectResponse {
+    pub ok: bool,
+    pub repo_id: String,
+    pub revision: String,
+    pub variants: Vec<HfModelVariant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfDownloadRequest {
+    pub repo_id: String,
+    #[serde(default = "default_hf_revision")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfShardProgress {
+    pub filename: String,
+    pub shard_index: u16,
+    pub shard_count: u16,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub sha256_verified: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfDownloadProgress {
+    pub job_id: String,
+    pub repo_id: String,
+    pub revision: String,
+    pub variant_id: String,
+    /// `queued | downloading | verifying | committing | completed | cancelled | failed`
+    pub status: String,
+    pub status_text: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub progress_pct: f64,
+    pub speed_mbps: f64,
+    pub current_shard: u16,
+    pub total_shards: u16,
+    pub shards: Vec<HfShardProgress>,
+    pub target_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_primary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnsureRequest {
+    #[serde(default = "default_true", alias = "run_micro_probe")]
+    pub run_micro_probe: bool,
+    #[serde(default, alias = "force_restart")]
+    pub force_restart: bool,
+    #[serde(default, alias = "force_cpu")]
+    pub force_cpu: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "id",
+        alias = "tag",
+        alias = "model",
+        alias = "model_id",
+        alias = "modelPath",
+        alias = "path"
+    )]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout_secs")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for EngineEnsureRequest {
+    fn default() -> Self {
+        Self {
+            run_micro_probe: true,
+            force_restart: false,
+            force_cpu: false,
+            model_id: None,
+            timeout_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnsureResponse {
+    pub ok: bool,
+    pub recovered: bool,
+    pub micro_probe_ok: bool,
+    pub micro_probe_status: u16,
+    pub daemon_epoch: u64,
+    pub readiness: InferenceReadiness,
+    pub forced_cpu_track: bool,
+    pub consecutive_gpu_faults: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_state: Option<GgufShardSetState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fenced_peers: Vec<String>,
+}
+
+/// Authoritative control-plane snapshot emitted by `GET :11438/oflo/control/snapshot`
+/// and pushed over `GET :11438/oflo/events` SSE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPlaneSnapshot {
+    pub state_version: u64,
+    pub daemon_epoch: u64,
+    pub generated_utc: DateTime<Utc>,
+    pub local_utc_offset_sec: i32,
+    pub machine_name: String,
+    pub connectivity_role: ConnectivityRole,
+    pub owns_local_inference: bool,
+    pub control_online: bool,
+    pub inference_readiness: InferenceReadiness,
+    pub readiness_detail: String,
+    pub active_model_id: String,
+    pub active_model_path: String,
+    pub active_model_shard_state: GgufShardSetState,
+    pub router_port: u16,
+    pub engine_port: u16,
+    pub control_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_pid: Option<u32>,
+    pub forced_cpu_track: bool,
+    pub consecutive_gpu_faults: u32,
+    pub catalog_version: u64,
+    pub model_dirs: Vec<String>,
+    pub models: Vec<UnifiedModelEntry>,
+    pub active_downloads: Vec<HfDownloadProgress>,
+    pub cluster_peers: Vec<crate::cluster::supervisor::ClusterPeerSummary>,
+    pub lan_ips: Vec<String>,
+    pub gpu: GpuInfo,
+    pub ram_total_mb: u64,
+    pub ram_free_mb: u64,
+    pub physical_cores: u32,
+}
+
+/// Typed push-snapshot events broadcast on `GET :11438/oflo/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ControlPlaneEvent {
+    Snapshot {
+        snapshot: Box<ControlPlaneSnapshot>,
+    },
+    CatalogUpdated {
+        state_version: u64,
+        catalog_version: u64,
+        models: Vec<UnifiedModelEntry>,
+    },
+    DownloadProgress {
+        state_version: u64,
+        download: Box<HfDownloadProgress>,
+    },
+    ReadinessChanged {
+        state_version: u64,
+        daemon_epoch: u64,
+        inference_readiness: InferenceReadiness,
+        readiness_detail: String,
+        forced_cpu_track: bool,
+    },
+    ConfigUpdated {
+        state_version: u64,
+        connectivity_role: ConnectivityRole,
+        active_model_id: String,
+    },
+    PeerUpdated {
+        state_version: u64,
+        cluster_peers: Vec<crate::cluster::supervisor::ClusterPeerSummary>,
+    },
+}
+
+impl ControlPlaneEvent {
+    pub fn state_version(&self) -> u64 {
+        match self {
+            Self::Snapshot { snapshot } => snapshot.state_version,
+            Self::CatalogUpdated { state_version, .. }
+            | Self::DownloadProgress { state_version, .. }
+            | Self::ReadinessChanged { state_version, .. }
+            | Self::ConfigUpdated { state_version, .. }
+            | Self::PeerUpdated { state_version, .. } => *state_version,
+        }
+    }
+
+    pub fn sse_event_name(&self) -> &'static str {
+        match self {
+            Self::Snapshot { .. } => "snapshot",
+            Self::CatalogUpdated { .. } => "catalog_updated",
+            Self::DownloadProgress { .. } => "download_progress",
+            Self::ReadinessChanged { .. } => "readiness_changed",
+            Self::ConfigUpdated { .. } => "config_updated",
+            Self::PeerUpdated { .. } => "peer_updated",
+        }
+    }
 }

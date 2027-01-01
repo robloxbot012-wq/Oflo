@@ -9,7 +9,7 @@ use crate::abi::OfloArchFamily;
 use crate::driver::{CudaContext, CudaDriver};
 use serde::{Deserialize, Serialize};
 
-/// Canonical execution track selected at runtime for heterogeneous SM / CPU dispatch.
+/// Canonical execution track selected at runtime for Blackwell SM / universal CPU dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecutionTrack {
     Sm120ConsumerBlackwell,
@@ -18,6 +18,7 @@ pub enum ExecutionTrack {
     Sm86Ampere,
     CpuAvx512,
     CpuAvx2,
+    CpuScalar,
 }
 
 impl ExecutionTrack {
@@ -29,15 +30,24 @@ impl ExecutionTrack {
             Self::Sm86Ampere => "sm86",
             Self::CpuAvx512 => "cpu_avx512",
             Self::CpuAvx2 => "cpu_avx2",
+            Self::CpuScalar => "cpu_scalar",
         }
     }
 
     pub const fn is_gpu(self) -> bool {
-        !matches!(self, Self::CpuAvx512 | Self::CpuAvx2)
+        !self.is_cpu()
     }
 
     pub const fn is_cpu(self) -> bool {
-        matches!(self, Self::CpuAvx512 | Self::CpuAvx2)
+        matches!(self, Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuScalar)
+    }
+
+    /// True on any supported NVIDIA Blackwell GPU track (`sm_100`/`sm_103`/`sm_120`/`sm_121`).
+    pub const fn is_blackwell(self) -> bool {
+        matches!(
+            self,
+            Self::Sm120ConsumerBlackwell | Self::Sm100DatacenterBlackwell
+        )
     }
 
     pub const fn to_arch_family(self) -> OfloArchFamily {
@@ -47,7 +57,7 @@ impl ExecutionTrack {
             Self::Sm89Ada => OfloArchFamily::AdaSm89,
             Self::Sm86Ampere => OfloArchFamily::AmpereSm86,
             Self::CpuAvx512 => OfloArchFamily::CpuAvx512,
-            Self::CpuAvx2 => OfloArchFamily::CpuAvx2,
+            Self::CpuAvx2 | Self::CpuScalar => OfloArchFamily::CpuAvx2,
         }
     }
 
@@ -78,6 +88,7 @@ impl ExecutionTrack {
             "sm86" | "sm8x" | "ampere" => Some(Self::Sm86Ampere),
             "cpu_avx512" | "avx512" => Some(Self::CpuAvx512),
             "cpu_avx2" | "avx2" => Some(Self::CpuAvx2),
+            "cpu_scalar" | "scalar" => Some(Self::CpuScalar),
             "cpu" => Some(detect_host_cpu_track()),
             _ => None,
         }
@@ -112,10 +123,33 @@ pub struct OfloGpuCapabilities {
     pub supports_fp8_mma: bool,
     pub supports_nvfp4_mma: bool,
     pub supports_tcgen05_tmem: bool,
+    /// True on unified-memory Blackwell SoCs such as DGX Spark / NVIDIA GB10 (`sm_121`).
+    pub is_unified_memory: bool,
     pub dxgi_headroom: Option<DxgiVramHeadroom>,
 }
 
 impl OfloGpuCapabilities {
+    /// Selects the runtime execution track from a GPU compute capability `(major, minor)`.
+    ///
+    /// - Blackwell `sm_100`/`sm_103` -> `Sm100DatacenterBlackwell`
+    /// - Blackwell `sm_120`/`sm_121` (and `major > 12`) -> `Sm120ConsumerBlackwell`
+    /// - Non-Blackwell GPUs (`sm_86`, `sm_89`, `sm_90`, `sm_75`, etc.) cleanly fall back to
+    ///   `cpu_track` unless explicitly overridden via `forced_track`.
+    pub fn select_track_for_compute_capability(
+        major: i32,
+        minor: i32,
+        forced_track: Option<ExecutionTrack>,
+        cpu_track: ExecutionTrack,
+    ) -> ExecutionTrack {
+        if let Some(ft) = forced_track {
+            return ft;
+        }
+        match OfloArchFamily::from_compute_capability(major, minor) {
+            Some(arch) if arch.is_blackwell() => ExecutionTrack::from_arch_family(arch),
+            _ => cpu_track,
+        }
+    }
+
     /// Probes the local system using `OFLO_FORCE_TRACK` (if set), `nvcuda.dll` Driver API,
     /// and Windows DXGI `IDXGIAdapter3::QueryVideoMemoryInfo`. Never panics without a GPU.
     pub fn probe() -> Self {
@@ -146,9 +180,39 @@ impl OfloGpuCapabilities {
         let Ok(props) = drv.query_device_props(device_ordinal) else {
             return Self::cpu_fallback(cpu_track, forced_track);
         };
+
+        let effective_track = Self::select_track_for_compute_capability(
+            props.cc_major,
+            props.cc_minor,
+            forced_track,
+            cpu_track,
+        );
+        // Non-Blackwell GPUs cleanly fall back to universal CPU execution unless forced.
+        if effective_track.is_cpu() {
+            tracing::info!(
+                device = %props.name,
+                cc = %format!("{}.{}", props.cc_major, props.cc_minor),
+                fallback_track = effective_track.as_str(),
+                "non-Blackwell GPU detected; falling back cleanly to universal CPU execution"
+            );
+            return Self::cpu_fallback_with_note(
+                cpu_track,
+                forced_track,
+                format!(
+                    "CPU ({}, non-Blackwell GPU `{}` sm_{}{} skipped)",
+                    effective_track.as_str(),
+                    props.name,
+                    props.cc_major,
+                    props.cc_minor
+                ),
+            );
+        }
+
         let driver_version = drv.driver_version().unwrap_or(0);
         let native_track = ExecutionTrack::from_arch_family(props.arch);
-        let effective_track = forced_track.unwrap_or(native_track);
+        let is_unified_memory = props.is_integrated
+            || props.arch.is_gb10()
+            || props.name.to_ascii_uppercase().contains("GB10");
 
         let free_vram_bytes = CudaContext::new(device_ordinal)
             .ok()
@@ -187,6 +251,7 @@ impl OfloGpuCapabilities {
                 effective_track,
                 ExecutionTrack::Sm100DatacenterBlackwell
             ),
+            is_unified_memory,
             dxgi_headroom,
         }
     }
@@ -201,12 +266,21 @@ impl OfloGpuCapabilities {
 
     fn cpu_fallback(native_cpu: ExecutionTrack, forced_track: Option<ExecutionTrack>) -> Self {
         let track = forced_track.filter(|t| t.is_cpu()).unwrap_or(native_cpu);
+        Self::cpu_fallback_with_note(native_cpu, forced_track, format!("CPU ({})", track.as_str()))
+    }
+
+    fn cpu_fallback_with_note(
+        native_cpu: ExecutionTrack,
+        forced_track: Option<ExecutionTrack>,
+        device_name: String,
+    ) -> Self {
+        let track = forced_track.filter(|t| t.is_cpu()).unwrap_or(native_cpu);
         Self {
             track,
             native_track: native_cpu,
             forced_track,
             device_ordinal: None,
-            device_name: format!("CPU ({})", track.as_str()),
+            device_name,
             compute_major: 0,
             compute_minor: 0,
             driver_version: 0,
@@ -219,12 +293,13 @@ impl OfloGpuCapabilities {
             supports_fp8_mma: false,
             supports_nvfp4_mma: false,
             supports_tcgen05_tmem: false,
+            is_unified_memory: false,
             dxgi_headroom: None,
         }
     }
 }
 
-/// Detects host x86_64 SIMD capability (`CpuAvx512` vs `CpuAvx2`).
+/// Detects host CPU SIMD capability (`CpuAvx512` | `CpuAvx2` | `CpuScalar`).
 pub fn detect_host_cpu_track() -> ExecutionTrack {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -233,8 +308,13 @@ pub fn detect_host_cpu_track() -> ExecutionTrack {
         {
             return ExecutionTrack::CpuAvx512;
         }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return ExecutionTrack::CpuAvx2;
+        }
     }
-    ExecutionTrack::CpuAvx2
+    ExecutionTrack::CpuScalar
 }
 
 #[cfg(target_os = "windows")]

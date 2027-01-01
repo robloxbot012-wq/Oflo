@@ -21,13 +21,18 @@ pub use moe_cache::{MoeCacheConfig, MoeCacheStats, MoeExpertCache, PromotionPlan
 pub use moe_lookahead::{LookaheadPrefetchRequest, LookaheadTelemetry, ShadowRouterLookahead};
 pub use pinned_pool::{PinnedArenaKind, PinnedRamPool, PinnedSlabHandle};
 pub use prefetch::{PrefetchedExpertSlab, TierPrefetchCoordinator};
-pub use ram_pcie_split::OnlineSplitController;
+pub use ram_pcie_split::{
+    ColdPartitionDecision, OnlineSplitController, SplitControllerConfig, SplitTelemetrySnapshot,
+    StepSplitTelemetry,
+};
 pub use union_batch::{
     build_union_batch_plan, CoalescedExpertWork, UnionBatchPlan, MAX_UNION_BATCH_TOKENS,
 };
 pub use wddm_budget::{
-    query_primary_dxgi_memory_info, DxgiVideoMemorySample, ModelVramPlan, WddmBudgetGuard, MIB,
-    NVIDIA_VENDOR_ID,
+    compute_dynamic_usable_vram, dynamic_wddm_reserve_floor, query_primary_dxgi_memory_info,
+    DxgiPollTelemetry, DxgiVideoMemorySample, ElasticWddmPolicy, ModelVramPlan, VramPressureAction,
+    VramPressureLevel, WddmBudgetGuard, WddmVramGuard, DYNAMIC_WDDM_EXTRA_MARGIN_BYTES,
+    DYNAMIC_WDDM_MAX_RESERVE_BYTES, DYNAMIC_WDDM_MIN_RESERVE_BYTES, MIB, NVIDIA_VENDOR_ID,
 };
 
 use oflo_tensor::{BudgetError, ExpertKey};

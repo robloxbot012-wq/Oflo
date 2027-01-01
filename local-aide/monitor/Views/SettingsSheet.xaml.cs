@@ -46,7 +46,7 @@ public partial class SettingsSheet : UserControl
     private LanPairingManager? _pairingManager;
     private OfloControlClient? _controlClient;
     private HarnessRegistryService? _harnessRegistry;
-    private OllamaCatalogService? _ollamaCatalog;
+    private GgufModelCatalog? _modelCatalog;
     private EngineOrchestratorService? _engineOrchestrator;
     private TrainingOrchestratorService? _trainingOrchestrator;
     private EnvironmentDiscoveryService? _envDiscovery;
@@ -182,8 +182,8 @@ public partial class SettingsSheet : UserControl
     public static bool ShouldShowServerTab(OfloConfig cfg)
     {
         if (cfg == null) return false;
-        return cfg.Role == OfloRole.Host
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster ?? ClusterConfigDto.Default).EffectiveIsServer());
+        bool hasPaired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        return ControlPlaneRoleExtensions.FromOfloConfig(cfg).ShouldShowServerTab(hasPaired);
     }
 
     public static bool ShouldShowClusterTab(OfloConfig cfg)
@@ -259,7 +259,7 @@ public partial class SettingsSheet : UserControl
         LanPairingManager? pairingManager = null,
         OfloControlClient? controlClient = null,
         HarnessRegistryService? harnessRegistry = null,
-        OllamaCatalogService? ollamaCatalog = null,
+        GgufModelCatalog? modelCatalog = null,
         EngineOrchestratorService? engineOrchestrator = null,
         Func<long>? gpuVramMbProvider = null,
         EnvironmentDiscoveryService? envDiscovery = null,
@@ -274,8 +274,8 @@ public partial class SettingsSheet : UserControl
         _pairingManager = pairingManager;
         _controlClient = controlClient;
         _harnessRegistry = harnessRegistry ?? new HarnessRegistryService(configStore);
-        _ollamaCatalog = ollamaCatalog ?? new OllamaCatalogService(configStore);
-        _engineOrchestrator = engineOrchestrator ?? new EngineOrchestratorService(configStore, _ollamaCatalog);
+        _modelCatalog = modelCatalog ?? new GgufModelCatalog(configStore);
+        _engineOrchestrator = engineOrchestrator ?? new EngineOrchestratorService(configStore, _modelCatalog);
         _trainingOrchestrator = trainingOrchestrator ?? App.Instance?.TrainingOrchestrator ?? new TrainingOrchestratorService(configStore);
         _gpuVramMbProvider = gpuVramMbProvider;
         _envDiscovery = envDiscovery ?? App.Instance?.EnvironmentDiscovery ?? new EnvironmentDiscoveryService(configStore, _harnessRegistry);
@@ -287,7 +287,7 @@ public partial class SettingsSheet : UserControl
         HarnessesTabPanel.Configure(_ofloConfigStore, _harnessRegistry);
         EngineTabPanel.Configure(
             configStore: _ofloConfigStore,
-            catalog: _ollamaCatalog,
+            catalog: _modelCatalog,
             orchestrator: _engineOrchestrator,
             controlClient: _controlClient,
             gpuVramMbProvider: _gpuVramMbProvider);
@@ -385,7 +385,20 @@ public partial class SettingsSheet : UserControl
         if (_ofloConfigStore != null)
         {
             var ofloCfg = _ofloConfigStore.Load();
-            OllamaModelsDirBox.Text = ofloCfg.OllamaModelsDir ?? "";
+            var dirs = new List<string>();
+            if (ofloCfg.GgufModelDirs != null)
+            {
+                foreach (var d in ofloCfg.GgufModelDirs)
+                {
+                    if (!string.IsNullOrWhiteSpace(d)) dirs.Add(d.Trim());
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(ofloCfg.OllamaModelsDir)
+                && !dirs.Contains(ofloCfg.OllamaModelsDir.Trim(), StringComparer.OrdinalIgnoreCase))
+            {
+                dirs.Add(ofloCfg.OllamaModelsDir.Trim());
+            }
+            GgufModelDirsList.Text = string.Join(Environment.NewLine, dirs);
             TrainingDirBox.Text = ofloCfg.TrainingDir ?? "";
         }
 
@@ -657,7 +670,7 @@ public partial class SettingsSheet : UserControl
         // Clear manual override boxes so zero-config auto-discovery runs cleanly across all 6 paths
         AntigravityBrainPathBox.Text = "";
         GraphifyPythonBox.Text = "";
-        OllamaModelsDirBox.Text = "";
+        GgufModelDirsList.Text = "";
         TrainingDirBox.Text = "";
         ServerModeToolkitPathBox.Text = "";
 
@@ -903,7 +916,7 @@ public partial class SettingsSheet : UserControl
     private void SaveAndClose_Click(object sender, RoutedEventArgs e)
     {
         TrainingTabPanel.TryCommitPendingLocalChanges();
-        EngineTabPanel.TryCommitPendingLocalChanges();
+        // EngineTabPanel uses an explicit Apply / Discard bar instead of silent close-to-save.
         ServerTabPanel.TryCommitPendingLocalChanges();
         NetworkClusterTabPanel.TryCommitPendingLocalChanges();
 
@@ -914,15 +927,24 @@ public partial class SettingsSheet : UserControl
 
             if (_ofloConfigStore != null)
             {
-                string nextOllamaDir = (OllamaModelsDirBox.Text ?? "").Trim();
+                var nextGgufDirs = (GgufModelDirsList.Text ?? "")
+                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => s.Trim())
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
                 string nextTrainDir = (TrainingDirBox.Text ?? "").Trim();
                 var curOflo = _ofloConfigStore.Load();
-                if (!string.Equals(curOflo.OllamaModelsDir ?? "", nextOllamaDir, StringComparison.Ordinal)
+                var curDirs = curOflo.GgufModelDirs ?? new List<string>();
+                bool dirsChanged = curDirs.Count != nextGgufDirs.Count
+                    || !curDirs.SequenceEqual(nextGgufDirs, StringComparer.OrdinalIgnoreCase);
+                if (dirsChanged
                     || !string.Equals(curOflo.TrainingDir ?? "", nextTrainDir, StringComparison.Ordinal))
                 {
                     var savedOflo = _ofloConfigStore.Save(curOflo with
                     {
-                        OllamaModelsDir = nextOllamaDir,
+                        GgufModelDirs = nextGgufDirs,
+                        OllamaModelsDir = nextGgufDirs.Count > 0 ? nextGgufDirs[0] : "",
                         TrainingDir = nextTrainDir
                     });
                     OfloConfigChanged?.Invoke(savedOflo);

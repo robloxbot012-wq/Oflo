@@ -48,8 +48,8 @@ impl Default for JStackLocalConfig {
             lan_hosts: vec!["127.0.0.1".into()],
             tailscale_host: None,
             router_port: 11434,
-            monitor_port: 11435,
-            model: "qwen4-35b-a3b:iq4xs".into(),
+            monitor_port: 11438,
+            model: String::new(),
             state_dir: None,
             lora_dir: default_training,
         }
@@ -159,11 +159,8 @@ fn cached_jstack_local_config() -> &'static JStackLocalConfig {
                             out.lan_hosts = parsed;
                         }
                     }
-                    if let Some(ts) = la.get("tailscaleHost").and_then(Value::as_str).map(str::trim) {
-                        if !ts.is_empty() {
-                            out.tailscale_host = Some(ts.to_string());
-                        }
-                    }
+                    // Tailscale is permanently disabled by Oflo LAN-only policy.
+                    out.tailscale_host = None;
                     if let Some(ports) = la.get("ports").and_then(Value::as_object) {
                         if let Some(rp) = ports.get("router").and_then(Value::as_u64) {
                             if rp > 0 && rp <= 65535 {
@@ -432,7 +429,7 @@ fn is_wired_direct_host(raw: &str) -> bool {
 fn is_verified_jstack_router(v: &Value) -> bool {
     matches!(
         v.get("router").and_then(Value::as_str),
-        Some("rust") | Some("node")
+        Some("rust") | Some("jstack-router") | Some("node")
     )
 }
 
@@ -826,7 +823,7 @@ fn probe_endpoint_router_status(
 ) -> Option<RouterStatusFast> {
     let ep = format!("http://{host}:{port}");
     if is_loopback_host(host) && strict_loopback_identity {
-        // Never allow bare Main PC ollama.exe on 127.0.0.1 to hijack: require /router/health identity!
+        // Never allow an unrelated service on 127.0.0.1 to hijack: require /router/health identity!
         let health = http_get_json_fast(host, port, "/router/health", timeout_ms, bearer)?;
         if !is_verified_jstack_router(&health) {
             return None;

@@ -810,6 +810,8 @@ public sealed class HybridMixedLinkTests
         {
             File.WriteAllBytes(IOPath.Combine(binDir, "oflo-engine.exe"), new byte[] { 0x4D, 0x5A });
             File.WriteAllBytes(IOPath.Combine(binDir, "oflo-rpc.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(IOPath.Combine(binDir, "jstack-router.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(IOPath.Combine(binDir, "oflo-mcp.exe"), new byte[] { 0x4D, 0x5A });
             File.WriteAllBytes(IOPath.Combine(fbDir, "util_dequant_common.fatbin"), new byte[] { 0x01, 0x02 });
 
             Assert.True(DependencySetupService.ValidateOfloEngineRuntimes(tmp, tmp));

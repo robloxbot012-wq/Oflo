@@ -569,10 +569,6 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         if (!string.IsNullOrWhiteSpace(settings.GraphifyPythonPath) && File.Exists(settings.GraphifyPythonPath))
             return settings.GraphifyPythonPath;
 
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string defaultPy314 = Path.Combine(localAppData, "Python", "pythoncore-3.14-64", "python.exe");
-        if (File.Exists(defaultPy314)) return defaultPy314;
-
         return "python";
     }
 
@@ -683,7 +679,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         OfloConfig? ofloConfig = null,
         bool graphifyBuilding = false,
         IReadOnlyDictionary<string, PerChatTelemetryDto>? discoveredTelemetry = null,
-        int? connectedHarnessesCount = null)
+        int? connectedHarnessesCount = null,
+        ControlPlaneSnapshot? controlSnapshot = null)
     {
         var effectiveSettings = settings ?? AppSettings.Default;
         var supDto = rollup?.Supervisor ?? new SupervisorRollupDto();
@@ -711,7 +708,16 @@ public sealed class JStackWorkflowCoordinator : IDisposable
 
         bool isClientUnpaired = ofloConfig != null
             && OfloConfigStore.ResolveEngineTargetMode(ofloConfig) == EngineTargetMode.ClientUnpaired;
-        SupervisorAlertTrigger? alert = ComputeSupervisorAlert(supDto, trainingLockout, quietLockout, trainState, stats.ServerOnline, isClientUnpaired);
+        var effectiveCtrlSnap = controlSnapshot ?? App.Instance?.StatsPoller?.LatestControlSnapshot;
+        bool ownsLocalForAlert = Domain.ControlPlaneRoleExtensions.FromOfloConfig(ofloConfig).OwnsLocalInference();
+        bool isStartingEngineForAlert = ownsLocalForAlert && (effectiveCtrlSnap?.IsStartingEngine == true);
+        string remoteHostForAlert = ofloConfig?.LanHost?.HostName ?? ofloConfig?.LanHost?.Ip ?? stats.ServerHost ?? "";
+        SupervisorAlertTrigger? alert = ComputeSupervisorAlert(
+            supDto, trainingLockout, quietLockout, trainState, stats.ServerOnline,
+            isClientUnpaired: isClientUnpaired,
+            ownsLocalInference: ownsLocalForAlert,
+            isStartingEngine: isStartingEngineForAlert,
+            remoteHostLabel: remoteHostForAlert);
 
         var perChatMap = (rollup?.PerChat ?? new List<PerChatTelemetryDto>())
             .GroupBy(c => c.ChatId, StringComparer.OrdinalIgnoreCase)
@@ -729,7 +735,11 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         // Compute relevant live Supervisor Rail telemetry fields
         var (offloadedCallsToday, savedTokensToday, avoidedCloudUsdToday) = ComputeTodayOffloadTotals(stats, effectiveSettings);
         string activeModelDisplay = ResolveActiveModelDisplay(stats, ofloConfig, supDto);
-        string routerStatusLabel = isClientUnpaired ? "UNPAIRED" : (stats.ServerOnline ? "ONLINE" : "OFFLINE");
+        bool ownsLocal = Domain.ControlPlaneRoleExtensions.FromOfloConfig(ofloConfig).OwnsLocalInference();
+        bool startingEngine = ownsLocal && effectiveCtrlSnap?.IsStartingEngine == true;
+        string routerStatusLabel = isClientUnpaired
+            ? "UNPAIRED"
+            : (startingEngine ? "STARTING ENGINE..." : (stats.ServerOnline ? "ONLINE" : (ownsLocal ? "ENGINE STOPPED" : "OFFLINE")));
         string activeSlotsSummary = BuildActiveSlotsSummary(stats, ofloConfig, isClientUnpaired);
 
         string primaryRepo = ResolvePrimaryRepoForFleet(tabs, perChatMap);
@@ -1079,13 +1089,16 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         return null;
     }
 
-    private static SupervisorAlertTrigger? ComputeSupervisorAlert(
+    internal static SupervisorAlertTrigger? ComputeSupervisorAlert(
         SupervisorRollupDto sup,
         bool trainingLockout,
         bool quietLockout,
         string trainState,
         bool serverOnline,
-        bool isClientUnpaired = false)
+        bool isClientUnpaired = false,
+        bool ownsLocalInference = false,
+        bool isStartingEngine = false,
+        string remoteHostLabel = "")
     {
         if (string.Equals(trainState, "paused_rejections", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("REJECTION PAUSE", "Continuous LoRA paused after max rejections", "danger", 3);
@@ -1095,8 +1108,15 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return new SupervisorAlertTrigger("SCHEDULE LOCKOUT", "Scheduled training window active", "warning", 3);
         if (string.Equals(sup.LocalAideCircuit.State, "open", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("LOCAL CB OPEN", $"Cooldown {sup.LocalAideCircuit.RemainingSec}s ({sup.LocalAideCircuit.LastError})", "danger", 3);
+        if (isStartingEngine)
+            return new SupervisorAlertTrigger("STARTING ENGINE", "Starting local inference engine...", "warning", 2);
         if (!serverOnline && !isClientUnpaired)
-            return new SupervisorAlertTrigger("SERVER OFFLINE", "Local AI server disconnected · Open Oflo on ServerPC to reconnect", "danger", 3);
+        {
+            if (ownsLocalInference)
+                return new SupervisorAlertTrigger("ENGINE STOPPED", "Local inference engine stopped · Click Self-Heal or apply a model in Settings → Models", "warning", 3);
+            string target = string.IsNullOrWhiteSpace(remoteHostLabel) ? "Main Server" : remoteHostLabel.Trim();
+            return new SupervisorAlertTrigger("SERVER UNREACHABLE", $"Paired host ({target}) unreachable · Verify Oflo is running on {target}", "danger", 3);
+        }
         if (sup.LastHookBlock != null && sup.LastHookAgeSec >= 0 && sup.LastHookAgeSec <= 120)
             return new SupervisorAlertTrigger($"GUARD: {sup.LastHookBlock.Hook.ToUpperInvariant()}", sup.LastHookBlock.Reason, "warning", 4);
         return null;

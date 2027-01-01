@@ -3,9 +3,8 @@
   "universal": {
     "openaiBaseUrlTemplate": "http://{hostIp}:{routerPort}/v1",
     "apiKeyPlaceholder": "oflo-local",
-    "mcpServerName": "oflo-local-aide",
-    "mcpBinaryName": "oflo-mcp.exe",
-    "mcpScriptRelPath": "local-aide/scripts/local-aide-mcp.mjs"
+    "mcpServerName": "local-aide",
+    "mcpBinaryName": "oflo-mcp.exe"
   },
   "harnesses": [
     {
@@ -27,7 +26,7 @@
       "cloudUsageProvider": "google",
       "configTargets": [
         {
-          "path": "{userProfile}/.gemini/config/plugins/jstack/mcp_config.json",
+          "path": "{userProfile}/.gemini/antigravity/mcp_config.json",
           "format": "json",
           "pointer": "/mcpServers",
           "entryKey": "local-aide",
@@ -522,25 +521,25 @@
       "sessionSources": [
         {
           "kind": "zed-sqlite",
-          "path": "%LOCALAPPDATA%/Zed/threads/threads.db",
+          "path": "{localAppData}/Zed/threads/threads.db",
           "note": "Zed threads database (current path) read via WAL-safe snapshot."
         },
         {
           "kind": "zed-sqlite",
-          "path": "%LOCALAPPDATA%/Zed/db/0-stable/threads.db",
+          "path": "{localAppData}/Zed/db/0-stable/threads.db",
           "note": "Zed threads database (legacy 0-stable path) read via WAL-safe snapshot."
         }
       ],
       "usageSources": [
         {
           "kind": "zed-sqlite",
-          "path": "%LOCALAPPDATA%/Zed/threads/threads.db",
+          "path": "{localAppData}/Zed/threads/threads.db",
           "provenance": "estimated",
           "note": "Reads Zed thread model and token metadata when available."
         },
         {
           "kind": "zed-sqlite",
-          "path": "%LOCALAPPDATA%/Zed/db/0-stable/threads.db",
+          "path": "{localAppData}/Zed/db/0-stable/threads.db",
           "provenance": "estimated",
           "note": "Fallback Zed 0-stable threads database."
         }

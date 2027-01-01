@@ -1330,16 +1330,12 @@ impl LiveInferenceDrainHooks {
     }
 }
 
-/// Complete list of local inference executable image names drained before container training
-/// preflight so VRAM is 100% reclaimed across both native Oflo v8 and legacy `llama.cpp` runs.
+/// Complete list of native local inference executable image names drained before container
+/// training preflight so VRAM is 100% reclaimed.
 pub const LOCAL_INFERENCE_DRAIN_IMAGES: &[&str] = &[
     "oflo-engine.exe",
     "oflo-rpc.exe",
-    "llama-server.exe",
-    "rpc-server.exe",
-    "ggml-rpc-server.exe",
     "jstack-router.exe",
-    "ollama.exe",
 ];
 
 fn stop_oflo_v8_inference_processes() -> Vec<String> {

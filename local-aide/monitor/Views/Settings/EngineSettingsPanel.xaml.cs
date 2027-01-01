@@ -24,18 +24,26 @@ public partial class EngineSettingsPanel : UserControl
     internal sealed class ModelChoiceItem
     {
         public OllamaModelDescriptor Descriptor { get; }
+        public UnifiedModelEntry? Unified { get; }
         public string SourceLabel { get; }
         public string DisplayLabel { get; }
+        public bool IsIncomplete => Unified != null && !Unified.IsSelectable;
 
-        public ModelChoiceItem(OllamaModelDescriptor descriptor)
+        public ModelChoiceItem(OllamaModelDescriptor descriptor, UnifiedModelEntry? unified = null)
         {
             Descriptor = descriptor;
-            SourceLabel = OllamaCatalogService.ResolveModelSource(descriptor);
-            string sizeText = FormatModelSizeLabel(descriptor.SizeBytes);
-            string shardSuffix = descriptor.ShardPaths != null && descriptor.ShardPaths.Length > 1
-                ? $" ({descriptor.ShardPaths.Length} shards)"
+            Unified = unified;
+            SourceLabel = GgufModelCatalog.ResolveModelSource(descriptor);
+            string sizeText = FormatModelSizeLabel(unified?.TotalBytes > 0 ? unified.TotalBytes : descriptor.SizeBytes);
+            string classLabel = unified != null && unified.ModelClass != ModelExecutionClass.Unknown
+                ? $" · {unified.FormatClassLabel()}"
                 : "";
-            DisplayLabel = $"{descriptor.Tag}   ·   {sizeText}   ·   {SourceLabel}{shardSuffix}";
+            string shardSuffix = unified != null && !unified.IsSelectable
+                ? $" · [{unified.ShardState.FormatBadge()}]"
+                : (descriptor.ShardPaths != null && descriptor.ShardPaths.Length > 1
+                    ? $" ({descriptor.ShardPaths.Length} shards)"
+                    : "");
+            DisplayLabel = $"{descriptor.Tag}   ·   {sizeText}   ·   {SourceLabel}{classLabel}{shardSuffix}";
         }
 
         private static string FormatModelSizeLabel(long sizeBytes)
@@ -50,16 +58,40 @@ public partial class EngineSettingsPanel : UserControl
         public override string ToString() => DisplayLabel;
     }
 
+    internal sealed class HfQuantChoiceItem
+    {
+        public string RepoId { get; }
+        public string QuantLabel { get; }
+        public string? VariantId { get; }
+        public List<string> Filenames { get; }
+        public long TotalBytes { get; }
+        public string DisplayLabel { get; }
+
+        public HfQuantChoiceItem(string repoId, string quantLabel, List<string> filenames, long totalBytes, string? variantId = null)
+        {
+            RepoId = repoId;
+            QuantLabel = quantLabel;
+            VariantId = string.IsNullOrWhiteSpace(variantId) ? null : variantId;
+            Filenames = filenames;
+            TotalBytes = totalBytes;
+            string shardText = filenames.Count > 1 ? $"{filenames.Count} shards" : "single file";
+            DisplayLabel = $"{quantLabel}  ·  {FormatBytes(totalBytes)}  ·  {shardText}";
+        }
+
+        public override string ToString() => DisplayLabel;
+    }
+
     private OfloConfigStore? _configStore;
     private OfloConfigStore? _subscribedStore;
-    private OllamaCatalogService? _catalog;
+    private StatsPoller? _subscribedPoller;
+    private GgufModelCatalog? _catalog;
     private EngineOrchestratorService? _orchestrator;
     private OfloControlClient? _controlClient;
     private Func<long>? _gpuVramMbProvider;
 
     private Func<CancellationToken, Task<IReadOnlyList<OllamaModelDescriptor>>>? _remoteFetchModelsAsync;
     private Func<string, CancellationToken, Task<(bool Ok, string Message)>>? _remoteStartPullAsync;
-    private Func<CancellationToken, Task<ModelPullState?>>? _remoteGetPullStatusAsync;
+    private Func<CancellationToken, Task<HfDownloadProgress?>>? _remoteGetDownloadStatusAsync;
     private Func<string?, SlotAllocationMode, int, string, CancellationToken, Task<EngineApplyResult>>? _remoteApplyEngineAsync;
 
     private readonly DispatcherTimer _pullTimer;
@@ -72,12 +104,17 @@ public partial class EngineSettingsPanel : UserControl
     private int? _selectedManualContextTokens;
     private string _selectedRoutingMode = "medium";
     private bool _suppressUiEvents;
+    private bool _hasPendingChanges;
     private int _loadModelsGeneration;
+    private string _activeDownloadJobId = "";
+    private readonly Dictionary<string, UnifiedModelEntry> _unifiedByTag = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<OllamaModelDescriptor> _lastRemoteModels = Array.Empty<OllamaModelDescriptor>();
     private OfloRole? _lastObservedRole;
     private string? _lastObservedLanHostIp;
-    private string? _lastObservedOllamaModelsDir;
+    private string? _lastObservedGgufDirsFp;
     private string? _lastObservedActiveModelTag;
+
+    public bool HasPendingChanges => _hasPendingChanges;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? GoToConnectRequested;
@@ -96,6 +133,7 @@ public partial class EngineSettingsPanel : UserControl
         {
             if (_suppressUiEvents) return;
             _selectedStrataMode = idx == 1 ? "off" : "auto";
+            MarkPendingChanges();
             RecalculateVramPreview();
         };
 
@@ -112,6 +150,7 @@ public partial class EngineSettingsPanel : UserControl
                 _selectedContextMode = ContextWindowMode.Manual;
                 _selectedManualContextTokens = ContextOptions[idx];
             }
+            MarkPendingChanges();
             RecalculateVramPreview();
         };
 
@@ -120,6 +159,7 @@ public partial class EngineSettingsPanel : UserControl
             if (_suppressUiEvents) return;
             _selectedMode = idx == 1 ? SlotAllocationMode.Manual : SlotAllocationMode.Auto;
             UpdateManualRowState();
+            MarkPendingChanges();
             RecalculateVramPreview();
         };
 
@@ -135,6 +175,7 @@ public partial class EngineSettingsPanel : UserControl
                 _suppressUiEvents = false;
                 UpdateManualRowState();
             }
+            MarkPendingChanges();
             RecalculateVramPreview();
         };
 
@@ -142,6 +183,7 @@ public partial class EngineSettingsPanel : UserControl
         {
             if (_suppressUiEvents) return;
             _selectedKvType = (idx >= 0 && idx < KvOptions.Length) ? KvOptions[idx] : "auto";
+            MarkPendingChanges();
             RecalculateVramPreview();
         };
 
@@ -164,24 +206,24 @@ public partial class EngineSettingsPanel : UserControl
 
     public void Configure(
         OfloConfigStore configStore,
-        OllamaCatalogService? catalog = null,
+        GgufModelCatalog? catalog = null,
         EngineOrchestratorService? orchestrator = null,
         OfloControlClient? controlClient = null,
         Func<long>? gpuVramMbProvider = null,
         Func<CancellationToken, Task<IReadOnlyList<OllamaModelDescriptor>>>? remoteFetchModelsAsync = null,
         Func<string, CancellationToken, Task<(bool Ok, string Message)>>? remoteStartPullAsync = null,
-        Func<CancellationToken, Task<ModelPullState?>>? remoteGetPullStatusAsync = null,
+        Func<CancellationToken, Task<HfDownloadProgress?>>? remoteGetDownloadStatusAsync = null,
         Func<string?, SlotAllocationMode, int, string, CancellationToken, Task<EngineApplyResult>>? remoteApplyEngineAsync = null)
     {
         DetachConfigStoreSubscription();
         _configStore = configStore;
-        _catalog = catalog ?? new OllamaCatalogService(configStore);
+        _catalog = catalog ?? new GgufModelCatalog(configStore);
         _orchestrator = orchestrator ?? new EngineOrchestratorService(configStore, _catalog);
         _controlClient = controlClient;
         _gpuVramMbProvider = gpuVramMbProvider;
         _remoteFetchModelsAsync = remoteFetchModelsAsync;
         _remoteStartPullAsync = remoteStartPullAsync;
-        _remoteGetPullStatusAsync = remoteGetPullStatusAsync;
+        _remoteGetDownloadStatusAsync = remoteGetDownloadStatusAsync;
         _remoteApplyEngineAsync = remoteApplyEngineAsync;
         AttachConfigStoreSubscription();
         RefreshView();
@@ -192,12 +234,27 @@ public partial class EngineSettingsPanel : UserControl
     private void AttachConfigStoreSubscription()
     {
         var store = ResolveConfigStore();
-        if (ReferenceEquals(_subscribedStore, store)) return;
-        DetachConfigStoreSubscription();
-        if (store != null)
+        if (!ReferenceEquals(_subscribedStore, store))
         {
+            if (_subscribedStore != null) _subscribedStore.ConfigChanged -= OnOfloConfigChanged;
             _subscribedStore = store;
-            _subscribedStore.ConfigChanged += OnOfloConfigChanged;
+            if (_subscribedStore != null) _subscribedStore.ConfigChanged += OnOfloConfigChanged;
+        }
+
+        var poller = App.Instance?.StatsPoller;
+        if (!ReferenceEquals(_subscribedPoller, poller))
+        {
+            if (_subscribedPoller != null)
+            {
+                _subscribedPoller.CatalogVersionChanged -= OnCatalogVersionChanged;
+                _subscribedPoller.DownloadProgressUpdated -= OnDownloadProgressUpdated;
+            }
+            _subscribedPoller = poller;
+            if (_subscribedPoller != null)
+            {
+                _subscribedPoller.CatalogVersionChanged += OnCatalogVersionChanged;
+                _subscribedPoller.DownloadProgressUpdated += OnDownloadProgressUpdated;
+            }
         }
     }
 
@@ -208,6 +265,82 @@ public partial class EngineSettingsPanel : UserControl
             _subscribedStore.ConfigChanged -= OnOfloConfigChanged;
             _subscribedStore = null;
         }
+        if (_subscribedPoller != null)
+        {
+            _subscribedPoller.CatalogVersionChanged -= OnCatalogVersionChanged;
+            _subscribedPoller.DownloadProgressUpdated -= OnDownloadProgressUpdated;
+            _subscribedPoller = null;
+        }
+    }
+
+    private void OnCatalogVersionChanged(ulong _ver)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!IsInitialized) return;
+            _ = LoadModelsAsync(forceRefresh: true);
+        }));
+    }
+
+    private void OnDownloadProgressUpdated(HfDownloadProgress progress)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!IsInitialized || progress == null) return;
+            if (!string.IsNullOrWhiteSpace(progress.JobId))
+                _activeDownloadJobId = progress.JobId;
+            PullProgressPanel.Visibility = Visibility.Visible;
+            RenderDownloadProgress(progress);
+            if (!progress.IsActive)
+            {
+                _pullTimer.Stop();
+                PullModelBtn.IsEnabled = true;
+                if (progress.IsCompleted)
+                {
+                    ShowApplyBanner("DOWNLOAD COMPLETE", $"Downloaded '{progress.RepoId}' cleanly (all shards verified).", isError: false);
+                    _ = LoadModelsAsync(forceRefresh: true);
+                }
+                else
+                {
+                    bool cancelled = string.Equals(progress.Phase, "cancelled", StringComparison.OrdinalIgnoreCase);
+                    ShowApplyBanner(
+                        cancelled ? "DOWNLOAD CANCELLED" : "DOWNLOAD FAILED",
+                        string.IsNullOrWhiteSpace(progress.Error) ? (string.IsNullOrWhiteSpace(progress.StatusText) ? $"Status: {progress.Phase}" : progress.StatusText) : progress.Error!,
+                        isError: !cancelled);
+                }
+            }
+        }));
+    }
+
+    private static string BuildGgufDirsFingerprint(OfloConfig cfg)
+    {
+        var dirs = cfg.GgufModelDirs ?? new List<string>();
+        return string.Join("|", dirs) + "|" + (cfg.OllamaModelsDir ?? "");
+    }
+
+    private void MarkPendingChanges()
+    {
+        if (_suppressUiEvents) return;
+        _hasPendingChanges = true;
+        UpdatePendingChangesBar();
+    }
+
+    private void ClearPendingChanges()
+    {
+        _hasPendingChanges = false;
+        UpdatePendingChangesBar();
+    }
+
+    private void UpdatePendingChangesBar()
+    {
+        if (PendingChangesBar == null) return;
+        PendingChangesBar.Visibility = _hasPendingChanges ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void DiscardPending_Click(object sender, RoutedEventArgs e)
+    {
+        ClearPendingChanges();
+        RefreshView();
     }
 
     private void OnOfloConfigChanged(OfloConfig cfg)
@@ -218,15 +351,15 @@ public partial class EngineSettingsPanel : UserControl
             ApplyRoutingPolicyToUi(cfg.Routing);
 
             string lanIp = cfg.LanHost?.Ip ?? "";
-            string ollamaDir = cfg.OllamaModelsDir ?? "";
+            string ggufDirsFp = BuildGgufDirsFingerprint(cfg);
             string activeTag = cfg.ActiveModel?.Tag ?? "";
             bool structuralChange = (_lastObservedRole.HasValue && _lastObservedRole.Value != cfg.Role)
                 || (_lastObservedLanHostIp != null && !string.Equals(_lastObservedLanHostIp, lanIp, StringComparison.OrdinalIgnoreCase))
-                || (_lastObservedOllamaModelsDir != null && !string.Equals(_lastObservedOllamaModelsDir, ollamaDir, StringComparison.OrdinalIgnoreCase));
+                || (_lastObservedGgufDirsFp != null && !string.Equals(_lastObservedGgufDirsFp, ggufDirsFp, StringComparison.OrdinalIgnoreCase));
 
             _lastObservedRole = cfg.Role;
             _lastObservedLanHostIp = lanIp;
-            _lastObservedOllamaModelsDir = ollamaDir;
+            _lastObservedGgufDirsFp = ggufDirsFp;
 
             if (structuralChange)
             {
@@ -467,7 +600,7 @@ public partial class EngineSettingsPanel : UserControl
             if (UnpairedGateBodyText != null)
                 UnpairedGateBodyText.Text = isClusterHost
                     ? "Pair with your Main Server in Network & Cluster to browse and download models. Models and slots run on your Main Server so duplicate files are never downloaded locally."
-                    : "Local Ollama models and GPU slots are hidden while this PC runs in Client mode so you never edit the wrong computer. Pair your Main Server over private LAN to manage models, context window, and slots.";
+                    : "Local GGUF models and GPU slots are hidden while this PC runs in Client mode so you never edit the wrong computer. Pair your Main Server over private LAN to manage models, context window, and slots.";
 
             if (cfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
             {
@@ -507,32 +640,61 @@ public partial class EngineSettingsPanel : UserControl
 
         UpdateManualRowState();
         UpdateTargetBadge(cfg, targetMode);
+        ClearPendingChanges();
         _lastObservedRole = cfg.Role;
         _lastObservedLanHostIp = cfg.LanHost?.Ip ?? "";
-        _lastObservedOllamaModelsDir = cfg.OllamaModelsDir ?? "";
+        _lastObservedGgufDirsFp = BuildGgufDirsFingerprint(cfg);
         _lastObservedActiveModelTag = cfg.ActiveModel?.Tag ?? "";
         _ = LoadModelsAsync();
-
-        // Surface any already-running local pull cleanly on tab entry
-        if (targetMode == EngineTargetMode.LocalEngine && _catalog != null)
-        {
-            var curPull = _catalog.GetPullState();
-            if (curPull.InProgress)
-            {
-                PullProgressPanel.Visibility = Visibility.Visible;
-                PullModelBtn.IsEnabled = false;
-                RenderPullState(curPull, isLocalTarget: true);
-                if (!_pullTimer.IsEnabled) _pullTimer.Start();
-            }
-        }
+        _ = HydrateActiveDownloadsAsync();
     }
 
-    public void RenderPullStateForPreview(ModelPullState state)
+    private async Task HydrateActiveDownloadsAsync()
+    {
+        try
+        {
+            var latestSnap = App.Instance?.StatsPoller?.LatestControlSnapshot;
+            var activeDl = latestSnap?.ActiveDownloads?.FirstOrDefault(d => d.IsActive);
+            if (activeDl != null)
+            {
+                _activeDownloadJobId = activeDl.JobId;
+                PullProgressPanel.Visibility = Visibility.Visible;
+                PullModelBtn.IsEnabled = false;
+                RenderDownloadProgress(activeDl);
+                if (!_pullTimer.IsEnabled) _pullTimer.Start();
+                return;
+            }
+            var store = ResolveConfigStore();
+            if (store == null) return;
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+                var res = await client.GetHfDownloadsAsync(ct: CancellationToken.None).ConfigureAwait(false);
+                var running = res.Ok ? res.Data?.FirstOrDefault(d => d.IsActive) : null;
+                if (running != null)
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        _activeDownloadJobId = running.JobId;
+                        PullProgressPanel.Visibility = Visibility.Visible;
+                        PullModelBtn.IsEnabled = false;
+                        RenderDownloadProgress(running);
+                        if (!_pullTimer.IsEnabled) _pullTimer.Start();
+                    });
+                }
+            }
+            finally { owned?.Dispose(); }
+        }
+        catch { }
+    }
+
+    public void RenderDownloadProgressForPreview(HfDownloadProgress state)
     {
         if (state == null) return;
-        PullTagBox.Text = state.Tag;
+        PullTagBox.Text = state.RepoId;
         PullProgressPanel.Visibility = Visibility.Visible;
-        RenderPullState(state, isLocalTarget: true);
+        RenderDownloadProgress(state);
     }
 
     public void StopTimers()
@@ -733,16 +895,14 @@ public partial class EngineSettingsPanel : UserControl
     internal static string FormatModelCountSummary(IReadOnlyList<OllamaModelDescriptor> models)
     {
         if (models == null || models.Count == 0) return "";
-        int ollama = 0, hf = 0, localGguf = 0;
+        int hf = 0, localGguf = 0;
         foreach (var m in models)
         {
-            string src = OllamaCatalogService.ResolveModelSource(m);
-            if (src.Equals(OllamaCatalogService.SourceHuggingFace, StringComparison.OrdinalIgnoreCase)) hf++;
-            else if (src.Equals(OllamaCatalogService.SourceLocalGguf, StringComparison.OrdinalIgnoreCase)) localGguf++;
-            else ollama++;
+            string src = GgufModelCatalog.ResolveModelSource(m);
+            if (src.Equals(GgufModelCatalog.SourceHuggingFace, StringComparison.OrdinalIgnoreCase)) hf++;
+            else localGguf++;
         }
-        var parts = new List<string>(3);
-        if (ollama > 0) parts.Add($"{ollama} Ollama");
+        var parts = new List<string>(2);
         if (hf > 0) parts.Add($"{hf} HuggingFace");
         if (localGguf > 0) parts.Add($"{localGguf} Local GGUF");
         return parts.Count > 0 ? $" ({string.Join(" · ", parts)})" : "";
@@ -768,8 +928,8 @@ public partial class EngineSettingsPanel : UserControl
             {
                 bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
                 GpuVramHeaderText.Text = isClusterHost
-                    ? $"Scanning unified Ollama & Hugging Face models on Main Server PC {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})..."
-                    : $"Fetching Ollama & GGUF models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
+                    ? $"Scanning GGUF models on Main Server PC {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})..."
+                    : $"Fetching GGUF models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
                 if (_remoteFetchModelsAsync != null)
                 {
                     var fetched = await _remoteFetchModelsAsync(CancellationToken.None);
@@ -798,13 +958,21 @@ public partial class EngineSettingsPanel : UserControl
             else if (!OfloConfigStore.UsesRemoteServerEngine(cfg))
             {
                 GpuVramHeaderText.Text = forceRefresh
-                    ? "Rescanning Ollama, Hugging Face, and local GGUF model folders..."
-                    : "Scanning local Ollama, Hugging Face, and GGUF models...";
+                    ? "Rescanning configured GGUF model folders..."
+                    : "Scanning local GGUF models...";
                 long probedVram = await Task.Run(() =>
-                    _gpuVramMbProvider != null ? _gpuVramMbProvider() : OllamaCatalogService.ProbeLocalGpuTotalVramMb());
+                    _gpuVramMbProvider != null ? _gpuVramMbProvider() : GgufModelCatalog.ProbeLocalGpuTotalVramMb());
                 if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
                 _gpuTotalVramMb = probedVram;
                 var scanned = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb, modelsDirOverride: null, forceRefresh: forceRefresh));
+                var unifiedLocal = await Task.Run(() => _catalog.ScanUnifiedModels());
+                _unifiedByTag.Clear();
+                foreach (var u in unifiedLocal) _unifiedByTag[u.Tag] = u;
+                var liveCtrlModels = App.Instance?.StatsPoller?.LatestControlSnapshot?.Models;
+                if (liveCtrlModels != null)
+                {
+                    foreach (var u in liveCtrlModels) _unifiedByTag[u.Tag] = u;
+                }
                 models = MergeModelListsForDisplay(scanned, null, cfg.ActiveModel, _gpuTotalVramMb);
             }
             else
@@ -820,7 +988,8 @@ public partial class EngineSettingsPanel : UserControl
             int activeIdx = -1;
             for (int i = 0; i < models.Count; i++)
             {
-                var item = new ModelChoiceItem(models[i]);
+                _unifiedByTag.TryGetValue(models[i].Tag, out var unifiedEntry);
+                var item = new ModelChoiceItem(models[i], unifiedEntry);
                 ModelComboBox.Items.Add(item);
                 if (!string.IsNullOrWhiteSpace(previouslySelectedTag)
                     && models[i].Tag.Equals(previouslySelectedTag, StringComparison.OrdinalIgnoreCase))
@@ -840,7 +1009,7 @@ public partial class EngineSettingsPanel : UserControl
             _suppressUiEvents = false;
 
             string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB VRAM" : "VRAM probe unavailable";
-            string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
+            string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "Main Server");
             string breakdown = FormatModelCountSummary(models);
             if (!string.IsNullOrWhiteSpace(remoteFetchError) && models.Count == 0)
             {
@@ -876,95 +1045,18 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
+    /// <summary>
+    /// Intentionally no longer silently commits on settings close; users explicitly Apply or Discard via <c>PendingChangesBar</c>.
+    /// </summary>
     public void TryCommitPendingLocalChanges()
     {
-        if (!IsInitialized) return;
-        var store = ResolveConfigStore();
-        if (store == null) return;
-
-        var current = store.Load();
-        bool isRemote = OfloConfigStore.UsesRemoteServerEngine(current);
-        var selected = GetSelectedModel();
-
-        int manualClamped = Math.Clamp(_selectedManualSlots, 1, 8);
-        string cleanKv = StrataPlanClient.NormalizeKvCacheMode(_selectedKvType);
-        string cleanStrata = StrataPlanClient.NormalizeStrataMode(_selectedStrataMode);
-        var nextSlots = selected != null && _gpuTotalVramMb > 0
-            ? StrataPlanClient.BuildPreviewSlotConfig(
-                selected.SizeBytes,
-                selected.Gguf,
-                _gpuTotalVramMb,
-                mode: _selectedMode,
-                manualCount: manualClamped,
-                kvCacheType: cleanKv,
-                contextMode: _selectedContextMode,
-                manualContextTokens: _selectedManualContextTokens,
-                strataMode: cleanStrata)
-            : (current.Slots ?? SlotConfig.DefaultAuto) with
-            {
-                Mode = _selectedMode,
-                ManualCount = manualClamped,
-                ResolvedCount = _selectedMode == SlotAllocationMode.Manual ? manualClamped : (current.Slots?.ResolvedCount ?? 1),
-                KvCacheType = cleanKv,
-                ContextMode = _selectedContextMode,
-                ManualContextTokens = _selectedContextMode == ContextWindowMode.Manual ? _selectedManualContextTokens : null
-            };
-
-        if (isRemote)
-        {
-            var remoteCandidate = current with { Slots = nextSlots, StrataMode = cleanStrata };
-            if (OfloConfigCanonicalizer.HasSemanticChanges(current, remoteCandidate))
-            {
-                var (saved, changed) = store.SaveConfig(remoteCandidate, projectCompatFiles: true);
-                if (changed) ConfigUpdated?.Invoke(saved);
-                string? modelTag = selected?.Tag;
-                var capturedMode = _selectedMode;
-                var capturedCtxMode = _selectedContextMode;
-                var capturedManualCtx = _selectedManualContextTokens;
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        if (_remoteApplyEngineAsync != null)
-                            await _remoteApplyEngineAsync(modelTag, capturedMode, manualClamped, cleanKv, CancellationToken.None).ConfigureAwait(false);
-                        else
-                            await DefaultRemoteApplyEngineAsync(saved, modelTag, capturedMode, manualClamped, cleanKv, capturedCtxMode, capturedManualCtx, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch { }
-                });
-            }
-            return;
-        }
-
-        var nextModel = current.ActiveModel ?? ActiveModelSelection.Empty;
-        if (selected != null && !string.IsNullOrWhiteSpace(selected.Tag))
-        {
-            nextModel = nextModel with
-            {
-                Tag = selected.Tag,
-                Digest = selected.Digest ?? "",
-                Family = selected.Family ?? "",
-                ParamSize = selected.ParamSize ?? "",
-                Quant = selected.Quant ?? "",
-                SizeBytes = selected.SizeBytes,
-                NativeContextLength = selected.NativeContextLength,
-                GgufPaths = selected.ShardPaths?.ToArray() ?? Array.Empty<string>(),
-                Capabilities = selected.Capabilities ?? nextModel.Capabilities,
-                Gguf = selected.Gguf ?? nextModel.Gguf
-            };
-        }
-
-        var candidate = current with { ActiveModel = nextModel, Slots = nextSlots, StrataMode = cleanStrata };
-        if (OfloConfigCanonicalizer.HasSemanticChanges(current, candidate))
-        {
-            var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
-            if (changed) ConfigUpdated?.Invoke(saved);
-        }
+        // Explicit Apply/Discard bar replaces silent close-to-save.
     }
 
     private void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressUiEvents) return;
+        MarkPendingChanges();
         var selected = GetSelectedModel();
         if (selected != null && _selectedMode == SlotAllocationMode.Manual && _selectedManualSlots > 1 && _gpuTotalVramMb > 0)
         {
@@ -980,10 +1072,8 @@ public partial class EngineSettingsPanel : UserControl
         RecalculateVramPreview();
     }
 
-    private OllamaModelDescriptor? GetSelectedModel()
-    {
-        return (ModelComboBox.SelectedItem as ModelChoiceItem)?.Descriptor;
-    }
+    private ModelChoiceItem? GetSelectedChoiceItem() => ModelComboBox.SelectedItem as ModelChoiceItem;
+    private OllamaModelDescriptor? GetSelectedModel() => GetSelectedChoiceItem()?.Descriptor;
 
     private void SyncSelectedModelInCombo(string? tag)
     {
@@ -1029,10 +1119,12 @@ public partial class EngineSettingsPanel : UserControl
 
     private void RecalculateVramPreview()
     {
-        var selected = GetSelectedModel();
+        var choice = GetSelectedChoiceItem();
+        var selected = choice?.Descriptor;
+        var unified = choice?.Unified;
         if (selected == null)
         {
-            SelectedModelTitle.Text = "No local Ollama or GGUF models detected";
+            SelectedModelTitle.Text = "No local GGUF models detected";
             SelectedModelArchText.Text = "None";
             SelectedModelQuantText.Text = "—";
             SelectedModelContextText.Text = "—";
@@ -1041,28 +1133,52 @@ public partial class EngineSettingsPanel : UserControl
                 SelectedModelSourceText.Text = "";
                 SelectedModelSourceText.Visibility = Visibility.Collapsed;
             }
-            SelectedModelMeta.Text = "Pull an Ollama model below, download a Hugging Face GGUF, or click Refresh after adding models.";
+            if (IncompleteShardsBanner != null)
+                IncompleteShardsBanner.Visibility = Visibility.Collapsed;
+            if (ApplyEngineBtn != null)
+                ApplyEngineBtn.IsEnabled = false;
+            SelectedModelMeta.Text = "Download a HuggingFace GGUF model below or click Refresh after adding .gguf files.";
             ApplyFitBadgeStyle(SelectedModelFitBadge, SelectedModelFitText, VramFitStatus.UnknownHardware);
             ContextNativeLimitText.Text = "Auto · up to model max";
             VramSummaryHeaderText.Text = $"{_selectedManualSlots} slots · Pending model · {_selectedKvType.ToUpperInvariant()}";
             VramSummaryFitText.Text = "No Model";
             VramSummaryFitText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
-            VramEquationText.Text = "Install or select an Ollama, Hugging Face, or local GGUF model to compute exact GQA / hybrid-layer KV cache math.";
+            VramEquationText.Text = "Install or select a local GGUF model to compute exact GQA / hybrid-layer KV cache math.";
             ContextTradeoffBanner.Content = OptionTradeoffCatalog.ForContextWindow(_selectedContextMode, _selectedManualContextTokens, 131072);
             KvTradeoffBanner.Content = OptionTradeoffCatalog.ForKvCacheType(_selectedKvType, "q8_0");
             SlotsTradeoffBanner.Content = OptionTradeoffCatalog.ForSlotAllocation(_selectedMode, _selectedManualSlots);
             return;
         }
 
+        bool isIncomplete = unified != null && !unified.IsSelectable;
+        if (IncompleteShardsBanner != null && IncompleteShardsBannerText != null)
+        {
+            if (isIncomplete && unified != null)
+            {
+                IncompleteShardsBannerText.Text = $"{unified.ShardState.FormatBadge()} — {unified.ShardState.FormatTooltip()}";
+                IncompleteShardsBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                IncompleteShardsBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+        if (ApplyEngineBtn != null)
+            ApplyEngineBtn.IsEnabled = !isIncomplete;
+        if (ApplyPendingBtn != null)
+            ApplyPendingBtn.IsEnabled = !isIncomplete;
+
         double gb = selected.SizeBytes / (1024.0 * 1024.0 * 1024.0);
-        string sourceLabel = OllamaCatalogService.ResolveModelSource(selected);
-        string? generalName = OllamaCatalogService.ResolveGeneralName(selected);
+        string sourceLabel = GgufModelCatalog.ResolveModelSource(selected);
+        string? generalName = GgufModelCatalog.ResolveGeneralName(selected);
         int nativeMax = Math.Max(4096, selected.NativeContextLength > 0 ? selected.NativeContextLength : (selected.Gguf?.ContextLength ?? 32768));
         var capTags = new List<string>
         {
             sourceLabel,
-            selected.Capabilities.CanStageForLlamaServer ? "oflo-engine" : "ollama fallback"
+            isIncomplete ? "incomplete shards" : "oflo-engine"
         };
+        if (unified != null && unified.ModelClass != ModelExecutionClass.Unknown)
+            capTags.Add(unified.FormatClassLabel());
         if (selected.ShardPaths != null && selected.ShardPaths.Length > 1)
             capTags.Add($"{selected.ShardPaths.Length} shards");
         if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp");
@@ -1157,55 +1273,170 @@ public partial class EngineSettingsPanel : UserControl
         return string.Join(" · ", parts);
     }
 
-    private void RefreshModels_Click(object sender, RoutedEventArgs e)
+    private async void RefreshModels_Click(object sender, RoutedEventArgs e)
     {
-        _ = LoadModelsAsync(forceRefresh: true);
+        var store = ResolveConfigStore();
+        if (store != null)
+        {
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+                await client.RescanModelsAsync(ct: CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { }
+            finally { owned?.Dispose(); }
+        }
+        await Dispatcher.InvokeAsync(() => _ = LoadModelsAsync(forceRefresh: true));
+    }
+
+    private async void InspectHf_Click(object sender, RoutedEventArgs e)
+    {
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        string repoId = (PullTagBox.Text ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(repoId) || !repoId.Contains('/'))
+        {
+            ShowApplyBanner("INSPECT ERROR", "Enter a HuggingFace repository ID (e.g. bartowski/OLMoE-1B-7B-0924-Instruct-GGUF).", isError: true);
+            return;
+        }
+
+        InspectHfBtn.IsEnabled = false;
+        PullModelBtn.IsEnabled = false;
+        ShowApplyBanner("INSPECTING HUGGINGFACE REPO...", $"Fetching GGUF files and shard sets for {repoId} via :11438...", isError: false, isProgress: true);
+        OfloControlClient? owned = null;
+        try
+        {
+            var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+            var res = await client.InspectHfModelAsync(repoId, ct: CancellationToken.None);
+            if (!res.Ok || res.Data == null || res.Data.Files == null || res.Data.Files.Count == 0)
+            {
+                ShowApplyBanner("INSPECT FAILED", string.IsNullOrWhiteSpace(res.Error) ? "No GGUF files found in repository." : res.Error, isError: true);
+                return;
+            }
+
+            // Group shards by variantId / quant / stem so multi-shard models download as a complete atomic set
+            var groups = res.Data.Files
+                .Where(f => !string.IsNullOrWhiteSpace(f.Filename)
+                    && (f.Filename.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                        || !string.IsNullOrWhiteSpace(f.VariantId)
+                        || (f.Files != null && f.Files.Any(s => s.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)))))
+                .GroupBy(f => !string.IsNullOrWhiteSpace(f.VariantId)
+                    ? f.VariantId!
+                    : (string.IsNullOrWhiteSpace(f.Quant) ? f.Filename : f.Quant), StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g.Sum(x => x.TotalBytes))
+                .ToList();
+
+            HfQuantPickerCombo.Items.Clear();
+            int preferredIdx = 0;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                var g = groups[i];
+                var files = g
+                    .SelectMany(x => (x.Files != null && x.Files.Length > 0) ? x.Files : new[] { x.Filename })
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                long totalBytes = g.Sum(x => Math.Max(0L, x.TotalBytes));
+                string? variantId = g.Select(x => x.VariantId).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+                string quantLabel = g.Select(x => x.Quant).FirstOrDefault(q => !string.IsNullOrWhiteSpace(q)) ?? g.Key;
+                HfQuantPickerCombo.Items.Add(new HfQuantChoiceItem(repoId, quantLabel, files, totalBytes, variantId));
+                if (quantLabel.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase)
+                    || g.Key.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase))
+                    preferredIdx = i;
+            }
+            if (HfQuantPickerCombo.Items.Count > 0)
+            {
+                HfQuantPickerCombo.SelectedIndex = preferredIdx;
+                HfQuantPickerRow.Visibility = Visibility.Visible;
+                ShowApplyBanner("REPO INSPECTED", $"Found {groups.Count} GGUF quant variant(s) in {repoId}. Pick a quant and click Download.", isError: false);
+            }
+            else
+            {
+                ShowApplyBanner("NO GGUF FILES", $"No .gguf files found in {repoId}.", isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowApplyBanner("INSPECT ERROR", ex.Message, isError: true);
+        }
+        finally
+        {
+            owned?.Dispose();
+            InspectHfBtn.IsEnabled = true;
+            PullModelBtn.IsEnabled = true;
+        }
     }
 
     private async void PullModel_Click(object sender, RoutedEventArgs e)
     {
-        if (_configStore == null || _catalog == null) return;
-        var cfg = _configStore.Load();
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        var cfg = store.Load();
         var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
         if (targetMode == EngineTargetMode.ClientUnpaired)
             return;
 
-        string tag = (PullTagBox.Text ?? "").Trim();
-        if (string.IsNullOrWhiteSpace(tag))
+        string repoId = (PullTagBox.Text ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(repoId))
         {
-            ShowApplyBanner("PULL ERROR", "Enter an Ollama model tag (e.g. qwen2.5-coder:14b).", isError: true);
+            ShowApplyBanner("DOWNLOAD ERROR", "Enter a HuggingFace repo ID (e.g. bartowski/OLMoE-1B-7B-0924-Instruct-GGUF).", isError: true);
             return;
         }
 
+        var selectedQuant = HfQuantPickerCombo?.SelectedItem as HfQuantChoiceItem;
+        string? quant = selectedQuant != null && selectedQuant.RepoId.Equals(repoId, StringComparison.OrdinalIgnoreCase)
+            ? selectedQuant.QuantLabel
+            : null;
+        string? variantId = selectedQuant != null && selectedQuant.RepoId.Equals(repoId, StringComparison.OrdinalIgnoreCase)
+            ? (selectedQuant.VariantId ?? selectedQuant.QuantLabel)
+            : null;
+        string? primaryFile = selectedQuant != null && selectedQuant.RepoId.Equals(repoId, StringComparison.OrdinalIgnoreCase) && selectedQuant.Filenames.Count > 0
+            ? selectedQuant.Filenames[0]
+            : null;
+
         PullModelBtn.IsEnabled = false;
         PullProgressPanel.Visibility = Visibility.Visible;
-        RenderPullState(new ModelPullState(
+        RenderDownloadProgress(new HfDownloadProgress(
+            JobId: "",
+            RepoId: repoId,
+            Filename: primaryFile ?? "",
+            Phase: "queued",
+            StatusText: $"Starting HuggingFace GGUF download for {repoId}...",
             InProgress: true,
-            Tag: tag,
-            StatusText: $"Starting isolated pull for {tag} on port 11440...",
-            Succeeded: null,
-            Error: null,
-            UpdatedUtc: DateTimeOffset.UtcNow,
-            CompletedBytes: 0,
-            TotalBytes: 0,
-            ProgressPct: 0.0,
-            SpeedMbps: 0.0,
-            Phase: "starting"),
-            isLocalTarget: targetMode == EngineTargetMode.LocalEngine);
+            TotalBytes: selectedQuant?.TotalBytes ?? 0,
+            ShardsDone: 0,
+            ShardsTotal: selectedQuant?.Filenames.Count ?? 1,
+            UpdatedUtc: DateTimeOffset.UtcNow));
 
         bool started;
-        string err;
-        if (targetMode == EngineTargetMode.ClientPaired)
+        string err = "";
+        string jobId = "";
+        if (_remoteStartPullAsync != null && targetMode == EngineTargetMode.ClientPaired)
         {
-            var res = _remoteStartPullAsync != null
-                ? await _remoteStartPullAsync(tag, CancellationToken.None)
-                : await DefaultRemoteStartPullAsync(tag, CancellationToken.None);
+            var res = await _remoteStartPullAsync(repoId, CancellationToken.None);
             started = res.Ok;
             err = res.Ok ? "" : res.Message;
         }
         else
         {
-            started = _catalog.TryStartPullModel(tag, out err);
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+                var req = new HfDownloadRequest(repoId, Filename: primaryFile, Quant: quant, VariantId: variantId);
+                var res = await client.StartHfDownloadAsync(req, ct: CancellationToken.None);
+                started = res.Ok && (res.Data == null || res.Data.Ok);
+                err = started ? "" : (!string.IsNullOrWhiteSpace(res.Data?.Message) ? res.Data!.Message : (string.IsNullOrWhiteSpace(res.Error) ? $"HTTP {res.StatusCode}" : res.Error));
+                jobId = res.Data?.Tag ?? "";
+            }
+            catch (Exception ex)
+            {
+                started = false;
+                err = ex.Message;
+            }
+            finally { owned?.Dispose(); }
         }
 
         if (!started)
@@ -1214,35 +1445,53 @@ public partial class EngineSettingsPanel : UserControl
             PullStatusText.Text = err;
             PullPhaseText.Text = "ERROR";
             CancelPullBtn.Visibility = Visibility.Collapsed;
-            ShowApplyBanner("PULL REJECTED", err, isError: true);
+            ShowApplyBanner("DOWNLOAD REJECTED", err, isError: true);
             return;
         }
 
+        if (!string.IsNullOrWhiteSpace(jobId))
+            _activeDownloadJobId = jobId;
         _pullTimer.Start();
     }
 
-    private void CancelPull_Click(object sender, RoutedEventArgs e)
+    private async void CancelPull_Click(object sender, RoutedEventArgs e)
     {
-        if (_catalog == null || _configStore == null) return;
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(_configStore.Load());
-        if (targetMode != EngineTargetMode.LocalEngine)
-        {
-            ShowApplyBanner("CANCEL UNAVAILABLE", "Active pull cancellation is only available on the local GPU Server / Standalone PC.", isError: true);
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        string targetJobId = !string.IsNullOrWhiteSpace(_activeDownloadJobId)
+            ? _activeDownloadJobId
+            : (PullTagBox.Text ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(targetJobId))
             return;
-        }
 
-        if (_catalog.CancelPull())
+        CancelPullBtn.IsEnabled = false;
+        PullPhaseText.Text = "CANCELLING";
+        PullStatusText.Text = "Cancelling active download...";
+
+        OfloControlClient? owned = null;
+        try
         {
-            CancelPullBtn.IsEnabled = false;
-            PullPhaseText.Text = "CANCELLING";
-            PullStatusText.Text = "Cancelling active Ollama pull...";
+            var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+            var res = await client.CancelHfDownloadAsync(targetJobId, ct: CancellationToken.None);
+            if (!res.Ok)
+            {
+                ShowApplyBanner("CANCEL FAILED", string.IsNullOrWhiteSpace(res.Error) ? $"HTTP {res.StatusCode}" : res.Error, isError: true);
+                CancelPullBtn.IsEnabled = true;
+            }
         }
+        catch (Exception ex)
+        {
+            ShowApplyBanner("CANCEL ERROR", ex.Message, isError: true);
+            CancelPullBtn.IsEnabled = true;
+        }
+        finally { owned?.Dispose(); }
     }
 
     private async Task PollPullStatusAsync()
     {
-        if (_configStore == null || _catalog == null) return;
-        var cfg = _configStore.Load();
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        var cfg = store.Load();
         var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
         if (targetMode == EngineTargetMode.ClientUnpaired)
         {
@@ -1250,68 +1499,77 @@ public partial class EngineSettingsPanel : UserControl
             return;
         }
 
-        ModelPullState? state = null;
+        HfDownloadProgress? state = null;
         try
         {
-            if (targetMode == EngineTargetMode.ClientPaired)
+            if (_remoteGetDownloadStatusAsync != null && targetMode == EngineTargetMode.ClientPaired)
             {
-                state = _remoteGetPullStatusAsync != null
-                    ? await _remoteGetPullStatusAsync(CancellationToken.None)
-                    : await DefaultRemoteGetPullStatusAsync(CancellationToken.None);
+                state = await _remoteGetDownloadStatusAsync(CancellationToken.None);
             }
             else
             {
-                state = _catalog.GetPullState();
+                OfloControlClient? owned = null;
+                try
+                {
+                    var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+                    var res = await client.GetHfDownloadsAsync(ct: CancellationToken.None);
+                    if (res.Ok && res.Data != null && res.Data.Count > 0)
+                    {
+                        state = !string.IsNullOrWhiteSpace(_activeDownloadJobId)
+                            ? res.Data.FirstOrDefault(d => d.JobId.Equals(_activeDownloadJobId, StringComparison.OrdinalIgnoreCase)) ?? res.Data[0]
+                            : res.Data.FirstOrDefault(d => d.IsActive) ?? res.Data[^1];
+                    }
+                }
+                finally { owned?.Dispose(); }
             }
         }
         catch { }
 
         if (state == null) return;
+        if (!string.IsNullOrWhiteSpace(state.JobId))
+            _activeDownloadJobId = state.JobId;
 
-        RenderPullState(state, isLocalTarget: targetMode == EngineTargetMode.LocalEngine);
+        RenderDownloadProgress(state);
 
-        if (!state.InProgress)
+        if (!state.IsActive)
         {
             _pullTimer.Stop();
             PullModelBtn.IsEnabled = true;
-            if (state.Succeeded == true)
+            if (state.IsCompleted)
             {
-                ShowApplyBanner("PULL COMPLETE", $"Pulled '{state.Tag}' cleanly without disturbing inference.", isError: false);
-                await LoadModelsAsync();
+                ShowApplyBanner("DOWNLOAD COMPLETE", $"Downloaded '{state.RepoId}' cleanly (all shards verified).", isError: false);
+                await LoadModelsAsync(forceRefresh: true);
             }
             else
             {
                 bool cancelled = string.Equals(state.Phase, "cancelled", StringComparison.OrdinalIgnoreCase);
                 ShowApplyBanner(
-                    cancelled ? "PULL CANCELLED" : "PULL FAILED",
-                    string.IsNullOrWhiteSpace(state.Error) ? (state.StatusText ?? "Pull failed") : state.Error!,
+                    cancelled ? "DOWNLOAD CANCELLED" : "DOWNLOAD FAILED",
+                    string.IsNullOrWhiteSpace(state.Error) ? (string.IsNullOrWhiteSpace(state.StatusText) ? $"Download {state.Phase}" : state.StatusText) : state.Error!,
                     isError: !cancelled);
             }
         }
     }
 
-    private void RenderPullState(ModelPullState state, bool isLocalTarget)
+    private void RenderDownloadProgress(HfDownloadProgress state)
     {
-        PullStatusText.Text = string.IsNullOrWhiteSpace(state.StatusText) ? $"Pulling {state.Tag}..." : state.StatusText;
+        string shardInfo = state.ShardsTotal > 1
+            ? $" (shard {Math.Min(state.ShardsTotal, state.ShardsDone + (state.InProgress ? 1 : 0))}/{state.ShardsTotal})"
+            : "";
+        PullStatusText.Text = !string.IsNullOrWhiteSpace(state.StatusText)
+            ? state.StatusText
+            : (!string.IsNullOrWhiteSpace(state.Filename)
+                ? $"{state.RepoId} · {state.Filename}{shardInfo}"
+                : $"{state.RepoId}{shardInfo}");
 
         string phase = string.IsNullOrWhiteSpace(state.Phase)
-            ? (state.InProgress ? "PULLING" : (state.Succeeded == true ? "SUCCESS" : "IDLE"))
+            ? (state.InProgress ? "DOWNLOADING" : (state.IsCompleted ? "COMPLETE" : "IDLE"))
             : state.Phase.Trim().ToUpperInvariant();
         PullPhaseText.Text = phase;
 
-        double pct = state.ProgressPct;
+        double pct = state.IsCompleted ? 100.0 : state.ProgressPct;
         if (pct <= 0.0 && state.TotalBytes > 0)
-        {
             pct = Math.Clamp((state.CompletedBytes * 100.0) / state.TotalBytes, 0.0, 100.0);
-        }
-        else if (pct <= 0.0 && !string.IsNullOrWhiteSpace(state.StatusText))
-        {
-            var match = PullPercentRx.Match(state.StatusText);
-            if (match.Success && double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedPct))
-                pct = Math.Clamp(parsedPct, 0.0, 100.0);
-        }
-        if (state.Succeeded == true) pct = 100.0;
-
         PullProgressBar.Value = Math.Clamp(pct, 0.0, 100.0);
         PullPctText.Text = $"{Math.Clamp(pct, 0.0, 100.0):0.0}%";
 
@@ -1320,19 +1578,20 @@ public partial class EngineSettingsPanel : UserControl
         else if (state.CompletedBytes > 0)
             PullBytesText.Text = $"{FormatBytes(state.CompletedBytes)} downloaded";
         else
-            PullBytesText.Text = state.InProgress ? "Negotiating layer manifest..." : "";
+            PullBytesText.Text = state.IsActive ? "Negotiating HuggingFace shard manifest..." : "";
 
         PullSpeedText.Text = state.SpeedMbps > 0.01 ? $"{state.SpeedMbps:0.0} MB/s" : "";
 
-        bool isErr = !state.InProgress && state.Succeeded == false && !string.Equals(phase, "CANCELLED", StringComparison.OrdinalIgnoreCase);
+        bool isErr = !state.IsActive && !state.IsCompleted && !string.Equals(phase, "CANCELLED", StringComparison.OrdinalIgnoreCase);
         bool isWarn = string.Equals(phase, "CANCELLED", StringComparison.OrdinalIgnoreCase);
         string barFg = isErr ? "SignalDanger" : (isWarn ? "SignalWarning" : "SignalLocal");
         PullProgressBar.SetResourceReference(ProgressBar.ForegroundProperty, barFg);
-        PullPhaseBadge.SetResourceReference(Border.BorderBrushProperty, state.InProgress ? "SignalCloud" : barFg);
-        PullPhaseText.SetResourceReference(TextBlock.ForegroundProperty, state.InProgress ? "SignalCloud" : barFg);
+        PullPhaseBadge.SetResourceReference(Border.BorderBrushProperty, state.IsActive ? "SignalCloud" : barFg);
+        PullPhaseText.SetResourceReference(TextBlock.ForegroundProperty, state.IsActive ? "SignalCloud" : barFg);
 
-        CancelPullBtn.Visibility = state.InProgress && isLocalTarget ? Visibility.Visible : Visibility.Collapsed;
-        CancelPullBtn.IsEnabled = state.InProgress && isLocalTarget;
+        // Cancel works on BOTH local and remote servers via :11438 / :11435!
+        CancelPullBtn.Visibility = state.IsActive ? Visibility.Visible : Visibility.Collapsed;
+        CancelPullBtn.IsEnabled = state.IsActive;
     }
 
     private static string FormatBytes(long bytes)
@@ -1352,12 +1611,18 @@ public partial class EngineSettingsPanel : UserControl
         if (targetMode == EngineTargetMode.ClientUnpaired)
             return;
 
-        var selected = GetSelectedModel();
+        var choice = GetSelectedChoiceItem();
+        var selected = choice?.Descriptor;
+        if (choice?.IsIncomplete == true && choice.Unified != null)
+        {
+            ShowApplyBanner("INCOMPLETE MODEL SHARDS", choice.Unified.ShardState.FormatTooltip(), isError: true);
+            return;
+        }
         string? modelTag = selected?.Tag;
 
         ApplyEngineBtn.IsEnabled = false;
         RefreshModelsBtn.IsEnabled = false;
-        ShowApplyBanner("APPLYING ENGINE CONFIG...", $"Staging {modelTag ?? "active model"} ({_selectedMode}, {_selectedKvType}) and probing :11434 health...", isError: false, isProgress: true);
+        ShowApplyBanner("APPLYING ENGINE CONFIG...", $"Staging {modelTag ?? "active model"} ({_selectedMode}, {_selectedKvType}, strata={_selectedStrataMode}) and probing :11434 health...", isError: false, isProgress: true);
 
         try
         {
@@ -1366,7 +1631,7 @@ public partial class EngineSettingsPanel : UserControl
             {
                 result = _remoteApplyEngineAsync != null
                     ? await _remoteApplyEngineAsync(modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, CancellationToken.None)
-                    : await DefaultRemoteApplyEngineAsync(cfg, modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, _selectedContextMode, _selectedManualContextTokens, CancellationToken.None);
+                    : await DefaultRemoteApplyEngineAsync(cfg, modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, _selectedContextMode, _selectedManualContextTokens, _selectedStrataMode, CancellationToken.None);
             }
             else
             {
@@ -1375,15 +1640,16 @@ public partial class EngineSettingsPanel : UserControl
                     slotMode: _selectedMode,
                     manualSlots: _selectedManualSlots,
                     kvCacheType: _selectedKvType,
-                    allowOllamaFallback: true,
                     restartEngine: true,
                     ct: CancellationToken.None,
                     contextMode: _selectedContextMode,
-                    manualContextTokens: _selectedManualContextTokens);
+                    manualContextTokens: _selectedManualContextTokens,
+                    strataMode: _selectedStrataMode);
             }
 
             if (result.Ok)
             {
+                ClearPendingChanges();
                 ShowApplyBanner("ENGINE READY", result.Message, isError: false);
                 SyncSelectedModelInCombo(result.Config?.ActiveModel?.Tag);
                 RecalculateVramPreview();
@@ -1516,40 +1782,6 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
-    private async Task<(bool Ok, string Message)> DefaultRemoteStartPullAsync(string tag, CancellationToken ct)
-    {
-        if (_configStore == null) return (false, "Config store unavailable.");
-        OfloControlClient? owned = null;
-        try
-        {
-            var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-            var res = await client.TriggerModelPullAsync(tag, ct: ct);
-            if (res.Ok && res.Data != null)
-                return (res.Data.Ok, res.Data.Message);
-            return (false, string.IsNullOrWhiteSpace(res.Error) ? $"HTTP {res.StatusCode}" : res.Error);
-        }
-        finally
-        {
-            owned?.Dispose();
-        }
-    }
-
-    private async Task<ModelPullState?> DefaultRemoteGetPullStatusAsync(CancellationToken ct)
-    {
-        if (_configStore == null) return null;
-        OfloControlClient? owned = null;
-        try
-        {
-            var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-            var res = await client.GetPullStatusAsync(ct: ct);
-            return res.Ok ? res.Data : null;
-        }
-        finally
-        {
-            owned?.Dispose();
-        }
-    }
-
     private async Task<EngineApplyResult> DefaultRemoteApplyEngineAsync(
         OfloConfig cfg,
         string? modelTag,
@@ -1558,6 +1790,7 @@ public partial class EngineSettingsPanel : UserControl
         string kvType,
         ContextWindowMode contextMode,
         int? manualContextTokens,
+        string strataMode,
         CancellationToken ct)
     {
         if (_configStore == null)
@@ -1575,11 +1808,11 @@ public partial class EngineSettingsPanel : UserControl
                     slotMode: mode,
                     manualSlots: manualSlots,
                     kvCacheType: kvType,
-                    allowOllamaFallback: true,
                     restartEngine: true,
                     ct: ct,
                     contextMode: contextMode,
-                    manualContextTokens: manualContextTokens);
+                    manualContextTokens: manualContextTokens,
+                    strataMode: strataMode);
             }
             else
             {
@@ -1590,7 +1823,8 @@ public partial class EngineSettingsPanel : UserControl
                     restartEngine: true,
                     ct: ct,
                     contextMode: contextMode,
-                    manualContextTokens: manualContextTokens);
+                    manualContextTokens: manualContextTokens,
+                    strataMode: strataMode);
             }
 
             if (res.Ok && res.Data != null)

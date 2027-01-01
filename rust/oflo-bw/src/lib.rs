@@ -166,11 +166,12 @@ mod tests {
 
     #[test]
     fn test_live_nvme_direct_io_on_real_qwen4_ple_shard() {
-        let shard1 = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265\sha256-419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-        );
+        let Ok(shard1_str) = std::env::var("OFLO_TEST_PLE_SHARD") else {
+            return;
+        };
+        let shard1 = Path::new(&shard1_str);
         if !shard1.exists() {
-            eprintln!("[skip] real Qwen4 PLE shard not present at {}", shard1.display());
+            eprintln!("[skip] PLE shard not present at {}", shard1.display());
             return;
         }
 
@@ -223,9 +224,10 @@ mod tests {
 
     #[test]
     fn test_live_qwen4_real_expert_slab_repack_zero_ulp() {
-        let model_dir = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
-        );
+        let Ok(model_dir_str) = std::env::var("OFLO_TEST_QWEN4_DIR") else {
+            return;
+        };
+        let model_dir = Path::new(&model_dir_str);
         if !model_dir.exists() {
             return;
         }

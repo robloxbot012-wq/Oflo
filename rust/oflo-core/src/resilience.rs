@@ -607,6 +607,89 @@ pub fn is_pid_alive(pid: u32) -> bool {
     pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Returns `true` iff OS process `pid` is currently alive.
+pub fn is_process_alive(pid: u32) -> bool {
+    is_pid_alive(pid)
+}
+
+/// Snapshot of local LoRA training lock / pause-for-query state migrated out of legacy `lan_server.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrainingLockState {
+    pub active_locked: bool,
+    pub pid_alive: bool,
+    pub live_pid: u32,
+    pub paused_for_query: bool,
+    pub reason: String,
+}
+
+const PIPE_RING_BUFFER_LINES: usize = 40;
+
+/// Bounded ring buffer for child stdout/stderr draining without blocking OS pipes.
+#[derive(Debug, Default)]
+pub struct PipeRingBuffer {
+    lines: Mutex<std::collections::VecDeque<String>>,
+}
+
+impl PipeRingBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, line: String) {
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= PIPE_RING_BUFFER_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        let guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    pub fn tail_summary(&self, max_lines: usize) -> String {
+        let snap = self.snapshot();
+        let start = snap.len().saturating_sub(max_lines);
+        snap[start..].join(" | ")
+    }
+}
+
+/// Spawns async background stdout & stderr pipe drain tasks on a `tokio::process::Child` so that
+/// noisy daemons (>64 KB output) can NEVER fill Windows OS pipe buffers and deadlock.
+pub fn spawn_child_pipe_drainers(
+    child: &mut tokio::process::Child,
+    ring: Arc<PipeRingBuffer>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut handles = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let r = Arc::clone(&ring);
+        handles.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    r.push(trimmed.to_string());
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let r = Arc::clone(&ring);
+        handles.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    r.push(trimmed.to_string());
+                }
+            }
+        }));
+    }
+    handles
+}
+
 fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(lock_path).ok()?;
     for line in raw.lines() {

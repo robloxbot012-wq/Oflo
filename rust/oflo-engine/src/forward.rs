@@ -24,7 +24,8 @@ use crate::http_server::{
     ChatMessage, EngineTelemetry, GenerationEvent, GenerationRequest, HttpEngineBackend,
 };
 use crate::runtime_cpu_typed::{
-    forward_token_typed, CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
+    embed_tokens_typed, forward_contract_layer_range, forward_token_typed, lm_head_typed,
+    CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
 };
 use crate::runtime_mla_gpu::{GpuMlaPreloadSource, MlaGpuRuntime};
 use crate::runtime_std_gpu::{GpuPreloadSource, StandardGpuRuntime};
@@ -34,8 +35,10 @@ use crate::sampler::{
 };
 use crate::spec_mtp::{AdaptiveMtpController, DraftSource, MtpConfig, MtpVerifyScratch};
 use crate::spec_ngram::{NgramConfig, NgramDrafter};
+use crate::stage_dispatch::{ActiveStageRuntime, StageDispatchBackend};
 use crate::startup::{
-    discover_and_parse_gguf, DiscoveredGgufModel, GgufTensorMeta, LoadPhase, StartupProgress,
+    discover_and_parse_gguf_for_layers, DiscoveredGgufModel, GgufTensorMeta, LoadPhase,
+    StartupProgress,
 };
 use crate::verify_adapter::{
     compute_tokenizer_sha256, EngineVerifyTarget, VerifyTokenizerFingerprint,
@@ -215,6 +218,69 @@ pub trait LayerComputeBackend: Send + Sync {
         stream_width: usize,
         vocab_size: usize,
     ) -> Result<Vec<f32>, String>;
+
+    /// Reports which runtime executes layer ranges for this backend.
+    fn active_stage_runtime(&self) -> ActiveStageRuntime {
+        ActiveStageRuntime::LegacyQwen4Exp
+    }
+
+    /// Embeds `tokens` for stage-0 execution (honoring `ValidatedModelContract` when present).
+    fn embed_tokens_for_stage(
+        &self,
+        tokens: &[u32],
+        stream_width: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.embed_tokens(tokens, stream_width)
+    }
+
+    /// Executes layers in `layer_range` in-place on `hidden_io` (`[batch_tokens * stream_width]`)
+    /// through the active runtime (`ValidatedStdGpu` | `ValidatedMlaGpu` | `ValidatedCpuOnly` |
+    /// `LegacyQwen4Exp`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_range(
+        &self,
+        seq_id: u32,
+        plan_layers: &[CompiledLayerSpec],
+        start_pos: usize,
+        layer_range: std::ops::Range<usize>,
+        hidden_io: &mut [f32],
+        batch_tokens: usize,
+        ple_rows: Option<&[Vec<u64>]>,
+        vram_cache_fraction: f32,
+        compute_lm_head: bool,
+        logits_out: Option<&mut Vec<f32>>,
+        telemetry: &EngineTelemetry,
+    ) -> Result<(), String> {
+        let hi = layer_range.end.min(plan_layers.len());
+        for layer in plan_layers.iter().take(hi).skip(layer_range.start) {
+            if layer.is_mtp_layer {
+                continue;
+            }
+            self.forward_layer(
+                seq_id,
+                layer,
+                start_pos,
+                batch_tokens,
+                hidden_io,
+                ple_rows,
+                vram_cache_fraction,
+                telemetry,
+            )?;
+        }
+        let _ = (compute_lm_head, logits_out);
+        Ok(())
+    }
+
+    /// Final normalization + LM head for distributed stage completion (honoring `ValidatedModelContract`).
+    fn lm_head_for_stage(
+        &self,
+        hidden: &[f32],
+        batch_tokens: usize,
+        stream_width: usize,
+        vocab_size: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.lm_head_logits(hidden, batch_tokens, stream_width, vocab_size)
+    }
 
     /// Captures an `O(1)` CoW snapshot of KV + DeltaNet SSM state for `seq_id`.
     fn checkpoint_seq(&self, seq_id: u32) -> Result<u16, String>;
@@ -1045,15 +1111,14 @@ impl GgufWeightStore {
                 data_offset: s.data_offset,
             });
         }
-        // Maximize host DDR5 RAM utilization dynamically across ANY PC (16 GB .. 128 GB+):
-        // hot static weights migrate to GDDR7 VRAM (so static_cache needs <= 15% [1..4 GiB]),
-        // while Tier-2 MoE expert cache scales up to 82% of live available physical RAM
-        // ([2..48 GiB]) guarded by a live 1.5 GiB OS free-RAM floor so Windows NEVER thrashes pagefile.sys.
+        // Scale host RAM caches dynamically across ANY PC (8 GB .. 256 GB+) with zero hardcoded
+        // 4 GiB / 48 GiB ceilings, preserving a live 1.5 GiB OS headroom floor so Windows NEVER thrashes.
         let avail_ram = query_host_available_ram_bytes();
-        let static_cap_bytes = ((avail_ram.saturating_mul(15)) / 100)
-            .clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024) as usize;
-        let cap_bytes = ((avail_ram.saturating_mul(82)) / 100)
-            .clamp(2 * 1024 * 1024 * 1024, 48 * 1024 * 1024 * 1024) as usize;
+        let usable_ram = avail_ram.saturating_sub(1536 * 1024 * 1024).max(512 * 1024 * 1024);
+        let static_cap_bytes = ((usable_ram.saturating_mul(20)) / 100)
+            .max(512 * 1024 * 1024) as usize;
+        let cap_bytes = ((usable_ram.saturating_mul(80)) / 100)
+            .max(1024 * 1024 * 1024) as usize;
         let persist_slabs = PersistentSlabCache::try_open(discovered);
         Ok(Self {
             shards,
@@ -14942,6 +15007,8 @@ pub struct GgufCpuHybridBackend {
     typed_gpu_std: Option<Mutex<StandardGpuRuntime>>,
     /// Plan-specialized GPU+Hybrid runtime for DeepSeek-V2/V3 absorbed MLA and DeepSeek-V4.1.
     typed_gpu_mla: Option<Mutex<MlaGpuRuntime>>,
+    /// Optional stage-selective layer range (`Some(start..end)` on `oflo-rpc` workers).
+    active_layer_range: Option<std::ops::Range<usize>>,
     /// Per-sequence canonical CPU state fallback when GPU runtime is unavailable.
     typed_cpu_states: Mutex<HashMap<u32, CpuTypedState>>,
     /// Reusable canonical CPU scratch fallback when GPU runtime is unavailable.
@@ -15008,6 +15075,15 @@ impl CpuTypedWeightReader for GgufStoreTypedReader<'_> {
         let n = out.len().min(vals.len());
         out[..n].copy_from_slice(&vals[..n]);
         Ok(())
+    }
+
+    fn tensor_1d_len(&self, id: TensorId) -> Option<usize> {
+        self.contract
+            .tensor(id)
+            .dims
+            .first()
+            .copied()
+            .map(|d| d as usize)
     }
 
     fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String> {
@@ -15209,8 +15285,24 @@ impl GpuPreloadSource for GgufStoreTypedReader<'_> {
         Some((rows as u64).saturating_mul(row_bytes as u64).saturating_add(128 * 1024))
     }
 
+    fn load_moe_packed_slice(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        expected_rows: usize,
+    ) -> Result<(Arc<Vec<u8>>, usize, usize, QuantFormat, WeightLayout), String> {
+        let name = self.name(id);
+        self.store
+            .read_expert_slice_rows(name, slice_idx, expected_rows)
+    }
+
     fn evict_host_2d(&self, id: TensorId) {
         self.store.evict_static_host_copy(self.name(id));
+    }
+
+    fn evict_host_moe_slice(&self, id: TensorId, slice_idx: usize) {
+        let name = self.name(id);
+        self.store.evict_expert_host_copy(name, name, name, slice_idx);
     }
 }
 
@@ -15299,7 +15391,44 @@ impl GgufCpuHybridBackend {
         }
 
         let hp = &plan.hyper;
-        let max_pages = (hp.context_length.min(4096) / 16).max(32);
+        let avail_ram = query_host_available_ram_bytes();
+        let validated_contract = discovered.validated_contract.clone().map(|mut c| {
+            // Normalize OLMoE contract: `llama.cpp` LLM_ARCH_OLMOE uses NeoX (half-split) RoPE
+            // and raw unnormalized top-K softmax router weights (`norm_topk_prob = false`).
+            if c.raw_arch_name.eq_ignore_ascii_case("olmoe") {
+                for l in &mut c.layers {
+                    if let crate::contract::ValidatedMixer::Gqa(ref mut g) = l.mixer {
+                        g.rope.pairing = crate::arch::RopePairing::NeoX;
+                    }
+                    if let crate::contract::ValidatedFfn::Moe {
+                        ref mut router_cfg, ..
+                    } = l.ffn
+                    {
+                        router_cfg.norm_topk_prob = false;
+                    }
+                }
+            }
+            Arc::new(c)
+        });
+        // Validated models (StandardGpuRuntime / MlaGpuRuntime / CpuTypedState) manage their own
+        // KV caches; do NOT allocate a multi-GiB legacy `PagedKvPool` on host RAM for them!
+        let max_pages = if validated_contract.is_some() {
+            32
+        } else {
+            let requested_ctx = std::env::var("OFLO_MAX_SEQ_LEN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(hp.context_length)
+                .max(256);
+            let kv_bytes_per_tok = (attn_n.max(1)
+                * hp.head_count_kv.max(1)
+                * hp.key_length.max(1)
+                * 4)
+            .max(1) as u64;
+            let ram_kv_budget = ((avail_ram.saturating_mul(35)) / 100).max(256 * MIB);
+            let max_ctx_by_ram = (ram_kv_budget / kv_bytes_per_tok).max(256) as usize;
+            (requested_ctx.min(max_ctx_by_ram) / 16).max(32)
+        };
         let kv_cfg = PagedKvConfig {
             num_attn_layers: attn_n.max(1),
             n_kv_heads: hp.head_count_kv.max(1),
@@ -15347,14 +15476,14 @@ impl GgufCpuHybridBackend {
             None
         };
 
-        let validated_contract = discovered.validated_contract.clone().map(Arc::new);
+        let active_layer_range = discovered.active_layer_range.clone();
         let mut typed_gpu_std: Option<Mutex<StandardGpuRuntime>> = None;
         let mut typed_gpu_mla: Option<Mutex<MlaGpuRuntime>> = None;
 
         let cuda = CudaGpuRuntime::try_init(0, hp.embedding_length, plan.memory.usable_vram_bytes);
         if let Some(ref contract) = validated_contract {
             // Plan-specialized GPU+Hybrid runtime for all validated non-Qwen4Exp models
-            // (Muse-Glimmer, DeepSeek-V2/V3/V4.1, Qwen2/3/3.5, Llama3/4, GLM-4/4.5, Mixtral, Gemma).
+            // (Muse-Glimmer, DeepSeek-V2/V3/V4.1, Qwen2/3/3.5, Llama3/4, GLM-4/4.5, Mixtral, Gemma, OLMoE).
             // Strictly respects `WddmVramBudget` (`0.0 MiB` DXGI spill) by reserving via `try_reserve_vram`.
             if let Some(ref cu) = cuda {
                 if cu.has_loaded_kernels() {
@@ -15364,13 +15493,21 @@ impl GgufCpuHybridBackend {
                         contract,
                         embed_cache: None,
                     };
-                    let default_max_seq = std::env::var("OFLO_MAX_SEQ_LEN")
+                    // Honor `--ctx-size` (`plan.hyper.context_length`) bounded by 35% available host RAM
+                    // so 256K/1M native-context 30B+ models never OOM host RAM!
+                    let kv_bytes_per_tok = (attn_n.max(1)
+                        * hp.head_count_kv.max(1)
+                        * hp.key_length.max(1)
+                        * 4)
+                    .max(1) as u64;
+                    let ram_kv_budget = ((avail_ram.saturating_mul(35)) / 100).max(256 * MIB);
+                    let max_ctx_by_ram = (ram_kv_budget / kv_bytes_per_tok).max(256) as usize;
+                    let max_seq_len = std::env::var("OFLO_MAX_SEQ_LEN")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(4096);
-                    let max_seq_len = contract
-                        .context_length
-                        .min(default_max_seq)
+                        .unwrap_or(hp.context_length)
+                        .min(contract.context_length.max(256))
+                        .min(max_ctx_by_ram)
                         .max(256);
                     let is_mla_family = contract.dsv41_hc_mult.is_some()
                         || contract
@@ -15385,10 +15522,11 @@ impl GgufCpuHybridBackend {
                         cu.try_reserve_vram(VramAllocationKind::StaticWeights, bytes)
                     };
                     if is_mla_family {
-                        match MlaGpuRuntime::try_new(
+                        match MlaGpuRuntime::try_new_for_layer_range(
                             Arc::clone(&cu.ctx),
                             contract,
                             max_seq_len,
+                            active_layer_range.clone(),
                             &reader,
                             &mut reserve_vram,
                         ) {
@@ -15400,10 +15538,11 @@ impl GgufCpuHybridBackend {
                             }
                         }
                     } else {
-                        match StandardGpuRuntime::try_new(
+                        match StandardGpuRuntime::try_new_for_layer_range(
                             Arc::clone(&cu.ctx),
                             contract,
                             max_seq_len,
+                            active_layer_range.clone(),
                             &reader,
                             &mut reserve_vram,
                         ) {
@@ -15640,7 +15779,7 @@ impl GgufCpuHybridBackend {
                 }
             }
         }
-        let split_ctrl = OnlineSplitController::new_rtx5080_zen5();
+        let split_ctrl = crate::hw_profile::DynamicHardwareProfile::probe().build_split_controller();
 
         Ok(Self {
             store,
@@ -15665,6 +15804,7 @@ impl GgufCpuHybridBackend {
             validated_contract,
             typed_gpu_std,
             typed_gpu_mla,
+            active_layer_range,
             typed_cpu_states: Mutex::new(HashMap::new()),
             typed_cpu_scratch: Mutex::new(None),
         })
@@ -15754,15 +15894,26 @@ impl GgufCpuHybridBackend {
             }
         }
 
-        // Canonical zero-alloc CPU path (covers every architecture & CPU-only hosts)
-        let max_seq_len = contract.context_length.min(8192).max(start_pos + tokens.len() + 64);
+        // Canonical zero-alloc CPU path (covers every architecture & CPU-only hosts, honoring `--ctx-size`)
+        let requested_ctx = std::env::var("OFLO_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(self.plan.hyper.context_length);
+        let max_seq_len = contract
+            .context_length
+            .min(requested_ctx.max(256))
+            .max(start_pos + tokens.len() + 64);
         let mut states = self
             .typed_cpu_states
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let state = states
-            .entry(seq_id)
-            .or_insert_with(|| CpuTypedState::new(contract, max_seq_len));
+        let state = states.entry(seq_id).or_insert_with(|| {
+            CpuTypedState::new_for_layer_range(
+                contract,
+                max_seq_len,
+                self.active_layer_range.clone(),
+            )
+        });
         let mut sc_guard = self
             .typed_cpu_scratch
             .lock()
@@ -18300,6 +18451,218 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
         Ok(())
     }
 
+    fn active_stage_runtime(&self) -> ActiveStageRuntime {
+        if self.validated_contract.is_none() {
+            return ActiveStageRuntime::LegacyQwen4Exp;
+        }
+        if let Some(ref cu) = self.cuda {
+            if cu.is_cuda_healthy() && cu.dispatcher.is_some() {
+                if self.typed_gpu_std.is_some() {
+                    return ActiveStageRuntime::ValidatedStdGpu;
+                }
+                if self.typed_gpu_mla.is_some() {
+                    return ActiveStageRuntime::ValidatedMlaGpu;
+                }
+            }
+        }
+        ActiveStageRuntime::ValidatedCpuOnly
+    }
+
+    fn embed_tokens_for_stage(
+        &self,
+        tokens: &[u32],
+        stream_width: usize,
+    ) -> Result<Vec<f32>, String> {
+        if let Some(ref contract) = self.validated_contract {
+            let reader = GgufStoreTypedReader {
+                store: &self.store,
+                pool: &self.pool,
+                contract,
+                embed_cache: Some(&self.embed_row_cache),
+            };
+            let mut out = vec![0.0_f32; tokens.len() * stream_width];
+            embed_tokens_typed(contract, &reader, tokens, &mut out)?;
+            Ok(out)
+        } else {
+            self.embed_tokens(tokens, stream_width)
+        }
+    }
+
+    fn forward_layer_range(
+        &self,
+        seq_id: u32,
+        plan_layers: &[CompiledLayerSpec],
+        start_pos: usize,
+        layer_range: std::ops::Range<usize>,
+        hidden_io: &mut [f32],
+        batch_tokens: usize,
+        ple_rows: Option<&[Vec<u64>]>,
+        vram_cache_fraction: f32,
+        compute_lm_head: bool,
+        logits_out: Option<&mut Vec<f32>>,
+        telemetry: &EngineTelemetry,
+    ) -> Result<(), String> {
+        if let Some(ref contract) = self.validated_contract {
+            let reader = GgufStoreTypedReader {
+                store: &self.store,
+                pool: &self.pool,
+                contract,
+                embed_cache: Some(&self.embed_row_cache),
+            };
+            if let (Some(ref gpu_mtx), Some(ref cu)) = (&self.typed_gpu_std, &self.cuda) {
+                if let Some(ref disp) = cu.dispatcher {
+                    if cu.is_cuda_healthy() {
+                        let mut rt = gpu_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        let stream = cu.streams.compute.raw();
+                        rt.forward_layer_range(
+                            disp,
+                            stream,
+                            contract,
+                            &reader,
+                            seq_id,
+                            start_pos,
+                            layer_range,
+                            hidden_io,
+                            batch_tokens,
+                            compute_lm_head,
+                            logits_out,
+                            Some(telemetry),
+                        )?;
+                        self.seq_kv_len
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(seq_id, start_pos + batch_tokens);
+                        return Ok(());
+                    }
+                }
+            }
+            if let (Some(ref mla_mtx), Some(ref cu)) = (&self.typed_gpu_mla, &self.cuda) {
+                if let Some(ref disp) = cu.dispatcher {
+                    if cu.is_cuda_healthy() {
+                        let mut rt = mla_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        let stream = cu.streams.compute.raw();
+                        rt.forward_layer_range(
+                            disp,
+                            stream,
+                            contract,
+                            &reader,
+                            seq_id,
+                            start_pos,
+                            layer_range,
+                            hidden_io,
+                            batch_tokens,
+                            compute_lm_head,
+                            logits_out,
+                            Some(telemetry),
+                        )?;
+                        self.seq_kv_len
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(seq_id, start_pos + batch_tokens);
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Canonical CPU layer-range fallback (covers ALL validated models including MLA/DeepSeek/MoE)
+            let requested_ctx = std::env::var("OFLO_MAX_SEQ_LEN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(self.plan.hyper.context_length);
+            let max_seq_len = contract
+                .context_length
+                .min(requested_ctx.max(256))
+                .max(start_pos + batch_tokens + 64);
+            let mut states = self
+                .typed_cpu_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(seq_id).or_insert_with(|| {
+                CpuTypedState::new_for_layer_range(
+                    contract,
+                    max_seq_len,
+                    self.active_layer_range.clone(),
+                )
+            });
+            let mut sc_guard = self
+                .typed_cpu_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let sc = sc_guard.get_or_insert_with(|| CpuTypedScratch::new(contract, max_seq_len));
+            forward_contract_layer_range(
+                contract,
+                &reader,
+                state,
+                sc,
+                start_pos,
+                layer_range,
+                hidden_io,
+                batch_tokens,
+                compute_lm_head,
+                logits_out,
+            )?;
+            self.seq_kv_len
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(seq_id, start_pos + batch_tokens);
+            return Ok(());
+        }
+
+        // Legacy bit-exact Qwen4Exp fast path (`validated_contract.is_none()`)
+        let hi = layer_range.end.min(plan_layers.len());
+        for layer in plan_layers.iter().take(hi).skip(layer_range.start) {
+            if layer.is_mtp_layer {
+                continue;
+            }
+            self.forward_layer(
+                seq_id,
+                layer,
+                start_pos,
+                batch_tokens,
+                hidden_io,
+                ple_rows,
+                vram_cache_fraction,
+                telemetry,
+            )?;
+        }
+        if compute_lm_head {
+            if let Some(out) = logits_out {
+                let sw = self.plan.hyper.stream_width();
+                let vocab = self.plan.hyper.vocab_size;
+                let logits = self.lm_head_logits(hidden_io, batch_tokens, sw, vocab)?;
+                *out = logits;
+            }
+        }
+        Ok(())
+    }
+
+    fn lm_head_for_stage(
+        &self,
+        hidden: &[f32],
+        batch_tokens: usize,
+        stream_width: usize,
+        vocab_size: usize,
+    ) -> Result<Vec<f32>, String> {
+        if let Some(ref contract) = self.validated_contract {
+            let reader = GgufStoreTypedReader {
+                store: &self.store,
+                pool: &self.pool,
+                contract,
+                embed_cache: Some(&self.embed_row_cache),
+            };
+            let mut sc_guard = self
+                .typed_cpu_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let sc = sc_guard.get_or_insert_with(|| CpuTypedScratch::new(contract, 256));
+            let mut out = vec![0.0_f32; batch_tokens * contract.vocab_size];
+            lm_head_typed(contract, &reader, sc, hidden, batch_tokens, &mut out)?;
+            Ok(out)
+        } else {
+            self.lm_head_logits(hidden, batch_tokens, stream_width, vocab_size)
+        }
+    }
+
     fn lm_head_logits(
         &self,
         hidden: &[f32],
@@ -18979,9 +19342,127 @@ pub struct OfloEngine {
     peer_failovers: Mutex<HashMap<u16, PeerFailoverStateMachine>>,
     /// Whether this coordinator holds all local model weight shards required for safe local failover.
     local_shards_available: bool,
-    /// Serializes HTTP generation requests targeting the single active decode sequence while
-    /// keeping Tokio worker threads non-blocking for `/health`, `/metrics`, and `/v1/models`.
-    http_gen_lock: Mutex<()>,
+    /// Multi-slot KV/prefix pool replacing single-slot `http_gen_lock` + `seq_id = 1` wipes.
+    slot_pool: Arc<SlotPool>,
+}
+
+/// Multi-slot sequence pool with longest-prefix matching for KV reuse across concurrent HTTP requests.
+struct SlotPool {
+    inner: Mutex<Vec<SlotEntry>>,
+    cv: std::sync::Condvar,
+}
+
+struct SlotEntry {
+    seq_id: u32,
+    in_use: bool,
+    cached_tokens: Vec<u32>,
+}
+
+impl SlotPool {
+    fn new(num_slots: usize) -> Self {
+        let slots = (1..=num_slots.max(1) as u32)
+            .map(|seq_id| SlotEntry {
+                seq_id,
+                in_use: false,
+                cached_tokens: Vec::new(),
+            })
+            .collect();
+        Self {
+            inner: Mutex::new(slots),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Acquires an idle slot maximizing shared prompt prefix length (`< prompt.len()` so at least
+    /// 1 token is evaluated to produce logits). Blocks on `Condvar` if all slots are busy.
+    fn acquire(&self, prompt: &[u32]) -> (u32, usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let max_reuse = prompt.len().saturating_sub(1);
+            let mut best_idx: Option<usize> = None;
+            let mut best_prefix = 0usize;
+            for (idx, s) in guard.iter().enumerate() {
+                if s.in_use {
+                    continue;
+                }
+                let p = s
+                    .cached_tokens
+                    .iter()
+                    .zip(prompt.iter())
+                    .take(max_reuse)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if best_idx.is_none() || p > best_prefix {
+                    best_idx = Some(idx);
+                    best_prefix = p;
+                }
+            }
+            if let Some(idx) = best_idx {
+                guard[idx].in_use = true;
+                return (guard[idx].seq_id, best_prefix);
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Releases a slot and updates its cached token history for future prefix reuse.
+    fn release(&self, seq_id: u32, tokens: Vec<u32>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.iter_mut().find(|s| s.seq_id == seq_id) {
+            s.in_use = false;
+            s.cached_tokens = tokens;
+        }
+        self.cv.notify_one();
+    }
+}
+
+impl StageDispatchBackend for OfloEngine {
+    fn active_stage_runtime(&self) -> ActiveStageRuntime {
+        self.backend.active_stage_runtime()
+    }
+
+    fn embed_tokens_for_stage(&self, tokens: &[u32], stream_w: usize) -> Result<Vec<f32>, String> {
+        self.backend.embed_tokens_for_stage(tokens, stream_w)
+    }
+
+    fn forward_layer_range(
+        &self,
+        seq_id: u32,
+        start_pos: usize,
+        layer_range: std::ops::Range<usize>,
+        hidden_io: &mut [f32],
+        batch_tokens: usize,
+        _ple_rows: Option<&[f32]>,
+        vram_cache_fraction: f32,
+        compute_lm_head: bool,
+        logits_out: Option<&mut Vec<f32>>,
+        telemetry: Option<&EngineTelemetry>,
+    ) -> Result<(), String> {
+        self.backend.forward_layer_range(
+            seq_id,
+            &self.plan.layers,
+            start_pos,
+            layer_range,
+            hidden_io,
+            batch_tokens,
+            None,
+            vram_cache_fraction,
+            compute_lm_head,
+            logits_out,
+            telemetry.unwrap_or(&self.telemetry),
+        )
+    }
+
+    fn lm_head_for_stage(
+        &self,
+        hidden: &[f32],
+        batch_tokens: usize,
+        stream_w: usize,
+        vocab: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.backend
+            .lm_head_for_stage(hidden, batch_tokens, stream_w, vocab)
+    }
 }
 
 impl OfloEngine {
@@ -18992,9 +19473,20 @@ impl OfloEngine {
         budget: &HardwareBudgetSpec,
         remote_peers: &[RemoteStagePeer],
     ) -> Result<Self, String> {
+        Self::load_from_gguf_stage_range(model_path, budget, remote_peers, None)
+    }
+
+    /// Loads a GGUF model with optional stage-selective `active_layer_range` so `oflo-rpc`
+    /// workers allocate GPU/CPU weights and KV caches ONLY for `[layer_start..layer_end)`.
+    pub fn load_from_gguf_stage_range(
+        model_path: &Path,
+        budget: &HardwareBudgetSpec,
+        remote_peers: &[RemoteStagePeer],
+        active_layer_range: Option<std::ops::Range<usize>>,
+    ) -> Result<Self, String> {
         let startup = Arc::new(StartupProgress::new());
         startup.set(LoadPhase::ValidatingGguf);
-        let discovered = discover_and_parse_gguf(model_path, true)?;
+        let discovered = discover_and_parse_gguf_for_layers(model_path, true, active_layer_range)?;
         Self::from_discovered(discovered, budget, remote_peers, startup)
     }
 
@@ -19008,7 +19500,14 @@ impl OfloEngine {
         let mut adj_budget = budget.clone();
         let cpu_feat = detect_cpu_features();
         adj_budget.has_avx512 = cpu_feat.has_avx512_tile128();
-        let plan = compile_execution_plan(discovered.hyper.clone(), &adj_budget, remote_peers);
+        let mut hyper = discovered.hyper.clone();
+        if adj_budget.max_context_tokens > 0 {
+            hyper.context_length = hyper
+                .context_length
+                .min(adj_budget.max_context_tokens)
+                .max(256);
+        }
+        let plan = compile_execution_plan(hyper, &adj_budget, remote_peers);
         // Use the real quantized GGUF weight backend whenever the model file contains real
         // embedding & layer weight bytes (test fixtures without weight payloads fall back cleanly).
         let has_real_weights = discovered.tensor_index.contains_key("token_embd.weight")
@@ -19083,7 +19582,7 @@ impl OfloEngine {
             remote_transports: Mutex::new(HashMap::new()),
             peer_failovers: Mutex::new(HashMap::new()),
             local_shards_available: true,
-            http_gen_lock: Mutex::new(()),
+            slot_pool: Arc::new(SlotPool::new(8)),
         }
     }
 
@@ -19510,30 +20009,26 @@ impl OfloEngine {
         let stream_w = self.plan.hyper.stream_width();
         let vocab = self.plan.hyper.vocab_size;
         let ple_rows = self.compute_pre_layer0_prefetch_rows(tokens);
-        let mut hidden = self.backend.embed_tokens(tokens, stream_w)?;
+        let mut hidden = self.backend.embed_tokens_for_stage(tokens, stream_w)?;
 
         for stage in &self.plan.stages {
             match stage {
                 StagePlacement::LocalGpu { layer_range, .. }
                 | StagePlacement::LocalHybridTiered { layer_range, .. }
                 | StagePlacement::LocalCpu { layer_range } => {
-                    for l in layer_range.clone() {
-                        if let Some(layer) = self.plan.layers.get(l) {
-                            if layer.is_mtp_layer {
-                                continue;
-                            }
-                            self.backend.forward_layer(
-                                seq_id,
-                                layer,
-                                start_pos,
-                                tokens.len(),
-                                &mut hidden,
-                                ple_rows.as_deref(),
-                                self.plan.vram_cache_fraction,
-                                &self.telemetry,
-                            )?;
-                        }
-                    }
+                    self.backend.forward_layer_range(
+                        seq_id,
+                        &self.plan.layers,
+                        start_pos,
+                        layer_range.clone(),
+                        &mut hidden,
+                        tokens.len(),
+                        ple_rows.as_deref(),
+                        self.plan.vram_cache_fraction,
+                        false,
+                        None,
+                        &self.telemetry,
+                    )?;
                 }
                 StagePlacement::RemoteRpc {
                     stage_id,
@@ -19560,23 +20055,19 @@ impl OfloEngine {
                         sm.state() == PeerHealthState::FailedOver && sm.local_shards_available()
                     };
                     if already_failed_over {
-                        for l in layer_range.clone() {
-                            if let Some(layer) = self.plan.layers.get(l) {
-                                if layer.is_mtp_layer {
-                                    continue;
-                                }
-                                self.backend.forward_layer(
-                                    seq_id,
-                                    layer,
-                                    start_pos,
-                                    tokens.len(),
-                                    &mut hidden,
-                                    ple_rows.as_deref(),
-                                    self.plan.vram_cache_fraction,
-                                    &self.telemetry,
-                                )?;
-                            }
-                        }
+                        self.backend.forward_layer_range(
+                            seq_id,
+                            &self.plan.layers,
+                            start_pos,
+                            layer_range.clone(),
+                            &mut hidden,
+                            tokens.len(),
+                            ple_rows.as_deref(),
+                            self.plan.vram_cache_fraction,
+                            false,
+                            None,
+                            &self.telemetry,
+                        )?;
                         continue;
                     }
 
@@ -19693,23 +20184,19 @@ impl OfloEngine {
                             };
                             match action {
                                 FailoverAction::PromoteLocalFallback { .. } => {
-                                    for l in layer_range.clone() {
-                                        if let Some(layer) = self.plan.layers.get(l) {
-                                            if layer.is_mtp_layer {
-                                                continue;
-                                            }
-                                            self.backend.forward_layer(
-                                                seq_id,
-                                                layer,
-                                                start_pos,
-                                                tokens.len(),
-                                                &mut hidden,
-                                                ple_rows.as_deref(),
-                                                self.plan.vram_cache_fraction,
-                                                &self.telemetry,
-                                            )?;
-                                        }
-                                    }
+                                    self.backend.forward_layer_range(
+                                        seq_id,
+                                        &self.plan.layers,
+                                        start_pos,
+                                        layer_range.clone(),
+                                        &mut hidden,
+                                        tokens.len(),
+                                        ple_rows.as_deref(),
+                                        self.plan.vram_cache_fraction,
+                                        false,
+                                        None,
+                                        &self.telemetry,
+                                    )?;
                                 }
                                 FailoverAction::PauseAndAwaitReconnect { reason } => {
                                     return Err(format!(
@@ -19727,7 +20214,7 @@ impl OfloEngine {
         }
 
         self.backend
-            .lm_head_logits(&hidden, tokens.len(), stream_w, vocab)
+            .lm_head_for_stage(&hidden, tokens.len(), stream_w, vocab)
     }
 
     /// Zero-allocation reusable-buffer forward pass supporting BOTH `T=1` decode and batched
@@ -19738,6 +20225,28 @@ impl OfloEngine {
         seq_id: u32,
         start_pos: usize,
         tokens: &[u32],
+        return_all_logits: bool,
+        capture_spec_snaps: bool,
+        logits_dst: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        self.forward_tokens_into_local_opt(
+            seq_id,
+            start_pos,
+            tokens,
+            true,
+            return_all_logits,
+            capture_spec_snaps,
+            logits_dst,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_tokens_into_local_opt(
+        &self,
+        seq_id: u32,
+        start_pos: usize,
+        tokens: &[u32],
+        compute_lm_head: bool,
         return_all_logits: bool,
         capture_spec_snaps: bool,
         logits_dst: &mut Vec<f32>,
@@ -19765,7 +20274,7 @@ impl OfloEngine {
                 tokens,
                 ple_slice,
                 self.plan.vram_cache_fraction,
-                true,
+                compute_lm_head,
                 return_all_logits,
                 capture_spec_snaps,
                 &self.telemetry,
@@ -19959,7 +20468,7 @@ impl OfloEngine {
     /// Streaming decode helper for HTTP SSE / NDJSON serving: emits each non-EOG token
     /// immediately via `on_token` (allowing true first-token streaming and early cancellation
     /// when `on_token` returns `false`) without ever leaking EOG stop tokens into output text.
-    fn generate_tokens_streaming_sync<F, C>(
+    pub fn generate_tokens_streaming_sync<F, C>(
         &self,
         seq_id: u32,
         prompt_tokens: &[u32],
@@ -20003,13 +20512,42 @@ impl OfloEngine {
             }
             return Ok((emitted, hit_stop, pre_ms, dec_ms));
         }
+        self.generate_tokens_streaming_sync_with_prefix(
+            seq_id,
+            0,
+            prompt_tokens,
+            max_new_tokens,
+            sampler_cfg,
+            on_token,
+            should_cancel,
+        )
+    }
+
+    /// Streaming generation starting from an already-cached KV prefix of length `prefix_len`
+    /// (`prefix_len < prompt_tokens.len()`), avoiding redundant prefill of shared system prompts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_tokens_streaming_sync_with_prefix<F, C>(
+        &self,
+        seq_id: u32,
+        prefix_len: usize,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler_cfg: &SamplerConfig,
+        mut on_token: F,
+        mut should_cancel: C,
+    ) -> Result<(usize, bool, f64, f64), String>
+    where
+        F: FnMut(u32) -> bool,
+        C: FnMut() -> bool,
+    {
         if prompt_tokens.is_empty() {
             return Err("prompt_tokens cannot be empty".to_string());
         }
         if max_new_tokens == 0 {
             return Ok((0, true, 0.0, 0.0));
         }
-        self.rollback_sequence(seq_id, 0, None)?;
+        let reuse_prefix = prefix_len.min(prompt_tokens.len().saturating_sub(1));
+        self.rollback_sequence(seq_id, reuse_prefix, None)?;
         let vocab = self.plan.hyper.vocab_size;
         let mut scratch = SamplerScratch::with_vocab(vocab);
         let mut state = ActiveSamplerState::new(
@@ -20019,16 +20557,17 @@ impl OfloEngine {
         );
         let mut rng = rand::rngs::StdRng::seed_from_u64(sampler_cfg.seed);
 
+        let suffix = &prompt_tokens[reuse_prefix..];
         let t_pre = Instant::now();
         let has_remote = self.has_remote_stages();
         let mut step_logits = Vec::with_capacity(vocab);
         if has_remote {
             let all_logits = Self::run_async_from_sync(self.forward_tokens_distributed(
                 seq_id,
-                0,
-                prompt_tokens,
+                reuse_prefix,
+                suffix,
             ))?;
-            let last_start = (prompt_tokens.len().saturating_sub(1)) * vocab;
+            let last_start = (suffix.len().saturating_sub(1)) * vocab;
             if all_logits.len() >= last_start + vocab {
                 step_logits.extend_from_slice(&all_logits[last_start..last_start + vocab]);
             } else {
@@ -20038,30 +20577,32 @@ impl OfloEngine {
             || self.plan.hyper.arch == crate::arch::ModelArchKind::DeepSeek
         {
             // Batched layer-major grouped MoE prefill (64 tokens/chunk) with cooperative
-            // cancellation between chunks: loads each cold expert ONCE per chunk (`3-15x` faster TTFT!).
+            // cancellation between chunks: skips LM head on intermediate chunks!
             let chunk_size = 64usize;
-            let mut pos = 0usize;
+            let mut pos = reuse_prefix;
             while pos < prompt_tokens.len() {
                 if should_cancel() {
                     return Ok((0, true, t_pre.elapsed().as_secs_f64() * 1000.0, 0.0));
                 }
                 let end = (pos + chunk_size).min(prompt_tokens.len());
                 let is_last = end == prompt_tokens.len();
-                self.forward_tokens_into_local(
+                self.forward_tokens_into_local_opt(
                     seq_id,
                     pos,
                     &prompt_tokens[pos..end],
+                    is_last,
                     false,
-                    !is_last,
+                    false,
                     &mut step_logits,
                 )?;
                 pos = end;
             }
         } else {
-            self.forward_tokens_into_local(
+            self.forward_tokens_into_local_opt(
                 seq_id,
-                0,
-                prompt_tokens,
+                reuse_prefix,
+                suffix,
+                true,
                 false,
                 false,
                 &mut step_logits,
@@ -20072,7 +20613,7 @@ impl OfloEngine {
         }
         let prefill_us = t_pre.elapsed().as_micros() as u64;
         self.telemetry
-            .record_prefill(prompt_tokens.len() as u64, prefill_us, 0);
+            .record_prefill(suffix.len() as u64, prefill_us, reuse_prefix as u64);
         let prefill_ms = prefill_us as f64 / 1000.0;
 
         let pure_greedy = sampler_cfg.is_greedy() && !sampler_cfg.has_penalties();
@@ -20081,7 +20622,7 @@ impl OfloEngine {
         } else {
             sample_token_with_scratch(&step_logits, &state, sampler_cfg, &mut rng, &mut scratch)
         };
-        if is_eog(first) {
+        if self.is_eog_token(first) {
             return Ok((0, true, prefill_ms, 0.0));
         }
         state.push_token(first);
@@ -20167,7 +20708,7 @@ impl OfloEngine {
             };
             let step_us = t_step.elapsed().as_micros() as u64;
             self.telemetry.record_decode(1, step_us.max(1));
-            if is_eog(next) {
+            if self.is_eog_token(next) {
                 hit_stop = true;
                 break;
             }
@@ -20778,25 +21319,23 @@ impl StageExecutor for EngineStageRpcExecutor {
             }
         }
 
-        for l in self.layer_start..self.layer_end.min(self.engine.plan.layers.len()) {
-            let layer = &self.engine.plan.layers[l];
-            if layer.is_mtp_layer {
-                continue;
-            }
-            self.engine
-                .backend
-                .forward_layer(
-                    header.seq_id,
-                    layer,
-                    header.start_pos as usize,
-                    header.batch_tokens as usize,
-                    &mut hidden,
-                    ple_rows.as_deref(),
-                    self.engine.plan.vram_cache_fraction,
-                    &self.engine.telemetry,
-                )
-                .map_err(|e| (RpcErrorCode::ExecutionFailed, e))?;
-        }
+        let layer_hi = self.layer_end.min(self.engine.plan.layers.len());
+        self.engine
+            .backend
+            .forward_layer_range(
+                header.seq_id,
+                &self.engine.plan.layers,
+                header.start_pos as usize,
+                self.layer_start..layer_hi,
+                &mut hidden,
+                header.batch_tokens as usize,
+                ple_rows.as_deref(),
+                self.engine.plan.vram_cache_fraction,
+                false,
+                None,
+                &self.engine.telemetry,
+            )
+            .map_err(|e| (RpcErrorCode::ExecutionFailed, e))?;
 
         let mut resp = *header;
         resp.op_kind = OpKind::ResponseOk;
@@ -20954,26 +21493,34 @@ impl HttpEngineBackend for OfloEngine {
         let prompt_tokens = self.tokenize_text(&req.prompt, !req.already_has_bos);
         let prompt_len = prompt_tokens.len();
         let mut pieces: Vec<(u32, String)> = Vec::new();
+        let mut generated_ids: Vec<u32> = Vec::new();
         let mut detok = StreamingUtf8Detokenizer::new();
-        let res = {
-            let _guard = self.http_gen_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.generate_tokens_streaming_sync(
-                1,
-                &prompt_tokens,
-                req.max_tokens,
-                &req.sampler,
-                |id| {
-                    let s = if let Some(ref tok) = self.gguf_tokenizer {
-                        detok.push_token(tok, id as i32)
-                    } else {
-                        self.detokenize_ids(&[id])
-                    };
-                    pieces.push((id, s));
-                    true
-                },
-                || false,
-            )
-        };
+        let (slot_seq_id, cached_prefix) = self.slot_pool.acquire(&prompt_tokens);
+        let res = self.generate_tokens_streaming_sync_with_prefix(
+            slot_seq_id,
+            cached_prefix,
+            &prompt_tokens,
+            req.max_tokens,
+            &req.sampler,
+            |id| {
+                generated_ids.push(id);
+                let s = if let Some(ref tok) = self.gguf_tokenizer {
+                    detok.push_token(tok, id as i32)
+                } else {
+                    self.detokenize_ids(&[id])
+                };
+                pieces.push((id, s));
+                true
+            },
+            || false,
+        );
+        let mut updated_tokens = prompt_tokens;
+        if res.is_ok() {
+            updated_tokens.extend_from_slice(&generated_ids);
+            self.slot_pool.release(slot_seq_id, updated_tokens);
+        } else {
+            self.slot_pool.release(slot_seq_id, Vec::new());
+        }
         let tail = detok.flush_lossy();
         if !tail.is_empty() {
             if let Some(last) = pieces.last_mut() {
@@ -20996,7 +21543,7 @@ impl HttpEngineBackend for OfloEngine {
                         .send(GenerationEvent::Done {
                             finish_reason: if hit_stop { "stop" } else { "length" }.to_string(),
                             prompt_tokens: prompt_len,
-                            cached_prompt_tokens: 0,
+                            cached_prompt_tokens: cached_prefix,
                             completion_tokens: emitted,
                             prompt_ms,
                             predicted_ms,
@@ -21017,18 +21564,21 @@ impl HttpEngineBackend for OfloEngine {
     ) -> mpsc::Receiver<GenerationEvent> {
         let (tx, rx) = mpsc::channel(64);
         tokio::task::spawn_blocking(move || {
-            let _guard = self.http_gen_lock.lock().unwrap_or_else(|e| e.into_inner());
             let prompt_tokens = self.tokenize_text(&req.prompt, !req.already_has_bos);
             let prompt_len = prompt_tokens.len();
+            let (slot_seq_id, cached_prefix) = self.slot_pool.acquire(&prompt_tokens);
             let mut detok = StreamingUtf8Detokenizer::new();
             let mut last_token_id = 0u32;
-            let res = self.generate_tokens_streaming_sync(
-                1,
+            let mut generated_ids: Vec<u32> = Vec::new();
+            let res = self.generate_tokens_streaming_sync_with_prefix(
+                slot_seq_id,
+                cached_prefix,
                 &prompt_tokens,
                 req.max_tokens,
                 &req.sampler,
                 |token_id| {
                     last_token_id = token_id;
+                    generated_ids.push(token_id);
                     let text = if let Some(ref tok) = self.gguf_tokenizer {
                         detok.push_token(tok, token_id as i32)
                     } else {
@@ -21042,6 +21592,13 @@ impl HttpEngineBackend for OfloEngine {
                 },
                 || tx.is_closed(),
             );
+            let mut updated_tokens = prompt_tokens;
+            if res.is_ok() {
+                updated_tokens.extend_from_slice(&generated_ids);
+                self.slot_pool.release(slot_seq_id, updated_tokens);
+            } else {
+                self.slot_pool.release(slot_seq_id, Vec::new());
+            }
             match res {
                 Ok((emitted, hit_stop, prompt_ms, predicted_ms)) => {
                     let tail = detok.flush_lossy();
@@ -21054,7 +21611,7 @@ impl HttpEngineBackend for OfloEngine {
                     let _ = tx.blocking_send(GenerationEvent::Done {
                         finish_reason: if hit_stop { "stop" } else { "length" }.to_string(),
                         prompt_tokens: prompt_len,
-                        cached_prompt_tokens: 0,
+                        cached_prompt_tokens: cached_prefix,
                         completion_tokens: emitted,
                         prompt_ms,
                         predicted_ms,
@@ -21921,9 +22478,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_rtx5080_qwen4_mtp_exact_parity_against_baseline_and_m1() {
-        let model_dir = Path::new(
-            r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265",
-        );
+        let Some(model_dir_str) = std::env::var_os("OFLO_TEST_QWEN4_DIR") else {
+            return;
+        };
+        let model_dir = Path::new(&model_dir_str);
         let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

@@ -153,34 +153,13 @@ pub fn resolve_capability_nic_for_endpoint(
     Some((wlc, matched.iface.address.to_string(), speed))
 }
 
-/// Collects default local Ollama blob directories (`OLLAMA_MODELS/blobs` + `~/.ollama/models/blobs`
-/// + Windows `ProgramData/Ollama/models/blobs`).
+/// Collects local configured GGUF model cache directories (default `%LOCALAPPDATA%\Offload\models`).
+/// Zero hardcoded Ollama blob paths (`C:\ProgramData\Ollama\models\blobs` removed).
 pub fn default_local_ollama_blob_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
-        let p = PathBuf::from(env_dir.trim());
-        if !p.as_os_str().is_empty() {
-            let blobs = p.join("blobs");
-            if blobs.is_dir() && !dirs.contains(&blobs) {
-                dirs.push(blobs);
-            }
-            if p.is_dir() && !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let blobs = home.join(".ollama").join("models").join("blobs");
-        if blobs.is_dir() && !dirs.contains(&blobs) {
-            dirs.push(blobs);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let prog = PathBuf::from(r"C:\ProgramData\Ollama\models\blobs");
-        if prog.is_dir() && !dirs.contains(&prog) {
-            dirs.push(prog);
-        }
+    let default_dir = crate::gguf_catalog::default_models_dir();
+    if default_dir.is_dir() {
+        dirs.push(default_dir);
     }
     dirs
 }
@@ -937,7 +916,7 @@ pub fn select_worker_workspace_root(
             } else {
                 root.to_string()
             };
-            return PathBuf::from(normalized).join("OfloClusterWorker");
+            return PathBuf::from(normalized).join("OffloadWorker");
         }
     }
     fallback_dir.join("cluster-worker")
@@ -1307,8 +1286,8 @@ fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<P
     dirs_to_search
 }
 
-/// Resolves the RPC server executable (`oflo-rpc.exe`, `rpc-server.exe`, or `ggml-rpc-server.exe`)
-/// across workspace engine cache, configured engine dir, user local-aide dir, LocalAppData, and PATH.
+/// Resolves ONLY native OFRP v2 `oflo-rpc[.exe]` (never legacy ggml RPC binaries)
+/// across workspace engine cache, configured engine dir, local-aide bin, and PATH.
 pub fn resolve_rpc_server_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
     if let Ok(env_exe) = std::env::var("OFLO_RPC_SERVER_EXE") {
         let trimmed = env_exe.trim();
@@ -1320,9 +1299,9 @@ pub fn resolve_rpc_server_exe(workspace_root: &Path, engine_dir: &Path) -> Optio
         }
     }
     let names: &[&str] = if cfg!(windows) {
-        &["oflo-rpc.exe", "rpc-server.exe", "ggml-rpc-server.exe"]
+        &["oflo-rpc.exe"]
     } else {
-        &["oflo-rpc", "rpc-server", "ggml-rpc-server"]
+        &["oflo-rpc"]
     };
     for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
         for name in names {
@@ -1362,32 +1341,9 @@ pub fn resolve_oflo_engine_exe(workspace_root: &Path, engine_dir: &Path) -> Opti
     find_exe_in_path_env(names)
 }
 
-/// Resolves `llama-server.exe` across workspace engine cache, configured engine dir,
-/// user local-aide dir, LocalAppData, and PATH.
+/// Resolves native `oflo-engine[.exe]` (compat alias).
 pub fn resolve_llama_server_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
-    if let Ok(env_exe) = std::env::var("OFLO_LLAMA_SERVER_EXE") {
-        let trimmed = env_exe.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let names: &[&str] = if cfg!(windows) {
-        &["llama-server.exe"]
-    } else {
-        &["llama-server"]
-    };
-    for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    find_exe_in_path_env(names)
+    resolve_oflo_engine_exe(workspace_root, engine_dir)
 }
 
 /// Probes live worker runtime readiness:
@@ -1469,11 +1425,11 @@ pub fn find_primary_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolves a launchable GGUF path in `dir` for `llama-server.exe`.
+/// Resolves a launchable GGUF path in `dir` for `oflo-engine`.
 /// When Ollama multi-shard blobs (`sha256-*` without `-00001-of-NNNNN.gguf` suffixes) are present,
 /// reads each shard's `split.no` / `split.count` GGUF header metadata and stages zero-copy NTFS
 /// hardlinks in `dir/staged-shards/model-00001-of-NNNNN.gguf` .. `model-NNNNN-of-NNNNN.gguf`
-/// so `llama-server.exe` never fails with `invalid split file name`.
+/// so `oflo-engine` never fails with `invalid split file name`.
 pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     type RawShard = (PathBuf, u64, Option<(u16, u16)>);
@@ -2193,10 +2149,12 @@ impl WorkerAgent {
             config.backup_coordinator_urls.clone(),
         ));
         let (sync_tx, sync_rx) = watch::channel(ArtifactSyncRequest::default());
-        // Dedicated 2.5s timeout keep-alive client strictly for heartbeats (tcp_nodelay=true).
+        // Dedicated 5s timeout keep-alive client strictly for heartbeats (tcp_nodelay=true).
         let heartbeat_http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(1500))
-            .timeout(Duration::from_millis(2500))
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_secs(
+                crate::cluster::models::DEFAULT_HEARTBEAT_TIMEOUT_SEC,
+            ))
             .tcp_nodelay(true)
             .no_proxy()
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -3653,29 +3611,20 @@ impl WorkerAgent {
         let rpc_cache_dir = self.workspace_root.join("rpc-cache");
         let _ = fs::create_dir_all(&rpc_cache_dir);
         let (phys_cores, _) = crate::cluster::profiler::probe_local_cpu_core_counts();
-        let mut rpc_args = vec![
+        let rpc_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
             rpc_backend_port.to_string(),
             "--cache".to_string(),
             "-t".to_string(),
-            phys_cores.clamp(4, 16).to_string(),
+            phys_cores.max(1).to_string(),
         ];
-        // Explicitly bind CUDA0 (or configured GPU index) when a local CUDA GPU is present so
-        // rpc-server.exe never silently falls back to CPU execution.
-        let local_vram_mb = crate::cluster::profiler::probe_local_gpu_total_vram_mb();
-        if local_vram_mb > 0 {
-            let gpu_idx = cfg.gpu_device_index.unwrap_or(0);
-            rpc_args.push("-d".to_string());
-            rpc_args.push(format!("CUDA{gpu_idx}"));
-        }
+        // Native `oflo-rpc` dynamically probes Blackwell GPU / CPU hardware (never hardcode `-d CUDA0`).
         let mut cmd = Command::new(&rpc_exe);
         cmd.args(&rpc_args)
             .env("OFLO_CACHE", &rpc_cache_dir)
-            .env("LLAMA_CACHE", &rpc_cache_dir)
-            .env("OFLO_WDDM_ZERO_SPILL", "1")
-            .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+            .env("OFLO_WDDM_ZERO_SPILL", "1");
         if let Some(parent) = rpc_exe.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {
                 cmd.current_dir(parent);
@@ -3710,7 +3659,7 @@ impl WorkerAgent {
         if let crate::resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
             crate::resilience::remediate_port_squatter(
                 rpc_backend_port,
-                &["oflo-rpc", "rpc-server", "ggml-rpc-server"],
+                &["oflo-rpc"],
                 Duration::from_millis(1500),
             )
         {
@@ -3877,37 +3826,23 @@ impl WorkerAgent {
             std::slice::from_ref(&model_path),
         )
         .unwrap_or_default();
-        let slot_vram_mb = crate::cluster::profiler::probe_local_gpu_total_vram_mb().max(0) as u64;
         let (slot_ram_tot, slot_ram_free) = crate::cluster::profiler::probe_total_and_free_ram_mb();
         let slot_drives = crate::cluster::profiler::probe_fixed_storage_drives(true);
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(8);
+        let probed_gpus = crate::cluster::profiler::probe_gpus();
+        let (slot_phys_cores, logical_cpus) = crate::cluster::profiler::probe_local_cpu_core_counts();
         let slot_node = crate::strata::TopologyNode {
             node_id: "slot-worker".to_string(),
-            host_name: "SLOT-WORKER".to_string(),
+            host_name: std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "oflo-worker".to_string()),
             lan_ip: "127.0.0.1".to_string(),
             is_local: true,
             is_online: true,
-            gpus: if slot_vram_mb > 0 {
-                vec![crate::cluster::models::GpuDeviceSpec {
-                    index: 0,
-                    name: "Worker GPU".to_string(),
-                    vram_total_mb: slot_vram_mb,
-                    vram_free_mb: slot_vram_mb,
-                    mem_bw_gbps: 600.0,
-                    compute_tflops_fp16: 75.0,
-                    pcie_gen: 4,
-                    pcie_lanes: 16,
-                    bw_provenance: "estimated".to_string(),
-                }]
-            } else {
-                Vec::new()
-            },
+            gpus: probed_gpus,
             total_ram_mb: slot_ram_tot.max(8192),
             free_ram_mb: slot_ram_free.max(4096),
-            physical_cores: (logical_cpus / 2).max(4),
-            logical_cores: logical_cpus,
+            physical_cores: slot_phys_cores.max(1),
+            logical_cores: logical_cpus.max(1),
             drives: slot_drives,
             ..Default::default()
         };

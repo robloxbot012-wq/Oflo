@@ -32,7 +32,7 @@ pub use driver::{
 };
 pub use graph::{CapturedGraph, CudaGraphBucketCache, GraphBucketKey};
 pub use mailbox::{CudaMailbox, MailboxRequest};
-pub use module::{CudaFunction, CudaModule, KernelLibrary, KernelTable};
+pub use module::{discover_fatbin_search_dirs, CudaFunction, CudaModule, KernelLibrary, KernelTable};
 pub use streams::{CudaEvent, CudaStream, StreamSet};
 
 #[cfg(test)]
@@ -52,7 +52,13 @@ mod tests {
             Err(e) if require => panic!("OFLO_REQUIRE_CUDA_KERNELS=1 but CudaContext failed: {e}"),
             Err(_) => return None,
         };
-        let lib = match KernelLibrary::load_default(Arc::clone(&ctx)) {
+        let lib = match KernelLibrary::load_default(Arc::clone(&ctx)).or_else(|_| {
+            // In `cargo test`, test binaries run from `target/debug/deps/` without staged
+            // `<exe_dir>/fatbins`; fall back strictly inside `#[cfg(test)]` to workspace build.
+            let dev_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../cuda/build/fatbins");
+            KernelLibrary::load_from_dir(Arc::clone(&ctx), &dev_dir)
+        }) {
             Ok(l) => l,
             Err(e) if require => panic!("OFLO_REQUIRE_CUDA_KERNELS=1 but fatbin load failed: {e}"),
             Err(_) => return None,
@@ -3113,5 +3119,288 @@ mod tests {
         }
 
         println!("[oflo-cuda] v8.2 qk_norm_bias_rope_v2 + 6 new quants (Q4_0..Q3_K) + sm120 csa2_select_topk PASSED");
+    }
+
+    #[test]
+    fn test_blackwell_track_selection_and_fatbin_discovery_no_baked_paths() {
+        // Blackwell sm_100/sm_103/sm_120/sm_121 all dispatch to Blackwell tracks (no cc_major < 12 crash!)
+        assert_eq!(
+            OfloGpuCapabilities::select_track_for_compute_capability(10, 0, None, ExecutionTrack::CpuAvx512),
+            ExecutionTrack::Sm100DatacenterBlackwell
+        );
+        assert_eq!(
+            OfloGpuCapabilities::select_track_for_compute_capability(10, 3, None, ExecutionTrack::CpuAvx512),
+            ExecutionTrack::Sm100DatacenterBlackwell
+        );
+        assert_eq!(
+            OfloGpuCapabilities::select_track_for_compute_capability(12, 0, None, ExecutionTrack::CpuAvx512),
+            ExecutionTrack::Sm120ConsumerBlackwell
+        );
+        assert_eq!(
+            OfloGpuCapabilities::select_track_for_compute_capability(12, 1, None, ExecutionTrack::CpuAvx512),
+            ExecutionTrack::Sm120ConsumerBlackwell
+        );
+        // Non-Blackwell GPUs cleanly fall back to universal CPU track (never panic)
+        for (maj, min) in [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0)] {
+            assert_eq!(
+                OfloGpuCapabilities::select_track_for_compute_capability(maj, min, None, ExecutionTrack::CpuAvx2),
+                ExecutionTrack::CpuAvx2,
+                "sm_{maj}{min} should fall back to CPU"
+            );
+            assert_eq!(
+                OfloGpuCapabilities::select_track_for_compute_capability(maj, min, None, ExecutionTrack::CpuScalar),
+                ExecutionTrack::CpuScalar
+            );
+        }
+
+        // Verify fatbin discovery contains <exe_dir>/fatbins and <exe_dir>/../fatbins and ZERO baked cuda/build path
+        let dirs = discover_fatbin_search_dirs();
+        assert!(!dirs.is_empty());
+        if std::env::var("OFLO_CUDA_BUILD_DIR").is_err() && std::env::var("OFLO_FATBIN_DIR").is_err() {
+            for d in &dirs {
+                let s = d.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                assert!(
+                    !s.contains("cuda/build"),
+                    "fatbin search path must not contain baked cuda/build path: {}",
+                    d.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_layernorm_gelu_geglu_deltanet_and_parameterized_mla_head_proj() {
+        let Some((ctx, disp, stream)) = try_init_dispatcher() else {
+            eprintln!("[skip] fatbins not yet compiled by nvcc");
+            return;
+        };
+        assert!(disp.has_layernorm_and_gelu());
+        assert!(disp.has_deltanet_fused_decode());
+
+        // 1. LayerNorm with residual + weight + bias (and also without bias)
+        let batch = 2u32;
+        let hidden = 192u32;
+        let eps = 1e-5f32;
+        let x: Vec<f32> = (0..(batch * hidden))
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.17 + 2.5) // non-zero mean to prove mean subtraction!
+            .collect();
+        let res: Vec<f32> = (0..(batch * hidden))
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.09)
+            .collect();
+        let w: Vec<f32> = (0..hidden).map(|i| 0.75 + (i as f32) * 0.002).collect();
+        let b: Vec<f32> = (0..hidden).map(|i| -0.3 + (i as f32) * 0.004).collect();
+
+        let d_x = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &x).unwrap();
+        let d_res = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &res).unwrap();
+        let d_w = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &w).unwrap();
+        let d_b = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &b).unwrap();
+        let mut d_out = CudaDeviceBuffer::alloc(Arc::clone(&ctx), x.len() * 4).unwrap();
+        let mut d_res_out = CudaDeviceBuffer::alloc(Arc::clone(&ctx), x.len() * 4).unwrap();
+
+        disp.launch_layernorm_f32(
+            &stream,
+            &d_x,
+            Some(&d_res),
+            Some(&d_w),
+            Some(&d_b),
+            &mut d_out,
+            Some(&mut d_res_out),
+            batch,
+            hidden,
+            eps,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let got_ln: Vec<f32> = d_out.copy_to_vec_sync(x.len()).unwrap();
+        let got_res: Vec<f32> = d_res_out.copy_to_vec_sync(x.len()).unwrap();
+        for t in 0..(batch as usize) {
+            let mut mean = 0.0f32;
+            for i in 0..(hidden as usize) {
+                let idx = t * hidden as usize + i;
+                let v = x[idx] + res[idx];
+                assert!((got_res[idx] - v).abs() < 1e-6);
+                mean += v;
+            }
+            mean /= hidden as f32;
+            let mut var = 0.0f32;
+            for i in 0..(hidden as usize) {
+                let d = (x[t * hidden as usize + i] + res[t * hidden as usize + i]) - mean;
+                var += d * d;
+            }
+            let inv_std = 1.0 / (var / hidden as f32 + eps).sqrt();
+            for i in 0..(hidden as usize) {
+                let idx = t * hidden as usize + i;
+                let expected = ((x[idx] + res[idx] - mean) * inv_std) * w[i] + b[i];
+                assert!(
+                    (got_ln[idx] - expected).abs() < 1e-5,
+                    "layernorm mismatch at {idx}: got={} exp={expected}",
+                    got_ln[idx]
+                );
+            }
+        }
+
+        // LayerNorm without bias or residual (also test non-multiple-of-4 hidden=77 scalar path)
+        let h_odd = 77u32;
+        let x_odd: Vec<f32> = (0..h_odd).map(|i| (i as f32 - 30.0) * 0.11 + 1.5).collect();
+        let d_x_odd = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &x_odd).unwrap();
+        let mut d_o_odd = CudaDeviceBuffer::alloc(Arc::clone(&ctx), x_odd.len() * 4).unwrap();
+        disp.launch_layernorm_f32(&stream, &d_x_odd, None, None, None, &mut d_o_odd, None, 1, h_odd, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let got_odd: Vec<f32> = d_o_odd.copy_to_vec_sync(h_odd as usize).unwrap();
+        let mean_odd: f32 = x_odd.iter().sum::<f32>() / (h_odd as f32);
+        let var_odd: f32 = x_odd.iter().map(|&v| (v - mean_odd).powi(2)).sum::<f32>() / (h_odd as f32);
+        let inv_odd = 1.0 / (var_odd + eps).sqrt();
+        for (i, (&xv, &gv)) in x_odd.iter().zip(got_odd.iter()).enumerate() {
+            let exp = (xv - mean_odd) * inv_odd;
+            assert!((gv - exp).abs() < 1e-5, "odd layernorm mismatch at {i}");
+        }
+
+        // 2. GELU-tanh and GeGLU parity
+        let n_act = 515u32; // exercises float4 + scalar tail
+        let gate: Vec<f32> = (0..n_act).map(|i| (i as f32 - 257.0) * 0.025).collect();
+        let up: Vec<f32> = (0..n_act).map(|i| ((i % 19) as f32 - 9.0) * 0.2).collect();
+        let d_gate = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &gate).unwrap();
+        let d_up = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &up).unwrap();
+        let mut d_gelu = CudaDeviceBuffer::alloc(Arc::clone(&ctx), n_act as usize * 4).unwrap();
+        let mut d_geglu = CudaDeviceBuffer::alloc(Arc::clone(&ctx), n_act as usize * 4).unwrap();
+
+        disp.launch_gelu_tanh_f32(&stream, &d_gate, &mut d_gelu, n_act).unwrap();
+        disp.launch_geglu_f32(&stream, &d_gate, &d_up, &mut d_geglu, n_act).unwrap();
+        stream.synchronize().unwrap();
+        let got_gelu: Vec<f32> = d_gelu.copy_to_vec_sync(n_act as usize).unwrap();
+        let got_geglu: Vec<f32> = d_geglu.copy_to_vec_sync(n_act as usize).unwrap();
+        let k_sqrt_2_over_pi = (2.0f32 / std::f32::consts::PI).sqrt();
+        for i in 0..(n_act as usize) {
+            let gv = gate[i];
+            let exp_gelu = 0.5 * gv * (1.0 + (k_sqrt_2_over_pi * (gv + 0.044715 * gv * gv * gv)).tanh());
+            let exp_geglu = exp_gelu * up[i];
+            assert!((got_gelu[i] - exp_gelu).abs() < 1e-5, "gelu mismatch at {i}");
+            assert!((got_geglu[i] - exp_geglu).abs() < 1e-5, "geglu mismatch at {i}");
+        }
+
+        // 3. Parameterized mla_head_proj (non-DeepSeek custom dims: n_head=6, qk_nope=96, rank=192, v_dim=80)
+        let b_mla = 2u32;
+        let n_head = 6u32;
+        let qk_nope = 96u32;
+        let kv_rank = 192u32;
+        let v_dim = 80u32;
+        let w_uk: Vec<f32> = (0..(n_head * kv_rank * qk_nope))
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        let w_uv: Vec<f32> = (0..(n_head * v_dim * kv_rank))
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let q_in: Vec<f32> = (0..(b_mla * n_head * qk_nope))
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let d_w_uk = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &w_uk).unwrap();
+        let d_w_uv = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &w_uv).unwrap();
+        let d_q_in = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &q_in).unwrap();
+        let mut d_q_abs =
+            CudaDeviceBuffer::alloc(Arc::clone(&ctx), (b_mla * n_head * kv_rank) as usize * 4).unwrap();
+        let mut d_v_exp =
+            CudaDeviceBuffer::alloc(Arc::clone(&ctx), (b_mla * n_head * v_dim) as usize * 4).unwrap();
+
+        disp.launch_mla_head_absorb_q_f32(
+            &stream,
+            &d_w_uk,
+            0,
+            &d_q_in,
+            &mut d_q_abs,
+            b_mla,
+            n_head,
+            qk_nope,
+            kv_rank,
+            OfloQuantFormat::F32,
+            OfloWeightLayout::RawGguf,
+            false,
+            1.0,
+        )
+        .unwrap();
+        disp.launch_mla_head_expand_v_f32(
+            &stream,
+            &d_w_uv,
+            0,
+            &d_q_abs,
+            &mut d_v_exp,
+            b_mla,
+            n_head,
+            kv_rank,
+            v_dim,
+            OfloQuantFormat::F32,
+            OfloWeightLayout::RawGguf,
+            false,
+            1.0,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let got_abs: Vec<f32> = d_q_abs.copy_to_vec_sync((b_mla * n_head * kv_rank) as usize).unwrap();
+        let got_vexp: Vec<f32> = d_v_exp.copy_to_vec_sync((b_mla * n_head * v_dim) as usize).unwrap();
+        for t in 0..(b_mla as usize) {
+            for h in 0..(n_head as usize) {
+                let mut ref_abs = vec![0.0f32; kv_rank as usize];
+                for o in 0..(kv_rank as usize) {
+                    let mut s = 0.0f32;
+                    for k in 0..(qk_nope as usize) {
+                        s += w_uk[(h * kv_rank as usize + o) * qk_nope as usize + k]
+                            * q_in[(t * n_head as usize + h) * qk_nope as usize + k];
+                    }
+                    ref_abs[o] = s;
+                    let idx = (t * n_head as usize + h) * kv_rank as usize + o;
+                    assert!((got_abs[idx] - s).abs() < 1e-4, "custom mla absorb_q drift at {idx}");
+                }
+                for o in 0..(v_dim as usize) {
+                    let mut s = 0.0f32;
+                    for k in 0..(kv_rank as usize) {
+                        s += w_uv[(h * v_dim as usize + o) * kv_rank as usize + k] * ref_abs[k];
+                    }
+                    let idx = (t * n_head as usize + h) * v_dim as usize + o;
+                    assert!((got_vexp[idx] - s).abs() < 1e-3, "custom mla expand_v drift at {idx}");
+                }
+            }
+        }
+
+        // 4. Unified OfloDeltaNetDesc forward wrapper (T=1 recurrent + T=8 WY prefill)
+        let dn_g = 2u32;
+        let dn_d = 64u32;
+        let dn_v = 64u32;
+        let dn_t = 8u32;
+        let dn_q: Vec<f32> = (0..(dn_t * dn_g * dn_d)).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let dn_k: Vec<f32> = (0..(dn_t * dn_g * dn_d)).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+        let dn_val: Vec<f32> = (0..(dn_t * dn_g * dn_v)).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let dn_beta = vec![0.25f32; (dn_t * dn_g) as usize];
+        let dn_decay = vec![-0.05f32; (dn_t * dn_g) as usize];
+        let d_dnq = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &dn_q).unwrap();
+        let d_dnk = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &dn_k).unwrap();
+        let d_dnv = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &dn_val).unwrap();
+        let d_dnb = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &dn_beta).unwrap();
+        let d_dnd = CudaDeviceBuffer::from_slice_sync(Arc::clone(&ctx), &dn_decay).unwrap();
+        let d_st = CudaDeviceBuffer::alloc(Arc::clone(&ctx), (dn_g * dn_v * dn_d) as usize * 4).unwrap();
+        let d_dno = CudaDeviceBuffer::alloc(Arc::clone(&ctx), dn_val.len() * 4).unwrap();
+        d_st.zero_async(&stream).unwrap();
+        let dn_desc = OfloDeltaNetDesc {
+            q_ptr: d_dnq.dev_ptr().as_raw(),
+            k_ptr: d_dnk.dev_ptr().as_raw(),
+            v_ptr: d_dnv.dev_ptr().as_raw(),
+            beta_ptr: d_dnb.dev_ptr().as_raw(),
+            decay_ptr: d_dnd.dev_ptr().as_raw(),
+            state_ptr: d_st.dev_ptr().as_raw(),
+            out_ptr: d_dno.dev_ptr().as_raw(),
+            seq_len: dn_t,
+            group_count: dn_g,
+            state_size: dn_d,
+            value_dim: dn_v,
+            chunk_size: 64,
+            apply_l2_norm: 1,
+            eps: 1e-6,
+            _pad: 0,
+        };
+        unsafe { disp.deltanet_forward(stream.raw(), dn_desc).unwrap() };
+        stream.synchronize().unwrap();
+        let got_dn: Vec<f32> = d_dno.copy_to_vec_sync(dn_val.len()).unwrap();
+        assert!(got_dn.iter().all(|v| v.is_finite()));
+        assert!(got_dn.iter().any(|&v| v.abs() > 1e-6));
+        println!("[oflo-cuda] layernorm_f32 + gelu_tanh_f32 + geglu_f32 + parameterized mla_head_proj + deltanet_forward PASSED");
     }
 }

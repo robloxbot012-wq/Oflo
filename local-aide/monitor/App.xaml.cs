@@ -13,6 +13,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Motion;
 using LocalAideMonitor.Services;
@@ -48,7 +49,7 @@ public partial class App : System.Windows.Application
 
     private TelemetryStore? _store;
     private OfloConfigStore? _ofloStore;
-    private OllamaCatalogService? _ollamaCatalog;
+    private Domain.GgufModelCatalog? _modelCatalog;
     private EngineOrchestratorService? _engineOrchestrator;
     private LanDiscoveryService? _lanDiscovery;
     private LanPairingManager? _pairingManager;
@@ -232,8 +233,8 @@ public partial class App : System.Windows.Application
 
         _ofloStore = new OfloConfigStore(stateDir);
         _controlClient = new OfloControlClient(_ofloStore);
-        _ollamaCatalog = new OllamaCatalogService(_ofloStore);
-        _engineOrchestrator = new EngineOrchestratorService(_ofloStore, _ollamaCatalog);
+        _modelCatalog = new Domain.GgufModelCatalog(_ofloStore);
+        _engineOrchestrator = new EngineOrchestratorService(_ofloStore, _modelCatalog);
         _lanDiscovery = new LanDiscoveryService();
         _pairingManager = new LanPairingManager(_ofloStore);
         _harnessRegistry = new HarnessRegistryService(_ofloStore);
@@ -251,14 +252,14 @@ public partial class App : System.Windows.Application
                 if (pooled > 0) return pooled;
             }
             long pollerMb = _poller?.Latest?.Gpu?.Available == true ? _poller.Latest.Gpu.VramTotalMb : 0;
-            return pollerMb > 0 ? pollerMb : OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+            return pollerMb > 0 ? pollerMb : Domain.GgufModelCatalog.ProbeLocalGpuTotalVramMb();
         };
         _trainingOrchestrator = new TrainingOrchestratorService(
             _ofloStore,
             gpuVramGbProvider: () =>
             {
                 long mb = _poller?.Latest?.Gpu?.Available == true ? _poller.Latest.Gpu.VramTotalMb : 0;
-                if (mb <= 0) mb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+                if (mb <= 0) mb = Domain.GgufModelCatalog.ProbeLocalGpuTotalVramMb();
                 return mb > 0 ? Math.Round(mb / 1024.0, 2) : 0.0;
             });
         _trainingOrchestrator.RemoteApplyDelegate = async (selection, ct) =>
@@ -272,7 +273,7 @@ public partial class App : System.Windows.Application
 
         _poller.ConfigureHostServices(
             pairingManager: _pairingManager,
-            ollamaCatalog: _ollamaCatalog,
+            modelCatalog: _modelCatalog,
             engineOrchestrator: _engineOrchestrator,
             trainingAdvisorOverride: _trainingOrchestrator.ComputeRecommendationForConfig,
             trainingApplyOverride: _trainingOrchestrator.ApplySelectionLocal);
@@ -329,7 +330,7 @@ public partial class App : System.Windows.Application
             pairingManager: _pairingManager,
             controlClient: _controlClient,
             harnessRegistry: _harnessRegistry,
-            ollamaCatalog: _ollamaCatalog,
+            modelCatalog: _modelCatalog,
             engineOrchestrator: _engineOrchestrator,
             trainingOrchestrator: _trainingOrchestrator,
             envDiscovery: _envDiscovery,
@@ -483,12 +484,12 @@ public partial class App : System.Windows.Application
         if (_selfHealSupervisor != null || _ofloStore == null) return;
         _selfHealSupervisor = new ProcessSelfHealSupervisor();
         _selfHealSupervisor.RegisterTarget(new SelfHealTargetDefinition(
-            name: "oflo-engine+jstack-router",
+            name: "oflo-control-plane+engine",
             shouldSupervise: () =>
             {
                 if (_ofloStore == null) return false;
                 var cfg = _ofloStore.Load();
-                if (OfloConfigStore.UsesRemoteServerEngine(cfg)) return false;
+                if (!Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg).OwnsLocalInference()) return false;
                 var ts = _poller?.Latest?.TrainingStatus;
                 if (ts != null && (ts.ClusterTrainingActive
                     || string.Equals(ts.State, "running", StringComparison.OrdinalIgnoreCase)
@@ -498,23 +499,34 @@ public partial class App : System.Windows.Application
             },
             probeHealthyAsync: async ct =>
             {
-                try
+                // Delegate health authoritatively to Rust control plane :11438 (zero Ollama :11434/api/tags probe)
+                if (_clusterDaemonService != null)
                 {
-                    using var probeHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-                    using var rResp = await probeHttp.GetAsync("http://127.0.0.1:11434/router/health", ct).ConfigureAwait(false);
-                    if (rResp.IsSuccessStatusCode) return true;
-                    using var oResp = await probeHttp.GetAsync("http://127.0.0.1:11434/api/tags", ct).ConfigureAwait(false);
-                    return oResp.IsSuccessStatusCode;
+                    var snap = await _clusterDaemonService.ProbeControlSnapshotAsync(ct).ConfigureAwait(false);
+                    if (snap != null)
+                        return snap.Readiness is Domain.InferenceReadiness.Ready or Domain.InferenceReadiness.Loading or Domain.InferenceReadiness.TrainingLocked;
                 }
-                catch
-                {
-                    return false;
-                }
+                return await OfloControlClient.ProbeInferenceRouterHealthAsync("127.0.0.1", 11434, ct).ConfigureAwait(false);
             },
             healAsync: async ct =>
             {
+                if (_clusterDaemonService != null && _ofloStore != null)
+                {
+                    await _clusterDaemonService.EnsureDaemonForRoleAsync(_ofloStore.Load(), ct).ConfigureAwait(false);
+                }
+                if (_controlClient != null && _ofloStore != null)
+                {
+                    var cfg = _ofloStore.Load();
+                    int port = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                        ? cfg.Cluster.CoordinatorPort
+                        : ClusterConfigDto.DefaultCoordinatorPort;
+                    string tok = _ofloStore.EnsureHostAuthToken();
+                    var res = await _controlClient.EnsureEngineAsync("127.0.0.1", port, tok, ct, runMicroProbe: true).ConfigureAwait(false);
+                    if (res.Ok && res.Data?.Ok == true)
+                        return (true, string.IsNullOrWhiteSpace(res.Data.Message) ? "Recovered local inference via :11438 micro-probe." : res.Data.Message);
+                }
                 var srv = _poller?.HostServer;
-                if (srv == null) return (false, "Host server not active.");
+                if (srv == null) return (false, "Control plane (:11438) unreachable.");
                 bool ok = await srv.TryAutoRecoverInferenceAsync(ct, bypassBackoff: true).ConfigureAwait(false);
                 return ok
                     ? (true, "Recovered local inference runtime (oflo-engine/jstack-router).")
@@ -593,9 +605,10 @@ public partial class App : System.Windows.Application
     private void SyncClusterDaemonForRole(OfloConfig cfg)
     {
         if (_clusterDaemonService == null) return;
-        if (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true)
+        var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+        if (Domain.ControlPlaneRoleExtensions.RunsLocalControlDaemon(role))
         {
-            _ = Task.Run(() => _clusterDaemonService.EnsureClusterActiveAsync(cfg));
+            _ = Task.Run(() => _clusterDaemonService.EnsureDaemonForRoleAsync(cfg));
         }
         else
         {
@@ -725,8 +738,8 @@ public partial class App : System.Windows.Application
         try
         {
             var ofloStore = new OfloConfigStore(stateDir);
-            var ollamaCatalog = new OllamaCatalogService(ofloStore);
-            var engineOrch = new EngineOrchestratorService(ofloStore, ollamaCatalog);
+            var modelCatalog = new Domain.GgufModelCatalog(ofloStore);
+            var engineOrch = new EngineOrchestratorService(ofloStore, modelCatalog);
             var pairingMgr = new LanPairingManager(ofloStore);
             var harnessReg = new HarnessRegistryService(ofloStore);
             var trainOrch = new TrainingOrchestratorService(ofloStore, () => 24.0);
@@ -740,7 +753,7 @@ public partial class App : System.Windows.Application
                 enableBackgroundServices: false,
                 ofloConfigStore: ofloStore,
                 pairingManager: pairingMgr,
-                ollamaCatalog: ollamaCatalog,
+                modelCatalog: modelCatalog,
                 engineOrchestrator: engineOrch);
             srv.TrainingAdvisorOverride = trainOrch.ComputeRecommendationForConfig;
             srv.TrainingApplyOverride = trainOrch.ApplySelectionLocal;
@@ -814,7 +827,7 @@ public partial class App : System.Windows.Application
                 ThemeManager.Instance.ApplyThemeOverrideForTest(null);
 
                 using var poller = new StatsPoller(store, ofloStore, controlClient);
-                poller.ConfigureHostServices(pairingMgr, ollamaCatalog, engineOrch, trainOrch.ComputeRecommendationForConfig, trainOrch.ApplySelectionLocal);
+                poller.ConfigureHostServices(pairingMgr, modelCatalog, engineOrch, trainOrch.ComputeRecommendationForConfig, trainOrch.ApplySelectionLocal);
                 var settingsStore = new SettingsStore(stateDir);
                 var pricingService = new Domain.ModelPricingService(stateDir);
                 using var pricingCatalog = new LiteLlmPricingCatalogService(pricingService);
@@ -840,7 +853,7 @@ public partial class App : System.Windows.Application
 
                 var mw = new MainWindow(poller, settingsStore, cloudCoord, ghCollector, wfCoord);
                 mw.ConfigureOflo(
-                    ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
+                    ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, modelCatalog, engineOrch, trainOrch,
                     () => 24576, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
                 mw.NavigateTo(NavSection.Workflow);
                 mw.NavigateTo(NavSection.Overview);
@@ -893,9 +906,9 @@ public partial class App : System.Windows.Application
         string captureRoot = CreateCleanCaptureRoot();
         string stateDir = Path.Combine(captureRoot, "state");
         string workspaceDir = Path.Combine(captureRoot, "workspace");
-        string ollamaDir = Path.Combine(captureRoot, "ollama");
+        string modelsDir = Path.Combine(captureRoot, "models");
         string trainDir = Path.Combine(captureRoot, "training");
-        string homeDir = Path.Combine(captureRoot, "dev");
+        string homeDir = Path.Combine(captureRoot, "user");
         string appDataDir = Path.Combine(captureRoot, "roaming");
         string localAppDataDir = Path.Combine(captureRoot, "local");
 
@@ -905,7 +918,7 @@ public partial class App : System.Windows.Application
             Directory.CreateDirectory(outputDir);
             Directory.CreateDirectory(stateDir);
             Directory.CreateDirectory(workspaceDir);
-            Directory.CreateDirectory(ollamaDir);
+            Directory.CreateDirectory(modelsDir);
             Directory.CreateDirectory(trainDir);
             Directory.CreateDirectory(homeDir);
             Directory.CreateDirectory(appDataDir);
@@ -924,8 +937,8 @@ public partial class App : System.Windows.Application
                 File.Copy(srcPacks, Path.Combine(dstPacksDir, "training-packs.json"), overwrite: true);
             }
 
-            // Seed isolated Ollama manifests so Models & Slots shows realistic selectable models & live VRAM math
-            SeedCaptureOllamaModels(ollamaDir);
+            // Seed isolated GGUF fixtures so Models shows realistic selectable models & live VRAM math
+            SeedCaptureGgufModels(modelsDir);
 
             // Seed isolated harness directories across 14-harness registry (multiple detected & connected)
             SeedCaptureHarnesses(homeDir, appDataDir, stateDir, workspaceDir);
@@ -933,7 +946,7 @@ public partial class App : System.Windows.Application
             long vramMb = 24576;
             var ofloStore = new OfloConfigStore(stateDir, repoRootOverride: workspaceDir);
             var activeModel = new ActiveModelSelection(
-                Tag: "qwen2.5-coder:14b",
+                Tag: "gguf/qwen2.5-coder-14b-q4_k_m",
                 Digest: "sha256:capture14b0000000000000000000000000000000000000000000000000001",
                 Family: "qwen2",
                 ParamSize: "14B",
@@ -964,14 +977,14 @@ public partial class App : System.Windows.Application
                 Training = new TrainingSelectionConfig(
                     TrainingMethod.Sft,
                     new List<DatasetPackSelection> { new("coding", 0.6), new("reasoning", 0.25), new("general", 0.15) },
-                    "qwen2.5-coder:14b",
+                    "gguf/qwen2.5-coder-14b-q4_k_m",
                     activeModel.Digest,
                     null,
                     Schedule: captureSchedule,
                     AutoDatasetPacks: true,
                     AutoPackRationale: "Auto-selected 60% coding + 25% reasoning + 15% general from 142 recent local offload jobs."),
-                OllamaModelsDir = @"C:\Users\dev\.ollama\models",
-                TrainingDir = @"C:\Users\dev\oflo\training",
+                GgufModelDirs = new List<string> { modelsDir },
+                TrainingDir = trainDir,
                 ConnectedHarnesses = new List<string> { "antigravity", "claude", "codex", "cursor", "vscode" }
             };
             ofloStore.Save(initialCfg, projectCompatFiles: false);
@@ -981,12 +994,11 @@ public partial class App : System.Windows.Application
                 ["USERPROFILE"] = homeDir,
                 ["APPDATA"] = appDataDir,
                 ["LOCALAPPDATA"] = localAppDataDir,
-                ["PATH"] = "",
-                ["OFLO_NODE_EXE"] = @"C:\Program Files\nodejs\node.exe"
+                ["PATH"] = ""
             };
 
-            var ollamaCatalog = new OllamaCatalogService(ofloStore);
-            var engineOrch = new EngineOrchestratorService(ofloStore, ollamaCatalog);
+            var modelCatalog = new Domain.GgufModelCatalog(ofloStore) { ModelDirsOverride = new[] { modelsDir } };
+            var engineOrch = new EngineOrchestratorService(ofloStore, modelCatalog);
             var pairingMgr = new LanPairingManager(ofloStore);
             pairingMgr.StartPairing();
             var harnessReg = new HarnessRegistryService(ofloStore, Path.Combine(workspaceDir, "harnesses.json"))
@@ -1040,7 +1052,7 @@ public partial class App : System.Windows.Application
 
             mw = new MainWindow(poller, settingsStore, cloudCoord, ghCollector, wfCoord);
             mw.ConfigureOflo(
-                ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
+                ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, modelCatalog, engineOrch, trainOrch,
                 () => vramMb, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
             mw.SettingsModal.SetCaptureDiscoveryOverride(_ => BuildCaptureDiscoveryReport());
             mw.SettingsModal.NetworkClusterPanel.Configure(
@@ -1064,8 +1076,7 @@ public partial class App : System.Windows.Application
             mw.RenderWorkflowForCapture(BuildCaptureWorkflowFleet(vramMb));
             mw.RenderCloudAndGitHubForCapture(sampleCloudSnap, sampleGhSignedIn);
 
-            // Switch OllamaModelsDir back to actual seeded disk path right before opening Models/Training views
-            ofloStore.Save(initialCfg with { OllamaModelsDir = ollamaDir, TrainingDir = trainDir }, projectCompatFiles: false);
+            ofloStore.Save(initialCfg with { GgufModelDirs = new List<string> { modelsDir }, TrainingDir = trainDir }, projectCompatFiles: false);
 
             mw.WindowStyle = WindowStyle.None;
             mw.ResizeMode = ResizeMode.NoResize;
@@ -1157,12 +1168,12 @@ public partial class App : System.Windows.Application
                 Role = OfloRole.Host,
                 Routing = new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = true },
                 Slots = SlotConfig.DefaultAuto with { ContextMode = ContextWindowMode.Manual, ManualContextTokens = 65536, KvCacheType = "auto", ResolvedKvCacheType = "q8_0" },
-                OllamaModelsDir = ollamaDir,
+                GgufModelDirs = new List<string> { modelsDir },
                 TrainingDir = trainDir
             }, projectCompatFiles: false);
             mw.SettingsModal.EnginePanel.Configure(
                 configStore: ofloStore,
-                catalog: ollamaCatalog,
+                catalog: modelCatalog,
                 orchestrator: engineOrch,
                 controlClient: controlClient,
                 gpuVramMbProvider: () => vramMb);
@@ -1196,7 +1207,7 @@ public partial class App : System.Windows.Application
                     NetworkLinkMode = ClusterNetworkLinkMode.Wifi,
                     TransportMode = ClusterTransportMode.WifiLan
                 },
-                OllamaModelsDir = ollamaDir,
+                GgufModelDirs = new List<string> { modelsDir },
                 TrainingDir = trainDir
             }, projectCompatFiles: false);
             mw.SettingsModal.SetAdvancedMode(false, persist: false);
@@ -1225,7 +1236,7 @@ public partial class App : System.Windows.Application
 
             // 18. Settings -> Training & Server (Basic, Dark Glass)
             mw.SelectSettingsTab("training-server");
-            mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "NVIDIA GeForce RTX 4090 (24 GB)", pairedClients: 1);
+            mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "Discrete GPU (24 GB)", pairedClients: 1);
             mw.SnapSettingsAnimationsImmediate();
             await Task.Delay(250);
             await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18-settings-training-server-dark.png"));
@@ -1315,40 +1326,38 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private static void SeedCaptureOllamaModels(string ollamaDir)
+    private static void SeedCaptureGgufModels(string modelsDir)
     {
-        string blobsDir = Path.Combine(ollamaDir, "blobs");
-        Directory.CreateDirectory(blobsDir);
-
+        Directory.CreateDirectory(modelsDir);
         var specs = new[]
         {
-            ("qwen2.5-coder", "14b", "qwen2", "14B", "Q4_K_M", 8_990_000_000L, "1111"),
-            ("qwen2.5", "32b", "qwen2", "32B", "Q4_K_M", 19_800_000_000L, "2222"),
-            ("llama3.2", "3b", "llama", "3B", "Q4_K_M", 2_020_000_000L, "3333")
+            ("qwen2.5-coder-14b-q4_k_m.gguf", "qwen2"),
+            ("qwen2.5-32b-q4_k_m.gguf", "qwen2"),
+            ("llama3.2-3b-q4_k_m.gguf", "llama")
         };
 
-        foreach (var (repo, tag, family, paramSize, quant, sizeBytes, hex) in specs)
+        foreach (var (fileName, arch) in specs)
         {
-            string cfgDigest = "sha256:" + new string(hex[0], 64);
-            string modelDigest = "sha256:" + new string(hex[1], 63) + "a";
-            string cfgBlobPath = Path.Combine(blobsDir, cfgDigest.Replace(':', '-'));
-            File.WriteAllText(
-                cfgBlobPath,
-                JsonSerializer.Serialize(new { model_family = family, model_type = paramSize, file_type = quant }),
-                new UTF8Encoding(false));
-
-            string manifestDir = Path.Combine(ollamaDir, "manifests", "registry.ollama.ai", "library", repo);
-            Directory.CreateDirectory(manifestDir);
-            string manifestJson = JsonSerializer.Serialize(new
-            {
-                schemaVersion = 2,
-                config = new { mediaType = "application/vnd.docker.container.image.v1+json", digest = cfgDigest, size = 128 },
-                layers = new[]
-                {
-                    new { mediaType = "application/vnd.ollama.image.model", digest = modelDigest, size = sizeBytes }
-                }
-            });
-            File.WriteAllText(Path.Combine(manifestDir, tag), manifestJson, new UTF8Encoding(false));
+            using var fs = File.Create(Path.Combine(modelsDir, fileName));
+            using var bw = new BinaryWriter(fs);
+            bw.Write(0x46554747u); // GGUF
+            bw.Write(3u);
+            bw.Write(1UL);
+            bw.Write(1UL);
+            byte[] k = Encoding.UTF8.GetBytes("general.architecture");
+            bw.Write((ulong)k.Length);
+            bw.Write(k);
+            bw.Write(8u);
+            byte[] v = Encoding.UTF8.GetBytes(arch);
+            bw.Write((ulong)v.Length);
+            bw.Write(v);
+            byte[] t = Encoding.UTF8.GetBytes("blk.0.attn_k.weight");
+            bw.Write((ulong)t.Length);
+            bw.Write(t);
+            bw.Write(1u);
+            bw.Write(16UL);
+            bw.Write(0u);
+            bw.Write(0UL);
         }
     }
 
@@ -1499,12 +1508,12 @@ public partial class App : System.Windows.Application
             GeneratedUtc: DateTimeOffset.UtcNow,
             Items: new[]
             {
-                new DiscoveredPathItem("antigravity_brain", "Antigravity Brain", @"C:\Users\dev\.gemini\antigravity\brain", DiscoveryStatus.Verified, "Verified Antigravity transcripts directory"),
-                new DiscoveredPathItem("graphify_python", "Graphify Python", @"C:\Users\dev\AppData\Local\Python\pythoncore-3.14-64\python.exe", DiscoveryStatus.Verified, "Verified Python interpreter with graphify module"),
-                new DiscoveredPathItem("ollama_models", "Ollama Models Store", @"C:\Users\dev\.ollama\models", DiscoveryStatus.Verified, "Verified manifests/ and blobs/ directories"),
-                new DiscoveredPathItem("ollama_exe", "Ollama CLI", @"C:\Users\dev\AppData\Local\Programs\Ollama\ollama.exe", DiscoveryStatus.Verified, "ollama.exe ready for isolated :11440 pulls"),
-                new DiscoveredPathItem("training_dir", "Training Directory", @"C:\Users\dev\oflo\training", DiscoveryStatus.AutoDetected, "Directory exists (ready for scheduled training)"),
-                new DiscoveredPathItem("server_mode_toolkit", "GPU Server Mode Toolkit", @"C:\ProgramData\LocalAideServerMode\bin", DiscoveryStatus.Verified, "Verified ProgramData elevated helper & server-mode.ps1")
+                new DiscoveredPathItem("antigravity_brain", "Antigravity Brain", @"%USERPROFILE%\.gemini\antigravity\brain", DiscoveryStatus.Verified, "Verified Antigravity transcripts directory"),
+                new DiscoveredPathItem("graphify_python", "Graphify Python", @"%LOCALAPPDATA%\Offload\graphify\.venv\Scripts\python.exe", DiscoveryStatus.Verified, "Verified Python interpreter with graphify module"),
+                new DiscoveredPathItem("gguf_models", "GGUF Model Directories", @"%LOCALAPPDATA%\Offload\models", DiscoveryStatus.Verified, "Auto-detected local GGUF model folders"),
+                new DiscoveredPathItem("oflo_engine", "Native Oflo Engine", @"%LOCALAPPDATA%\Offload\bin", DiscoveryStatus.Verified, "oflo-engine, oflo-rpc, jstack-router, oflo-mcp & fatbins ready"),
+                new DiscoveredPathItem("training_dir", "Training Directory", @"%USERPROFILE%\oflo\training", DiscoveryStatus.AutoDetected, "Directory exists (opt-in training venv)"),
+                new DiscoveredPathItem("server_mode_toolkit", "GPU Server Mode Toolkit", @"%ProgramData%\OfloServerMode\bin", DiscoveryStatus.Verified, "Verified elevated helper & server-mode.ps1")
             },
             DetectedHarnessesCount: 6,
             ConnectedHarnessesCount: 5);
@@ -1550,7 +1559,7 @@ public partial class App : System.Windows.Application
                     NodeId = "server-main",
                     MachineName = "OFLO-SERVER",
                     Role = "server",
-                    GpuName = "NVIDIA GeForce RTX 5090",
+                    GpuName = "Primary GPU (32 GB)",
                     VramTotalMb = 32768,
                     VramUsedMb = 14848,
                     UtilPct = 58,
@@ -1567,7 +1576,7 @@ public partial class App : System.Windows.Application
                     NodeId = "host-workstation",
                     MachineName = "WORKSTATION-01",
                     Role = "host",
-                    GpuName = "NVIDIA GeForce RTX 5080",
+                    GpuName = "Worker GPU (16 GB)",
                     VramTotalMb = 16384,
                     VramUsedMb = 7168,
                     UtilPct = 34,
@@ -1627,8 +1636,8 @@ public partial class App : System.Windows.Application
             HostBadge: "AG",
             Title: "Refactor router slots",
             Preview: "Offloading AST scans to S1",
-            WorkspaceRoot: @"C:\Users\dev\projects\oflo-app",
-            TranscriptPath: @"C:\Users\dev\.gemini\antigravity\brain\chat-ag-01\transcript.jsonl",
+            WorkspaceRoot: @"D:\workspace\oflo-app",
+            TranscriptPath: @"%USERPROFILE%\.gemini\antigravity\brain\chat-ag-01\transcript.jsonl",
             ParentConversationId: "",
             NestingDepth: 0,
             StepCount: 4,
@@ -1648,8 +1657,8 @@ public partial class App : System.Windows.Application
             HostBadge: "CC",
             Title: "Add pricing catalog tests",
             Preview: "Running test triage on S2",
-            WorkspaceRoot: @"C:\Users\dev\projects\api-core",
-            TranscriptPath: @"C:\Users\dev\.claude\projects\api-core\chat-cc-02.jsonl",
+            WorkspaceRoot: @"D:\workspace\api-core",
+            TranscriptPath: @"%USERPROFILE%\.claude\projects\api-core\chat-cc-02.jsonl",
             ParentConversationId: "",
             NestingDepth: 0,
             StepCount: 3,
@@ -1715,7 +1724,7 @@ public partial class App : System.Windows.Application
                 CacheReadTokens: 78400,
                 OutputTokens: 2850,
                 Turns: 5,
-                WorkspaceRoot: @"C:\Users\dev\projects\oflo-app",
+                WorkspaceRoot: @"D:\workspace\oflo-app",
                 RepoLabel: "oflo-app",
                 IsRunning: true,
                 AssignedSlotNumbers: new[] { 1 },
@@ -1737,7 +1746,7 @@ public partial class App : System.Windows.Application
                 CacheReadTokens: 42900,
                 OutputTokens: 1940,
                 Turns: 4,
-                WorkspaceRoot: @"C:\Users\dev\projects\api-core",
+                WorkspaceRoot: @"D:\workspace\api-core",
                 RepoLabel: "api-core",
                 IsRunning: true,
                 AssignedSlotNumbers: new[] { 2 },
@@ -1789,7 +1798,7 @@ public partial class App : System.Windows.Application
             StatusText: "4 slots online · 2 active harnesses · 318k cloud tokens saved today",
             FilesTouchedCount: 5,
             LocalTokensSaved: 318000,
-            RepoRoot: @"C:\Users\dev\projects\oflo-app",
+            RepoRoot: @"D:\workspace\oflo-app",
             HasGraphifyGraph: false);
 
         var logs = new List<TerminalLogDto>
@@ -1980,7 +1989,7 @@ public partial class App : System.Windows.Application
         var prs = new List<GitHubPrItem>
         {
             new("oflo-dev/oflo", 42, "Add multi-harness split Tier-1 workflow & 14-harness auto-connect", "MERGED", now.AddHours(-5), now.AddHours(-2), "https://github.com/oflo-dev/oflo/pull/42"),
-            new("oflo-dev/local-router", 19, "Stream NDJSON progress on isolated :11440 model pull daemon", "OPEN", now.AddHours(-9), null, "https://github.com/oflo-dev/local-router/pull/19")
+            new("oflo-dev/local-router", 19, "Stream SSE control-plane events on :11438 unified daemon", "OPEN", now.AddHours(-9), null, "https://github.com/oflo-dev/local-router/pull/19")
         };
 
         var pushes = new List<GitHubPushItem>

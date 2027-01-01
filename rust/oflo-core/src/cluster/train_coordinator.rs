@@ -1490,7 +1490,7 @@ impl TrainRoundCoordinator {
         let mut peer_base_urls: BTreeMap<String, String> = BTreeMap::new();
         let coord_port = extract_port_from_url(&coord_url).unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
         let mut warm_training_nodes: BTreeSet<String> = BTreeSet::new();
-        // `continuous_trainer.py` invokes `begin_round` after loading the model into ServerPC VRAM.
+        // `continuous_trainer.py` invokes `begin_round` after loading the model into primary server VRAM.
         warm_training_nodes.insert(coord_id.clone());
         warm_training_nodes.insert(local_coordinator_cap.node_id.clone());
         let prev_round_trainers: BTreeSet<String> = {

@@ -192,8 +192,6 @@ public static class PythonLocator
             AddVenvBase(Path.Combine(home, "Offload", "training-cluster"));
             AddVenvBase(Path.Combine(home, "Offload", "local-aide", "training-staging"));
         }
-        AddVenvBase(@"C:\OfloClusterWorker");
-        AddVenvBase(@"C:\OfloClusterWorker\training");
 
         var distinctVenvs = venvCandidates.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         foreach (string c in distinctVenvs)
@@ -229,11 +227,6 @@ public static class PythonLocator
             candidates.Add(Path.Combine(repoRoot, "graphify", ".venv", "Scripts", "python.exe"));
             candidates.Add(Path.Combine(repoRoot, ".venv", "Scripts", "python.exe"));
         }
-
-        string localAppData = getEnv("LOCALAPPDATA")
-            ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (!string.IsNullOrWhiteSpace(localAppData))
-            candidates.Add(Path.Combine(localAppData, "Python", "pythoncore-3.14-64", "python.exe"));
 
         CollectSystemPythons(candidates, getEnv);
 

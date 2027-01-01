@@ -2,7 +2,8 @@
 //! matching `cuda/include/oflo_tile128.cuh` and `oflo-cpu`).
 
 use crate::quant::{
-    bf16_to_f32, e8m0_to_f32_half, f16_to_f32, fp8_e4m3_to_f32, IQ4NL_KVALUES, MXFP4_KVALUES,
+    bf16_to_f32, e8m0_to_f32_half, f16_to_f32, f32_to_f16, fp8_e4m3_to_f32, ExtendedQuantFormat,
+    IQ4NL_KVALUES, MXFP4_KVALUES,
 };
 use crate::GgufError;
 use oflo_tensor::QuantFormat;
@@ -73,6 +74,312 @@ pub fn dequant_matrix_raw_gguf(
         )?;
     }
     Ok(())
+}
+
+/// Dequantizes a full `[rows, cols]` row-major raw GGUF matrix for ANY [`ExtendedQuantFormat`]
+/// (including `Q8_1`, `Q8_K`, `TQ1_0`, and `TQ2_0`) into `dst[..rows * cols]`.
+pub fn dequant_matrix_extended(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    quant: ExtendedQuantFormat,
+    dst: &mut [f32],
+) -> Result<(), GgufError> {
+    if dst.len() != rows * cols {
+        return Err(GgufError::InvalidShape(format!(
+            "dst len {} != rows*cols {}",
+            dst.len(),
+            rows * cols
+        )));
+    }
+    let qk = quant.block_elems() as usize;
+    if !cols.is_multiple_of(qk) {
+        return Err(GgufError::InvalidShape(format!(
+            "cols {cols} incompatible with {quant:?} (qk={qk})"
+        )));
+    }
+    let row_bytes = quant.raw_row_bytes(cols as u64) as usize;
+    if raw.len() < rows * row_bytes {
+        return Err(GgufError::InvalidShape(format!(
+            "raw len {} < required {}",
+            raw.len(),
+            rows * row_bytes
+        )));
+    }
+    for r in 0..rows {
+        dequant_row_extended(
+            &raw[r * row_bytes..(r + 1) * row_bytes],
+            cols,
+            quant,
+            &mut dst[r * cols..(r + 1) * cols],
+        )?;
+    }
+    Ok(())
+}
+
+/// Dequantizes a single raw GGUF row by raw `ggml_type` ID (covering all core `QuantFormat`s
+/// plus `Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`).
+pub fn dequant_row_raw_gguf_type(
+    raw: &[u8],
+    cols: usize,
+    ggml_type: u32,
+    dst: &mut [f32],
+) -> Result<(), GgufError> {
+    let quant = ExtendedQuantFormat::from_ggml_type(ggml_type)
+        .ok_or(GgufError::UnsupportedQuantType(ggml_type))?;
+    dequant_row_extended(raw, cols, quant, dst)
+}
+
+/// Dequantizes a `[rows, cols]` raw GGUF matrix by raw `ggml_type` ID (covering all core
+/// `QuantFormat`s plus `Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`).
+pub fn dequant_matrix_raw_gguf_type(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    ggml_type: u32,
+    dst: &mut [f32],
+) -> Result<(), GgufError> {
+    let quant = ExtendedQuantFormat::from_ggml_type(ggml_type)
+        .ok_or(GgufError::UnsupportedQuantType(ggml_type))?;
+    dequant_matrix_extended(raw, rows, cols, quant, dst)
+}
+
+/// Exact reference FP32 dequantizer for one raw GGUF row across ALL [`ExtendedQuantFormat`]s
+/// (all core `QuantFormat`s + `Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`).
+pub fn dequant_row_extended(
+    raw: &[u8],
+    cols: usize,
+    quant: ExtendedQuantFormat,
+    dst: &mut [f32],
+) -> Result<(), GgufError> {
+    if let ExtendedQuantFormat::Core(core) = quant {
+        return dequant_row_raw_gguf(raw, cols, core, dst);
+    }
+    let qk = quant.block_elems() as usize;
+    if dst.len() != cols || !cols.is_multiple_of(qk) {
+        return Err(GgufError::InvalidShape(format!(
+            "cols {cols} / dst {} incompatible with {quant:?} (qk={qk})",
+            dst.len()
+        )));
+    }
+    let expected_bytes = (cols / qk) * (quant.block_bytes() as usize);
+    if raw.len() < expected_bytes {
+        return Err(GgufError::InvalidShape(format!(
+            "raw row len {} < expected {expected_bytes}",
+            raw.len()
+        )));
+    }
+    let raw = &raw[..expected_bytes];
+
+    match quant {
+        ExtendedQuantFormat::Core(_) => unreachable!(),
+        ExtendedQuantFormat::Q8_1 => {
+            for (b, blk) in raw.as_chunks::<36>().0.iter().enumerate() {
+                dequant_q8_1_block(blk, &mut dst[b * 32..(b + 1) * 32]);
+            }
+        }
+        ExtendedQuantFormat::Q8_K => {
+            for (b, blk) in raw.as_chunks::<292>().0.iter().enumerate() {
+                dequant_q8_k_block(blk, &mut dst[b * 256..(b + 1) * 256]);
+            }
+        }
+        ExtendedQuantFormat::TQ1_0 => {
+            for (b, blk) in raw.as_chunks::<54>().0.iter().enumerate() {
+                dequant_tq1_0_block(blk, &mut dst[b * 256..(b + 1) * 256]);
+            }
+        }
+        ExtendedQuantFormat::TQ2_0 => {
+            for (b, blk) in raw.as_chunks::<66>().0.iter().enumerate() {
+                dequant_tq2_0_block(blk, &mut dst[b * 256..(b + 1) * 256]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dequantizes one GGML `block_q8_1` (`36` bytes: `d: f16`, `s: f16`, `qs[32]: i8`) into `32` f32s.
+#[inline]
+pub fn dequant_q8_1_block(blk: &[u8; 36], out32: &mut [f32]) {
+    let d = f16_to_f32(u16_le(blk, 0));
+    for j in 0..32 {
+        out32[j] = d * (blk[4 + j] as i8) as f32;
+    }
+}
+
+/// Quantizes `32` f32 values into one GGML `block_q8_1` (`36` bytes, including `s = d * sum(qs)`).
+pub fn quantize_q8_1_block(src32: &[f32; 32]) -> [u8; 36] {
+    let mut amax = 0.0f32;
+    for &v in src32 {
+        amax = amax.max(v.abs());
+    }
+    let d_f32 = amax / 127.0;
+    let d_bits = f32_to_f16(d_f32);
+    let d = f16_to_f32(d_bits);
+    let inv_d = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let mut blk = [0u8; 36];
+    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    let mut sum_q: i32 = 0;
+    for j in 0..32 {
+        let q = (src32[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
+        blk[4 + j] = q as u8;
+        sum_q += q as i32;
+    }
+    let s_bits = f32_to_f16(d * (sum_q as f32));
+    blk[2..4].copy_from_slice(&s_bits.to_le_bytes());
+    blk
+}
+
+/// Dequantizes one GGML `block_q8_K` (`292` bytes: `d: f32`, `qs[256]: i8`, `bsums[16]: i16`) into `256` f32s.
+#[inline]
+pub fn dequant_q8_k_block(blk: &[u8; 292], out256: &mut [f32]) {
+    let d = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+    for j in 0..256 {
+        out256[j] = d * (blk[4 + j] as i8) as f32;
+    }
+}
+
+/// Quantizes `256` f32 values into one GGML `block_q8_K` (`292` bytes, including `bsums[16]`).
+pub fn quantize_q8_k_block(src256: &[f32; 256]) -> [u8; 292] {
+    let mut amax = 0.0f32;
+    let mut max_val = 0.0f32;
+    for &v in src256 {
+        let av = v.abs();
+        if av > amax {
+            amax = av;
+            max_val = v;
+        }
+    }
+    let mut blk = [0u8; 292];
+    if amax == 0.0 {
+        return blk;
+    }
+    let iscale = -127.0f32 / max_val;
+    let d = 1.0f32 / iscale;
+    blk[0..4].copy_from_slice(&d.to_le_bytes());
+    for g in 0..16 {
+        let mut bsum: i16 = 0;
+        for l in 0..16 {
+            let idx = g * 16 + l;
+            let q = (src256[idx] * iscale).round().clamp(-128.0, 127.0) as i8;
+            blk[4 + idx] = q as u8;
+            bsum = bsum.wrapping_add(q as i16);
+        }
+        blk[260 + g * 2..260 + g * 2 + 2].copy_from_slice(&bsum.to_le_bytes());
+    }
+    blk
+}
+
+/// Dequantizes one GGML `block_tq1_0` (`54` bytes: `qs[48]`, `qh[4]`, `d: f16`) into `256` f32s,
+/// bit-identical to upstream `ggml-quants.c::dequantize_row_tq1_0`.
+#[inline]
+pub fn dequant_tq1_0_block(blk: &[u8; 54], out256: &mut [f32]) {
+    const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
+    let qs = &blk[0..48];
+    let qh = &blk[48..52];
+    let d = f16_to_f32(u16_le(blk, 52));
+    let mut y = 0usize;
+
+    // 1. First 32 bytes of qs (5 trits/byte x 32 lanes = 160 elements)
+    for &p3 in &POW3[0..5] {
+        for &byte in &qs[0..32] {
+            let q = byte.wrapping_mul(p3);
+            let xi = ((q as u16) * 3) >> 8;
+            out256[y] = (xi as i32 - 1) as f32 * d;
+            y += 1;
+        }
+    }
+    // 2. Remaining 16 bytes of qs (5 trits/byte x 16 lanes = 80 elements)
+    for &p3 in &POW3[0..5] {
+        for &byte in &qs[32..48] {
+            let q = byte.wrapping_mul(p3);
+            let xi = ((q as u16) * 3) >> 8;
+            out256[y] = (xi as i32 - 1) as f32 * d;
+            y += 1;
+        }
+    }
+    // 3. 4 bytes of qh (4 trits/byte x 4 lanes = 16 elements)
+    for &p3 in &POW3[0..4] {
+        for &byte in qh {
+            let q = byte.wrapping_mul(p3);
+            let xi = ((q as u16) * 3) >> 8;
+            out256[y] = (xi as i32 - 1) as f32 * d;
+            y += 1;
+        }
+    }
+    debug_assert_eq!(y, 256);
+}
+
+/// Quantizes `256` ternary values (`{-1, 0, +1}`) with f16 scale `d` into one GGML `block_tq1_0`
+/// (`54` bytes) matching upstream `ggml-quants.c::quantize_row_tq1_0_ref`.
+pub fn quantize_tq1_0_block(trits256: &[i8; 256], scale_f32: f32) -> [u8; 54] {
+    let mut blk = [0u8; 54];
+    let to_trit = |v: i8| -> u32 { (v.clamp(-1, 1) + 1) as u32 };
+
+    // 1. First 32 bytes of qs: lanes m=0..32, digits n=0..5 -> src[n*32 + m]
+    for m in 0..32 {
+        let mut q: u32 = 0;
+        for n in 0..5 {
+            q = q * 3 + to_trit(trits256[n * 32 + m]);
+        }
+        blk[m] = (q * 256).div_ceil(243) as u8;
+    }
+    // 2. Remaining 16 bytes of qs: lanes m=0..16, digits n=0..5 -> src[160 + n*16 + m]
+    for m in 0..16 {
+        let mut q: u32 = 0;
+        for n in 0..5 {
+            q = q * 3 + to_trit(trits256[160 + n * 16 + m]);
+        }
+        blk[32 + m] = (q * 256).div_ceil(243) as u8;
+    }
+    // 3. 4 bytes of qh: lanes m=0..4, digits n=0..4 -> src[240 + n*4 + m]
+    for m in 0..4 {
+        let mut q: u32 = 0;
+        for n in 0..4 {
+            q = q * 3 + to_trit(trits256[240 + n * 4 + m]);
+        }
+        blk[48 + m] = (q * 256).div_ceil(81) as u8;
+    }
+    blk[52..54].copy_from_slice(&f32_to_f16(scale_f32).to_le_bytes());
+    blk
+}
+
+/// Dequantizes one GGML `block_tq2_0` (`66` bytes: `qs[64]`, `d: f16`) into `256` f32s,
+/// bit-identical to upstream `ggml-quants.c::dequantize_row_tq2_0`.
+#[inline]
+pub fn dequant_tq2_0_block(blk: &[u8; 66], out256: &mut [f32]) {
+    let qs = &blk[0..64];
+    let d = f16_to_f32(u16_le(blk, 64));
+    let mut y = 0usize;
+    for j in (0..64).step_by(32) {
+        for l in 0..4 {
+            let shift = l * 2;
+            for m in 0..32 {
+                let q = ((qs[j + m] >> shift) & 3) as i32;
+                out256[y] = (q - 1) as f32 * d;
+                y += 1;
+            }
+        }
+    }
+    debug_assert_eq!(y, 256);
+}
+
+/// Quantizes `256` ternary values (`{-1, 0, +1}`) with f16 scale `d` into one GGML `block_tq2_0`
+/// (`66` bytes) matching upstream `ggml-quants.c::quantize_row_tq2_0_ref`.
+pub fn quantize_tq2_0_block(trits256: &[i8; 256], scale_f32: f32) -> [u8; 66] {
+    let mut blk = [0u8; 66];
+    let mut src_idx = 0usize;
+    for j in (0..64).step_by(32) {
+        for l in 0..4 {
+            let shift = l * 2;
+            for m in 0..32 {
+                let q = (trits256[src_idx].clamp(-1, 1) + 1) as u8;
+                blk[j + m] |= (q & 3) << shift;
+                src_idx += 1;
+            }
+        }
+    }
+    blk[64..66].copy_from_slice(&f32_to_f16(scale_f32).to_le_bytes());
+    blk
 }
 
 /// Exact bit-identical reference FP32 dequantizer for one raw GGUF row across ALL 18 `QuantFormat`s.
@@ -1699,6 +2006,135 @@ mod tests {
         dequant_row_raw_gguf(&iq1m_blk, 256, QuantFormat::IQ1M, &mut iq1m_out).unwrap();
         for l in 0..8 {
             assert_eq!(iq1m_out[l].to_bits(), expected8[l].to_bits());
+        }
+    }
+
+    #[test]
+    fn test_tq1_0_exhaustive_base3_roundtrip_and_matrix_dequant() {
+        use crate::quant::GGML_TYPE_TQ1_0;
+
+        // Exhaustively verify ALL 243 5-trit combinations in qs AND ALL 81 4-trit combinations in qh!
+        let scale = 1.5f32;
+        let expected_d = f16_to_f32(f32_to_f16(scale));
+        for base_code in 0..243usize {
+            let mut trits = [0i8; 256];
+            let mut tmp = base_code;
+            let mut digits5 = [0i8; 5];
+            for k in (0..5).rev() {
+                digits5[k] = (tmp % 3) as i8 - 1;
+                tmp /= 3;
+            }
+            // Place this 5-trit pattern in both qs[0..32] (lane 0) and qs[32..48] (lane 0)
+            for n in 0..5 {
+                trits[n * 32] = digits5[n];
+                trits[160 + n * 16] = digits5[n];
+            }
+            // Place a 4-trit pattern (covering all 81 values) in qh[0]
+            let code4 = base_code % 81;
+            let mut tmp4 = code4;
+            for k in (0..4).rev() {
+                trits[240 + k * 4] = (tmp4 % 3) as i8 - 1;
+                tmp4 /= 3;
+            }
+
+            let blk = quantize_tq1_0_block(&trits, scale);
+            let mut out = [0.0f32; 256];
+            dequant_row_raw_gguf_type(&blk, 256, GGML_TYPE_TQ1_0, &mut out).unwrap();
+            for i in 0..256 {
+                let want = (trits[i] as f32) * expected_d;
+                assert_eq!(
+                    out[i].to_bits(),
+                    want.to_bits(),
+                    "TQ1_0 mismatch at base_code={base_code} idx={i}: got {}, want {want}",
+                    out[i]
+                );
+            }
+        }
+
+        // Verify 2x512 matrix dequantization via dequant_matrix_raw_gguf_type
+        let mut raw = Vec::new();
+        let mut expected = Vec::new();
+        for blk_i in 0..4usize {
+            let mut trits = [0i8; 256];
+            for (j, slot) in trits.iter_mut().enumerate() {
+                *slot = (((blk_i * 17 + j * 5) % 3) as i8) - 1;
+            }
+            let d_in = 0.25f32 * (blk_i + 1) as f32;
+            let d_exact = f16_to_f32(f32_to_f16(d_in));
+            raw.extend_from_slice(&quantize_tq1_0_block(&trits, d_in));
+            for &t in &trits {
+                expected.push((t as f32) * d_exact);
+            }
+        }
+        let mut mat_out = vec![0.0f32; 2 * 512];
+        dequant_matrix_raw_gguf_type(&raw, 2, 512, GGML_TYPE_TQ1_0, &mut mat_out).unwrap();
+        assert_eq!(mat_out, expected);
+    }
+
+    #[test]
+    fn test_tq2_0_q8_1_q8_k_roundtrip_and_dequant() {
+        use crate::quant::{GGML_TYPE_Q8_1, GGML_TYPE_Q8_K, GGML_TYPE_TQ2_0};
+
+        // 1. TQ2_0 exact 0-ULP roundtrip across full 256-elem ternary block
+        let mut trits = [0i8; 256];
+        for (i, slot) in trits.iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(7) + 1) % 3) as i8 - 1;
+        }
+        let scale = 2.25f32;
+        let scale_f16 = f16_to_f32(f32_to_f16(scale));
+        let tq2_blk = quantize_tq2_0_block(&trits, scale);
+        let mut tq2_out = [0.0f32; 256];
+        dequant_row_raw_gguf_type(&tq2_blk, 256, GGML_TYPE_TQ2_0, &mut tq2_out).unwrap();
+        for i in 0..256 {
+            let want = (trits[i] as f32) * scale_f16;
+            assert_eq!(tq2_out[i].to_bits(), want.to_bits(), "TQ2_0 idx {i}");
+        }
+
+        // 2. Q8_1 roundtrip + exact `s = d * sum(qs)` check
+        let mut src32 = [0.0f32; 32];
+        for (i, v) in src32.iter_mut().enumerate() {
+            *v = (i as f32 - 15.5) * 0.25;
+        }
+        let q81_blk = quantize_q8_1_block(&src32);
+        let mut q81_out = [0.0f32; 32];
+        dequant_row_raw_gguf_type(&q81_blk, 32, GGML_TYPE_Q8_1, &mut q81_out).unwrap();
+        let sum_deq: f32 = q81_out.iter().sum();
+        let stored_s = f16_to_f32(u16_le(&q81_blk, 2));
+        assert!(
+            (sum_deq - stored_s).abs() < 0.05,
+            "Q8_1 s mismatch: sum={sum_deq}, stored_s={stored_s}"
+        );
+        for i in 0..32 {
+            assert!(
+                (q81_out[i] - src32[i]).abs() < 0.05,
+                "Q8_1 roundtrip err at {i}: {} vs {}",
+                q81_out[i],
+                src32[i]
+            );
+        }
+
+        // 3. Q8_K roundtrip + exact f32 scale + bsums[16] verification
+        let mut src256 = [0.0f32; 256];
+        for (i, v) in src256.iter_mut().enumerate() {
+            *v = ((i as f32) - 127.5) * 0.05;
+        }
+        let q8k_blk = quantize_q8_k_block(&src256);
+        let mut q8k_out = [0.0f32; 256];
+        dequant_row_raw_gguf_type(&q8k_blk, 256, GGML_TYPE_Q8_K, &mut q8k_out).unwrap();
+        for g in 0..16 {
+            let bsum_stored = i16::from_le_bytes([q8k_blk[260 + g * 2], q8k_blk[260 + g * 2 + 1]]);
+            let bsum_calc: i16 = (0..16)
+                .map(|l| (q8k_blk[4 + g * 16 + l] as i8) as i16)
+                .sum();
+            assert_eq!(bsum_stored, bsum_calc, "Q8_K bsum mismatch at group {g}");
+        }
+        for i in 0..256 {
+            assert!(
+                (q8k_out[i] - src256[i]).abs() < 0.06,
+                "Q8_K roundtrip err at {i}: {} vs {}",
+                q8k_out[i],
+                src256[i]
+            );
         }
     }
 }

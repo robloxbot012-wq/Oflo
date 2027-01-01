@@ -91,6 +91,18 @@ impl OfloArchFamily {
         }
     }
 
+    /// True on ANY NVIDIA Blackwell architecture (`sm_100`/`sm_103` datacenter or
+    /// `sm_120`/`sm_121` consumer/workstation/GB10).
+    pub const fn is_blackwell(self) -> bool {
+        matches!(
+            self,
+            Self::BlackwellSm100
+                | Self::BlackwellSm103
+                | Self::BlackwellSm120
+                | Self::BlackwellSm121
+        )
+    }
+
     /// True ONLY on datacenter Blackwell (`sm_100` / `sm_103`) where `tcgen05` + TMEM exist.
     pub const fn has_datacenter_tmem(self) -> bool {
         matches!(self, Self::BlackwellSm100 | Self::BlackwellSm103)
@@ -99,6 +111,11 @@ impl OfloArchFamily {
     /// True on consumer/workstation Blackwell (`sm_120` / `sm_121`) using `mma.sync.mxf4nvf4`.
     pub const fn is_consumer_blackwell(self) -> bool {
         matches!(self, Self::BlackwellSm120 | Self::BlackwellSm121)
+    }
+
+    /// True on NVIDIA GB10 unified-memory Blackwell SoC (`sm_121`).
+    pub const fn is_gb10(self) -> bool {
+        matches!(self, Self::BlackwellSm121)
     }
 
     pub const fn kernel_track_suffix(self) -> &'static str {

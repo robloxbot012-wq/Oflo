@@ -1,14 +1,13 @@
 use crate::config::{resolve_engine_target_mode, write_atomic, OfloConfigStore};
 use crate::gguf;
+use crate::gguf_catalog::GgufCatalogService;
 use crate::lan_policy;
-use crate::lan_server::is_process_alive;
 use crate::models::{
     ActiveModelSelection, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags, OfloConfig,
     OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
 };
 use crate::cluster::profiler;
-use crate::ollama::OllamaCatalogService;
-use crate::resilience;
+use crate::resilience::{self, is_process_alive};
 use crate::strata;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,14 +146,53 @@ pub struct DoctorReport {
 // Engine Plan Builder & Atomic engine-config.json Backup / Restore
 // ============================================================================
 
-/// Resolves the Ollama GGUF blob (or direct `.gguf` path), parses its GGUF header,
-/// calculates optimal slots/ctx via `slots::calculate_slots`, builds `EngineRuntimePlan`,
-/// and writes `engine-config.json` with an atomic `.bak` backup.
+/// Resolves the GGUF model from `GgufCatalogService` (or direct `.gguf` path), parses its GGUF header,
+/// Resolves the effective `(engine_port, router_port)` pair honoring explicit environment overrides
+/// (`LOCAL_AIDE_ENGINE_PORT` / `LOCAL_AIDE_ROUTER_PORT`), `engine-config.json`, and canonical
+/// defaults (`11436` / `11434`).
+pub fn resolve_effective_engine_and_router_ports(engine_dir: &Path) -> (u16, u16) {
+    let eng_obj: Map<String, Value> = fs::read_to_string(engine_dir.join("engine-config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let engine_port = env::var("LOCAL_AIDE_ENGINE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            eng_obj
+                .get("enginePort")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= u16::MAX as u64)
+                .map(|p| p as u16)
+        })
+        .unwrap_or(DEFAULT_ENGINE_PORT);
+
+    let router_port = env::var("LOCAL_AIDE_ROUTER_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            eng_obj
+                .get("routerPort")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= u16::MAX as u64)
+                .map(|p| p as u16)
+        })
+        .unwrap_or(DEFAULT_ROUTER_PORT);
+
+    (engine_port, router_port)
+}
+
+/// calculates optimal slots/ctx, builds `EngineRuntimePlan` for `oflo-engine`, and writes
+/// `engine-config.json` with an atomic `.bak` backup.
 pub fn build_engine_plan(
     config: &OfloConfig,
     model_tag: &str,
     slots_override: Option<i32>,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
 ) -> Result<EngineRuntimePlan, String> {
     build_engine_plan_with_options(
         config,
@@ -171,7 +209,7 @@ pub fn build_engine_plan_with_options(
     config: &OfloConfig,
     model_tag: &str,
     slots_override: Option<i32>,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
     opts: &EnginePlanOptions,
 ) -> Result<EngineRuntimePlan, String> {
     let needle = model_tag.trim();
@@ -305,14 +343,23 @@ pub fn build_engine_plan_with_options(
         )
     } else {
         return Err(format!(
-            "Model '{needle}' not found in Ollama store ({}) and is not an existing GGUF file.",
+            "Model '{needle}' not found in GGUF catalog ({}) and is not an existing GGUF file.",
             models_dir.display()
         ));
     };
 
     if gguf_paths.is_empty() {
         return Err(format!(
-            "No GGUF shard blobs located for model '{resolved_tag}'."
+            "No GGUF shard files located for model '{resolved_tag}'."
+        ));
+    }
+
+    let shard_pbs: Vec<PathBuf> = gguf_paths.iter().map(PathBuf::from).collect();
+    let shard_state = crate::gguf_catalog::inspect_shard_paths_state(&shard_pbs);
+    if !shard_state.is_complete() {
+        return Err(format!(
+            "[INCOMPLETE_SHARDS] Model '{resolved_tag}' cannot start: {}",
+            shard_state.diagnostic_summary()
         ));
     }
 
@@ -374,11 +421,7 @@ pub fn build_engine_plan_with_options(
     let serve_lan_peers = matches!(config.role, OfloRole::Host)
         || config.cluster.enabled
         || crate::config::is_cluster_server(config);
-    let engine_port = eng_obj
-        .get("enginePort")
-        .and_then(Value::as_u64)
-        .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .unwrap_or(DEFAULT_ENGINE_PORT as u64) as u16;
+    let (engine_port, router_port) = resolve_effective_engine_and_router_ports(&engine_dir);
     let raw_engine_host = eng_obj
         .get("engineHost")
         .and_then(Value::as_str)
@@ -398,48 +441,15 @@ pub fn build_engine_plan_with_options(
         config,
         eng_obj.get("routerHost").and_then(Value::as_str),
     );
-    let router_port = eng_obj
-        .get("routerPort")
-        .and_then(Value::as_u64)
-        .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .unwrap_or(DEFAULT_ROUTER_PORT as u64) as u16;
 
-    // Default to native Oflo v8 (`oflo-engine[.exe]`) when staged (`prefer_v8` defaults to `true`),
-    // falling back cleanly to `<engine_dir>/strata/llama-server.exe` or stock `llama-server.exe`.
-    let prefer_v8 = opts.prefer_v8.unwrap_or(DEFAULT_PREFER_V8_ENGINE);
-    let (engine_exe, using_v8_engine) = if prefer_v8 {
-        if let Some(v8_exe) = resolve_oflo_engine_exe(&engine_dir) {
-            (v8_exe, true)
+    // Unified single-engine runtime: strictly native `oflo-engine[.exe]` (zero llama-server, zero Ollama, zero in-process-v8).
+    let engine_exe = resolve_oflo_engine_exe(&engine_dir).unwrap_or_else(|| {
+        PathBuf::from(if cfg!(windows) {
+            "oflo-engine.exe"
         } else {
-            let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
-            let fallback = if resolved_strata_or_stock.is_file() {
-                resolved_strata_or_stock
-            } else {
-                eng_obj
-                    .get("engineExe")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
-            };
-            (fallback, false)
-        }
-    } else {
-        let resolved_strata_or_stock = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
-        let fallback = if resolved_strata_or_stock.is_file() {
-            resolved_strata_or_stock
-        } else {
-            eng_obj
-                .get("engineExe")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir))
-        };
-        (fallback, false)
-    };
+            "oflo-engine"
+        })
+    });
     let state_dir_guess = engine_dir
         .parent()
         .map(|p| p.join("state"))
@@ -451,13 +461,7 @@ pub fn build_engine_plan_with_options(
         opts.repo_root_override.as_deref(),
     );
 
-    let engine_mode = if !capabilities.can_stage_for_llama_server {
-        "ollama".to_string()
-    } else if using_v8_engine {
-        ENGINE_MODE_OFLO_ENGINE.to_string()
-    } else {
-        "llama-server".to_string()
-    };
+    let engine_mode = ENGINE_MODE_OFLO_ENGINE.to_string();
 
     // Solve native generalized Strata 3-tier MoE / dense-FFN plan for any GGUF.
     let strata_plan = if gpu_vram_mb > 0 && size_bytes > 0 {
@@ -653,25 +657,12 @@ pub fn build_engine_plan_with_options(
             json!(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX),
         );
     }
-    eng_obj.insert(
-        "ollamaModelsDir".into(),
-        json!(models_dir.to_string_lossy()),
-    );
-    eng_obj.insert(
-        "ollamaBlobsDir".into(),
-        json!(models_dir.join("blobs").to_string_lossy()),
-    );
+    eng_obj.remove("ollamaModelsDir");
+    eng_obj.remove("ollamaBlobsDir");
+    eng_obj.insert("modelsDir".into(), json!(models_dir.to_string_lossy()));
 
     let mut engine_config = Value::Object(eng_obj);
-    let primary_model_path = if gguf_paths.len() == 1 {
-        gguf_paths[0].clone()
-    } else {
-        engine_dir
-            .join("active-shards")
-            .join(format!("model-00001-of-{:05}.gguf", gguf_paths.len()))
-            .to_string_lossy()
-            .into_owned()
-    };
+    let primary_model_path = gguf_paths[0].clone();
     if let Some(ref sp) = strata_plan {
         if strata_mode == crate::strata::StrataMode::Auto {
             crate::strata::apply_plan_to_engine_config(sp, &primary_model_path, &mut engine_config);
@@ -680,7 +671,7 @@ pub fn build_engine_plan_with_options(
         }
     }
     let llama_server_args =
-        build_llama_server_args(&engine_config, &engine_host, engine_port, &primary_model_path);
+        build_oflo_engine_args(&engine_config, &engine_host, engine_port, &primary_model_path);
 
     let mut wrote_config = false;
     if !opts.dry_run {
@@ -738,7 +729,7 @@ pub fn restore_engine_config_backup(config_path: &Path) -> io::Result<bool> {
     resilience::restore_backup_if_valid(config_path, resilience::is_valid_json_bytes)
 }
 
-/// Builds `llama-server.exe` CLI arguments matching `engine-config.json`.
+/// Builds native `oflo-engine` CLI arguments matching `engine-config.json`.
 pub fn build_llama_server_args(
     cfg: &Value,
     host: &str,
@@ -1737,7 +1728,7 @@ pub fn stop_verifyd_if_running(state_dir: &Path, verifyd_port: u16) -> EngineSto
     }
 }
 
-/// Swaps ServerPC from `llama-server` (`:11436`) to `oflo-verifyd` (`127.0.0.1:<verifyd_port>`)
+/// Swaps primary server from `oflo-engine` (`:11436`) to `oflo-verifyd` (`127.0.0.1:<verifyd_port>`)
 /// for full-vocabulary 1-pass batched speculative verification while keeping `jstack-router`
 /// alive on `:11434`. Automatically restores `llama-server` on any startup failure.
 pub async fn start_verifyd_for_speculative(
@@ -1785,10 +1776,7 @@ pub async fn start_verifyd_for_speculative(
         return Err(format!("llama.dll missing under {}", llama_lib_dir.display()));
     }
 
-    // Free ServerPC VRAM cleanly: stop llama-server (:11436) and any stale oflo-verifyd (:11441).
-    if !is_jstack_router_healthy(router_port).await {
-        stop_ollama_if_squatting_router_port();
-    }
+    // Free local VRAM cleanly: stop existing engine (:11436) and any stale oflo-verifyd (:11441).
     let _ = stop_verifyd_if_running(state_dir, verifyd_port);
     let _ = stop_llama_server_only_on_port(state_dir, engine_port);
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1971,7 +1959,8 @@ pub fn build_oflo_engine_args(
     model_path: &str,
 ) -> Vec<String> {
     let ctx_size = cfg
-        .get("ctxSize")
+        .get("ctxTotal")
+        .or_else(|| cfg.get("ctxSize"))
         .and_then(Value::as_u64)
         .unwrap_or(65536);
     let ubatch = cfg
@@ -1990,6 +1979,15 @@ pub fn build_oflo_engine_args(
         "--ubatch-size".to_string(),
         ubatch.to_string(),
     ];
+    if let Some(track) = cfg
+        .get("forceTrack")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        a.push("--force-track".to_string());
+        a.push(track.to_string());
+    }
     if let Some(rpc_eps) = cfg.get("rpcEndpoints").and_then(Value::as_array) {
         let joined: Vec<String> = rpc_eps
             .iter()
@@ -2004,29 +2002,69 @@ pub fn build_oflo_engine_args(
     a
 }
 
-/// Spawns `oflo-engine` (preferred v8 native engine) or legacy `llama-server` with consistent
-/// logging (`llama-server-prod.log`) and PID tracking (`state_dir/llama-server.pid`).
-pub fn spawn_llama_server_configured(
+/// Builds a configured `Command` for spawning `oflo-engine[.exe]` (shared between Job-Object
+/// daemon supervision and standalone spawns).
+pub fn build_oflo_engine_command(
     state_dir: &Path,
     engine_exe: &Path,
     engine_cfg: &Value,
     engine_host: &str,
     engine_port: u16,
     model_path: &str,
-) -> Result<u32, String> {
+) -> Result<Command, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let engine_label = if is_oflo_engine_exe(engine_exe) {
-        "oflo-engine"
-    } else {
-        "llama-server"
-    };
-    // Self-healing pre-flight: reap stale PID files and remediate Oflo port squatters before spawn.
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("llama-server.pid"));
+    let args = build_oflo_engine_args(engine_cfg, engine_host, engine_port, model_path);
+    let log_path = state_dir.join("oflo-engine.log");
+    let stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("Failed opening {}: {e}", log_path.display()))?;
+    let stderr = stdout
+        .try_clone()
+        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
+
+    let mut cmd = Command::new(engine_exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+
+    if let Some(lib_dir) = engine_exe.parent() {
+        if let Ok(cur_path) = env::var("PATH") {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let parent_fallback = lib_dir
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| format!("{}{sep}", p.display()))
+                .unwrap_or_default();
+            cmd.env(
+                "PATH",
+                format!("{}{sep}{parent_fallback}{cur_path}", lib_dir.display()),
+            );
+        }
+        if lib_dir.is_dir() {
+            cmd.current_dir(lib_dir);
+        }
+    }
+    Ok(cmd)
+}
+
+/// Spawns `oflo-engine` inside a Win32 Job Object (`ZeroZombieChildGuard`) so daemon exit
+/// guarantees immediate termination and zero leaked VRAM.
+pub fn spawn_oflo_engine_with_job(
+    state_dir: &Path,
+    engine_exe: &Path,
+    engine_cfg: &Value,
+    engine_host: &str,
+    engine_port: u16,
+    model_path: &str,
+) -> Result<crate::cluster::supervisor::ZeroZombieChildGuard, String> {
     let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
     if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
         resilience::remediate_port_squatter(
             engine_port,
-            &["oflo-engine", "llama-server", "oflo-verifyd"],
+            &["oflo-engine", "oflo-verifyd"],
             Duration::from_millis(2000),
         )
     {
@@ -2036,106 +2074,146 @@ pub fn spawn_llama_server_configured(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!(
-            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn {engine_label}: port {port} is occupied by external process(es) [{desc}]. Hint: stop the conflicting process or change enginePort in engine-config.json."
+            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn oflo-engine: port {port} is occupied by [{desc}]."
         ));
     }
-    let ls_args = if is_oflo_engine_exe(engine_exe) {
-        build_oflo_engine_args(engine_cfg, engine_host, engine_port, model_path)
-    } else {
-        build_llama_server_args(engine_cfg, engine_host, engine_port, model_path)
-    };
-    let ls_log_path = state_dir.join("llama-server-prod.log");
-    let ls_stdout = OpenOptions::new()
+    let cmd = build_oflo_engine_command(
+        state_dir,
+        engine_exe,
+        engine_cfg,
+        engine_host,
+        engine_port,
+        model_path,
+    )?;
+    let guard = crate::cluster::supervisor::ZeroZombieChildGuard::spawn(cmd).map_err(|e| {
+        format!(
+            "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}",
+            engine_exe.display()
+        )
+    })?;
+    let _ = resilience::write_pid_file(&state_dir.join("oflo-engine.pid"), guard.pid());
+    Ok(guard)
+}
+
+/// Spawns `jstack-router` inside a Win32 Job Object (`ZeroZombieChildGuard`), passing
+/// `OFLO_DAEMON_EPOCH` so `/v1/health` reports the authoritative daemon epoch.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_jstack_router_with_job(
+    state_dir: &Path,
+    router_exe: &Path,
+    engine_config_path: &Path,
+    router_host: &str,
+    router_port: u16,
+    engine_host: &str,
+    engine_port: u16,
+    daemon_epoch: u64,
+) -> Result<crate::cluster::supervisor::ZeroZombieChildGuard, String> {
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("jstack-router.pid"));
+    if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
+        resilience::remediate_port_squatter(
+            router_port,
+            &["jstack-router"],
+            Duration::from_millis(2000),
+        )
+    {
+        let desc = blockers
+            .iter()
+            .map(|b| format!("{} (PID {})", b.image_name, b.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn jstack-router: port {port} is occupied by [{desc}]."
+        ));
+    }
+    let log_path = state_dir.join("jstack-router.log");
+    let stdout = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&ls_log_path)
-        .map_err(|e| format!("Failed opening {}: {e}", ls_log_path.display()))?;
-    let ls_stderr = ls_stdout
+        .open(&log_path)
+        .map_err(|e| format!("Failed opening {}: {e}", log_path.display()))?;
+    let stderr = stdout
         .try_clone()
-        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
+        .map_err(|e| format!("Failed cloning router log handle: {e}"))?;
 
-    let mut ls_cmd = Command::new(engine_exe);
-    ls_cmd
-        .args(&ls_args)
-        .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
+    let mut cmd = Command::new(router_exe);
+    cmd.env("LOCAL_AIDE_ENGINE_CONFIG", engine_config_path)
+        .env("LOCAL_AIDE_ROUTER_HOST", router_host)
+        .env("LOCAL_AIDE_ROUTER_PORT", router_port.to_string())
+        .env("LOCAL_AIDE_ENGINE_HOST", engine_host)
+        .env("LOCAL_AIDE_ENGINE_PORT", engine_port.to_string())
+        .env("OFLO_DAEMON_EPOCH", daemon_epoch.to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::from(ls_stdout))
-        .stderr(Stdio::from(ls_stderr));
-    let uses_mmap_strata = engine_cfg
-        .get("loadMode")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.eq_ignore_ascii_case("mmap"))
-        && (engine_cfg.get("allCpuMoe").and_then(Value::as_bool).unwrap_or(false)
-            || engine_cfg.get("nCpuMoe").and_then(Value::as_u64).unwrap_or(0) > 0);
-    if uses_mmap_strata {
-        ls_cmd.env("LLAMA_MOE_CACHE_DIRECT_IO", "1");
-    }
-    if let Some(qd) = engine_cfg
-        .get("dioQueueDepth")
-        .and_then(Value::as_u64)
-        .filter(|&q| (4..=32).contains(&q))
-    {
-        ls_cmd.env("LLAMA_STRATA_DIO_QD", qd.to_string());
-    }
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
 
-    if let Some(lib_dir) = engine_exe.parent() {
-        let cuda13 = lib_dir.join("cuda_v13");
-        let cuda12 = lib_dir.join("cuda_v12");
-        let use_dir = if cuda13.is_dir() {
-            cuda13
-        } else if cuda12.is_dir() {
-            cuda12
-        } else {
-            lib_dir.to_path_buf()
-        };
-        if let Ok(cur_path) = env::var("PATH") {
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            let parent_fallback = lib_dir
-                .parent()
-                .filter(|p| p.is_dir())
-                .map(|p| format!("{}{sep}", p.display()))
-                .unwrap_or_default();
-            ls_cmd.env(
-                "PATH",
-                format!(
-                    "{}{sep}{}{sep}{parent_fallback}{cur_path}",
-                    use_dir.display(),
-                    lib_dir.display()
-                ),
-            );
-        }
-        if use_dir.is_dir() {
-            ls_cmd.current_dir(&use_dir);
-        }
+    let guard = crate::cluster::supervisor::ZeroZombieChildGuard::spawn(cmd).map_err(|e| {
+        format!(
+            "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}",
+            router_exe.display()
+        )
+    })?;
+    let _ = resilience::write_pid_file(&state_dir.join("jstack-router.pid"), guard.pid());
+    Ok(guard)
+}
+
+/// Spawns native `oflo-engine` with consistent logging (`oflo-engine.log`) and PID tracking.
+pub fn spawn_llama_server_configured(
+    state_dir: &Path,
+    engine_exe: &Path,
+    engine_cfg: &Value,
+    engine_host: &str,
+    engine_port: u16,
+    model_path: &str,
+) -> Result<u32, String> {
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("llama-server.pid"));
+    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
+    if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
+        resilience::remediate_port_squatter(
+            engine_port,
+            &["oflo-engine", "oflo-verifyd"],
+            Duration::from_millis(2000),
+        )
+    {
+        let desc = blockers
+            .iter()
+            .map(|b| format!("{} (PID {})", b.image_name, b.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "[OFLO_ERR_PORT_SQUATTER] Cannot spawn oflo-engine: port {port} is occupied by external process(es) [{desc}]. Hint: stop the conflicting process or change enginePort in engine-config.json."
+        ));
     }
+    let mut ls_cmd = build_oflo_engine_command(
+        state_dir,
+        engine_exe,
+        engine_cfg,
+        engine_host,
+        engine_port,
+        model_path,
+    )?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW (0x08000000) | ABOVE_NORMAL_PRIORITY_CLASS (0x00008000)
-        // Keeps llama-server above normal apps without priority-15 starving CUDA/RPC/router I/O.
         ls_cmd.creation_flags(0x0800_0000 | 0x0000_8000);
     }
     #[cfg(not(windows))]
     hide_window(&mut ls_cmd);
 
-    let ls_child = ls_cmd
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}. Hint: verify binary permissions and CUDA/runtime DLLs.",
-                engine_exe.display()
-            )
-        })?;
+    let ls_child = ls_cmd.spawn().map_err(|e| {
+        format!(
+            "[OFLO_ERR_ENGINE_SPAWN_FAILED] Failed spawning {}: {e}. Hint: verify binary permissions and CUDA/runtime DLLs.",
+            engine_exe.display()
+        )
+    })?;
     let pid = ls_child.id();
-    let _ = resilience::write_pid_file(&state_dir.join("llama-server.pid"), pid);
-    if is_oflo_engine_exe(engine_exe) {
-        let _ = resilience::write_pid_file(&state_dir.join("oflo-engine.pid"), pid);
-    }
+    let _ = resilience::write_pid_file(&state_dir.join("oflo-engine.pid"), pid);
     Ok(pid)
 }
 
-/// Stops running `jstack-router`, `oflo-engine`, `oflo-rpc`, `llama-server`, `rpc-server`,
-/// `oflo-verifyd`, and `ollama` processes cleanly.
+/// Stops running Offload engine processes (`jstack-router`, `oflo-engine`, `oflo-rpc`, `oflo-verifyd`).
+/// Never terminates external user-installed applications.
 pub fn stop_engine_stack() -> EngineStopResult {
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
@@ -2146,11 +2224,7 @@ pub fn stop_engine_stack() -> EngineStopResult {
             "jstack-router.exe",
             "oflo-engine.exe",
             "oflo-rpc.exe",
-            "llama-server.exe",
-            "ggml-rpc-server.exe",
-            "rpc-server.exe",
             "oflo-verifyd.exe",
-            "ollama.exe",
         ] {
             let mut cmd = Command::new("taskkill");
             cmd.args(["/F", "/T", "/IM", img])
@@ -2160,7 +2234,7 @@ pub fn stop_engine_stack() -> EngineStopResult {
             hide_window(&mut cmd);
             match cmd.status() {
                 Ok(st) if st.success() => stopped.push(img.to_string()),
-                Ok(_) => {} // Not running — expected
+                Ok(_) => {}
                 Err(e) => warnings.push(format!("taskkill {img}: {e}")),
             }
         }
@@ -2168,16 +2242,7 @@ pub fn stop_engine_stack() -> EngineStopResult {
 
     #[cfg(not(windows))]
     {
-        for img in [
-            "jstack-router",
-            "oflo-engine",
-            "oflo-rpc",
-            "llama-server",
-            "ggml-rpc-server",
-            "rpc-server",
-            "oflo-verifyd",
-            "ollama",
-        ] {
+        for img in ["jstack-router", "oflo-engine", "oflo-rpc", "oflo-verifyd"] {
             let status = Command::new("pkill")
                 .args(["-f", img])
                 .stdin(Stdio::null())
@@ -2199,7 +2264,7 @@ pub fn stop_engine_stack() -> EngineStopResult {
     }
 }
 
-/// Starts `llama-server.exe` on `plan.engine_port` (default `:11436`) and `jstack-router.exe` on
+/// Starts `oflo-engine` on `plan.engine_port` (default `:11436`) and `jstack-router` on
 /// `plan.router_port` (default `:11434`), verifying BOTH `:11436/health` AND `:11434/router/health`!
 pub async fn start_engine_stack(
     state_dir: &Path,
@@ -2258,7 +2323,7 @@ pub async fn start_engine_stack(
     if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
         resilience::remediate_port_squatter(
             plan.router_port,
-            &["jstack-router", "ollama"],
+            &["jstack-router"],
             Duration::from_millis(2000),
         )
     {
@@ -2362,7 +2427,7 @@ pub async fn switch_engine_atomic(
     config_store: &OfloConfigStore,
     model_tag: &str,
     slots_override: Option<i32>,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
     engine_dir_override: Option<&Path>,
 ) -> Result<SwitchEngineOutcome, String> {
     let opts = EnginePlanOptions {
@@ -2403,7 +2468,7 @@ pub async fn switch_engine_atomic(
 fn build_prior_recovery_plan(
     prev_cfg: &OfloConfig,
     restored_config_path: &Path,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
     opts: &EnginePlanOptions,
 ) -> Option<EngineRuntimePlan> {
     let restored_val: Option<Value> = fs::read_to_string(restored_config_path)
@@ -2444,7 +2509,7 @@ pub async fn switch_engine_atomic_with_starter<F, Fut>(
     config_store: &OfloConfigStore,
     model_tag: &str,
     slots_override: Option<i32>,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
     opts: &EnginePlanOptions,
     starter: F,
 ) -> Result<SwitchEngineOutcome, String>
@@ -2470,7 +2535,7 @@ pub async fn switch_engine_atomic_with_recovery<F, Fut, R, RFut>(
     config_store: &OfloConfigStore,
     model_tag: &str,
     slots_override: Option<i32>,
-    catalog: &OllamaCatalogService,
+    catalog: &GgufCatalogService,
     opts: &EnginePlanOptions,
     starter: F,
     recover_prior: Option<R>,
@@ -2633,7 +2698,7 @@ fn resolve_reconfiguring_endpoint(raw_url: &str) -> String {
     }
 }
 
-/// Atomically reconfigures ServerPC `llama-server` between Solo and `--rpc` pipeline pooling
+/// Atomically reconfigures the primary server `oflo-engine` between Solo and `--rpc` pipeline pooling
 /// WITHOUT killing `jstack-router` (`:11434`):
 /// 1. Arms `jstack-router` hold queue via `POST /internal/cluster/reconfiguring` (validating HTTP 2xx).
 /// 2. Updates `engine-config.json` with `.bak` backup (`deviceOrder`, `rpcEndpoints`, `splitMode`, `tensorSplit`).
@@ -2764,199 +2829,6 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
     Err("engine-config.json missing valid modelPath / active-shards.manifest.json / fallbackModelPath".to_string())
 }
 
-/// Checks whether `engine_dir` already contains a complete, ABI-matched `b13642` CUDA+RPC
-/// `llama.cpp` runtime (`llama-server.exe`, `ggml-rpc.dll`, `ggml-cpu*.dll`, `libomp.dll`,
-/// and the `b13642` `ggml-cuda.dll`).
-#[cfg(windows)]
-fn is_complete_rpc_engine_dir(dir: &Path, require_libomp: bool) -> bool {
-    let has_core = dir.join("llama-server.exe").is_file()
-        && dir.join("ggml-rpc.dll").is_file()
-        && dir.join("ggml-cuda.dll").is_file()
-        && (!require_libomp || dir.join("libomp.dll").is_file());
-    if !has_core {
-        return false;
-    }
-    let has_cpu_dll = fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            name.starts_with("ggml-cpu") && name.ends_with(".dll")
-        });
-    if !has_cpu_dll {
-        return false;
-    }
-    let cuda_len = fs::metadata(dir.join("ggml-cuda.dll"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    cuda_len >= 10 * 1024 * 1024
-}
-
-#[cfg(windows)]
-fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
-    is_complete_rpc_engine_dir(&engine_dir.join("strata"), false)
-        || is_complete_rpc_engine_dir(&engine_dir.join("strata").join("bin"), false)
-        || is_complete_rpc_engine_dir(engine_dir, true)
-}
-
-#[cfg(windows)]
-async fn download_and_verify_zip(
-    client: &reqwest::Client,
-    url: &str,
-    expected_sha256: &str,
-    dst_path: &Path,
-) -> Result<(), String> {
-    use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed downloading {url}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download {url} returned HTTP {}", resp.status()));
-    }
-    let mut file = fs::File::create(dst_path)
-        .map_err(|e| format!("Failed creating {}: {e}", dst_path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream read error on {url}: {e}"))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .map_err(|e| format!("Write error on {}: {e}", dst_path.display()))?;
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    let got_sha = hex::encode(hasher.finalize());
-    if !got_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
-        let _ = fs::remove_file(dst_path);
-        return Err(format!(
-            "SHA-256 mismatch for {url}: expected {expected_sha256}, got {got_sha}"
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn extract_zip_into_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .args([
-            "-xf",
-            &zip_path.to_string_lossy(),
-            "-C",
-            &dst_dir.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    hide_window(&mut tar_cmd);
-    if let Ok(out) = tar_cmd.output() {
-        if out.status.success() {
-            return Ok(());
-        }
-    }
-    let mut ps_cmd = Command::new("powershell");
-    ps_cmd
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                zip_path.to_string_lossy().replace('\'', "''"),
-                dst_dir.to_string_lossy().replace('\'', "''")
-            ),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    hide_window(&mut ps_cmd);
-    let out = ps_cmd
-        .output()
-        .map_err(|e| format!("Failed extracting {}: {e}", zip_path.display()))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Failed extracting {}: {}",
-            zip_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
-}
-
-/// Automatically installs the official SHA-256-verified `ggml-org/llama.cpp` `b13642` Win-CUDA-12.4
-/// and `cudart` bundles into `engine_dir` whenever an RPC pool reload detects missing or mismatched
-/// DLLs (e.g. Ollama's `ggml-cuda.dll` or missing `libomp.dll` / `ggml-cpu*.dll`).
-async fn ensure_matched_b13642_rpc_engine_if_needed(
-    state_dir: &Path,
-    engine_dir: &Path,
-    has_rpc: bool,
-) -> Result<(), String> {
-    if !has_rpc || cfg!(test) || env::var("OFLO_SKIP_ENGINE_AUTO_DOWNLOAD").is_ok() {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        if is_matched_b13642_rpc_engine_present(engine_dir) {
-            let stamp = engine_dir.join("llama-b13642-matched.stamp");
-            if !stamp.is_file() {
-                let _ = fs::write(&stamp, "b13642\n");
-            }
-            return Ok(());
-        }
-
-        let tmp_dir = state_dir.join(format!("b13642-stage-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-        let llama_zip = tmp_dir.join(crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_ASSET);
-        let cudart_zip = tmp_dir.join(crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_ASSET);
-
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {e}"))?;
-
-        let dl_res = async {
-            download_and_verify_zip(
-                &client,
-                crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_URL,
-                crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_SHA256,
-                &llama_zip,
-            )
-            .await?;
-            download_and_verify_zip(
-                &client,
-                crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_URL,
-                crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_SHA256,
-                &cudart_zip,
-            )
-            .await?;
-            let _ = stop_llama_server_only(state_dir);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            extract_zip_into_dir(&llama_zip, engine_dir)?;
-            extract_zip_into_dir(&cudart_zip, engine_dir)?;
-            let _ = fs::write(engine_dir.join("llama-b13642-matched.stamp"), "b13642\n");
-            Ok::<(), String>(())
-        }
-        .await;
-        let _ = fs::remove_dir_all(&tmp_dir);
-        dl_res
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (state_dir, engine_dir);
-        Ok(())
-    }
-}
-
 /// Preflight check ensuring `llama-server` has its companion RPC, CPU, and OpenMP backend DLLs
 /// co-located before attempting an RPC pool reload (preventing silent crashes or Windows DLL popups).
 fn verify_rpc_engine_completeness(llama_exe: &Path, has_rpc: bool) -> Result<(), String> {
@@ -3031,29 +2903,6 @@ pub async fn is_jstack_router_alive(router_port: u16) -> bool {
     }
 }
 
-async fn is_jstack_router_healthy(router_port: u16) -> bool {
-    is_jstack_router_alive(router_port).await
-}
-
-fn stop_ollama_if_squatting_router_port() {
-    #[cfg(windows)]
-    {
-        for img in ["ollama.exe", "ollama app.exe"] {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/F", "/T", "/IM", img])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            hide_window(&mut cmd);
-            let _ = cmd.status();
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("pkill").args(["-f", "ollama"]).status();
-    }
-}
-
 pub async fn ensure_jstack_router_running_after_rpc_reload(
     state_dir: &Path,
     engine_dir: &Path,
@@ -3075,7 +2924,6 @@ async fn ensure_jstack_router_running_with_hold(
     if is_jstack_router_alive(router_port).await {
         return;
     }
-    stop_ollama_if_squatting_router_port();
     let Some(router_bin) = resolve_binary("jstack-router", state_dir, engine_dir, None) else {
         return;
     };
@@ -3189,36 +3037,14 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     .is_some_and(|a| !a.is_empty());
                 let (mut llama_exe, mut effective_cfg, stock_exe, engine_label) =
                     if let Some(v8_exe) = resolve_oflo_engine_exe(&ed) {
-                        // Native v8 oflo-engine is self-contained (zero llama.cpp / ggml-rpc.dll
-                        // dependencies) and auto-falls back to CPU AVX-512/AVX2 when no CUDA GPU exists.
                         (v8_exe.clone(), cfg_val.clone(), v8_exe, "oflo-engine")
                     } else {
-                        ensure_matched_b13642_rpc_engine_if_needed(&sd, &ed, has_rpc).await?;
-                        let preferred_exe = crate::strata::resolve_strata_or_standard_exe(&ed);
-                        let stock = resolve_llama_server_exe(&ed);
-                        if preferred_exe.is_file()
-                            && verify_rpc_engine_completeness(&preferred_exe, has_rpc).is_ok()
-                        {
-                            (preferred_exe, cfg_val.clone(), stock, "llama-server")
-                        } else if stock.is_file() {
-                            (
-                                stock.clone(),
-                                sanitize_cfg_for_stock_b13642(&cfg_val),
-                                stock,
-                                "llama-server",
-                            )
-                        } else {
-                            return Err(format!(
-                                "oflo-engine not found (and no legacy fallback at {})",
-                                preferred_exe.display()
-                            ));
-                        }
+                        return Err(format!(
+                            "oflo-engine executable not found under {} or rust/bin",
+                            ed.display()
+                        ));
                     };
                 verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
-                if !is_jstack_router_healthy(router_port).await {
-                    // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
-                    stop_ollama_if_squatting_router_port();
-                }
                 let _ = stop_verifyd_if_running(&sd, crate::cluster::models::DEFAULT_VERIFYD_PORT);
                 let _ = stop_llama_server_only_on_port(&sd, engine_port);
                 let log_path = sd.join("llama-server-prod.log");
@@ -3578,7 +3404,7 @@ where
 // ============================================================================
 
 /// Runs structured JSON health diagnostics across:
-/// `config`, `lan_policy`, `ollama_store`, `llama-server.exe`, `jstack-router.exe`,
+/// `config`, `lan_policy`, `gguf_catalog`, `oflo-engine`, `jstack-router`,
 /// `oflo-mcp.exe`, `jstack-fast.exe`, and `graphify`.
 pub fn run_doctor(state_dir: &Path, config: &OfloConfig) -> DoctorReport {
     run_doctor_with_options(state_dir, config, None, None)
@@ -3700,76 +3526,118 @@ pub fn run_doctor_with_options(
         detail: lan_detail,
     });
 
-    // 3. Ollama store check
-    let models_dir = resolve_models_dir_from_config(config);
-    let manifests_ok = models_dir.join("manifests").is_dir() || models_dir.join("manifests-v2").is_dir();
-    let blobs_ok = models_dir.join("blobs").is_dir();
-    let (ollama_status, ollama_detail) = if manifests_ok && blobs_ok {
+    let conn_role = config.effective_connectivity_role();
+    let remote_only = conn_role.delegates_to_remote_server();
+
+    // 3. Native GGUF Models Library check
+    let model_dirs = crate::gguf_catalog::resolve_configured_model_dirs(config);
+    let primary_models_dir = model_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(crate::gguf_catalog::default_models_dir);
+    let discovered_ggufs = crate::gguf_catalog::scan_gguf_directories(&model_dirs, 0, 0);
+    let complete_count = discovered_ggufs
+        .iter()
+        .filter(|m| m.shard_state.is_complete())
+        .count();
+    let incomplete_count = discovered_ggufs.len().saturating_sub(complete_count);
+    let (models_status, models_detail) = if remote_only {
         (
             DoctorStatus::Ok,
-            "Verified Ollama manifests/ and blobs/ store.".to_string(),
+            format!("Not required in {} role (uses paired server).", conn_role.display_label()),
         )
-    } else if config.role == OfloRole::Client {
+    } else if complete_count > 0 && incomplete_count == 0 {
         (
             DoctorStatus::Ok,
-            "Not required on Client PC (uses paired LAN GPU Host).".to_string(),
+            format!(
+                "Verified {complete_count} complete GGUF model(s) across {} configured folder(s).",
+                model_dirs.len()
+            ),
         )
-    } else if models_dir.is_dir() {
+    } else if complete_count > 0 {
         (
             DoctorStatus::Warn,
-            "Ollama directory exists, but manifests/ or blobs/ is empty/missing.".to_string(),
+            format!(
+                "{complete_count} complete GGUF model(s), {incomplete_count} incomplete/corrupt shard set(s) detected."
+            ),
+        )
+    } else if primary_models_dir.is_dir() {
+        (
+            DoctorStatus::Warn,
+            "GGUF models directory exists, but no complete .gguf models were found yet.".to_string(),
         )
     } else {
         (
             DoctorStatus::Warn,
-            "Ollama models directory not found on disk.".to_string(),
+            "GGUF models directory not created yet; pull or drop a .gguf model.".to_string(),
         )
     };
     checks.push(DoctorCheck {
-        id: "ollama_store".to_string(),
-        label: "Ollama Store".to_string(),
-        status: ollama_status,
-        path: Some(models_dir.to_string_lossy().into_owned()),
-        detail: ollama_detail,
+        id: "gguf_models".to_string(),
+        label: "GGUF Models Library".to_string(),
+        status: models_status,
+        path: Some(primary_models_dir.to_string_lossy().into_owned()),
+        detail: models_detail,
     });
 
-    // 4. llama-server.exe check
-    let engine_cfg_exe = fs::read_to_string(engine_dir.join("engine-config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| {
-            v.get("engineExe")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })
-        .filter(|p| p.is_file());
-    let llama_exe = engine_cfg_exe.or_else(|| {
-        let p = crate::strata::resolve_strata_or_standard_exe(&engine_dir);
-        p.is_file().then_some(p)
-    });
-    checks.push(match llama_exe {
+    // 4. Native oflo-engine.exe check
+    let oflo_engine_exe = resolve_oflo_engine_exe(&engine_dir);
+    checks.push(match oflo_engine_exe {
         Some(p) => DoctorCheck {
-            id: "llama_server".to_string(),
-            label: "llama-server.exe".to_string(),
+            id: "oflo_engine".to_string(),
+            label: "oflo-engine.exe".to_string(),
             status: DoctorStatus::Ok,
             path: Some(p.to_string_lossy().into_owned()),
-            detail: "Native llama-server binary ready for :11436 inference.".to_string(),
+            detail: "Native Rust/Blackwell oflo-engine ready for :11436 inference.".to_string(),
         },
         None => DoctorCheck {
-            id: "llama_server".to_string(),
-            label: "llama-server.exe".to_string(),
-            status: if config.role == OfloRole::Client {
+            id: "oflo_engine".to_string(),
+            label: "oflo-engine.exe".to_string(),
+            status: if remote_only {
                 DoctorStatus::Ok
             } else {
                 DoctorStatus::Warn
             },
             path: None,
-            detail: if config.role == OfloRole::Client {
-                "Not required on Client PC.".to_string()
+            detail: if remote_only {
+                format!("Not required in {} role.", conn_role.display_label())
             } else {
-                "llama-server.exe not detected in engine/, Ollama lib, or PATH.".to_string()
+                "oflo-engine.exe not detected in engine/, rust/bin/, or PATH.".to_string()
             },
         },
+    });
+
+    // 4b. Native oflo-rpc.exe check (required for ClusterWorker / ClusterServer distributed stages)
+    let rpc_exe = resolve_rpc_server_exe(&engine_dir);
+    checks.push(if rpc_exe.is_file() {
+        DoctorCheck {
+            id: "oflo_rpc".to_string(),
+            label: "oflo-rpc.exe".to_string(),
+            status: DoctorStatus::Ok,
+            path: Some(rpc_exe.to_string_lossy().into_owned()),
+            detail: "Native OFRP v2 oflo-rpc worker binary ready.".to_string(),
+        }
+    } else {
+        let needs_rpc = matches!(
+            conn_role,
+            crate::models::ConnectivityRole::ClusterWorker
+                | crate::models::ConnectivityRole::ClusterServer
+        );
+        DoctorCheck {
+            id: "oflo_rpc".to_string(),
+            label: "oflo-rpc.exe".to_string(),
+            status: if needs_rpc {
+                DoctorStatus::Warn
+            } else {
+                DoctorStatus::Ok
+            },
+            path: None,
+            detail: if needs_rpc {
+                "oflo-rpc.exe not detected in engine/, rust/bin/, or PATH.".to_string()
+            } else {
+                "Optional outside Cluster roles.".to_string()
+            },
+        }
     });
 
     // 5. jstack-router.exe
@@ -3780,8 +3648,8 @@ pub fn run_doctor_with_options(
         state_dir,
         &engine_dir,
         Some(&repo_root),
-        config.role == OfloRole::Client,
-        "Native Rust :11434 slot router ready.",
+        remote_only,
+        "Native Rust :11434 pure /v1/* slot router ready.",
     ));
 
     // 6. oflo-mcp.exe
@@ -3872,25 +3740,24 @@ pub fn run_doctor_with_options(
 // Binary & Path Resolution Helpers
 // ============================================================================
 
-/// Canonical engine mode identifiers for native Oflo v8 execution.
+/// Canonical engine mode identifier for unified native `oflo-engine` execution.
 pub const ENGINE_MODE_OFLO_ENGINE: &str = "oflo-engine";
-pub const ENGINE_MODE_IN_PROCESS_V8: &str = "in-process-v8";
-pub const ENGINE_MODE_OFLO_V8_BINARY: &str = "oflo-engine-v8";
+pub const ENGINE_MODE_OFLO_V8_BINARY: &str = "oflo-engine";
 
-/// Computes the effective `:11434` router bind host. In Host or Cluster Server modes
-/// (`config.role == OfloRole::Host || config.cluster.enabled || is_cluster_server(config)`),
-/// loopback-only overrides (`127.0.0.1`, `localhost`, `::1`) are promoted to `0.0.0.0` so LAN
-/// and Direct-Ethernet peers can always connect.
+/// Computes the effective `:11434` router bind host. In LAN-serving roles (`LanHost`, `ClusterServer`)
+/// loopback-only overrides are promoted to `0.0.0.0` (paired with `LanAddressPolicy` accept-filtering)
+/// so DHCP renewals never drop sockets; in `Standalone`, defaults to `127.0.0.1`.
 pub fn effective_router_bind_host(config: &OfloConfig, configured_host: Option<&str>) -> String {
-    let serve_lan_peers = matches!(config.role, OfloRole::Host)
-        || config.cluster.enabled
-        || crate::config::is_cluster_server(config);
+    let role = config.effective_connectivity_role();
+    if role.binds_lan() || config.cluster.enabled {
+        return DEFAULT_ROUTER_HOST.to_string();
+    }
     let raw = configured_host
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ROUTER_HOST);
-    if serve_lan_peers && matches!(raw, "127.0.0.1" | "localhost" | "::1") {
-        DEFAULT_ROUTER_HOST.to_string()
+        .unwrap_or("127.0.0.1");
+    if raw == "0.0.0.0" {
+        "127.0.0.1".to_string()
     } else {
         raw.to_string()
     }
@@ -3912,6 +3779,9 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
         "oflo-engine"
     };
     let mut candidates = Vec::with_capacity(8);
+    candidates.push(engine_dir.join("v8").join(exe_name));
+    candidates.push(engine_dir.join(exe_name));
+    candidates.push(engine_dir.join("bin").join(exe_name));
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(exe_dir) = cur_exe.parent() {
             candidates.push(exe_dir.join(exe_name));
@@ -3919,11 +3789,6 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
     }
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("local-aide").join("bin").join(exe_name));
-    }
-    candidates.push(engine_dir.join("v8").join(exe_name));
-    candidates.push(engine_dir.join(exe_name));
-    candidates.push(engine_dir.join("bin").join(exe_name));
-    if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("local-aide").join("engine").join("v8").join(exe_name));
         candidates.push(home.join("local-aide").join("engine").join(exe_name));
     }
@@ -3935,71 +3800,35 @@ pub fn resolve_oflo_engine_exe(engine_dir: &Path) -> Option<PathBuf> {
     find_in_path(exe_name)
 }
 
-/// Default backend resolver (`prefer_v8 = DEFAULT_PREFER_V8_ENGINE = true`): returns
-/// `(oflo-engine.exe, true)` when staged, otherwise falls back to `(resolve_llama_server_exe, false)`.
+/// Default backend resolver: returns `(oflo-engine[.exe], true)`.
 pub fn resolve_default_engine_exe(engine_dir: &Path) -> (PathBuf, bool) {
-    resolve_preferred_engine_exe(engine_dir, DEFAULT_PREFER_V8_ENGINE)
+    resolve_preferred_engine_exe(engine_dir, true)
 }
 
-/// Non-destructive backend resolver: returns `(oflo-engine.exe, true)` when `prefer_v8` is set
-/// (default `true` via [`DEFAULT_PREFER_V8_ENGINE`]) and native `oflo-engine` is staged,
-/// otherwise falls back to `(resolve_llama_server_exe, false)`.
-pub fn resolve_preferred_engine_exe(engine_dir: &Path, prefer_v8: bool) -> (PathBuf, bool) {
-    if prefer_v8 {
-        if let Some(v8_exe) = resolve_oflo_engine_exe(engine_dir) {
-            return (v8_exe, true);
-        }
+/// Resolves native `oflo-engine[.exe]` exclusively (zero `llama-server` or Ollama fallback).
+pub fn resolve_preferred_engine_exe(engine_dir: &Path, _prefer_v8: bool) -> (PathBuf, bool) {
+    if let Some(v8_exe) = resolve_oflo_engine_exe(engine_dir) {
+        return (v8_exe, true);
     }
-    (resolve_llama_server_exe(engine_dir), false)
+    (
+        PathBuf::from(if cfg!(windows) {
+            "oflo-engine.exe"
+        } else {
+            "oflo-engine"
+        }),
+        true,
+    )
 }
 
+/// Deprecated compatibility alias — resolves ONLY native `oflo-engine[.exe]`.
 pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
-    if let Ok(env_strata) = env::var("OFLO_STRATA_LLAMA_SERVER_EXE") {
-        let p = PathBuf::from(env_strata.trim());
-        if p.is_file() {
-            return p;
-        }
-    }
-    if let Ok(env_exe) = env::var("OFLO_LLAMA_SERVER_EXE") {
-        let p = PathBuf::from(env_exe.trim());
-        if p.is_file() {
-            return p;
-        }
-    }
-    let exe_name = if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
-    let mut candidates = vec![
-        engine_dir.join("strata").join(exe_name),
-        engine_dir.join(exe_name),
-        engine_dir.join("bin").join(exe_name),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("local-aide").join("engine").join("strata").join(exe_name));
-        candidates.push(home.join("local-aide").join("engine").join(exe_name));
-        candidates.push(home.join("local-aide").join("llama-cpp").join(exe_name));
-    }
-    if let Some(local_app) = dirs::data_local_dir() {
-        candidates.push(
-            local_app
-                .join("Programs")
-                .join("Ollama")
-                .join("lib")
-                .join("ollama")
-                .join(exe_name),
-        );
-    }
-    for c in &candidates {
-        if c.is_file() {
-            return c.clone();
-        }
-    }
-    if let Some(in_path) = find_in_path(exe_name) {
-        return in_path;
-    }
-    PathBuf::from(exe_name)
+    resolve_oflo_engine_exe(engine_dir).unwrap_or_else(|| {
+        PathBuf::from(if cfg!(windows) {
+            "oflo-engine.exe"
+        } else {
+            "oflo-engine"
+        })
+    })
 }
 
 /// Detects CUDA/VRAM out-of-memory signatures in `llama-server` startup logs.
@@ -4071,8 +3900,8 @@ fn persist_oom_backoff_from_cfg(state_dir: &Path, cfg: &Value) -> u32 {
     step
 }
 
-/// Resolves RPC worker executable (`oflo-rpc`, `ggml-rpc-server`, or `rpc-server`) for
-/// Backbone workers, preferring native `oflo-rpc` when staged before `strata/` and standard bins.
+/// Resolves ONLY native OFRP v2 `oflo-rpc[.exe]` (never legacy ggml RPC binaries,
+/// permanently eliminating any OFRP v2 vs ggml-rpc protocol split-brain).
 pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
     if let Ok(env_exe) = env::var("OFLO_RPC_SERVER_EXE") {
         let p = PathBuf::from(env_exe.trim());
@@ -4080,40 +3909,34 @@ pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
             return p;
         }
     }
-    let names: [&str; 3] = if cfg!(windows) {
-        ["oflo-rpc.exe", "ggml-rpc-server.exe", "rpc-server.exe"]
+    let exe_name = if cfg!(windows) {
+        "oflo-rpc.exe"
     } else {
-        ["oflo-rpc", "ggml-rpc-server", "rpc-server"]
+        "oflo-rpc"
     };
-    let mut search_dirs = vec![
-        engine_dir.join("v8"),
-        engine_dir.join("strata"),
-        engine_dir.join("strata").join("bin"),
-        engine_dir.join("bin"),
-        engine_dir.to_path_buf(),
-    ];
+    let mut search_dirs = Vec::with_capacity(8);
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(exe_dir) = cur_exe.parent() {
             search_dirs.push(exe_dir.to_path_buf());
         }
     }
+    search_dirs.push(engine_dir.join("v8"));
+    search_dirs.push(engine_dir.join("bin"));
+    search_dirs.push(engine_dir.to_path_buf());
     if let Some(home) = dirs::home_dir() {
         search_dirs.push(home.join("local-aide").join("bin"));
+        search_dirs.push(home.join("local-aide").join("engine"));
     }
     for dir in &search_dirs {
-        for exe_name in names {
-            let c = dir.join(exe_name);
-            if c.is_file() {
-                return c;
-            }
+        let c = dir.join(exe_name);
+        if c.is_file() {
+            return c;
         }
     }
-    for exe_name in names {
-        if let Some(in_path) = find_in_path(exe_name) {
-            return in_path;
-        }
+    if let Some(in_path) = find_in_path(exe_name) {
+        return in_path;
     }
-    PathBuf::from(names[1])
+    PathBuf::from(exe_name)
 }
 
 /// Resolves first-class loopback `oflo-verifyd` sidecar executable.
@@ -4251,19 +4074,10 @@ fn resolve_default_engine_dir(repo_root_override: Option<&Path>) -> PathBuf {
 }
 
 fn resolve_models_dir_from_config(cfg: &OfloConfig) -> PathBuf {
-    if !cfg.ollama_models_dir.trim().is_empty() {
-        return PathBuf::from(cfg.ollama_models_dir.trim());
-    }
-    if let Ok(env_dir) = env::var("OLLAMA_MODELS") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ollama")
-        .join("models")
+    crate::gguf_catalog::resolve_configured_model_dirs(cfg)
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::gguf_catalog::default_models_dir)
 }
 
 fn find_graphify_python(repo_root: &Path) -> Option<PathBuf> {

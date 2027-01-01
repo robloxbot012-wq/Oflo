@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
@@ -160,29 +161,38 @@ public sealed class EnvironmentDiscoveryService
         string? appData = ResolveAppData(envOverride);
 
         // 1. Hugging Face Hub caches (HF_HOME, HUGGINGFACE_HUB_CACHE, ~/.cache/huggingface/hub)
-        TryAddEnvList("HUGGINGFACE_HUB_CACHE", OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
-        TryAddEnvList("HF_HOME", OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: false, includeHubChild: true);
+        TryAddEnvList("HUGGINGFACE_HUB_CACHE", GgufHeaderReader.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+        TryAddEnvList("HF_HOME", GgufHeaderReader.SourceHuggingFace, maxDepth: 5, isHfHub: false, includeHubChild: true);
         if (!string.IsNullOrWhiteSpace(home))
-            TryAddRoot(Path.Combine(home, ".cache", "huggingface", "hub"), OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+            TryAddRoot(Path.Combine(home, ".cache", "huggingface", "hub"), GgufHeaderReader.SourceHuggingFace, maxDepth: 5, isHfHub: true);
         if (!string.IsNullOrWhiteSpace(localAppData))
-            TryAddRoot(Path.Combine(localAppData, "huggingface", "hub"), OllamaCatalogService.SourceHuggingFace, maxDepth: 5, isHfHub: true);
+            TryAddRoot(Path.Combine(localAppData, "huggingface", "hub"), GgufHeaderReader.SourceHuggingFace, maxDepth: 5, isHfHub: true);
 
         // 2. Explicit custom dirs from env vars / config / caller overrides
-        TryAddEnvList("OFLO_MODELS_DIR", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-        TryAddEnvList("OFLO_GGUF_DIRS", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-        TryAddEnvList("OFLO_EXTRA_MODEL_DIRS", OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+        TryAddEnvList("OFLO_MODELS_DIR", GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+        TryAddEnvList("OFLO_GGUF_DIRS", GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+        TryAddEnvList("OFLO_EXTRA_MODEL_DIRS", GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+
+        if (cfg?.GgufModelDirs != null)
+        {
+            foreach (string configuredDir in cfg.GgufModelDirs)
+                TryAddRoot(configuredDir, GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+        }
 
         if (extraCustomRoots != null)
         {
             foreach (string custom in extraCustomRoots)
-                TryAddRoot(custom, OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+                TryAddRoot(custom, GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
         }
+
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            TryAddRoot(Path.Combine(localAppData, "Offload", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
 
         string? fastestDrive = cfg?.Cluster?.FastestDrivePolicy?.DriveRoot;
         if (!string.IsNullOrWhiteSpace(fastestDrive))
         {
-            TryAddRoot(Path.Combine(fastestDrive, "OfloClusterWorker", "model-cache"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(fastestDrive, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(fastestDrive, "OfloModels"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(fastestDrive, "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
         }
 
         // Preserve directory of any currently active standalone GGUF model even if stored in a bespoke folder
@@ -195,47 +205,46 @@ public sealed class EnvironmentDiscoveryService
                 try
                 {
                     string? parent = Path.GetDirectoryName(p);
-                    if (!string.IsNullOrWhiteSpace(parent)
-                        && !parent.EndsWith($"{Path.DirectorySeparatorChar}blobs", StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(parent))
                     {
-                        TryAddRoot(parent, OllamaCatalogService.SourceLocalGguf, maxDepth: 2);
+                        TryAddRoot(parent, GgufHeaderReader.SourceLocalGguf, maxDepth: 2);
                     }
                 }
                 catch { }
             }
         }
 
-        // 3. Popular local LLM app caches (LM Studio, Jan, GPT4All, ~/models)
+        // 3. Popular local GGUF app caches (LM Studio, Jan, GPT4All, ~/models)
         if (!string.IsNullOrWhiteSpace(home))
         {
-            TryAddRoot(Path.Combine(home, ".cache", "lm-studio", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(home, ".lmstudio", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(home, "jan", "data", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(home, ".cache", "gpt4all"), OllamaCatalogService.SourceLocalGguf, maxDepth: 4);
-            TryAddRoot(Path.Combine(home, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, ".cache", "lm-studio", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, ".lmstudio", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, "jan", "data", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(home, ".cache", "gpt4all"), GgufHeaderReader.SourceLocalGguf, maxDepth: 4);
+            TryAddRoot(Path.Combine(home, "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
         }
         if (!string.IsNullOrWhiteSpace(appData))
         {
-            TryAddRoot(Path.Combine(appData, "Jan", "data", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(appData, "Jan", "data", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
         }
         if (!string.IsNullOrWhiteSpace(localAppData))
         {
-            TryAddRoot(Path.Combine(localAppData, "nomic.ai", "GPT4All"), OllamaCatalogService.SourceLocalGguf, maxDepth: 4);
+            TryAddRoot(Path.Combine(localAppData, "nomic.ai", "GPT4All"), GgufHeaderReader.SourceLocalGguf, maxDepth: 4);
         }
 
-        // 4. Ready fixed local drives (<Drive>:\OfloClusterWorker\model-cache, \models, \AI\models, \LLMs)
+        // 4. Ready fixed local drives (<Drive>:\OfloModels, \models, \AI\models, \LLMs)
         foreach (string driveRoot in EnumerateReadyFixedDriveRoots(fixedDrivesOverride))
         {
-            TryAddRoot(Path.Combine(driveRoot, "OfloClusterWorker", "model-cache"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(driveRoot, "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(driveRoot, "AI", "models"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
-            TryAddRoot(Path.Combine(driveRoot, "LLMs"), OllamaCatalogService.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "OfloModels"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "AI", "models"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
+            TryAddRoot(Path.Combine(driveRoot, "LLMs"), GgufHeaderReader.SourceLocalGguf, maxDepth: 5);
         }
 
         // 5. %USERPROFILE%\Downloads (bounded shallower depth; scanned after dedicated model roots so dedupe prefers dedicated stores)
         if (!string.IsNullOrWhiteSpace(home))
         {
-            TryAddRoot(Path.Combine(home, "Downloads"), OllamaCatalogService.SourceLocalGguf, maxDepth: 3, isDownloads: true);
+            TryAddRoot(Path.Combine(home, "Downloads"), GgufHeaderReader.SourceLocalGguf, maxDepth: 3, isDownloads: true);
         }
 
         return roots;
@@ -472,62 +481,42 @@ public sealed class EnvironmentDiscoveryService
                     ? $"Verified Graphify AST engine ({autoStateNote})"
                     : $"Python interpreter auto-detected ({autoStateNote})"));
 
-        // 6. Ollama Models Store (+ discovered Hugging Face / local GGUF model roots)
-        var discoveredOllamaRoots = DiscoverOllamaModelRoots(cfg);
+        // 6. GGUF Model Directories
         var discoveredGgufRoots = DiscoverLocalGgufScanRoots(cfg, EnvVarOverride, FixedDriveRootsOverride)
             .Where(r => !r.IsDownloads)
             .ToList();
-        string? verifiedOllamaRoot = discoveredOllamaRoots.FirstOrDefault(HasOllamaManifestsWithFiles)
-            ?? discoveredOllamaRoots.FirstOrDefault(HasOllamaManifestDir);
-        string? existingOllamaRoot = verifiedOllamaRoot ?? discoveredOllamaRoots.FirstOrDefault();
-
-        int extraOllamaCount = Math.Max(0, discoveredOllamaRoots.Count - (existingOllamaRoot != null ? 1 : 0));
         int ggufDirCount = discoveredGgufRoots.Count;
-        string extraNote = BuildModelStoreExtraNote(extraOllamaCount, ggufDirCount);
-
-        if (!string.IsNullOrWhiteSpace(verifiedOllamaRoot))
+        if (ggufDirCount > 0)
         {
             items.Add(new DiscoveredPathItem(
-                "ollama_models",
-                "Ollama Models Store",
-                verifiedOllamaRoot!,
-                DiscoveryStatus.Verified,
-                $"Verified manifests/ and blobs/ directories{extraNote}"));
-        }
-        else if (!string.IsNullOrWhiteSpace(existingOllamaRoot))
-        {
-            items.Add(new DiscoveredPathItem(
-                "ollama_models",
-                "Ollama Models Store",
-                existingOllamaRoot!,
-                DiscoveryStatus.AutoDetected,
-                $"Directory exists (no Ollama models pulled yet){extraNote}"));
-        }
-        else if (ggufDirCount > 0)
-        {
-            items.Add(new DiscoveredPathItem(
-                "ollama_models",
-                "Ollama Models Store",
+                "gguf_models",
+                "GGUF Model Directories",
                 discoveredGgufRoots[0].Path,
-                DiscoveryStatus.AutoDetected,
-                $"No Ollama store found; auto-detected {ggufDirCount} Hugging Face / local GGUF model dir{(ggufDirCount == 1 ? "" : "s")}"));
+                DiscoveryStatus.Verified,
+                $"Auto-detected {ggufDirCount} GGUF / Hugging Face model folder{(ggufDirCount == 1 ? "" : "s")}"));
         }
         else
         {
-            string defaultOllama = _configStore.ResolveDefaultOllamaModelsDir(cfg);
+            string defaultModelsDir = GgufModelCatalog.GetDefaultModelsDirectory();
             items.Add(new DiscoveredPathItem(
-                "ollama_models",
-                "Ollama Models Store",
-                defaultOllama,
+                "gguf_models",
+                "GGUF Model Directories",
+                defaultModelsDir,
                 DiscoveryStatus.NotFound,
-                "Ollama models directory not found"));
+                "No GGUF model folders detected yet (download via Settings -> Models)"));
         }
 
-        // 7. Ollama CLI
-        string? ollamaExe = OllamaCatalogService.ResolveValidatedOllamaExe();
-        items.Add(string.IsNullOrWhiteSpace(ollamaExe)
-            ? new DiscoveredPathItem("ollama_exe", "Ollama CLI", "", DiscoveryStatus.NotFound, "ollama.exe not detected (only needed on GPU Server / Standalone)")
-            : new DiscoveredPathItem("ollama_exe", "Ollama CLI", ollamaExe, DiscoveryStatus.Verified, "ollama.exe ready for isolated :11440 pulls"));
+        // 7. Native Rust Inference Engine (oflo-mcp + oflo-engine)
+        string? rustMcp = EngineOrchestratorService.ResolveRustMcpExe(_configStore);
+        bool corePresent = DependencySetupService.AreCoreRuntimesPresent();
+        items.Add(!string.IsNullOrWhiteSpace(rustMcp)
+            ? new DiscoveredPathItem(
+                "oflo_engine",
+                "Native Oflo Engine",
+                Path.GetDirectoryName(rustMcp) ?? rustMcp,
+                corePresent ? DiscoveryStatus.Verified : DiscoveryStatus.AutoDetected,
+                corePresent ? "oflo-engine, oflo-rpc, jstack-router, oflo-mcp & fatbins ready" : "oflo-mcp found; some core engine runtimes missing")
+            : new DiscoveredPathItem("oflo_engine", "Native Oflo Engine", "", DiscoveryStatus.NotFound, "Core Rust binaries not found"));
 
         // 8. Training Directory
         string trainingDir = _configStore.ResolveTrainingDir(cfg);

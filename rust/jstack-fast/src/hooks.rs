@@ -3366,7 +3366,7 @@ mod tests {
                 "toolCall": {
                     "name": "view_file",
                     "args": {
-                        "AbsolutePath": "C:\\Users\\Jaydon\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
+                        "AbsolutePath": "C:\\Users\\dev\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
                     }
                 },
                 "toolOutput": "line\n".repeat(300)
@@ -3377,7 +3377,7 @@ mod tests {
         );
         assert_eq!(
             extract_read_path(&ev_exempt.input),
-            "C:\\Users\\Jaydon\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
+            "C:\\Users\\dev\\.gemini\\antigravity\\brain\\conv-1\\implementation_plan.md"
         );
         assert!(is_post_compress_exempt_read(&ev_exempt));
 
@@ -3386,7 +3386,7 @@ mod tests {
                 "toolCall": {
                     "name": "view_file",
                     "args": {
-                        "AbsolutePath": "C:\\Users\\Jaydon\\.gemini\\antigravity\\scratch\\Offload\\src\\engine.rs"
+                        "AbsolutePath": "C:\\Users\\dev\\.gemini\\antigravity\\scratch\\Offload\\src\\engine.rs"
                     }
                 },
                 "toolOutput": "fn f() {}\n".repeat(300)

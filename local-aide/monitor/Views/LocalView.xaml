@@ -38,20 +38,6 @@
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center"
                            ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-
-                <!-- Retired header pills kept collapsed for code-behind compatibility -->
-                <Button x:Name="SchedulePillBtn" Visibility="Collapsed" Click="SchedulePillBtn_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse x:Name="SchedulePillDot" Width="6" Height="6"/>
-                        <TextBlock x:Name="SchedulePillLabel" Text="Schedule"/>
-                    </StackPanel>
-                </Button>
-                <Border x:Name="TrainingStagePill" Visibility="Collapsed">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse x:Name="TrainingStageDot" Width="6" Height="6"/>
-                        <TextBlock x:Name="TrainingStageLabel" Text=""/>
-                    </StackPanel>
-                </Border>
             </Grid>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">

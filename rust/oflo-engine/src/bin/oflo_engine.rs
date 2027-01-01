@@ -1,9 +1,9 @@
 //! Standalone `oflo-engine` HTTP inference server binary.
 //!
-//! Drop-in replacement for `llama-server.exe` with zero `llama.dll`/`ggml*.dll`/`cudart*.dll`
-//! runtime dependencies. Exposes OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
-//! `/tokenize`, `/detokenize`, Ollama `/api/*`, `/health` (HTTP 503 during load -> HTTP 200 ready),
-//! and `/metrics` (emitting both `oflo:*` and `llamacpp:*` counters).
+//! Pure local `/v1/*` inference server with zero `llama.cpp`, Ollama, `ggml`, or `cudart`
+//! runtime dependencies. Exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
+//! `/v1/health`, `/tokenize`, `/detokenize`, `/health` (HTTP 503 during load -> HTTP 200 ready),
+//! and `/metrics`.
 
 use oflo_engine::{
     build_http_router, summarize_plan, HardwareBudgetSpec, HttpServerState, LoadPhase, OfloEngine,
@@ -42,7 +42,7 @@ impl Default for EngineCliArgs {
             ctx_size: 32_768,
             ubatch_size: 2048,
             threads: std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 16))
+                .map(|n| n.get().max(1))
                 .unwrap_or(8),
             vram_cache_frac: 1.0,
             rpc_peers: Vec::new(),

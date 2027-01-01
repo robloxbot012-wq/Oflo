@@ -4,9 +4,8 @@
     Safe Server PC clean backend reset for Oflo / JStack.
 .DESCRIPTION
     Performs a 4-step allowlist-only backend cleanup while strictly preserving:
-      1. Ollama models directory ($OllamaModelsDir -> $env:OLLAMA_MODELS -> $HOME\.ollama\models)
-      2. LoRA adapters, checkpoints, exports, and promoted weights (<TrainingDir>\{adapters,checkpoints,exports,promoted}
-         plus legacy A:\qwen4-lora\{adapters,checkpoints} if present)
+      1. Local GGUF models directory ($ModelsDir -> $env:OFLO_MODELS_DIR -> $HOME\oflo\models)
+      2. LoRA adapters, checkpoints, exports, and promoted weights (<TrainingDir>\{adapters,checkpoints,exports,promoted})
       3. Persistent telemetry/history state files (telemetry.jsonl, training-inbox.jsonl, loss-history*.json, pricing-overrides.json)
 
     Exit codes:
@@ -17,13 +16,12 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Force,
-    [string]$OllamaModelsDir = '',
+    [string]$ModelsDir = '',
     [string]$TrainingDir = '',
     [string]$LocalAideDir = '',
     [string]$ServerModeDir = '',
     [string]$ServerModeStateDir = '',
-    [switch]$SkipSystemHooks,
-    [switch]$SkipLegacyLoraPaths
+    [switch]$SkipSystemHooks
 )
 
 Set-StrictMode -Version Latest
@@ -272,14 +270,14 @@ $resolvedLocalAide = if (-not [string]::IsNullOrWhiteSpace($LocalAideDir)) {
     Normalize-PathString -PathValue (Join-Path $resolvedHome 'local-aide')
 }
 
-$resolvedOllamaDir = if (-not [string]::IsNullOrWhiteSpace($OllamaModelsDir)) {
-    $OllamaModelsDir
-} elseif (-not [string]::IsNullOrWhiteSpace($env:OLLAMA_MODELS)) {
-    $env:OLLAMA_MODELS
+$resolvedModelsDir = if (-not [string]::IsNullOrWhiteSpace($ModelsDir)) {
+    $ModelsDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:OFLO_MODELS_DIR)) {
+    $env:OFLO_MODELS_DIR
 } else {
-    Join-Path $resolvedHome '.ollama\models'
+    Join-Path $resolvedHome 'oflo\models'
 }
-$canonOllamaDir = Resolve-CanonicalPath -InputPath $resolvedOllamaDir
+$canonModelsDir = Resolve-CanonicalPath -InputPath $resolvedModelsDir
 
 $resolvedTrainingDir = if (-not [string]::IsNullOrWhiteSpace($TrainingDir)) {
     $TrainingDir
@@ -291,29 +289,22 @@ $resolvedTrainingDir = if (-not [string]::IsNullOrWhiteSpace($TrainingDir)) {
     Join-Path $resolvedHome 'oflo\training'
 }
 
-$ollamaProtectedList = New-Object 'System.Collections.Generic.List[string]'
-$ollamaProtectedList.Add($canonOllamaDir)
+$modelsProtectedList = New-Object 'System.Collections.Generic.List[string]'
+$modelsProtectedList.Add($canonModelsDir)
 
 $loraProtectedList = New-Object 'System.Collections.Generic.List[string]'
 foreach ($sub in @('adapters', 'checkpoints', 'exports', 'promoted')) {
     $loraProtectedList.Add((Resolve-CanonicalPath -InputPath (Join-Path $resolvedTrainingDir $sub)))
 }
-if (-not $SkipLegacyLoraPaths) {
-    foreach ($legacyPath in @('A:\qwen4-lora\adapters', 'A:\qwen4-lora\checkpoints')) {
-        if (Test-Path -LiteralPath $legacyPath) {
-            $loraProtectedList.Add((Resolve-CanonicalPath -InputPath $legacyPath))
-        }
-    }
-}
 
-$preOllama = Measure-ProtectedSet -Paths ($ollamaProtectedList.ToArray())
+$preModels = Measure-ProtectedSet -Paths ($modelsProtectedList.ToArray())
 $preLora = Measure-ProtectedSet -Paths ($loraProtectedList.ToArray())
 
 $allProtectedCanonical = New-Object 'System.Collections.Generic.List[string]'
-foreach ($p in @($preOllama['CanonicalRoots'])) { $allProtectedCanonical.Add($p) }
+foreach ($p in @($preModels['CanonicalRoots'])) { $allProtectedCanonical.Add($p) }
 foreach ($p in @($preLora['CanonicalRoots'])) { $allProtectedCanonical.Add($p) }
 
-Write-Host ("  Protected Ollama Models : {0} ({1} files, {2} bytes)" -f ($preOllama['CanonicalRoots'] -join '; '), $preOllama['FileCount'], $preOllama['TotalBytes']) -ForegroundColor Green
+Write-Host ("  Protected Local Models  : {0} ({1} files, {2} bytes)" -f ($preModels['CanonicalRoots'] -join '; '), $preModels['FileCount'], $preModels['TotalBytes']) -ForegroundColor Green
 Write-Host ("  Protected LoRA Weights  : {0} ({1} files, {2} bytes)" -f ($preLora['CanonicalRoots'] -join '; '), $preLora['FileCount'], $preLora['TotalBytes']) -ForegroundColor Green
 
 # Build strict allowlist of backend cleanup candidates
@@ -510,8 +501,8 @@ if (-not $SkipSystemHooks) {
     try { Import-Module CimCmdlets -WhatIf:$false -ErrorAction SilentlyContinue } catch {}
     try { Import-Module ScheduledTasks -WhatIf:$false -ErrorAction SilentlyContinue } catch {}
 
-    # 3a. Stop allowlisted backend processes (NEVER stopping ollama!)
-    $directStopNames = @('Oflo', 'LocalAideMonitor', 'jstack-router', 'oflo-mcp')
+    # 3a. Stop allowlisted Oflo backend processes
+    $directStopNames = @('Oflo', 'LocalAideMonitor', 'oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-mcp', 'oflo-verifyd')
     foreach ($procName in $directStopNames) {
         $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
         foreach ($pr in $procs) {
@@ -533,22 +524,11 @@ if (-not $SkipSystemHooks) {
         $wpId = [int]$wp.ProcessId
         if ($wpId -le 4 -or $wpId -eq $PID) { continue }
         $wpName = ([string]$wp.Name).ToLowerInvariant()
-        $wpExe = [string]$wp.ExecutablePath
         $wpCmd = [string]$wp.CommandLine
         $shouldStop = $false
         $reason = ''
 
-        if ($wpName -eq 'llama-server.exe') {
-            if (($wpExe -match 'local-aide[\\/]engine') -or ($wpCmd -match 'local-aide[\\/]engine')) {
-                $shouldStop = $true
-                $reason = 'llama-server in local-aide\engine'
-            }
-        } elseif ($wpName -eq 'node.exe') {
-            if ($wpCmd -match '(llama-router\.mjs|local-aide-mcp\.mjs)') {
-                $shouldStop = $true
-                $reason = 'node running llama-router.mjs/local-aide-mcp.mjs'
-            }
-        } elseif ($wpName -in @('python.exe', 'pythonw.exe')) {
+        if ($wpName -in @('python.exe', 'pythonw.exe')) {
             if ($wpCmd -match 'continuous_trainer\.py') {
                 $shouldStop = $true
                 $reason = 'python running continuous_trainer.py'
@@ -644,10 +624,10 @@ foreach ($cand in $deletionCandidates) {
 # ==============================================================================
 Write-Host '=== Step 4: Post-Flight Preservation Receipt ===' -ForegroundColor Cyan
 
-$postOllama = Measure-ProtectedSet -Paths ($ollamaProtectedList.ToArray())
+$postModels = Measure-ProtectedSet -Paths ($modelsProtectedList.ToArray())
 $postLora = Measure-ProtectedSet -Paths ($loraProtectedList.ToArray())
 
-$ollamaIntact = ($postOllama['FileCount'] -eq $preOllama['FileCount']) -and ($postOllama['TotalBytes'] -eq $preOllama['TotalBytes'])
+$modelsIntact = ($postModels['FileCount'] -eq $preModels['FileCount']) -and ($postModels['TotalBytes'] -eq $preModels['TotalBytes'])
 $loraIntact = ($postLora['FileCount'] -eq $preLora['FileCount']) -and ($postLora['TotalBytes'] -eq $preLora['TotalBytes'])
 
 $modeLabel = if ($WhatIfPreference) { 'WHATIF (DRY RUN)' } else { 'LIVE RESET' }
@@ -660,14 +640,14 @@ Write-Host ("  Tasks Unregistered   : {0}" -f $unregisteredTasks)
 Write-Host ("  HKCU Run Removed     : {0}" -f $removedRunKeys)
 Write-Host ("  Allowlist Removed    : {0}" -f $removedPaths)
 Write-Host '------------------------------------------------------------' -ForegroundColor DarkCyan
-Write-Host ("  Ollama Models Pre    : {0} files / {1} bytes" -f $preOllama['FileCount'], $preOllama['TotalBytes'])
-Write-Host ("  Ollama Models Post   : {0} files / {1} bytes  [{2}]" -f $postOllama['FileCount'], $postOllama['TotalBytes'], $(if ($ollamaIntact) { 'VERIFIED 100% UNCHANGED' } else { 'MISMATCH!' })) -ForegroundColor $(if ($ollamaIntact) { 'Green' } else { 'Red' })
+Write-Host ("  Local Models Pre     : {0} files / {1} bytes" -f $preModels['FileCount'], $preModels['TotalBytes'])
+Write-Host ("  Local Models Post    : {0} files / {1} bytes  [{2}]" -f $postModels['FileCount'], $postModels['TotalBytes'], $(if ($modelsIntact) { 'VERIFIED 100% UNCHANGED' } else { 'MISMATCH!' })) -ForegroundColor $(if ($modelsIntact) { 'Green' } else { 'Red' })
 Write-Host ("  LoRA Weights Pre     : {0} files / {1} bytes" -f $preLora['FileCount'], $preLora['TotalBytes'])
 Write-Host ("  LoRA Weights Post    : {0} files / {1} bytes  [{2}]" -f $postLora['FileCount'], $postLora['TotalBytes'], $(if ($loraIntact) { 'VERIFIED 100% UNCHANGED' } else { 'MISMATCH!' })) -ForegroundColor $(if ($loraIntact) { 'Green' } else { 'Red' })
 Write-Host '------------------------------------------------------------' -ForegroundColor DarkCyan
 
-if (-not $ollamaIntact -or -not $loraIntact) {
-    Write-AbortAndExit -Message 'POST-FLIGHT VERIFICATION FAILED: Protected Ollama models or LoRA adapter counts/bytes changed!' -ExitCode 3
+if (-not $modelsIntact -or -not $loraIntact) {
+    Write-AbortAndExit -Message 'POST-FLIGHT VERIFICATION FAILED: Protected local models or LoRA adapter counts/bytes changed!' -ExitCode 3
 }
 
 exit 0

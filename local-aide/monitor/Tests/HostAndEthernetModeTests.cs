@@ -162,7 +162,7 @@ public sealed class HostAndEthernetModeTests
 
             var store = new TelemetryStore(tempDir);
             var pairing = new LanPairingManager(cfgStore);
-            var catalog = new OllamaCatalogService(cfgStore);
+            var catalog = new GgufModelCatalog(cfgStore) { ModelDirsOverride = Array.Empty<string>() };
 
             bool probeHealthy = false;
             int firewallCalls = 0;
@@ -176,7 +176,7 @@ public sealed class HostAndEthernetModeTests
                 enableBackgroundServices: false,
                 ofloConfigStore: cfgStore,
                 pairingManager: pairing,
-                ollamaCatalog: catalog)
+                modelCatalog: catalog)
             {
                 InferenceHealthProbeOverride = _ => Task.FromResult(probeHealthy),
                 FirewallEnsureOverride = () =>
@@ -376,14 +376,14 @@ public sealed class HostAndEthernetModeTests
     }
 
     [Fact]
-    public async Task OfloControlClient_ProbeInferenceRouterHealthAsync_Truthful503RejectsAndSupportsOllamaFallback()
+    public async Task OfloControlClient_ProbeInferenceRouterHealthAsync_Truthful503RejectsAndNeverProbesOllamaApiTags()
     {
-        // 1. 503 on /router/health MUST return false immediately (never fall through to /health or /api/tags!)
+        // 1. 503 on /v1/health MUST return false immediately (never fall through to /health or /api/tags!)
         int calls = 0;
         using (var http = new HttpClient(new StubHttpHandler(req =>
         {
             calls++;
-            return req.RequestUri!.AbsolutePath == "/router/health"
+            return req.RequestUri!.AbsolutePath is "/v1/health" or "/router/health"
                 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
                 : new HttpResponseMessage(HttpStatusCode.OK);
         })))
@@ -392,7 +392,7 @@ public sealed class HostAndEthernetModeTests
             Assert.Equal(1, calls);
         }
 
-        // 2. 404 on /router/health -> 200 on /health (direct oflo-engine) -> true
+        // 2. 404 on /v1/health & /router/health -> 200 on /health (direct oflo-engine) -> true
         using (var http = new HttpClient(new StubHttpHandler(req =>
             req.RequestUri!.AbsolutePath == "/health"
                 ? new HttpResponseMessage(HttpStatusCode.OK)
@@ -401,13 +401,18 @@ public sealed class HostAndEthernetModeTests
             Assert.True(await OfloControlClient.ProbeInferenceRouterHealthAsync("192.168.1.50", 11434, httpOverride: http));
         }
 
-        // 3. 404 on /router/health & /health -> 200 on /api/tags (standalone Ollama fallback) -> true
+        // 3. 404 on /v1/health, /router/health & /health with 200 ONLY on /api/tags -> false (zero Ollama /api/tags probe!)
+        bool sawApiTags = false;
         using (var http = new HttpClient(new StubHttpHandler(req =>
-            req.RequestUri!.AbsolutePath == "/api/tags"
-                ? new HttpResponseMessage(HttpStatusCode.OK)
-                : new HttpResponseMessage(HttpStatusCode.NotFound))))
         {
-            Assert.True(await OfloControlClient.ProbeInferenceRouterHealthAsync("192.168.1.50", 11434, httpOverride: http));
+            if (req.RequestUri!.AbsolutePath == "/api/tags") sawApiTags = true;
+            return req.RequestUri.AbsolutePath == "/api/tags"
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
+        })))
+        {
+            Assert.False(await OfloControlClient.ProbeInferenceRouterHealthAsync("192.168.1.50", 11434, httpOverride: http));
+            Assert.False(sawApiTags);
         }
     }
 

@@ -2,6 +2,111 @@
 
 use crate::GgufError;
 use oflo_tensor::QuantFormat;
+use serde::{Deserialize, Serialize};
+
+/// GGML type ID for `Q8_1` (`32` elements / `36` bytes per block: `d: f16, s: f16, qs[32]`).
+pub const GGML_TYPE_Q8_1: u32 = 9;
+/// GGML type ID for `Q8_K` (`256` elements / `292` bytes per block: `d: f32, qs[256], bsums[16]`).
+pub const GGML_TYPE_Q8_K: u32 = 15;
+/// GGML type ID for `TQ1_0` (`256` elements / `54` bytes per block: `qs[48], qh[4], d: f16`).
+pub const GGML_TYPE_TQ1_0: u32 = 34;
+/// GGML type ID for `TQ2_0` (`256` elements / `66` bytes per block: `qs[64], d: f16`).
+pub const GGML_TYPE_TQ2_0: u32 = 35;
+
+/// Extended GGUF quantization enum covering every core [`QuantFormat`] PLUS auxiliary & ternary
+/// GGML types (`Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`) supported by `oflo-gguf` reference dequantization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(non_camel_case_types)]
+pub enum ExtendedQuantFormat {
+    Core(QuantFormat),
+    Q8_1,
+    Q8_K,
+    TQ1_0,
+    TQ2_0,
+}
+
+impl ExtendedQuantFormat {
+    /// Additional GGUF quant formats beyond `oflo_tensor::QuantFormat`.
+    pub const EXTENDED_ONLY: &'static [Self] = &[Self::Q8_1, Self::Q8_K, Self::TQ1_0, Self::TQ2_0];
+
+    /// Maps a raw GGUF `ggml_type` ID to [`ExtendedQuantFormat`].
+    #[inline]
+    pub const fn from_ggml_type(id: u32) -> Option<Self> {
+        if let Some(q) = QuantFormat::from_ggml_type(id) {
+            return Some(Self::Core(q));
+        }
+        match id {
+            GGML_TYPE_Q8_1 => Some(Self::Q8_1),
+            GGML_TYPE_Q8_K => Some(Self::Q8_K),
+            GGML_TYPE_TQ1_0 => Some(Self::TQ1_0),
+            GGML_TYPE_TQ2_0 => Some(Self::TQ2_0),
+            _ => None,
+        }
+    }
+
+    /// Canonical GGUF `ggml_type` u32 discriminant.
+    #[inline]
+    pub const fn ggml_type_id(self) -> u32 {
+        match self {
+            Self::Core(q) => q as u32,
+            Self::Q8_1 => GGML_TYPE_Q8_1,
+            Self::Q8_K => GGML_TYPE_Q8_K,
+            Self::TQ1_0 => GGML_TYPE_TQ1_0,
+            Self::TQ2_0 => GGML_TYPE_TQ2_0,
+        }
+    }
+
+    /// Returns the inner core [`QuantFormat`] if this type is in `oflo-tensor`.
+    #[inline]
+    pub const fn as_core(self) -> Option<QuantFormat> {
+        match self {
+            Self::Core(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Elements per quantization block (`QK`).
+    #[inline]
+    pub const fn block_elems(self) -> u32 {
+        match self {
+            Self::Core(q) => q.block_elems(),
+            Self::Q8_1 => 32,
+            Self::Q8_K | Self::TQ1_0 | Self::TQ2_0 => 256,
+        }
+    }
+
+    /// Serialized bytes per quantization block.
+    #[inline]
+    pub const fn block_bytes(self) -> u32 {
+        match self {
+            Self::Core(q) => q.block_bytes(),
+            Self::Q8_1 => 36,
+            Self::Q8_K => 292,
+            Self::TQ1_0 => 54,
+            Self::TQ2_0 => 66,
+        }
+    }
+
+    /// Exact raw GGUF byte length for a single row of `cols` elements.
+    #[inline]
+    pub const fn raw_row_bytes(self, cols: u64) -> u64 {
+        let qk = self.block_elems() as u64;
+        let bb = self.block_bytes() as u64;
+        (cols / qk) * bb
+    }
+
+    /// True for BitNet / ternary quantization formats (`TQ1_0`, `TQ2_0`).
+    #[inline]
+    pub const fn is_ternary(self) -> bool {
+        matches!(self, Self::TQ1_0 | Self::TQ2_0)
+    }
+}
+
+/// Maps a GGUF `ggml_type` u32 discriminant to [`ExtendedQuantFormat`].
+#[inline]
+pub fn ggml_type_to_extended_quant(ggml_type: u32) -> Result<ExtendedQuantFormat, GgufError> {
+    ExtendedQuantFormat::from_ggml_type(ggml_type).ok_or(GgufError::UnsupportedQuantType(ggml_type))
+}
 
 /// Exact GGUF `IQ4_NL` / `IQ4_XS` 16-entry signed codebook.
 pub const IQ4NL_KVALUES: [i8; 16] = [
@@ -30,26 +135,19 @@ pub fn calc_tensor_byte_len(dims: &[u64], ggml_type: u32) -> Result<u64, GgufErr
         acc.checked_mul(d)
     }).ok_or_else(|| GgufError::InvalidShape("tensor dimension product overflow".to_string()))?;
 
-    let (block_elems, block_bytes): (u64, u64) = match QuantFormat::from_ggml_type(ggml_type) {
-        Some(q) => (q.block_elems() as u64, q.block_bytes() as u64),
-        None => match ggml_type {
-            // Legacy/auxiliary GGML types that can appear in non-core metadata/test tensors
-            2 => (32, 18),  // Q4_0
-            3 => (32, 20),  // Q4_1
-            6 => (32, 22),  // Q5_0
-            7 => (32, 24),  // Q5_1
-            9 => (32, 36),  // Q8_1
-            10 => (256, 84),  // Q2_K
-            11 => (256, 110), // Q3_K
-            15 => (256, 292), // Q8_K
-            24 => (1, 1),   // I8
-            25 => (1, 2),   // I16
-            26 => (1, 4),   // I32
-            27 => (1, 8),   // I64
-            28 => (1, 8),   // F64
-            _ => return Err(GgufError::UnsupportedQuantType(ggml_type)),
-        },
-    };
+    let (block_elems, block_bytes): (u64, u64) =
+        match ExtendedQuantFormat::from_ggml_type(ggml_type) {
+            Some(q) => (q.block_elems() as u64, q.block_bytes() as u64),
+            None => match ggml_type {
+                // Non-quantized auxiliary integer / f64 scalar types
+                24 => (1, 1), // I8
+                25 => (1, 2), // I16
+                26 => (1, 4), // I32
+                27 => (1, 8), // I64
+                28 => (1, 8), // F64
+                _ => return Err(GgufError::UnsupportedQuantType(ggml_type)),
+            },
+        };
 
     if !ne0.is_multiple_of(block_elems) {
         return Err(GgufError::InvalidShape(format!(
@@ -285,5 +383,38 @@ mod tests {
         assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E);
         assert_eq!(f32_to_fp8_e4m3(-1000.0), 0xFE);
         assert_eq!(f32_to_fp8_e4m3(f32::NAN), 0x7F);
+    }
+
+    #[test]
+    fn test_extended_quants_q8_1_q8_k_tq1_0_tq2_0_geometry() {
+        assert_eq!(
+            ggml_type_to_extended_quant(GGML_TYPE_Q8_1).unwrap(),
+            ExtendedQuantFormat::Q8_1
+        );
+        assert_eq!(
+            ggml_type_to_extended_quant(GGML_TYPE_Q8_K).unwrap(),
+            ExtendedQuantFormat::Q8_K
+        );
+        assert_eq!(
+            ggml_type_to_extended_quant(GGML_TYPE_TQ1_0).unwrap(),
+            ExtendedQuantFormat::TQ1_0
+        );
+        assert_eq!(
+            ggml_type_to_extended_quant(GGML_TYPE_TQ2_0).unwrap(),
+            ExtendedQuantFormat::TQ2_0
+        );
+        assert!(ExtendedQuantFormat::TQ1_0.is_ternary());
+        assert!(ExtendedQuantFormat::TQ2_0.is_ternary());
+        assert!(!ExtendedQuantFormat::Q8_1.is_ternary());
+        assert!(!ExtendedQuantFormat::Q8_K.is_ternary());
+
+        // Exact block byte lengths: Q8_1 (32->36B), Q8_K (256->292B), TQ1_0 (256->54B), TQ2_0 (256->66B)
+        assert_eq!(calc_tensor_byte_len(&[64, 4], GGML_TYPE_Q8_1).unwrap(), 2 * 36 * 4);
+        assert_eq!(calc_tensor_byte_len(&[512, 3], GGML_TYPE_Q8_K).unwrap(), 2 * 292 * 3);
+        assert_eq!(calc_tensor_byte_len(&[512, 3], GGML_TYPE_TQ1_0).unwrap(), 2 * 54 * 3);
+        assert_eq!(calc_tensor_byte_len(&[512, 3], GGML_TYPE_TQ2_0).unwrap(), 2 * 66 * 3);
+        assert!(calc_tensor_byte_len(&[128], GGML_TYPE_TQ1_0).is_err());
+        assert!(calc_tensor_byte_len(&[128], GGML_TYPE_TQ2_0).is_err());
+        assert!(calc_tensor_byte_len(&[128], GGML_TYPE_Q8_K).is_err());
     }
 }

@@ -648,11 +648,12 @@ public sealed class ClusterUiAndProxyTests
             LanHost = new LanHostBinding("192.168.1.50", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow)
         };
 
-        Assert.False(SettingsSheet.ShouldShowServerTab(standalone));
+        Assert.True(SettingsSheet.ShouldShowServerTab(standalone));
         Assert.True(SettingsSheet.ShouldShowServerTab(gpuServer));
         Assert.True(SettingsSheet.ShouldShowServerTab(clusterServer));
-        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOn));
-        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOff));
+        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOn)); // unpaired ClusterWorker
+        Assert.False(SettingsSheet.ShouldShowServerTab(clusterHostContribOff)); // unpaired ClusterWorker
+        Assert.True(SettingsSheet.ShouldShowServerTab(clusterHostContribOn with { LanHost = clientPaired.LanHost })); // paired ClusterWorker
         Assert.False(SettingsSheet.ShouldShowServerTab(clientUnpaired));
         Assert.False(SettingsSheet.ShouldShowServerTab(clientPaired));
     }
@@ -672,11 +673,13 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains(cards, c => c.ComputerName == "SERVERPC");
         Assert.Contains(cards, c => c.ComputerName == "DESKTOP-HOST");
 
-        // Quick Test transcript uses high-contrast white background with dark text
+        // Unified prompt control embedded in QuickTestSettingsPanel uses high-contrast white background with dark text
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         string qtXaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "Settings", "QuickTestSettingsPanel.xaml"));
-        Assert.Contains("Background=\"#FFFFFF\"", qtXaml, StringComparison.Ordinal);
-        Assert.Contains("Foreground=\"#111827\"", qtXaml, StringComparison.Ordinal);
+        string unifiedXaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "UnifiedPromptControl.xaml"));
+        Assert.Contains("UnifiedPromptControl", qtXaml, StringComparison.Ordinal);
+        Assert.Contains("Background=\"#FFFFFF\"", unifiedXaml, StringComparison.Ordinal);
+        Assert.Contains("Foreground=\"#111827\"", unifiedXaml, StringComparison.Ordinal);
 
         // Live llama-server /metrics tok/s populates CurrentTps, PeakTps, TpsHistory, and ActiveSlots
         string tmp = CreateTempDir("live-tps");
@@ -2825,7 +2828,8 @@ public sealed class ClusterUiAndProxyTests
                 Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
             };
             var srvArgs = ClusterDaemonService.BuildDaemonArguments(serverCfg, 11438, "tok-abc", @"C:\state", @"C:\bundle");
-            Assert.Equal("cluster-daemon", srvArgs[0]);
+            Assert.Equal("daemon", srvArgs[0]);
+            Assert.Contains("cluster_server", srvArgs);
             Assert.Contains("--bind-lan", srvArgs);
             Assert.Contains("--token", srvArgs);
             Assert.Contains("--state-dir", srvArgs);
@@ -2846,7 +2850,8 @@ public sealed class ClusterUiAndProxyTests
                 }
             };
             var hostArgs = ClusterDaemonService.BuildDaemonArguments(hostCfg, 11438, "tok-xyz", @"C:\state", @"C:\bundle");
-            Assert.Equal("worker", hostArgs[0]);
+            Assert.Equal("daemon", hostArgs[0]);
+            Assert.Contains("cluster_worker", hostArgs);
             Assert.Contains("--bind-lan", hostArgs);
             Assert.Contains("--join", hostArgs);
             Assert.Contains("192.168.137.1", hostArgs);
@@ -2994,7 +2999,17 @@ public sealed class ClusterUiAndProxyTests
             Assert.Contains("172.16.0.0/12", src);
             Assert.Contains("192.168.0.0/16", src);
             Assert.Contains("169.254.0.0/16", src);
-            Assert.Contains("-Profile Any", src);
+            if (path.EndsWith("ensure-oflo-firewall.ps1", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.True(
+                    src.Contains("-Profile Private", StringComparison.Ordinal)
+                    || src.Contains("-Profile Any", StringComparison.Ordinal),
+                    $"Expected -Profile Private or -Profile Any in {path}");
+            }
+            else
+            {
+                Assert.Contains("-Profile Private", src);
+            }
         }
 
         string autoUpdateSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs"));
@@ -3131,7 +3146,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Single(cards);
         Assert.Equal("DESKTOP-HOST", cards[0].ComputerName);
         Assert.Equal("NVIDIA GeForce RTX 5080", cards[0].GpuName);
-        Assert.Contains("Waiting for ServerPC", cards[0].PreciseActivity);
+        Assert.Contains("Waiting for Main Server", cards[0].PreciseActivity);
     }
 
     [Fact]

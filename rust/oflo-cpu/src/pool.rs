@@ -1,12 +1,14 @@
-//! Physical-core-pinned futexless spin-wait thread pool for AMD Ryzen 7 9800X3D
-//! (8 physical Zen 5 cores) and heterogeneous x86_64/ARM LAN peers.
+//! Physical-core-pinned futexless spin-wait thread pool for universal x86_64/ARM hosts
+//! (supporting >64 logical processors across Windows processor groups and Linux sockets).
 //!
-//! # Wave 2 (`W2-S07`) Architecture
-//! - **Exact Physical Core Pinning (Zero SMT Contention):** On Windows, queries
-//!   `GetLogicalProcessorInformationEx(RelationProcessorCore)` to discover every
-//!   physical core's exact `GROUP_AFFINITY` and `EfficiencyClass`, selecting strictly
-//!   the primary logical thread (lowest set bit) of each physical core and pinning each
-//!   worker via `SetThreadAffinityMask` (Group 0) / `SetThreadGroupAffinity` (Group > 0).
+//! # Architecture
+//! - **Exact Physical Core Pinning (Zero SMT Contention):** Uses `detect::query_physical_core_topology()`
+//!   (`GetLogicalProcessorInformationEx(RelationProcessorCore)` on Windows / sysfs on Linux) to
+//!   discover every physical core across all processor groups, pinning each worker to the primary
+//!   logical thread (lowest set bit) of its physical core.
+//! - **Runtime-Calibrated Hot Spin Window (~250 us):** A fast (~200 us) startup calibration loop
+//!   measures this exact CPU's `_mm_pause()` / `spin_loop()` iteration cadence instead of
+//!   hardcoding a microarchitecture-specific iteration count.
 //! - **Sub-0.4 us Lock-Free Generation-Counter Dispatch:**
 //!   - Packs `job_epoch`, `job_fn`, `job_ctx`, and `active_bg_workers` into a single
 //!     64-byte `DispatchLine` so all workers fetch the entire dispatch descriptor in ONE
@@ -14,17 +16,67 @@
 //!   - Eliminates contended `done_workers.fetch_add(1)` `LOCK XADD` bouncing: each worker
 //!     publishes completion with a plain `Release` store to its own cacheline-isolated
 //!     `WorkerSlot::done_epoch`.
-//!   - Uses a single 64-bit `parked_mask` Dekker handshake (zero per-worker cacheline
-//!     scans and zero OS syscalls when workers are hot!) and a lock-free `AtomicBool`
-//!     dispatch guard with thread-local re-entrancy fallback.
-//!   - Uses strictly `_mm_pause()` adaptive backoff (NEVER Intel `umwait` / `tpause`).
+//!   - Uses a single 64-bit `parked_mask` Dekker handshake (+ overflow flag for >64 workers)
+//!     and strictly `_mm_pause()` adaptive backoff (NEVER Intel `umwait` / `tpause`).
 
+pub use crate::detect::{query_physical_core_topology, PhysicalCoreAffinity};
 use crate::detect::detect_cpu_features;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+/// Target futexless hot-spin window duration in microseconds (~250 us).
+pub const TARGET_HOT_SPIN_US: u64 = 250;
+/// Startup spin calibration sampling window in microseconds (~200 us).
+pub const CALIBRATION_WINDOW_US: u64 = 200;
+
+const MIN_CALIBRATED_HOT_SPIN_ITERS: u32 = 1_000;
+const MAX_CALIBRATED_HOT_SPIN_ITERS: u32 = 500_000;
+
+static CALIBRATED_HOT_SPIN_ITERS: OnceLock<u32> = OnceLock::new();
+
+/// Calibrates the number of hot-spin iterations (`cpu_pause()` + `AtomicU64::load(Acquire)`)
+/// needed to hold workers hot for `~250 us` on this host CPU via a one-time `~200 us` startup loop.
+pub fn calibrated_hot_spin_iters() -> u32 {
+    *CALIBRATED_HOT_SPIN_ITERS.get_or_init(calibrate_hot_spin_iters_uncached)
+}
+
+/// Executes the `~200 us` calibration loop targeting [`TARGET_HOT_SPIN_US`] (`~250 us`).
+pub fn calibrate_hot_spin_iters_uncached() -> u32 {
+    const CHUNK: u64 = 256;
+    const MAX_SAMPLE_ITERS: u64 = 1_000_000;
+
+    let dummy_epoch = AtomicU64::new(0);
+    let target_sample = Duration::from_micros(CALIBRATION_WINDOW_US);
+    let t0 = Instant::now();
+    let mut total_iters = 0u64;
+
+    while total_iters < MAX_SAMPLE_ITERS {
+        let mut i = 0u64;
+        while i < CHUNK {
+            cpu_pause();
+            let _ = std::hint::black_box(dummy_epoch.load(Ordering::Acquire));
+            i += 1;
+        }
+        total_iters += CHUNK;
+        if t0.elapsed() >= target_sample {
+            break;
+        }
+    }
+
+    let elapsed_us = (t0.elapsed().as_nanos() as f64 / 1_000.0).max(1.0);
+    let scaled = ((total_iters as f64) * (TARGET_HOT_SPIN_US as f64 / elapsed_us)).round();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return MIN_CALIBRATED_HOT_SPIN_ITERS;
+    }
+    (scaled as u64).clamp(
+        MIN_CALIBRATED_HOT_SPIN_ITERS as u64,
+        MAX_CALIBRATED_HOT_SPIN_ITERS as u64,
+    ) as u32
+}
 
 /// Tuning parameters for [`SpinPool`].
 #[derive(Debug, Clone, Copy)]
@@ -47,30 +99,15 @@ impl Default for PoolConfig {
         } else {
             detect_cpu_features().physical_cores
         };
+        let hot_spin_iters = calibrated_hot_spin_iters();
+        let warm_spin_iters = (hot_spin_iters / 20).clamp(250, 16_000);
         Self {
             num_threads: phys.max(1),
-            // ~80k _mm_pause() (~64 cycles each on Zen 5) = ~1.0 ms hot futexless window
-            // bridging GPU layer-to-layer work without ever triggering OS thread::park().
-            hot_spin_iters: 80_000,
-            warm_spin_iters: 4_000,
+            hot_spin_iters,
+            warm_spin_iters,
             pin_physical_cores: true,
         }
     }
-}
-
-/// Physical CPU core affinity descriptor discovered via Windows
-/// `GetLogicalProcessorInformationEx(RelationProcessorCore)` (or platform fallback).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhysicalCoreAffinity {
-    /// Windows processor group index (0 on <= 64 logical-thread hosts like 9800X3D).
-    pub group: u16,
-    /// Single-bit affinity mask targeting strictly the primary logical thread of this
-    /// physical core (SMT sibling bits stripped).
-    pub mask: usize,
-    /// Core efficiency class (higher = faster P-core on hybrid CPUs; uniform on Zen 5).
-    pub efficiency_class: u8,
-    /// Number of logical SMT threads sharing this physical core (2 on SMT-enabled Zen 5).
-    pub smt_siblings: u32,
 }
 
 #[inline(always)]
@@ -107,11 +144,6 @@ struct WinProcessorNumber {
 
 #[cfg(windows)]
 extern "system" {
-    fn GetLogicalProcessorInformationEx(
-        relationship_type: u32,
-        buffer: *mut u8,
-        returned_length: *mut u32,
-    ) -> i32;
     fn GetCurrentThread() -> isize;
     fn SetThreadAffinityMask(thread: isize, thread_affinity_mask: usize) -> usize;
     fn SetThreadGroupAffinity(
@@ -120,145 +152,6 @@ extern "system" {
         previous_group_affinity: *mut WinGroupAffinity,
     ) -> i32;
     fn GetCurrentProcessorNumberEx(proc_number: *mut WinProcessorNumber);
-}
-
-static PHYSICAL_CORE_TOPOLOGY: OnceLock<Vec<PhysicalCoreAffinity>> = OnceLock::new();
-
-/// Discovers every distinct physical CPU core via Windows
-/// `GetLogicalProcessorInformationEx(RelationProcessorCore)`, picking strictly the lowest
-/// logical processor bit per physical core to eliminate SMT execution-port contention.
-pub fn query_physical_core_topology() -> &'static [PhysicalCoreAffinity] {
-    PHYSICAL_CORE_TOPOLOGY.get_or_init(probe_physical_core_topology)
-}
-
-#[cfg(windows)]
-fn probe_physical_core_topology() -> Vec<PhysicalCoreAffinity> {
-    const RELATION_PROCESSOR_CORE: u32 = 0;
-    // Offset of GroupMask[0] inside SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX:
-    //   0..4:  Relationship (u32)
-    //   4..8:  Size (u32)
-    //   8:     Processor.Flags (u8)
-    //   9:     Processor.EfficiencyClass (u8)
-    //   10..30: Processor.Reserved ([u8; 20])
-    //   30..32: Processor.GroupCount (u16)
-    //   32..:   Processor.GroupMask[GroupCount] (WinGroupAffinity)
-    const GROUP_MASK_OFFSET: usize = 32;
-    let ga_size = std::mem::size_of::<WinGroupAffinity>();
-
-    let mut needed: u32 = 0;
-    unsafe {
-        let _ = GetLogicalProcessorInformationEx(
-            RELATION_PROCESSOR_CORE,
-            std::ptr::null_mut(),
-            &mut needed,
-        );
-    }
-
-    if needed as usize >= GROUP_MASK_OFFSET + ga_size {
-        // 8-byte aligned backing storage for safe GROUP_AFFINITY reads
-        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
-        let mut aligned_buf = vec![0u64; words];
-        let mut actual_bytes = (words * std::mem::size_of::<u64>()) as u32;
-        let ok = unsafe {
-            GetLogicalProcessorInformationEx(
-                RELATION_PROCESSOR_CORE,
-                aligned_buf.as_mut_ptr() as *mut u8,
-                &mut actual_bytes,
-            )
-        };
-        if ok != 0 {
-            let valid_bytes = (actual_bytes as usize).min(words * std::mem::size_of::<u64>());
-            let bytes = unsafe {
-                std::slice::from_raw_parts(aligned_buf.as_ptr() as *const u8, valid_bytes)
-            };
-            let mut cores = Vec::new();
-            let mut offset = 0usize;
-            while offset + 8 <= valid_bytes {
-                let relationship = u32::from_ne_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ]);
-                let rec_size = u32::from_ne_bytes([
-                    bytes[offset + 4],
-                    bytes[offset + 5],
-                    bytes[offset + 6],
-                    bytes[offset + 7],
-                ]) as usize;
-                if rec_size < 8 || offset + rec_size > valid_bytes {
-                    break;
-                }
-                if relationship == RELATION_PROCESSOR_CORE
-                    && rec_size >= GROUP_MASK_OFFSET + ga_size
-                {
-                    let efficiency_class = bytes[offset + 9];
-                    let group_count =
-                        u16::from_ne_bytes([bytes[offset + 30], bytes[offset + 31]]) as usize;
-                    if group_count >= 1 {
-                        let ga = unsafe {
-                            std::ptr::read_unaligned(
-                                bytes.as_ptr().add(offset + GROUP_MASK_OFFSET)
-                                    as *const WinGroupAffinity,
-                            )
-                        };
-                        if ga.mask != 0 {
-                            // Strictly lowest logical bit -> skips SMT sibling(s)
-                            let primary_bit = ga.mask & ga.mask.wrapping_neg();
-                            cores.push(PhysicalCoreAffinity {
-                                group: ga.group,
-                                mask: primary_bit,
-                                efficiency_class,
-                                smt_siblings: ga.mask.count_ones().max(1),
-                            });
-                        }
-                    }
-                }
-                offset += rec_size;
-            }
-            if !cores.is_empty() {
-                // Prioritize highest EfficiencyClass (P-cores first on hybrid CPUs),
-                // then ascending (group, mask) -> deterministic 0, 2, 4, ... on Zen 5!
-                cores.sort_unstable_by(|a, b| {
-                    b.efficiency_class
-                        .cmp(&a.efficiency_class)
-                        .then_with(|| a.group.cmp(&b.group))
-                        .then_with(|| a.mask.cmp(&b.mask))
-                });
-                return cores;
-            }
-        }
-    }
-
-    fallback_physical_topology()
-}
-
-#[cfg(not(windows))]
-fn probe_physical_core_topology() -> Vec<PhysicalCoreAffinity> {
-    fallback_physical_topology()
-}
-
-fn fallback_physical_topology() -> Vec<PhysicalCoreAffinity> {
-    let f = detect_cpu_features();
-    if !f.physical_core_masks.is_empty() {
-        f.physical_core_masks
-            .iter()
-            .copied()
-            .map(|mask| PhysicalCoreAffinity {
-                group: 0,
-                mask,
-                efficiency_class: 0,
-                smt_siblings: 1,
-            })
-            .collect()
-    } else {
-        vec![PhysicalCoreAffinity {
-            group: 0,
-            mask: 1,
-            efficiency_class: 0,
-            smt_siblings: 1,
-        }]
-    }
 }
 
 /// Returns `(processor_group, logical_processor_number)` for the calling OS thread.
@@ -424,6 +317,7 @@ impl SpinPool {
             mask: 0,
             efficiency_class: 0,
             smt_siblings: 1,
+            logical_cpu_id: 0,
         };
 
         let mut pinned_affinities = Vec::with_capacity(config.num_threads);
@@ -472,7 +366,7 @@ impl SpinPool {
             let shared_clone = shared.clone();
             let core_aff = shared.pinned_affinities[worker_id];
             match thread::Builder::new()
-                .name(format!("oflo-zen5-{worker_id}"))
+                .name(format!("oflo-cpu-{worker_id}"))
                 .spawn(move || worker_loop(shared_clone, bg_idx, worker_id, core_aff))
             {
                 Ok(handle) => {
@@ -961,5 +855,27 @@ mod tests {
             }
         });
         assert_eq!(sum.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn spin_pool_calibrates_hot_spin_window_near_250us() {
+        let t0 = Instant::now();
+        let iters = calibrate_hot_spin_iters_uncached();
+        let calib_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert!(
+            (MIN_CALIBRATED_HOT_SPIN_ITERS..=MAX_CALIBRATED_HOT_SPIN_ITERS).contains(&iters),
+            "calibrated hot_spin_iters out of bounds: {iters}"
+        );
+        assert!(
+            calib_ms < 50.0,
+            "200 us spin calibration took unexpectedly long: {calib_ms:.2} ms"
+        );
+        let cfg = PoolConfig::default();
+        assert_eq!(cfg.hot_spin_iters, calibrated_hot_spin_iters());
+        assert!(cfg.warm_spin_iters >= 250);
+        eprintln!(
+            "[oflo-cpu] Startup spin calibration: hot_spin_iters={iters} (warm={}) calibrated in {calib_ms:.3} ms",
+            cfg.warm_spin_iters
+        );
     }
 }

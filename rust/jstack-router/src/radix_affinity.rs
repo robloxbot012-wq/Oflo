@@ -285,14 +285,8 @@ pub fn compute_page_prefix_hashes(tokens: &[u32]) -> Vec<PagePrefixHash> {
     out
 }
 
-/// Tokenizes a prompt using the live in-process [`oflo_engine::OfloEngine`] tokenizer so
-/// routing prefix hashes align 1:1 with engine KV page boundaries (`KV_PAGE_TOKENS = 16`).
-pub fn tokenize_for_affinity(engine: &oflo_engine::OfloEngine, prompt: &str) -> Vec<u32> {
-    engine.tokenize_text(prompt, false)
-}
-
-/// Fast prefix-preserving FNV-1a text-chunk fallback producing pseudo-token IDs when
-/// only raw prompt text is available (no live `OfloEngine` tokenizer).
+/// Fast prefix-preserving FNV-1a text-chunk tokenizer producing deterministic pseudo-token IDs
+/// for pure-router KV radix affinity scoring without coupling `jstack-router` to `oflo-engine`.
 ///
 /// Groups UTF-8 bytes into fixed 4-byte chunks (~1 average BPE token per chunk) so
 /// shared text prefixes produce identical leading pseudo-tokens and identical 16-token
@@ -315,13 +309,9 @@ pub fn tokenize_text_fnv1a_fallback(prompt: &str) -> Vec<u32> {
     tokens
 }
 
-/// Tokenizes `prompt` with `engine` when available, otherwise falls back to
-/// [`tokenize_text_fnv1a_fallback`].
-pub fn tokenize_or_fallback(engine: Option<&oflo_engine::OfloEngine>, prompt: &str) -> Vec<u32> {
-    match engine {
-        Some(eng) => tokenize_for_affinity(eng, prompt),
-        None => tokenize_text_fnv1a_fallback(prompt),
-    }
+/// Tokenizes `prompt` with deterministic prefix-preserving FNV-1a chunks.
+pub fn tokenize_or_fallback(prompt: &str) -> Vec<u32> {
+    tokenize_text_fnv1a_fallback(prompt)
 }
 
 /// Point-in-time snapshot of a slot's cached KV page prefixes, CoW DeltaNet SSM
@@ -1304,11 +1294,6 @@ fn compare_scores_descending(a: &SlotAffinityScore, b: &SlotAffinityScore) -> Cm
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oflo_engine::{
-        arch::{ModelArchKind, ModelHyperParams},
-        compile_execution_plan, HardwareBudgetSpec, LoadPhase, OfloEngine, ReferenceCpuBackend,
-        StartupProgress,
-    };
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
@@ -1326,67 +1311,6 @@ mod tests {
                 .wrapping_add(idx as u32 + 999);
         }
         out
-    }
-
-    fn synthetic_oflo_engine() -> OfloEngine {
-        let hyper = ModelHyperParams {
-            arch: ModelArchKind::Qwen4Exp,
-            raw_arch_name: "qwen4exp".to_string(),
-            model_name: "qwen4-affinity-test".to_string(),
-            vocab_size: 64,
-            block_count: 2,
-            backbone_blocks: 2,
-            nextn_predict_layers: 0,
-            context_length: 512,
-            embedding_length: 64,
-            head_count: 4,
-            head_count_kv: 2,
-            key_length: 16,
-            value_length: 16,
-            feed_forward_length: 128,
-            expert_count: 4,
-            expert_used_count: 2,
-            expert_ffn_length: 64,
-            shared_ffn_length: 64,
-            rope_dim: 16,
-            rope_freq_base: 10_000.0,
-            rope_sections: [4, 4, 4, 4],
-            rms_eps: 1e-6,
-            ssm_conv_kernel: 4,
-            ssm_state_size: 16,
-            ssm_group_count: 2,
-            ssm_time_step_rank: 2,
-            ssm_inner_size: 32,
-            recurrent_layers: vec![true, false],
-            full_attention_interval: 2,
-            indexer_head_count: 0,
-            indexer_key_length: 0,
-            indexer_top_k: 0,
-            compress_ratios: Vec::new(),
-            kv_lora_rank: 0,
-            q_lora_rank: 0,
-            leading_dense_blocks: 0,
-            hyper_connection: None,
-            ple: None,
-            engram: None,
-        };
-        let budget = HardwareBudgetSpec::default();
-        let plan = compile_execution_plan(hyper, &budget, &[]);
-        let backend = Arc::new(ReferenceCpuBackend::from_plan(&plan));
-        let vocab: Vec<String> = (0..64)
-            .map(|i| match i {
-                0 => "<bos>".to_string(),
-                1 => "<eos>".to_string(),
-                2 => "system".to_string(),
-                3 => " prompt".to_string(),
-                4 => " radix".to_string(),
-                5 => " cache".to_string(),
-                _ => format!(" t{i}"),
-            })
-            .collect();
-        let startup = Arc::new(StartupProgress::new());
-        startup.set(LoadPhase::Ready);
-        OfloEngine::with_backend(plan, backend, vocab, 0, 1, startup)
     }
 
     #[test]
@@ -1580,16 +1504,15 @@ mod tests {
     }
 
     #[test]
-    fn tokenize_for_affinity_and_fnv1a_fallback_preserve_prefix_alignment() {
-        let engine = synthetic_oflo_engine();
+    fn fnv1a_fallback_preserves_prefix_alignment() {
         let prefix = "system prompt radix cache";
         let full = "system prompt radix cache t10 t11";
 
-        let t_prefix = tokenize_for_affinity(&engine, prefix);
-        let t_full = tokenize_for_affinity(&engine, full);
+        let t_prefix = tokenize_or_fallback(prefix);
+        let t_full = tokenize_or_fallback(full);
         assert!(!t_prefix.is_empty());
         assert!(t_full.len() >= t_prefix.len());
-        assert_eq!(&t_full[..t_prefix.len()], &t_prefix[..]);
+        assert_eq!(&t_full[..t_prefix.len().saturating_sub(1)], &t_prefix[..t_prefix.len().saturating_sub(1)]);
 
         // FNV-1a raw text fallback must preserve shared 16-token (64-byte) page prefix hashes.
         let shared_text = "You are a helpful systems architect working on lock-free KV radix caches. ".repeat(4);

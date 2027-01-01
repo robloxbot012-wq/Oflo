@@ -14,9 +14,9 @@
 //!   execution contract across local and `oflo-rpc` cluster peers.
 
 use crate::arch::deepseek41::DeepSeek41EngramConfig;
-use crate::arch::muse_glimmer::{MUSE_GLIMMER_POST_NORM_EPS, MUSE_GLIMMER_SWA_PERIOD};
 use crate::arch::{
-    ModelArchKind, MoeGatingFunc, MoeRouterConfig, RopePairing, RopeScaling, RopeSpec,
+    GgufArchHints, ModelArchKind, MoeGatingFunc, MoeRouterConfig, RopePairing, RopeScaling,
+    RopeSpec,
 };
 use crate::startup::GgufTensorMeta;
 use oflo_gguf::{GgufModelMeta, GgufValue};
@@ -107,6 +107,63 @@ impl std::error::Error for ModelContractError {}
 pub struct NormSpec {
     pub eps: f32,
     pub weight_offset: f32,
+}
+
+/// Full layer normalization kind distinguishing RMSNorm from mean-centering LayerNorm
+/// (with optional learned bias tensor).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum NormKind {
+    RmsNorm {
+        eps: f32,
+        weight_offset: f32,
+    },
+    LayerNorm {
+        eps: f32,
+        bias: Option<TensorId>,
+    },
+}
+
+impl NormKind {
+    #[inline]
+    pub const fn eps(self) -> f32 {
+        match self {
+            Self::RmsNorm { eps, .. } | Self::LayerNorm { eps, .. } => eps,
+        }
+    }
+
+    #[inline]
+    pub const fn to_norm_spec(self) -> NormSpec {
+        match self {
+            Self::RmsNorm { eps, weight_offset } => NormSpec { eps, weight_offset },
+            Self::LayerNorm { eps, .. } => NormSpec {
+                eps,
+                weight_offset: 0.0,
+            },
+        }
+    }
+
+    #[inline]
+    pub const fn is_layer_norm(self) -> bool {
+        matches!(self, Self::LayerNorm { .. })
+    }
+}
+
+/// Feed-forward activation function kind for dense and MoE layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FfnActivationKind {
+    SwiGlu,
+    GeGlu,
+    Gelu,
+    Silu,
+}
+
+impl FfnActivationKind {
+    /// Returns `true` for 2-matrix ungated MLP activations (`Gelu`, `Silu`) that do not use a
+    /// separate gate projection (`ffn_gate`).
+    #[inline]
+    pub const fn is_ungated(self) -> bool {
+        matches!(self, Self::Gelu | Self::Silu)
+    }
 }
 
 /// Per-head QK-Norm specification.
@@ -391,12 +448,18 @@ pub struct ValidatedLayerContract {
     pub layer_idx: usize,
     pub attn_norm: TensorId,
     pub attn_norm_spec: NormSpec,
-    /// Pre-FFN norm (note: on GLM-4.5 MoE this binds `blk.{l}.post_attention_norm.weight`!).
+    pub attn_norm_kind: NormKind,
+    /// Pre-FFN norm (note: on GLM-4.5 MoE / Qwen3.5 this binds `blk.{l}.post_attention_norm.weight`).
     pub ffn_norm: TensorId,
     pub ffn_norm_spec: NormSpec,
+    pub ffn_norm_kind: NormKind,
     pub post_norm: PostNormMode,
     pub mixer: ValidatedMixer,
     pub ffn: ValidatedFfn,
+    pub ffn_activation: FfnActivationKind,
+    pub ffn_gate_bias: Option<TensorId>,
+    pub ffn_up_bias: Option<TensorId>,
+    pub ffn_down_bias: Option<TensorId>,
 }
 
 /// Complete, immutable, parse-don't-validate execution contract for an entire GGUF model.
@@ -410,7 +473,7 @@ pub struct ValidatedModelContract {
     pub context_length: usize,
     /// Optional embedding multiplier (`sqrt(d_emb)` for Gemma, `1.0` otherwise).
     pub embd_scale: f32,
-    /// Muse-Glimmer unweighted RMSNorm on embeddings before layer 0.
+    /// Unweighted RMSNorm on embeddings before layer 0 (when architecture requires it).
     pub embd_unweighted_rms_norm: bool,
     pub rms_eps: f32,
     pub norm_weight_offset: f32,
@@ -424,6 +487,7 @@ pub struct ValidatedModelContract {
     pub tok_embd: TensorId,
     pub output_norm: TensorId,
     pub output_norm_spec: NormSpec,
+    pub output_norm_kind: NormKind,
     pub lm_head: TensorId,
     pub logit_scale: f32,
     pub final_logit_softcap: f32,
@@ -454,18 +518,48 @@ pub struct ContractValidator;
 
 impl ContractValidator {
     /// Validates every required tensor, shape, quant capability, and architecture invariant,
-    /// reconciling missing GGUF metadata (e.g., `kv_lora_rank == 0` and 3D `attn_k_b`/`attn_v_b`
-    /// orientation) directly from tensor dimensions, and computing a deterministic SHA-256
-    /// `contract_digest`.
+    /// reconciling missing GGUF metadata (e.g., `kv_lora_rank == 0`, 3D `attn_k_b`/`attn_v_b`
+    /// orientation, unfused per-expert MoE layouts, LayerNorm biases, and GELU/GeGLU MLPs)
+    /// directly from tensor dimensions, and computing a deterministic SHA-256 `contract_digest`.
     pub fn validate(
         input: ContractValidationInput<'_>,
     ) -> Result<ValidatedModelContract, ModelContractError> {
-        let meta = input.meta;
-        let arch = ModelArchKind::from_gguf_arch(&meta.architecture)
-            .map_err(|_| ModelContractError::UnsupportedArchitecture(meta.architecture.clone()))?;
+        Self::validate_with_hints(input, None)
+    }
 
-        let d_emb = meta.embedding_length as usize;
-        let n_layer = meta.block_count as usize;
+    /// Same as [`Self::validate`], accepting precomputed [`GgufArchHints`] from `startup.rs`
+    /// so discovery and contract validation classify arbitrary/general GGUF architectures
+    /// identically.
+    pub fn validate_with_hints(
+        input: ContractValidationInput<'_>,
+        explicit_hints: Option<GgufArchHints>,
+    ) -> Result<ValidatedModelContract, ModelContractError> {
+        let meta = input.meta;
+        let raw_arch = meta.architecture.as_str();
+        let arch = resolve_arch_with_structural_fallback(
+            raw_arch,
+            meta,
+            input.raw_kv,
+            input.tensor_index,
+            explicit_hints,
+        )?;
+
+        let inferred_d_emb = input
+            .tensor_index
+            .get("token_embd.weight")
+            .and_then(|t| t.dims.first().copied())
+            .unwrap_or(0) as usize;
+        let d_emb = if meta.embedding_length > 0 {
+            meta.embedding_length as usize
+        } else {
+            inferred_d_emb
+        };
+        let inferred_n_layer = infer_block_count_from_tensors(input.tensor_index);
+        let n_layer = if meta.block_count > 0 {
+            meta.block_count as usize
+        } else {
+            inferred_n_layer
+        };
         if d_emb == 0 || n_layer == 0 {
             return Err(ModelContractError::InvalidGeometry(format!(
                 "embedding_length={d_emb}, block_count={n_layer} must be > 0"
@@ -487,14 +581,23 @@ impl ContractValidator {
 
         let output_norm = binder.require("output_norm", "output_norm.weight")?;
         binder.expect_1d(output_norm, d_emb)?;
+        let output_norm_bias = binder.optional("output_norm.bias")?;
+        if let Some(bias_id) = output_norm_bias {
+            binder.expect_1d(bias_id, d_emb)?;
+        }
         let lm_head = match binder.optional("output.weight")? {
             Some(id) => id,
             None => tok_embd, // Tied embeddings
         };
 
-        let raw_arch = meta.architecture.as_str();
         let rms_eps = kv_arch_f32(input.raw_kv, raw_arch, "attention.layer_norm_rms_epsilon")
+            .or_else(|| kv_arch_f32(input.raw_kv, raw_arch, "attention.layer_norm_epsilon"))
             .unwrap_or(1e-5);
+        let ln_eps = kv_arch_f32(input.raw_kv, raw_arch, "attention.layer_norm_epsilon")
+            .or_else(|| kv_arch_f32(input.raw_kv, raw_arch, "attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-5);
+        let default_is_layernorm = arch_defaults_to_layernorm(raw_arch, input.raw_kv);
+
         // Upstream llama.cpp GGUF conversion folds `+1.0` into Gemma norm weights by default;
         // only apply an additive `+1.0` offset if a GGUF explicitly signals unfolded weights.
         let norm_weight_offset = if arch == ModelArchKind::Gemma
@@ -504,12 +607,21 @@ impl ContractValidator {
         } else {
             0.0
         };
+        let output_norm_kind = resolve_norm_kind(
+            output_norm_bias,
+            default_is_layernorm,
+            ln_eps,
+            rms_eps,
+            norm_weight_offset,
+        );
         let embd_scale = if arch == ModelArchKind::Gemma {
             (d_emb as f32).sqrt()
         } else {
             1.0
         };
-        let embd_unweighted_rms_norm = arch == ModelArchKind::MuseGlimmer;
+        let embd_unweighted_rms_norm = arch == ModelArchKind::MuseGlimmer
+            || kv_arch_bool(input.raw_kv, raw_arch, "embedding_unweighted_rms_norm")
+                .unwrap_or(false);
 
         let rope_freq_base =
             kv_arch_f32(input.raw_kv, raw_arch, "rope.freq_base").unwrap_or(10_000.0);
@@ -585,6 +697,8 @@ impl ContractValidator {
                     il,
                     d_emb,
                     rms_eps,
+                    ln_eps,
+                    default_is_layernorm,
                     norm_weight_offset,
                     rope_freq_base,
                     rope_freq_base_swa,
@@ -613,10 +727,8 @@ impl ContractValidator {
             per_layer_tok_embd,
             tok_embd,
             output_norm,
-            output_norm_spec: NormSpec {
-                eps: rms_eps,
-                weight_offset: norm_weight_offset,
-            },
+            output_norm_spec: output_norm_kind.to_norm_spec(),
+            output_norm_kind,
             lm_head,
             logit_scale,
             final_logit_softcap,
@@ -627,6 +739,279 @@ impl ContractValidator {
         };
         contract.contract_digest = compute_contract_digest(&contract);
         Ok(contract)
+    }
+}
+
+fn infer_block_count_from_tensors(tensor_index: &HashMap<String, GgufTensorMeta>) -> usize {
+    let mut max_plus_one = 0usize;
+    for name in tensor_index.keys() {
+        if let Some(rest) = name.strip_prefix("blk.") {
+            if let Some((num_str, _)) = rest.split_once('.') {
+                if let Ok(idx) = num_str.parse::<usize>() {
+                    max_plus_one = max_plus_one.max(idx + 1);
+                }
+            }
+        }
+    }
+    max_plus_one
+}
+
+fn infer_expert_count_from_tensors(tensor_index: &HashMap<String, GgufTensorMeta>) -> usize {
+    let mut best = 0usize;
+    for (name, t) in tensor_index {
+        if name.ends_with(".ffn_gate_exps.weight") {
+            if let Some(&n) = t.dims.get(2) {
+                best = best.max(n as usize);
+            }
+        } else if name.ends_with(".ffn_gate_inp.weight") {
+            if let Some(&n) = t.dims.get(1) {
+                best = best.max(n as usize);
+            }
+        } else if let Some(rest) = name.strip_prefix("blk.") {
+            for pat in [".ffn_gate.", ".ffn_gate_exp."] {
+                if let Some(pos) = rest.find(pat) {
+                    let tail = &rest[pos + pat.len()..];
+                    if let Some(id_str) = tail.strip_suffix(".weight") {
+                        if let Ok(eid) = id_str.parse::<usize>() {
+                            best = best.max(eid + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn infer_kv_lora_rank_from_tensors(tensor_index: &HashMap<String, GgufTensorMeta>) -> usize {
+    for (name, t) in tensor_index {
+        if name.ends_with(".attn_kv_a_norm.weight") && !name.contains("hc_attn") {
+            if let Some(&d) = t.dims.first() {
+                if d > 0 {
+                    return d as usize;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn has_complete_transformer_tensor_layout(tensor_index: &HashMap<String, GgufTensorMeta>) -> bool {
+    let has_io = tensor_index.contains_key("token_embd.weight")
+        && tensor_index.contains_key("output_norm.weight");
+    let has_norms = tensor_index.contains_key("blk.0.attn_norm.weight")
+        && (tensor_index.contains_key("blk.0.ffn_norm.weight")
+            || tensor_index.contains_key("blk.0.post_attention_norm.weight"));
+    let has_mixer = tensor_index.contains_key("blk.0.attn_q.weight")
+        || tensor_index.contains_key("blk.0.attn_q_a.weight")
+        || tensor_index.contains_key("blk.0.attn_kv_a_mqa.weight")
+        || tensor_index.contains_key("blk.0.ssm_out.weight");
+    has_io && has_norms && has_mixer
+}
+
+fn resolve_arch_with_structural_fallback(
+    raw_arch: &str,
+    meta: &GgufModelMeta,
+    raw_kv: &FxHashMap<String, GgufValue>,
+    tensor_index: &HashMap<String, GgufTensorMeta>,
+    explicit_hints: Option<GgufArchHints>,
+) -> Result<ModelArchKind, ModelContractError> {
+    // Structural DeepSeek-V4.1 mHC+sinks signature
+    if tensor_index.contains_key("blk.0.hc_attn_fn.weight")
+        && tensor_index.contains_key("blk.0.attn_sinks.weight")
+    {
+        return Ok(ModelArchKind::DeepSeek41);
+    }
+
+    let inferred_blocks = infer_block_count_from_tensors(tensor_index);
+    let inferred_d_emb = tensor_index
+        .get("token_embd.weight")
+        .and_then(|t| t.dims.first().copied())
+        .unwrap_or(0) as usize;
+    let inferred_experts = infer_expert_count_from_tensors(tensor_index);
+    let inferred_kv_lora = if tensor_index.keys().any(|k| k.ends_with(".attn_kv_a_mqa.weight")) {
+        infer_kv_lora_rank_from_tensors(tensor_index)
+    } else {
+        0
+    };
+    let has_recurrent_layers = tensor_index.keys().any(|k| k.ends_with(".ssm_out.weight"));
+    let has_qk_norm_tensors = tensor_index
+        .keys()
+        .any(|k| k.ends_with(".attn_q_norm.weight") || k.ends_with(".attn_k_norm.weight"));
+
+    let kv_has_std_keys = kv_arch_u32(raw_kv, raw_arch, "block_count").unwrap_or(0) > 0
+        && kv_arch_u32(raw_kv, raw_arch, "embedding_length").unwrap_or(0) > 0
+        && kv_arch_u32(raw_kv, raw_arch, "attention.head_count").unwrap_or(0) > 0;
+    let structural_ok = has_complete_transformer_tensor_layout(tensor_index);
+
+    let hints = if let Some(h) = explicit_hints {
+        GgufArchHints {
+            block_count: if h.block_count > 0 {
+                h.block_count
+            } else {
+                (meta.block_count as usize).max(inferred_blocks)
+            },
+            embedding_length: if h.embedding_length > 0 {
+                h.embedding_length
+            } else {
+                (meta.embedding_length as usize).max(inferred_d_emb)
+            },
+            head_count: if h.head_count > 0 {
+                h.head_count
+            } else {
+                meta.head_count as usize
+            },
+            expert_count: h
+                .expert_count
+                .max(meta.expert_count as usize)
+                .max(inferred_experts),
+            kv_lora_rank: h
+                .kv_lora_rank
+                .max(meta.kv_lora_rank as usize)
+                .max(inferred_kv_lora),
+            has_recurrent_layers: h.has_recurrent_layers || has_recurrent_layers,
+            has_qk_norm_tensors: h.has_qk_norm_tensors || has_qk_norm_tensors,
+        }
+    } else if kv_has_std_keys || structural_ok {
+        let block_count = if meta.block_count > 0 {
+            meta.block_count as usize
+        } else {
+            inferred_blocks
+        };
+        let embedding_length = if meta.embedding_length > 0 {
+            meta.embedding_length as usize
+        } else {
+            inferred_d_emb
+        };
+        let head_count = if meta.head_count > 0 {
+            meta.head_count as usize
+        } else if structural_ok {
+            1
+        } else {
+            0
+        };
+        GgufArchHints {
+            block_count,
+            embedding_length,
+            head_count,
+            expert_count: (meta.expert_count as usize).max(inferred_experts),
+            kv_lora_rank: (meta.kv_lora_rank as usize).max(inferred_kv_lora),
+            has_recurrent_layers,
+            has_qk_norm_tensors,
+        }
+    } else {
+        GgufArchHints {
+            expert_count: (meta.expert_count as usize).max(inferred_experts),
+            kv_lora_rank: (meta.kv_lora_rank as usize).max(inferred_kv_lora),
+            has_recurrent_layers,
+            has_qk_norm_tensors,
+            ..GgufArchHints::default()
+        }
+    };
+
+    ModelArchKind::from_gguf_arch_with_hints(raw_arch, hints)
+        .map_err(|_| ModelContractError::UnsupportedArchitecture(raw_arch.to_string()))
+}
+
+fn arch_defaults_to_layernorm(raw_arch: &str, raw_kv: &FxHashMap<String, GgufValue>) -> bool {
+    let has_ln_eps = kv_arch_f32(raw_kv, raw_arch, "attention.layer_norm_epsilon").is_some();
+    let has_rms_eps = kv_arch_f32(raw_kv, raw_arch, "attention.layer_norm_rms_epsilon").is_some();
+    if has_ln_eps && !has_rms_eps {
+        return true;
+    }
+    let lower = raw_arch.trim().to_ascii_lowercase();
+    lower.starts_with("gpt2")
+        || lower.starts_with("gptj")
+        || lower.starts_with("gptneox")
+        || lower.starts_with("opt")
+        || lower.starts_with("bloom")
+        || lower.starts_with("falcon")
+        || lower.starts_with("starcoder")
+        || lower == "phi2"
+        || lower.starts_with("phi2")
+        || lower.starts_with("bert")
+        || lower.starts_with("nomic-bert")
+        || lower.starts_with("mpt")
+}
+
+#[inline]
+fn resolve_norm_kind(
+    bias: Option<TensorId>,
+    default_is_layernorm: bool,
+    ln_eps: f32,
+    rms_eps: f32,
+    weight_offset: f32,
+) -> NormKind {
+    if bias.is_some() || default_is_layernorm {
+        NormKind::LayerNorm { eps: ln_eps, bias }
+    } else {
+        NormKind::RmsNorm {
+            eps: rms_eps,
+            weight_offset,
+        }
+    }
+}
+
+fn kv_arch_str<'a>(
+    raw_kv: &'a FxHashMap<String, GgufValue>,
+    arch: &str,
+    suffix: &str,
+) -> Option<&'a str> {
+    kv_arch_value(raw_kv, arch, suffix).and_then(GgufValue::as_str)
+}
+
+fn kv_arch_bool_vec(raw_kv: &FxHashMap<String, GgufValue>, arch: &str, suffix: &str) -> Vec<bool> {
+    kv_arch_value(raw_kv, arch, suffix)
+        .and_then(GgufValue::as_array)
+        .map(|arr| arr.iter().filter_map(GgufValue::as_bool).collect())
+        .unwrap_or_default()
+}
+
+fn resolve_ffn_activation(
+    arch: ModelArchKind,
+    raw_kv: &FxHashMap<String, GgufValue>,
+    raw_arch: &str,
+    is_gated: bool,
+) -> FfnActivationKind {
+    for key in [
+        "feed_forward_activation",
+        "ffn_activation",
+        "activation_function",
+        "hidden_act",
+    ] {
+        if let Some(act) = kv_arch_str(raw_kv, raw_arch, key) {
+            let lower = act.trim().to_ascii_lowercase();
+            if lower.contains("geglu") || (is_gated && lower.contains("gelu")) {
+                return FfnActivationKind::GeGlu;
+            }
+            if lower.contains("swiglu") {
+                return FfnActivationKind::SwiGlu;
+            }
+            if lower.contains("gelu") {
+                return FfnActivationKind::Gelu;
+            }
+            if lower.contains("silu") || lower.contains("swish") {
+                return if is_gated {
+                    FfnActivationKind::SwiGlu
+                } else {
+                    FfnActivationKind::Silu
+                };
+            }
+        }
+    }
+    if is_gated {
+        if arch == ModelArchKind::Gemma {
+            FfnActivationKind::GeGlu
+        } else {
+            FfnActivationKind::SwiGlu
+        }
+    } else {
+        let lower = raw_arch.trim().to_ascii_lowercase();
+        if lower.starts_with("nemotron") {
+            FfnActivationKind::Silu
+        } else {
+            FfnActivationKind::Gelu
+        }
     }
 }
 
@@ -1212,8 +1597,16 @@ fn validate_dsv41_layers(
                 eps: rms_eps,
                 weight_offset: 0.0,
             },
+            attn_norm_kind: NormKind::RmsNorm {
+                eps: rms_eps,
+                weight_offset: 0.0,
+            },
             ffn_norm,
             ffn_norm_spec: NormSpec {
+                eps: rms_eps,
+                weight_offset: 0.0,
+            },
+            ffn_norm_kind: NormKind::RmsNorm {
                 eps: rms_eps,
                 weight_offset: 0.0,
             },
@@ -1288,6 +1681,10 @@ fn validate_dsv41_layers(
                 shared,
                 swiglu_clamp_shexp: clamp_shexp,
             },
+            ffn_activation: FfnActivationKind::SwiGlu,
+            ffn_gate_bias: None,
+            ffn_up_bias: None,
+            ffn_down_bias: None,
         });
     }
     Ok(())
@@ -1307,62 +1704,75 @@ fn validate_non_dsv41_layer(
     il: usize,
     d_emb: usize,
     rms_eps: f32,
+    ln_eps: f32,
+    default_is_layernorm: bool,
     norm_weight_offset: f32,
     rope_freq_base: f32,
     rope_freq_base_swa: f32,
 ) -> Result<ValidatedLayerContract, ModelContractError> {
     let attn_norm = binder.require("attn_norm", &format!("blk.{il}.attn_norm.weight"))?;
     binder.expect_1d(attn_norm, d_emb)?;
+    let attn_norm_bias = binder.optional(&format!("blk.{il}.attn_norm.bias"))?;
+    if let Some(bias_id) = attn_norm_bias {
+        binder.expect_1d(bias_id, d_emb)?;
+    }
+    let attn_norm_kind = resolve_norm_kind(
+        attn_norm_bias,
+        default_is_layernorm,
+        ln_eps,
+        rms_eps,
+        norm_weight_offset,
+    );
 
-    // Note: GLM-4.5 MoE (`glm4-moe.cpp:365`) and Qwen3.5 (`qwen35.cpp:75`) use
-    // `post_attention_norm.weight` as the pre-FFN norm!
-    let (ffn_norm, post_norm) = if matches!(arch, ModelArchKind::Glm4Moe | ModelArchKind::Qwen35) {
-        let pan = binder.optional(&format!("blk.{il}.post_attention_norm.weight"))?;
-        let fn_id = match pan {
-            Some(id) => id,
-            None => binder.require("ffn_norm", &format!("blk.{il}.ffn_norm.weight"))?,
-        };
-        binder.expect_1d(fn_id, d_emb)?;
-        (fn_id, PostNormMode::PreNormOnly)
-    } else if arch == ModelArchKind::MuseGlimmer {
-        let ffn_n = binder.require("ffn_norm", &format!("blk.{il}.ffn_norm.weight"))?;
-        let apn = binder.require(
-            "post_attention_norm",
-            &format!("blk.{il}.post_attention_norm.weight"),
-        )?;
-        let fpn = binder.require("post_ffw_norm", &format!("blk.{il}.post_ffw_norm.weight"))?;
+    // Structural pre-FFN + optional sandwich post-norm detection (zero hardcoded model presets):
+    // - If `ffn_norm` is present and BOTH `post_attention_norm` + `post_ffw_norm` exist -> Sandwich.
+    // - If `ffn_norm` is absent (or GLM-4.5 MoE / Qwen3.5 use `post_attention_norm` as pre-FFN) -> PreNormOnly.
+    let (ffn_norm, ffn_norm_bias, post_norm) = if let Some(ffn_n) =
+        binder.optional(&format!("blk.{il}.ffn_norm.weight"))?
+    {
         binder.expect_1d(ffn_n, d_emb)?;
-        binder.expect_1d(apn, d_emb)?;
-        binder.expect_1d(fpn, d_emb)?;
-        (
-            ffn_n,
-            PostNormMode::Sandwich {
-                attn_post_norm: apn,
-                ffn_post_norm: fpn,
-                eps: MUSE_GLIMMER_POST_NORM_EPS,
-                weight_offset: 0.0,
-            },
-        )
-    } else {
-        let ffn_n = binder.require("ffn_norm", &format!("blk.{il}.ffn_norm.weight"))?;
-        binder.expect_1d(ffn_n, d_emb)?;
+        let ffn_bias = binder.optional(&format!("blk.{il}.ffn_norm.bias"))?;
+        if let Some(bias_id) = ffn_bias {
+            binder.expect_1d(bias_id, d_emb)?;
+        }
         let post = if let (Some(apn), Some(fpn)) = (
             binder.optional(&format!("blk.{il}.post_attention_norm.weight"))?,
             binder.optional(&format!("blk.{il}.post_ffw_norm.weight"))?,
         ) {
             binder.expect_1d(apn, d_emb)?;
             binder.expect_1d(fpn, d_emb)?;
+            let post_eps = kv_arch_f32(raw_kv, raw_arch, "attention.post_norm_epsilon")
+                .or_else(|| kv_arch_f32(raw_kv, raw_arch, "post_norm_epsilon"))
+                .unwrap_or(rms_eps);
             PostNormMode::Sandwich {
                 attn_post_norm: apn,
                 ffn_post_norm: fpn,
-                eps: rms_eps,
+                eps: post_eps,
                 weight_offset: norm_weight_offset,
             }
         } else {
             PostNormMode::PreNormOnly
         };
-        (ffn_n, post)
+        (ffn_n, ffn_bias, post)
+    } else if let Some(pan) = binder.optional(&format!("blk.{il}.post_attention_norm.weight"))? {
+        binder.expect_1d(pan, d_emb)?;
+        let pan_bias = binder.optional(&format!("blk.{il}.post_attention_norm.bias"))?;
+        if let Some(bias_id) = pan_bias {
+            binder.expect_1d(bias_id, d_emb)?;
+        }
+        (pan, pan_bias, PostNormMode::PreNormOnly)
+    } else {
+        let ffn_n = binder.require("ffn_norm", &format!("blk.{il}.ffn_norm.weight"))?;
+        binder.expect_1d(ffn_n, d_emb)?;
+        (ffn_n, None, PostNormMode::PreNormOnly)
     };
+    let ffn_norm_kind = resolve_norm_kind(
+        ffn_norm_bias,
+        default_is_layernorm,
+        ln_eps,
+        rms_eps,
+        norm_weight_offset,
+    );
 
     let n_head = meta.head_count as usize;
     if n_head == 0 {
@@ -1372,7 +1782,9 @@ fn validate_non_dsv41_layer(
     }
 
     // 1. Validate Mixer (DeepSeek MLA vs DeltaNet SSM vs GQA)
-    let mixer = if arch == ModelArchKind::DeepSeek {
+    let mixer = if arch == ModelArchKind::DeepSeek
+        || binder.has(&format!("blk.{il}.attn_kv_a_mqa.weight"))
+    {
         validate_mla_mixer(binder, meta, raw_kv, raw_arch, il, n_head, rope_freq_base)?
     } else if binder.has(&format!("blk.{il}.ssm_out.weight")) {
         validate_deltanet_mixer(binder, meta, il)?
@@ -1393,24 +1805,25 @@ fn validate_non_dsv41_layer(
         )?
     };
 
-    // 2. Validate FFN (MoE vs Dense)
-    let ffn = validate_non_dsv41_ffn(binder, arch, meta, raw_kv, raw_arch, il)?;
+    // 2. Validate FFN (MoE [Packed3D or UnfusedPerExpert] vs Dense [SwiGLU/GeGLU/GELU/SiLU])
+    let (ffn, ffn_activation, ffn_gate_bias, ffn_up_bias, ffn_down_bias) =
+        validate_non_dsv41_ffn(binder, arch, meta, raw_kv, raw_arch, il, d_emb)?;
 
     Ok(ValidatedLayerContract {
         layer_idx: il,
         attn_norm,
-        attn_norm_spec: NormSpec {
-            eps: rms_eps,
-            weight_offset: norm_weight_offset,
-        },
+        attn_norm_spec: attn_norm_kind.to_norm_spec(),
+        attn_norm_kind,
         ffn_norm,
-        ffn_norm_spec: NormSpec {
-            eps: rms_eps,
-            weight_offset: norm_weight_offset,
-        },
+        ffn_norm_spec: ffn_norm_kind.to_norm_spec(),
+        ffn_norm_kind,
         post_norm,
         mixer,
         ffn,
+        ffn_activation,
+        ffn_gate_bias,
+        ffn_up_bias,
+        ffn_down_bias,
     })
 }
 
@@ -1746,11 +2159,7 @@ fn validate_gqa_mixer(
     let k_bias = binder.optional(&format!("blk.{il}.attn_k.bias"))?;
     let v_bias = binder.optional(&format!("blk.{il}.attn_v.bias"))?;
     let wo_bias = binder.optional(&format!("blk.{il}.attn_output.bias"))?;
-    let separate_attn_gate = if arch == ModelArchKind::MuseGlimmer {
-        Some(binder.require("attn_gate", &format!("blk.{il}.attn_gate.weight"))?)
-    } else {
-        binder.optional(&format!("blk.{il}.attn_gate.weight"))?
-    };
+    let separate_attn_gate = binder.optional(&format!("blk.{il}.attn_gate.weight"))?;
 
     let n_kv_head = if meta.head_count_kv > 0 {
         meta.head_count_kv as usize
@@ -1776,21 +2185,30 @@ fn validate_gqa_mixer(
     };
     let gated_q_interleaved = q_rows == 2 * n_head * key_head_dim;
 
-    // Determine SWA / chunked / NoPE patterns
+    // Metadata-driven SWA / chunked / periodic-NoPE pattern (zero hardcoded model presets)
     let is_llama4 = arch == ModelArchKind::Llama4;
-    let is_muse = arch == ModelArchKind::MuseGlimmer;
-    let nope_interval = if is_llama4 {
-        if meta.full_attention_interval > 0 {
-            meta.full_attention_interval as usize
-        } else {
-            4
-        }
-    } else if is_muse {
-        MUSE_GLIMMER_SWA_PERIOD
+    let swa_pattern = kv_arch_bool_vec(raw_kv, raw_arch, "attention.sliding_window_pattern");
+    let explicit_nope_interval = kv_arch_u32(raw_kv, raw_arch, "attention.nope_layer_interval")
+        .or_else(|| kv_arch_u32(raw_kv, raw_arch, "attention.swa_period"))
+        .map(|v| v as usize)
+        .filter(|&v| v > 0);
+    let nope_interval = if let Some(iv) = explicit_nope_interval {
+        iv
+    } else if meta.full_attention_interval > 0 {
+        meta.full_attention_interval as usize
+    } else if is_llama4 || arch == ModelArchKind::MuseGlimmer {
+        4
     } else {
         0
     };
-    let is_nope = nope_interval > 0 && (il + 1).is_multiple_of(nope_interval);
+    let is_nope = if let Some(&is_swa) = swa_pattern.get(il) {
+        !is_swa
+    } else {
+        nope_interval > 0 && (il + 1).is_multiple_of(nope_interval)
+    };
+    let uses_swa_rope_base = kv_arch_f32(raw_kv, raw_arch, "rope.freq_base_swa").is_some()
+        && !is_nope
+        && meta.sliding_window > 0;
 
     let qk_norm = if let (Some(qn), Some(kn)) = (
         binder.optional(&format!("blk.{il}.attn_q_norm.weight"))?,
@@ -1839,7 +2257,7 @@ fn validate_gqa_mixer(
             scaling,
             rope_dim,
             rope_offset: 0,
-            freq_base: if is_muse {
+            freq_base: if uses_swa_rope_base {
                 rope_freq_base_swa
             } else {
                 rope_freq_base
@@ -1850,7 +2268,7 @@ fn validate_gqa_mixer(
         }
     };
 
-    let sliding_window = if meta.sliding_window > 0 && (!is_muse || !is_nope) {
+    let sliding_window = if meta.sliding_window > 0 && !is_nope {
         Some(meta.sliding_window as usize)
     } else {
         None
@@ -1892,6 +2310,7 @@ fn validate_gqa_mixer(
     }))
 }
 
+#[allow(clippy::type_complexity)]
 fn validate_non_dsv41_ffn(
     binder: &mut TensorBinder<'_>,
     arch: ModelArchKind,
@@ -1899,60 +2318,149 @@ fn validate_non_dsv41_ffn(
     raw_kv: &FxHashMap<String, GgufValue>,
     raw_arch: &str,
     il: usize,
-) -> Result<ValidatedFfn, ModelContractError> {
+    d_emb: usize,
+) -> Result<
+    (
+        ValidatedFfn,
+        FfnActivationKind,
+        Option<TensorId>,
+        Option<TensorId>,
+        Option<TensorId>,
+    ),
+    ModelContractError,
+> {
     let has_router = binder.has(&format!("blk.{il}.ffn_gate_inp.weight"));
-    if has_router && meta.expert_count > 1 && il >= meta.leading_dense_block_count as usize {
+    let has_packed_exps = binder.has(&format!("blk.{il}.ffn_gate_exps.weight"));
+    let has_unfused_dot = binder.has(&format!("blk.{il}.ffn_gate.0.weight"));
+    let has_unfused_exp = binder.has(&format!("blk.{il}.ffn_gate_exp.0.weight"));
+    let is_moe_layer = has_router
+        && (has_packed_exps
+            || has_unfused_dot
+            || has_unfused_exp
+            || (meta.expert_count > 1 && il >= meta.leading_dense_block_count as usize));
+
+    if is_moe_layer {
         let router_w = binder.require("ffn_gate_inp", &format!("blk.{il}.ffn_gate_inp.weight"))?;
         let router_bias = binder
             .optional(&format!("blk.{il}.exp_probs_b.bias"))?
-            .or(binder.optional(&format!("blk.{il}.ffn_exp_probs_b.bias"))?);
+            .or(binder.optional(&format!("blk.{il}.ffn_exp_probs_b.bias"))?)
+            .or(binder.optional(&format!("blk.{il}.ffn_gate_inp.bias"))?);
 
-        let n_experts = meta.expert_count as usize;
-        let top_k = (meta.expert_used_count as usize).max(1);
-
-        let (experts, expert_dim) =
-            if let Some(ge) = binder.optional(&format!("blk.{il}.ffn_gate_exps.weight"))? {
-                let ue = binder.require("ffn_up_exps", &format!("blk.{il}.ffn_up_exps.weight"))?;
-                let de =
-                    binder.require("ffn_down_exps", &format!("blk.{il}.ffn_down_exps.weight"))?;
-                let ed = binder.dims(ge).get(1).copied().unwrap_or(0) as usize;
-                (
-                    ExpertStorageBinding::Packed3D {
-                        gate_exps: ge,
-                        up_exps: ue,
-                        down_exps: de,
-                    },
-                    ed,
-                )
+        let router_out_experts = binder.dims(router_w).get(1).copied().unwrap_or(0) as usize;
+        let (experts, n_experts, expert_dim) = if let Some(ge) =
+            binder.optional(&format!("blk.{il}.ffn_gate_exps.weight"))?
+        {
+            let ue = binder.require("ffn_up_exps", &format!("blk.{il}.ffn_up_exps.weight"))?;
+            let de = binder.require("ffn_down_exps", &format!("blk.{il}.ffn_down_exps.weight"))?;
+            let gd = binder.dims(ge).to_vec();
+            let ud = binder.dims(ue).to_vec();
+            let dd = binder.dims(de).to_vec();
+            if gd.len() != 3 || ud.len() != 3 || dd.len() != 3 {
+                return Err(ModelContractError::ShapeMismatch {
+                    tensor: format!("blk.{il}.ffn_gate_exps.weight"),
+                    expected: format!("3D [{d_emb}, expert_dim, n_experts]"),
+                    actual: gd,
+                });
+            }
+            let ed = gd[1] as usize;
+            let n_exp = if meta.expert_count > 1 {
+                meta.expert_count as usize
+            } else if router_out_experts > 1 {
+                router_out_experts
             } else {
-                // Unfused Mixtral per-expert layout (`blk.{il}.ffn_{gate,up,down}.{e}.weight`)
-                let mut g_ids = Vec::with_capacity(n_experts);
-                let mut u_ids = Vec::with_capacity(n_experts);
-                let mut d_ids = Vec::with_capacity(n_experts);
-                for e in 0..n_experts {
-                    g_ids.push(binder.require(
-                        "ffn_gate_exp_e",
-                        &format!("blk.{il}.ffn_gate.{e}.weight"),
-                    )?);
-                    u_ids.push(binder.require(
-                        "ffn_up_exp_e",
-                        &format!("blk.{il}.ffn_up.{e}.weight"),
-                    )?);
-                    d_ids.push(binder.require(
-                        "ffn_down_exp_e",
-                        &format!("blk.{il}.ffn_down.{e}.weight"),
-                    )?);
-                }
-                let ed = binder.dims(g_ids[0]).get(1).copied().unwrap_or(0) as usize;
-                (
-                    ExpertStorageBinding::UnfusedPerExpert {
-                        gate_exps: g_ids,
-                        up_exps: u_ids,
-                        down_exps: d_ids,
-                    },
-                    ed,
-                )
+                gd[2] as usize
             };
+            if gd[2] as usize != n_exp || ud[2] as usize != n_exp || dd[2] as usize != n_exp {
+                return Err(ModelContractError::ShapeMismatch {
+                    tensor: format!("blk.{il}.ffn_gate_exps.weight"),
+                    expected: format!("[{d_emb}, {ed}, {n_exp}]"),
+                    actual: gd,
+                });
+            }
+            if ud[1] as usize != ed || dd[0] as usize != ed {
+                return Err(ModelContractError::ShapeMismatch {
+                    tensor: format!("blk.{il}.ffn_down_exps.weight"),
+                    expected: format!("[{ed}, {d_emb}, {n_exp}]"),
+                    actual: dd,
+                });
+            }
+            (
+                ExpertStorageBinding::Packed3D {
+                    gate_exps: ge,
+                    up_exps: ue,
+                    down_exps: de,
+                },
+                n_exp,
+                ed,
+            )
+        } else {
+            // Unfused per-expert MoE layout (OLMoE, Mixtral, Qwen1.5-MoE):
+            // supports both `blk.{il}.ffn_{gate,up,down}.{e}.weight` and `blk.{il}.ffn_{gate,up,down}_exp.{e}.weight`.
+            let use_exp_suffix = !has_unfused_dot && has_unfused_exp;
+            let fmt_name = |kind: &str, e: usize| -> String {
+                if use_exp_suffix {
+                    format!("blk.{il}.ffn_{kind}_exp.{e}.weight")
+                } else {
+                    format!("blk.{il}.ffn_{kind}.{e}.weight")
+                }
+            };
+            let n_exp = if meta.expert_count > 1 {
+                meta.expert_count as usize
+            } else if router_out_experts > 1 {
+                router_out_experts
+            } else {
+                let mut count = 0usize;
+                while binder.has(&fmt_name("gate", count)) {
+                    count += 1;
+                }
+                count
+            };
+            if n_exp <= 1 {
+                return Err(ModelContractError::InvalidGeometry(format!(
+                    "layer {il}: MoE router present but expert_count={n_exp} <= 1"
+                )));
+            }
+            let mut g_ids = Vec::with_capacity(n_exp);
+            let mut u_ids = Vec::with_capacity(n_exp);
+            let mut d_ids = Vec::with_capacity(n_exp);
+            let mut expected_ed = 0usize;
+            for e in 0..n_exp {
+                let g = binder.require("ffn_gate_exp_e", &fmt_name("gate", e))?;
+                let u = binder.require("ffn_up_exp_e", &fmt_name("up", e))?;
+                let d = binder.require("ffn_down_exp_e", &fmt_name("down", e))?;
+                let g_ed = binder.dims(g).get(1).copied().unwrap_or(0) as usize;
+                let u_ed = binder.dims(u).get(1).copied().unwrap_or(0) as usize;
+                let d_ed = binder.dims(d).first().copied().unwrap_or(0) as usize;
+                if e == 0 {
+                    expected_ed = g_ed;
+                }
+                if g_ed == 0 || g_ed != expected_ed || u_ed != expected_ed || d_ed != expected_ed {
+                    return Err(ModelContractError::ShapeMismatch {
+                        tensor: fmt_name("down", e),
+                        expected: format!("[{expected_ed}, {d_emb}]"),
+                        actual: binder.dims(d).to_vec(),
+                    });
+                }
+                g_ids.push(g);
+                u_ids.push(u);
+                d_ids.push(d);
+            }
+            (
+                ExpertStorageBinding::UnfusedPerExpert {
+                    gate_exps: g_ids,
+                    up_exps: u_ids,
+                    down_exps: d_ids,
+                },
+                n_exp,
+                expected_ed,
+            )
+        };
+
+        let top_k = if meta.expert_used_count > 0 {
+            (meta.expert_used_count as usize).min(n_experts).max(1)
+        } else {
+            2.min(n_experts).max(1)
+        };
 
         let gating_func = if arch == ModelArchKind::Llama4 {
             MoeGatingFunc::Llama4InputScale
@@ -1969,9 +2477,9 @@ fn validate_non_dsv41_ffn(
         } else {
             n_groups
         };
-        let norm_topk_prob = meta.expert_weights_norm.unwrap_or(
-            !matches!(arch, ModelArchKind::Llama4),
-        );
+        let norm_topk_prob = meta
+            .expert_weights_norm
+            .unwrap_or(!matches!(arch, ModelArchKind::Llama4));
         let routed_scaling_factor = if meta.expert_weights_scale != 0.0 {
             meta.expert_weights_scale
         } else {
@@ -2000,59 +2508,102 @@ fn validate_non_dsv41_ffn(
         let clamp_exp = kv_arch_f32_at(raw_kv, raw_arch, "swiglu_clamp_exp", il).unwrap_or(0.0);
         let clamp_shexp =
             kv_arch_f32_at(raw_kv, raw_arch, "swiglu_clamp_shexp", il).unwrap_or(clamp_exp);
+        let activation = resolve_ffn_activation(arch, raw_kv, raw_arch, true);
 
-        return Ok(ValidatedFfn::Moe {
-            router_w,
-            router_bias,
-            router_cfg: MoeRouterConfig {
-                gating_func,
-                top_k,
-                n_groups,
-                topk_groups,
-                norm_topk_prob,
-                routed_scaling_factor,
+        return Ok((
+            ValidatedFfn::Moe {
+                router_w,
+                router_bias,
+                router_cfg: MoeRouterConfig {
+                    gating_func,
+                    top_k,
+                    n_groups,
+                    topk_groups,
+                    norm_topk_prob,
+                    routed_scaling_factor,
+                },
+                experts,
+                n_experts,
+                expert_dim,
+                swiglu_clamp_exp: clamp_exp,
+                shared,
+                swiglu_clamp_shexp: clamp_shexp,
             },
-            experts,
-            n_experts,
-            expert_dim,
-            swiglu_clamp_exp: clamp_exp,
-            shared,
-            swiglu_clamp_shexp: clamp_shexp,
-        });
+            activation,
+            None,
+            None,
+            None,
+        ));
     }
 
-    // Dense SwiGLU (split gate/up vs GLM-4 dense fused ffn_up)
+    // Dense FFN: supports 3-matrix SwiGLU/GeGLU (`ffn_gate` + `ffn_up` + `ffn_down`),
+    // fused 2x GateUp (`ffn_up` [d_emb, 2*ffn_dim]), AND 2-matrix GELU/SiLU MLP
+    // (`ffn_up` [d_emb, ffn_dim] + `ffn_down` [ffn_dim, d_emb], with optional biases).
     let down = binder.require("ffn_down", &format!("blk.{il}.ffn_down.weight"))?;
     let ffn_dim = binder.dims(down).first().copied().unwrap_or(0) as usize;
-    let binding = if let Some(gate) = binder.optional(&format!("blk.{il}.ffn_gate.weight"))? {
-        let up = binder.require("ffn_up", &format!("blk.{il}.ffn_up.weight"))?;
-        DenseFfnBinding::Split {
-            gate,
-            up,
-            down,
-            ffn_dim,
-        }
-    } else {
-        let gate_up = binder.require("ffn_up", &format!("blk.{il}.ffn_up.weight"))?;
-        let up_rows = binder.dims(gate_up).get(1).copied().unwrap_or(0) as usize;
-        if up_rows != 2 * ffn_dim {
-            return Err(ModelContractError::ShapeMismatch {
-                tensor: format!("blk.{il}.ffn_up.weight"),
-                expected: format!("[d_emb, {}] (fused gate+up)", 2 * ffn_dim),
-                actual: binder.dims(gate_up).to_vec(),
-            });
-        }
-        DenseFfnBinding::FusedGateUp {
-            gate_up,
-            down,
-            ffn_dim,
-        }
-    };
+    let ffn_gate_bias = binder.optional(&format!("blk.{il}.ffn_gate.bias"))?;
+    let ffn_up_bias = binder.optional(&format!("blk.{il}.ffn_up.bias"))?;
+    let ffn_down_bias = binder.optional(&format!("blk.{il}.ffn_down.bias"))?;
+
+    let (binding, is_gated) =
+        if let Some(gate) = binder.optional(&format!("blk.{il}.ffn_gate.weight"))? {
+            let up = binder.require("ffn_up", &format!("blk.{il}.ffn_up.weight"))?;
+            (
+                DenseFfnBinding::Split {
+                    gate,
+                    up,
+                    down,
+                    ffn_dim,
+                },
+                true,
+            )
+        } else {
+            let up = binder.require("ffn_up", &format!("blk.{il}.ffn_up.weight"))?;
+            let up_rows = binder.dims(up).get(1).copied().unwrap_or(0) as usize;
+            if up_rows == 2 * ffn_dim {
+                (
+                    DenseFfnBinding::FusedGateUp {
+                        gate_up: up,
+                        down,
+                        ffn_dim,
+                    },
+                    true,
+                )
+            } else if up_rows == ffn_dim && ffn_dim > 0 {
+                // 2-matrix ungated GELU/SiLU MLP: keep `DenseFfnBinding` enum backwards-compatible
+                // while `ValidatedLayerContract::ffn_activation` signals `Gelu` / `Silu`.
+                (
+                    DenseFfnBinding::Split {
+                        gate: up,
+                        up,
+                        down,
+                        ffn_dim,
+                    },
+                    false,
+                )
+            } else {
+                return Err(ModelContractError::ShapeMismatch {
+                    tensor: format!("blk.{il}.ffn_up.weight"),
+                    expected: format!(
+                        "[{d_emb}, {ffn_dim}] (2-layer MLP) or [{d_emb}, {}] (fused gate+up)",
+                        2 * ffn_dim
+                    ),
+                    actual: binder.dims(up).to_vec(),
+                });
+            }
+        };
     let clamp = kv_arch_f32_at(raw_kv, raw_arch, "swiglu_clamp", il).unwrap_or(0.0);
-    Ok(ValidatedFfn::Dense {
-        binding,
-        swiglu_clamp: clamp,
-    })
+    let activation = resolve_ffn_activation(arch, raw_kv, raw_arch, is_gated);
+    Ok((
+        ValidatedFfn::Dense {
+            binding,
+            swiglu_clamp: clamp,
+        },
+        activation,
+        ffn_gate_bias,
+        ffn_up_bias,
+        ffn_down_bias,
+    ))
 }
 
 fn compute_contract_digest(c: &ValidatedModelContract) -> [u8; 32] {
@@ -2071,6 +2622,24 @@ fn compute_contract_digest(c: &ValidatedModelContract) -> [u8; 32] {
     h.update([u8::from(c.embd_unweighted_rms_norm)]);
     for &t in &c.eog_tokens {
         h.update(t.to_le_bytes());
+    }
+    let hash_norm = |h: &mut Sha256, nk: NormKind| match nk {
+        NormKind::RmsNorm { eps, weight_offset } => {
+            h.update([0u8]);
+            h.update(eps.to_le_bytes());
+            h.update(weight_offset.to_le_bytes());
+        }
+        NormKind::LayerNorm { eps, bias } => {
+            h.update([1u8]);
+            h.update(eps.to_le_bytes());
+            h.update(bias.map(|id| id.0).unwrap_or(u32::MAX).to_le_bytes());
+        }
+    };
+    hash_norm(&mut h, c.output_norm_kind);
+    for l in &c.layers {
+        hash_norm(&mut h, l.attn_norm_kind);
+        hash_norm(&mut h, l.ffn_norm_kind);
+        h.update([l.ffn_activation as u8]);
     }
     for t in &c.tensors {
         h.update(t.id.0.to_le_bytes());
@@ -2247,5 +2816,191 @@ mod tests {
             }),
             Err(ModelContractError::UnsupportedArchitecture(_))
         ));
+    }
+
+    #[test]
+    fn validates_layernorm_gelu_geglu_unfused_moe_and_general_unknown_arch() {
+        let caps = QuantCapabilityMask::from_formats(QuantFormat::ALL);
+
+        // 1. LayerNorm + 2-matrix GELU MLP (e.g. GPT-2 / Falcon / StarCoder2 style)
+        let ln_meta = GgufModelMeta {
+            architecture: "gpt2".into(),
+            block_count: 1,
+            embedding_length: 16,
+            context_length: 2048,
+            head_count: 2,
+            head_count_kv: 2,
+            feed_forward_length: 64,
+            ..GgufModelMeta::default()
+        };
+        let mut ln_kv = FxHashMap::default();
+        ln_kv.insert(
+            "gpt2.attention.layer_norm_epsilon".into(),
+            GgufValue::Float32(1e-5),
+        );
+        let ln_idx: HashMap<String, GgufTensorMeta> = [
+            meta_tensor("token_embd.weight", &[16, 64], 0),
+            meta_tensor("output_norm.weight", &[16], 0),
+            meta_tensor("output_norm.bias", &[16], 0),
+            meta_tensor("blk.0.attn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_norm.bias", &[16], 0),
+            meta_tensor("blk.0.ffn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.ffn_norm.bias", &[16], 0),
+            meta_tensor("blk.0.attn_q.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_k.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_v.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_output.weight", &[16, 16], 0),
+            meta_tensor("blk.0.ffn_up.weight", &[16, 64], 0),
+            meta_tensor("blk.0.ffn_up.bias", &[64], 0),
+            meta_tensor("blk.0.ffn_down.weight", &[64, 16], 0),
+            meta_tensor("blk.0.ffn_down.bias", &[16], 0),
+        ]
+        .into_iter()
+        .collect();
+        let ln_c = ContractValidator::validate(ContractValidationInput {
+            meta: &ln_meta,
+            raw_kv: &ln_kv,
+            tensor_index: &ln_idx,
+            eog_tokens: &[1],
+            backend_quant_caps: caps,
+        })
+        .expect("LayerNorm + GELU contract must validate");
+        assert!(matches!(
+            ln_c.output_norm_kind,
+            NormKind::LayerNorm { bias: Some(_), .. }
+        ));
+        assert!(matches!(
+            ln_c.layers[0].attn_norm_kind,
+            NormKind::LayerNorm { bias: Some(_), .. }
+        ));
+        assert!(matches!(
+            ln_c.layers[0].ffn_norm_kind,
+            NormKind::LayerNorm { bias: Some(_), .. }
+        ));
+        assert_eq!(ln_c.layers[0].ffn_activation, FfnActivationKind::Gelu);
+        assert!(ln_c.layers[0].ffn_up_bias.is_some());
+        assert!(ln_c.layers[0].ffn_down_bias.is_some());
+
+        // 2. Gemma GeGLU gated FFN
+        let gemma_meta = GgufModelMeta {
+            architecture: "gemma2".into(),
+            block_count: 1,
+            embedding_length: 16,
+            context_length: 4096,
+            head_count: 2,
+            head_count_kv: 2,
+            feed_forward_length: 32,
+            ..GgufModelMeta::default()
+        };
+        let gemma_idx: HashMap<String, GgufTensorMeta> = [
+            meta_tensor("token_embd.weight", &[16, 64], 0),
+            meta_tensor("output_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.ffn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_q.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_k.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_v.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_output.weight", &[16, 16], 0),
+            meta_tensor("blk.0.ffn_gate.weight", &[16, 32], 0),
+            meta_tensor("blk.0.ffn_up.weight", &[16, 32], 0),
+            meta_tensor("blk.0.ffn_down.weight", &[32, 16], 0),
+        ]
+        .into_iter()
+        .collect();
+        let gemma_c = ContractValidator::validate(ContractValidationInput {
+            meta: &gemma_meta,
+            raw_kv: &FxHashMap::default(),
+            tensor_index: &gemma_idx,
+            eog_tokens: &[1],
+            backend_quant_caps: caps,
+        })
+        .expect("Gemma GeGLU contract must validate");
+        assert!(matches!(
+            gemma_c.layers[0].attn_norm_kind,
+            NormKind::RmsNorm { .. }
+        ));
+        assert_eq!(gemma_c.layers[0].ffn_activation, FfnActivationKind::GeGlu);
+
+        // 3. UnfusedPerExpert MoE (OLMoE / Mixtral / Qwen1.5-MoE) AND arbitrary unknown arch name
+        // reconciled via `from_gguf_arch_with_hints` + structural tensor inference (even with expert_count=0!)
+        let moe_meta = GgufModelMeta {
+            architecture: "acme_novel_unfused_moe".into(),
+            block_count: 1,
+            embedding_length: 16,
+            context_length: 4096,
+            head_count: 2,
+            head_count_kv: 2,
+            expert_count: 0, // Reconciled from router/unfused tensors!
+            expert_used_count: 2,
+            ..GgufModelMeta::default()
+        };
+        let mut moe_kv = FxHashMap::default();
+        moe_kv.insert("acme_novel_unfused_moe.block_count".into(), GgufValue::Uint32(1));
+        moe_kv.insert(
+            "acme_novel_unfused_moe.embedding_length".into(),
+            GgufValue::Uint32(16),
+        );
+        moe_kv.insert(
+            "acme_novel_unfused_moe.attention.head_count".into(),
+            GgufValue::Uint32(2),
+        );
+        let mut moe_idx: HashMap<String, GgufTensorMeta> = [
+            meta_tensor("token_embd.weight", &[16, 64], 0),
+            meta_tensor("output_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.ffn_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_q.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_k.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_v.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_output.weight", &[16, 16], 0),
+            meta_tensor("blk.0.attn_q_norm.weight", &[16], 0),
+            meta_tensor("blk.0.attn_k_norm.weight", &[16], 0),
+            meta_tensor("blk.0.ffn_gate_inp.weight", &[16, 4], 0),
+            meta_tensor("blk.0.ffn_gate_shexp.weight", &[16, 32], 0),
+            meta_tensor("blk.0.ffn_up_shexp.weight", &[16, 32], 0),
+            meta_tensor("blk.0.ffn_down_shexp.weight", &[32, 16], 0),
+            meta_tensor("blk.0.ffn_gate_inp_shexp.weight", &[16, 1], 0),
+        ]
+        .into_iter()
+        .collect();
+        for e in 0..4 {
+            let (k, v) = meta_tensor(&format!("blk.0.ffn_gate.{e}.weight"), &[16, 24], 0);
+            moe_idx.insert(k, v);
+            let (k, v) = meta_tensor(&format!("blk.0.ffn_up.{e}.weight"), &[16, 24], 0);
+            moe_idx.insert(k, v);
+            let (k, v) = meta_tensor(&format!("blk.0.ffn_down.{e}.weight"), &[24, 16], 0);
+            moe_idx.insert(k, v);
+        }
+        let moe_c = ContractValidator::validate(ContractValidationInput {
+            meta: &moe_meta,
+            raw_kv: &moe_kv,
+            tensor_index: &moe_idx,
+            eog_tokens: &[1],
+            backend_quant_caps: caps,
+        })
+        .expect("arbitrary unfused MoE contract must validate");
+        assert_eq!(moe_c.arch, ModelArchKind::Qwen3Moe);
+        match &moe_c.layers[0].ffn {
+            ValidatedFfn::Moe {
+                experts:
+                    ExpertStorageBinding::UnfusedPerExpert {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    },
+                n_experts,
+                expert_dim,
+                shared: Some(sh),
+                ..
+            } => {
+                assert_eq!(*n_experts, 4);
+                assert_eq!(*expert_dim, 24);
+                assert_eq!(gate_exps.len(), 4);
+                assert_eq!(up_exps.len(), 4);
+                assert_eq!(down_exps.len(), 4);
+                assert!(sh.gate_inp_sigmoid.is_some());
+            }
+            other => panic!("expected UnfusedPerExpert MoE, got {other:?}"),
+        }
     }
 }

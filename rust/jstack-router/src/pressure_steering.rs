@@ -365,9 +365,9 @@ fn now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
 
-    fn host_rtx5080() -> NodeSteeringCandidate {
+    fn peer_gpu_16g() -> NodeSteeringCandidate {
         NodeSteeringCandidate {
-            node_id: "host-rtx5080-16g".to_string(),
+            node_id: "peer-gpu-16g".to_string(),
             healthy: true,
             circuit_open: false,
             rtt_ms: 0.1,
@@ -389,9 +389,9 @@ mod tests {
         }
     }
 
-    fn server_rtx_pro_4000_24g() -> NodeSteeringCandidate {
+    fn primary_gpu_24g() -> NodeSteeringCandidate {
         NodeSteeringCandidate {
-            node_id: "server-rtxpro4000-24g".to_string(),
+            node_id: "primary-gpu-24g".to_string(),
             healthy: true,
             circuit_open: false,
             rtt_ms: 0.75,
@@ -414,76 +414,76 @@ mod tests {
     }
 
     #[test]
-    fn heavy_prefill_steers_to_idle_rtx5080_tensor_cores() {
+    fn heavy_prefill_steers_to_idle_fast_tensor_cores() {
         let policy = PressureSteeringPolicy::default();
         let workload = classify_request(3072, 256, 0.10);
         assert!(matches!(workload, WorkloadClass::HeavyPrefill { .. }));
 
         let decision = steer_node(
             workload,
-            &[server_rtx_pro_4000_24g(), host_rtx5080()],
+            &[primary_gpu_24g(), peer_gpu_16g()],
             &policy,
         )
         .expect("steering decision");
-        assert_eq!(decision.selected_node_id, "host-rtx5080-16g");
+        assert_eq!(decision.selected_node_id, "peer-gpu-16g");
     }
 
     #[test]
-    fn latency_decode_steers_to_hot_residency_server_24g() {
+    fn latency_decode_steers_to_hot_residency_primary_24g() {
         let policy = PressureSteeringPolicy::default();
         let workload = classify_request(2048, 128, 0.85);
         assert!(matches!(workload, WorkloadClass::LatencyDecode { .. }));
 
         let decision = steer_node(
             workload,
-            &[host_rtx5080(), server_rtx_pro_4000_24g()],
+            &[peer_gpu_16g(), primary_gpu_24g()],
             &policy,
         )
         .expect("steering decision");
-        assert_eq!(decision.selected_node_id, "server-rtxpro4000-24g");
+        assert_eq!(decision.selected_node_id, "primary-gpu-24g");
     }
 
     #[test]
     fn wddm_spill_and_saturated_ioring_divert_traffic_immediately() {
         let policy = PressureSteeringPolicy::default();
 
-        // Case 1: RTX 5080 suffers WDDM shared-memory spill during heavy prefill -> divert to Server 24G.
-        let mut spilled_5080 = host_rtx5080();
-        spilled_5080.pressure.wddm_shared_spill_mib = 256;
+        // Case 1: Peer 16G suffers WDDM shared-memory spill during heavy prefill -> divert to Primary 24G.
+        let mut spilled_peer = peer_gpu_16g();
+        spilled_peer.pressure.wddm_shared_spill_mib = 256;
         let d1 = steer_node(
             WorkloadClass::HeavyPrefill {
                 prompt_tokens: 4096,
             },
-            &[spilled_5080, server_rtx_pro_4000_24g()],
+            &[spilled_peer, primary_gpu_24g()],
             &policy,
         )
         .expect("decision");
-        assert_eq!(d1.selected_node_id, "server-rtxpro4000-24g");
+        assert_eq!(d1.selected_node_id, "primary-gpu-24g");
         assert!(
             d1.ranked
                 .iter()
-                .find(|r| r.node_id == "host-rtx5080-16g")
+                .find(|r| r.node_id == "peer-gpu-16g")
                 .unwrap()
                 .penalized_wddm_spill
         );
 
-        // Case 2: Server 24G saturates NVMe IoRing QD=60 -> divert decode to Host RTX 5080.
-        let mut busy_server = server_rtx_pro_4000_24g();
-        busy_server.pressure.nvme_ioring_qd = 60;
+        // Case 2: Primary 24G saturates NVMe IoRing QD=60 -> divert decode to Peer 16G.
+        let mut busy_primary = primary_gpu_24g();
+        busy_primary.pressure.nvme_ioring_qd = 60;
         let d2 = steer_node(
             WorkloadClass::LatencyDecode {
                 expected_output_tokens: 128,
                 cached_prefix_ratio: 0.85,
             },
-            &[host_rtx5080(), busy_server],
+            &[peer_gpu_16g(), busy_primary],
             &policy,
         )
         .expect("decision");
-        assert_eq!(d2.selected_node_id, "host-rtx5080-16g");
+        assert_eq!(d2.selected_node_id, "peer-gpu-16g");
         assert!(
             d2.ranked
                 .iter()
-                .find(|r| r.node_id == "server-rtxpro4000-24g")
+                .find(|r| r.node_id == "primary-gpu-24g")
                 .unwrap()
                 .penalized_ioring
         );
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn atomic_engine_pressure_round_trip() {
-        let initial = host_rtx5080().pressure;
+        let initial = peer_gpu_16g().pressure;
         let atomic = AtomicEnginePressure::new(initial);
         let loaded = atomic.load();
         assert_eq!(loaded.free_vram_mib, 4200);

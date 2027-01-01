@@ -514,6 +514,7 @@ public sealed class OfloConfigStore
             Training = ReadField(obj, "training", d.Training),
             Routing = ReadField(obj, "routing", d.Routing),
             OllamaModelsDir = ReadField(obj, "ollamaModelsDir", d.OllamaModelsDir),
+            GgufModelDirs = ReadField(obj, "ggufModelDirs", d.GgufModelDirs),
             TrainingDir = ReadField(obj, "trainingDir", d.TrainingDir),
             ConnectedHarnesses = ReadField(obj, "connectedHarnesses", d.ConnectedHarnesses),
             OptedOutHarnesses = ReadField(obj, "optedOutHarnesses", d.OptedOutHarnesses),

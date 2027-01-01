@@ -84,18 +84,19 @@ public sealed record TrainingAdvisorModelInfo(
     [property: JsonPropertyName("isBaseModel")] bool IsBaseModel,
     [property: JsonPropertyName("architecture")] string Architecture,
     [property: JsonPropertyName("isMoe")] bool IsMoe,
-    [property: JsonPropertyName("sizeGb")] double SizeGb
+    [property: JsonPropertyName("sizeGb")] double SizeGb,
+    [property: JsonPropertyName("isIncomplete")] bool IsIncomplete = false
 )
 {
     public static TrainingAdvisorModelInfo FromActiveModel(ActiveModelSelection? model, string? fallbackTag = null)
     {
         if (model == null || string.IsNullOrWhiteSpace(model.Tag))
         {
-            string tag = string.IsNullOrWhiteSpace(fallbackTag) ? "unknown:8b-instruct" : fallbackTag.Trim();
-            double paramsB = OllamaModelClassifier.ParseParamBillionsFromTag(tag, 0, "Q4_K_M");
-            if (paramsB <= 0) paramsB = 8.0;
-            var flags = OllamaModelClassifier.ClassifyModel(tag, null, allShardsPresent: false);
-            double estSizeGb = Math.Round(paramsB * 0.60, 2);
+            string tag = string.IsNullOrWhiteSpace(fallbackTag) ? "unknown" : fallbackTag.Trim();
+            double paramsB = GgufHeaderReader.ParseParamBillionsFromTag(tag, 0, "Q4_K_M");
+            var flags = GgufHeaderReader.ClassifyModel(tag, null, allShardsPresent: false);
+            bool incompleteOrUnknown = paramsB <= 0.0;
+            double estSizeGb = paramsB > 0.0 ? Math.Round(paramsB * 0.60, 2) : 0.0;
             return new TrainingAdvisorModelInfo(
                 Tag: tag,
                 ParamBillions: paramsB,
@@ -103,7 +104,8 @@ public sealed record TrainingAdvisorModelInfo(
                 IsBaseModel: flags.IsBaseModel,
                 Architecture: "",
                 IsMoe: flags.IsMoe,
-                SizeGb: estSizeGb);
+                SizeGb: estSizeGb,
+                IsIncomplete: incompleteOrUnknown);
         }
 
         double sizeGb = model.SizeBytes > 0
@@ -111,12 +113,25 @@ public sealed record TrainingAdvisorModelInfo(
             : 0.0;
         double paramB = (model.Gguf != null && model.Gguf.ParamBillionsEst > 0)
             ? model.Gguf.ParamBillionsEst
-            : OllamaModelClassifier.ParseParamBillionsFromTag(model.Tag, model.SizeBytes, model.Quant);
-        if (paramB <= 0 && sizeGb > 0)
-            paramB = Math.Round(sizeGb / 0.60, 1);
-        if (sizeGb <= 0 && paramB > 0)
-            sizeGb = Math.Round(paramB * 0.60, 2);
+            : GgufHeaderReader.ParseParamBillionsFromTag(model.Tag, model.SizeBytes, model.Quant);
 
+        // Check shard completeness when shard paths are known; incomplete shards must never be treated as VRAM-fitting.
+        bool shardsIncomplete = !model.Capabilities.CanStageForLlamaServer;
+        if (!shardsIncomplete && model.GgufPaths is { Length: > 0 })
+        {
+            string rootDir = Path.GetDirectoryName(model.GgufPaths[0]) ?? "";
+            var (shardState, _, _, _) = GgufHeaderReader.InspectShardSet(model.GgufPaths, rootDir);
+            if (!shardState.IsComplete)
+                shardsIncomplete = true;
+        }
+
+        // If header param count is known (e.g. 748B) but only a partial shard is on disk, estimate full weight footprint from ParamBillions so VRAM fit is honest!
+        if (paramB > 0 && (sizeGb <= 0 || shardsIncomplete || (paramB >= 30.0 && sizeGb < paramB * 0.15)))
+            sizeGb = Math.Round(paramB * 0.60, 2);
+        else if (paramB <= 0 && sizeGb > 0 && !shardsIncomplete)
+            paramB = Math.Round(sizeGb / 0.60, 1);
+
+        bool isIncomplete = shardsIncomplete || (paramB <= 0.0 && sizeGb <= 0.0);
         bool isMoe = model.Capabilities.IsMoe || (model.Gguf?.ExpertCount ?? 0) > 1;
         string arch = !string.IsNullOrWhiteSpace(model.Gguf?.Architecture)
             ? model.Gguf!.Architecture
@@ -129,7 +144,34 @@ public sealed record TrainingAdvisorModelInfo(
             IsBaseModel: model.Capabilities.IsBaseModel,
             Architecture: arch ?? "",
             IsMoe: isMoe,
-            SizeGb: sizeGb);
+            SizeGb: sizeGb,
+            IsIncomplete: isIncomplete);
+    }
+
+    public static TrainingAdvisorModelInfo FromUnifiedModel(UnifiedModelEntry? entry)
+    {
+        if (entry == null)
+            return new TrainingAdvisorModelInfo("unknown", 0.0, false, true, "", false, 0.0, IsIncomplete: true);
+
+        bool incomplete = !entry.IsSelectable || (entry.ParamBillions <= 0.0 && entry.TotalBytes <= 0);
+        double paramB = entry.ParamBillions;
+        double sizeGb = entry.TotalBytes > 0 ? Math.Round(entry.TotalBytes / (1024.0 * 1024.0 * 1024.0), 2) : 0.0;
+        if (paramB > 0 && (sizeGb <= 0 || incomplete))
+            sizeGb = Math.Round(paramB * 0.60, 2);
+        else if (paramB <= 0 && sizeGb > 0 && !incomplete)
+            paramB = Math.Round(sizeGb / 0.60, 1);
+
+        var flags = GgufHeaderReader.ClassifyModel(entry.Tag, null, allShardsPresent: entry.IsSelectable);
+        bool isMoe = flags.IsMoe || entry.ModelClass is ModelExecutionClass.RegularMoe or ModelExecutionClass.OversizedMoe;
+        return new TrainingAdvisorModelInfo(
+            Tag: entry.Tag,
+            ParamBillions: paramB,
+            IsInstruct: flags.IsInstruct,
+            IsBaseModel: flags.IsBaseModel,
+            Architecture: entry.Family ?? "",
+            IsMoe: isMoe,
+            SizeGb: sizeGb,
+            IsIncomplete: incomplete);
     }
 }
 
@@ -279,16 +321,15 @@ public static class TrainingMethodAdvisor
         if (input == null) throw new ArgumentNullException(nameof(input));
         var cat = catalog ?? DefaultCatalog;
         var policy = cat.AdvisorPolicy;
-        var model = input.Model ?? new TrainingAdvisorModelInfo("unknown", 8.0, true, false, "", false, 4.9);
+        var model = input.Model ?? new TrainingAdvisorModelInfo("unknown", 0.0, false, true, "", false, 0.0, IsIncomplete: true);
         var history = input.History ?? TrainingAdvisorHistorySummary.Empty;
 
-        // 1. Estimate model checkpoint size in GB if caller omitted sizeGb
+        // 1. Derive real model checkpoint size from GGUF tensor params / TotalBytes (never fake 8B / 4.5 GB on unknown or incomplete models)
+        bool unknownOrIncomplete = model.IsIncomplete || (model.SizeGb <= 0.0 && model.ParamBillions <= 0.0);
         double sizeGb = model.SizeGb;
-        if (sizeGb <= 0.0)
+        if (sizeGb <= 0.0 && model.ParamBillions > 0.0)
         {
-            sizeGb = model.ParamBillions > 0.0
-                ? Math.Round(model.ParamBillions * 0.60, 2)
-                : 4.5;
+            sizeGb = Math.Round(model.ParamBillions * 0.60, 2);
         }
 
         // 2. Compute GPU VRAM budget (with MoE expert offload bonus on >= 20 GB GPUs)
@@ -303,13 +344,13 @@ public static class TrainingMethodAdvisor
         var grpoSpec = cat.GetMethodSpec(TrainingMethod.Grpo);
         var dpoSpec = cat.GetMethodSpec(TrainingMethod.Dpo);
 
-        double sftEstGb = Math.Round(sizeGb * sftSpec.VramMultiplier + sftSpec.VramOverheadGb, 2);
-        double grpoEstGb = Math.Round(sizeGb * grpoSpec.VramMultiplier + grpoSpec.VramOverheadGb, 2);
-        double dpoEstGb = Math.Round(sizeGb * dpoSpec.VramMultiplier + dpoSpec.VramOverheadGb, 2);
+        double sftEstGb = sizeGb > 0.0 ? Math.Round(sizeGb * sftSpec.VramMultiplier + sftSpec.VramOverheadGb, 2) : 0.0;
+        double grpoEstGb = sizeGb > 0.0 ? Math.Round(sizeGb * grpoSpec.VramMultiplier + grpoSpec.VramOverheadGb, 2) : 0.0;
+        double dpoEstGb = sizeGb > 0.0 ? Math.Round(sizeGb * dpoSpec.VramMultiplier + dpoSpec.VramOverheadGb, 2) : 0.0;
 
-        bool sftFits = hasGpu && sftEstGb <= usableVramGb + 1e-6;
-        bool grpoFits = hasGpu && grpoEstGb <= usableVramGb + 1e-6;
-        bool dpoFits = hasGpu && dpoEstGb <= usableVramGb + 1e-6;
+        bool sftFits = !unknownOrIncomplete && hasGpu && sftEstGb > 0.0 && sftEstGb <= usableVramGb + 1e-6;
+        bool grpoFits = !unknownOrIncomplete && hasGpu && grpoEstGb > 0.0 && grpoEstGb <= usableVramGb + 1e-6;
+        bool dpoFits = !unknownOrIncomplete && hasGpu && dpoEstGb > 0.0 && dpoEstGb <= usableVramGb + 1e-6;
 
         // 3. Normalize dataset weights and aggregate pack capabilities
         var rawDatasets = (input.Datasets != null && input.Datasets.Count > 0)
@@ -421,7 +462,18 @@ public static class TrainingMethodAdvisor
 
         string modelLabel = string.IsNullOrWhiteSpace(model.Tag) ? "active model" : model.Tag;
 
-        if (!hasGpu)
+        if (unknownOrIncomplete)
+        {
+            recommended = TrainingMethod.Sft;
+            confidence = 0.25;
+            headline = "Incomplete or unknown model size — VRAM fit unverified";
+            rationale = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} has incomplete multi-shard files or unknown GGUF parameter/byte size. Finish downloading all shards and rescan before launching training.",
+                modelLabel);
+            warnings.Add($"Model '{modelLabel}' is incomplete or has unknown GGUF size; FitsVram=false across SFT, GRPO, and DPO.");
+        }
+        else if (!hasGpu)
         {
             recommended = TrainingMethod.Sft;
             confidence = 0.55;
@@ -793,6 +845,8 @@ public static class TrainingMethodAdvisor
     {
         if (!hasGpu)
             return string.Format(CultureInfo.InvariantCulture, "No GPU detected (~{0:0.0} GB est.)", estGb);
+        if (estGb <= 0.0)
+            return "Incomplete/unknown model size (VRAM fit unverified)";
         if (!fits)
             return string.Format(CultureInfo.InvariantCulture, "Exceeds VRAM (~{0:0.0} GB > {1:0.0} GB usable)", estGb, usableGb);
         if (!supported)

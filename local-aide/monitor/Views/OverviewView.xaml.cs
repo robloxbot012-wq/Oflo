@@ -33,25 +33,9 @@ public partial class OverviewView : UserControl
     private long _cachedTelemetryLen = -1;
     private List<(DateOnly LocalDate, decimal AvoidedUsd)> _cachedAvoidedEvents = new();
 
-    public event Action<NavSection>? NavigateRequested;
-    public event Action<TimeWindow>? TimeWindowSelected;
-
     public OverviewView()
     {
         InitializeComponent();
-        OverviewWindowSegmented.SetItems("Today", "7d", "30d", "All");
-        OverviewWindowSegmented.SelectIndex(1, raiseEvent: false);
-        OverviewWindowSegmented.SelectionChanged += idx =>
-        {
-            var win = idx switch
-            {
-                0 => TimeWindow.Today,
-                1 => TimeWindow.Days7,
-                2 => TimeWindow.Days30,
-                _ => TimeWindow.AllTime
-            };
-            TimeWindowSelected?.Invoke(win);
-        };
         Loaded += (_, _) =>
         {
             ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
@@ -142,8 +126,6 @@ public partial class OverviewView : UserControl
         }
     }
 
-    private void OpenCloud_Click(object sender, RoutedEventArgs e) => NavigateRequested?.Invoke(NavSection.Cloud);
-
     public void Render(CloudDashboardSnapshot cloudSnap, GitHubSnapshot ghSnap, TimeWindow window)
     {
         _lastCloudSnap = cloudSnap;
@@ -161,14 +143,6 @@ public partial class OverviewView : UserControl
             TimeWindow.Days30 => "30d",
             _ => "All-Time"
         };
-        int winIdx = window switch
-        {
-            TimeWindow.Today => 0,
-            TimeWindow.Days7 => 1,
-            TimeWindow.Days30 => 2,
-            _ => 3
-        };
-        OverviewWindowSegmented.SelectIndex(winIdx, raiseEvent: false);
 
         BalanceBar.Update(agg, winLabel);
 

@@ -396,9 +396,24 @@ impl TelemetryStore {
         } else {
             0.0
         };
+        // Weighted average throughput: sum(completion_tokens) / sum(eval_seconds),
+        // avoiding short-prompt skew; falls back to per-event mean only when token counts are absent.
         let avg_tps = if !tps_events.is_empty() {
-            let sum: f64 = tps_events.iter().map(|e| e.tokens_per_sec).sum();
-            ((sum / tps_events.len() as f64) * 10.0).round() / 10.0
+            let mut sum_tokens = 0.0f64;
+            let mut sum_eval_secs = 0.0f64;
+            for ev in &tps_events {
+                if ev.completion_tokens > 0 && ev.tokens_per_sec > 0.05 {
+                    let toks = ev.completion_tokens as f64;
+                    sum_tokens += toks;
+                    sum_eval_secs += toks / ev.tokens_per_sec;
+                }
+            }
+            if sum_eval_secs > 0.001 && sum_tokens > 0.0 {
+                ((sum_tokens / sum_eval_secs) * 10.0).round() / 10.0
+            } else {
+                let sum: f64 = tps_events.iter().map(|e| e.tokens_per_sec).sum();
+                ((sum / tps_events.len() as f64) * 10.0).round() / 10.0
+            }
         } else {
             0.0
         };
@@ -641,6 +656,11 @@ fn append_line_utf8(path: &Path, line: &str) -> std::io::Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(line.as_bytes())?;
     f.flush()
+}
+
+/// Returns the live host local timezone offset from UTC in seconds (zero hardcoded offsets).
+pub fn local_utc_offset_sec() -> i32 {
+    Local::now().offset().local_minus_utc()
 }
 
 fn default_machine_name() -> String {

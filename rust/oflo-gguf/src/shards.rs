@@ -15,6 +15,7 @@ use crate::header::{GgufHeader, GgufModelMeta, GgufValue, GGUF_MAGIC};
 use crate::GgufError;
 use oflo_tensor::{QuantFormat, TensorFileSpan};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read};
@@ -54,7 +55,7 @@ pub struct ShardOpenOptions {
 impl Default for ShardOpenOptions {
     fn default() -> Self {
         let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
+            .map(|n| n.get().max(1))
             .unwrap_or(8);
         Self {
             fingerprint_mode: FingerprintMode::FastIncremental,
@@ -420,7 +421,7 @@ pub struct GgufModel {
 impl GgufModel {
     /// Opens either a single GGUF file (auto-discovering sibling split shards if `split.count > 1`)
     /// OR a directory containing multi-shard GGUF files (including content-addressed `sha256-*`
-    /// shard caches like `D:\OfloClusterWorker\model-cache\...`).
+    /// shard caches).
     ///
     /// Parses all shard headers in parallel over read-only memory-mapped windows and computes
     /// the fast incremental metadata + boundary-block fingerprint (`< 5 ms` incremental integrity).
@@ -644,7 +645,7 @@ impl GgufModel {
         expected: Option<&[u8; 32]>,
     ) -> Result<FullSha256Report, GgufError> {
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
+            .map(|n| n.get().max(1))
             .unwrap_or(8);
         let report = hash_shards_full_sha256_parallel(&self.shards, threads)?;
         if let Some(exp) = expected {
@@ -938,7 +939,343 @@ fn combine_shard_digests(digests: &mut [[u8; 32]]) -> [u8; 32] {
 struct PrefixHints {
     split_no: Option<u32>,
     split_count: Option<u32>,
+    split_tensors_count: Option<u64>,
     has_arch: bool,
+}
+
+/// Structured error code emitted when a split GGUF shard set is incomplete or inconsistent.
+pub const OFLO_ERR_INCOMPLETE_SHARDS: &str = "OFLO_CLI_ERR_INCOMPLETE_SHARDS";
+/// Structured error code emitted when a GGUF shard header is corrupt or unreadable.
+pub const OFLO_ERR_CORRUPT_GGUF: &str = "OFLO_CLI_ERR_CORRUPT_GGUF";
+
+/// Minimal per-shard metadata descriptor used by [`validate_shard_descriptors`] and
+/// [`inspect_shard_set_completeness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardDescriptor {
+    pub path: PathBuf,
+    pub byte_len: u64,
+    pub split_no: u32,
+    pub split_count: u32,
+    pub tensor_count: u64,
+    /// Optional `split.tensors.count` declared across the full split set.
+    pub expected_total_tensors: Option<u64>,
+}
+
+/// Authoritative completeness verdict for a single- or multi-shard GGUF model set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardSetCompleteness {
+    Complete {
+        split_count: u32,
+        shard_paths: Vec<PathBuf>,
+        total_bytes: u64,
+        total_tensors: u64,
+        expected_total_tensors: Option<u64>,
+    },
+    IncompleteShards {
+        have: usize,
+        expected: u32,
+        present_indices: Vec<u32>,
+        missing_indices: Vec<u32>,
+        duplicate_indices: Vec<u32>,
+        present_bytes: u64,
+        observed_tensors: u64,
+        expected_total_tensors: Option<u64>,
+        reason: String,
+    },
+    CorruptHeader {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl ShardSetCompleteness {
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete { .. })
+    }
+
+    #[inline]
+    pub fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Complete { .. } => None,
+            Self::IncompleteShards { .. } => Some(OFLO_ERR_INCOMPLETE_SHARDS),
+            Self::CorruptHeader { .. } => Some(OFLO_ERR_CORRUPT_GGUF),
+        }
+    }
+
+    /// Formats a machine-readable structured diagnostic string carrying `OFLO_CLI_ERR_INCOMPLETE_SHARDS`
+    /// and `{ have, expected, missing_indices }` when incomplete.
+    pub fn format_structured_error(&self, model_path: &Path) -> Option<String> {
+        match self {
+            Self::Complete { .. } => None,
+            Self::IncompleteShards {
+                have,
+                expected,
+                missing_indices,
+                duplicate_indices,
+                observed_tensors,
+                expected_total_tensors,
+                reason,
+                ..
+            } => {
+                let exp_t = expected_total_tensors
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                Some(format!(
+                    "{OFLO_ERR_INCOMPLETE_SHARDS}: incomplete GGUF shard set at '{}' \
+                     {{\"code\":\"{OFLO_ERR_INCOMPLETE_SHARDS}\",\"have\":{have},\"expected\":{expected},\
+                     \"missing_indices\":{missing_indices:?},\"duplicate_indices\":{duplicate_indices:?},\
+                     \"observed_tensors\":{observed_tensors},\"expected_total_tensors\":{exp_t}}} ({reason})",
+                    model_path.display()
+                ))
+            }
+            Self::CorruptHeader { path, reason } => Some(format!(
+                "{OFLO_ERR_CORRUPT_GGUF}: corrupt GGUF header at '{}' ({reason})",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// Pure in-memory validator verifying `split.count`, contiguous `0..split_count` indices,
+/// zero missing/duplicate/out-of-range shards, non-zero total tensor coverage, and
+/// `split.tensors.count` consistency across a set of parsed [`ShardDescriptor`]s.
+pub fn validate_shard_descriptors(descriptors: &[ShardDescriptor]) -> ShardSetCompleteness {
+    if descriptors.is_empty() {
+        return ShardSetCompleteness::IncompleteShards {
+            have: 0,
+            expected: 1,
+            present_indices: Vec::new(),
+            missing_indices: vec![0],
+            duplicate_indices: Vec::new(),
+            present_bytes: 0,
+            observed_tensors: 0,
+            expected_total_tensors: None,
+            reason: "no GGUF shards discovered".to_string(),
+        };
+    }
+
+    let expected = descriptors
+        .iter()
+        .map(|d| d.split_count.max(1))
+        .max()
+        .unwrap_or(1);
+    let split_count_conflict = descriptors
+        .iter()
+        .any(|d| d.split_count > 0 && d.split_count != expected);
+    let expected_total_tensors = descriptors
+        .iter()
+        .filter_map(|d| d.expected_total_tensors)
+        .filter(|&n| n > 0)
+        .max();
+
+    let mut present_indices: Vec<u32> = Vec::with_capacity(descriptors.len());
+    let mut duplicate_indices: Vec<u32> = Vec::new();
+    let mut out_of_range_indices: Vec<u32> = Vec::new();
+    let mut seen = vec![false; expected as usize];
+    let mut total_bytes: u64 = 0;
+    let mut observed_tensors: u64 = 0;
+
+    for d in descriptors {
+        total_bytes = total_bytes.saturating_add(d.byte_len);
+        observed_tensors = observed_tensors.saturating_add(d.tensor_count);
+        present_indices.push(d.split_no);
+        if d.split_no >= expected {
+            out_of_range_indices.push(d.split_no);
+        } else if seen[d.split_no as usize] {
+            if !duplicate_indices.contains(&d.split_no) {
+                duplicate_indices.push(d.split_no);
+            }
+        } else {
+            seen[d.split_no as usize] = true;
+        }
+    }
+    present_indices.sort_unstable();
+    duplicate_indices.sort_unstable();
+    out_of_range_indices.sort_unstable();
+
+    let missing_indices: Vec<u32> = (0..expected)
+        .filter(|&i| !seen[i as usize])
+        .collect();
+
+    let mut reasons: Vec<String> = Vec::new();
+    if descriptors.len() != expected as usize {
+        reasons.push(format!(
+            "discovered {} shard(s) but split.count={expected}",
+            descriptors.len()
+        ));
+    }
+    if split_count_conflict {
+        reasons.push("conflicting split.count values across shards".to_string());
+    }
+    if !missing_indices.is_empty() {
+        reasons.push(format!("missing shard indices {missing_indices:?}"));
+    }
+    if !duplicate_indices.is_empty() {
+        reasons.push(format!("duplicate shard indices {duplicate_indices:?}"));
+    }
+    if !out_of_range_indices.is_empty() {
+        reasons.push(format!(
+            "out-of-range shard indices {out_of_range_indices:?} for split.count={expected}"
+        ));
+    }
+    if observed_tensors == 0 {
+        reasons.push("total tensor count across discovered shards is 0".to_string());
+    } else if let Some(exp_t) = expected_total_tensors {
+        if observed_tensors != exp_t {
+            reasons.push(format!(
+                "observed total tensor count {observed_tensors} != split.tensors.count {exp_t}"
+            ));
+        }
+    }
+
+    if !reasons.is_empty() {
+        return ShardSetCompleteness::IncompleteShards {
+            have: descriptors.len(),
+            expected,
+            present_indices,
+            missing_indices,
+            duplicate_indices,
+            present_bytes: total_bytes,
+            observed_tensors,
+            expected_total_tensors,
+            reason: reasons.join("; "),
+        };
+    }
+
+    let mut ordered: Vec<&ShardDescriptor> = descriptors.iter().collect();
+    ordered.sort_by_key(|d| d.split_no);
+    ShardSetCompleteness::Complete {
+        split_count: expected,
+        shard_paths: ordered.into_iter().map(|d| d.path.clone()).collect(),
+        total_bytes,
+        total_tensors: observed_tensors,
+        expected_total_tensors,
+    }
+}
+
+/// Fast header-only shard-set completeness inspector reusable across `oflo-engine::startup` and
+/// `oflo-core::gguf_catalog`.
+///
+/// Checks GGUF magic/version, `split.count`, contiguous `0..split_count`, zero missing/duplicate
+/// indices, non-zero tensor coverage, and `split.tensors.count` consistency without reading
+/// tensor payloads or allocating tokenizer vocabularies.
+pub fn inspect_shard_set_completeness(
+    path: impl AsRef<Path>,
+) -> Result<ShardSetCompleteness, GgufError> {
+    let p = path.as_ref();
+    if p.is_file() && !is_gguf_file(p) {
+        return Ok(ShardSetCompleteness::CorruptHeader {
+            path: p.to_path_buf(),
+            reason: "file is not a valid GGUF file (missing 'GGUF' magic or incomplete .part/.tmp artifact)".to_string(),
+        });
+    }
+    let candidate_paths = discover_shard_paths(p)?;
+    if candidate_paths.is_empty() {
+        return Err(GgufError::NoShardsFound(p.display().to_string()));
+    }
+
+    let mut descriptors = Vec::with_capacity(candidate_paths.len());
+    for sp in &candidate_paths {
+        match probe_shard_descriptor(sp) {
+            Ok(desc) => descriptors.push(desc),
+            Err(reason) => {
+                return Ok(ShardSetCompleteness::CorruptHeader {
+                    path: sp.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(validate_shard_descriptors(&descriptors))
+}
+
+fn parse_filename_split_hint(path: &Path) -> (Option<u32>, Option<u32>) {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return (None, None);
+    };
+    let Some(of_pos) = fname.rfind("-of-") else {
+        return (None, None);
+    };
+    let count_digits: String = fname[of_pos + 4..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let split_count = count_digits.parse::<u32>().ok().filter(|&n| n > 0);
+    let prefix = &fname[..of_pos];
+    let split_no = prefix
+        .rsplit('-')
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n - 1);
+    (split_no, split_count)
+}
+
+fn probe_shard_descriptor(path: &Path) -> Result<ShardDescriptor, String> {
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat failed: {e}"))?
+        .len();
+    if file_len < 24 {
+        return Err(format!("GGUF file truncated ({file_len} bytes < 24-byte header)"));
+    }
+
+    let mut head = [0u8; FAST_FINGERPRINT_BLOCK_BYTES];
+    let head_len = file_len.min(FAST_FINGERPRINT_BLOCK_BYTES as u64) as usize;
+    read_exact_at(&file, 0, &mut head[..head_len]).map_err(|e| e.to_string())?;
+
+    let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    if magic != GGUF_MAGIC {
+        return Err(format!("invalid GGUF magic {magic:#010x}"));
+    }
+    let version = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    if version != 2 && version != 3 {
+        return Err(format!("unsupported GGUF version {version}"));
+    }
+    let tensor_count = u64::from_le_bytes([
+        head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+    ]);
+    let kv_count = u64::from_le_bytes([
+        head[16], head[17], head[18], head[19], head[20], head[21], head[22], head[23],
+    ]) as usize;
+
+    let mut hints = extract_prefix_hints(&head[..head_len], kv_count);
+
+    // If `split.*` keys appear after large tokenizer arrays beyond the first 4 KiB,
+    // scan the mapped header window cleanly with zero string allocations.
+    if (hints.split_count.is_none() || hints.split_no.is_none() || hints.split_tensors_count.is_none())
+        && file_len > FAST_FINGERPRINT_BLOCK_BYTES as u64
+    {
+        let win_len = (file_len as usize).min(HEADER_MMAP_WINDOW_BYTES);
+        if let Ok(win) = ReadOnlyMmapWindow::map_range(&file, file_len, 0, win_len) {
+            let full_hints = extract_prefix_hints(win.as_slice(), kv_count);
+            if hints.split_no.is_none() {
+                hints.split_no = full_hints.split_no;
+            }
+            if hints.split_count.is_none() {
+                hints.split_count = full_hints.split_count;
+            }
+            if hints.split_tensors_count.is_none() {
+                hints.split_tensors_count = full_hints.split_tensors_count;
+            }
+        }
+    }
+
+    let (fname_no, fname_count) = parse_filename_split_hint(path);
+    let split_count = hints.split_count.or(fname_count).unwrap_or(1).max(1);
+    let split_no = hints.split_no.or(fname_no).unwrap_or(0);
+
+    Ok(ShardDescriptor {
+        path: path.to_path_buf(),
+        byte_len: file_len,
+        split_no,
+        split_count,
+        tensor_count,
+        expected_total_tensors: hints.split_tensors_count,
+    })
 }
 
 type ShardBoundaryDigestTuple = ([u8; 32], u32, usize, usize, u8, PrefixHints);
@@ -1104,6 +1441,10 @@ fn extract_prefix_hints(head: &[u8], kv_count: usize) -> PrefixHints {
             },
             "split.count" => match s.read_scalar_u64(vtype) {
                 Ok(v) => hints.split_count = v.and_then(|x| u32::try_from(x).ok()),
+                Err(_) => break,
+            },
+            "split.tensors.count" => match s.read_scalar_u64(vtype) {
+                Ok(v) => hints.split_tensors_count = v,
                 Err(_) => break,
             },
             _ => {
@@ -1443,7 +1784,22 @@ fn probe_split_count(path: &Path) -> Result<u32, GgufError> {
     Ok(1)
 }
 
+fn is_incomplete_download_artifact(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "part" | "tmp" | "partial" | "download" | "crdownload"
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn is_gguf_file(path: &Path) -> bool {
+    if is_incomplete_download_artifact(path) {
+        return false;
+    }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
@@ -1568,7 +1924,11 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    const QWEN4_CACHE_DIR: &str = r"D:\OfloClusterWorker\model-cache\sha2567ba9983ad09ee581bd1bd2722d915570b0b1639bf0034cfdbcae944c17f04265";
+    fn opt_in_qwen4_cache_dir() -> Option<PathBuf> {
+        std::env::var_os("OFLO_TEST_QWEN4_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    }
 
     fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -1742,11 +2102,11 @@ mod tests {
 
     #[test]
     fn live_parse_real_32gb_qwen4_35b_a3b_multi_shard_gguf() {
-        let path = Path::new(QWEN4_CACHE_DIR);
-        if !path.exists() {
-            // Skip gracefully on CI hosts without the local 32 GB cache drive
+        let Some(path_buf) = opt_in_qwen4_cache_dir() else {
+            // Opt-in live hardware test: set `OFLO_TEST_QWEN4_DIR` to run against local multi-shard GGUF.
             return;
-        }
+        };
+        let path = path_buf.as_path();
 
         // Warm one pass then measure median across 5 runs (< 5 ms target on 32.03 GB!)
         let _ = compute_fast_shard_fingerprint(path).expect("warmup fast fp");
@@ -1827,5 +2187,187 @@ mod tests {
             exp_q,
             QuantFormat::IQ3S | QuantFormat::IQ4XS | QuantFormat::Q4K
         ));
+    }
+
+    fn build_shard_with_meta(
+        split_no: u32,
+        split_count: u32,
+        tensor_names: &[&str],
+        split_tensors_count: Option<u32>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+        let kv_cnt: u64 = 2 + u64::from(split_tensors_count.is_some());
+        buf.extend_from_slice(&kv_cnt.to_le_bytes());
+
+        write_gguf_str(&mut buf, "split.no");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&split_no.to_le_bytes());
+
+        write_gguf_str(&mut buf, "split.count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&split_count.to_le_bytes());
+
+        if let Some(stc) = split_tensors_count {
+            write_gguf_str(&mut buf, "split.tensors.count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&stc.to_le_bytes());
+        }
+
+        for (i, &tname) in tensor_names.iter().enumerate() {
+            write_gguf_str(&mut buf, tname);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&((i as u64) * 32).to_le_bytes());
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + tensor_names.len() * 32, 0);
+        buf
+    }
+
+    #[test]
+    fn inspect_shard_set_completeness_catches_incomplete_1of5_4of5_duplicates_part_and_corrupt() {
+        let base = std::env::temp_dir().join(format!(
+            "oflo-gguf-completeness-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. 1-of-5 cache with 0 tensors + ignored .part shard 2 (DeepSeek-V4.1 failure shape)
+        let d1 = base.join("one-of-five");
+        fs::create_dir_all(&d1).unwrap();
+        fs::write(
+            d1.join("deepseek-00001-of-00005.gguf"),
+            build_shard_with_meta(0, 5, &[], Some(1043)),
+        )
+        .unwrap();
+        fs::write(
+            d1.join("deepseek-00002-of-00005.gguf.part"),
+            build_shard_with_meta(1, 5, &["blk.0.attn_q.weight"], Some(1043)),
+        )
+        .unwrap();
+        let res1 = inspect_shard_set_completeness(&d1).unwrap();
+        match &res1 {
+            ShardSetCompleteness::IncompleteShards {
+                have,
+                expected,
+                missing_indices,
+                observed_tensors,
+                expected_total_tensors,
+                ..
+            } => {
+                assert_eq!(*have, 1);
+                assert_eq!(*expected, 5);
+                assert_eq!(missing_indices, &[1, 2, 3, 4]);
+                assert_eq!(*observed_tensors, 0);
+                assert_eq!(*expected_total_tensors, Some(1043));
+            }
+            other => panic!("expected IncompleteShards for 1-of-5, got {other:?}"),
+        }
+        assert_eq!(res1.error_code(), Some(OFLO_ERR_INCOMPLETE_SHARDS));
+
+        // 2. 4-of-5 cache (missing shard 4)
+        let d4 = base.join("four-of-five");
+        fs::create_dir_all(&d4).unwrap();
+        for idx in 0..4u32 {
+            fs::write(
+                d4.join(format!("sha256-shard{idx}")),
+                build_shard_with_meta(idx, 5, &[&format!("blk.{idx}.weight")], Some(5)),
+            )
+            .unwrap();
+        }
+        let res4 = inspect_shard_set_completeness(&d4).unwrap();
+        match &res4 {
+            ShardSetCompleteness::IncompleteShards {
+                have,
+                expected,
+                missing_indices,
+                ..
+            } => {
+                assert_eq!(*have, 4);
+                assert_eq!(*expected, 5);
+                assert_eq!(missing_indices, &[4]);
+            }
+            other => panic!("expected IncompleteShards for 4-of-5, got {other:?}"),
+        }
+
+        // 3. Complete 5-of-5 cache with matching split.tensors.count
+        fs::write(
+            d4.join("sha256-shard4"),
+            build_shard_with_meta(4, 5, &["blk.4.weight"], Some(5)),
+        )
+        .unwrap();
+        let res5 = inspect_shard_set_completeness(&d4).unwrap();
+        assert!(res5.is_complete(), "expected Complete for 5-of-5, got {res5:?}");
+        if let ShardSetCompleteness::Complete {
+            split_count,
+            total_tensors,
+            expected_total_tensors,
+            ..
+        } = res5
+        {
+            assert_eq!(split_count, 5);
+            assert_eq!(total_tensors, 5);
+            assert_eq!(expected_total_tensors, Some(5));
+        }
+
+        // 4. Duplicate split.no (two shard 0s, missing shard 1)
+        let ddup = base.join("dup");
+        fs::create_dir_all(&ddup).unwrap();
+        fs::write(
+            ddup.join("a.gguf"),
+            build_shard_with_meta(0, 2, &["t0"], Some(2)),
+        )
+        .unwrap();
+        fs::write(
+            ddup.join("b.gguf"),
+            build_shard_with_meta(0, 2, &["t1"], Some(2)),
+        )
+        .unwrap();
+        let rdup = inspect_shard_set_completeness(&ddup).unwrap();
+        match rdup {
+            ShardSetCompleteness::IncompleteShards {
+                missing_indices,
+                duplicate_indices,
+                ..
+            } => {
+                assert_eq!(missing_indices, vec![1]);
+                assert_eq!(duplicate_indices, vec![0]);
+            }
+            other => panic!("expected duplicate IncompleteShards, got {other:?}"),
+        }
+
+        // 5. Tensor count mismatch (all 2 shards present, but split.tensors.count=10 vs observed=2)
+        let dmism = base.join("tensor-mismatch");
+        fs::create_dir_all(&dmism).unwrap();
+        fs::write(
+            dmism.join("m-00001-of-00002.gguf"),
+            build_shard_with_meta(0, 2, &["t0"], Some(10)),
+        )
+        .unwrap();
+        fs::write(
+            dmism.join("m-00002-of-00002.gguf"),
+            build_shard_with_meta(1, 2, &["t1"], Some(10)),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_shard_set_completeness(&dmism).unwrap(),
+            ShardSetCompleteness::IncompleteShards { .. }
+        ));
+
+        // 6. Corrupt HTML file (e.g., broken download saved as .gguf)
+        let corrupt = base.join("broken.gguf");
+        fs::write(&corrupt, b"<!doctype html><html>404</html>").unwrap();
+        assert!(matches!(
+            inspect_shard_set_completeness(&corrupt).unwrap(),
+            ShardSetCompleteness::CorruptHeader { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

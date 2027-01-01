@@ -9,7 +9,6 @@
 //! deadline (zero starvation).
 
 use oflo_core::strata::{u_eff, u_uniform, DEFAULT_LOCALITY_ETA};
-use oflo_engine::OfloEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -66,15 +65,6 @@ impl Default for SwarmBatchConfig {
 }
 
 impl SwarmBatchConfig {
-    /// Constructs a config aligned with an active `OfloEngine`'s compiled MoE geometry.
-    pub fn from_engine(engine: &OfloEngine) -> Self {
-        Self {
-            expert_count: engine.plan.hyper.expert_count as u32,
-            expert_used_count: engine.plan.hyper.expert_used_count as u32,
-            ..Self::default()
-        }
-    }
-
     /// Qwen4 MoE preset (`256E`, `top-8`, `eta_loc = 0.55`).
     pub fn qwen4_default() -> Self {
         Self {
@@ -521,41 +511,6 @@ pub trait BatchDecodeExecutor: Send + Sync + 'static {
     /// Executes every step in `batch.steps` and returns one logits vector per step in exact
     /// `batch.steps` order (`output.len() == batch.steps.len()`).
     fn execute_batch(&self, batch: &CoalescedDecodeBatch) -> Result<Vec<Vec<f32>>, String>;
-}
-
-/// Concrete [`BatchDecodeExecutor`] wired directly to an in-process `Arc<OfloEngine>`.
-#[derive(Clone)]
-pub struct OfloEngineBatchExecutor(pub Arc<OfloEngine>);
-
-impl OfloEngineBatchExecutor {
-    pub fn new(engine: Arc<OfloEngine>) -> Self {
-        Self(engine)
-    }
-
-    pub fn engine(&self) -> &Arc<OfloEngine> {
-        &self.0
-    }
-}
-
-impl BatchDecodeExecutor for OfloEngineBatchExecutor {
-    fn execute_batch(&self, batch: &CoalescedDecodeBatch) -> Result<Vec<Vec<f32>>, String> {
-        let mut outputs = Vec::with_capacity(batch.steps.len());
-        for step in &batch.steps {
-            if step.tokens.is_empty() {
-                return Err(format!(
-                    "agent '{}' (seq_id={}) submitted empty token slice in batch {}",
-                    step.agent_id, step.seq_id, batch.batch_id
-                ));
-            }
-            let logits = self.0.forward_tokens_last_logits_local(
-                step.seq_id,
-                step.kv_pos,
-                &step.tokens,
-            )?;
-            outputs.push(logits);
-        }
-        Ok(outputs)
-    }
 }
 
 struct ActiveAgentTracker {
@@ -1055,10 +1010,6 @@ async fn execute_and_dispatch<E: BatchDecodeExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oflo_engine::{
-        arch::{ModelArchKind, ModelHyperParams},
-        compile_execution_plan, HardwareBudgetSpec, LoadPhase, ReferenceCpuBackend, StartupProgress,
-    };
     use tokio::sync::Barrier;
 
     /// Recording test executor that captures every coalesced batch and returns deterministic
@@ -1091,59 +1042,6 @@ mod tests {
                 .map(|s| vec![s.seq_id as f32, s.tokens[0] as f32, batch.len() as f32])
                 .collect())
         }
-    }
-
-    fn synthetic_oflo_engine() -> Arc<OfloEngine> {
-        let hyper = ModelHyperParams {
-            arch: ModelArchKind::Qwen4Exp,
-            raw_arch_name: "qwen4exp".to_string(),
-            model_name: "qwen4-swarm-test".to_string(),
-            vocab_size: 32,
-            block_count: 2,
-            backbone_blocks: 2,
-            nextn_predict_layers: 0,
-            context_length: 256,
-            embedding_length: 32,
-            head_count: 4,
-            head_count_kv: 2,
-            key_length: 8,
-            value_length: 8,
-            feed_forward_length: 64,
-            expert_count: 4,
-            expert_used_count: 2,
-            expert_ffn_length: 32,
-            shared_ffn_length: 32,
-            rope_dim: 8,
-            rope_freq_base: 10_000.0,
-            rope_sections: [2, 2, 2, 2],
-            rms_eps: 1e-6,
-            ssm_conv_kernel: 4,
-            ssm_state_size: 8,
-            ssm_group_count: 2,
-            ssm_time_step_rank: 2,
-            ssm_inner_size: 16,
-            recurrent_layers: vec![true, false],
-            full_attention_interval: 2,
-            indexer_head_count: 0,
-            indexer_key_length: 0,
-            indexer_top_k: 0,
-            compress_ratios: Vec::new(),
-            kv_lora_rank: 0,
-            q_lora_rank: 0,
-            leading_dense_blocks: 0,
-            hyper_connection: None,
-            ple: None,
-            engram: None,
-        };
-        let budget = HardwareBudgetSpec::default();
-        let plan = compile_execution_plan(hyper, &budget, &[]);
-        let backend = Arc::new(ReferenceCpuBackend::from_plan(&plan));
-        let vocab: Vec<String> = (0..32).map(|i| format!("tok{i}")).collect();
-        let startup = Arc::new(StartupProgress::new());
-        startup.set(LoadPhase::Ready);
-        Arc::new(OfloEngine::with_backend(
-            plan, backend, vocab, 0, 1, startup,
-        ))
     }
 
     #[test]
@@ -1519,54 +1417,6 @@ mod tests {
             order,
             vec!["shared-a1", "shared-a2", "short-prefix", "unique-b"]
         );
-
-        batcher.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn oflo_engine_batch_executor_runs_five_concurrent_agents_end_to_end() {
-        let engine = synthetic_oflo_engine();
-        let cfg = SwarmBatchConfig::from_engine(&engine);
-        let executor = OfloEngineBatchExecutor(Arc::clone(&engine));
-        let batcher = Arc::new(SwarmMicroBatcher::new(cfg, executor));
-
-        let _guards: Vec<ActiveAgentGuard> = (0..5).map(|_| batcher.register_agent()).collect();
-        let barrier = Arc::new(Barrier::new(5));
-
-        let mut handles = Vec::with_capacity(5);
-        for idx in 0..5u32 {
-            let b = Arc::clone(&batcher);
-            let bar = Arc::clone(&barrier);
-            handles.push(tokio::spawn(async move {
-                bar.wait().await;
-                b.submit_step(AgentDecodeStep::single_token(
-                    format!("oflo-agent-{idx}"),
-                    idx + 1,
-                    0,
-                    2 + idx,
-                ))
-                .await
-            }));
-        }
-
-        let mut outputs = Vec::with_capacity(5);
-        for h in handles {
-            outputs.push(h.await.expect("join").expect("oflo batch step ok"));
-        }
-
-        let batch_id = outputs[0].batch_id;
-        for out in &outputs {
-            assert_eq!(out.batch_id, batch_id);
-            assert_eq!(out.batch_size, 5);
-            assert_eq!(out.flush_reason, FlushReason::FullBatch);
-            assert_eq!(out.logits.len(), engine.plan.hyper.vocab_size);
-            assert!(out.logits.iter().all(|v| v.is_finite()));
-        }
-
-        let snap = batcher.stats_snapshot();
-        assert_eq!(snap.total_batches, 1);
-        assert_eq!(snap.total_steps, 5);
-        assert_eq!(snap.failed_batches, 0);
 
         batcher.shutdown().await;
     }

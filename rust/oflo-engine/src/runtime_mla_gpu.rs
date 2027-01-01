@@ -10,12 +10,13 @@
 use crate::contract::{
     MlaKvUpBinding, MlaQueryBinding, TensorId, ValidatedMixer, ValidatedModelContract,
 };
+use crate::gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader};
 use crate::parity_tap::{emit_parity_tap, ParityStage, ParityTapSink};
 use crate::runtime_cpu_typed::{
-    forward_dsv41_trunk, forward_dsv41_trunk_batch, forward_standard_layer, CpuTypedScratch,
-    CpuTypedState, CpuTypedWeightReader,
+    forward_contract_layer_range, forward_dsv41_trunk, forward_dsv41_trunk_batch,
+    forward_standard_layer, lm_head_typed, CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
 };
-use crate::runtime_std_gpu::GpuPreloadSource;
+use crate::runtime_std_gpu::{GpuPreloadSource, LoadedMatrix2d};
 use oflo_cpu::WeightLayout;
 use oflo_cuda::{
     CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStreamHandle, KernelDispatcher,
@@ -25,6 +26,7 @@ use crate::http_server::EngineTelemetry;
 use oflo_tensor::QuantFormat;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -248,14 +250,41 @@ impl GpuMoeSlicePool {
     }
 }
 
+struct MlaMoeLoaderAdapter<'a, S: GpuMlaPreloadSource>(&'a S);
+
+impl<S: GpuMlaPreloadSource> GpuMoeSliceLoader for MlaMoeLoaderAdapter<'_, S> {
+    fn load_packed_slice(
+        &self,
+        id: TensorId,
+        slice_idx: usize,
+        expected_rows: usize,
+    ) -> Result<LoadedMatrix2d, String> {
+        self.0.load_3d_slice_bytes(id, slice_idx, expected_rows)
+    }
+
+    fn load_unfused_2d(&self, id: TensorId) -> Result<LoadedMatrix2d, String> {
+        self.0.load_2d_bytes(id)
+    }
+
+    fn evict_host_packed_slice(&self, id: TensorId, slice_idx: usize) {
+        self.0.evict_host_3d_slice(id, slice_idx);
+    }
+
+    fn evict_host_unfused_2d(&self, id: TensorId) {
+        self.0.evict_host_2d(id);
+    }
+}
+
 /// Plan-specialized GPU+Hybrid runtime for DeepSeek-V2/V3 absorbed MLA and DeepSeek-V4.1.
 pub struct MlaGpuRuntime {
     ctx: Arc<CudaContext>,
     mla_layers: Vec<Option<GpuMlaLayer>>,
+    active_layers: Option<Range<usize>>,
     scratch: Option<GpuMlaScratch>,
     gpu_static_2d: HashMap<TensorId, GpuMla2dWeight>,
     gpu_pinned_slices: HashMap<(TensorId, usize), GpuMla2dWeight>,
     gpu_moe_pool: GpuMoeSlicePool,
+    shared_moe_pool: GpuMoeExpertPool,
     d_vec_in: Option<CudaDeviceBuffer>,
     d_vec_out: Option<CudaDeviceBuffer>,
     vec_in_cap: usize,
@@ -267,12 +296,29 @@ pub struct MlaGpuRuntime {
 }
 
 impl MlaGpuRuntime {
-    /// Initializes [`MlaGpuRuntime`], reserving scratch + latent KV caches inside
+    /// Initializes [`MlaGpuRuntime`] across all layers, reserving scratch + latent KV caches inside
     /// `try_reserve_vram` (`WddmVramBudget`) BEFORE preloading any layer weights (`0.0 MiB` spill).
     pub fn try_new<S, R>(
         ctx: Arc<CudaContext>,
         contract: &ValidatedModelContract,
         max_seq_len: usize,
+        source: &S,
+        try_reserve_vram: R,
+    ) -> Result<Self, String>
+    where
+        S: GpuMlaPreloadSource,
+        R: FnMut(u64) -> bool,
+    {
+        Self::try_new_for_layer_range(ctx, contract, max_seq_len, None, source, try_reserve_vram)
+    }
+
+    /// Initializes [`MlaGpuRuntime`] allocating GPU MLA layers, KV caches, and MoE slab pools
+    /// strictly for `active_layers` (or all layers when `None`) for stage-selective `oflo-rpc`.
+    pub fn try_new_for_layer_range<S, R>(
+        ctx: Arc<CudaContext>,
+        contract: &ValidatedModelContract,
+        max_seq_len: usize,
+        active_layers: Option<Range<usize>>,
         source: &S,
         mut try_reserve_vram: R,
     ) -> Result<Self, String>
@@ -345,7 +391,13 @@ impl MlaGpuRuntime {
             }
 
             let mut budget_full = scratch.is_none();
-            for l in &contract.layers {
+            for (il, l) in contract.layers.iter().enumerate() {
+                if let Some(ref range) = active_layers {
+                    if !range.contains(&il) {
+                        mla_layers.push(None);
+                        continue;
+                    }
+                }
                 if budget_full {
                     mla_layers.push(None);
                     continue;
@@ -364,11 +416,8 @@ impl MlaGpuRuntime {
                     mla_layers.push(None);
                     continue;
                 };
-                // sm_120 MLA decode kernel supports kv_lora_rank=512, rope_dim=64 natively
-                if m.kv_lora_rank != 512 || m.rope_dim != 64 {
-                    mla_layers.push(None);
-                    continue;
-                }
+                // Supports both native Blackwell sm_120 (512, 64) MLA split-KV AND arbitrary
+                // (kv_lora_rank, rope_dim) via generic latent attention fallback!
 
                 let kv_bytes = (max_seq_len * (m.kv_lora_rank + m.rope_dim) * 4) as u64;
                 if !try_reserve_vram(kv_bytes) {
@@ -828,14 +877,32 @@ impl MlaGpuRuntime {
             }
         }
 
+        // For non-DeepSeek41 MLA MoE models (e.g. DeepSeek-V2/V3), initialize shared `GpuMoeExpertPool`
+        // from `gpu_moe_pool.rs` using any remaining VRAM budget!
+        let shared_moe_pool = if !is_dsv41 {
+            let adapter = MlaMoeLoaderAdapter(source);
+            GpuMoeExpertPool::try_init_for_contract(
+                Arc::clone(&ctx),
+                contract,
+                active_layers.clone(),
+                10.0,
+                &adapter,
+                &mut try_reserve_vram,
+            )
+        } else {
+            GpuMoeExpertPool::empty()
+        };
+
         let cpu_scratch = CpuTypedScratch::new(contract, max_seq_len);
         Ok(Self {
             ctx,
             mla_layers,
+            active_layers,
             scratch,
             gpu_static_2d,
             gpu_pinned_slices,
             gpu_moe_pool,
+            shared_moe_pool,
             d_vec_in,
             d_vec_out,
             vec_in_cap,
@@ -855,6 +922,201 @@ impl MlaGpuRuntime {
         if let Some(st) = self.cpu_states.get_mut(&seq_id) {
             st.rollback(contract, new_kv_len);
         }
+    }
+
+    /// Executes a contiguous slice of validated MLA / DeepSeek-V4.1 layers `layer_range`
+    /// in-place on `hidden_io` (`[batch_tokens * stream_w]`) for unified stage dispatch
+    /// (local, distributed `--rpc`, failover, and `oflo-rpc` workers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_range<W: CpuTypedWeightReader + GpuMlaPreloadSource>(
+        &mut self,
+        dispatcher: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        contract: &ValidatedModelContract,
+        weights: &W,
+        seq_id: u32,
+        start_pos: usize,
+        layer_range: Range<usize>,
+        hidden_io: &mut [f32],
+        batch_tokens: usize,
+        compute_lm_head: bool,
+        logits_out: Option<&mut Vec<f32>>,
+        telemetry: Option<&EngineTelemetry>,
+    ) -> Result<(), String> {
+        if batch_tokens == 0 {
+            if let Some(out) = logits_out {
+                out.clear();
+            }
+            return Ok(());
+        }
+        let d_emb = contract.d_emb;
+        let hc_mult = contract.dsv41_hc_mult.unwrap_or(1);
+        let stream_w = d_emb * hc_mult;
+        if hidden_io.len() < batch_tokens * stream_w {
+            return Err(format!(
+                "MlaGpuRuntime::forward_layer_range: hidden_io len {} < {}",
+                hidden_io.len(),
+                batch_tokens * stream_w
+            ));
+        }
+        if start_pos + batch_tokens > self.max_seq_len {
+            return Err(format!(
+                "MlaGpuRuntime::forward_layer_range end_pos={} > max_seq_len={}",
+                start_pos + batch_tokens,
+                self.max_seq_len
+            ));
+        }
+
+        let lo = layer_range.start.min(contract.n_layer);
+        let hi = layer_range.end.min(contract.n_layer);
+        let active_layers_clone = self.active_layers.clone();
+        let cpu_state = self
+            .cpu_states
+            .entry(seq_id)
+            .or_insert_with(|| {
+                CpuTypedState::new_for_layer_range(contract, self.max_seq_len, active_layers_clone)
+            });
+
+        if contract.dsv41_hc_mult.is_some() {
+            // DeepSeek-V4.1 4-stream mHC stage slice: accelerate 2D/3D/MoE matvecs via GPU reader when available
+            if let (Some(ref d_in), Some(ref d_out)) = (&self.d_vec_in, &self.d_vec_out) {
+                let pool_cell = RefCell::new(&mut self.gpu_moe_pool);
+                let tmp_buf = RefCell::new(Vec::with_capacity(d_emb.max(4096)));
+                let gpu_reader = Dsv41GpuWeightReader {
+                    inner: weights,
+                    ctx: &self.ctx,
+                    dispatcher,
+                    stream,
+                    gpu_2d: &self.gpu_static_2d,
+                    gpu_pinned_slices: &self.gpu_pinned_slices,
+                    gpu_moe_pool: &pool_cell,
+                    tmp_buf: &tmp_buf,
+                    d_in,
+                    d_out,
+                    in_cap: self.vec_in_cap,
+                    out_cap: self.vec_out_cap,
+                    telemetry,
+                };
+                forward_contract_layer_range(
+                    contract,
+                    &gpu_reader,
+                    cpu_state,
+                    &mut self.cpu_scratch,
+                    start_pos,
+                    lo..hi,
+                    hidden_io,
+                    batch_tokens,
+                    compute_lm_head,
+                    logits_out,
+                )?;
+            } else {
+                forward_contract_layer_range(
+                    contract,
+                    weights,
+                    cpu_state,
+                    &mut self.cpu_scratch,
+                    start_pos,
+                    lo..hi,
+                    hidden_io,
+                    batch_tokens,
+                    compute_lm_head,
+                    logits_out,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Standard DeepSeek-V2/V3 absorbed MLA stage slice
+        let loader = MlaMoeLoaderAdapter(weights);
+        for ti in 0..batch_tokens {
+            let pos = start_pos + ti;
+            let row = &mut hidden_io[ti * stream_w..ti * stream_w + d_emb];
+            self.cpu_scratch.hidden[..d_emb].copy_from_slice(row);
+            for il in lo..hi {
+                let layer = &contract.layers[il];
+                if let (Some(ref gl), Some(ref sc), ValidatedMixer::Mla(ref m)) =
+                    (&self.mla_layers[il], &self.scratch, &layer.mixer)
+                {
+                    self.cpu_scratch.residual[..d_emb]
+                        .copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                    execute_gpu_absorbed_mla_attention(
+                        &self.ctx,
+                        dispatcher,
+                        stream,
+                        layer,
+                        m,
+                        gl,
+                        sc,
+                        &mut self.cpu_scratch,
+                        d_emb,
+                        pos,
+                    )?;
+                    for i in 0..d_emb {
+                        self.cpu_scratch.hidden[i] =
+                            self.cpu_scratch.residual[i] + self.cpu_scratch.proj_out[i];
+                    }
+                    self.cpu_scratch.residual[..d_emb]
+                        .copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                    crate::runtime_cpu_typed::apply_norm_kind_f32(
+                        &self.cpu_scratch.residual[..d_emb],
+                        layer.ffn_norm,
+                        layer.ffn_norm_kind,
+                        weights,
+                        &mut self.cpu_scratch.norm_w,
+                        &mut self.cpu_scratch.bias_tmp,
+                        &mut self.cpu_scratch.normed,
+                    )?;
+                    if matches!(layer.ffn, crate::contract::ValidatedFfn::Moe { .. })
+                        && self.shared_moe_pool.capacity() > 0
+                    {
+                        self.shared_moe_pool.execute_moe_ffn_hybrid(
+                            &self.ctx,
+                            dispatcher,
+                            stream,
+                            layer,
+                            weights,
+                            &loader,
+                            &mut self.cpu_scratch,
+                            d_emb,
+                            pos,
+                            telemetry,
+                            &mut None,
+                        )?;
+                    } else {
+                        run_ffn_only_cpu(layer, weights, &mut self.cpu_scratch, d_emb, pos, &mut None)?;
+                    }
+                    for i in 0..d_emb {
+                        self.cpu_scratch.hidden[i] =
+                            self.cpu_scratch.residual[i] + self.cpu_scratch.ffn_acc[i];
+                    }
+                } else {
+                    forward_standard_layer(
+                        layer,
+                        weights,
+                        &mut cpu_state.layers[il],
+                        &mut self.cpu_scratch,
+                        pos,
+                        &mut None,
+                    )?;
+                }
+            }
+            row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+        }
+
+        if compute_lm_head {
+            if let Some(out) = logits_out {
+                out.resize(batch_tokens * contract.vocab_size, 0.0);
+                lm_head_typed(
+                    contract,
+                    weights,
+                    &mut self.cpu_scratch,
+                    hidden_io,
+                    batch_tokens,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Batched prefill / multi-token forward pass for DeepSeek-V4.1 & MLA:
@@ -1645,30 +1907,111 @@ fn execute_gpu_absorbed_mla_attention(
             )
             .map_err(|e| format!("gpu mla_head_absorb_q_f32: {e}"))?;
 
-        // 5. Blackwell sm_120 absorbed MLA decode in compressed latent space
-        dispatcher
-            .mla_decode_splitkv_sm120(
-                stream,
-                sc.d_q_abs.dev_ptr(),
-                sc.d_q_pe.dev_ptr(),
-                gl.c_kv_cache.dev_ptr(),
-                gl.k_pe_cache.dev_ptr(),
-                CudaDevicePtr::null(),
-                CudaDevicePtr::null(),
-                CudaDevicePtr::null(),
-                sc.d_latent_ctx.dev_ptr(),
-                CudaDevicePtr::null(),
-                1,
-                (pos + 1) as u32,
-                (pos + 1) as u32,
-                nh as u32,
-                1,
-                0,
-                0,
-                m.attn_scale,
-                0, // FP32 flat latent cache
-            )
-            .map_err(|e| format!("gpu mla_decode_splitkv_sm120: {e}"))?;
+        // 5. Blackwell sm_120 absorbed MLA decode in compressed latent space when (512, 64),
+        //    or generic latent softmax fallback for arbitrary (kv_lora_rank, rope_dim)!
+        if r == 512 && rd == 64 && dispatcher.has_mla_splitkv() {
+            dispatcher
+                .mla_decode_splitkv_sm120(
+                    stream,
+                    sc.d_q_abs.dev_ptr(),
+                    sc.d_q_pe.dev_ptr(),
+                    gl.c_kv_cache.dev_ptr(),
+                    gl.k_pe_cache.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    CudaDevicePtr::null(),
+                    sc.d_latent_ctx.dev_ptr(),
+                    CudaDevicePtr::null(),
+                    1,
+                    (pos + 1) as u32,
+                    (pos + 1) as u32,
+                    nh as u32,
+                    1,
+                    0,
+                    0,
+                    m.attn_scale,
+                    0, // FP32 flat latent cache
+                )
+                .map_err(|e| format!("gpu mla_decode_splitkv_sm120: {e}"))?;
+        } else {
+            ctx.synchronize().map_err(|e| format!("mla generic sync: {e}"))?;
+            let kv_len = pos + 1;
+            let mut h_q_abs = vec![0.0_f32; nh * r];
+            let mut h_q_pe = vec![0.0_f32; nh * rd];
+            let mut h_c_kv = vec![0.0_f32; kv_len * r];
+            let mut h_k_pe = vec![0.0_f32; kv_len * rd];
+            let mut h_out = vec![0.0_f32; nh * r];
+            let copy_f32_d2h = |buf: &CudaDeviceBuffer, dst: &mut [f32]| -> Result<(), String> {
+                let bytes =
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4);
+                buf.copy_to_host_sync(bytes)
+                    .map_err(|e| format!("mla generic d2h: {e}"))
+            };
+            copy_f32_d2h(&sc.d_q_abs, &mut h_q_abs)?;
+            copy_f32_d2h(&sc.d_q_pe, &mut h_q_pe)?;
+            // Partial slice copy from latent caches
+            ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+            ctx.driver()
+                .check("cuMemcpyDtoH_v2", (ctx.driver().cu_memcpy_dtoh_v2)(
+                    h_c_kv.as_mut_ptr() as *mut std::ffi::c_void,
+                    gl.c_kv_cache.dev_ptr().as_raw(),
+                    kv_len * r * 4,
+                ))
+                .map_err(|e| format!("mla generic c_kv d2h: {e}"))?;
+            ctx.driver()
+                .check("cuMemcpyDtoH_v2", (ctx.driver().cu_memcpy_dtoh_v2)(
+                    h_k_pe.as_mut_ptr() as *mut std::ffi::c_void,
+                    gl.k_pe_cache.dev_ptr().as_raw(),
+                    kv_len * rd * 4,
+                ))
+                .map_err(|e| format!("mla generic k_pe d2h: {e}"))?;
+
+            let scale = m.attn_scale as f64;
+            for h in 0..nh {
+                let qa = &h_q_abs[h * r..(h + 1) * r];
+                let qp = &h_q_pe[h * rd..(h + 1) * rd];
+                let oh = &mut h_out[h * r..(h + 1) * r];
+                let mut r_max = f64::NEG_INFINITY;
+                let mut r_sum = 0.0_f64;
+                for p in 0..kv_len {
+                    let ck = &h_c_kv[p * r..(p + 1) * r];
+                    let kp = &h_k_pe[p * rd..(p + 1) * rd];
+                    let mut dot = 0.0_f64;
+                    for d in 0..r {
+                        dot += (qa[d] as f64) * (ck[d] as f64);
+                    }
+                    for d in 0..rd {
+                        dot += (qp[d] as f64) * (kp[d] as f64);
+                    }
+                    let logit = dot * scale;
+                    if logit > r_max {
+                        let sc_f = if r_sum > 0.0 { (r_max - logit).exp() } else { 0.0 };
+                        r_sum = r_sum * sc_f + 1.0;
+                        let sf = sc_f as f32;
+                        for d in 0..r {
+                            oh[d] = oh[d] * sf + ck[d];
+                        }
+                        r_max = logit;
+                    } else {
+                        let w = (logit - r_max).exp();
+                        r_sum += w;
+                        let wf = w as f32;
+                        for d in 0..r {
+                            oh[d] += wf * ck[d];
+                        }
+                    }
+                }
+                let inv = if r_sum > 0.0 { (1.0 / r_sum) as f32 } else { 0.0 };
+                for v in oh.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            let out_bytes =
+                std::slice::from_raw_parts(h_out.as_ptr() as *const u8, h_out.len() * 4);
+            sc.d_latent_ctx
+                .copy_from_host_sync(out_bytes)
+                .map_err(|e| format!("mla generic h2d latent_ctx: {e}"))?;
+        }
 
         // 6. Quantized 3D W_UV value expansion (0 B FP32 expansion!) + wo projection
         dispatcher

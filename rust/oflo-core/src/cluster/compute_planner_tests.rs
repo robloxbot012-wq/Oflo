@@ -1568,13 +1568,13 @@ fn six_mode_matrix_wifi_lan_ethernet_training_and_model_parallelization() {
     );
 
     let links = [
-        (WireLinkClass::LanWifi, "192.168.1.29", "192.168.1.28", 350.0, 25u64, SyncCoupling::BoundedAsyncWifi),
-        (WireLinkClass::EthernetSwitch, "192.168.1.29", "192.168.1.30", 1000.0, 12u64, SyncCoupling::SynchronousWired),
-        (WireLinkClass::EthernetDirect, "192.168.137.1", "192.168.137.2", 2500.0, 12u64, SyncCoupling::SynchronousWired),
+        (WireLinkClass::LanWifi, "192.168.1.29", "192.168.1.28", 350.0, 35u64, SyncCoupling::BoundedAsyncWifi),
+        (WireLinkClass::EthernetSwitch, "192.168.1.29", "192.168.1.30", 1000.0, 20u64, SyncCoupling::SynchronousWired),
+        (WireLinkClass::EthernetDirect, "192.168.137.1", "192.168.137.2", 2500.0, 20u64, SyncCoupling::SynchronousWired),
     ];
 
     for (link, server_ip, worker_ip, bw_mbps, expected_ttl, expected_coupling) in links {
-        assert_eq!(resolve_lease_ttl_for_link(link, None, 12), expected_ttl);
+        assert_eq!(resolve_lease_ttl_for_link(link, None, 20), expected_ttl);
 
         let server = ClusterNodeCapability {
             node_id: "server-pc".into(),

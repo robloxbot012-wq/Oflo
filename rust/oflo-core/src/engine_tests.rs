@@ -25,21 +25,36 @@ fn llama_server_args_emit_cluster_rpc_split_tensor_override_and_draft_flags() {
 }
 
 #[test]
-fn resolve_rpc_server_exe_finds_both_ggml_rpc_server_and_legacy_rpc_server() {
+fn resolve_rpc_server_exe_finds_only_native_oflo_rpc_and_ignores_legacy_ggml() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
     let legacy_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
     let modern_name = if cfg!(windows) { "ggml-rpc-server.exe" } else { "ggml-rpc-server" };
+    let native_name = if cfg!(windows) { "oflo-rpc.exe" } else { "oflo-rpc" };
 
+    // Legacy ggml binaries must NEVER be picked
     let legacy = bin_dir.join(legacy_name);
-    fs::write(&legacy, b"stub").unwrap();
-    assert_eq!(resolve_rpc_server_exe(tmp.path()), legacy);
-
     let modern = bin_dir.join(modern_name);
+    fs::write(&legacy, b"stub").unwrap();
     fs::write(&modern, b"stub").unwrap();
-    assert_eq!(resolve_rpc_server_exe(tmp.path()), modern);
+    let resolved_without_native = resolve_rpc_server_exe(tmp.path());
+    assert_ne!(resolved_without_native, legacy);
+    assert_ne!(resolved_without_native, modern);
+    assert_eq!(
+        resolved_without_native.file_name().and_then(|s| s.to_str()),
+        Some(native_name)
+    );
+
+    // Native oflo-rpc.exe in engine/bin is resolved cleanly
+    let native = bin_dir.join(native_name);
+    fs::write(&native, b"stub").unwrap();
+    let resolved = resolve_rpc_server_exe(tmp.path());
+    assert_eq!(
+        resolved.file_name().and_then(|s| s.to_str()),
+        Some(native_name)
+    );
 }
 
 #[tokio::test]
