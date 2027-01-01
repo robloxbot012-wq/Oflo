@@ -1343,7 +1343,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         bound_label,
         active_role
     );
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_daemon_shutdown_signal().await;
     sup.process_supervisor.stop_all();
     let _ = sup.stop_container_training("daemon_shutdown", None).await;
     if let Some(discovery) = discovery_opt {
@@ -1357,6 +1357,27 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     let _ = tx.send(());
     let _ = handle.await;
     0
+}
+
+async fn wait_for_daemon_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]

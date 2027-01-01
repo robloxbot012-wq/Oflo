@@ -316,6 +316,71 @@ fn canonical_multi_shard_gguf_stages_in_place_without_copying() {
 }
 
 #[test]
+fn stop_llama_server_only_kills_live_oflo_engine_pid_file() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let bin_name = if cfg!(windows) {
+        "oflo-engine.exe"
+    } else {
+        "oflo-engine"
+    };
+    let fake_engine = tmp.path().join(bin_name);
+    #[cfg(windows)]
+    {
+        fs::copy(r"C:\Windows\System32\ping.exe", &fake_engine).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        fs::copy("/bin/sleep", &fake_engine).unwrap();
+    }
+
+    let mut cmd = Command::new(&fake_engine);
+    #[cfg(windows)]
+    {
+        cmd.args(["-t", "127.0.0.1"]);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg("30");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn fake oflo-engine");
+    let pid = child.id();
+    fs::write(state_dir.join("oflo-engine.pid"), format!("{pid}\n")).unwrap();
+
+    let unused_port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let result = stop_llama_server_only_on_port(&state_dir, unused_port);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && is_process_alive(pid) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let still_alive = is_process_alive(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        result.stopped_images.iter().any(|s| s.contains(&pid.to_string())),
+        "stop must record the oflo-engine pid, got {:?}",
+        result.stopped_images
+    );
+    assert!(
+        !still_alive,
+        "live oflo-engine.pid process {pid} must be terminated"
+    );
+    assert!(
+        !state_dir.join("oflo-engine.pid").exists(),
+        "stopped engine pid file must be removed"
+    );
+}
+
+#[test]
 fn oflo_engine_args_omit_legacy_cuda_device_and_skip_ggml_rpc_dll_checks() {
     assert!(is_oflo_engine_exe(Path::new(r"C:\oflo\oflo-engine.exe")));
     assert!(!is_oflo_engine_exe(Path::new(r"C:\oflo\llama-server.exe")));

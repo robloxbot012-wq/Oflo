@@ -548,7 +548,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                             "Oflo container training started (runId={run_id}, telemetry=http://127.0.0.1:{telemetry_port}). Press Ctrl+C to stop and restore inference."
                         );
                     }
-                    let _ = tokio::signal::ctrl_c().await;
+                    wait_for_cli_shutdown_signal().await;
                     let _ = orch.stop_run("cli_ctrl_c").await;
                     0
                 }
@@ -740,7 +740,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                     } else {
                         println!("Joined training coordinator {coordinator}. Press Ctrl+C to stop and restore inference.");
                     }
-                    let _ = tokio::signal::ctrl_c().await;
+                    wait_for_cli_shutdown_signal().await;
                     let _ = orch.stop_run("cli_join_ctrl_c").await;
                     0
                 }
@@ -950,6 +950,27 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
             print_train_usage();
             2
         }
+    }
+}
+
+async fn wait_for_cli_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }
 

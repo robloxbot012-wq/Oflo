@@ -602,9 +602,28 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 /// Returns `true` iff OS process `pid` is currently alive.
+/// Zombie (`Z`) and dead (`X`) entries still have a `/proc/<pid>` directory, so a
+/// crashed child that has not been reaped must not be treated as running.
 #[cfg(not(windows))]
 pub fn is_pid_alive(pid: u32) -> bool {
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    let stat_path = format!("/proc/{pid}/stat");
+    match fs::read_to_string(&stat_path) {
+        Ok(stat) => unix_stat_indicates_alive(&stat),
+        Err(_) => Path::new(&format!("/proc/{pid}")).exists(),
+    }
+}
+
+/// `/proc/<pid>/stat` is `pid (comm) state ...`; `comm` may contain spaces or `)`.
+#[cfg(not(windows))]
+fn unix_stat_indicates_alive(stat: &str) -> bool {
+    let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let state = after_comm.trim_start().chars().next().unwrap_or('\0');
+    !matches!(state, 'Z' | 'X' | 'x')
 }
 
 /// Returns `true` iff OS process `pid` is currently alive.
@@ -1422,6 +1441,31 @@ mod tests {
         assert!(!lock_path.exists(), "RAII LockGuard must remove lockfile on drop");
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn is_pid_alive_rejects_unreaped_zombie_children() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(is_pid_alive(pid), "running child must be alive");
+        child.kill().expect("kill child");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && is_pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_pid_alive(pid),
+            "unreaped zombie PID {pid} must not be reported alive"
+        );
+        let _ = child.wait();
     }
 
     #[test]
