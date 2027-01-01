@@ -236,7 +236,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 $"CONNECTED TO MAIN SERVER PC: {hostName} ({activeIp}:{port}{linkPart}{rttPart}{backupPart})",
                 "SignalLocal"),
             ClusterConnectionState.Degraded when health?.RouterReachable == false => (
-                $"CONTROL REACHABLE, INFERENCE PORT :{routerPort} UNREACHABLE: {hostName} ({activeIp}:{port}{linkPart}) — check firewall or router",
+                $"CONTROL REACHABLE, INFERENCE PORT :{routerPort} UNREACHABLE: {hostName} ({activeIp}:{port}{linkPart}) — check LAN bind address / peer allowlist",
                 "SignalWarning"),
             ClusterConnectionState.Degraded => (
                 $"SYNCING CLUSTER WORKER: {hostName} ({activeIp}:{port}{linkPart}) — Monitor online, self-healing worker lease...",
@@ -1963,7 +1963,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
         RefreshClusterPairCard(saved, saved.Cluster);
         if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
         {
-            _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+            _ = LanAccessGuard.EnsureClusterLanAccessOnceAsync();
         }
         PushHostContributionAndRefreshPoller(saved);
         if (_daemonService != null)
@@ -2008,7 +2008,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
             if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
             {
-                _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+                _ = LanAccessGuard.EnsureClusterLanAccessOnceAsync();
             }
 
             if (_daemonService != null)

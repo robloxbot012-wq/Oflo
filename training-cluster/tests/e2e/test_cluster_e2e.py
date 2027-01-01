@@ -1053,7 +1053,7 @@ def _e2e_worker_proc(cfg: Dict[str, Any], out_q: Any) -> None:
         client.wait_barrier("plan_published", expected_participants=2, timeout_sec=30.0)
         plan = client.fetch_plan()
 
-        # Outbound-only NatTcpTransport (listen=False, zero inbound firewall ports!) via LinkShaper data port
+        # Outbound-only NatTcpTransport (listen=False, workers make outbound connections only) via LinkShaper data port
         transport = NatTcpTransport(
             rank=1,
             world_size=2,

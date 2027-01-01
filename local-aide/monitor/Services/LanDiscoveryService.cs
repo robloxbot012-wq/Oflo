@@ -355,7 +355,7 @@ public sealed class LanDiscoveryService : IDisposable
     /// Actively probes local private LAN and/or physical wired Ethernet (including 169.254.0.0/16 direct cable)
     /// interfaces via BOTH UDP :11437 beacons/probes AND parallel HTTP :11435 /oflo/info neighbor probing
     /// (ARP neighbors + direct wired .1/.2 endpoints + optional hint IPs) so discovery succeeds even when
-    /// Windows Firewall blocks UDP broadcast on Unidentified Ethernet networks.
+    /// UDP broadcast can fail on unidentified Direct-Ethernet links, so HTTP neighbor probes remain available.
     /// Strictly ignores Tailscale CGNAT (100.64.0.0/10) and public IPs.
     /// </summary>
     public async Task<IReadOnlyList<DiscoveredLanHost>> ScanAsync(
@@ -470,7 +470,7 @@ public sealed class LanDiscoveryService : IDisposable
             }
 
             // 3. Parallel TCP/HTTP :11435 /oflo/info probe across ARP neighbors & wired peer hints
-            //    (succeeds in <20ms even when Windows Firewall blocks UDP :11437 on Public Ethernet!)
+            //    (succeeds in <20ms even when UDP :11437 broadcast is unavailable on Direct Ethernet)
             if (neighborIps.Count > 0)
             {
                 tasks.Add(ProbeHttpInfoNeighborsAsync(neighborIps.Take(32).ToList(), RecordHost, scanCts.Token));

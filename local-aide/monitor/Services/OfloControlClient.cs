@@ -2368,7 +2368,7 @@ public sealed class OfloControlClient : IDisposable
             false,
             0,
             "",
-            $"Inference port :{primaryRouterUri.Port} on {primaryRouterUri.Host} unreachable after self-heal — check firewall or router ({second.Error})",
+            $"Inference port :{primaryRouterUri.Port} on {primaryRouterUri.Host} unreachable after self-heal — check LAN bind address / peer allowlist ({second.Error})",
             TriggeredSelfHeal: triggeredHeal,
             UsedLocalFallback: false);
     }

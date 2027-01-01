@@ -9,7 +9,7 @@
          jstack-router.exe, oflo-mcp.exe, oflo-verifyd.exe, jstack-fast.exe, oflo-bench.exe,
          rust\bin\fatbins\, server-mode\, harnesses.json)
       2. Microsoft Visual C++ 2015-2022 Redistributable (x64)
-      3. Private-profile Windows Firewall rules scoped strictly to RFC1918 + 169.254/16 (when elevated)
+      3. Application-level LAN bind addresses + RFC1918/169.254 peer allowlist
          and optional Windows Startup registration (-RegisterStartup)
 
     Optional training stack (strictly gated behind -WithTraining):
@@ -284,61 +284,22 @@ if ($WithTraining) {
 }
 
 # =========================================================================
-# 3. Private-Profile Windows Firewall Rules (RFC1918 + 169.254/16 only) + Startup Registration
+# 3. Application-level LAN bind addresses + peer allowlist + Startup Registration
 # =========================================================================
 if (-not $CheckOnly) {
-    if (Test-IsElevated) {
-        $clusterPrivateSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
-        $fwSpecs = @(
-            @{ Name = "Oflo Local Router (11434)"; Proto = "TCP"; Port = 11434 },
-            @{ Name = "Oflo LAN Monitor & Control (11435)"; Proto = "TCP"; Port = 11435 },
-            @{ Name = "Oflo LAN Discovery (11437)"; Proto = "UDP"; Port = 11437 },
-            @{ Name = "Oflo Cluster Control Plane (11438)"; Proto = "TCP"; Port = 11438 },
-            @{ Name = "Oflo Cluster Slot Guard (11442)"; Proto = "TCP"; Port = 11442 },
-            @{ Name = "Oflo Cluster RPC (50052)"; Proto = "TCP"; Port = 50052 }
-        )
-        if ($WithTraining) {
-            $fwSpecs += @{ Name = "Oflo Cluster Pipeline Rendezvous (29500)"; Proto = "TCP"; Port = 29500 }
+    $lanScript = Join-Path $InstallRoot "scripts\ensure-oflo-lan-access.ps1"
+    if (-not (Test-Path -LiteralPath $lanScript)) {
+        $lanScript = Join-Path $ScriptDir "ensure-oflo-lan-access.ps1"
+    }
+    if (Test-Path -LiteralPath $lanScript) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $lanScript -InstallRoot $InstallRoot
+        if ($LASTEXITCODE -ne 0) {
+            Write-WarnMsg "ensure-oflo-lan-access.ps1 exited with code $LASTEXITCODE."
+        } else {
+            Write-Ok "Wrote LAN bind/allowlist policy (RFC1918 + 169.254/16) for ports 11434, 11435, 11437, 11438, 11442, 50052."
         }
-        foreach ($fw in $fwSpecs) {
-            try {
-                $existing = Get-NetFirewallRule -DisplayName $fw.Name -ErrorAction SilentlyContinue
-                if (-not $existing) {
-                    New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -RemoteAddress $clusterPrivateSubnets -Profile Private -ErrorAction SilentlyContinue | Out-Null
-                } else {
-                    Set-NetFirewallRule -DisplayName $fw.Name -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
-                    $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
-                }
-            } catch {}
-        }
-
-        $programRuleSpecs = @(
-            @{ Name = "Oflo Program Allow - Oflo.exe"; Paths = @((Join-Path $InstallRoot "Oflo.exe"), (Join-Path $InstallRoot "dist\Oflo.exe")) },
-            @{ Name = "Oflo Program Allow - oflo-engine.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-engine.exe"), (Join-Path $InstallRoot "oflo-engine.exe")) },
-            @{ Name = "Oflo Program Allow - oflo-rpc.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-rpc.exe"), (Join-Path $InstallRoot "oflo-rpc.exe")) },
-            @{ Name = "Oflo Program Allow - jstack-router.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\jstack-router.exe"), (Join-Path $InstallRoot "jstack-router.exe")) },
-            @{ Name = "Oflo Program Allow - oflo-mcp.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-mcp.exe"), (Join-Path $InstallRoot "oflo-mcp.exe")) },
-            @{ Name = "Oflo Program Allow - oflo-verifyd.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-verifyd.exe"), (Join-Path $InstallRoot "oflo-verifyd.exe")) }
-        )
-        if ($WithTraining -and $venvPy) {
-            $programRuleSpecs += @{ Name = "Oflo Program Allow - training python.exe"; Paths = @($venvPy) }
-        }
-        foreach ($pr in $programRuleSpecs) {
-            $progPath = $pr.Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-            if (-not $progPath) { continue }
-            try {
-                $existingProg = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue
-                if (-not $existingProg) {
-                    New-NetFirewallRule -DisplayName $pr.Name -Direction Inbound -Action Allow -Program $progPath -RemoteAddress $clusterPrivateSubnets -Profile Private -ErrorAction SilentlyContinue | Out-Null
-                } else {
-                    Set-NetFirewallRule -DisplayName $pr.Name -Program $progPath -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
-                    $existingProg | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
-                }
-            } catch {}
-        }
-        Write-Ok "Verified Private-profile Windows Firewall rules (RFC1918 + 169.254/16) for Oflo LAN & Cluster ports."
     } else {
-        Write-WarnMsg "Not elevated; skipping Private-profile Windows Firewall rules (re-run as Administrator if needed)."
+        Write-WarnMsg "ensure-oflo-lan-access.ps1 not found; LAN listeners still enforce LanAddressPolicy at accept time."
     }
 
     if ($RegisterStartup) {

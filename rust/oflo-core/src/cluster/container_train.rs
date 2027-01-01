@@ -5,7 +5,7 @@
 //!   Docker runtime / GPU-passthrough flag probing (`--gpus all`, `--device=/dev/kfd --device=/dev/dri`,
 //!   or clean native fallback for macOS MPS and hosts without Docker).
 //! - Cross-OS physical NIC ranking (`DirectEthernet > LanEthernet > Wifi`, filtering out
-//!   virtual/VPN/container bridge adapters) plus Windows Private+Public and Linux firewall preflight.
+//!   virtual/VPN/container bridge adapters) plus application-level LAN bind/allowlist preflight.
 //! - Coordinated multi-PC pre-flight inference drain (`ollama`/`llama-server`/`rpc-server`) and
 //!   RAII restore across the Coordinator and every paired Worker (`:11438`) strictly BEFORE
 //!   container launch (eliminating `t=0s` VRAM poisoning).
@@ -380,7 +380,7 @@ fn run_command_capture_bounded(program: &str, args: &[&str], timeout_ms: u64) ->
     hide_window_if_windows(&mut cmd);
     let mut child = cmd.spawn().ok()?;
 
-    // Drain stdout and stderr concurrently so large outputs (e.g. Windows netsh rule dumps)
+    // Drain stdout and stderr concurrently so large outputs cannot fill the pipe buffer
     // never fill the OS pipe buffer and deadlock try_wait().
     let stdout_handle = child.stdout.take().map(|mut r| {
         std::thread::spawn(move || {
@@ -701,7 +701,7 @@ pub fn probe_docker_runtime(
 }
 
 // ============================================================================
-// Cross-OS Physical NIC Ranking & Firewall Preflight Diagnostics
+// Cross-OS Physical NIC Ranking & LAN Access Preflight Diagnostics
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -803,322 +803,110 @@ pub fn discover_ranked_physical_nics(
     rank_physical_nics_from(&ifaces)
 }
 
+/// Application-level LAN peer allowlist for cluster training ports.
+pub const LAN_PEER_ALLOWLIST: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FirewallPortStatus {
+pub struct LanAccessPortStatus {
     pub port: u16,
     pub protocol: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_profile_allowed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_profile_allowed: Option<bool>,
+    pub bind_address: String,
     pub ok: bool,
     pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FirewallPreflightReport {
+pub struct LanAccessPreflightReport {
     pub os_family: String,
     pub ok: bool,
-    pub checked_ports: Vec<FirewallPortStatus>,
+    pub bind_address: Option<String>,
+    pub peer_allowlist: Vec<String>,
+    pub checked_ports: Vec<LanAccessPortStatus>,
     pub warnings: Vec<String>,
     pub remediation_commands: Vec<String>,
 }
 
-/// Pure parser for Windows `netsh advfirewall firewall show rule name=all dir=in` output.
-/// Explicitly verifies BOTH `Private` AND `Public` profiles for each required port because
-/// Windows classifies direct-cable Ethernet (`169.254.0.0/16`) as `Public` ("Unidentified network").
-pub fn evaluate_windows_firewall_rules(netsh_output: &str, ports: &[u16]) -> FirewallPreflightReport {
-    #[derive(Default)]
-    struct RuleInfo {
-        enabled: bool,
-        allow: bool,
-        profiles: String,
-        protocol: String,
-        local_port: String,
-    }
+fn parse_advertise_bind_ip(raw: Option<&str>) -> Option<IpAddr> {
+    raw.and_then(|s| s.parse::<IpAddr>().ok()).map(lan_policy::normalize_ip)
+}
 
-    let mut rules: Vec<RuleInfo> = Vec::new();
-    let mut cur = RuleInfo::default();
-    let mut has_any = false;
-    for raw_line in netsh_output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            if has_any {
-                rules.push(std::mem::take(&mut cur));
-                has_any = false;
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_ascii_lowercase();
-            has_any = true;
-            match key.as_str() {
-                "enabled" => cur.enabled = val == "yes" || val == "true",
-                "action" => cur.allow = val == "allow",
-                "profiles" => cur.profiles = val,
-                "protocol" => cur.protocol = val,
-                "localport" => cur.local_port = val,
-                _ => {}
-            }
-        }
-    }
-    if has_any {
-        rules.push(cur);
-    }
-
-    let port_matches = |spec: &str, port: u16| -> bool {
-        if spec == "any" {
-            return true;
-        }
-        for tok in spec.split(',') {
-            let t = tok.trim();
-            if let Ok(p) = t.parse::<u16>() {
-                if p == port {
-                    return true;
-                }
-            } else if let Some((lo_s, hi_s)) = t.split_once('-') {
-                if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) {
-                    if port >= lo && port <= hi {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    };
-
-    let mut checked_ports = Vec::with_capacity(ports.len());
+/// Pure application-level LAN access check: explicit bind address + peer allowlist.
+pub fn evaluate_lan_access_preflight(
+    advertise_ip: Option<&str>,
+    ports: &[u16],
+) -> LanAccessPreflightReport {
+    let peer_allowlist: Vec<String> = LAN_PEER_ALLOWLIST.iter().map(|s| (*s).to_string()).collect();
     let mut warnings = Vec::new();
     let mut remediation = Vec::new();
-
-    for &port in ports {
-        let mut priv_ok = false;
-        let mut pub_ok = false;
-        for r in &rules {
-            if !r.enabled || !r.allow {
-                continue;
-            }
-            if !r.protocol.is_empty() && r.protocol != "tcp" && r.protocol != "any" {
-                continue;
-            }
-            if !port_matches(&r.local_port, port) {
-                continue;
-            }
-            if r.profiles.contains("any") || r.profiles.contains("private") {
-                priv_ok = true;
-            }
-            if r.profiles.contains("any") || r.profiles.contains("public") {
-                pub_ok = true;
-            }
+    let parsed = parse_advertise_bind_ip(advertise_ip);
+    let bind_ok = match parsed {
+        Some(ip) => {
+            lan_policy::is_loopback(ip)
+                || lan_policy::is_rfc1918_lan(ip)
+                || lan_policy::is_rfc3927_link_local(ip)
         }
-        let ok = priv_ok && pub_ok;
-        let detail = if ok {
-            "Inbound TCP allowed on Private + Public profiles".to_string()
-        } else if priv_ok && !pub_ok {
+        None => advertise_ip.is_none(),
+    };
+    if let Some(raw) = advertise_ip {
+        if parsed.is_none() {
+            warnings.push(format!("Advertise/bind address '{raw}' is not a valid IP."));
+            remediation.push("Pass --advertise-ip with an RFC1918, Direct-Ethernet 169.254/16, or loopback address.".to_string());
+        } else if !bind_ok {
             warnings.push(format!(
-                "TCP :{port} is allowed on Private only — missing Public profile (Direct Ethernet 169.254.x.x will be blocked)."
+                "Advertise/bind address '{raw}' is outside the LAN peer allowlist (RFC1918 + 169.254/16 + loopback)."
             ));
-            remediation.push(format!(
-                "netsh advfirewall firewall add rule name=\"Oflo Train TCP {port}\" dir=in action=allow protocol=TCP localport={port} profile=private,public"
-            ));
-            "Allowed on Private only (MISSING Public profile for Direct Ethernet)".to_string()
-        } else if !priv_ok && pub_ok {
-            warnings.push(format!("TCP :{port} is allowed on Public only — missing Private LAN profile."));
-            remediation.push(format!(
-                "netsh advfirewall firewall add rule name=\"Oflo Train TCP {port}\" dir=in action=allow protocol=TCP localport={port} profile=private,public"
-            ));
-            "Allowed on Public only (MISSING Private profile)".to_string()
-        } else {
-            warnings.push(format!("No inbound Windows Firewall allow rule found for TCP :{port} (Private+Public)."));
-            remediation.push(format!(
-                "netsh advfirewall firewall add rule name=\"Oflo Train TCP {port}\" dir=in action=allow protocol=TCP localport={port} profile=private,public"
-            ));
-            "Missing inbound allow rule on Private + Public profiles".to_string()
-        };
+            remediation.push("Bind cluster listeners to an allowlisted private or Direct-Ethernet address.".to_string());
+        }
+    }
 
-        checked_ports.push(FirewallPortStatus {
+    let bind_address = parsed.map(|ip| ip.to_string()).or_else(|| advertise_ip.map(|s| s.to_string()));
+    let bind_for_probe = parsed.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let mut checked_ports = Vec::with_capacity(ports.len());
+    for &port in ports {
+        let available = TcpListener::bind((bind_for_probe, port)).is_ok()
+            || TcpListener::bind(("127.0.0.1", port)).is_ok();
+        let ok = bind_ok && available;
+        let detail = if !bind_ok {
+            format!("TCP :{port} skipped because bind address is not allowlisted")
+        } else if available {
+            format!("TCP :{port} can bind on explicit address {bind_for_probe}")
+        } else {
+            warnings.push(format!("TCP :{port} is already in use on {bind_for_probe}."));
+            remediation.push(format!("Free TCP :{port} or choose another allowlisted bind address."));
+            format!("TCP :{port} is not available on {bind_for_probe}")
+        };
+        checked_ports.push(LanAccessPortStatus {
             port,
             protocol: "tcp".to_string(),
-            private_profile_allowed: Some(priv_ok),
-            public_profile_allowed: Some(pub_ok),
+            bind_address: bind_for_probe.to_string(),
             ok,
             detail,
         });
     }
 
-    let all_ok = checked_ports.iter().all(|p| p.ok);
-    FirewallPreflightReport {
-        os_family: "windows".to_string(),
+    let all_ok = bind_ok && checked_ports.iter().all(|p| p.ok);
+    LanAccessPreflightReport {
+        os_family: current_os_family().to_string(),
         ok: all_ok,
+        bind_address,
+        peer_allowlist,
         checked_ports,
         warnings,
         remediation_commands: remediation,
     }
 }
 
-/// Pure parser for Linux `ufw status` output.
-pub fn evaluate_linux_ufw_output(ufw_output: &str, ports: &[u16]) -> FirewallPreflightReport {
-    let lower = ufw_output.to_ascii_lowercase();
-    if lower.contains("status: inactive") {
-        let checked_ports = ports
-            .iter()
-            .map(|&port| FirewallPortStatus {
-                port,
-                protocol: "tcp".to_string(),
-                private_profile_allowed: None,
-                public_profile_allowed: None,
-                ok: true,
-                detail: "ufw inactive (ports unrestricted)".to_string(),
-            })
-            .collect();
-        return FirewallPreflightReport {
-            os_family: "linux".to_string(),
-            ok: true,
-            checked_ports,
-            warnings: Vec::new(),
-            remediation_commands: Vec::new(),
-        };
-    }
-
-    let mut checked_ports = Vec::with_capacity(ports.len());
-    let mut warnings = Vec::new();
-    let mut remediation = Vec::new();
-
-    for &port in ports {
-        let p_str = port.to_string();
-        let allowed = ufw_output.lines().any(|line| {
-            let l = line.to_ascii_lowercase();
-            if !l.contains("allow") {
-                return false;
-            }
-            if l.contains(&format!("{p_str}/tcp")) || l.starts_with(&format!("{p_str} ")) {
-                return true;
-            }
-            // Match range like `29500:29520/tcp`
-            for token in l.split_whitespace() {
-                let clean = token.trim_end_matches("/tcp");
-                if let Some((lo_s, hi_s)) = clean.split_once(':') {
-                    if let (Ok(lo), Ok(hi)) = (lo_s.parse::<u16>(), hi_s.parse::<u16>()) {
-                        if port >= lo && port <= hi {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        });
-        if !allowed {
-            warnings.push(format!("Linux ufw active and TCP :{port} is not explicitly allowed."));
-            remediation.push(format!("sudo ufw allow {port}/tcp"));
-        }
-        checked_ports.push(FirewallPortStatus {
-            port,
-            protocol: "tcp".to_string(),
-            private_profile_allowed: None,
-            public_profile_allowed: None,
-            ok: allowed,
-            detail: if allowed {
-                "Allowed by ufw".to_string()
-            } else {
-                "Blocked or unconfigured in active ufw".to_string()
-            },
-        });
-    }
-
-    let all_ok = checked_ports.iter().all(|p| p.ok);
-    FirewallPreflightReport {
-        os_family: "linux".to_string(),
-        ok: all_ok,
-        checked_ports,
-        warnings,
-        remediation_commands: remediation,
-    }
-}
-
-/// Runs cross-OS inbound firewall diagnostics for the fixed cluster training ports.
-pub fn run_firewall_preflight(ports: &[u16]) -> FirewallPreflightReport {
-    #[cfg(windows)]
-    {
-        if let Some((true, out)) = run_command_capture_bounded(
-            "netsh",
-            &["advfirewall", "firewall", "show", "rule", "name=all", "dir=in"],
-            4000,
-        ) {
-            return evaluate_windows_firewall_rules(&out, ports);
-        }
-        FirewallPreflightReport {
-            os_family: "windows".to_string(),
-            ok: false,
-            checked_ports: ports
-                .iter()
-                .map(|&port| FirewallPortStatus {
-                    port,
-                    protocol: "tcp".to_string(),
-                    private_profile_allowed: None,
-                    public_profile_allowed: None,
-                    ok: false,
-                    detail: "Unable to query Windows Firewall via netsh".to_string(),
-                })
-                .collect(),
-            warnings: vec!["Could not inspect Windows Firewall rules via netsh.".to_string()],
-            remediation_commands: ports
-                .iter()
-                .map(|p| {
-                    format!(
-                        "netsh advfirewall firewall add rule name=\"Oflo Train TCP {p}\" dir=in action=allow protocol=TCP localport={p} profile=private,public"
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Some((true, out)) = run_command_capture_bounded("ufw", &["status"], 2000) {
-            return evaluate_linux_ufw_output(&out, ports);
-        }
-        FirewallPreflightReport {
-            os_family: "linux".to_string(),
-            ok: true,
-            checked_ports: ports
-                .iter()
-                .map(|&port| FirewallPortStatus {
-                    port,
-                    protocol: "tcp".to_string(),
-                    private_profile_allowed: None,
-                    public_profile_allowed: None,
-                    ok: true,
-                    detail: "ufw not active or not installed; verify nftables/firewalld if remote joins fail".to_string(),
-                })
-                .collect(),
-            warnings: Vec::new(),
-            remediation_commands: Vec::new(),
-        }
-    }
-
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        FirewallPreflightReport {
-            os_family: current_os_family().to_string(),
-            ok: true,
-            checked_ports: ports
-                .iter()
-                .map(|&port| FirewallPortStatus {
-                    port,
-                    protocol: "tcp".to_string(),
-                    private_profile_allowed: None,
-                    public_profile_allowed: None,
-                    ok: true,
-                    detail: "Non-Windows/Linux host firewall check skipped (verify Application Firewall if remote joins fail)".to_string(),
-                })
-                .collect(),
-            warnings: Vec::new(),
-            remediation_commands: Vec::new(),
-        }
-    }
+/// Runs application-level LAN bind + allowlist diagnostics for cluster training ports.
+pub fn run_lan_access_preflight(advertise_ip: Option<&str>, ports: &[u16]) -> LanAccessPreflightReport {
+    evaluate_lan_access_preflight(advertise_ip, ports)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1137,7 +925,7 @@ pub struct ContainerTrainDoctorReport {
     pub docker: DockerRuntimeProbe,
     pub ranked_nics: Vec<RankedNicEndpoint>,
     pub recommended_advertise_ip: Option<String>,
-    pub firewall: FirewallPreflightReport,
+    pub lan_access: LanAccessPreflightReport,
     pub ports: Vec<PortAvailabilityCheck>,
     pub training_cluster_dir: Option<String>,
     pub native_python_exe: Option<String>,
@@ -1156,7 +944,7 @@ pub fn run_train_doctor(repo_root: Option<&Path>) -> ContainerTrainDoctorReport 
     let ranked_nics = discover_ranked_physical_nics(ClusterTransportMode::Auto, None);
     let recommended_advertise_ip = ranked_nics.first().map(|n| n.ip.clone());
     let ports_to_check = [DEFAULT_CONTROL_PORT, DEFAULT_TENSOR_PORT, DEFAULT_TELEMETRY_PORT];
-    let firewall = run_firewall_preflight(&ports_to_check);
+    let lan_access = run_lan_access_preflight(recommended_advertise_ip.as_deref(), &ports_to_check);
     let ports: Vec<PortAvailabilityCheck> = ports_to_check
         .iter()
         .map(|&port| PortAvailabilityCheck {
@@ -1174,7 +962,7 @@ pub fn run_train_doctor(repo_root: Option<&Path>) -> ContainerTrainDoctorReport 
     if ranked_nics.is_empty() {
         warnings.push("No physical private LAN or Direct Ethernet NIC detected (loopback solo only).".to_string());
     }
-    warnings.extend(firewall.warnings.clone());
+    warnings.extend(lan_access.warnings.clone());
     for p in &ports {
         if !p.available {
             warnings.push(format!("Fixed TCP port :{} is currently in use.", p.port));
@@ -1189,7 +977,7 @@ pub fn run_train_doctor(repo_root: Option<&Path>) -> ContainerTrainDoctorReport 
         docker,
         ranked_nics,
         recommended_advertise_ip,
-        firewall,
+        lan_access,
         ports,
         training_cluster_dir: tc_dir.map(|p| p.to_string_lossy().into_owned()),
         native_python_exe: native_py.map(|p| p.to_string_lossy().into_owned()),

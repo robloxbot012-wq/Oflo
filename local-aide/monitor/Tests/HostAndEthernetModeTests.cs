@@ -140,7 +140,7 @@ public sealed class HostAndEthernetModeTests
     }
 
     [Fact]
-    public async Task HostMode_LanStatsServer_BindsAllInterfaces_ServesModelsAndStatus_EnforcesDirectEthernetAndTriggersFirewall()
+    public async Task HostMode_LanStatsServer_BindsAllInterfaces_ServesModelsAndStatus_EnforcesDirectEthernetAndTriggersLanAccess()
     {
         string tempDir = CreateTempDir("host-server");
         try
@@ -165,8 +165,8 @@ public sealed class HostAndEthernetModeTests
             var catalog = new GgufModelCatalog(cfgStore) { ModelDirsOverride = Array.Empty<string>() };
 
             bool probeHealthy = false;
-            int firewallCalls = 0;
-            var firewallTriggered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int lanAccessCalls = 0;
+            var lanAccessTriggered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             IPAddress? simulatedPeer = IPAddress.Loopback;
             bool simulatedWiredNic = true;
 
@@ -179,10 +179,10 @@ public sealed class HostAndEthernetModeTests
                 modelCatalog: catalog)
             {
                 InferenceHealthProbeOverride = _ => Task.FromResult(probeHealthy),
-                FirewallEnsureOverride = () =>
+                LanAccessEnsureOverride = () =>
                 {
-                    Interlocked.Increment(ref firewallCalls);
-                    firewallTriggered.TrySetResult(true);
+                    Interlocked.Increment(ref lanAccessCalls);
+                    lanAccessTriggered.TrySetResult(true);
                     return Task.CompletedTask;
                 },
                 RemoteIpResolverOverride = _ => simulatedPeer,
@@ -193,8 +193,8 @@ public sealed class HostAndEthernetModeTests
             await Task.Delay(120);
             Assert.True(server.IsRunning);
             Assert.True(server.BoundPort > 0);
-            Assert.True(await Task.WhenAny(firewallTriggered.Task, Task.Delay(1500)) == firewallTriggered.Task);
-            Assert.Equal(1, Volatile.Read(ref firewallCalls));
+            Assert.True(await Task.WhenAny(lanAccessTriggered.Task, Task.Delay(1500)) == lanAccessTriggered.Task);
+            Assert.Equal(1, Volatile.Read(ref lanAccessCalls));
 
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 

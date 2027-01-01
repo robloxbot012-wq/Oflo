@@ -9,12 +9,12 @@ param(
     [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
     [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$SkipPowerTune,
-    [switch]$SkipFirewall,
+    [switch]$SkipLanAccess,
     [switch]$SkipRamCleanup,
     [switch]$NoTask,
     [switch]$InstallHelper,
     [switch]$DryRun,
-    [int[]]$FirewallPorts = @(11434, 11435, 11437),
+    [int[]]$LanListenPorts = @(11434, 11435, 11437, 11438, 50052),
     [string]$ConfigPath,
     [string]$StateDir
 )
@@ -35,13 +35,13 @@ if ($InstallHelper) {
 }
 
 $applyArgs = @{
-    Action        = 'Apply'
-    FirewallPorts = $FirewallPorts
+    Action         = 'Apply'
+    LanListenPorts = $LanListenPorts
 }
 if ($Level) { $applyArgs['Level'] = $Level }
 if ($Profile) { $applyArgs['Profile'] = $Profile }
 if ($SkipPowerTune) { $applyArgs['SkipPowerTune'] = $true }
-if ($SkipFirewall) { $applyArgs['SkipFirewall'] = $true }
+if ($SkipLanAccess) { $applyArgs['SkipLanAccess'] = $true }
 if ($SkipRamCleanup) { $applyArgs['SkipRamCleanup'] = $true }
 if ($NoTask) { $applyArgs['NoTask'] = $true }
 if ($simOnly) { $applyArgs['DryRun'] = $true }

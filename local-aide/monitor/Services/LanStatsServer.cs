@@ -71,7 +71,7 @@ public sealed partial class LanStatsServer : IDisposable
     }
     internal bool ControlPlaneProxyEnabled { get; set; }
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
-    internal Func<Task>? FirewallEnsureOverride { get; set; }
+    internal Func<Task>? LanAccessEnsureOverride { get; set; }
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
     internal Func<ClusterStatusSnapshot?>? ClusterStatusProviderOverride { get; set; }
     private readonly HttpClient _clusterProxyHttp = OfloHttpClients.CreateLanClient(Timeout.InfiniteTimeSpan, TimeSpan.FromSeconds(3));
@@ -390,28 +390,28 @@ public sealed partial class LanStatsServer : IDisposable
             _ = Task.Run(() => HardwarePollLoopAsync(_cts.Token));
             _ = Task.Run(() => IdleResumeWatchdogLoopAsync(_cts.Token));
         }
-        TriggerFirewallEnsureIfServerRole();
+        TriggerLanAccessEnsureIfServerRole();
     }
 
-    private void TriggerFirewallEnsureIfServerRole()
+    private void TriggerLanAccessEnsureIfServerRole()
     {
-        if (!_enableBackgroundServices && FirewallEnsureOverride == null)
+        if (!_enableBackgroundServices && LanAccessEnsureOverride == null)
             return;
         var cfg = OfloConfigStore?.Load();
         if (cfg == null) return;
         bool isLanServer = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
         if (!isLanServer) return;
 
-        if (FirewallEnsureOverride != null)
+        if (LanAccessEnsureOverride != null)
         {
             _ = Task.Run(async () =>
             {
-                try { await FirewallEnsureOverride().ConfigureAwait(false); } catch { }
+                try { await LanAccessEnsureOverride().ConfigureAwait(false); } catch { }
             });
         }
         else
         {
-            _ = FirewallHelper.EnsureClusterFirewallOnceAsync(ct: _cts.Token);
+            _ = LanAccessGuard.EnsureClusterLanAccessOnceAsync(ct: _cts.Token);
         }
     }
 
@@ -6276,7 +6276,7 @@ public sealed partial class LanStatsServer : IDisposable
             runMicroProbe = true,
             message = healthy
                 ? $"Inference router healthy ({engineMode})."
-                : $"Inference router did not respond after ensure ({engineMode}); check local firewall or engine logs."
+                : $"Inference router did not respond after ensure ({engineMode}); check local LAN bind address / peer allowlist or engine logs."
         });
         await WriteResponseAsync(stream, healthy ? "200 OK" : "503 Service Unavailable", payload);
     }

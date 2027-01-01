@@ -825,8 +825,9 @@ function Get-DefaultServerModeConfig {
         extraQuarantineStartupFiles    = @()
         defenderExcludePaths           = @()
         defenderExcludeProcesses       = @()
-        firewallPorts                  = @(11434, 11435, 11437, 11438, 50052)
-        clusterFirewallPorts           = @(11438, 50052)
+        lanListenPorts                 = @(11434, 11435, 11437, 11438, 50052)
+        lanPeerAllowlist               = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
+        clusterLanListenPorts          = @(11438, 50052)
         inference                      = [ordered]@{
             endpoint          = 'http://127.0.0.1:11434'
             engineEndpoint    = 'http://127.0.0.1:11436'
@@ -1005,14 +1006,18 @@ function Import-ServerModeConfig {
             $cfg['defenderExcludeProcesses'] = @($validProcs.ToArray())
         }
 
-        if ($user.Contains('firewallPorts') -and $null -ne $user['firewallPorts']) {
+        $portSource = $null
+        if ($user.Contains('lanListenPorts') -and $null -ne $user['lanListenPorts']) {
+            $portSource = @($user['lanListenPorts'])
+        }
+        if ($null -ne $portSource) {
             $ports = New-Object 'System.Collections.Generic.List[int]'
-            foreach ($pt in @($user['firewallPorts'])) {
+            foreach ($pt in @($portSource)) {
                 $num = [int]$pt
-                if ($num -lt 1 -or $num -gt 65535) { throw "Invalid firewall port $pt." }
+                if ($num -lt 1 -or $num -gt 65535) { throw "Invalid LAN listen port $pt." }
                 $ports.Add($num)
             }
-            $cfg['firewallPorts'] = @($ports.ToArray())
+            $cfg['lanListenPorts'] = @($ports.ToArray())
         }
 
         if ($user.Contains('inference') -and $user['inference'] -is [System.Collections.IDictionary]) {
@@ -1383,7 +1388,7 @@ function Read-BaselineSnapshot {
         startupRun              = [ordered]@{}
         startupQuarantine       = @()
         defenderAdded           = [ordered]@{ paths = @(); processes = @() }
-        firewallRulesAdded      = @()
+        lanAccessPolicyApplied  = $false
         kernelMemory            = [ordered]@{}
     }
 }

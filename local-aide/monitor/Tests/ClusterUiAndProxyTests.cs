@@ -2978,51 +2978,42 @@ public sealed class ClusterUiAndProxyTests
     }
 
     [Fact]
-    public void FirewallScripts_ContainSubnetScopedDirectEthernetRulesForClusterPorts()
+    public void LanAccessScripts_ContainSubnetScopedAllowlistAndExplicitBindAddresses()
     {
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         string[] files =
         {
             Path.Combine(repoRoot, "scripts", "install-dependencies.ps1"),
-            Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"),
-            Path.Combine(repoRoot, "server-mode", "scripts", "configure-firewall.ps1")
+            Path.Combine(repoRoot, "scripts", "ensure-oflo-lan-access.ps1"),
+            Path.Combine(repoRoot, "server-mode", "scripts", "configure-lan-access.ps1")
         };
 
         foreach (string path in files)
         {
-            Assert.True(File.Exists(path), $"Expected firewall file to exist: {path}");
+            Assert.True(File.Exists(path), $"Expected LAN access file to exist: {path}");
             string src = File.ReadAllText(path);
             Assert.Contains("11438", src);
-            Assert.Contains("11442", src);
             Assert.Contains("50052", src);
             Assert.Contains("10.0.0.0/8", src);
             Assert.Contains("172.16.0.0/12", src);
             Assert.Contains("192.168.0.0/16", src);
             Assert.Contains("169.254.0.0/16", src);
-            if (path.EndsWith("ensure-oflo-firewall.ps1", StringComparison.OrdinalIgnoreCase))
-            {
-                Assert.True(
-                    src.Contains("-Profile Private", StringComparison.Ordinal)
-                    || src.Contains("-Profile Any", StringComparison.Ordinal),
-                    $"Expected -Profile Private or -Profile Any in {path}");
-            }
-            else
-            {
-                Assert.Contains("-Profile Private", src);
-            }
+            Assert.DoesNotContain("New-NetFirewallRule", src);
+            Assert.DoesNotContain("Get-NetFirewallRule", src);
         }
 
         string autoUpdateSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs"));
-        Assert.Contains("ensure-oflo-firewall.ps1", autoUpdateSrc);
+        Assert.Contains("ensure-oflo-lan-access.ps1", autoUpdateSrc);
         Assert.DoesNotContain("-Verb RunAs -Wait", autoUpdateSrc);
 
-        string fwHelperSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "FirewallHelper.cs"));
-        Assert.Contains("ensure-oflo-firewall.ps1", fwHelperSrc);
-        Assert.Contains("\"runas\"", fwHelperSrc);
+        string lanHelperSrc = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "LanAccessGuard.cs"));
+        Assert.Contains("ensure-oflo-lan-access.ps1", lanHelperSrc);
+        Assert.DoesNotContain("runas", lanHelperSrc);
 
-        string ensureFwSrc = File.ReadAllText(Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"));
-        Assert.Contains("11436", ensureFwSrc);
-        Assert.Contains("-Action Block", ensureFwSrc);
+        string ensureLanSrc = File.ReadAllText(Path.Combine(repoRoot, "scripts", "ensure-oflo-lan-access.ps1"));
+        Assert.Contains("11436", ensureLanSrc);
+        Assert.Contains("peerAllowlist", ensureLanSrc);
+        Assert.Contains("bindAddresses", ensureLanSrc);
     }
 
     [Fact]

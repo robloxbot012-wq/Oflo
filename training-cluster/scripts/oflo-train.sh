@@ -26,7 +26,7 @@ IMAGE_OVERRIDE=""
 BRIDGE_NAT=0
 NATIVE_MODE=0
 OFLO_BRIDGE=0
-SETUP_FIREWALL=0
+SETUP_LAN_ACCESS=0
 LIST_NICS=0
 DRY_RUN=0
 
@@ -64,7 +64,7 @@ Subcommands:
   status            Query Coordinator :29520 telemetry status
   stop              Request graceful stop on Coordinator :29520
   export            Export PEFT / merged BF16 / GGUF / Ollama model
-  doctor            Inspect hardware backend, ranked physical NICs, and firewall
+  doctor            Inspect hardware backend, ranked physical NICs, and LAN bind/allowlist
   verify-cluster    Run preflight verification across nodes
 
 Launcher Options:
@@ -74,7 +74,7 @@ Launcher Options:
                                        (Linux defaults to --network host)
   --native                             Force native Python execution (automatic for macOS mps)
   --oflo-bridge                        Drain Oflo/Ollama pre-run, mount state, restore on EXIT
-  --setup-firewall                     Allow TCP 29500/29510/29520 on ufw/firewalld (Linux)
+  --setup-lan-access                   Write explicit bind address and LAN peer allowlist
   --list-nics                          List ranked physical NICs and exit
   --token-file <path>                  Read cluster token from file (never raw argv)
   --advertise-ip <ip>                  Override auto-selected physical LAN IPv4 address
@@ -248,29 +248,33 @@ discover_ranked_nics() {
     fi
 }
 
-setup_linux_firewall() {
-    if [ "${OS_NAME}" != "Linux" ]; then
-        echo "[oflo-train] --setup-firewall is only applicable on Linux (ufw/firewalld); macOS uses Application Firewall prompts."
-        return 0
+setup_lan_access() {
+    local bind_ip="${ADVERTISE_IP}"
+    if [ -z "${bind_ip}" ]; then
+        bind_ip="127.0.0.1"
+        if [ "${#RANKED_NICS[@]}" -gt 0 ]; then
+            read -r _ _ _ sel_ip _ _ <<< "${RANKED_NICS[0]}"
+            bind_ip="${sel_ip}"
+        fi
     fi
-    local ports=("${CONTROL_PORT}" "${TENSOR_PORT}" "${TELEMETRY_PORT}")
-    if command -v ufw >/dev/null 2>&1; then
-        for p in "${ports[@]}"; do
-            ufw allow proto tcp from 10.0.0.0/8 to any port "${p}" comment "oflo-train"
-            ufw allow proto tcp from 172.16.0.0/12 to any port "${p}" comment "oflo-train"
-            ufw allow proto tcp from 192.168.0.0/16 to any port "${p}" comment "oflo-train"
-            ufw allow proto tcp from 169.254.0.0/16 to any port "${p}" comment "oflo-train"
-        done
-        echo "[oflo-train] Configured ufw private/link-local TCP rules for ports ${ports[*]}"
-    elif command -v firewall-cmd >/dev/null 2>&1; then
-        for p in "${ports[@]}"; do
-            firewall-cmd --permanent --add-port="${p}/tcp"
-        done
-        firewall-cmd --reload
-        echo "[oflo-train] Configured firewalld TCP rules for ports ${ports[*]}"
-    else
-        echo "[oflo-train] Neither ufw nor firewalld detected; ensure TCP ${ports[*]} are allowed on private LAN interfaces."
-    fi
+    case "${bind_ip}" in
+        10.*|192.168.*|127.*|169.254.*) ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) ;;
+        *)
+            echo "[oflo-train] Advertise/bind address ${bind_ip} is outside the LAN peer allowlist." >&2
+            return 1
+            ;;
+    esac
+    local state_dir="${OFLO_STATE_DIR}"
+    mkdir -p "${state_dir}"
+    cat > "${state_dir}/lan-access-policy.json" <<EOF
+{
+  "bindAddresses": ["${bind_ip}", "127.0.0.1"],
+  "peerAllowlist": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8"],
+  "lanListenPorts": [${CONTROL_PORT}, ${TENSOR_PORT}, ${TELEMETRY_PORT}]
+}
+EOF
+    echo "[oflo-train] Wrote LAN bind/allowlist policy for ${bind_ip} ports ${CONTROL_PORT}/${TENSOR_PORT}/${TELEMETRY_PORT}"
 }
 
 read_token_file() {
@@ -445,8 +449,8 @@ while [ "$#" -gt 0 ]; do
         --oflo-bridge)
             OFLO_BRIDGE=1; shift
             ;;
-        --setup-firewall)
-            SETUP_FIREWALL=1; shift
+        --setup-lan-access)
+            SETUP_LAN_ACCESS=1; shift
             ;;
         --list-nics)
             LIST_NICS=1; shift
@@ -504,17 +508,17 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "${SETUP_FIREWALL}" -eq 1 ]; then
-    setup_linux_firewall
-    if [ -z "${SUBCOMMAND}" ]; then
-        exit 0
-    fi
-fi
-
 RANKED_NICS=()
 while IFS= read -r row; do
     [ -n "${row}" ] && RANKED_NICS+=("${row}")
 done < <(discover_ranked_nics)
+
+if [ "${SETUP_LAN_ACCESS}" -eq 1 ]; then
+    setup_lan_access
+    if [ -z "${SUBCOMMAND}" ]; then
+        exit 0
+    fi
+fi
 
 if [ "${LIST_NICS}" -eq 1 ]; then
     if [ "${#RANKED_NICS[@]}" -eq 0 ]; then

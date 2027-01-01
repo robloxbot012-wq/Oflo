@@ -188,25 +188,15 @@ New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWo
 New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
 Write-Host "Registered Windows Apps entry: Oflo v$DisplayVersion ($uninstallKey)"
 
-# 5. Add Private-profile LAN inbound firewall rules when elevated (used in GPU SERVER mode)
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($isAdmin) {
-    $privateSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
-    $rules = @(
-        @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
-        @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
-        @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 }
-    )
-    foreach ($r in $rules) {
-        $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
-        if (-not $existingRule) {
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress $privateSubnets -Action Allow -Profile Private | Out-Null
-            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (RFC1918 + 169.254/16 on Private profile)."
-        } else {
-            Set-NetFirewallRule -DisplayName $r.Name -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
-            $existingRule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $privateSubnets -ErrorAction SilentlyContinue | Out-Null
-        }
+# 5. Write application-level LAN bind/allowlist policy (used in GPU SERVER / cluster mode)
+$lanScript = Join-Path $PSScriptRoot 'ensure-oflo-lan-access.ps1'
+if (Test-Path -LiteralPath $lanScript) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $lanScript
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "ensure-oflo-lan-access.ps1 exited with code $LASTEXITCODE."
+    } else {
+        Write-Host "Wrote LAN bind/allowlist policy for TCP 11434/11435/11438/50052 and UDP 11437 (RFC1918 + 169.254/16). Loopback-only :11436 stays off the LAN listen list."
     }
 } else {
-    Write-Host "Note: When running this PC as an Oflo GPU SERVER, run this script once as Administrator (or allow inbound TCP 11434/11435 and UDP 11437 on Private networks) so LAN Client PCs can connect."
+    Write-Host "Note: LAN listeners accept only RFC1918 + Direct-Ethernet peers via application allowlists on TCP 11434/11435/11438/50052 and UDP 11437."
 }

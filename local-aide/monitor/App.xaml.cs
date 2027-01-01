@@ -299,7 +299,7 @@ public partial class App : System.Windows.Application
         SyncClusterDaemonForRole(initialCfg);
         if (initialCfg.Role == OfloRole.Host || initialCfg.Role == OfloRole.Cluster || initialCfg.Cluster?.Enabled == true)
         {
-            _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+            _ = LanAccessGuard.EnsureClusterLanAccessOnceAsync();
         }
 
         _settingsStore = new SettingsStore(stateDir);

@@ -2680,26 +2680,19 @@ if ($tcCliEntry) {{
     }}
 }}
 
-# Ensure Windows Firewall rules only inline when already running elevated; NEVER block the hidden
-# update applier on interactive UAC before relaunching Oflo.exe (FirewallHelper handles
-# interactive elevation asynchronously after Oflo.exe has relaunched).
+# Write application-level LAN bind/allowlist policy after update.
 try {{
-    $fwIsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $fwScriptCandidates = @(
-        (Join-Path $primaryRoot 'scripts\ensure-oflo-firewall.ps1'),
-        (Join-Path $extractDir 'scripts\ensure-oflo-firewall.ps1'),
-        (Join-Path $env:USERPROFILE 'local-aide\scripts\ensure-oflo-firewall.ps1')
+    $lanScriptCandidates = @(
+        (Join-Path $primaryRoot 'scripts\ensure-oflo-lan-access.ps1'),
+        (Join-Path $extractDir 'scripts\ensure-oflo-lan-access.ps1'),
+        (Join-Path $env:USERPROFILE 'local-aide\scripts\ensure-oflo-lan-access.ps1')
     )
-    $fwScript = $fwScriptCandidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
-    if ($fwScript) {{
-        if ($fwIsAdmin) {{
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -InstallRoot $primaryRoot *> $null
-            Write-ApplyLog ""Applied Windows Firewall rules inline (elevated applier)""
-        }} else {{
-            Write-ApplyLog ""Deferring interactive UAC firewall repair until after Oflo.exe relaunches""
-        }}
+    $lanScript = $lanScriptCandidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1
+    if ($lanScript) {{
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $lanScript -InstallRoot $primaryRoot *> $null
+        Write-ApplyLog ""Wrote LAN bind/allowlist policy after update""
     }}
-}} catch {{ Write-ApplyLog ""Firewall check skipped: $($_.Exception.Message)"" }}
+}} catch {{ Write-ApplyLog ""LAN access policy write skipped: $($_.Exception.Message)"" }}
 
 # 5. Refresh Windows Taskbar pin, Start Menu, Run key, App Paths, and Uninstall DisplayVersion in place
 $primaryDir = Split-Path -Parent $primaryExe

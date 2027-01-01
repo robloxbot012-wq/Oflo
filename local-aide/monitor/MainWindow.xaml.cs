@@ -360,7 +360,7 @@ public partial class MainWindow : Window
                     ClusterConnectionState.Degraded when health?.RouterReachable == false =>
                         !string.IsNullOrWhiteSpace(health.LastError)
                             ? health.LastError
-                            : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
+                            : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check LAN bind address / peer allowlist",
                     ClusterConnectionState.Degraded => $"Monitor connected ({activeIp}) — syncing cluster worker lease...",
                     ClusterConnectionState.Reconnecting => $"Reconnecting to Main Server {activeIp}...",
                     ClusterConnectionState.Disconnected => $"Main Server {activeIp} unreachable — auto-reconnecting",
@@ -407,7 +407,7 @@ public partial class MainWindow : Window
                 ClusterConnectionState.Degraded when health?.RouterReachable == false =>
                     !string.IsNullOrWhiteSpace(health.LastError)
                         ? health.LastError
-                        : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
+                        : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check LAN bind address / peer allowlist",
                 ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(health?.LastError) ? health!.LastError : $"Client PC degraded ({activeIp})",
                 ClusterConnectionState.Reconnecting => $"Client PC reconnecting to {activeIp}...",
                 ClusterConnectionState.Disconnected => $"Client PC offline — {activeIp} unreachable",

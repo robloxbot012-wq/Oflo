@@ -58,12 +58,18 @@
     "C:\\Path\\To\\oflo-engine.exe",
     "C:\\Path\\To\\oflo-rpc.exe"
   ],
-  "firewallPorts": [
+  "lanListenPorts": [
     11434,
     11435,
     11437,
     11438,
     50052
+  ],
+  "lanPeerAllowlist": [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16"
   ],
   "inference": {
     "endpoint": "http://127.0.0.1:11434",

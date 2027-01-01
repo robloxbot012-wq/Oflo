@@ -205,7 +205,7 @@ foreach ($rf in @("harnesses.json", "LICENSE", "README.md", "DEPENDENCIES.md", "
 # PowerShell helper scripts
 $releaseScripts = @(
     "install-dependencies.ps1",
-    "ensure-oflo-firewall.ps1",
+    "ensure-oflo-lan-access.ps1",
     "register-startup.ps1",
     "reset-server-backend.ps1",
     "build-oflo.ps1",

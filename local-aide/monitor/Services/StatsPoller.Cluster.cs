@@ -572,7 +572,7 @@ public sealed partial class StatsPoller
         {
             ClusterConnectionState.Connected => "",
             ClusterConnectionState.Degraded when !routerReachable =>
-                $"Control reachable ({activeIp}:{activeMonitorPort}), inference port :{activeRouterPort} unreachable — check firewall or router",
+                $"Control reachable ({activeIp}:{activeMonitorPort}), inference port :{activeRouterPort} unreachable — check LAN bind address / peer allowlist",
             ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError)
                 ? LatestLocalClusterStatus!.LocalWorkerError!
                 : $"Monitor connected ({activeIp}:11435), syncing cluster worker lease (:11438)...",
@@ -621,7 +621,7 @@ public sealed partial class StatsPoller
             }
             _lastSelfHealAction = ok
                 ? $"Requested router self-heal on {activeIp}:{monitorPort} for inference :{routerPort}"
-                : $"Router self-heal on {activeIp}:{monitorPort} did not restore :{routerPort} — check firewall";
+                : $"Router self-heal on {activeIp}:{monitorPort} did not restore :{routerPort} — check LAN bind address / peer allowlist";
         }
         catch (Exception ex)
         {

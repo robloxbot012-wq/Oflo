@@ -26,7 +26,7 @@ public sealed partial class StatsPoller : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly object _hostServerLock = new();
     private LanStatsServer? _hostServer;
-    internal Func<Task>? FirewallEnsureOverride { get; set; }
+    internal Func<Task>? LanAccessEnsureOverride { get; set; }
     private int _disposed;
     private readonly PeerCircuitBreaker _peerBreaker = new();
     private static readonly ThrottledTraceLogger StaticLog = new("StatsPoller");
@@ -1794,8 +1794,8 @@ public sealed partial class StatsPoller : IDisposable
                     modelCatalog: _modelCatalog,
                     engineOrchestrator: _engineOrchestrator);
                 ApplyHostServicesToServer(srv);
-                if (FirewallEnsureOverride != null)
-                    srv.FirewallEnsureOverride = FirewallEnsureOverride;
+                if (LanAccessEnsureOverride != null)
+                    srv.LanAccessEnsureOverride = LanAccessEnsureOverride;
                 srv.Start();
                 Interlocked.Exchange(ref _hostServer, srv);
             }

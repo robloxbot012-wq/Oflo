@@ -361,7 +361,7 @@ public sealed class ClusterOverhaulTests
         string[] scripts =
         {
             IOPath.Combine(repoRoot, "scripts", "install-dependencies.ps1"),
-            IOPath.Combine(repoRoot, "server-mode", "scripts", "configure-firewall.ps1"),
+            IOPath.Combine(repoRoot, "server-mode", "scripts", "configure-lan-access.ps1"),
             IOPath.Combine(repoRoot, "local-aide", "training-staging", "deploy-training.ps1")
         };
 
@@ -384,11 +384,12 @@ public sealed class ClusterOverhaulTests
             Assert.True(proc.ExitCode == 0, $"PowerShell syntax error in {scriptPath}: {stderr}");
         }
 
-        string fwText = File.ReadAllText(scripts[1]);
-        foreach (string port in new[] { "11434", "11435", "11437", "11438", "11442", "29500", "50052" })
-            Assert.Contains(port, fwText);
-        Assert.DoesNotContain("11440", fwText); // Legacy Ollama pull port removed
-        Assert.Contains("169.254.0.0/16", fwText);
+        string lanText = File.ReadAllText(scripts[1]);
+        foreach (string port in new[] { "11434", "11435", "11437", "11438", "50052" })
+            Assert.Contains(port, lanText);
+        Assert.Contains("169.254.0.0/16", lanText);
+        Assert.Contains("peerAllowlist", lanText);
+        Assert.DoesNotContain("New-NetFirewallRule", lanText);
 
         string deployText = File.ReadAllText(scripts[2]);
         foreach (string file in new[]

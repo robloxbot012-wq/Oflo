@@ -729,7 +729,7 @@ public sealed class HybridMixedLinkTests
             Assert.False(poller.LatestConnectionHealth.RouterReachable);
             Assert.Equal(ClusterConnectionState.Degraded, poller.LatestConnectionHealth.State);
             Assert.Contains("inference port :11434 unreachable", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("check firewall or router", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("check LAN bind address / peer allowlist", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(1, ensureCalls);
 
             var (bannerText, bannerTone) = LocalAideMonitor.Views.Settings.NetworkClusterSettingsPanel.FormatPairedServerBanner(

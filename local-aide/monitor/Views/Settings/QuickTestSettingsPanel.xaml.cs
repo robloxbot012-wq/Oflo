@@ -663,8 +663,8 @@ public static class ClusterPromptDiagnostics
         "OFLO_ERR_AUTH_INVALID" => "Bearer token was rejected by the server; re-pair in Settings → Network & Cluster with a fresh 6-digit PIN.",
         "OFLO_ERR_FORBIDDEN_PEER" => "Connect over a private RFC1918 LAN or wired Ethernet Direct (169.254.0.0/16) link; Tailscale and public IPs are blocked.",
         "OFLO_ERR_CLUSTER_CONFLICT" => "Wait for active training or RPC pool reconfigure to finish, then retry.",
-        "OFLO_ERR_RPC_DISCONNECTED" => $"Verify the paired server is online at {endpointUrl}, firewall allows TCP 11434/11435, Ethernet/LAN cable is connected, or click Self-Heal.",
-        "OFLO_ERR_RPC_TIMEOUT" => $"Paired server {endpointUrl} did not answer within 3s; check firewall/router port 11434, LAN link congestion, or click Self-Heal.",
+        "OFLO_ERR_RPC_DISCONNECTED" => $"Verify the paired server is online at {endpointUrl}, LAN bind address and peer allowlist include TCP 11434/11435, Ethernet/LAN cable is connected, or click Self-Heal.",
+        "OFLO_ERR_RPC_TIMEOUT" => $"Paired server {endpointUrl} did not answer within 3s; check LAN bind address / peer allowlist for port 11434, LAN link congestion, or click Self-Heal.",
         "OFLO_ERR_ENGINE_UNAVAILABLE" => isRemote
             ? $"Remote inference router {endpointUrl} is starting or offline; click Self-Heal to trigger /oflo/engine/ensure on the paired server."
             : $"Local router (:11434) and direct oflo-engine (:11436) are offline; click Self-Heal or apply a model in Settings → Models.",

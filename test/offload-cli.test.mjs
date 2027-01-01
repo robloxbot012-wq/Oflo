@@ -435,7 +435,7 @@ test("--node and --role node --dry-run produce dedicated OfloNode appliance plan
       assert.equal(plan.serverMode.profile, "DedicatedAI");
       assert.equal(plan.serverMode.clusterAppliance, true);
       assert.equal(plan.serverMode.allowThisHost, true);
-      assert.deepEqual(plan.serverMode.firewallPorts, [11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052]);
+      assert.deepEqual(plan.serverMode.lanListenPorts, [11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052]);
       assert.match(plan.serverMode.applyCommand, /-Level Aggressive -ClusterAppliance/);
 
       assert.ok(Array.isArray(plan.steps) && plan.steps.length === 4);

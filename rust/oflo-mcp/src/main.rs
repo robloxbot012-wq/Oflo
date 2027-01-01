@@ -274,14 +274,15 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                     }
                 }
                 println!(
-                    "  Firewall ({}, ok={}): {}",
-                    report.firewall.os_family,
-                    report.firewall.ok,
+                    "  LAN access ({}, ok={}, bind={}): {}",
+                    report.lan_access.os_family,
+                    report.lan_access.ok,
+                    report.lan_access.bind_address.as_deref().unwrap_or("loopback"),
                     report
-                        .firewall
+                        .lan_access
                         .checked_ports
                         .iter()
-                        .map(|p| format!(":{}={}", p.port, if p.ok { "ok" } else { "blocked" }))
+                        .map(|p| format!(":{}={}", p.port, if p.ok { "ok" } else { "unavailable" }))
                         .collect::<Vec<_>>()
                         .join(", ")
                 );

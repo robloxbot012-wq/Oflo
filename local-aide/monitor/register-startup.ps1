@@ -16,8 +16,8 @@ if (Get-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction Silentl
 Set-ItemProperty -Path $runKey -Name 'Oflo' -Value "`"$exePath`" --minimized"
 Write-Host "Registered Windows Startup: Oflo -> `"$exePath`" --minimized"
 
-# Ensure LAN inbound firewall rules across ALL profiles (Private, Public, Domain) scoped to RFC1918 + link-local
-$fwScript = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\ensure-oflo-firewall.ps1'
-if (Test-Path -LiteralPath $fwScript) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fwScript -ElevateIfNeeded -InstallRoot $distDir
+# Write application-level LAN bind/allowlist policy (RFC1918 + link-local)
+$lanScript = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\ensure-oflo-lan-access.ps1'
+if (Test-Path -LiteralPath $lanScript) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $lanScript -InstallRoot $distDir
 }

@@ -263,7 +263,7 @@
                                                             Content="Install Wizard"
                                                             Style="{DynamicResource AppleSecondaryButton}"
                                                             Margin="8,0,0,0"
-                                                            ToolTip="Run the bundled Oflo Dependency Install Wizard (VC++ Redist, bundled Rust runtime, optional Python training venv, Private LAN firewall rules)"
+                                                            ToolTip="Run the bundled Oflo Dependency Install Wizard (VC++ Redist, bundled Rust runtime, optional Python training venv, LAN bind/allowlist policy)"
                                                             motion:FluidBehaviors.PressScaleEnabled="True"
                                                             Click="RunInstallWizard_Click"/>
                                                 </StackPanel>

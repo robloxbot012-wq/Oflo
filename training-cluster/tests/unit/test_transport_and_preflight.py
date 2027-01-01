@@ -698,7 +698,7 @@ def test_preflight_6_stages_pass_and_fail_loud_matrix() -> None:
         assert r_vram.primary_error.blocking_pids[0]["name"] == "rpc-server.exe"
         assert "36808" in r_vram.primary_error.to_cluster_error_string()
 
-        # Stage 4 fail-loud: blocked :29510 data port surfaces firewall remediation.
+        # Stage 4 fail-loud: blocked :29510 data port surfaces LAN bind/allowlist remediation.
         r_port = run_cluster_preflight(
             token=tok,
             nodes=[n0, n1],
@@ -710,7 +710,7 @@ def test_preflight_6_stages_pass_and_fail_loud_matrix() -> None:
         assert not r_port.passed
         assert r_port.primary_error is not None
         assert r_port.primary_error.code == "E_PORT_BLOCKED"
-        assert "Private and Public" in r_port.primary_error.remediation
+        assert "allowlisted LAN address" in r_port.primary_error.remediation
 
         # Stage 5 fail-loud: tokenizer / image parity mismatch names exact differing fields.
         bad_parity = _make_parity(tokenizer_sha="f" * 64, image_digest="sha256:different")

@@ -6,22 +6,22 @@
     Strict Windows PowerShell 5.1+ launcher for Offload's isolated training cluster:
       - Ranks physical NICs strictly as: direct_ethernet > lan_ethernet > wifi
         (stripping vEthernet, WSL, Docker, Hyper-V, Tailscale, ZeroTier, Loopback, VPNs).
-      - Audits and optionally configures Windows Firewall inbound rules across BOTH
-        Private and Public profiles (--setup-firewall).
+      - Writes application-level LAN bind addresses and RFC1918/link-local peer allowlists
+        (--setup-lan-access).
       - Passes cluster auth tokens strictly via restricted-ACL --env-file (never raw CLI argv).
       - Passes --host-pid $PID so Oflo.exe monitors the real host process.
-      - Runs Workers outbound-only on N=2 and DiLoCo clusters (zero inbound firewall rules).
+      - Runs Workers outbound-only on N=2 and DiLoCo clusters (workers only make outbound connections).
       - Supports --oflo-bridge pre-run inference drain (Ollama + Oflo LAN server) with
         guaranteed finally-block restore.
 
 .EXAMPLE
-    .\scripts\oflo-train.ps1 --setup-firewall
+    .\scripts\oflo-train.ps1 --setup-lan-access
     .\scripts\oflo-train.ps1 up --model Qwen/Qwen2.5-7B-Instruct --workload sft --expected-nodes 2 --oflo-bridge
     .\scripts\oflo-train.ps1 join --coordinator 192.168.137.1:29500 --token-file .\cluster.tok --expected-nodes 2 --oflo-bridge
 #>
 
 # Note: Intentionally omit [CmdletBinding()]/param() so PowerShell 5.1 passes leading
-# POSIX flags such as `--setup-firewall` or `--list-nics` verbatim into $args.
+# POSIX flags such as `--setup-lan-access` or `--list-nics` verbatim into $args.
 $ErrorActionPreference = "Stop"
 
 # ---------------------------------------------------------------------------
@@ -55,11 +55,11 @@ Subcommands:
   status            Query Coordinator :29520 telemetry status
   stop              Request graceful stop on Coordinator :29520
   export            Export PEFT / merged BF16 / GGUF / Ollama model
-  doctor            Inspect hardware backend, ranked physical NICs, and firewall
+  doctor            Inspect hardware backend, ranked physical NICs, and LAN bind/allowlist
   verify-cluster    Run preflight verification across nodes
 
 Launcher Options (also accepted with single-dash PowerShell style):
-  --setup-firewall          Configure Windows Firewall (Private + Public) for TCP 29500/29510/29520
+  --setup-lan-access        Write explicit bind addresses and LAN peer allowlist for TCP 29500/29510/29520
   --oflo-bridge             Drain Oflo/Ollama inference pre-run, mount Oflo state, restore in finally
   --list-nics               Print ranked physical NICs (direct_ethernet > lan_ethernet > wifi) and exit
   --backend <auto|cuda|rocm|cpu>   Select hardware image variant (default: auto)
@@ -297,125 +297,86 @@ function Detect-HardwareBackend {
     return "cpu"
 }
 
-function Test-WindowsFirewallPorts {
-    param([int[]]$Ports)
-
-    $results = @()
-    $hasFwCmdlets = $null -ne (Get-Command Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)
-    if (-not $hasFwCmdlets) {
-        return [PSCustomObject]@{
-            Available  = $false
-            AllCovered = $false
-            Details    = @("NetSecurity firewall cmdlets unavailable")
-        }
-    }
-
-    $portSet = @{}
-    foreach ($p in $Ports) {
-        $portSet[[string]$p] = $true
-    }
-
-    # Single bulk CIM query over explicit TCP port filters (sub-second; ignores unrelated per-app LocalPort=Any rules).
-    $matchingFilters = @(Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object {
-        $matched = $false
-        foreach ($lp in @($_.LocalPort)) {
-            if ($portSet.ContainsKey([string]$lp)) {
-                $matched = $true
-                break
-            }
-        }
-        $matched
-    })
-
-    $coverage = @{}
-    foreach ($p in $Ports) {
-        $coverage[[string]$p] = @{ Private = $false; Public = $false }
-    }
-
-    foreach ($pf in $matchingFilters) {
-        $rules = @(Get-NetFirewallRule -AssociatedNetFirewallPortFilter $pf -ErrorAction SilentlyContinue)
-        foreach ($rule in $rules) {
-            if ([string]$rule.Enabled -ne 'True') {
-                continue
-            }
-            if ([string]$rule.Direction -ne 'Inbound') {
-                continue
-            }
-            if ([string]$rule.Action -ne 'Allow') {
-                continue
-            }
-            $profStr = [string]$rule.Profile
-            $hasPriv = ($profStr -match 'Any') -or ($profStr -match 'Private')
-            $hasPub = ($profStr -match 'Any') -or ($profStr -match 'Public')
-
-            foreach ($lp in @($pf.LocalPort)) {
-                $lpStr = [string]$lp
-                if ($coverage.ContainsKey($lpStr)) {
-                    if ($hasPriv) { $coverage[$lpStr].Private = $true }
-                    if ($hasPub) { $coverage[$lpStr].Public = $true }
-                }
-            }
-        }
-    }
-
-    $allCovered = $true
-    foreach ($p in $Ports) {
-        $entry = $coverage[[string]$p]
-        if ((-not $entry.Private) -or (-not $entry.Public)) {
-            $allCovered = $false
-        }
-        $results += [PSCustomObject]@{
-            Port    = $p
-            Private = $entry.Private
-            Public  = $entry.Public
-        }
-    }
-
-    return [PSCustomObject]@{
-        Available  = $true
-        AllCovered = $allCovered
-        Details    = $results
+function Test-LanAdvertiseAllowlisted {
+    param([string]$Ip)
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
+    if ($Ip -eq "127.0.0.1" -or $Ip -eq "::1") { return $true }
+    try {
+        $b = [System.Net.IPAddress]::Parse($Ip).GetAddressBytes()
+        if ($b.Length -ne 4) { return $false }
+        if ($b[0] -eq 10) { return $true }
+        if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return $true }
+        if ($b[0] -eq 192 -and $b[1] -eq 168) { return $true }
+        if ($b[0] -eq 169 -and $b[1] -eq 254) { return $true }
+        if ($b[0] -eq 127) { return $true }
+        return $false
+    } catch {
+        return $false
     }
 }
 
-function Install-WindowsFirewallRules {
+function Test-LanAccessBind {
+    param(
+        [string]$AdvertiseIp,
+        [int[]]$Ports
+    )
+    $allowlisted = Test-LanAdvertiseAllowlisted -Ip $AdvertiseIp
+    $details = @()
+    $allOk = [bool]$allowlisted
+    foreach ($p in $Ports) {
+        $bound = $false
+        try {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($(if ($allowlisted) { $AdvertiseIp } else { "127.0.0.1" })), $p)
+            $listener.Start()
+            $listener.Stop()
+            $bound = $true
+        } catch {
+            $bound = $false
+        }
+        if (-not $bound) { $allOk = $false }
+        $details += [PSCustomObject]@{
+            Port = $p
+            BindAddress = $AdvertiseIp
+            Allowlisted = $allowlisted
+            Bindable = $bound
+        }
+    }
+    return [PSCustomObject]@{
+        Available = $true
+        AllCovered = $allOk
+        Details = $details
+    }
+}
+
+function Write-LanAccessPolicy {
     param(
         [int]$ControlPort,
         [int]$TensorPort,
-        [int]$TelemetryPort
+        [int]$TelemetryPort,
+        [string]$AdvertiseIp
     )
-
-    if (-not (Test-IsAdministrator)) {
-        Write-Error "Configuring Windows Firewall (--setup-firewall) requires an elevated Administrator PowerShell prompt."
+    $bind = $AdvertiseIp
+    if ([string]::IsNullOrWhiteSpace($bind)) {
+        $ranked = @(Get-RankedPhysicalNics)
+        if ($ranked.Count -gt 0) { $bind = [string]$ranked[0].IpAddress } else { $bind = "127.0.0.1" }
+    }
+    if (-not (Test-LanAdvertiseAllowlisted -Ip $bind)) {
+        Write-Error "Advertise/bind address '$bind' is outside the LAN peer allowlist (RFC1918 + 169.254/16 + loopback)."
         exit 1
     }
-
-    $privateSubnets = @("LocalSubnet", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
-    $ruleSpecs = @(
-        @{ Name = "Oflo-Train-Control-$ControlPort"; DisplayName = "Oflo Training Control Plane (TCP $ControlPort)"; Port = $ControlPort },
-        @{ Name = "Oflo-Train-Tensor-$TensorPort"; DisplayName = "Oflo Training Tensor Plane (TCP $TensorPort)"; Port = $TensorPort },
-        @{ Name = "Oflo-Train-Telemetry-$TelemetryPort"; DisplayName = "Oflo Training Telemetry SSE (TCP $TelemetryPort)"; Port = $TelemetryPort }
-    )
-
-    foreach ($spec in $ruleSpecs) {
-        $existing = Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue
-        if ($null -ne $existing) {
-            Remove-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue
-        }
-        # Allow on BOTH Private and Public profiles so direct-Ethernet (169.254/16) links are never silently blocked.
-        New-NetFirewallRule `
-            -Name $spec.Name `
-            -DisplayName $spec.DisplayName `
-            -Group "Offload Distributed Training" `
-            -Direction Inbound `
-            -Action Allow `
-            -Enabled True `
-            -Profile Private,Public `
-            -Protocol TCP `
-            -LocalPort ([string]$spec.Port) `
-            -RemoteAddress $privateSubnets | Out-Null
-        Write-Host ("[oflo-train] Configured firewall rule '{0}' (TCP {1}, Private+Public, Private/Link-Local subnets only)" -f $spec.Name, $spec.Port)
+    $policyDir = Join-Path $env:USERPROFILE "oflo\training\state"
+    if (-not (Test-Path -LiteralPath $policyDir)) {
+        New-Item -ItemType Directory -Path $policyDir -Force | Out-Null
     }
+    $policyPath = Join-Path $policyDir "lan-access-policy.json"
+    $policy = [ordered]@{
+        bindAddresses = @($bind, "127.0.0.1")
+        peerAllowlist = @("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8")
+        lanListenPorts = @($ControlPort, $TensorPort, $TelemetryPort)
+        updatedAtUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    ($policy | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $policyPath -Encoding UTF8
+    Write-Host ("[oflo-train] Wrote LAN bind/allowlist policy for {0} ports {1}" -f $bind, (@($ControlPort, $TensorPort, $TelemetryPort) -join ","))
 }
 
 function New-RandomClusterToken {
@@ -603,7 +564,7 @@ function Invoke-OfloBridgeRestore {
 # Parse CLI Arguments (accepts both --posix-flags and -PowerShellFlags)
 # ---------------------------------------------------------------------------
 $Subcommand = ""
-$SetupFirewall = $false
+$SetupLanAccess = $false
 $OfloBridge = $false
 $ListNics = $false
 $NativeMode = $false
@@ -641,8 +602,8 @@ while ($idx -lt $RawArgs.Count) {
         [Console]::Error.WriteLine("SECURITY ERROR: Never pass raw cluster tokens via --token on the command line. Use --token-file <path> or the OFLO_CLUSTER_TOKEN environment variable.")
         exit 2
     }
-    elseif ($norm -eq "setup-firewall" -or $norm -eq "setupfirewall") {
-        $SetupFirewall = $true
+    elseif ($norm -eq "setup-lan-access" -or $norm -eq "setuplanaccess") {
+        $SetupLanAccess = $true
         $idx += 1
         continue
     }
@@ -753,10 +714,10 @@ while ($idx -lt $RawArgs.Count) {
 }
 
 # ---------------------------------------------------------------------------
-# Standalone Actions (--setup-firewall, --list-nics)
+# Standalone Actions (--setup-lan-access, --list-nics)
 # ---------------------------------------------------------------------------
-if ($SetupFirewall) {
-    Install-WindowsFirewallRules -ControlPort $ControlPort -TensorPort $TensorPort -TelemetryPort $TelemetryPort
+if ($SetupLanAccess) {
+    Write-LanAccessPolicy -ControlPort $ControlPort -TensorPort $TensorPort -TelemetryPort $TelemetryPort -AdvertiseIp $AdvertiseIp
     if ([string]::IsNullOrWhiteSpace($Subcommand)) {
         exit 0
     }
@@ -780,7 +741,7 @@ if ([string]::IsNullOrWhiteSpace($Subcommand)) {
 }
 
 # ---------------------------------------------------------------------------
-# Select Physical NIC, Hardware Backend, and Check Firewall
+# Select Physical NIC, Hardware Backend, and Check LAN bind/allowlist
 # ---------------------------------------------------------------------------
 $SelectedNic = $null
 if ([string]::IsNullOrWhiteSpace($AdvertiseIp)) {
@@ -801,7 +762,7 @@ if ($Subcommand -eq "up") {
     $NeedsInboundPorts = @($ControlPort, $TensorPort, $TelemetryPort)
 }
 elseif ($Subcommand -eq "join") {
-    # Outbound-only Worker on N=2 and weighted_diloco clusters: ZERO inbound firewall rules required!
+    # Outbound-only Worker on N=2 and weighted_diloco clusters: workers only make outbound connections.
     if ($ExpectedNodes -ge 3 -and $Parallelism -ne "weighted_diloco") {
         $NeedsInboundPorts = @($TensorPort)
     }
@@ -818,21 +779,19 @@ if ($Subcommand -eq "doctor") {
             Write-Host ("  [{0}] {1,-16} {2,-16} {3,5} Mbps  {4}" -f $nic.Rank, $nic.LinkClass, $nic.IpAddress, $nic.LinkSpeedMbps, $nic.NicName)
         }
     }
-    $fwAudit = Test-WindowsFirewallPorts -Ports @($ControlPort, $TensorPort, $TelemetryPort)
-    if ($fwAudit.Available) {
-        Write-Host "[oflo-train] Windows Firewall Audit (Private + Public):"
-        foreach ($item in $fwAudit.Details) {
-            Write-Host ("  TCP {0}: Private={1}, Public={2}" -f $item.Port, $item.Private, $item.Public)
-        }
-        if (-not $fwAudit.AllCovered) {
-            Write-Warning "Some ports are missing Private or Public inbound rules. Run as Administrator: .\scripts\oflo-train.ps1 --setup-firewall"
-        }
+    $lanAudit = Test-LanAccessBind -AdvertiseIp $AdvertiseIp -Ports @($ControlPort, $TensorPort, $TelemetryPort)
+    Write-Host "[oflo-train] LAN bind/allowlist audit:"
+    foreach ($item in $lanAudit.Details) {
+        Write-Host ("  TCP {0}: bind={1} allowlisted={2} bindable={3}" -f $item.Port, $item.BindAddress, $item.Allowlisted, $item.Bindable)
+    }
+    if (-not $lanAudit.AllCovered) {
+        Write-Warning "Advertise IP is outside the LAN allowlist or a training port is busy. Run: .\scripts\oflo-train.ps1 --setup-lan-access --advertise-ip <lan-ip>"
     }
 }
 elseif ($NeedsInboundPorts.Count -gt 0) {
-    $fwCheck = Test-WindowsFirewallPorts -Ports $NeedsInboundPorts
-    if ($fwCheck.Available -and (-not $fwCheck.AllCovered)) {
-        Write-Warning ("Windows Firewall is missing Private and/or Public inbound rules for TCP {0}. Direct-Ethernet (169.254/16) links often classify as Public. Fix as Administrator: .\scripts\oflo-train.ps1 --setup-firewall" -f ($NeedsInboundPorts -join ', '))
+    $lanCheck = Test-LanAccessBind -AdvertiseIp $AdvertiseIp -Ports $NeedsInboundPorts
+    if (-not $lanCheck.AllCovered) {
+        Write-Warning ("LAN bind/allowlist check failed for TCP {0} on {1}. Use an RFC1918 or Direct-Ethernet advertise IP and free the ports." -f ($NeedsInboundPorts -join ', '), $AdvertiseIp)
     }
 }
 

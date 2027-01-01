@@ -209,7 +209,7 @@ public sealed class ContainerClusterTrainingTests
               ""rtt_ms"": 14.2,
               ""goodput_mbps"": 185.0,
               ""healthy"": false,
-              ""error"": ""Preflight port 29510 blocked by firewall""
+              ""error"": ""Preflight port 29510 bind address not allowlisted""
             }
           ]
         }";
@@ -228,7 +228,7 @@ public sealed class ContainerClusterTrainingTests
         Assert.Equal(0.87, parsed.DpoWinAccuracy);
         Assert.Equal(0.018, parsed.GrpoKlDivergence);
         Assert.Single(parsed.Devices);
-        Assert.Contains("MacStudio: Preflight port 29510 blocked by firewall", parsed.ClusterError);
+        Assert.Contains("MacStudio: Preflight port 29510 bind address not allowlisted", parsed.ClusterError);
     }
 
     [Fact]

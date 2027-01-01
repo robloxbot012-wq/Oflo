@@ -4077,7 +4077,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                                         f"Timed out waiting for worker connections on tensor data port "
                                         f":{transport.bound_port} after {args.join_timeout}s."
                                     ),
-                                    remediation="Open TCP port 29510 on Private+Public firewall / NAT mapping.",
+                                    remediation="Confirm coordinator bind address is allowlisted (RFC1918 or 169.254/16) and TCP 29510 is reachable.",
                                 )
                                 ctrl_srv.record_error(diag)
                                 hub.emit_error(diag.to_cluster_error_string(), code=diag.code)
@@ -4414,7 +4414,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                     f"Worker {node_id} cannot complete HMAC handshake to coordinator tensor port "
                     f"{coord_data_host}:{coord_data_port}: {data_msg}"
                 ),
-                remediation="Verify TCP port 29510 is open on Private+Public firewall and NAT port mappings.",
+                remediation="Verify TCP port 29510 is bound on an allowlisted LAN address and NAT port mappings.",
             )
             try:
                 client.report_error(diag)

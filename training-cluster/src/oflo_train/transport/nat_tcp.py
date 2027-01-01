@@ -606,7 +606,7 @@ class NatTcpTransport(TensorTransport):
         self._comm_streams: dict[int, Any] = {}
         self._comm_stream_lock = threading.Lock()
 
-        # By default rank 0 listens so workers need zero inbound firewall ports on N=2 / DiLoCo.
+        # By default rank 0 listens so workers need no inbound listen ports on N=2 / DiLoCo.
         self._should_listen = (rank == 0) if listen is None else bool(listen)
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None

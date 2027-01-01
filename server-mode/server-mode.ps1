@@ -17,10 +17,10 @@ param(
     [ValidateSet('All', 'StartupOnly')]
     [string]$Scope = 'All',
     [switch]$SkipPowerTune,
-    [switch]$SkipFirewall,
+    [switch]$SkipLanAccess,
     [switch]$SkipRamCleanup,
     [switch]$NoTask,
-    [int[]]$FirewallPorts,
+    [int[]]$LanListenPorts,
     [switch]$DryRun,
     [switch]$ForceHost,
     [switch]$Json,
@@ -449,18 +449,18 @@ try {
                 }
             }
 
-            # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 50052/TCP on Private profile only)
-            if (-not $SkipFirewall -and ($simOnly -or $failedModules.Count -eq 0)) {
-                $currentModule = 'firewall'
+            # 5. LAN access policy (explicit bind addresses + RFC1918/169.254 peer allowlist)
+            if (-not $SkipLanAccess -and ($simOnly -or $failedModules.Count -eq 0)) {
+                $currentModule = 'lanAccess'
                 $fArgs = @{} + $commonArgs
-                if ($FirewallPorts -and $FirewallPorts.Count -gt 0) { $fArgs['Ports'] = $FirewallPorts }
-                $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @fArgs
-                $modResults['firewall'] = $r
+                if ($LanListenPorts -and $LanListenPorts.Count -gt 0) { $fArgs['Ports'] = $LanListenPorts }
+                $r = & (Join-Path $scriptRoot 'scripts\configure-lan-access.ps1') @fArgs
+                $modResults['lanAccess'] = $r
                 if ($r['status'] -eq 'Failed') {
-                    $failedModules.Add('firewall')
+                    $failedModules.Add('lanAccess')
                     foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
                 } elseif ($r['status'] -eq 'Applied' -or [int]$r['changes'] -gt 0) {
-                    $succeededModules.Add('firewall')
+                    $succeededModules.Add('lanAccess')
                 }
             }
 
@@ -501,8 +501,8 @@ try {
                 try {
                     $rbRes = $null
                     switch ($rbMod) {
-                        'firewall' {
-                            $rbRes = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @commonArgs -Remove
+                        'lanAccess' {
+                            $rbRes = & (Join-Path $scriptRoot 'scripts\configure-lan-access.ps1') @commonArgs -Remove
                         }
                         'defender' {
                             $rbRes = & (Join-Path $scriptRoot 'scripts\defender-exclusions.ps1') @commonArgs -Restore
@@ -754,13 +754,13 @@ try {
                     foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
                 }
 
-                # 5. Restore Firewall Rules (remove rules added by Server Mode)
-                if (-not $SkipFirewall) {
-                    $currentRestoreModule = 'firewall'
-                    $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @commonArgs -Remove
-                    $modResults['firewall'] = $r
+                # 5. Restore LAN access policy written by Server Mode
+                if (-not $SkipLanAccess) {
+                    $currentRestoreModule = 'lanAccess'
+                    $r = & (Join-Path $scriptRoot 'scripts\configure-lan-access.ps1') @commonArgs -Remove
+                    $modResults['lanAccess'] = $r
                     if ($r['status'] -eq 'Failed') {
-                        $failedModules.Add('firewall')
+                        $failedModules.Add('lanAccess')
                         foreach ($e in @($r['errors'])) { $allErrors.Add([string]$e) }
                     }
                 }

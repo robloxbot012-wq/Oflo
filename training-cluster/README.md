@@ -6,12 +6,12 @@ Hardware-agnostic, NAT-safe distributed fine-tuning engine for **Offload (`Oflo`
 
 ## Architecture Highlights
 
-- **Pure-Rust Host Orchestration + Isolated PyTorch Compute Containers:** `oflo-core` handles cross-OS hardware discovery, physical NIC ranking, multi-PC inference drain/restore, firewall diagnostics, and live `Oflo.exe` telemetry, while `oflo-train` executes vendor-optimized PyTorch kernels inside a clean reproducible container boundary.
+- **Pure-Rust Host Orchestration + Isolated PyTorch Compute Containers:** `oflo-core` handles cross-OS hardware discovery, physical NIC ranking, multi-PC inference drain/restore, LAN bind/allowlist diagnostics, and live `Oflo.exe` telemetry, while `oflo-train` executes vendor-optimized PyTorch kernels inside a clean reproducible container boundary.
 - **Zero `.wslconfig` Edits & Fixed NAT-Safe Ports:** Works out of the box on Windows 10, Windows 11, Linux, and macOS over **Direct Ethernet**, **Router LAN**, and **Wi-Fi**:
   - `29500/tcp` — Control plane (HMAC auth, 6-stage fail-loud preflight, 3-pass calibration RPC, barriers, FP64 scalar allreduce, optional read-only HF artifact mirror).
   - `29510/tcp` — Full-duplex binary tensor plane (`OFT1` 40-byte header + CRC32C + 8 MiB chunking + `step_id` fencing + pairwise-negotiated FP8/INT8+zstd codecs + bounded Wi-Fi `ECONNRESET` replay ring).
   - `29520/tcp` — Live HTTP/SSE telemetry API (`/health`, `/api/v1/plan`, `/api/v1/status`, `/api/v1/events`, embedded monitor `/`, Bearer `POST /api/v1/stop`).
-  - **Outbound-only Workers on `N=2` and DiLoCo:** Workers initiate outbound connections to Coordinator `:29500`/`:29510` with **zero inbound firewall rules** required on the Worker machine.
+  - **Outbound-only Workers on `N=2` and DiLoCo:** Workers initiate outbound connections to Coordinator `:29500`/`:29510` with **no inbound listen ports** required on the Worker machine.
 - **Topologies & Hardware Saturation:**
   - **Solo** (single GPU or multi-GPU single PC)
   - **Asymmetric 1F1B Pipeline Parallelism** (`M >= 4 * P`, zero CPU layer swap, 512-token chunked cross-entropy, per-stage gradient checkpointing, explicit GRPO KV-cache budgeting)
@@ -71,7 +71,7 @@ For offline/airgapped builds where downloading `convert_hf_to_gguf.py` is unwant
 
 ### 0. Native `Oflo` Integration (Recommended)
 
-Use `Oflo.exe` (**Training** / **Cluster Settings** panels) or the `offload` CLI — `oflo-core` drains inference on all paired PCs, checks firewalls, launches containers, and streams live telemetry automatically:
+Use `Oflo.exe` (**Training** / **Cluster Settings** panels) or the `offload` CLI — `oflo-core` drains inference on all paired PCs, checks LAN bind addresses and peer allowlists, launches containers, and streams live telemetry automatically:
 
 ```bash
 offload train doctor
@@ -84,10 +84,10 @@ offload train stop
 
 No `.wslconfig` edits or mirrored networking required.
 
-1. **One-time Firewall Setup on the Coordinator PC (elevated Administrator PowerShell):**
-   Direct-Ethernet links (`169.254.x.x` / `192.168.137.x`) commonly classify as Windows **Public** profile. `--setup-firewall` opens TCP `29500`, `29510`, `29520` on **both Private and Public** profiles restricted strictly to private/link-local subnets:
+1. **One-time LAN access setup on the Coordinator PC:**
+   `--setup-lan-access` writes the coordinator bind address and an RFC1918 + Direct-Ethernet (`169.254.x.x` / `192.168.137.x`) peer allowlist for TCP `29500`, `29510`, `29520`:
    ```powershell
-   .\scripts\oflo-train.ps1 --setup-firewall
+   .\scripts\oflo-train.ps1 --setup-lan-access
    ```
 2. **Inspect Ranked Physical NICs & Hardware:**
    Physical NICs are automatically ranked `direct_ethernet > lan_ethernet > wifi` while stripping `vEthernet`, `WSL`, `Docker`, `Hyper-V`, `Tailscale`, and `ZeroTier`:
@@ -105,7 +105,7 @@ No `.wslconfig` edits or mirrored networking required.
      --oflo-bridge
    ```
    A 256-bit token is generated in `oflo-train-output\cluster.token` and passed via a restricted-ACL `--env-file` (never raw CLI argv).
-4. **Join from a Windows Worker PC (outbound-only on `N=2` — zero inbound firewall rules needed):**
+4. **Join from a Windows Worker PC (outbound-only on `N=2` — no inbound listen ports needed):**
    ```powershell
    .\scripts\oflo-train.ps1 join `
      --coordinator 192.168.137.1:29500 `
@@ -119,8 +119,8 @@ No `.wslconfig` edits or mirrored networking required.
 Linux defaults to `--network host` (enabling zero-overhead networking and optional 4-point-gated NCCL/RCCL on homogeneous Ethernet). Add `--bridge-nat` to force isolated bridge NAT with fixed published ports.
 
 ```bash
-# Optional firewall setup (ufw / firewalld, private subnets only)
-sudo ./scripts/oflo-train.sh --setup-firewall
+# Optional LAN bind/allowlist setup (private subnets only)
+./scripts/oflo-train.sh --setup-lan-access
 
 # Inspect detected GPU vendor (cuda/rocm/cpu) and ranked NICs
 ./scripts/oflo-train.sh doctor
@@ -208,6 +208,6 @@ pytest tests/e2e -v
 ### Troubleshooting Fail-Loud Preflight Errors
 
 - **`clusterError: blocking VRAM process`**: Another app (e.g. `ollama`, `llama-server`, `rpc-server`) is holding GPU VRAM above the safe floor. Re-run with `--oflo-bridge` or free the named PID reported in the error.
-- **`clusterError: TCP :29510 unreachable` on Windows**: Direct-Ethernet adapters default to Windows **Public** firewall profile. Run `.\scripts\oflo-train.ps1 --setup-firewall` in an Administrator PowerShell prompt on the Coordinator.
+- **`clusterError: TCP :29510 unreachable` on Windows**: Confirm the coordinator advertise/bind address is RFC1918 or Direct-Ethernet and is on the LAN peer allowlist. Run `.\scripts\oflo-train.ps1 --setup-lan-access` on the Coordinator.
 - **`clusterError: container_image_digest mismatch`**: Rebuild all nodes from the same `training-cluster/` commit (or pass identical `--build-arg OFLO_IMAGE_DIGEST=...`).
 - **`clusterError: expected_nodes not met`**: A paired Worker did not join before timeout. Fix the Worker network/token or pass `--allow-degraded` explicitly if solo fallback is desired.

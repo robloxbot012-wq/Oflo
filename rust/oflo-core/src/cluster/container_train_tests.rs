@@ -80,48 +80,21 @@ fn physical_nic_ranking_prefers_direct_ethernet_over_lan_over_wifi_and_strips_vi
 }
 
 #[test]
-fn firewall_parsers_detect_missing_public_profile_on_windows_and_check_linux_ufw() {
-    let win_private_only = "\
-Rule Name:                            Oflo Train
-Enabled:                              Yes
-Direction:                            In
-Profiles:                             Private
-Action:                               Allow
-Protocol:                             TCP
-LocalPort:                            29500-29520
-";
-    let rep = evaluate_windows_firewall_rules(win_private_only, &[29500, 29510, 29520]);
-    assert!(!rep.ok, "Private-only rule MUST fail because Direct Ethernet uses Public profile");
-    assert_eq!(rep.checked_ports.len(), 3);
-    assert!(rep.checked_ports.iter().all(|p| p.private_profile_allowed == Some(true)));
-    assert!(rep.checked_ports.iter().all(|p| p.public_profile_allowed == Some(false)));
-    assert_eq!(rep.remediation_commands.len(), 3);
+fn lan_access_preflight_accepts_allowlisted_bind_and_rejects_public_or_cgnat() {
+    let ok = evaluate_lan_access_preflight(Some("192.168.137.1"), &[29500, 29510, 29520]);
+    assert!(ok.ok, "RFC1918 bind must pass: {:?}", ok.warnings);
+    assert_eq!(ok.checked_ports.len(), 3);
+    assert!(ok.peer_allowlist.iter().any(|c| c == "169.254.0.0/16"));
 
-    let win_both = "\
-Rule Name:                            Oflo Train Both
-Enabled:                              Yes
-Direction:                            In
-Profiles:                             Private,Public
-Action:                               Allow
-Protocol:                             TCP
-LocalPort:                            29500,29510,29520
-";
-    let rep_ok = evaluate_windows_firewall_rules(win_both, &[29500, 29510, 29520]);
-    assert!(rep_ok.ok);
-    assert!(rep_ok.warnings.is_empty());
+    let link_local = evaluate_lan_access_preflight(Some("169.254.22.10"), &[29500]);
+    assert!(link_local.ok, "Direct-Ethernet bind must pass: {:?}", link_local.warnings);
 
-    let ufw_ok = evaluate_linux_ufw_output(
-        "Status: active\n29500:29520/tcp ALLOW Anywhere\n",
-        &[29500, 29510, 29520],
-    );
-    assert!(ufw_ok.ok);
+    let public = evaluate_lan_access_preflight(Some("8.8.8.8"), &[29500]);
+    assert!(!public.ok);
+    assert!(!public.warnings.is_empty());
 
-    let ufw_missing = evaluate_linux_ufw_output(
-        "Status: active\n22/tcp ALLOW Anywhere\n",
-        &[29500, 29510, 29520],
-    );
-    assert!(!ufw_missing.ok);
-    assert_eq!(ufw_missing.remediation_commands.len(), 3);
+    let cgnat = evaluate_lan_access_preflight(Some("100.64.1.1"), &[29500]);
+    assert!(!cgnat.ok);
 }
 
 #[test]

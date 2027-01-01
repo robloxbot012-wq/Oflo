@@ -239,7 +239,7 @@ try {
     Assert-Equal -Actual (@($planLow['stopServices']).Count) -Expected 0 -Message 'Low plan has 0 stopped services'
     Assert-Equal -Actual ([bool]$planLow['trimWorkingSet']) -Expected $false -Message 'Low plan does not trim working sets'
     Assert-True -Condition (@($planLow['killProcesses']) -contains 'Widgets' -and @($planLow['killProcesses']) -contains 'GameBar' -and @($planLow['killProcesses']) -contains 'PhoneExperienceHost' -and @($planLow['killProcesses']) -contains 'CrossDeviceResume') -Message 'Low plan targets exact idle consumer widgets'
-    Assert-True -Condition (@($cfg['firewallPorts']) -contains 11434 -and @($cfg['firewallPorts']) -contains 11435 -and @($cfg['firewallPorts']) -contains 11437) -Message 'Default firewallPorts includes 11434, 11435, 11437'
+    Assert-True -Condition (@($cfg['lanListenPorts']) -contains 11434 -and @($cfg['lanListenPorts']) -contains 11435 -and @($cfg['lanListenPorts']) -contains 11437) -Message 'Default lanListenPorts includes 11434, 11435, 11437'
 
     Assert-True -Condition (@($planMed['killProcesses']) -contains 'Widgets' -and @($planMed['killProcesses']) -contains 'OneDrive' -and @($planMed['killProcesses']) -contains 'Discord' -and @($planMed['killProcesses']) -contains 'Spotify' -and @($planMed['killProcesses']) -contains 'Steam' -and @($planMed['killProcesses']) -contains 'Teams') -Message 'Medium plan includes Low + background apps'
     Assert-True -Condition (@($planMed['stopServices']) -contains 'SysMain' -and @($planMed['stopServices']) -contains 'WSearch' -and @($planMed['stopServices']) -contains 'DiagTrack' -and @($planMed['stopServices']) -contains 'Spooler' -and @($planMed['stopServices']) -contains 'MapsBroker' -and @($planMed['stopServices']) -contains 'lfsvc' -and @($planMed['stopServices']) -contains 'WSAIFabricSvc') -Message 'Medium plan includes exact safe runtime services'
@@ -340,59 +340,32 @@ try {
         }
     }
 
-    Write-Host '=== 9. Cluster Appliance Protected Binaries, Private Firewall Ports & Sweeper ===' -ForegroundColor Cyan
+    Write-Host '=== 9. Cluster Appliance Protected Binaries, LAN Listen Ports & Sweeper ===' -ForegroundColor Cyan
 
     # 9a. Cluster binaries strictly protected (with and without .exe)
     foreach ($clusterBin in @('Oflo.exe', 'oflo-engine.exe', 'oflo-rpc.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'Oflo', 'oflo-engine', 'oflo-rpc', 'oflo-verifyd', 'oflo-mcp', 'jstack-router')) {
         Assert-True -Condition (Test-ProtectedProcess -ProcessName $clusterBin -CommandLine '' -Config $cfg) -Message "Strict Protected Allowlist protects $clusterBin"
     }
 
-    # 9b. Private LAN cluster firewall ports (:11438, :50052) open; loopback-only and legacy :11440 never exposed; strictly Private profile
+    # 9b. LAN listen ports (:11438, :50052) stay on the allowlist; loopback-only and legacy :11440 never LAN-exposed
     foreach ($cPort in @(11434, 11435, 11437, 11438, 50052)) {
-        Assert-True -Condition (@($cfg['firewallPorts']) -contains $cPort) -Message "Default firewallPorts includes Private LAN port $cPort"
+        Assert-True -Condition (@($cfg['lanListenPorts']) -contains $cPort) -Message "Default lanListenPorts includes LAN port $cPort"
     }
     foreach ($loopbackPort in @(11436, 11439, 11440, 11441, 50053)) {
-        Assert-True -Condition (@($cfg['firewallPorts']) -notcontains $loopbackPort) -Message "Default firewallPorts NEVER opens loopback/legacy port $loopbackPort"
+        Assert-True -Condition (@($cfg['lanListenPorts']) -notcontains $loopbackPort) -Message "Default lanListenPorts NEVER includes loopback/legacy port $loopbackPort"
     }
-    $fwPath = Join-Path $repoRoot 'scripts\configure-firewall.ps1'
-    $fwSrc = [System.IO.File]::ReadAllText($fwPath, [System.Text.Encoding]::UTF8)
-    $fwTokens = $null
-    $fwErrors = $null
-    $fwAst = [System.Management.Automation.Language.Parser]::ParseFile($fwPath, [ref]$fwTokens, [ref]$fwErrors)
-    Assert-Equal -Actual $fwErrors.Count -Expected 0 -Message 'configure-firewall.ps1 parses cleanly with zero AST errors'
-    Assert-True -Condition ($fwSrc -notmatch '-Profile[^\r\n]*Public') -Message 'configure-firewall.ps1 NEVER specifies -Profile Public'
+    $lanPath = Join-Path $repoRoot 'scripts\configure-lan-access.ps1'
+    $lanSrc = [System.IO.File]::ReadAllText($lanPath, [System.Text.Encoding]::UTF8)
+    $lanTokens = $null
+    $lanErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($lanPath, [ref]$lanTokens, [ref]$lanErrors)
+    Assert-Equal -Actual $lanErrors.Count -Expected 0 -Message 'configure-lan-access.ps1 parses cleanly with zero AST errors'
     foreach ($reqCidr in @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')) {
-        Assert-True -Condition ($fwSrc -match [regex]::Escape($reqCidr)) -Message "configure-firewall.ps1 scopes RemoteAddress to private/direct-Ethernet CIDR $reqCidr"
+        Assert-True -Condition ($lanSrc -match [regex]::Escape($reqCidr)) -Message "configure-lan-access.ps1 scopes peer allowlist to private/direct-Ethernet CIDR $reqCidr"
     }
-    Assert-True -Condition ($fwSrc -notmatch '0\.0\.0\.0/0' -and $fwSrc -notmatch '100\.64\.0\.0/10' -and $fwSrc -notmatch '-RemoteAddress\s+Any\b') -Message 'configure-firewall.ps1 NEVER permits 0.0.0.0/0, Tailscale CGNAT 100.64.0.0/10, or -RemoteAddress Any'
-    $fwNewRuleCmds = @($fwAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'New-NetFirewallRule'
-    }, $true))
-    Assert-True -Condition ($fwNewRuleCmds.Count -ge 2) -Message 'configure-firewall.ps1 defines port and program New-NetFirewallRule calls'
-    $allNewRulesSubnetScoped = $true
-    foreach ($cmdAst in $fwNewRuleCmds) {
-        $elems = @($cmdAst.CommandElements)
-        $hasPrivateRemote = $false
-        for ($ei = 0; $ei -lt ($elems.Count - 1); $ei++) {
-            if ($elems[$ei] -is [System.Management.Automation.Language.CommandParameterAst] -and $elems[$ei].ParameterName -ieq 'RemoteAddress') {
-                if ($elems[$ei + 1].Extent.Text -eq '$clusterPrivateSubnets') {
-                    $hasPrivateRemote = $true
-                }
-            }
-        }
-        if (-not $hasPrivateRemote) { $allNewRulesSubnetScoped = $false }
-    }
-    Assert-True -Condition $allNewRulesSubnetScoped -Message 'Every New-NetFirewallRule in configure-firewall.ps1 strictly scopes -RemoteAddress $clusterPrivateSubnets (RFC1918 + direct-Ethernet 169.254/16)'
-    $fwSetRuleCmds = @($fwAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Set-NetFirewallRule'
-    }, $true))
-    $fwSetFilterCmds = @($fwAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Set-NetFirewallAddressFilter'
-    }, $true))
-    Assert-True -Condition ($fwSetRuleCmds.Count -gt 0 -and $fwSetFilterCmds.Count -ge $fwSetRuleCmds.Count) -Message 'Every Set-NetFirewallRule in configure-firewall.ps1 is paired with Set-NetFirewallAddressFilter'
+    Assert-True -Condition ($lanSrc -notmatch '0\.0\.0\.0/0' -and $lanSrc -notmatch '100\.64\.0\.0/10') -Message 'configure-lan-access.ps1 NEVER permits 0.0.0.0/0 or Tailscale CGNAT 100.64.0.0/10'
+    Assert-True -Condition ($lanSrc -notmatch 'NetFirewall') -Message 'configure-lan-access.ps1 never calls OS packet-filter cmdlets'
+    Assert-True -Condition ($lanSrc -match 'peerAllowlist' -and $lanSrc -match 'bindAddresses') -Message 'configure-lan-access.ps1 writes explicit bind addresses and peer allowlist'
 
     # 9c. Oflo role=Node and role=Cluster authorize Server Mode automatically
     $ofloNodeCfg = Join-Path $tmpState 'oflo-node.json'
@@ -506,7 +479,7 @@ try {
     $rollbackStateDir = Join-Path $tmpState 'rollback-check'
     $rbBase = Read-BaselineSnapshot -StateDir $rollbackStateDir
     $null = Save-BaselineKeyOnce -Baseline $rbBase -PathSegments @('power', 'originalSchemeGuid') -Value 'orig-scheme-guid-aaa'
-    $rbBase['firewallRulesAdded'] = @('ServerModeLanPort-11438', 'ServerModeLanPort-50052')
+    $rbBase['lanAccessPolicyApplied'] = $true
     Write-BaselineSnapshot -StateDir $rollbackStateDir -Baseline $rbBase
     $rbHashBefore = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $rollbackStateDir)
     $null = & (Join-Path $repoRoot 'restore-server-mode.ps1') -DryRun -ConfigPath $customLocalCfgPath -StateDir $rollbackStateDir -Json 2>&1
@@ -737,27 +710,27 @@ try {
     if (Test-Path -LiteralPath $tmpState) { Remove-Item -LiteralPath $tmpState -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Write-Host '=== 11. Self-Healing Diagnostics, Helper Task Parity & Firewall Verification ===' -ForegroundColor Cyan
+Write-Host '=== 11. Self-Healing Diagnostics, Helper Task Parity & LAN Access Verification ===' -ForegroundColor Cyan
 $helperSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\install-tray-helper.ps1') -Raw
 Assert-True -Condition ($helperSrc -match "'Apply-ClusterAppliance'[^`r`n]*-ClusterAppliance") -Message 'install-tray-helper.ps1 passes -ClusterAppliance for Apply-ClusterAppliance task'
 Assert-True -Condition ($helperSrc -match "'Apply-Low'" -and $helperSrc -match "'Apply-Medium'" -and $helperSrc -match "'Apply-Aggressive'") -Message 'install-tray-helper.ps1 includes tier tasks in uninstall list'
 
-$fwSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\configure-firewall.ps1') -Raw
-Assert-True -Condition ($fwSrc -match 'Get-ServerModePortSquatters') -Message 'configure-firewall.ps1 includes port squatter detection'
-Assert-True -Condition ($fwSrc -match 'Post-apply verification failed') -Message 'configure-firewall.ps1 verifies rule state after apply'
-Assert-True -Condition ($fwSrc -match 'Set-NetFirewallRule -DisplayName \$ruleName -Enabled True') -Message 'configure-firewall.ps1 re-enables disabled rules on apply'
+$lanSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\configure-lan-access.ps1') -Raw
+Assert-True -Condition ($lanSrc -match 'Get-ServerModePortSquatters') -Message 'configure-lan-access.ps1 includes port squatter detection'
+Assert-True -Condition ($lanSrc -match 'Post-apply verification failed') -Message 'configure-lan-access.ps1 verifies policy state after apply'
+Assert-True -Condition ($lanSrc -match 'peerAllowlist') -Message 'configure-lan-access.ps1 records the LAN peer allowlist'
 
 $svcSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\service-tuner.ps1') -Raw
 Assert-True -Condition ($svcSrc -match 'Stop-Service -Name \$svc\.Name -Force -ErrorAction Stop') -Message 'service-tuner.ps1 does not swallow Stop-Service failures'
 
-$tmpFwState = Join-Path $env:TEMP ("sm-fw-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Path $tmpFwState -Force | Out-Null
+$tmpLanState = Join-Path $env:TEMP ("sm-lan-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpLanState -Force | Out-Null
 try {
-    $fwDry = & (Join-Path $repoRoot 'scripts\configure-firewall.ps1') -DryRun -StateDir $tmpFwState
-    Assert-True -Condition ($fwDry.Contains('verified')) -Message 'configure-firewall.ps1 -DryRun returns verified field'
-    Assert-True -Condition ($fwDry.Contains('portSquatters')) -Message 'configure-firewall.ps1 -DryRun returns portSquatters field'
+    $lanDry = & (Join-Path $repoRoot 'scripts\configure-lan-access.ps1') -DryRun -StateDir $tmpLanState
+    Assert-True -Condition ($lanDry.Contains('verified')) -Message 'configure-lan-access.ps1 -DryRun returns verified field'
+    Assert-True -Condition ($lanDry.Contains('portSquatters')) -Message 'configure-lan-access.ps1 -DryRun returns portSquatters field'
 } finally {
-    if (Test-Path -LiteralPath $tmpFwState) { Remove-Item -LiteralPath $tmpFwState -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpLanState) { Remove-Item -LiteralPath $tmpLanState -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 $healthJsonRaw = & (Join-Path $repoRoot 'scripts\server-health.ps1') -Json

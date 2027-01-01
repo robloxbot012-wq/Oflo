@@ -453,7 +453,7 @@ class PreflightRunner:
                             stage="stage4_network_probe",
                             node_id="coordinator",
                             message=f"Pairwise RTT/goodput probe over :{self._control_port} failed: {exc}",
-                            remediation="Verify coordinator TCP control port is open on Windows Private+Public firewall or Linux ufw/iptables.",
+                            remediation="Verify coordinator TCP control port is bound on an allowlisted RFC1918 or Direct-Ethernet address.",
                         ),
                     ),
                     fallback,
@@ -494,8 +494,8 @@ class PreflightRunner:
                             node_id="coordinator",
                             message=f"Fixed tensor port {target_ip}:{target_port} unreachable or rejected HMAC handshake ({reason}).",
                             remediation=(
-                                f"Publish -p {target_port}:{target_port} and allow inbound TCP {target_port} "
-                                "on BOTH Windows Private and Public firewall profiles (run oflo-train.ps1 --setup-firewall)."
+                                f"Publish -p {target_port}:{target_port} and bind TCP {target_port} "
+                                "on an allowlisted LAN address (run oflo-train.ps1 --setup-lan-access)."
                             ),
                             details={"target_ip": target_ip, "target_port": target_port},
                         ),
