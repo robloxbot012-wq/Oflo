@@ -56,8 +56,15 @@ public sealed class ActiveJob
 
 public sealed class GpuInfo
 {
+    private string _name = "Unavailable";
+
     [JsonPropertyName("available")] public bool Available { get; set; }
-    [JsonPropertyName("name")] public string Name { get; set; } = "Unavailable";
+    [JsonPropertyName("name")]
+    public string Name
+    {
+        get => _name;
+        set => _name = value ?? "Unavailable";
+    }
     [JsonPropertyName("utilizationPct")] public int UtilizationPct { get; set; }
     [JsonPropertyName("vramUsedMb")] public int VramUsedMb { get; set; }
     [JsonPropertyName("vramTotalMb")] public int VramTotalMb { get; set; }
@@ -89,7 +96,26 @@ public sealed class IntelligenceBreakdown
 
 public sealed class TrainingStatus
 {
-    [JsonPropertyName("state")] public string State { get; set; } = "idle";
+    private string _state = "idle";
+    private List<double> _lossHistory = new();
+    private List<double> _evalLossHistory = new();
+    private List<string> _logTail = new();
+    private List<double> _testingLossHistory = new();
+    private List<int> _testingLossStepIndices = new();
+    private List<int> _lossStepIndices = new();
+    private List<string> _diskWarnings = new();
+    private List<FitTimelinePointModel> _fitTimeline = new();
+    private List<string> _datasets = new();
+    private List<string> _participatingNodes = new();
+    private List<ClusterTrainingDeviceTelemetryDto> _devices = new();
+    private Dictionary<string, TestingLossCategoryModel> _testingLossCategories = new();
+
+    [JsonPropertyName("state")]
+    public string State
+    {
+        get => _state;
+        set => _state = value ?? "idle";
+    }
     [JsonPropertyName("stage")] public string Stage { get; set; } = "";
     [JsonPropertyName("stageDetail")] public string StageDetail { get; set; } = "";
     [JsonPropertyName("stageIndex")] public int StageIndex { get; set; }
@@ -111,8 +137,18 @@ public sealed class TrainingStatus
     [JsonPropertyName("gradNorm")] public double? GradNorm { get; set; }
     [JsonPropertyName("trainTokensPerSec")] public double TrainTokensPerSec { get; set; }
     [JsonPropertyName("samplesPerSec")] public double SamplesPerSec { get; set; }
-    [JsonPropertyName("lossHistory")] public List<double> LossHistory { get; set; } = new();
-    [JsonPropertyName("evalLossHistory")] public List<double> EvalLossHistory { get; set; } = new();
+    [JsonPropertyName("lossHistory")]
+    public List<double> LossHistory
+    {
+        get => _lossHistory;
+        set => _lossHistory = value ?? new();
+    }
+    [JsonPropertyName("evalLossHistory")]
+    public List<double> EvalLossHistory
+    {
+        get => _evalLossHistory;
+        set => _evalLossHistory = value ?? new();
+    }
     [JsonPropertyName("datasetRows")] public int DatasetRows { get; set; }
     [JsonPropertyName("holdoutRows")] public int HoldoutRows { get; set; }
     [JsonPropertyName("adapterVersion")] public string AdapterVersion { get; set; } = "";
@@ -124,7 +160,12 @@ public sealed class TrainingStatus
     [JsonPropertyName("baseIntelligenceScore")] public double? BaseIntelligenceScore { get; set; }
     [JsonPropertyName("currentIntelligenceScore")] public double? CurrentIntelligenceScore { get; set; }
     [JsonPropertyName("intelligenceBreakdown")] public IntelligenceBreakdown? IntelligenceBreakdown { get; set; }
-    [JsonPropertyName("logTail")] public List<string> LogTail { get; set; } = new();
+    [JsonPropertyName("logTail")]
+    public List<string> LogTail
+    {
+        get => _logTail;
+        set => _logTail = value ?? new();
+    }
     [JsonPropertyName("lastResult")] public string LastResult { get; set; } = "";
     [JsonPropertyName("lastScore")] public double? LastScore { get; set; }
     [JsonPropertyName("activeVersion")] public string ActiveVersion { get; set; } = "base";
@@ -145,15 +186,35 @@ public sealed class TrainingStatus
     [JsonPropertyName("testingLossPairedZ")] public double? TestingLossPairedZ { get; set; }
     [JsonPropertyName("anchorFreshDrift")] public double? AnchorFreshDrift { get; set; }
     [JsonPropertyName("anchorFreshDriftEma")] public double? AnchorFreshDriftEma { get; set; }
-    [JsonPropertyName("testingLossCategories")] public Dictionary<string, TestingLossCategoryModel> TestingLossCategories { get; set; } = new();
+    [JsonPropertyName("testingLossCategories")]
+    public Dictionary<string, TestingLossCategoryModel> TestingLossCategories
+    {
+        get => _testingLossCategories;
+        set => _testingLossCategories = value ?? new();
+    }
     [JsonPropertyName("auditTestingLoss")] public double? AuditTestingLoss { get; set; }
     [JsonPropertyName("liveAuditTestingLoss")] public double? LiveAuditTestingLoss { get; set; }
     [JsonPropertyName("auditPairedSe")] public double? AuditPairedSe { get; set; }
     [JsonPropertyName("auditPairedZ")] public double? AuditPairedZ { get; set; }
     [JsonPropertyName("evalSchemaVersion")] public int EvalSchemaVersion { get; set; } = 1;
-    [JsonPropertyName("testingLossHistory")] public List<double> TestingLossHistory { get; set; } = new();
-    [JsonPropertyName("testingLossStepIndices")] public List<int> TestingLossStepIndices { get; set; } = new();
-    [JsonPropertyName("lossStepIndices")] public List<int> LossStepIndices { get; set; } = new();
+    [JsonPropertyName("testingLossHistory")]
+    public List<double> TestingLossHistory
+    {
+        get => _testingLossHistory;
+        set => _testingLossHistory = value ?? new();
+    }
+    [JsonPropertyName("testingLossStepIndices")]
+    public List<int> TestingLossStepIndices
+    {
+        get => _testingLossStepIndices;
+        set => _testingLossStepIndices = value ?? new();
+    }
+    [JsonPropertyName("lossStepIndices")]
+    public List<int> LossStepIndices
+    {
+        get => _lossStepIndices;
+        set => _lossStepIndices = value ?? new();
+    }
     [JsonPropertyName("lossHistoryStartStep")] public int LossHistoryStartStep { get; set; }
     [JsonPropertyName("globalStep")] public int GlobalStep { get; set; }
     [JsonPropertyName("completedRounds")] public int CompletedRounds { get; set; }
@@ -162,7 +223,12 @@ public sealed class TrainingStatus
     [JsonPropertyName("consecutiveRejections")] public int ConsecutiveRejections { get; set; }
     [JsonPropertyName("maxConsecutiveRejections")] public int MaxConsecutiveRejections { get; set; } = 3;
     [JsonPropertyName("loopHealth")] public string LoopHealth { get; set; } = "";
-    [JsonPropertyName("diskWarnings")] public List<string> DiskWarnings { get; set; } = new();
+    [JsonPropertyName("diskWarnings")]
+    public List<string> DiskWarnings
+    {
+        get => _diskWarnings;
+        set => _diskWarnings = value ?? new();
+    }
     [JsonPropertyName("aaProbeDelta")] public AaProbeDeltaModel? AaProbeDelta { get; set; }
     [JsonPropertyName("testRows")] public int TestRows { get; set; }
     [JsonPropertyName("diskFreedGb")] public double DiskFreedGb { get; set; }
@@ -171,9 +237,19 @@ public sealed class TrainingStatus
     [JsonPropertyName("roundSteps")] public int? RoundSteps { get; set; }
     [JsonPropertyName("reuseFraction")] public double? ReuseFraction { get; set; }
     [JsonPropertyName("fit")] public FitStatusModel? Fit { get; set; }
-    [JsonPropertyName("fitTimeline")] public List<FitTimelinePointModel> FitTimeline { get; set; } = new();
+    [JsonPropertyName("fitTimeline")]
+    public List<FitTimelinePointModel> FitTimeline
+    {
+        get => _fitTimeline;
+        set => _fitTimeline = value ?? new();
+    }
     [JsonPropertyName("method")] public string Method { get; set; } = "";
-    [JsonPropertyName("datasets")] public List<string> Datasets { get; set; } = new();
+    [JsonPropertyName("datasets")]
+    public List<string> Datasets
+    {
+        get => _datasets;
+        set => _datasets = value ?? new();
+    }
     [JsonPropertyName("baseModelTag")] public string BaseModelTag { get; set; } = "";
     [JsonPropertyName("baseModelDigest")] public string BaseModelDigest { get; set; } = "";
     [JsonPropertyName("grpoMeanReward")] public double? GrpoMeanReward { get; set; }
@@ -182,7 +258,12 @@ public sealed class TrainingStatus
     [JsonPropertyName("dpoRewardMargin")] public double? DpoRewardMargin { get; set; }
     [JsonPropertyName("dpoWinAccuracy")] public double? DpoWinAccuracy { get; set; }
     [JsonPropertyName("clusterTrainingActive")] public bool ClusterTrainingActive { get; set; }
-    [JsonPropertyName("participatingNodes")] public List<string> ParticipatingNodes { get; set; } = new();
+    [JsonPropertyName("participatingNodes")]
+    public List<string> ParticipatingNodes
+    {
+        get => _participatingNodes;
+        set => _participatingNodes = value ?? new();
+    }
     [JsonPropertyName("syncStrategy")] public string SyncStrategy { get; set; } = "";
     [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; set; }
     [JsonPropertyName("clusterSyncRound")] public int ClusterSyncRound { get; set; }
@@ -201,7 +282,12 @@ public sealed class TrainingStatus
     [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RttMs { get; set; }
     [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? GoodputMbps { get; set; }
     [JsonPropertyName("telemetryUrl"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TelemetryUrl { get; set; }
-    [JsonPropertyName("devices")] public List<ClusterTrainingDeviceTelemetryDto> Devices { get; set; } = new();
+    [JsonPropertyName("devices")]
+    public List<ClusterTrainingDeviceTelemetryDto> Devices
+    {
+        get => _devices;
+        set => _devices = value ?? new();
+    }
     [JsonPropertyName("strataTraining"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public StrataTrainingTelemetryDto? StrataTraining { get; set; }
     [JsonPropertyName("exportedGgufLoraPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ExportedGgufLoraPath { get; set; }
 }
@@ -318,39 +404,118 @@ public enum SnapshotSourceKind
 
 public sealed class StatsSnapshot
 {
+    private string _source = "local";
+    private string _serverHost = "";
+    private List<double> _tpsHistory = new();
+    private List<double> _gpuHistory = new();
+    private List<double> _vramHistory = new();
+    private GpuInfo _gpu = new();
+    private List<OllamaModelInfo> _loadedModels = new();
+    private List<ActiveJob> _activeJobs = new();
+    private List<ModeStat> _modeBreakdown = new();
+    private List<TelemetryEvent> _recentJobs = new();
+    private TrainingStatus _trainingStatus = new();
+    private List<ContributingGpuNodeDto> _contributingNodes = new();
+    private List<ContributingGpuNodeDto> _configuredPendingNodes = new();
+
     [JsonPropertyName("generatedUtc")] public DateTime GeneratedUtc { get; set; } = DateTime.UtcNow;
-    [JsonPropertyName("source")] public string Source { get; set; } = "local";
+    [JsonPropertyName("source")]
+    public string Source
+    {
+        get => _source;
+        set => _source = value ?? "local";
+    }
     [JsonPropertyName("sourceKind")] public SnapshotSourceKind SourceKind { get; set; } = SnapshotSourceKind.Local;
     [JsonPropertyName("serverOnline")] public bool ServerOnline { get; set; }
     [JsonPropertyName("quietHours")] public bool QuietHours { get; set; }
     [JsonPropertyName("activeLocked")] public bool ActiveLocked { get; set; }
     [JsonPropertyName("pidAlive")] public bool PidAlive { get; set; }
     [JsonPropertyName("pausedForQuery")] public bool PausedForQuery { get; set; }
-    [JsonPropertyName("serverHost")] public string ServerHost { get; set; } = "";
+    [JsonPropertyName("serverHost")]
+    public string ServerHost
+    {
+        get => _serverHost;
+        set => _serverHost = value ?? "";
+    }
     [JsonPropertyName("maxSlots")] public int MaxSlots { get; set; } = 5;
     [JsonPropertyName("activeSlots")] public int ActiveSlots { get; set; }
     [JsonPropertyName("currentTps")] public double CurrentTps { get; set; }
     [JsonPropertyName("avgTps")] public double AvgTps { get; set; }
     [JsonPropertyName("peakTps")] public double PeakTps { get; set; }
-    [JsonPropertyName("tpsHistory")] public List<double> TpsHistory { get; set; } = new();
-    [JsonPropertyName("gpuHistory")] public List<double> GpuHistory { get; set; } = new();
-    [JsonPropertyName("vramHistory")] public List<double> VramHistory { get; set; } = new();
+    [JsonPropertyName("tpsHistory")]
+    public List<double> TpsHistory
+    {
+        get => _tpsHistory;
+        set => _tpsHistory = value ?? new();
+    }
+    [JsonPropertyName("gpuHistory")]
+    public List<double> GpuHistory
+    {
+        get => _gpuHistory;
+        set => _gpuHistory = value ?? new();
+    }
+    [JsonPropertyName("vramHistory")]
+    public List<double> VramHistory
+    {
+        get => _vramHistory;
+        set => _vramHistory = value ?? new();
+    }
     [JsonPropertyName("totalCalls")] public int TotalCalls { get; set; }
     [JsonPropertyName("cacheHits")] public int CacheHits { get; set; }
     [JsonPropertyName("cacheHitRatePct")] public double CacheHitRatePct { get; set; }
     [JsonPropertyName("todayTokensSaved")] public long TodayTokensSaved { get; set; }
     [JsonPropertyName("totalTokensSaved")] public long TotalTokensSaved { get; set; }
-    [JsonPropertyName("gpu")] public GpuInfo Gpu { get; set; } = new();
-    [JsonPropertyName("loadedModels")] public List<OllamaModelInfo> LoadedModels { get; set; } = new();
-    [JsonPropertyName("activeJobs")] public List<ActiveJob> ActiveJobs { get; set; } = new();
-    [JsonPropertyName("modeBreakdown")] public List<ModeStat> ModeBreakdown { get; set; } = new();
-    [JsonPropertyName("recentJobs")] public List<TelemetryEvent> RecentJobs { get; set; } = new();
-    [JsonPropertyName("trainingStatus")] public TrainingStatus TrainingStatus { get; set; } = new();
+    [JsonPropertyName("gpu")]
+    public GpuInfo Gpu
+    {
+        get => _gpu;
+        set => _gpu = value ?? new GpuInfo();
+    }
+    [JsonPropertyName("loadedModels")]
+    public List<OllamaModelInfo> LoadedModels
+    {
+        get => _loadedModels;
+        set => _loadedModels = value ?? new();
+    }
+    [JsonPropertyName("activeJobs")]
+    public List<ActiveJob> ActiveJobs
+    {
+        get => _activeJobs;
+        set => _activeJobs = value ?? new();
+    }
+    [JsonPropertyName("modeBreakdown")]
+    public List<ModeStat> ModeBreakdown
+    {
+        get => _modeBreakdown;
+        set => _modeBreakdown = value ?? new();
+    }
+    [JsonPropertyName("recentJobs")]
+    public List<TelemetryEvent> RecentJobs
+    {
+        get => _recentJobs;
+        set => _recentJobs = value ?? new();
+    }
+    [JsonPropertyName("trainingStatus")]
+    public TrainingStatus TrainingStatus
+    {
+        get => _trainingStatus;
+        set => _trainingStatus = value ?? new TrainingStatus();
+    }
     [JsonPropertyName("serverMode")] public ServerModeSnapshot? ServerMode { get; set; }
     [JsonPropertyName("routerStatus")] public RouterStatusSnapshot? RouterStatus { get; set; }
     [JsonPropertyName("cluster")] public NetcodeTelemetryDto? Cluster { get; set; }
-    [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; set; } = new();
-    [JsonPropertyName("configuredPendingNodes")] public List<ContributingGpuNodeDto> ConfiguredPendingNodes { get; set; } = new();
+    [JsonPropertyName("contributingNodes")]
+    public List<ContributingGpuNodeDto> ContributingNodes
+    {
+        get => _contributingNodes;
+        set => _contributingNodes = value ?? new();
+    }
+    [JsonPropertyName("configuredPendingNodes")]
+    public List<ContributingGpuNodeDto> ConfiguredPendingNodes
+    {
+        get => _configuredPendingNodes;
+        set => _configuredPendingNodes = value ?? new();
+    }
     [JsonPropertyName("serverLanIps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? ServerLanIps { get; set; }
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; set; }
@@ -390,13 +555,20 @@ public sealed class RouterMtpTelemetry
 
 public sealed class RouterStatusSnapshot
 {
+    private List<RouterSlotInfo> _slots = new();
+
     [JsonPropertyName("engine")] public string Engine { get; set; } = "";
     [JsonPropertyName("upstream")] public string Upstream { get; set; } = "";
     [JsonPropertyName("locked")] public bool Locked { get; set; }
     [JsonPropertyName("lockReason")] public string? LockReason { get; set; }
     [JsonPropertyName("maxSlots")] public int MaxSlots { get; set; } = 5;
     [JsonPropertyName("queueDepth")] public int QueueDepth { get; set; }
-    [JsonPropertyName("slots")] public List<RouterSlotInfo> Slots { get; set; } = new();
+    [JsonPropertyName("slots")]
+    public List<RouterSlotInfo> Slots
+    {
+        get => _slots;
+        set => _slots = value ?? new();
+    }
     [JsonPropertyName("loadMode")] public string LoadMode { get; set; } = "";
     [JsonPropertyName("cacheRamMiB")] public int CacheRamMiB { get; set; }
     [JsonPropertyName("mtp")] public RouterMtpTelemetry? Mtp { get; set; }

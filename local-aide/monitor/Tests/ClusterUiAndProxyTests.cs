@@ -98,6 +98,35 @@ public sealed class ClusterUiAndProxyTests
     }
 
     [Fact]
+    public void StatsSnapshot_NullNestedObjectsAndLists_DeserializeToSafeDefaults()
+    {
+        const string json =
+            "{\"source\":null,\"serverHost\":null,\"gpu\":null,\"trainingStatus\":null," +
+            "\"loadedModels\":null,\"activeJobs\":null,\"recentJobs\":null,\"contributingNodes\":null," +
+            "\"tpsHistory\":null,\"gpuHistory\":null,\"vramHistory\":null,\"routerStatus\":{\"slots\":null}}";
+        var snap = JsonSerializer.Deserialize<StatsSnapshot>(json);
+        Assert.NotNull(snap);
+        Assert.Equal("local", snap!.Source);
+        Assert.Equal("", snap.ServerHost);
+        Assert.NotNull(snap.Gpu);
+        Assert.False(snap.Gpu.Available);
+        Assert.Equal("Unavailable", snap.Gpu.Name);
+        Assert.NotNull(snap.TrainingStatus);
+        Assert.Equal("idle", snap.TrainingStatus.State);
+        Assert.Empty(snap.TrainingStatus.LossHistory);
+        Assert.Empty(snap.LoadedModels);
+        Assert.Empty(snap.ActiveJobs);
+        Assert.Empty(snap.RecentJobs);
+        Assert.Empty(snap.ContributingNodes);
+        Assert.Empty(snap.TpsHistory);
+        Assert.NotNull(snap.RouterStatus);
+        Assert.Empty(snap.RouterStatus!.Slots);
+        _ = snap.Gpu.Available;
+        _ = snap.LoadedModels.Count;
+        _ = snap.TrainingStatus.LossHistory.Count;
+    }
+
+    [Fact]
     public void ClusterConfigDto_AutoFirstDefaultsAllEnabled()
     {
         var cfg = ClusterConfigDto.Default;

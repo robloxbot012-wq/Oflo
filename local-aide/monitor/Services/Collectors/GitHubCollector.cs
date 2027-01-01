@@ -157,24 +157,41 @@ public sealed class GitHubCollector : IDisposable
 
     public static GitHubSnapshot ParsePayloads(string gqlJson, string eventsJson, DateTimeOffset nowUtc)
     {
-        using var gqlDoc = JsonDocument.Parse(gqlJson);
-        var viewer = gqlDoc.RootElement.GetProperty("data").GetProperty("viewer");
-        string login = viewer.GetProperty("login").GetString() ?? "";
-        var contrib = viewer.GetProperty("contributionsCollection");
+        using var gqlDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(gqlJson) ? "{}" : gqlJson);
+        if (!TryGetObject(gqlDoc.RootElement, "data", out var data)
+            || !TryGetObject(data, "viewer", out var viewer))
+        {
+            return EmptySnapshot(nowUtc);
+        }
 
-        int annualCommits = contrib.TryGetProperty("totalCommitContributions", out var tc) ? tc.GetInt32() : 0;
+        string login = ReadString(viewer, "login");
+        JsonElement contrib = TryGetObject(viewer, "contributionsCollection", out var contribEl)
+            ? contribEl
+            : default;
+
+        int annualCommits = contrib.ValueKind == JsonValueKind.Object
+            && contrib.TryGetProperty("totalCommitContributions", out var tc)
+            && tc.TryGetInt32(out int annual)
+            ? annual : 0;
 
         var dailyCommitMap = new Dictionary<DateOnly, int>();
-        if (contrib.TryGetProperty("contributionCalendar", out var cal)
-            && cal.TryGetProperty("weeks", out var weeks))
+        if (contrib.ValueKind == JsonValueKind.Object
+            && contrib.TryGetProperty("contributionCalendar", out var cal)
+            && cal.ValueKind == JsonValueKind.Object
+            && cal.TryGetProperty("weeks", out var weeks)
+            && weeks.ValueKind == JsonValueKind.Array)
         {
             foreach (var w in weeks.EnumerateArray())
             {
-                if (!w.TryGetProperty("contributionDays", out var days)) continue;
+                if (w.ValueKind != JsonValueKind.Object
+                    || !w.TryGetProperty("contributionDays", out var days)
+                    || days.ValueKind != JsonValueKind.Array)
+                    continue;
                 foreach (var d in days.EnumerateArray())
                 {
-                    string dateStr = d.GetProperty("date").GetString() ?? "";
-                    int cnt = d.GetProperty("contributionCount").GetInt32();
+                    if (d.ValueKind != JsonValueKind.Object) continue;
+                    string dateStr = ReadString(d, "date");
+                    int cnt = d.TryGetProperty("contributionCount", out var cntEl) && cntEl.TryGetInt32(out int c) ? c : 0;
                     if (DateOnly.TryParseExact(dateStr, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
                     {
                         dailyCommitMap[day] = cnt;
@@ -184,22 +201,32 @@ public sealed class GitHubCollector : IDisposable
         }
 
         var repoCommitsList = new List<(string Repo, DateTimeOffset OccurredUtc, int Count, DateTimeOffset? LastPushed)>();
-        if (contrib.TryGetProperty("commitContributionsByRepository", out var byRepo))
+        if (contrib.ValueKind == JsonValueKind.Object
+            && contrib.TryGetProperty("commitContributionsByRepository", out var byRepo)
+            && byRepo.ValueKind == JsonValueKind.Array)
         {
             foreach (var entry in byRepo.EnumerateArray())
             {
-                var repoEl = entry.GetProperty("repository");
-                string repoName = repoEl.GetProperty("nameWithOwner").GetString() ?? "";
+                if (entry.ValueKind != JsonValueKind.Object
+                    || !TryGetObject(entry, "repository", out var repoEl))
+                    continue;
+                string repoName = ReadString(repoEl, "nameWithOwner");
                 DateTimeOffset? lastPushed = repoEl.TryGetProperty("pushedAt", out var pEl) && pEl.ValueKind == JsonValueKind.String
                     && DateTimeOffset.TryParse(pEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var lp)
                     ? lp : null;
 
-                if (entry.TryGetProperty("contributions", out var cObj) && cObj.TryGetProperty("nodes", out var nodes))
+                if (entry.TryGetProperty("contributions", out var cObj)
+                    && cObj.ValueKind == JsonValueKind.Object
+                    && cObj.TryGetProperty("nodes", out var nodes)
+                    && nodes.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var n in nodes.EnumerateArray())
                     {
-                        int count = n.GetProperty("commitCount").GetInt32();
-                        if (DateTimeOffset.TryParse(n.GetProperty("occurredAt").GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var occ))
+                        if (n.ValueKind != JsonValueKind.Object) continue;
+                        int count = n.TryGetProperty("commitCount", out var ccEl) && ccEl.TryGetInt32(out int cc) ? cc : 0;
+                        if (n.TryGetProperty("occurredAt", out var occEl)
+                            && occEl.ValueKind == JsonValueKind.String
+                            && DateTimeOffset.TryParse(occEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var occ))
                         {
                             repoCommitsList.Add((repoName, occ, count, lastPushed));
                         }
@@ -209,15 +236,26 @@ public sealed class GitHubCollector : IDisposable
         }
 
         var prs = new List<GitHubPrItem>();
-        if (viewer.TryGetProperty("pullRequests", out var prObj) && prObj.TryGetProperty("nodes", out var prNodes))
+        if (viewer.TryGetProperty("pullRequests", out var prObj)
+            && prObj.ValueKind == JsonValueKind.Object
+            && prObj.TryGetProperty("nodes", out var prNodes)
+            && prNodes.ValueKind == JsonValueKind.Array)
         {
             foreach (var p in prNodes.EnumerateArray())
             {
-                string repoName = p.GetProperty("repository").GetProperty("nameWithOwner").GetString() ?? "";
-                int number = p.GetProperty("number").GetInt32();
-                string title = p.GetProperty("title").GetString() ?? "";
-                string state = p.GetProperty("state").GetString() ?? "OPEN";
-                DateTimeOffset created = DateTimeOffset.Parse(p.GetProperty("createdAt").GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+                if (p.ValueKind != JsonValueKind.Object) continue;
+                string repoName = TryGetObject(p, "repository", out var prRepo)
+                    ? ReadString(prRepo, "nameWithOwner")
+                    : "";
+                if (!p.TryGetProperty("number", out var numEl) || !numEl.TryGetInt32(out int number))
+                    continue;
+                string title = ReadString(p, "title");
+                string state = p.TryGetProperty("state", out var stEl) && stEl.ValueKind == JsonValueKind.String
+                    ? (stEl.GetString() ?? "OPEN") : "OPEN";
+                if (!p.TryGetProperty("createdAt", out var createdEl)
+                    || createdEl.ValueKind != JsonValueKind.String
+                    || !DateTimeOffset.TryParse(createdEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var created))
+                    continue;
                 DateTimeOffset? merged = p.TryGetProperty("mergedAt", out var mEl) && mEl.ValueKind == JsonValueKind.String
                     && DateTimeOffset.TryParse(mEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var mDt)
                     ? mDt : null;
@@ -229,41 +267,52 @@ public sealed class GitHubCollector : IDisposable
         var pushes = new List<GitHubPushItem>();
         if (!string.IsNullOrWhiteSpace(eventsJson))
         {
-            using var evDoc = JsonDocument.Parse(eventsJson);
-            if (evDoc.RootElement.ValueKind == JsonValueKind.Array)
+            try
             {
-                foreach (var ev in evDoc.RootElement.EnumerateArray())
+                using var evDoc = JsonDocument.Parse(eventsJson);
+                if (evDoc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    string type = ev.TryGetProperty("type", out var tEl) ? (tEl.GetString() ?? "") : "";
-                    if (!string.Equals(type, "PushEvent", StringComparison.Ordinal)) continue;
-
-                    string repoName = ev.TryGetProperty("repo", out var rEl) && rEl.TryGetProperty("name", out var nEl)
-                        ? (nEl.GetString() ?? "") : "";
-                    if (!DateTimeOffset.TryParse(ev.GetProperty("created_at").GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var ts))
-                        continue;
-
-                    string branch = "main";
-                    int commitCount = 1;
-                    string headMsg = "Push";
-                    if (ev.TryGetProperty("payload", out var pay))
+                    foreach (var ev in evDoc.RootElement.EnumerateArray())
                     {
-                        if (pay.TryGetProperty("ref", out var refEl))
-                            branch = (refEl.GetString() ?? "").Replace("refs/heads/", "");
-                        if (pay.TryGetProperty("size", out var szEl) && szEl.ValueKind == JsonValueKind.Number)
-                            commitCount = Math.Max(1, szEl.GetInt32());
-                        if (pay.TryGetProperty("commits", out var cArr) && cArr.ValueKind == JsonValueKind.Array && cArr.GetArrayLength() > 0)
+                        if (ev.ValueKind != JsonValueKind.Object) continue;
+                        string type = ev.TryGetProperty("type", out var tEl) ? (tEl.GetString() ?? "") : "";
+                        if (!string.Equals(type, "PushEvent", StringComparison.Ordinal)) continue;
+
+                        string repoName = ev.TryGetProperty("repo", out var rEl)
+                            && rEl.ValueKind == JsonValueKind.Object
+                            && rEl.TryGetProperty("name", out var nEl)
+                            ? (nEl.GetString() ?? "") : "";
+                        if (!ev.TryGetProperty("created_at", out var createdAtEl)
+                            || createdAtEl.ValueKind != JsonValueKind.String
+                            || !DateTimeOffset.TryParse(createdAtEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var ts))
+                            continue;
+
+                        string branch = "main";
+                        int commitCount = 1;
+                        string headMsg = "Push";
+                        if (ev.TryGetProperty("payload", out var pay) && pay.ValueKind == JsonValueKind.Object)
                         {
-                            var lastCommit = cArr[cArr.GetArrayLength() - 1];
-                            if (lastCommit.TryGetProperty("message", out var msgEl))
+                            if (pay.TryGetProperty("ref", out var refEl))
+                                branch = (refEl.GetString() ?? "").Replace("refs/heads/", "");
+                            if (pay.TryGetProperty("size", out var szEl) && szEl.ValueKind == JsonValueKind.Number && szEl.TryGetInt32(out int sz))
+                                commitCount = Math.Max(1, sz);
+                            if (pay.TryGetProperty("commits", out var cArr) && cArr.ValueKind == JsonValueKind.Array && cArr.GetArrayLength() > 0)
                             {
-                                string full = msgEl.GetString() ?? "Push";
-                                int nl = full.IndexOf('\n');
-                                headMsg = nl >= 0 ? full[..nl] : full;
+                                var lastCommit = cArr[cArr.GetArrayLength() - 1];
+                                if (lastCommit.ValueKind == JsonValueKind.Object && lastCommit.TryGetProperty("message", out var msgEl))
+                                {
+                                    string full = msgEl.GetString() ?? "Push";
+                                    int nl = full.IndexOf('\n');
+                                    headMsg = nl >= 0 ? full[..nl] : full;
+                                }
                             }
                         }
+                        pushes.Add(new GitHubPushItem(repoName, branch, commitCount, headMsg, ts));
                     }
-                    pushes.Add(new GitHubPushItem(repoName, branch, commitCount, headMsg, ts));
                 }
+            }
+            catch (JsonException)
+            {
             }
         }
 
@@ -510,12 +559,41 @@ public sealed class GitHubCollector : IDisposable
         try
         {
             using var doc = JsonDocument.Parse(gqlJson);
-            return doc.RootElement.GetProperty("data").GetProperty("viewer").GetProperty("login").GetString();
+            if (!TryGetObject(doc.RootElement, "data", out var data)
+                || !TryGetObject(data, "viewer", out var viewer))
+                return null;
+            string login = ReadString(viewer, "login");
+            return string.IsNullOrWhiteSpace(login) ? null : login;
         }
         catch
         {
             return null;
         }
+    }
+
+    private static bool TryGetObject(JsonElement parent, string name, out JsonElement obj)
+    {
+        if (parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(name, out obj)
+            && obj.ValueKind == JsonValueKind.Object)
+            return true;
+        obj = default;
+        return false;
+    }
+
+    private static string ReadString(JsonElement obj, string name)
+    {
+        if (obj.ValueKind == JsonValueKind.Object
+            && obj.TryGetProperty(name, out var el)
+            && el.ValueKind == JsonValueKind.String)
+            return el.GetString() ?? "";
+        return "";
+    }
+
+    private static GitHubSnapshot EmptySnapshot(DateTimeOffset nowUtc)
+    {
+        var empty = GitHubSnapshot.Empty;
+        return empty with { LastRefreshedUtc = nowUtc, IsFromCache = false, Error = null };
     }
 
     private static async Task<string> RunGhAsync(string[] args, CancellationToken ct)
@@ -567,7 +645,7 @@ public sealed class GitHubCollector : IDisposable
             }
 
             return new GitHubSnapshot(
-                AccountLogin: dto.AccountLogin,
+                AccountLogin: dto.AccountLogin ?? "",
                 LastRefreshedUtc: dto.LastRefreshedUtc,
                 IsFromCache: false,
                 Error: null,
