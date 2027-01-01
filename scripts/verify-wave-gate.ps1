@@ -14,7 +14,7 @@ $ps51List = @($CheckPs51Files -split ',' | ForEach-Object { $_.Trim() } | Where-
 $allowedList = @($AllowedPrefixes -split ',' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 $beforeList = @()
 if (-not [string]::IsNullOrWhiteSpace($BeforeDirtyFileList) -and (Test-Path $BeforeDirtyFileList)) {
-    $beforeList = @(Get-Content -Path $BeforeDirtyFileList | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $beforeList = @(Get-Content -Path $BeforeDirtyFileList -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {

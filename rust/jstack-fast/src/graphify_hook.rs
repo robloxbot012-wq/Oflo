@@ -925,7 +925,8 @@ pub fn evaluate_warm_graphify_event_with_home(
         return None;
     }
 
-    let parsed: HookEnvelope = serde_json::from_str(raw_stdin.trim()).unwrap_or_default();
+    let parsed: HookEnvelope =
+        serde_json::from_str(raw_stdin.trim_start_matches('\u{feff}').trim()).unwrap_or_default();
 
     // Ultra-fast mid-turn exit for Antigravity PreInvocation(invocationNum > 0)
     if host == "antigravity" && matches!(event, "preinvocation" | "turn_start") {
@@ -1338,6 +1339,22 @@ mod tests {
         assert!(has_tool_error(&json!({ "is_error": true })));
         assert!(!has_tool_error(&json!({ "error": "", "toolError": false })));
         assert!(!has_tool_error(&json!({ "toolCall": { "name": "write_file" } })));
+    }
+
+    #[test]
+    fn warm_graphify_hook_parses_utf8_bom_stdin() {
+        // Mid-turn Antigravity exits only when invocationNum is parsed. A BOM
+        // used to make serde fail, so this path returned None instead of "{}".
+        let raw = "\u{feff}{\"invocationNum\":2}";
+        let out = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "preinvocation",
+            raw,
+            &[],
+            Path::new("/tmp/oflo-bom-home"),
+            false,
+        );
+        assert_eq!(out.as_deref(), Some("{}"));
     }
 
     #[test]

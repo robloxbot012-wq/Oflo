@@ -183,6 +183,26 @@ fn extract_command(input: &Value) -> String {
     String::new()
 }
 
+/// Count text lines without requiring valid UTF-8.
+///
+/// `read_to_string` fails on UTF-16 (Windows Notepad "Unicode") and other
+/// non-UTF-8 encodings, which previously reported 0 lines and let a large
+/// file bypass the unassisted-read guard. Counting `0x0A` works for UTF-8,
+/// UTF-16 LE/BE, and legacy ANSI sources.
+fn count_text_lines(path: &Path) -> usize {
+    let Ok(bytes) = fs::read(path) else {
+        return 0;
+    };
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut lines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() != Some(&b'\n') {
+        lines += 1;
+    }
+    lines
+}
+
 fn extract_file_path(input: &Value) -> String {
     for key in [
         "AbsolutePath",
@@ -331,9 +351,7 @@ pub fn evaluate_read_guard(
     } else {
         Path::new(&ev.cwd).join(&fp)
     };
-    let file_lines = fs::read_to_string(&resolved_path)
-        .map(|s| s.lines().count())
-        .unwrap_or(0);
+    let file_lines = count_text_lines(&resolved_path);
     if file_lines <= MAX_UNASSISTED_READ_LINES {
         return HookDecision::Allow;
     }
@@ -891,5 +909,39 @@ mod tests {
         // Track records last-local-call.json
         record_hook_track(&ev, &store);
         assert!(store.state_dir().join("last-local-call.json").is_file());
+    }
+
+    #[test]
+    fn parse_hook_event_strips_utf8_bom() {
+        let ev = parse_hook_event(
+            "\u{feff}{\"tool_name\":\"view_file\",\"tool_input\":{\"AbsolutePath\":\"src/lib.rs\"}}",
+            &[],
+        );
+        assert_eq!(ev.tool_name, "view_file");
+    }
+
+    #[test]
+    fn guard_2_read_counts_utf16_lines() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp, RoutingMode::Medium);
+        let health = online_health();
+
+        let utf16_file = tmp.path().join("wide.rs");
+        let mut bytes = vec![0xFF, 0xFE];
+        for _ in 0..300 {
+            for unit in "pub fn f() {}\n".encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        fs::write(&utf16_file, bytes).unwrap();
+
+        let ev_full = parse_hook_event(
+            &json!({"tool_name":"view_file","tool_input":{"AbsolutePath": utf16_file.to_string_lossy()}}).to_string(),
+            &[],
+        );
+        assert!(matches!(
+            evaluate_read_guard(&ev_full, &store, &health),
+            HookDecision::Deny(_)
+        ));
     }
 }

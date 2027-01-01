@@ -276,6 +276,15 @@ def test_is_concept_node_real_file():
     assert _is_concept_node(G, "n1") is False
 
 
+def test_is_concept_node_windows_backslash_extensionless_file():
+    """A dotted Windows directory must not hide an extension-less basename."""
+    G = nx.Graph()
+    G.add_node("mk", source_file=r"src\pkg.v2\Makefile")
+    G.add_node("real", source_file=r"src\pkg.v2\model.py")
+    assert _is_concept_node(G, "mk") is True
+    assert _is_concept_node(G, "real") is False
+
+
 def test_surprising_connections_have_required_keys():
     G = make_graph()
     communities = cluster(G)

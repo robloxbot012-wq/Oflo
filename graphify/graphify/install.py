@@ -1283,7 +1283,7 @@ def _uninstall_gemini_hook(project_dir: Path) -> None:
     if not settings_path.exists():
         return
     try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return
     before_tool = settings.get("hooks", {}).get("BeforeTool", [])
@@ -1771,7 +1771,7 @@ def _load_json_like(config_file: Path) -> dict:
     if not config_file.exists():
         return {}
     try:
-        raw = config_file.read_text(encoding="utf-8")
+        raw = config_file.read_text(encoding="utf-8-sig")
         if config_file.suffix == ".jsonc":
             raw = _strip_json_comments(raw)
         loaded = json.loads(raw)
@@ -1956,7 +1956,7 @@ def _opencode_plugin_is_v1_only(body: str) -> bool:
 def _opencode_config_names_plugin(opencode_dir: Path) -> bool:
     """True when opencode.json still mentions the bare plugin path."""
     try:
-        raw = (opencode_dir / _OPENCODE_CONFIG_PATH.name).read_text(encoding="utf-8")
+        raw = (opencode_dir / _OPENCODE_CONFIG_PATH.name).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return False
     return f'"{_OPENCODE_PLUGIN_PATH.as_posix()}"' in raw
@@ -1971,7 +1971,7 @@ def _drop_opencode_config_entry(opencode_dir: Path) -> bool:
     config_file = opencode_dir / _OPENCODE_CONFIG_PATH.name
     entry = _OPENCODE_PLUGIN_PATH.as_posix()
     try:
-        raw = config_file.read_text(encoding="utf-8")
+        raw = config_file.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return False
     try:
@@ -2108,7 +2108,7 @@ def _uninstall_codex_hook(project_dir: Path) -> None:
     if not hooks_path.exists():
         return
     try:
-        existing = json.loads(hooks_path.read_text(encoding="utf-8"))
+        existing = json.loads(hooks_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return
     pre_tool = existing.get("hooks", {}).get("PreToolUse", [])
@@ -2475,7 +2475,7 @@ def _strip_graphify_hook(settings_path: Path) -> None:
     if not settings_path.exists():
         return
     try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return
     hooks = settings.get("hooks", {})
@@ -2716,7 +2716,7 @@ def _uninstall_codebuddy_hook(project_dir: Path) -> None:
     if not settings_path.exists():
         return
     try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return
     pre_tool = settings.get("hooks", {}).get("PreToolUse", [])

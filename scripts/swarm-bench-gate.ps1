@@ -107,7 +107,7 @@ function Test-OwnershipGate {
     }
     $beforeSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     if (-not [string]::IsNullOrWhiteSpace($BeforeFile) -and (Test-Path $BeforeFile)) {
-        foreach ($line in (Get-Content -Path $BeforeFile)) {
+        foreach ($line in (Get-Content -Path $BeforeFile -Encoding UTF8)) {
             $norm = ($line.Trim() -replace '\\', '/')
             if ($norm.Length -gt 0) { [void]$beforeSet.Add($norm) }
         }
@@ -200,7 +200,7 @@ function Test-SingleBinaryPurity {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             $proc = Start-Process -FilePath $ExePath -ArgumentList '--help' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
             if ($proc.ExitCode -ne 0) {
-                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) } else { '' }
+                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) } else { '' }
                 $msg = "Clean-PATH execution failed for $leaf rc=$($proc.ExitCode) err=$errText"
                 Write-Host "[PURITY] FAIL: $msg"
                 $gateFailures.Add($msg)
@@ -228,7 +228,7 @@ function Test-SingleBinaryPurity {
             while ([DateTime]::UtcNow -lt $deadline) {
                 if ($proc.HasExited) { break }
                 if (Test-Path $tmpOut) {
-                    $outText = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
+                    $outText = Get-Content $tmpOut -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
                     if ($outText -and $outText -match 'listening on http://(127\.0\.0\.1|0\.0\.0\.0):') {
                         $ready = $true
                         break
@@ -238,7 +238,7 @@ function Test-SingleBinaryPurity {
             }
             if (-not $ready) {
                 $rcStr = if ($proc.HasExited) { "$($proc.ExitCode)" } else { 'timeout' }
-                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) } else { '' }
+                $errText = if (Test-Path $tmpErr) { (Get-Content $tmpErr -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) } else { '' }
                 $msg = "Clean-PATH daemon startup failed for $leaf rc=$rcStr err=$errText"
                 Write-Host "[PURITY] FAIL: $msg"
                 $gateFailures.Add($msg)
@@ -322,7 +322,7 @@ function Invoke-OfloBenchJson {
             $gateFailures.Add($msg)
             return $null
         }
-        return (Get-Content -Path $outFile -Raw | ConvertFrom-Json)
+        return (Get-Content -Path $outFile -Raw -Encoding UTF8 | ConvertFrom-Json)
     } finally {
         Remove-Item $outFile -Force -ErrorAction SilentlyContinue
     }
@@ -334,7 +334,7 @@ function Get-DefaultModelArgs {
         $argsList.Add('--model'); $argsList.Add($ModelPath)
     } elseif (Test-Path $BaselineJson) {
         try {
-            $b = Get-Content -Path $BaselineJson -Raw | ConvertFrom-Json
+            $b = Get-Content -Path $BaselineJson -Raw -Encoding UTF8 | ConvertFrom-Json
             $mObj = Get-JsonProp $b 'model' $null
             $prim = Get-JsonProp $mObj 'primary_shard' $null
             $extras = Get-JsonProp $mObj 'extra_shards' $null

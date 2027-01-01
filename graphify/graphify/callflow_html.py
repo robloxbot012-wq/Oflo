@@ -403,11 +403,12 @@ def mermaid_section_id(section_id: str) -> str:
 
 def safe_file_path(path: str) -> str:
     """Return a short, safe display path."""
-    # Truncate long paths for display
-    parts = path.split("/")
+    # Truncate long paths for display. Graph rows loaded from disk can still
+    # carry Windows separators, so split on either slash.
+    parts = path.replace("\\", "/").split("/")
     if len(parts) > 3:
         return "/".join(parts[-3:])
-    return path
+    return "/".join(parts) if "\\" in path else path
 
 
 def safe_filename(text: str, fallback: str = "project") -> str:

@@ -87,7 +87,7 @@ function Test-StaticInvariants {
     # 1. AGENTS.md strictly < 20 lines
     $agentsPath = Join-Path $Root 'AGENTS.md'
     if (Test-Path $agentsPath) {
-        $lineCount = (Get-Content -Path $agentsPath).Count
+        $lineCount = (Get-Content -Path $agentsPath -Encoding UTF8).Count
         if ($lineCount -ge 20) {
             $errors.Add("AGENTS.md has $lineCount lines (must be strictly < 20)")
         }
@@ -96,7 +96,7 @@ function Test-StaticInvariants {
     # 2. rust-engine Cargo.toml must preserve panic = "unwind"
     $reCargo = Join-Path $Root 'local-aide\monitor\rust-engine\Cargo.toml'
     if (Test-Path $reCargo) {
-        $reText = Get-Content -Path $reCargo -Raw
+        $reText = Get-Content -Path $reCargo -Raw -Encoding UTF8
         if ($reText -notmatch 'panic\s*=\s*"unwind"') {
             $errors.Add('local-aide/monitor/rust-engine/Cargo.toml must retain panic = "unwind"')
         }
@@ -105,7 +105,7 @@ function Test-StaticInvariants {
     # 3. rust-engine lib.rs must export all 9 ABI v1 symbols + JSTACK_ABI_VERSION = 1
     $reLib = Join-Path $Root 'local-aide\monitor\rust-engine\src\lib.rs'
     if (Test-Path $reLib) {
-        $libText = Get-Content -Path $reLib -Raw
+        $libText = Get-Content -Path $reLib -Raw -Encoding UTF8
         $requiredSymbols = @(
             'jstack_engine_abi_version',
             'jstack_engine_version',
@@ -166,7 +166,7 @@ if ($Verify) {
         Write-Error "Frontend freeze manifest not found: $ManifestPath"
         exit 1
     }
-    $raw = Get-Content -Path $ManifestPath -Raw
+    $raw = Get-Content -Path $ManifestPath -Raw -Encoding UTF8
     $expected = $raw | ConvertFrom-Json
     $current = Get-FrozenFileMap -Root $RepoRoot
 

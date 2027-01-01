@@ -111,6 +111,46 @@ pub fn matches_symbol(line: &str) -> bool {
     symbol_regex_set().is_match(line)
 }
 
+/// Decode source bytes that Windows editors commonly write: UTF-8, UTF-8 with
+/// BOM, UTF-16 LE/BE with BOM. Other non-UTF-8 payloads fall back to lossy
+/// UTF-8 so a Windows-1252 file is still searchable instead of skipped.
+pub fn decode_source_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], true);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], false);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let pair = [bytes[i], bytes[i + 1]];
+        units.push(if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        });
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn read_source_text(path: &Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(decode_source_bytes(&bytes))
+}
+
+fn looks_utf16_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
 pub fn slice_chars(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => &s[..idx],
@@ -168,7 +208,7 @@ fn extract_skeleton_with_stats(
             0,
         );
     }
-    let text = match fs::read_to_string(path) {
+    let text = match read_source_text(path) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -272,7 +312,7 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, cap_bytes: usize) -> St
         if *file_len > 512 * 1024 {
             continue;
         }
-        let Ok(text) = fs::read_to_string(f) else {
+        let Ok(text) = read_source_text(f) else {
             continue;
         };
         let mut syms = Vec::with_capacity(6);
@@ -344,7 +384,7 @@ pub fn search_directory(root_dir: &Path, pattern: &str, max_matches: usize) -> R
         let Ok(n) = f.read(&mut sniff) else {
             continue;
         };
-        if sniff[..n].contains(&0) {
+        if sniff[..n].contains(&0) && !looks_utf16_bom(&sniff[..n]) {
             continue; // binary file
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -352,7 +392,7 @@ pub fn search_directory(root_dir: &Path, pattern: &str, max_matches: usize) -> R
         if (n as u64) < meta.len() && f.read_to_end(&mut bytes).is_err() {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_source_bytes(&bytes);
         let rel = path
             .strip_prefix(root_dir)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -384,12 +424,12 @@ pub fn search_directory(root_dir: &Path, pattern: &str, max_matches: usize) -> R
 pub fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     let meta = fs::metadata(path)?;
     if (meta.len() as usize) <= max_bytes {
-        return fs::read_to_string(path);
+        return read_source_text(path);
     }
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; max_bytes];
     let n = f.read(&mut buf)?;
-    let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let body = decode_source_bytes(&buf[..n]);
     Ok(format!(
         "{body}\n...(truncated from {}KB to {}KB)",
         meta.len() / 1024,
@@ -774,7 +814,7 @@ pub fn run_syntax_check(path: &Path) -> (bool, String) {
         .unwrap_or_default();
 
     if ext == "json" {
-        match fs::read_to_string(path) {
+        match read_source_text(path) {
             Ok(raw) => match serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
                 Ok(_) => (true, String::new()),
                 Err(e) => (false, format!("JSON syntax error: {e}")),
@@ -1367,7 +1407,7 @@ pub fn select_files_for_investigation(
                 }
             }
             if file_len <= 512 * 1024 {
-                if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(text) = read_source_text(&path) {
                     let lower = text.to_ascii_lowercase();
                     let mut hits = 0i32;
                     for kw in &keywords {

@@ -27,7 +27,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $pkgPath = Join-Path $RepoRoot "package.json"
     if (Test-Path -LiteralPath $pkgPath) {
-        $pkg = Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json
+        $pkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $Version = [string]$pkg.version
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {

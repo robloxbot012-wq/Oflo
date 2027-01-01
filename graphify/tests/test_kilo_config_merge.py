@@ -105,3 +105,17 @@ def test_uninstall_leaves_unparseable_kilo_json_untouched(tmp_path):
     _uninstall_kilo_plugin(tmp_path)
 
     assert config.read_bytes() == _USER_CONFIG
+
+
+def test_uninstall_bom_prefixed_kilo_json_removes_plugin(tmp_path):
+    """A UTF-8 BOM must not hide the plugin list from uninstall."""
+    _install_kilo_plugin(tmp_path)
+    config = tmp_path / ".kilo" / "kilo.json"
+    payload = json.loads(config.read_text(encoding="utf-8"))
+    config.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+
+    _uninstall_kilo_plugin(tmp_path)
+
+    after = json.loads(config.read_text(encoding="utf-8-sig"))
+    plugins = after.get("plugin", [])
+    assert _plugin_uri(tmp_path) not in plugins

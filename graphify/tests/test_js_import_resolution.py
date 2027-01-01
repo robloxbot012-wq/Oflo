@@ -686,6 +686,20 @@ def test_ts_dynamic_import_does_not_create_phantom_cycle(tmp_path: Path):
     assert find_import_cycles(graph) == []
 
 
+def test_tsconfig_alias_import_resolves_bom_prefixed_tsconfig(tmp_path: Path):
+    payload = json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"$lib/*": ["src/lib/*"]}}})
+    (tmp_path / "tsconfig.json").write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+    target = _write(tmp_path / "src/lib/types/type-helpers.ts", "export type Helper = string\n")
+    importer = _write(
+        tmp_path / "src/routes/page.ts",
+        "import type { Helper } from '$lib/types/type-helpers'\nconst value: Helper = 'x'\n",
+    )
+
+    result = _extract_for([target, importer], tmp_path)
+
+    assert _has_edge(result, "src/routes/page.ts", "src/lib/types/type-helpers.ts")
+
+
 def test_tsconfig_alias_import_resolves_existing_ts_file(tmp_path: Path):
     _write(
         tmp_path / "tsconfig.json",

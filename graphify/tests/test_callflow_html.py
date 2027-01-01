@@ -6,7 +6,17 @@ import sys
 import weakref
 from pathlib import Path
 
-from graphify.callflow_html import SECTION_ARCHETYPES, derive_sections_from_communities, write_callflow_html
+from graphify.callflow_html import (
+    SECTION_ARCHETYPES,
+    derive_sections_from_communities,
+    safe_file_path,
+    write_callflow_html,
+)
+
+
+def test_safe_file_path_truncates_windows_separators():
+    assert safe_file_path(r"C:\Users\me\proj\src\api.py") == "proj/src/api.py"
+    assert safe_file_path("src/api.py") == "src/api.py"
 
 
 def _make_graphify_out(tmp_path: Path) -> Path:

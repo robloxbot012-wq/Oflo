@@ -130,9 +130,13 @@ fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}').trim()
+}
+
 pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &str) -> NormalizedEvent {
     let mut raw: Value =
-        serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| Value::Object(Map::new()));
+        serde_json::from_str(strip_utf8_bom(raw_stdin)).unwrap_or_else(|_| Value::Object(Map::new()));
 
     let host = arg_val(args, "--host")
         .or_else(|| arg_val(args, "--platform"))
@@ -767,5 +771,13 @@ mod tests {
         );
         assert_eq!(raw_ev.host, HostId::Codex);
         assert_eq!(raw_ev.input.get("patch").and_then(Value::as_str), Some(codex_patch));
+    }
+
+    #[test]
+    fn parse_normalized_event_strips_utf8_bom() {
+        let raw = "\u{feff}{\"conversationId\":\"conv-bom\",\"cwd\":\"C:\\\\Users\\\\dev\\\\proj\"}";
+        let ev = parse_normalized_event(raw, &[], "pre_tool");
+        assert_eq!(ev.cwd, r"C:\Users\dev\proj");
+        assert_eq!(ev.session_id, "conv-bom");
     }
 }

@@ -61,6 +61,13 @@ def test_skill_scan_honors_persisted_options(tmp_path, monkeypatch, art, source)
         assert data['excluded_files'] == [], art
 
 
+def test_bom_prefixed_build_options_are_honored(tmp_path):
+    payload = json.dumps({"excludes": ["docs/skip.md"], "gitignore": False})
+    (tmp_path / ".graphify_build.json").write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+    assert _read_build_excludes(tmp_path) == ["docs/skip.md"]
+    assert _read_build_gitignore(tmp_path) is False
+
+
 @pytest.mark.parametrize('contents', [None, '{', '[]', '{"gitignore": "false", "excludes": 12}'])
 def test_absent_or_malformed_build_options_use_defaults(tmp_path, contents):
     if contents is not None:

@@ -136,7 +136,7 @@ try {
     if ($stProc.ExitCode -ne 0) {
         $errLog = Join-Path $StateDir 'self-test-error.log'
         if (Test-Path -LiteralPath $errLog) {
-            Write-Warning (Get-Content -LiteralPath $errLog -Raw)
+            Write-Warning (Get-Content -LiteralPath $errLog -Raw -Encoding UTF8)
         }
         throw "Isolated standalone Oflo.exe --self-test failed (exit $($stProc.ExitCode))"
     }
@@ -301,7 +301,7 @@ if (-not $SkipServerPush) {
     $hasPairedServer = $false
     if (Test-Path -LiteralPath $cfgPath) {
         try {
-            $cfgObj = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            $cfgObj = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($cfgObj.lanHost -and $cfgObj.lanHost.ip -and (($cfgObj.role -eq 'Client') -or ($cfgObj.role -eq 'Cluster' -and $cfgObj.cluster.nodeMode -ne 'server'))) {
                 $hasPairedServer = $true
             }
@@ -316,7 +316,7 @@ if (-not $SkipServerPush) {
         $pushProc = Start-Process -FilePath $DistExe -ArgumentList @('--push-server-update', '--force') -WorkingDirectory $DistDir -Wait -PassThru
         if (Test-Path -LiteralPath $pushStatusPath) {
             try {
-                $pushRes = Get-Content -LiteralPath $pushStatusPath -Raw | ConvertFrom-Json
+                $pushRes = Get-Content -LiteralPath $pushStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($pushRes.ok) {
                     Write-Host ("[Server PC Sync] " + $pushRes.message) -ForegroundColor Green
                 } else {
