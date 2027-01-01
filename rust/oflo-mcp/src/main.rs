@@ -1570,8 +1570,15 @@ mod tests {
         store.save(server_cfg, false).unwrap();
 
         let server_eps = resolve_lan_endpoints(&store);
-        let server_hosts: Vec<&str> = server_eps.iter().map(|e| e.host.as_str()).collect();
-        assert_eq!(server_hosts, vec!["127.0.0.1"]);
+        assert!(
+            server_eps.iter().all(|e| e.host == "127.0.0.1"),
+            "ClusterServer must route only to loopback, got {server_eps:?}"
+        );
+        assert_eq!(server_eps[0].router_base_url, "http://127.0.0.1:11434");
+        assert!(
+            server_eps.iter().any(|e| e.router_base_url == "http://127.0.0.1:11436"),
+            "local inference must fall back to oflo-engine :11436, got {server_eps:?}"
+        );
 
         // 2. ClusterWorker delegates to paired server -> MUST route to paired peer(s) ONLY,
         //    NEVER falling back to dead 127.0.0.1:11434!
@@ -1601,8 +1608,15 @@ mod tests {
             cfg.set_connectivity_role(local_role);
             store.save(cfg, false).unwrap();
             let eps = resolve_lan_endpoints(&store);
-            let hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
-            assert_eq!(hosts, vec!["127.0.0.1"]);
+            assert!(
+                eps.iter().all(|e| e.host == "127.0.0.1"),
+                "{local_role:?} must route only to loopback, got {eps:?}"
+            );
+            assert_eq!(eps[0].router_base_url, "http://127.0.0.1:11434");
+            assert!(
+                eps.iter().any(|e| e.router_base_url == "http://127.0.0.1:11436"),
+                "{local_role:?} must fall back to oflo-engine :11436, got {eps:?}"
+            );
         }
 
         // 4. LanClient over Direct-Ethernet (169.254.0.0/16) resolves 169.254.42.10 cleanly
