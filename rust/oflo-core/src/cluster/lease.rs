@@ -24,16 +24,16 @@ pub const PROMOTION_HYSTERESIS_HEARTBEATS: u32 = 2;
 /// its in-flight `TrainShard`/`TrainPipelineStage`/`TrainEvalOffload` without killing its worker.
 pub const GRACE_RECONNECT_WINDOW_SEC: i64 = 10;
 
-/// Clamps requested wired lease TTL into `[MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC]` (`6..=15s`).
+/// Clamps requested wired lease TTL into `[MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC]` (`10..=30s`).
 /// Preserved untouched for backward compatibility with wired Ethernet lease tests.
 pub fn clamp_lease_ttl_sec(raw: u64) -> u64 {
     raw.clamp(MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC)
 }
 
 /// Resolves link-class-aware lease TTL:
-/// - `WireLinkClass::LanWifi`: defaults to `25s` and clamps into `15..=30s` (auto-upgrading
-///   legacy/wired default `<= 12s` requests over Wi-Fi to `25s` so 2–3s wireless hiccups survive).
-/// - `WireLinkClass::EthernetDirect | EthernetSwitch`: preserves `6..=15s` (`12s` default).
+/// - `WireLinkClass::LanWifi`: defaults to `35s` and clamps into `20..=45s` (auto-upgrading
+///   legacy/wired default `<= 20s` requests over Wi-Fi to `35s` so 2–3s wireless hiccups survive).
+/// - `WireLinkClass::EthernetDirect | EthernetSwitch`: preserves `10..=30s` (`20s` default).
 pub fn resolve_lease_ttl_for_link(
     link_class: WireLinkClass,
     requested: Option<u64>,
@@ -250,7 +250,7 @@ type GraceAssignmentEntry = (
 );
 
 /// Authoritative `:11438` Cluster Lease Registry.
-/// Tracks every node's live capability, link-aware lease TTL (`6..=15s` wired, `15..=30s` Wi-Fi),
+/// Tracks every node's live capability, link-aware lease TTL (`10..=30s` wired, `20..=45s` Wi-Fi),
 /// `cluster_epoch` fencing, assigned `WorkUnitSpec`, and broadcasts `TopologyChangedEvent`s on every state transition.
 pub struct ClusterLeaseRegistry {
     leases: Mutex<BTreeMap<String, ClusterLeaseRecord>>,
@@ -327,7 +327,7 @@ impl ClusterLeaseRegistry {
     /// Upserts a node heartbeat, enforcing `cluster_epoch` fencing (`409 Conflict` when stale).
     /// - If `cap.contribute_hardware == false`, immediately transitions to `LeaseState::OptedOut`
     ///   and clears the work unit to `WorkUnitSpec::Standby`.
-    /// - Otherwise renews `LeaseState::Active` for `clamp(ttl_sec, 6..=15)` seconds.
+    /// - Otherwise renews `LeaseState::Active` for `clamp(ttl_sec, 10..=30)` seconds.
     pub fn upsert_heartbeat(
         &self,
         now: DateTime<Utc>,

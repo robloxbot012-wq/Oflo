@@ -38,12 +38,12 @@ public partial class NetworkClusterSettingsPanel
                     ? "Pair over physical wired Ethernet switch NICs (RFC1918 only; link-local 169.254.x.x disabled)."
                     : "Pair directly over physical wired Ethernet cable (169.254.x.x) or wired switch while Wi-Fi keeps serving internet.")
                 : (isWifi
-                    ? "Pair over private RFC1918 Wi-Fi LAN with 25s jitter-tolerant leases and lossless zstd compression."
+                    ? "Pair over private RFC1918 Wi-Fi LAN with 35s jitter-tolerant leases and lossless zstd compression."
                     : "Pair Main Server and Client or Host PCs over Ethernet or Wi-Fi — both work together automatically.");
         if (ClusterPairModeBadgeText != null)
             ClusterPairModeBadgeText.Text = isEth
-                ? (isEthSwitch ? "Ethernet Switch" : "Ethernet · 12s Lease")
-                : (isWifi ? "Wi-Fi · 25s Lease" : (linkKey == "mixed" ? "Mixed LAN" : "Auto · Eth + Wi-Fi"));
+                ? (isEthSwitch ? "Ethernet Switch" : "Ethernet · 20s Lease")
+                : (isWifi ? "Wi-Fi · 35s Lease" : (linkKey == "mixed" ? "Mixed LAN" : "Auto · Eth + Wi-Fi"));
 
         if (ClusterLocalIpsLabel != null)
             ClusterLocalIpsLabel.Text = isEth
@@ -121,7 +121,7 @@ public partial class NetworkClusterSettingsPanel
                         string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : "Wi-Fi");
                         return $"{i.NicName} ({spd}) {i.Address}";
                     }));
-                    ClusterHostEthernetText.Text = $"WI-FI READY (25s LEASE · ZSTD ASYNC) · {summary}";
+                    ClusterHostEthernetText.Text = $"WI-FI READY (35s LEASE · ZSTD ASYNC) · {summary}";
                     ClusterHostEthernetText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                     ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
                 }

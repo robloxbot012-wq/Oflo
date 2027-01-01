@@ -7,6 +7,7 @@ use crate::cluster::models::{
     InferencePoolMode, LinkClass, MoEModelProfile, NodeActivitySummary, NodeHardwareProfile,
     NodePlacementAssignment, PipelineInferenceStage, PlacementPlan, RooflineEstimate,
     RouterBackendEntry, RouterBackendsPushPayload, TensorOverrideRule, WireLinkClass,
+    DEFAULT_HELPER_DRAFT_PORT,
 };
 use crate::models::{
     ContextWindowMode, GgufHeaderInfo, SlotAllocationMode, SlotConfig, VramFitStatus,
@@ -1949,7 +1950,7 @@ pub fn solve_placement(
             } else if n.link_class == LinkClass::Wifi {
                 ClusterNodeRole::ElasticHelper {
                     capabilities: Vec::new(),
-                    draft_port: 11439,
+                    draft_port: DEFAULT_HELPER_DRAFT_PORT,
                     draft_model_tag: String::new(),
                 }
             } else {

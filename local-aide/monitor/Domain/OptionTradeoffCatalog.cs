@@ -173,7 +173,7 @@ public static class OptionTradeoffCatalog
             "wifi" => new(
                 "network.linkMode", "wifi", false, TradeoffSeverity.Caution,
                 "Higher Latency & Lower Throughput",
-                "Wi-Fi adds jitter, enforces 25s lease timeouts, and compresses transfers, reducing multi-node inference and training speed."),
+                "Wi-Fi adds jitter, enforces 35s lease timeouts, and compresses transfers, reducing multi-node inference and training speed."),
             _ => new("network.linkMode", "auto", true, TradeoffSeverity.None, "Recommended", null)
         };
     }

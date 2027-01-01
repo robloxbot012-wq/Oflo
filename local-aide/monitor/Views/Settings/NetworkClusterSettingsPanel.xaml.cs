@@ -380,7 +380,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     /// <summary>
     /// Returns the effective lease TTL displayed for the active link mode:
-    /// 25s in Wi-Fi mode (matching Rust lease.rs jitter-tolerant lease) vs 6–15s (default 12s) on wired Ethernet/Auto/Mixed.
+    /// 35s in Wi-Fi mode (matching Rust lease.rs jitter-tolerant lease) vs 10–30s (default 20s) on wired Ethernet/Auto/Mixed.
     /// </summary>
     public static int ResolveDisplayedLeaseTtlSec(ClusterConfigDto cluster, ClusterNetworkLinkMode networkLinkMode)
     {
@@ -461,8 +461,8 @@ public partial class NetworkClusterSettingsPanel : UserControl
         LeaseTtlSecBox.Text = ResolveDisplayedLeaseTtlSec(cluster, cfg.NetworkLinkMode).ToString(CultureInfo.InvariantCulture);
         LeaseTtlSecBox.IsReadOnly = isWifi;
         LeaseTtlSecBox.ToolTip = isWifi
-            ? "Wi-Fi mode automatically uses a 25s jitter-tolerant lease (wired Ethernet lease setting is preserved when switching back)."
-            : "Wired Ethernet failover TTL (6–15s, default 12s). Wi-Fi peers automatically use a 25s lease.";
+            ? "Wi-Fi mode automatically uses a 35s jitter-tolerant lease (wired Ethernet lease setting is preserved when switching back)."
+            : "Wired Ethernet failover TTL (10–30s, default 20s). Wi-Fi peers automatically use a 35s lease.";
     }
 
     private void RenderManualPeerIps(OfloConfig cfg)
@@ -2091,9 +2091,9 @@ public partial class NetworkClusterSettingsPanel : UserControl
             string label = linkKey switch
             {
                 "ethernet" => $"Ethernet ({dispLease}s lease)",
-                "mixed" => $"Mixed LAN ({dispLease}s wired / 25s Wi-Fi lease)",
+                "mixed" => $"Mixed LAN ({dispLease}s wired / 35s Wi-Fi lease)",
                 "wifi" => $"Wi-Fi ({dispLease}s lease)",
-                _ => $"Auto ({dispLease}s wired / 25s Wi-Fi lease)"
+                _ => $"Auto ({dispLease}s wired / 35s Wi-Fi lease)"
             };
             SetFeedback($"Network link mode set to {label}.", isError: false);
         }
@@ -2271,7 +2271,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ClusterTransportMode.EthernetSwitch =>
                 "Wired switch mode: binds cluster traffic exclusively to RFC1918 physical wired Ethernet interfaces (link-local 169.254.x.x disabled).",
             ClusterTransportMode.WifiLan =>
-                "Wi-Fi LAN mode: pairs and trains over private RFC1918 Wi-Fi with 25s jitter-tolerant leases, lossless zstd delta compression, overlapped uploads & bounded-async (tau<=2). Public IPs & Tailscale are blocked.",
+                "Wi-Fi LAN mode: pairs and trains over private RFC1918 Wi-Fi with 35s jitter-tolerant leases, lossless zstd delta compression, overlapped uploads & bounded-async (tau<=2). Public IPs & Tailscale are blocked.",
             ClusterTransportMode.MixedLan =>
                 "Mixed LAN mode: wired PCs hold stationary 1F1B/DiLoCo core; Wi-Fi laptops join as bounded-async replicas & Tier-3 offload helpers without stalling wired GPUs.",
             _ =>

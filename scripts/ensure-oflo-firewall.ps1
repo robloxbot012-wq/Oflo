@@ -23,11 +23,9 @@ $ofloExePattern = '(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-v
 $portRules = @(
     @{ Name = 'Oflo Router API (11434)';               Port = '11434';       Proto = 'TCP' },
     @{ Name = 'Oflo Monitor Control (11435)';          Port = '11435';       Proto = 'TCP' },
-    @{ Name = 'Oflo Engine (11436)';                   Port = '11436';       Proto = 'TCP' },
     @{ Name = 'Oflo LAN Discovery (11437 UDP)';        Port = '11437';       Proto = 'UDP' },
     @{ Name = 'Oflo Cluster Control Plane (11438)';    Port = '11438';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster Helper Draft (11440)';     Port = '11440';       Proto = 'TCP' },
-    @{ Name = 'Oflo Cluster Verifyd (11441)';          Port = '11441';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster Slot Guard (11442)';       Port = '11442';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster RPC Guard (50052)';        Port = '50052';       Proto = 'TCP' },
     @{ Name = 'Oflo Pipeline Training (29500-29520)';  Port = '29500-29520'; Proto = 'TCP' }
@@ -60,7 +58,7 @@ function Get-ConflictingOfloBlockRules {
 function Get-OfloPortSquatters {
     $squatters = New-Object System.Collections.ArrayList
     $expectedOfloProcPattern = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
-    $tcpPorts = @(11434, 11435, 11436, 11438, 11440, 11441, 11442, 50052)
+    $tcpPorts = @(11434, 11435, 11438, 11440, 11442, 50052)
     $udpPorts = @(11437)
 
     $procNameCache = @{}

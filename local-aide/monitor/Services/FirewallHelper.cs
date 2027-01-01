@@ -7,8 +7,9 @@ using System.Threading.Tasks;
 namespace LocalAideMonitor.Services;
 
 /// <summary>
-/// Idempotently verifies and repairs Windows Firewall rules for Oflo LAN/Cluster ports (11434, 11435, 11436, 11437 UDP,
-/// 11438, 11440-11442, 50052, 29500-29520) across ALL profiles (Private, Public, Domain) scoped to RFC1918 + link-local subnets.
+/// Idempotently verifies and repairs Windows Firewall rules for Oflo LAN/Cluster ports (11434, 11435, 11437 UDP,
+/// 11438, 11440, 11442, 50052, 29500-29520) across ALL profiles (Private, Public, Domain) scoped to RFC1918 + link-local subnets.
+/// Loopback-only listeners (`:11436` engine, `:11441` verifyd) stay off the LAN allow-list.
 /// Uses a read-only check first so zero UAC prompts occur when rules are already healthy; only elevates once when missing
 /// rules or conflicting Windows Defender Block rules are detected.
 /// </summary>

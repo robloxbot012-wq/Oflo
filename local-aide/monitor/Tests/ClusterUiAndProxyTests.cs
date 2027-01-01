@@ -114,6 +114,9 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(50053, cfg.RpcBackendPort);
         Assert.Equal(11440, cfg.HelperDraftPort);
         Assert.Equal(11441, cfg.VerifydPort);
+        Assert.Equal(20, cfg.LeaseTtlSec);
+        Assert.Equal(20_000, cfg.LeaseTtlMs);
+        Assert.Equal(35, ClusterConfigDto.DefaultWifiLeaseTtlSec);
 
         string json = JsonSerializer.Serialize(cfg);
         Assert.Contains("\"transportMode\":\"auto\"", json);
@@ -2671,12 +2674,12 @@ public sealed class ClusterUiAndProxyTests
     }
 
     [Fact]
-    public void ClusterConfig_LeaseTtlSecClampsStrictlyTo6Through15_AndPersistsModelCacheCapGb()
+    public void ClusterConfig_LeaseTtlSecClampsStrictlyTo10Through30_AndPersistsModelCacheCapGb()
     {
-        Assert.Equal(6, new ClusterConfigDto { LeaseTtlSec = 1 }.LeaseTtlSec);
-        Assert.Equal(12, new ClusterConfigDto { LeaseTtlSec = 0 }.LeaseTtlSec);
+        Assert.Equal(10, new ClusterConfigDto { LeaseTtlSec = 1 }.LeaseTtlSec);
+        Assert.Equal(20, new ClusterConfigDto { LeaseTtlSec = 0 }.LeaseTtlSec);
         Assert.Equal(12, new ClusterConfigDto { LeaseTtlSec = 12 }.LeaseTtlSec);
-        Assert.Equal(15, new ClusterConfigDto { LeaseTtlSec = 99 }.LeaseTtlSec);
+        Assert.Equal(30, new ClusterConfigDto { LeaseTtlSec = 99 }.LeaseTtlSec);
 
         string tmpDir = Path.Combine(Path.GetTempPath(), "oflo-cfg-lease-test-" + Guid.NewGuid().ToString("N")[..8]);
         try
@@ -2693,11 +2696,11 @@ public sealed class ClusterUiAndProxyTests
                 }
             };
             var (saved, _) = store.SaveConfig(cfg, projectCompatFiles: false);
-            Assert.Equal(15, saved.Cluster.LeaseTtlSec);
+            Assert.Equal(30, saved.Cluster.LeaseTtlSec);
             Assert.Equal(85.5, saved.Cluster.ModelCacheCapGb);
 
             var reloaded = store.Load();
-            Assert.Equal(15, reloaded.Cluster.LeaseTtlSec);
+            Assert.Equal(30, reloaded.Cluster.LeaseTtlSec);
             Assert.Equal(85.5, reloaded.Cluster.ModelCacheCapGb);
 
             // Auto/null & lower bound clamp
@@ -2705,7 +2708,7 @@ public sealed class ClusterUiAndProxyTests
             {
                 Cluster = reloaded.Cluster with { LeaseTtlSec = 2, ModelCacheCapGb = -5 }
             }, projectCompatFiles: false);
-            Assert.Equal(6, savedAuto.Cluster.LeaseTtlSec);
+            Assert.Equal(10, savedAuto.Cluster.LeaseTtlSec);
             Assert.Null(savedAuto.Cluster.ModelCacheCapGb);
         }
         finally
@@ -3021,7 +3024,10 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("\"runas\"", fwHelperSrc);
 
         string ensureFwSrc = File.ReadAllText(Path.Combine(repoRoot, "scripts", "ensure-oflo-firewall.ps1"));
-        Assert.Contains("11436", ensureFwSrc);
+        Assert.Contains("11434", ensureFwSrc);
+        Assert.Contains("11438", ensureFwSrc);
+        Assert.DoesNotContain("Port = '11436'", ensureFwSrc);
+        Assert.DoesNotContain("Port = '11441'", ensureFwSrc);
         Assert.Contains("-Action Block", ensureFwSrc);
     }
 
