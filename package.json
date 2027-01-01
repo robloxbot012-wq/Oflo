@@ -47,12 +47,16 @@
     "scripts/reset-server-backend.ps1",
     "scripts/install-dependencies.ps1",
     "scripts/package-github-release.ps1",
+    "local-aide/training-staging/requirements-training.txt",
     "Install-Oflo-Dependencies.bat",
     "DEPENDENCIES.md",
     "LICENSE",
     "README.md"
   ],
   "scripts": {
+    "update": "node ./bin/offload.mjs update --overwrite",
+    "update:source": "node ./bin/offload.mjs update --from-source --overwrite",
+    "install:oflo": "node ./bin/offload.mjs install --overwrite",
     "test": "node --test test/*.test.mjs"
   }
 }

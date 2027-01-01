@@ -1436,12 +1436,16 @@ public sealed class AutoUpdateService : IDisposable
                     if (File.Exists(sp))
                         AddFile(archive, sp, $"scripts/{sn}");
                 }
-                foreach (string rootDoc in new[] { "Install-Oflo-Dependencies.bat", "DEPENDENCIES.md" })
+                foreach (string rootDoc in new[] { "Install-Oflo-Dependencies.bat", "DEPENDENCIES.md", "package.json" })
                 {
                     string rp = Path.Combine(installRoot, rootDoc);
                     if (File.Exists(rp))
                         AddFile(archive, rp, rootDoc);
                 }
+
+                string cliSrc = Path.Combine(installRoot, "bin", "offload.mjs");
+                if (File.Exists(cliSrc))
+                    AddFile(archive, cliSrc, "bin/offload.mjs");
 
                 // 6. server-mode toolkit (excluding tests/.git)
                 string smDir = Path.Combine(installRoot, "server-mode");
@@ -1473,6 +1477,27 @@ public sealed class AutoUpdateService : IDisposable
                             || f.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase))
                             continue;
                         AddFile(archive, f, $"local-aide/training-staging/{rel}");
+                    }
+                }
+
+                // 7b. Bundled Graphify AST engine (runtime package + metadata)
+                string graphifyDir = Path.Combine(installRoot, "graphify");
+                if (Directory.Exists(graphifyDir))
+                {
+                    foreach (string f in Directory.EnumerateFiles(graphifyDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(graphifyDir, f);
+                        var segs = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+                        bool skipGf = segs.Any(s =>
+                            s.Equals(".git", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".venv", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("__pycache__", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals(".pytest_cache", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("tests", StringComparison.OrdinalIgnoreCase)
+                            || s.Equals("worked", StringComparison.OrdinalIgnoreCase));
+                        if (skipGf || f.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        AddFile(archive, f, $"graphify/{rel.Replace('\\', '/')}");
                     }
                 }
 
@@ -1950,6 +1975,11 @@ public sealed class AutoUpdateService : IDisposable
             {
                 return (localReleaseZip, _currentVersion, ComputeFileSha256Safe(localReleaseZip));
             }
+            string localDesktopZip = Path.Combine(installRoot, "release-dist", $"v{_currentVersion}", DefaultAssetName);
+            if (File.Exists(localDesktopZip) && new FileInfo(localDesktopZip).Length > 1024 * 1024)
+            {
+                return (localDesktopZip, _currentVersion, ComputeFileSha256Safe(localDesktopZip));
+            }
         }
 
         // 2. Fall back to cached/downloaded official GitHub Release oflo-node-win-x64.zip (respecting prerelease channel)
@@ -1976,6 +2006,24 @@ public sealed class AutoUpdateService : IDisposable
             catch { }
 
             asset ??= await TryResolveReleaseViaWebFallbackAsync(DefaultNodeAssetName, includePre, ct).ConfigureAwait(false);
+            // Cluster PCs now ship the unified Oflo desktop payload; fall back when the retired node zip is absent.
+            if (asset == null)
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+                    req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+                    req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                    using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                        asset = ParseReleaseAssetFromJson(body, DefaultAssetName, includePre, out _);
+                    }
+                }
+                catch { }
+                asset ??= await TryResolveReleaseViaWebFallbackAsync(DefaultAssetName, includePre, ct).ConfigureAwait(false);
+            }
             if (asset == null)
             {
                 string fallbackTag = $"v{_currentVersion}";
@@ -1983,8 +2031,8 @@ public sealed class AutoUpdateService : IDisposable
                 asset = new ReleaseAssetInfo(
                     fallbackTag,
                     _currentVersion,
-                    DefaultNodeAssetName,
-                    $"https://github.com/robloxbot012-wq/Oflo/releases/download/{esc}/{DefaultNodeAssetName}",
+                    DefaultAssetName,
+                    $"https://github.com/robloxbot012-wq/Oflo/releases/download/{esc}/{DefaultAssetName}",
                     0,
                     "",
                     $"https://github.com/robloxbot012-wq/Oflo/releases/download/{esc}/{DefaultChecksumsAssetName}",
@@ -1994,7 +2042,7 @@ public sealed class AutoUpdateService : IDisposable
             string targetVer = asset.NormalizedVersion == "0.0.0" ? _currentVersion : asset.NormalizedVersion;
             string expectedSha = await FetchExpectedAssetSha256Async(asset, ct).ConfigureAwait(false);
 
-            string cachedZip = Path.Combine(cacheDir, $"oflo-node-win-x64-{targetVer}.zip");
+            string cachedZip = Path.Combine(cacheDir, $"{Path.GetFileNameWithoutExtension(asset.AssetName)}-{targetVer}.zip");
             if (File.Exists(cachedZip) && new FileInfo(cachedZip).Length > 1024 * 1024)
             {
                 string curSha = ComputeFileSha256Safe(cachedZip);
@@ -2614,9 +2662,33 @@ foreach ($sn in @('build-oflo.ps1','build-rust.ps1','register-startup.ps1','rese
     $sf = Get-ChildItem -LiteralPath $extractDir -Filter $sn -Recurse -File | Select-Object -First 1
     if ($sf) {{ [void](Copy-WithRetry $sf.FullName (Join-Path $primaryRoot (Join-Path 'scripts' $sn))) }}
 }}
-foreach ($rd in @('Install-Oflo-Dependencies.bat','DEPENDENCIES.md')) {{
-    $rf = Get-ChildItem -LiteralPath $extractDir -Filter $rd -Recurse -File | Select-Object -First 1
-    if ($rf) {{ [void](Copy-WithRetry $rf.FullName (Join-Path $primaryRoot $rd)) }}
+foreach ($rd in @('Install-Oflo-Dependencies.bat','DEPENDENCIES.md','package.json')) {{
+    $rf = Join-Path $extractDir $rd
+    if (-not (Test-Path -LiteralPath $rf)) {{
+        $rfObj = Get-ChildItem -LiteralPath $extractDir -Filter $rd -File -Recurse -ErrorAction SilentlyContinue | Where-Object {{ $_.DirectoryName -eq $extractDir }} | Select-Object -First 1
+        if ($rfObj) {{ $rf = $rfObj.FullName }}
+    }}
+    if (Test-Path -LiteralPath $rf) {{ [void](Copy-WithRetry $rf (Join-Path $primaryRoot $rd)) }}
+}}
+$cliEntry = Join-Path $extractDir 'bin\offload.mjs'
+if (-not (Test-Path -LiteralPath $cliEntry)) {{
+    $cliObj = Get-ChildItem -LiteralPath $extractDir -Filter 'offload.mjs' -Recurse -File -ErrorAction SilentlyContinue | Where-Object {{ $_.Directory.Name -eq 'bin' }} | Select-Object -First 1
+    if ($cliObj) {{ $cliEntry = $cliObj.FullName }}
+}}
+if (Test-Path -LiteralPath $cliEntry) {{
+    $cliDstDir = Join-Path $primaryRoot 'bin'
+    New-Item -ItemType Directory -Path $cliDstDir -Force | Out-Null
+    [void](Copy-WithRetry $cliEntry (Join-Path $cliDstDir 'offload.mjs'))
+}}
+$gfSrcDir = Join-Path $extractDir 'graphify'
+if (-not (Test-Path -LiteralPath $gfSrcDir)) {{
+    $gfObj = Get-ChildItem -LiteralPath $extractDir -Filter 'graphify' -Directory -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($gfObj) {{ $gfSrcDir = $gfObj.FullName }}
+}}
+if (Test-Path -LiteralPath $gfSrcDir) {{
+    $gfDstDir = Join-Path $primaryRoot 'graphify'
+    Copy-CleanTree -SrcRoot $gfSrcDir -DstRoot $gfDstDir -ExcludeNames @('.git','.venv','__pycache__','.pytest_cache','tests','worked')
+    Write-ApplyLog ""Synced graphify -> $gfDstDir""
 }}
 
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1

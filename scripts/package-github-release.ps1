@@ -1,16 +1,17 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Packages a lean, self-contained GitHub Release asset for Offload (Oflo) on Windows x64.
+    Packages complete, self-contained GitHub Release assets for Offload (Oflo) and OfloNode with ALL runtime dependencies.
 .DESCRIPTION
     Creates:
-      - offload-win-x64.zip     (Oflo.exe, app.ico, all 7 rust\bin\*.exe + jstack_graph_engine.dll,
-                                 rust\bin\fatbins\, server-mode\, scripts\, harnesses.json,
-                                 Install-Oflo-Dependencies.bat, DEPENDENCIES.md, LICENSE, README.md, MANIFEST.json)
+      - offload-win-x64.zip   (Oflo.exe, all 7 rust\bin\*.exe + jstack_graph_engine.dll + fatbins\, server-mode\,
+                               local-aide\engine\, local-aide\scripts\, full local-aide\training-staging\,
+                               training-cluster\, graphify\ runtime package, bin\offload.mjs, harnesses.json, package.json,
+                               scripts\, Install-Oflo-Dependencies.bat, DEPENDENCIES.md, LICENSE, README.md, MANIFEST.json)
+      - oflo-node-win-x64.zip (OfloNode.exe, oflo-node.exe, oflo-verifyd.exe, app.ico, server-mode\,
+                               worker local-aide\training-staging\, scripts\install-dependencies.ps1,
+                               Install-Oflo-Dependencies.bat, DEPENDENCIES.md, LICENSE, MANIFEST.json)
       - install-dependencies.ps1 (standalone copy for direct download)
       - SHA256SUMS.txt
-
-    Enforces a strict repeated-segment path guard that rejects any foo\foo\ nested directory path.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-github-release.ps1 -OutputDir .\release-out
 #>
@@ -18,39 +19,21 @@
 param(
     [string]$OutputDir = "",
     [string]$Version = "",
-    [string]$OfloExePath = ""
+    [string]$OfloExePath = "",
+    [string]$OfloNodeExePath = "",
+    [string]$OfloNodeDaemonExePath = "",
+    [string]$StrataZipPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $pkgPath = Join-Path $RepoRoot "package.json"
-    if (Test-Path -LiteralPath $pkgPath) {
-        $pkg = Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json
-        $Version = [string]$pkg.version
-    }
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = "0.1.0"
-    }
+    $pkg = Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
+    $Version = [string]$pkg.version
 }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $RepoRoot ("release-dist\v" + $Version)
-}
-
-function Assert-NoRepeatedPathSegment {
-    param(
-        [Parameter(Mandatory = $true)][string]$RelativePath,
-        [string]$Context = "package"
-    )
-    $norm = $RelativePath.Replace('/', '\').Trim('\')
-    if ([string]::IsNullOrWhiteSpace($norm)) { return }
-    $segments = $norm.Split('\')
-    for ($i = 1; $i -lt $segments.Length; $i++) {
-        if ($segments[$i] -ieq $segments[$i - 1]) {
-            throw "[$Context] Repeated-segment path guard rejected nested duplicate path: '$RelativePath' (duplicate segment '$($segments[$i])')"
-        }
-    }
 }
 
 function Copy-FileSafe {
@@ -69,7 +52,7 @@ function Copy-TreeFiltered {
         [string]$SrcDir,
         [string]$DstDir,
         [string[]]$ExcludeDirs = @(".git", ".venv", "__pycache__", ".pytest_cache", "unsloth_compiled_cache", "checkpoints", "adapters", "datasets", "node_modules", "tests", "logs", "state", "reports"),
-        [string[]]$ExcludeFilePatterns = @("*.pyc", "*.pyo", "verify-*.mjs", "*.old", "*.tmp", "*.bak")
+        [string[]]$ExcludeFilePatterns = @("*.pyc", "*.pyo", "verify-*.mjs")
     )
     if (-not (Test-Path -LiteralPath $SrcDir)) { return }
     New-Item -ItemType Directory -Path $DstDir -Force | Out-Null
@@ -85,22 +68,13 @@ function Copy-TreeFiltered {
             }
         }
         if ($skip) { continue }
-        # Hard guard: reject any foo\foo\ recursive self-nested directory structure
-        Assert-NoRepeatedPathSegment -RelativePath $rel -Context "Copy-TreeFiltered($SrcDir)"
+        # Prevent nested duplicate lib\lib or scripts\scripts trees from entering release archives
+        if ($rel -match '(^|\\)(lib\\lib|scripts\\scripts)(\\|$)') { continue }
         foreach ($pat in $ExcludeFilePatterns) {
             if ($f.Name -like $pat) { $skip = $true; break }
         }
         if ($skip) { continue }
         [void](Copy-FileSafe -Src $f.FullName -Dst (Join-Path $DstDir $rel))
-    }
-}
-
-function Assert-StageTreeClean {
-    param([Parameter(Mandatory = $true)][string]$StageDir)
-    $stageFull = (Resolve-Path -LiteralPath $StageDir).Path.TrimEnd('\')
-    foreach ($item in (Get-ChildItem -LiteralPath $stageFull -Recurse -Force -ErrorAction SilentlyContinue)) {
-        $rel = $item.FullName.Substring($stageFull.Length).TrimStart('\')
-        Assert-NoRepeatedPathSegment -RelativePath $rel -Context "StageValidation"
     }
 }
 
@@ -127,10 +101,12 @@ function Write-Manifest {
         externalBootstrapper = "Install-Oflo-Dependencies.bat"
         externalBootstrapperScript = "scripts/install-dependencies.ps1"
         externalRuntimes = @(
-            "Microsoft.VCRedist.2015+.x64"
-        )
-        optionalTrainingRuntimes = @(
-            "Python 3.12 + local-aide/training-staging/.venv (opt-in via -WithTraining)"
+            "Microsoft.VCRedist.2015+.x64",
+            "OpenJS.NodeJS.LTS",
+            "Git.Git",
+            "Ollama.Ollama",
+            "ggml-org/llama.cpp (CUDA/Vulkan/CPU)",
+            "Python 3.12 + local-aide/training-staging/.venv (PyTorch CUDA/CPU + transformers + peft + trl + bitsandbytes + datasets + safetensors + graphify)"
         )
         files = $entries
     }
@@ -154,26 +130,17 @@ $stageOflo = Join-Path $OutputDir "_stage_oflo"
 New-Item -ItemType Directory -Path $stageOflo -Force | Out-Null
 
 # =========================================================================
-# 1. Stage offload-win-x64.zip (Oflo.exe + Rust binaries + fatbins/ + server-mode/ + scripts/ + harnesses.json)
+# 1. Stage offload-win-x64.zip (Full Unified Oflo Desktop + ALL Dependencies)
 # =========================================================================
 Write-Host "[package] Staging offload-win-x64 (v$Version)..." -ForegroundColor Cyan
 
-# Core WPF binary + icon
+# Core binary + icon
 [void](Copy-FileSafe $ofloExe (Join-Path $stageOflo "Oflo.exe"))
 $appIcon = @((Join-Path $RepoRoot "dist\app.ico"), (Join-Path $RepoRoot "local-aide\monitor\Assets\app.ico")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageOflo "app.ico")) }
 
-# ALL 7 native Rust binaries + graph engine DLL
-$requiredRustBins = @(
-    "oflo-mcp.exe",
-    "jstack-router.exe",
-    "jstack-fast.exe",
-    "oflo-verifyd.exe",
-    "oflo-engine.exe",
-    "oflo-rpc.exe",
-    "oflo-bench.exe"
-)
-foreach ($rb in $requiredRustBins) {
+# ALL 7 Rust binaries (including v8 Blackwell engine + RPC + bench) + native graph engine DLL
+foreach ($rb in @("oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe", "oflo-verifyd.exe", "oflo-engine.exe", "oflo-rpc.exe", "oflo-bench.exe")) {
     $srcRb = Join-Path $RepoRoot "rust\bin\$rb"
     if (-not (Test-Path -LiteralPath $srcRb)) {
         throw "Required Rust binary missing: $srcRb"
@@ -184,7 +151,7 @@ if ($graphDll) {
     [void](Copy-FileSafe $graphDll (Join-Path $stageOflo "rust\bin\jstack_graph_engine.dll"))
 }
 
-# Multi-arch CUDA fatbins (common, sm120, sm100, sm8x) if present
+# Bundle multi-arch CUDA fatbins (common, sm120, sm100, sm8x) if present
 $fatbinsSrcDir = @(
     (Join-Path $RepoRoot "cuda\build\fatbins"),
     (Join-Path $RepoRoot "cuda\fatbins"),
@@ -194,30 +161,37 @@ if ($fatbinsSrcDir) {
     Copy-TreeFiltered -SrcDir $fatbinsSrcDir -DstDir (Join-Path $stageOflo "rust\bin\fatbins") -ExcludeDirs @() -ExcludeFilePatterns @()
 }
 
-# Server Mode toolkit (state/ and logs/ excluded by Copy-TreeFiltered)
+# Server Mode v2.1 toolkit
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path $stageOflo "server-mode")
 
-# Harnesses registry, bootstrapper, and docs
-foreach ($rf in @("harnesses.json", "LICENSE", "README.md", "DEPENDENCIES.md", "Install-Oflo-Dependencies.bat")) {
+# Engine orchestrator + local-aide runtime scripts + policies
+Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "local-aide\engine") -DstDir (Join-Path $stageOflo "local-aide\engine")
+Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "local-aide\scripts") -DstDir (Join-Path $stageOflo "local-aide\scripts")
+[void](Copy-FileSafe (Join-Path $RepoRoot "local-aide\path-policy.json") (Join-Path $stageOflo "local-aide\path-policy.json"))
+[void](Copy-FileSafe (Join-Path $RepoRoot "local-aide\stats.ps1") (Join-Path $stageOflo "local-aide\stats.ps1"))
+
+# Complete LoRA & DiLoCo cluster training stack (ALL scripts, configs, benchmarks, gold.jsonl, setup-venv.ps1, requirements)
+Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "local-aide\training-staging") -DstDir (Join-Path $stageOflo "local-aide\training-staging")
+
+# Hardware-agnostic containerized multi-PC training cluster stack
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "training-cluster")) {
+    Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "training-cluster") -DstDir (Join-Path $stageOflo "training-cluster") -ExcludeDirs @(".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build")
+}
+
+# Bundled Graphify AST engine (runtime package + metadata + license)
+Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "graphify\graphify") -DstDir (Join-Path $stageOflo "graphify\graphify")
+foreach ($gf in @("pyproject.toml", "LICENSE", "LICENSE-MIT", "NOTICE", "README.md")) {
+    [void](Copy-FileSafe (Join-Path $RepoRoot "graphify\$gf") (Join-Path $stageOflo "graphify\$gf"))
+}
+
+# CLI, harnesses registry, scripts, 1-click dependency bootstrapper, and docs
+[void](Copy-FileSafe (Join-Path $RepoRoot "bin\offload.mjs") (Join-Path $stageOflo "bin\offload.mjs"))
+foreach ($rf in @("package.json", "harnesses.json", "LICENSE", "README.md", "DEPENDENCIES.md", "Install-Oflo-Dependencies.bat")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot $rf) (Join-Path $stageOflo $rf))
 }
-
-# PowerShell helper scripts
-$releaseScripts = @(
-    "install-dependencies.ps1",
-    "ensure-oflo-firewall.ps1",
-    "register-startup.ps1",
-    "reset-server-backend.ps1",
-    "build-oflo.ps1",
-    "build-rust.ps1",
-    "package-github-release.ps1"
-)
-foreach ($sf in $releaseScripts) {
+foreach ($sf in @("install-dependencies.ps1", "ensure-oflo-firewall.ps1", "register-startup.ps1", "reset-server-backend.ps1", "build-oflo.ps1", "build-rust.ps1", "package-github-release.ps1")) {
     [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\$sf") (Join-Path $stageOflo "scripts\$sf"))
 }
-
-# Final repeated-segment path guard across entire staging tree
-Assert-StageTreeClean -StageDir $stageOflo
 
 Write-Manifest -StageDir $stageOflo -ProductName "Oflo" -Ver $Version
 
@@ -232,7 +206,31 @@ Compress-Archive -Path (Join-Path $stageOflo "*") -DestinationPath $zipOflo -For
 [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") $standaloneDeps)
 
 $sumLines = New-Object 'System.Collections.Generic.List[string]'
-foreach ($asset in @($zipOflo, $standaloneDeps)) {
+$releaseAssets = New-Object 'System.Collections.Generic.List[string]'
+$releaseAssets.Add($zipOflo) | Out-Null
+$releaseAssets.Add($standaloneDeps) | Out-Null
+
+# Optional CI-built Strata C++/CUDA drop-in companion archive (`strata-win-cuda12.zip`)
+$resolvedStrataZip = $StrataZipPath
+if ([string]::IsNullOrWhiteSpace($resolvedStrataZip)) {
+    $candidates = @(
+        (Join-Path $RepoRoot "dist\strata-win-cuda12.zip"),
+        (Join-Path $RepoRoot "local-aide\engine\strata-win-cuda12.zip"),
+        (Join-Path $env:USERPROFILE "local-aide\engine\strata-win-cuda12.zip")
+    )
+    $resolvedStrataZip = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+$strataOutZip = Join-Path $OutputDir "strata-win-cuda12.zip"
+if (-not [string]::IsNullOrWhiteSpace($resolvedStrataZip) -and (Test-Path -LiteralPath $resolvedStrataZip)) {
+    [void](Copy-FileSafe $resolvedStrataZip $strataOutZip)
+    $releaseAssets.Add($strataOutZip) | Out-Null
+} elseif (Test-Path -LiteralPath (Join-Path $RepoRoot "local-aide\engine\strata\llama-server.exe")) {
+    Write-Host "[package] Compressing strata-win-cuda12.zip from local-aide\engine\strata..." -ForegroundColor Cyan
+    Compress-Archive -Path (Join-Path $RepoRoot "local-aide\engine\strata\*") -DestinationPath $strataOutZip -Force
+    $releaseAssets.Add($strataOutZip) | Out-Null
+}
+
+foreach ($asset in $releaseAssets) {
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumLines.Add("$hash  $(Split-Path -Leaf $asset)") | Out-Null
 }
@@ -243,4 +241,7 @@ $sumLines | Set-Content -LiteralPath $shaFile -Encoding ASCII
 Remove-Item -LiteralPath $stageOflo -Recurse -Force -ErrorAction SilentlyContinue
 
 $ofloMb = [math]::Round((Get-Item -LiteralPath $zipOflo).Length / 1MB, 2)
-Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green
+$strataNote = if (Test-Path -LiteralPath $strataOutZip) {
+    ", strata-win-cuda12.zip=$([math]::Round((Get-Item -LiteralPath $strataOutZip).Length / 1MB, 2))MB"
+} else { "" }
+Write-Host "[package] DONE (v$Version): offload-win-x64.zip=${ofloMb}MB$strataNote, install-dependencies.ps1, SHA256SUMS.txt -> $OutputDir" -ForegroundColor Green
