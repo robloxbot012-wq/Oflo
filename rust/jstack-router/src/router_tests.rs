@@ -2806,3 +2806,13 @@ async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn request_wants_stream_accepts_bool_string_and_numeric_flags() {
+    assert!(request_wants_stream(&json!({ "stream": true })));
+    assert!(request_wants_stream(&json!({ "stream": "true" })));
+    assert!(request_wants_stream(&json!({ "stream": "TRUE" })));
+    assert!(request_wants_stream(&json!({ "stream": 1 })));
+    assert!(!request_wants_stream(&json!({ "stream": false })));
+    assert!(!request_wants_stream(&json!({})));
+}

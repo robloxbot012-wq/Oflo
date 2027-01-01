@@ -29,7 +29,7 @@ use crate::models::{
 use crate::telemetry::local_utc_offset_sec;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path as AxPath, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -1351,7 +1351,21 @@ pub async fn handle_pair_claim(
         }
         _ => {
             let status = StatusCode::from_u16(result.status_code).unwrap_or(StatusCode::UNAUTHORIZED);
-            (status, Json(json!({ "ok": false, "error": result.error }))).into_response()
+            let mut resp = (
+                status,
+                Json(json!({
+                    "ok": false,
+                    "error": result.error,
+                    "retryAfterSeconds": result.retry_after_seconds,
+                })),
+            )
+                .into_response();
+            if let Some(secs) = result.retry_after_seconds {
+                if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+            resp
         }
     }
 }
@@ -1964,6 +1978,66 @@ pub async fn handle_engine_ensure(
     (code, Json(resp)).into_response()
 }
 
+async fn ingest_telemetry_event(
+    st: &ClusterSupervisorState,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    body: Bytes,
+    kind: IngestKind,
+) -> Response {
+    if let Err(resp) = check_control_plane_auth(st, addr, headers) {
+        return resp;
+    }
+    let parsed: Result<crate::models::TelemetryEvent, _> = serde_json::from_slice(&body);
+    let Ok(ev) = parsed else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_telemetry_json" })),
+        )
+            .into_response();
+    };
+    match kind {
+        IngestKind::Start => st.job_telemetry.record_start(ev),
+        IngestKind::Tick => st.job_telemetry.record_tick(ev),
+        IngestKind::Finish => st.job_telemetry.record_finish(ev, true),
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Clone, Copy)]
+enum IngestKind {
+    Start,
+    Tick,
+    Finish,
+}
+
+pub async fn handle_ingest_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_telemetry_event(&st, addr, &headers, body, IngestKind::Start).await
+}
+
+pub async fn handle_ingest_tick(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_telemetry_event(&st, addr, &headers, body, IngestKind::Tick).await
+}
+
+pub async fn handle_ingest_finish(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_telemetry_event(&st, addr, &headers, body, IngestKind::Finish).await
+}
+
 pub async fn handle_config_get(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<Arc<ClusterSupervisorState>>,
@@ -2465,6 +2539,80 @@ mod tests {
         drop(http);
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    #[tokio::test]
+    async fn pair_claim_rate_limit_emits_retry_after_and_ingest_routes_accept_telemetry() {
+        let tmp = TempDir::new().unwrap();
+        let st = make_test_state(&tmp, ConnectivityRole::Standalone);
+        let started = st.pairing.start_pairing(11434, 11438);
+        assert_eq!(started.pin.len(), 6);
+        let (addr, shutdown_tx, handle) =
+            start_cluster_daemon(Arc::clone(&st), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
+        let http = reqwest::Client::new();
+
+        let spam = "127.0.0.1";
+        for _ in 0..5 {
+            let _ = http
+                .post(format!("http://{addr}/pair/claim"))
+                .json(&serde_json::json!({ "pin": "000000", "clientName": "spam" }))
+                .send()
+                .await
+                .unwrap();
+        }
+        let limited = http
+            .post(format!("http://{addr}/pair/claim"))
+            .json(&serde_json::json!({ "pin": "000000", "clientName": "spam" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        let retry_after = limited
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            retry_after.parse::<u64>().unwrap_or(0) >= 1,
+            "429 pairing responses must include Retry-After, got {retry_after:?}"
+        );
+
+        let start = http
+            .post(format!("http://{addr}/ingest/start"))
+            .json(&serde_json::json!({
+                "jobId": "job-ingest-1",
+                "mode": "prompt",
+                "summary": "control plane ingest"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), 200);
+        let finish = http
+            .post(format!("http://{addr}/ingest/finish"))
+            .json(&serde_json::json!({
+                "jobId": "job-ingest-1",
+                "mode": "prompt",
+                "status": "done",
+                "summary": "control plane ingest"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(finish.status(), 200);
+        let telemetry_path = tmp.path().join("state").join("telemetry.jsonl");
+        let raw = std::fs::read_to_string(&telemetry_path).unwrap_or_default();
+        assert!(
+            raw.contains("job-ingest-1"),
+            "finish ingest must persist telemetry.jsonl, got {raw:?}"
+        );
+
+        drop(http);
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        let _ = spam;
     }
 
     #[test]

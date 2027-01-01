@@ -1067,6 +1067,8 @@ pub struct ClusterSupervisorState {
     pub catalog: Arc<GgufCatalogService>,
     pub hf_downloads: Arc<HfDownloadManager>,
     pub event_hub: Arc<ControlPlaneEventHub>,
+    /// In-memory + jsonl telemetry sink for `POST /ingest/{start,tick,finish}` on `:11438`.
+    pub job_telemetry: Arc<crate::telemetry::TelemetryStore>,
     pub process_supervisor: Arc<DaemonProcessSupervisor>,
     pub artifact_relay: ArtifactRelayStore,
     pub lease_registry: Arc<ClusterLeaseRegistry>,
@@ -1195,6 +1197,10 @@ impl ClusterSupervisorState {
             }));
         }
         let process_supervisor = Arc::new(DaemonProcessSupervisor::new());
+        let job_telemetry = Arc::new(crate::telemetry::TelemetryStore::new(
+            config_store.state_dir().to_path_buf(),
+            None,
+        ));
 
         Self {
             node_id: local_profile.node_id.clone(),
@@ -1204,6 +1210,7 @@ impl ClusterSupervisorState {
             catalog,
             hf_downloads,
             event_hub,
+            job_telemetry,
             process_supervisor,
             artifact_relay: ArtifactRelayStore::new(&engine_dir),
             lease_registry,
@@ -5434,6 +5441,9 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
     Router::new()
         // Authoritative Control Plane v3 routes (:11438)
         .route("/pair/claim", post(crate::control_plane::handle_pair_claim))
+        .route("/ingest/start", post(crate::control_plane::handle_ingest_start))
+        .route("/ingest/tick", post(crate::control_plane::handle_ingest_tick))
+        .route("/ingest/finish", post(crate::control_plane::handle_ingest_finish))
         .route("/oflo/info", get(crate::control_plane::handle_oflo_info))
         .route(
             "/oflo/routing",

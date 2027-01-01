@@ -815,6 +815,19 @@ impl AppState {
     }
 }
 
+/// OpenAI-compatible `stream` flag: accept JSON bool, plus common string/number encodings.
+fn request_wants_stream(body: &Value) -> bool {
+    match body.get("stream") {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Some(Value::Number(n)) => n.as_u64() == Some(1) || n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2385,7 +2398,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want_stream = request_wants_stream(&body);
     let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {
@@ -2510,7 +2523,7 @@ async fn handle_openai_completions_inner(
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let want_stream = request_wants_stream(&body);
     let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {

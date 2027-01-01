@@ -1313,6 +1313,8 @@ async fn handle_connection(
                 let _ = serde_json::to_writer(&mut *legacy_scratch, &pong);
                 tx_buf.write_payload(legacy_scratch)?;
                 let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                rh.seq_id = header.seq_id;
+                rh.stage_id = header.stage_id;
                 rh.flags = flags::IS_RESPONSE;
                 rh.payload_bytes = tx_buf.payload_len() as u32;
                 write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
@@ -1381,6 +1383,7 @@ async fn handle_connection(
                         let _ = serde_json::to_writer(&mut *legacy_scratch, &plan_resp);
                         tx_buf.write_payload(legacy_scratch)?;
                         let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                        rh.seq_id = header.seq_id;
                         rh.stage_id = plan_resp.stage_id;
                         rh.flags = flags::IS_RESPONSE;
                         rh.payload_bytes = tx_buf.payload_len() as u32;
@@ -1563,6 +1566,8 @@ async fn handle_connection(
                 let _ = serde_json::to_writer(&mut *legacy_scratch, &resp);
                 tx_buf.write_payload(legacy_scratch)?;
                 let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                rh.seq_id = header.seq_id;
+                rh.stage_id = header.stage_id;
                 rh.flags = flags::IS_RESPONSE;
                 rh.payload_bytes = tx_buf.payload_len() as u32;
                 write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
@@ -1588,6 +1593,8 @@ async fn handle_connection(
                 let _ = serde_json::to_writer(&mut *legacy_scratch, &resp);
                 tx_buf.write_payload(legacy_scratch)?;
                 let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                rh.seq_id = header.seq_id;
+                rh.stage_id = header.stage_id;
                 rh.flags = flags::IS_RESPONSE;
                 rh.payload_bytes = tx_buf.payload_len() as u32;
                 write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
@@ -2284,5 +2291,49 @@ mod tests {
 
         srv1.shutdown().await;
         srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ping_negotiate_and_heartbeat_echo_request_seq_id() {
+        let exec = Arc::new(PassthroughStageExecutor::new("CUDA0"));
+        let handle = spawn_rpc_server(
+            RpcServerConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                min_cluster_epoch: 1,
+                ratchet_epoch: false,
+                device_label: "CUDA0".to_string(),
+                threads: 2,
+                cache_dir: None,
+            },
+            exec,
+        )
+        .await
+        .expect("spawn");
+
+        let mut stream = TcpStream::connect(handle.local_addr).await.expect("connect");
+        for (op, seq) in [
+            (OpKind::Ping, 77u32),
+            (OpKind::NegotiateCaps, 78u32),
+            (OpKind::Heartbeat, 79u32),
+        ] {
+            let payload = b"{}";
+            let mut hdr = RpcStageFrameHeader::new(op, 1);
+            hdr.seq_id = seq;
+            hdr.stage_id = 3;
+            hdr.payload_bytes = payload.len() as u32;
+            stream.write_all(&hdr.encode()).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+
+            let mut rh_buf = [0u8; OFRP_HEADER_BYTES];
+            stream.read_exact(&mut rh_buf).await.unwrap();
+            let rh = RpcStageFrameHeader::decode(&rh_buf).expect("decode response");
+            assert_eq!(rh.op_kind, OpKind::ResponseOk);
+            assert_eq!(rh.seq_id, seq, "{op:?} response must echo seq_id");
+            assert_eq!(rh.stage_id, 3, "{op:?} response must echo stage_id");
+            let mut body = vec![0u8; rh.payload_bytes as usize];
+            stream.read_exact(&mut body).await.unwrap();
+        }
+
+        handle.shutdown().await;
     }
 }

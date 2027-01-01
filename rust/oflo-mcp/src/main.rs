@@ -2777,4 +2777,51 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn mcp_jsonrpc_parse_error_and_initialize_notification_follow_spec() {
+        use crate::mcp::handle_jsonrpc_request;
+        use tokio::io::AsyncWriteExt;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = Arc::new(ToolDispatcher::new(store, telemetry, llm));
+
+        let notify = handle_jsonrpc_request(
+            &json!({"jsonrpc":"2.0","method":"initialize","params":{"clientInfo":{"name":"cursor"}}}),
+            dispatcher.as_ref(),
+        )
+        .await;
+        assert!(
+            notify.is_none(),
+            "initialize without id is a notification and must not be answered"
+        );
+
+        let (mut c_tx, s_rx) = tokio::io::duplex(16 * 1024);
+        let (s_tx, c_rx) = tokio::io::duplex(16 * 1024);
+        let disp = Arc::clone(&dispatcher);
+        let srv = tokio::spawn(async move {
+            run_mcp_loop(tokio::io::BufReader::new(s_rx), s_tx, disp).await
+        });
+        c_tx.write_all(b"{not-json\n").await.unwrap();
+        write_message(
+            &mut c_tx,
+            Framing::Newline,
+            &json!({"jsonrpc":"2.0","id":7,"method":"ping"}),
+        )
+        .await
+        .unwrap();
+        drop(c_tx);
+
+        let mut client_reader = tokio::io::BufReader::new(c_rx);
+        let parse_err = read_next_message(&mut client_reader).await.unwrap().unwrap();
+        assert_eq!(parse_err.1["error"]["code"], -32700);
+        let pong = read_next_message(&mut client_reader).await.unwrap().unwrap();
+        assert_eq!(pong.1["id"], 7);
+        srv.await.unwrap().unwrap();
+    }
 }

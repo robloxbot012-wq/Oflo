@@ -500,11 +500,9 @@ pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), axum::response::Resp
 /// Extracts Bearer token from `Authorization: Bearer <tok>` or `X-Local-Aide-Token`.
 pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        {
-            return Some(tok.trim().to_string());
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(trimmed[7..].trim().to_string());
         }
     }
     headers
@@ -1737,5 +1735,18 @@ mod tests {
             ClusterTransportMode::Auto
         )
         .is_none());
+    }
+
+    #[test]
+    fn extract_bearer_token_accepts_case_insensitive_auth_scheme() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "BEARER abcdef0123456789abcdef0123456789".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_bearer_token(&headers).as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
     }
 }
