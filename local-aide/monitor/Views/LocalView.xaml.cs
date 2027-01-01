@@ -71,6 +71,9 @@ public partial class LocalView : UserControl
         RenderSnapshot(_lastSnap);
     }
 
+    public void ConfigurePromptServices(OfloConfigStore? configStore, HttpClient? httpOverride = null)
+        => InferencePanel?.ConfigurePromptServices(configStore, httpOverride);
+
     public void RefreshPromptNow()
         => InferencePanel?.RefreshPromptNow();
 
@@ -110,6 +113,7 @@ public partial class LocalView : UserControl
         _ofloConfigStore = configStore;
         _trainingOrchestrator = orchestrator;
         TrainingPanel.ConfigureOflo(configStore, orchestrator);
+        InferencePanel.ConfigurePromptServices(configStore);
     }
 
     public void SetSubView(LocalSubView subView, bool userInitiated = false)

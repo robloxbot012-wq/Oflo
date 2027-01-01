@@ -3109,6 +3109,14 @@ public sealed class ClusterUiAndProxyTests
         Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetCs, StringComparison.Ordinal);
         Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetXaml, StringComparison.Ordinal);
         Assert.Contains("QuickTestTabPanel", sheetXaml, StringComparison.Ordinal);
+        Assert.Contains("TryBlockCloseForPendingEngineChanges", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("HasPendingChanges", sheetCs, StringComparison.Ordinal);
+
+        string mainCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml.cs"));
+        string localViewCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "LocalView.xaml.cs"));
+        Assert.Contains("LocalPanel.ConfigurePromptServices(configStore)", mainCs, StringComparison.Ordinal);
+        Assert.Contains("WorkflowPanel.ConfigurePromptServices(configStore)", mainCs, StringComparison.Ordinal);
+        Assert.Contains("InferencePanel.ConfigurePromptServices(configStore)", localViewCs, StringComparison.Ordinal);
     }
 
     [Fact]

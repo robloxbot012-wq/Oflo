@@ -117,12 +117,14 @@ public partial class UnifiedPromptControl : UserControl
         if (!IsInitialized) return;
         if (HeaderTitleText != null)
             HeaderTitleText.Text = string.IsNullOrWhiteSpace(HeaderTitle) ? "Interactive Prompt" : HeaderTitle;
+        if (TargetEndpointText != null)
+            TargetEndpointText.Visibility = CompactMode ? Visibility.Collapsed : Visibility.Visible;
         if (PresetsPanel != null)
             PresetsPanel.Visibility = ShowPresets ? Visibility.Visible : Visibility.Collapsed;
         if (RootCard != null)
-            RootCard.Padding = CompactMode ? new Thickness(16, 12, 16, 12) : new Thickness(20, 16, 20, 16);
+            RootCard.Padding = CompactMode ? new Thickness(14, 10, 14, 10) : new Thickness(20, 16, 20, 16);
         if (PickerCol != null)
-            PickerCol.Width = CompactMode ? new GridLength(240) : new GridLength(260);
+            PickerCol.Width = CompactMode ? new GridLength(220) : new GridLength(260);
         if (TranscriptBox != null)
         {
             TranscriptBox.MinHeight = ShowPresets ? 200 : 64;
@@ -667,71 +669,70 @@ public partial class UnifiedPromptControl : UserControl
         var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
         _activeCts = cts;
         var cfg = (_configStore ?? App.Instance?.OfloConfigStore)?.Load();
-
-        // Explicit model switch on :11438 BEFORE dispatch if user chose a different model from active
-        if (!string.IsNullOrWhiteSpace(_userExplicitModelId)
-            && !string.IsNullOrWhiteSpace(_currentActiveModel)
-            && !_userExplicitModelId.Equals(_currentActiveModel, StringComparison.OrdinalIgnoreCase))
-        {
-            MetricsBadgeText.Text = "Switching model...";
-            var (swOk, swMsg) = await LocalInferenceClient.SwitchModelBeforeDispatchAsync(
-                _endpoint, _userExplicitModelId, ResolveHttp(), cts.Token, cfg);
-            if (reqId != Interlocked.Read(ref _activeReqId)) return;
-            if (!swOk)
-            {
-                if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
-                    _history.RemoveAt(_history.Count - 1);
-                var diag = new OfloPromptDiagnostic("OFLO_ERR_ENGINE_UNAVAILABLE", $"Model switch failed: {swMsg}", "Check Settings → Models or click Self-Heal.", Retryable: true);
-                TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
-                TranscriptBox.ScrollToEnd();
-                MetricsBadgeText.Text = diag.ErrorCode;
-                ShowDiagnostic(diag, showSelfHeal: true);
-                FinishRequest(cts);
-                return;
-            }
-            _currentActiveModel = _userExplicitModelId;
-            _userExplicitModelId = null; // Now matches active model!
-        }
-
-        var pendingUi = new StringBuilder();
-        var uiSw = Stopwatch.StartNew();
-        long lastFlushMs = 0;
-        bool flushedFirst = false;
         var endpoint = _endpoint;
-        var historySnapshot = new List<Dictionary<string, string>>(_history);
-
-        void FlushUi(bool force, PromptExecutionMetrics? metrics)
-        {
-            string delta;
-            lock (pendingUi)
-            {
-                if (!force && pendingUi.Length == 0) return;
-                delta = pendingUi.ToString();
-                pendingUi.Clear();
-            }
-            var prio = !flushedFirst
-                ? System.Windows.Threading.DispatcherPriority.Render
-                : System.Windows.Threading.DispatcherPriority.Background;
-            flushedFirst = true;
-            _ = Dispatcher.BeginInvoke(new Action(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeReqId)) return;
-                if (!string.IsNullOrEmpty(delta))
-                {
-                    TranscriptBox.AppendText(delta);
-                    TranscriptBox.ScrollToEnd();
-                }
-                if (metrics != null)
-                {
-                    MetricsBadgeText.Text = metrics.FormatBadge();
-                    if (metrics.MetricsMeasured && metrics.DecodeTokPerSec is double tps && tps > 0.05)
-                        LiveThroughputObserved?.Invoke(tps);
-                }
-            }), prio);
-        }
 
         try
         {
+            // Explicit model switch on :11438 BEFORE dispatch if user chose a different model from active
+            if (!string.IsNullOrWhiteSpace(_userExplicitModelId)
+                && !string.IsNullOrWhiteSpace(_currentActiveModel)
+                && !_userExplicitModelId.Equals(_currentActiveModel, StringComparison.OrdinalIgnoreCase))
+            {
+                MetricsBadgeText.Text = "Switching model...";
+                var (swOk, swMsg) = await LocalInferenceClient.SwitchModelBeforeDispatchAsync(
+                    _endpoint, _userExplicitModelId, ResolveHttp(), cts.Token, cfg);
+                if (reqId != Interlocked.Read(ref _activeReqId)) return;
+                if (!swOk)
+                {
+                    if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
+                        _history.RemoveAt(_history.Count - 1);
+                    var diag = new OfloPromptDiagnostic("OFLO_ERR_ENGINE_UNAVAILABLE", $"Model switch failed: {swMsg}", "Check Settings → Models or click Self-Heal.", Retryable: true);
+                    TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
+                    TranscriptBox.ScrollToEnd();
+                    MetricsBadgeText.Text = diag.ErrorCode;
+                    ShowDiagnostic(diag, showSelfHeal: true);
+                    return;
+                }
+                _currentActiveModel = _userExplicitModelId;
+                _userExplicitModelId = null; // Now matches active model!
+            }
+
+            var pendingUi = new StringBuilder();
+            var uiSw = Stopwatch.StartNew();
+            long lastFlushMs = 0;
+            bool flushedFirst = false;
+            var historySnapshot = new List<Dictionary<string, string>>(_history);
+
+            void FlushUi(bool force, PromptExecutionMetrics? metrics)
+            {
+                string delta;
+                lock (pendingUi)
+                {
+                    if (!force && pendingUi.Length == 0) return;
+                    delta = pendingUi.ToString();
+                    pendingUi.Clear();
+                }
+                var prio = !flushedFirst
+                    ? System.Windows.Threading.DispatcherPriority.Render
+                    : System.Windows.Threading.DispatcherPriority.Background;
+                flushedFirst = true;
+                _ = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (reqId != Interlocked.Read(ref _activeReqId)) return;
+                    if (!string.IsNullOrEmpty(delta))
+                    {
+                        TranscriptBox.AppendText(delta);
+                        TranscriptBox.ScrollToEnd();
+                    }
+                    if (metrics != null)
+                    {
+                        MetricsBadgeText.Text = metrics.FormatBadge();
+                        if (metrics.MetricsMeasured && metrics.DecodeTokPerSec is double tps && tps > 0.05)
+                            LiveThroughputObserved?.Invoke(tps);
+                    }
+                }), prio);
+            }
+
             var result = await LocalInferenceClient.StreamChatAsync(
                 endpoint: endpoint,
                 model: model,

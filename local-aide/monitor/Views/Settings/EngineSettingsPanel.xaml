@@ -493,7 +493,7 @@
                                                     Click="CancelPull_Click"/>
                                         </StackPanel>
                                         <TextBlock x:Name="PullStatusText"
-                                                   Text="Starting isolated pull..."
+                                                   Text="Starting download..."
                                                    Style="{DynamicResource TypeCallout}"
                                                    VerticalAlignment="Center"
                                                    TextTrimming="CharacterEllipsis"
