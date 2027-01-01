@@ -30,9 +30,29 @@ fn is_mcp_header_line(trimmed: &str) -> bool {
 ///
 /// Returns `Ok(None)` cleanly on EOF (including truncated mid-frame EOF).
 /// Returns `Err(ErrorKind::InvalidData)` if `Content-Length` exceeds 32 MiB.
+/// Invalid JSON is returned as a parse-error frame so the server can emit JSON-RPC `-32700`
+/// instead of silently dropping the request and hanging the client.
 pub async fn read_next_message<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<(Framing, Value)>> {
+    loop {
+        match read_next_frame(reader).await? {
+            None => return Ok(None),
+            Some((framing, FrameBody::Json(val))) => return Ok(Some((framing, val))),
+            Some((_, FrameBody::ParseError)) => continue,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FrameBody {
+    Json(Value),
+    ParseError,
+}
+
+async fn read_next_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<(Framing, FrameBody)>> {
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -86,17 +106,26 @@ pub async fn read_next_message<R: AsyncBufRead + Unpin>(
                 .trim_start_matches('\u{feff}')
                 .trim();
             if let Ok(val) = serde_json::from_str::<Value>(clean) {
-                return Ok(Some((Framing::ContentLength, val)));
+                return Ok(Some((Framing::ContentLength, FrameBody::Json(val))));
             }
-            continue;
+            return Ok(Some((Framing::ContentLength, FrameBody::ParseError)));
         }
 
         // Newline-delimited JSON
         let clean = trimmed.trim_start_matches('\u{feff}');
         if let Ok(val) = serde_json::from_str::<Value>(clean) {
-            return Ok(Some((Framing::Newline, val)));
+            return Ok(Some((Framing::Newline, FrameBody::Json(val))));
         }
+        return Ok(Some((Framing::Newline, FrameBody::ParseError)));
     }
+}
+
+fn jsonrpc_parse_error() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32700, "message": "Parse error" }
+    })
 }
 
 fn parse_content_length_header(line: &str) -> Option<usize> {
@@ -160,11 +189,16 @@ pub async fn handle_jsonrpc_request(
         }));
     }
 
-    if method == "notifications/initialized" || id_opt.is_none() {
-        return None;
+    if method == "notifications/initialized" {
+        let id = id_opt?.clone();
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }));
     }
 
-    let id = id_opt.cloned().unwrap_or(Value::Null);
+    let id = id_opt?.clone();
 
     if method == "ping" {
         return Some(json!({
@@ -190,10 +224,16 @@ pub async fn handle_jsonrpc_request(
             .and_then(Value::as_str)
             .unwrap_or("");
         let empty_args = Map::new();
-        let args = params
-            .and_then(|p| p.get("arguments"))
-            .and_then(Value::as_object)
-            .unwrap_or(&empty_args);
+        let parsed_string_args;
+        let args = match params.and_then(|p| p.get("arguments")) {
+            Some(Value::Object(map)) => map,
+            Some(Value::String(raw)) => {
+                parsed_string_args = serde_json::from_str::<Map<String, Value>>(raw)
+                    .unwrap_or_default();
+                &parsed_string_args
+            }
+            _ => &empty_args,
+        };
 
         return match resolve_operation(tool_name, args) {
             ResolvedOp::UnknownTool => Some(json!({
@@ -250,8 +290,8 @@ where
     let mut in_flight: JoinSet<()> = JoinSet::new();
 
     let loop_res: io::Result<()> = loop {
-        match read_next_message(&mut reader).await {
-            Ok(Some((framing, req))) => {
+        match read_next_frame(&mut reader).await {
+            Ok(Some((framing, FrameBody::Json(req)))) => {
                 let disp = Arc::clone(&dispatcher);
                 let w = Arc::clone(&writer);
                 in_flight.spawn(async move {
@@ -260,6 +300,10 @@ where
                         let _ = write_message(&mut *guard, framing, &resp).await;
                     }
                 });
+            }
+            Ok(Some((framing, FrameBody::ParseError))) => {
+                let mut guard = writer.lock().await;
+                let _ = write_message(&mut *guard, framing, &jsonrpc_parse_error()).await;
             }
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),

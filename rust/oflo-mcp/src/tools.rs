@@ -1894,6 +1894,19 @@ impl ToolDispatcher {
             Ok(stdout.trim().to_string())
         };
 
+        if !matches!(
+            action.as_str(),
+            "status" | "commit" | "push" | "commit_and_push"
+        ) {
+            return ToolCallOutput {
+                is_error: true,
+                text: format!(
+                    "local_execute(git): unknown action '{action}'. Expected status|commit|push|commit_and_push."
+                ),
+                op: "execute:git".into(),
+            };
+        }
+
         if action == "status" {
             let st = match run_git(&["status", "--short"]) {
                 Ok(s) => s,

@@ -396,13 +396,13 @@ pub struct RouterHealthCacheFile {
     pub gpu_online: bool,
     #[serde(default = "default_true_cli")]
     pub backend_ready: bool,
-    #[serde(default)]
+    #[serde(default, alias = "locked")]
     pub training_active: bool,
     #[serde(default)]
     pub circuit_open: bool,
     #[serde(default)]
     pub free_slots: usize,
-    #[serde(default)]
+    #[serde(default, alias = "slotCtxCap")]
     pub live_slot_ctx_cap: Option<u32>,
     #[serde(default)]
     pub endpoint: String,
@@ -632,8 +632,20 @@ pub fn probe_or_load_runtime_health(store: &OfloConfigStore) -> (RuntimeHealth, 
             live_slot_ctx_cap: health.live_slot_ctx_cap,
             endpoint: source.clone(),
         };
-        if let Ok(json_str) = serde_json::to_string_pretty(&cache_entry) {
-            let _ = write_atomic_file(&cache_path, &json_str);
+        if let Ok(mut cache_val) = serde_json::to_value(&cache_entry) {
+            if let Some(obj) = cache_val.as_object_mut() {
+                obj.insert("locked".into(), json!(cache_entry.training_active));
+                obj.insert(
+                    "slotCtxCap".into(),
+                    cache_entry
+                        .live_slot_ctx_cap
+                        .map(|c| json!(c))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if let Ok(json_str) = serde_json::to_string_pretty(&cache_val) {
+                let _ = write_atomic_file(&cache_path, &json_str);
+            }
         }
     }
 
@@ -810,7 +822,7 @@ pub fn execute_route_command(
             .as_ref()
             .map(|e| e.kv_utilization)
             .unwrap_or(0.0);
-        let safe_kv_ratio = (routing_cfg.safe_kv_percent.clamp(20, 95) as f64) / 100.0;
+        let safe_kv_ratio = (routing_cfg.safe_kv_percent.clamp(50, 95) as f64) / 100.0;
         let fail_open_reason: Option<String> = health
             .unavailable_reason()
             .map(String::from)

@@ -647,6 +647,47 @@ fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
     Some(format!("/{}", segs.join("/")))
 }
 
+/// Lexically normalizes Windows drive, UNC, and backslash paths on every host OS.
+/// `Path` on Unix does not treat `\` as a separator, so `C:\workspace\..\Windows`
+/// would otherwise bypass the sensitive-path matcher.
+fn normalize_windows_lexical(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_unc = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+    if !has_drive && !is_unc && !trimmed.contains('\\') {
+        return None;
+    }
+
+    let mut prefix = String::new();
+    let rest = if has_drive {
+        prefix.push((bytes[0] as char).to_ascii_uppercase());
+        prefix.push(':');
+        prefix.push('\\');
+        trimmed[2..].trim_start_matches(['\\', '/'])
+    } else if is_unc {
+        prefix.push_str("\\\\");
+        trimmed.trim_start_matches(['\\', '/'])
+    } else {
+        trimmed
+    };
+
+    let mut segs: Vec<&str> = Vec::new();
+    for part in rest.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            seg => segs.push(seg),
+        }
+    }
+    Some(format!("{prefix}{}", segs.join("\\")))
+}
+
 pub fn is_sensitive_write_path(target_path: &str) -> bool {
     static SENSITIVE_RX: OnceLock<Regex> = OnceLock::new();
     let rx = SENSITIVE_RX.get_or_init(|| {
@@ -658,7 +699,17 @@ pub fn is_sensitive_write_path(target_path: &str) -> bool {
             return true;
         }
     }
-    let abs = if Path::new(trimmed).is_absolute() {
+    if let Some(win_norm) = normalize_windows_lexical(trimmed) {
+        if rx.is_match(&win_norm) {
+            return true;
+        }
+    }
+    let looks_windows_abs = {
+        let b = trimmed.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+            || trimmed.starts_with("\\\\")
+    };
+    let abs = if Path::new(trimmed).is_absolute() || looks_windows_abs {
         PathBuf::from(trimmed)
     } else {
         std::env::current_dir()

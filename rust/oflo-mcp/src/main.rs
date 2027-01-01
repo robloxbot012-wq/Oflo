@@ -2777,4 +2777,123 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
         srv.abort();
     }
+
+    #[test]
+    fn windows_sensitive_paths_normalize_on_every_host() {
+        assert!(is_sensitive_write_path(r"C:\Windows\System32\drivers\etc\hosts"));
+        assert!(is_sensitive_write_path(r"C:\workspace\..\Windows\System32\hosts"));
+        assert!(is_sensitive_write_path(r"C:\Users\dev\proj\..\.ssh\id_rsa"));
+        assert!(!is_sensitive_write_path(r"C:\workspace\src\lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn mcp_parse_error_string_arguments_and_unknown_git_action() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry =
+            Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = Arc::new(ToolDispatcher::new(store, telemetry, llm));
+
+        let (mut c_tx, s_rx) = tokio::io::duplex(64 * 1024);
+        let (s_tx, mut c_rx) = tokio::io::duplex(64 * 1024);
+        let disp_clone = Arc::clone(&dispatcher);
+        let srv = tokio::spawn(async move {
+            run_mcp_loop(tokio::io::BufReader::new(s_rx), s_tx, disp_clone)
+                .await
+                .unwrap();
+        });
+
+        use tokio::io::AsyncWriteExt;
+        c_tx.write_all(b"{not-json\n").await.unwrap();
+        write_message(
+            &mut c_tx,
+            Framing::Newline,
+            &json!({
+                "jsonrpc":"2.0",
+                "id": 7,
+                "method":"tools/call",
+                "params":{
+                    "name":"local_analyze",
+                    "arguments": "{\"mode\":\"project_guide\",\"topic\":\"routing\"}"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        write_message(
+            &mut c_tx,
+            Framing::Newline,
+            &json!({"jsonrpc":"2.0","id":8,"method":"notifications/initialized"}),
+        )
+        .await
+        .unwrap();
+        drop(c_tx);
+
+        let mut client_reader = tokio::io::BufReader::new(&mut c_rx);
+        let mut responses = Vec::new();
+        while let Some((_, val)) = read_next_message(&mut client_reader).await.unwrap() {
+            responses.push(val);
+        }
+        srv.await.unwrap();
+
+        assert!(
+            responses.iter().any(|v| v["error"]["code"] == -32700),
+            "expected JSON-RPC parse error, got {responses:?}"
+        );
+        let guide = responses.iter().find(|v| v["id"] == 7).expect("string arguments response");
+        let guide_text = guide["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            guide_text.contains("routing") || guide_text.contains("PROJECT_GUIDE") || guide_text.contains("Adaptive"),
+            "stringified tools/call arguments must be parsed, got {guide_text}"
+        );
+        let init_note = responses.iter().find(|v| v["id"] == 8).expect("initialized request with id");
+        assert!(init_note.get("result").is_some());
+
+        let mut git_args = serde_json::Map::new();
+        git_args.insert("action".into(), json!("rebase"));
+        let git_out = dispatcher.dispatch("execute:git", &git_args).await;
+        assert!(git_out.is_error);
+        assert!(git_out.text.contains("unknown action"));
+    }
+
+    #[test]
+    fn route_health_cache_accepts_jstack_fast_locked_and_slot_ctx_cap() {
+        use crate::cli::probe_or_load_runtime_health;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        fs::write(
+            state_dir.join("router-health-cache.json"),
+            json!({
+                "checkedAtMs": now_ms,
+                "gpuOnline": true,
+                "backendReady": true,
+                "locked": true,
+                "freeSlots": 3,
+                "totalSlots": 4,
+                "slotCtxCap": 4096,
+                "circuitOpen": false,
+                "endpoint": "http://127.0.0.1:11434"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (health, source) = probe_or_load_runtime_health(&store);
+        assert!(source.starts_with("cache:"), "expected cache hit, got {source}");
+        assert!(health.training_active, "jstack-fast locked must map to training_active");
+        assert_eq!(health.live_slot_ctx_cap, Some(4096));
+        assert!(!health.gpu_available());
+    }
 }

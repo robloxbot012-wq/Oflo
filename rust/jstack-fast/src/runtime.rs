@@ -20,8 +20,8 @@ pub const RESOLVED_ENDPOINT_TTL_MS: i64 = 15 * 1000;
 pub const ROUTER_STATUS_TIMEOUT_MS: u64 = 100;
 pub const LAN_CONNECT_TIMEOUT_MS: u64 = 40;
 pub const ROUTER_HEALTH_CACHE_FILE: &str = "router-health-cache.json";
-pub const ROUTER_HEALTH_POSITIVE_TTL_MS: i64 = 5_000;
-pub const ROUTER_HEALTH_NEGATIVE_TTL_MS: i64 = 3_000;
+pub const ROUTER_HEALTH_POSITIVE_TTL_MS: i64 = 3_000;
+pub const ROUTER_HEALTH_NEGATIVE_TTL_MS: i64 = 5_000;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -75,14 +75,26 @@ pub struct RouterStatusFast {
 pub struct RouterHealthCacheRecord {
     pub checked_at_ms: i64,
     pub gpu_online: bool,
+    #[serde(default = "default_true_cache")]
     pub backend_ready: bool,
+    #[serde(default, alias = "trainingActive")]
     pub locked: bool,
+    #[serde(default)]
     pub lock_reason: Option<String>,
+    #[serde(default)]
     pub free_slots: usize,
+    #[serde(default)]
     pub total_slots: usize,
+    #[serde(default, alias = "liveSlotCtxCap")]
     pub slot_ctx_cap: Option<u32>,
+    #[serde(default)]
     pub circuit_open: bool,
+    #[serde(default)]
     pub endpoint: String,
+}
+
+fn default_true_cache() -> bool {
+    true
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -1246,7 +1258,7 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
         probed = probe_candidates_parallel(&candidates);
     }
 
-    // Persist atomic router-health-cache.json on cache miss (positive 5s TTL / negative 3s TTL)
+    // Persist atomic router-health-cache.json on cache miss (positive 3s TTL / negative 5s TTL)
     if !bypass_cache && !is_test_isolated(env::var("LOCAL_AIDE_STATE_DIR").ok().as_deref()) {
         let cache_rec = match &probed {
             Some(st) => RouterHealthCacheRecord {
@@ -1827,7 +1839,7 @@ mod tests {
         let h_not_ready = runtime_health_from_status(Some(&st_missing), false, false);
         assert!(!h_not_ready.gpu_available());
 
-        // Positive cache TTL = 5,000 ms
+        // Positive cache TTL = 3,000 ms
         let now = now_unix_ms();
         let pos = RouterHealthCacheRecord {
             checked_at_ms: now,
@@ -1842,10 +1854,10 @@ mod tests {
             endpoint: "http://192.168.137.2:11434".into(),
         };
         write_router_health_cache(&tmp, &pos);
-        assert!(read_router_health_cache(&tmp, now + 4_999).is_some());
-        assert!(read_router_health_cache(&tmp, now + 5_001).is_none());
+        assert!(read_router_health_cache(&tmp, now + 2_999).is_some());
+        assert!(read_router_health_cache(&tmp, now + 3_001).is_none());
 
-        // Negative cache TTL = 3,000 ms
+        // Negative cache TTL = 5,000 ms
         let neg = RouterHealthCacheRecord {
             checked_at_ms: now,
             gpu_online: false,
@@ -1859,8 +1871,8 @@ mod tests {
             endpoint: String::new(),
         };
         write_router_health_cache(&tmp, &neg);
-        assert!(read_router_health_cache(&tmp, now + 2_999).is_some());
-        assert!(read_router_health_cache(&tmp, now + 3_001).is_none());
+        assert!(read_router_health_cache(&tmp, now + 4_999).is_some());
+        assert!(read_router_health_cache(&tmp, now + 5_001).is_none());
 
         // load_model_capability_profile honors live_slot_ctx_cap = 4096 even when config missing
         let prof = load_model_capability_profile(&tmp, Some(4096));
