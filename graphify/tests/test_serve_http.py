@@ -359,6 +359,11 @@ def test_cli_http_passes_flags(monkeypatch):
     assert captured["stateless"] is True
 
 
+def test_serve_http_refuses_public_bind_without_api_key():
+    with pytest.raises(SystemExit, match="without an API key"):
+        serve_mod.serve_http(host="0.0.0.0", api_key=None)
+
+
 def test_cli_api_key_from_env(monkeypatch):
     captured = {}
     monkeypatch.setenv("GRAPHIFY_API_KEY", "from-env")

@@ -25,6 +25,7 @@ from oflo_train.schemas import (
     RunState,
 )
 from oflo_train.security import (
+    is_private_lan_ip,
     validate_token_format,
     verify_bearer_token,
     verify_http_request,
@@ -116,6 +117,7 @@ class ControlServer:
 
         self._barriers: dict[str, _BarrierState] = {}
         self._reduces: dict[str, _ReduceState] = {}
+        self._seen_nonces: dict[str, float] = {}
 
         self._httpd: _ControlHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -635,7 +637,39 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": reason})
             return False
 
+        def _reject_nonlocal_peer(self) -> bool:
+            peer = ""
+            if self.client_address:
+                peer = str(self.client_address[0])
+            if is_private_lan_ip(peer):
+                return False
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Control server accepts RFC1918, loopback, and link-local peers only."},
+            )
+            return True
+
+        def _consume_request_nonce(self) -> bool:
+            nonce = (self.headers.get("X-Oflo-Nonce") or "").strip()
+            if not nonce:
+                return True
+            now = time.monotonic()
+            with self.ctrl._lock:
+                stale = [k for k, exp in self.ctrl._seen_nonces.items() if exp <= now]
+                for key in stale:
+                    del self.ctrl._seen_nonces[key]
+                if nonce in self.ctrl._seen_nonces:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "Replay of X-Oflo-Nonce rejected."},
+                    )
+                    return False
+                self.ctrl._seen_nonces[nonce] = now + 300.0
+            return True
+
         def do_PUT(self) -> None:  # noqa: N802
+            if self._reject_nonlocal_peer():
+                return
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 {"ok": False, "error": "Read-only endpoint."},
@@ -643,6 +677,8 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             )
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if self._reject_nonlocal_peer():
+                return
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 {"ok": False, "error": "Read-only endpoint."},
@@ -650,6 +686,8 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             )
 
         def do_GET(self) -> None:  # noqa: N802
+            if self._reject_nonlocal_peer():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
 
@@ -668,6 +706,8 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
                 return
 
             if not self._authenticate("GET", self.path, b""):
+                return
+            if not self._consume_request_nonce():
                 return
 
             if path == "/v1/plan":
@@ -750,6 +790,8 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if self._reject_nonlocal_peer():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
 
@@ -768,6 +810,9 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             allow_bearer = path == "/v1/stop"
             if not self._authenticate("POST", self.path, body, allow_bearer=allow_bearer):
                 return
+            if not allow_bearer or (self.headers.get("X-Oflo-Nonce") or "").strip():
+                if not self._consume_request_nonce():
+                    return
 
             if path == "/v1/probe/echo":
                 self._send_json(

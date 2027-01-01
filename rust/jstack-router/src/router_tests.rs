@@ -2806,3 +2806,32 @@ async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn local_browser_origin_allows_loopback_only() {
+    assert!(is_local_browser_origin("http://127.0.0.1:11434"));
+    assert!(is_local_browser_origin("http://localhost"));
+    assert!(is_local_browser_origin("https://[::1]:443"));
+    assert!(!is_local_browser_origin("https://evil.example"));
+    assert!(!is_local_browser_origin("http://192.168.1.10"));
+    assert!(!is_local_browser_origin("null"));
+}
+
+#[test]
+fn missing_oflo_config_defaults_router_peer_policy_to_standalone() {
+    let tmp = std::env::temp_dir().join(format!(
+        "jstack-router-missing-cfg-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let state = test_state(EngineConfig::default(), 11436, tmp.clone());
+    assert!(check_router_peer_policy(&state, "127.0.0.1".parse().unwrap()).is_ok());
+    assert_eq!(
+        check_router_peer_policy(&state, "192.168.1.44".parse().unwrap())
+            .unwrap_err()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

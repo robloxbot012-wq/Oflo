@@ -332,6 +332,20 @@ public sealed class AutoUpdateService : IDisposable
         return remote.CompareTo(current) >= 0;
     }
 
+    public static bool IsSha256Hex(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string hash = value.Trim();
+        if (hash.Length != 64) return false;
+        for (int i = 0; i < hash.Length; i++)
+        {
+            char c = hash[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
     public static string ParseSha256ForAsset(string? sumsText, string assetName)
     {
         if (string.IsNullOrWhiteSpace(sumsText) || string.IsNullOrWhiteSpace(assetName))
@@ -888,8 +902,8 @@ public sealed class AutoUpdateService : IDisposable
             return false;
 
         string actualSha = ComputeFileSha256Safe(zipPath);
-        if (!string.IsNullOrWhiteSpace(expectedSha256)
-            && !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        if (!IsSha256Hex(expectedSha256)
+            || !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -1122,6 +1136,13 @@ public sealed class AutoUpdateService : IDisposable
 
             string checksumsBody = await FetchChecksumsBodyAsync(check.Asset, ct).ConfigureAwait(false);
             string expectedSha = ParseSha256ForAsset(checksumsBody, check.Asset.AssetName);
+            if (check.UpdateAvailable && !IsSha256Hex(expectedSha))
+            {
+                string missing = $"Update v{check.LatestVersion} refused: SHA256SUMS.txt is missing a hash for {check.Asset.AssetName}.";
+                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = missing });
+                UpdateStatus(missing);
+                return new AutoUpdateApplyResult(false, false, missing, check.LatestVersion);
+            }
             await TrySyncStrataEngineDropInAsync(check.Asset, checksumsBody, ct).ConfigureAwait(false);
             // Strictly restrict same-version hotfix refresh to GitHub Releases so a LAN-pushed
             // build (whose dynamic zip hash never equals GitHub SHA256SUMS.txt) never ping-pongs.
@@ -1998,7 +2019,7 @@ public sealed class AutoUpdateService : IDisposable
             if (File.Exists(cachedZip) && new FileInfo(cachedZip).Length > 1024 * 1024)
             {
                 string curSha = ComputeFileSha256Safe(cachedZip);
-                if (string.IsNullOrWhiteSpace(expectedSha) || curSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+                if (IsSha256Hex(expectedSha) && curSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
                     return (cachedZip, targetVer, curSha);
             }
 
@@ -2015,7 +2036,7 @@ public sealed class AutoUpdateService : IDisposable
             }
 
             string actualSha = ComputeFileSha256Safe(tmpZip);
-            if (!string.IsNullOrWhiteSpace(expectedSha) && !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+            if (!IsSha256Hex(expectedSha) || !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
             {
                 try { File.Delete(tmpZip); } catch { }
                 return ("", "", "");
@@ -2076,8 +2097,11 @@ public sealed class AutoUpdateService : IDisposable
                 throw lastDownloadErr;
 
             string actualZipSha = ComputeFileSha256Safe(zipPath);
-            if (!string.IsNullOrWhiteSpace(expectedSha256)
-                && !actualZipSha.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+            if (!IsSha256Hex(expectedSha256))
+            {
+                throw new InvalidOperationException("Release SHA-256 checksum is missing; refusing to apply an unverified update.");
+            }
+            if (!actualZipSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException($"Downloaded archive SHA-256 mismatch (expected {expectedSha256[..Math.Min(12, expectedSha256.Length)]}…, got {actualZipSha[..Math.Min(12, actualZipSha.Length)]}…).");
             }

@@ -649,10 +649,20 @@ public sealed class AutoUpdateOverhaulTests
             Assert.Equal("stock-b13642", File.ReadAllText(stockExe));
             // Second call with matching SHA marker is an idempotent no-op.
             Assert.True(AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, goodSha, engineDir));
+            Assert.False(AutoUpdateService.StageStrataEngineDropInFromZip(zipPath, "", engineDir));
         }
         finally
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void AutoUpdateService_IsSha256Hex_Requires64HexChars()
+    {
+        Assert.True(AutoUpdateService.IsSha256Hex(new string('a', 64)));
+        Assert.False(AutoUpdateService.IsSha256Hex(""));
+        Assert.False(AutoUpdateService.IsSha256Hex("abc"));
+        Assert.False(AutoUpdateService.IsSha256Hex(new string('g', 64)));
     }
 }

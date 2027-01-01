@@ -2849,7 +2849,7 @@ fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Resu
     let role = state
         .load_live_oflo_config()
         .map(|c| c.effective_connectivity_role())
-        .unwrap_or(ConnectivityRole::LanHost);
+        .unwrap_or(ConnectivityRole::Standalone);
     let policy = if role == ConnectivityRole::Standalone {
         LanAddressPolicy::loopback_only()
     } else {
@@ -2858,17 +2858,90 @@ fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Resu
     policy.check_http_peer(peer_ip)
 }
 
+fn expected_router_host_token(state: &AppState) -> String {
+    let tok = state.oflo_store.load_secrets().host_auth_token;
+    if tok.trim().len() >= 24 {
+        return tok.trim().to_string();
+    }
+    let gw = state.oflo_store.state_dir().join("gateway-token.txt");
+    fs::read_to_string(gw)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn is_local_browser_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let hostport = rest.split('/').next().unwrap_or("");
+    if hostport.is_empty() || hostport.contains('@') {
+        return false;
+    }
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 async fn router_lan_policy_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
-            return resp;
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() else {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "missing_peer_identity" }),
+        );
+    };
+    if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
+        return resp;
+    }
+    let expected = expected_router_host_token(&state);
+    if let Err(resp) = oflo_core::lan_policy::verify_loopback_or_bearer(
+        addr.ip(),
+        req.headers(),
+        Some(expected.as_str()),
+    ) {
+        return resp;
+    }
+
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref origin_val) = origin {
+        if !is_local_browser_origin(origin_val) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "ok": false, "error": "origin_forbidden" }),
+            );
         }
     }
-    next.run(req).await
+
+    let mut resp = next.run(req).await;
+    resp.headers_mut().remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    if let Some(origin_val) = origin {
+        if let Ok(hv) = HeaderValue::from_str(&origin_val) {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    resp
 }
 
 fn build_router_app(state: Arc<AppState>) -> Router {

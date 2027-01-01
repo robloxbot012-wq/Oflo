@@ -31,7 +31,18 @@ $rootFiles = @("config.json", "TrainingEnv.ps1", "run-training.ps1", "cleanup-st
 $benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl", "local_aide_probes.jsonl")
 $engineFiles = @("switch-engine.mjs", "llama-router.mjs") # Explicitly excludes engine-config.json!
 
+if (-not [string]::IsNullOrWhiteSpace($RemoteHost) -and $RemoteHost -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "RemoteHost contains invalid characters."
+}
 $isLocalDeploy = [string]::IsNullOrWhiteSpace($RemoteHost) -or ($RemoteHost -in @("localhost", "127.0.0.1"))
+
+function Escape-PsSingleQuoted([string]$Value) {
+    if ($null -eq $Value) { return "" }
+    return ($Value -replace "'", "''")
+}
+$RemoteBaseEsc = Escape-PsSingleQuoted $RemoteBase
+$RemoteEngineEsc = Escape-PsSingleQuoted $RemoteEngine
+$backupDirEsc = Escape-PsSingleQuoted $backupDir
 
 function Normalize-And-Hash([string]$Path) {
     $bytes = [System.IO.File]::ReadAllBytes($Path)
@@ -45,7 +56,8 @@ function Normalize-And-Hash([string]$Path) {
 }
 function Invoke-RemotePs([string]$Script) {
     if ($isLocalDeploy) {
-        Invoke-Expression $Script
+        $sb = [scriptblock]::Create($Script)
+        & $sb
         return
     }
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
@@ -62,7 +74,8 @@ function Send-File([string]$Local, [string]$RemoteWin) {
             }
             Copy-Item -LiteralPath $tmp -Destination $RemoteWin -Force
         } else {
-            Invoke-RemotePs "New-Item -ItemType Directory -Force -Path '$rDir' | Out-Null" | Out-Null
+            $rDirEsc = Escape-PsSingleQuoted $rDir
+            Invoke-RemotePs "New-Item -ItemType Directory -Force -Path '$rDirEsc' | Out-Null" | Out-Null
             $scpDst = "${RemoteHost}:/" + ($RemoteWin -replace "\\", "/")
             scp -q $tmp $scpDst
             if ($LASTEXITCODE -ne 0) { throw "scp failed for $Local -> $scpDst" }
@@ -70,17 +83,17 @@ function Send-File([string]$Local, [string]$RemoteWin) {
     } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
 Invoke-RemotePs @"
-New-Item -ItemType Directory -Force -Path '$backupDir\scripts','$backupDir\benchmarks','$backupDir\engine' | Out-Null
-if (Test-Path '$RemoteBase\scripts') {
-  Copy-Item '$RemoteBase\scripts\*.py' '$backupDir\scripts\' -Force -ErrorAction SilentlyContinue
-  Copy-Item '$RemoteBase\scripts\*.json' '$backupDir\scripts\' -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path '$backupDirEsc\scripts','$backupDirEsc\benchmarks','$backupDirEsc\engine' | Out-Null
+if (Test-Path '$RemoteBaseEsc\scripts') {
+  Copy-Item '$RemoteBaseEsc\scripts\*.py' '$backupDirEsc\scripts\' -Force -ErrorAction SilentlyContinue
+  Copy-Item '$RemoteBaseEsc\scripts\*.json' '$backupDirEsc\scripts\' -Force -ErrorAction SilentlyContinue
 }
 foreach (`$rf in @('config.json','run-training.ps1','cleanup-storage.ps1')) {
-  `$p = Join-Path '$RemoteBase' `$rf; if (Test-Path `$p) { Copy-Item `$p '$backupDir\' -Force }
+  `$p = Join-Path '$RemoteBaseEsc' `$rf; if (Test-Path `$p) { Copy-Item `$p '$backupDirEsc\' -Force }
 }
-if (Test-Path '$RemoteBase\benchmarks') { Copy-Item '$RemoteBase\benchmarks\*.jsonl' '$backupDir\benchmarks\' -Force -ErrorAction SilentlyContinue }
+if (Test-Path '$RemoteBaseEsc\benchmarks') { Copy-Item '$RemoteBaseEsc\benchmarks\*.jsonl' '$backupDirEsc\benchmarks\' -Force -ErrorAction SilentlyContinue }
 foreach (`$ef in @('switch-engine.mjs','llama-router.mjs')) {
-  `$p = Join-Path '$RemoteEngine' `$ef; if (Test-Path `$p) { Copy-Item `$p '$backupDir\engine\' -Force }
+  `$p = Join-Path '$RemoteEngineEsc' `$ef; if (Test-Path `$p) { Copy-Item `$p '$backupDirEsc\engine\' -Force }
 }
 "@ | Out-Null
 foreach ($f in $scriptFiles) { $p = Join-Path $staging $f; if (Test-Path -LiteralPath $p) { Send-File $p "$RemoteBase\scripts\$f" } }

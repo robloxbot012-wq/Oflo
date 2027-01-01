@@ -6005,6 +6005,12 @@ public sealed partial class LanStatsServer : IDisposable
 
         string targetVersion = headerRead.Headers.TryGetValue("X-Oflo-Update-Version", out var verRaw) ? verRaw.Trim() : "";
         string expectedSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Sha256", out var shaRaw) ? shaRaw.Trim().ToLowerInvariant() : "";
+        if (!AutoUpdateService.IsSha256Hex(expectedSha256))
+        {
+            await WriteResponseAsync(stream, "400 Bad Request",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "X-Oflo-Update-Sha256 is required.", Error: "sha256_required")));
+            return;
+        }
         string remoteExeSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Exe-Sha256", out var exeShaRaw) ? exeShaRaw.Trim().ToLowerInvariant() : "";
 
         string workDir = Path.Combine(Path.GetTempPath(), $"oflo-lan-push-{Guid.NewGuid():N}");
@@ -6053,8 +6059,7 @@ public sealed partial class LanStatsServer : IDisposable
             }
 
             string actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(expectedSha256)
-                && !string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
                 try { Directory.Delete(workDir, recursive: true); } catch { }
                 await WriteResponseAsync(stream, "400 Bad Request",
@@ -6149,6 +6154,11 @@ public sealed partial class LanStatsServer : IDisposable
             return;
         }
         string expectedSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Sha256", out var shaRaw) ? shaRaw.Trim().ToLowerInvariant() : "";
+        if (!AutoUpdateService.IsSha256Hex(expectedSha256))
+        {
+            await WriteResponseAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"sha256_required\"}");
+            return;
+        }
         string workDir = Path.Combine(Path.GetTempPath(), $"oflo-strata-push-{Guid.NewGuid():N}");
         string zipPath = Path.Combine(workDir, AutoUpdateService.DefaultStrataEngineAssetName);
         Directory.CreateDirectory(workDir);
@@ -6187,8 +6197,7 @@ public sealed partial class LanStatsServer : IDisposable
                 return;
             }
             string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(expectedSha256)
-                && !string.Equals(actualSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(actualSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
                 await WriteResponseAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"sha256_mismatch\"}");
                 return;
