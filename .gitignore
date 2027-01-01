@@ -54,6 +54,11 @@ graphify-out/
 node_modules/
 **/node_modules/
 
+# CUDA CMake/Ninja intermediates (keep committed AOT fatbins)
+cuda/build/*
+!cuda/build/fatbins/
+!cuda/build/fatbins/**
+
 # OS & editor noise
 .DS_Store
 Thumbs.db

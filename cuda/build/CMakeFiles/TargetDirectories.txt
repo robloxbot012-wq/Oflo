@@ -1,3 +1,0 @@
-C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/CMakeFiles/oflo_kernels.dir
-C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/CMakeFiles/edit_cache.dir
-C:/Users/Jaydon/.gemini/antigravity/scratch/Offload/cuda/build/CMakeFiles/rebuild_cache.dir
