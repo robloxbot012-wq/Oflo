@@ -2048,7 +2048,7 @@ fn truncate_to_budget(s: &str, max_bytes: usize) -> String {
 /// Errors-first 55/25/20 deterministic distill capturing all 9/9 real stack-trace formats
 /// via tail-first scanning before allocating 55% errors / 25% tail / 20% head.
 pub fn deterministic_distill(raw: &str, tool_name: &str, max_chars: usize) -> String {
-    let lines: Vec<&str> = raw.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = raw.lines().collect();
     let total = lines.len();
     let limit = max_chars.max(256);
 
@@ -3396,5 +3396,14 @@ mod tests {
             "post_tool",
         );
         assert!(!is_post_compress_exempt_read(&ev_code));
+    }
+
+    #[test]
+    fn distill_line_count_ignores_trailing_newline() {
+        let out = deterministic_distill("error: boom\n", "test", 400);
+        assert!(
+            out.contains("(1 lines)"),
+            "distill must not count a phantom trailing line: {out}"
+        );
     }
 }

@@ -962,12 +962,7 @@ impl ToolDispatcher {
                 let content = fs::read_to_string(f).unwrap_or_default();
                 total_bytes += content.len();
                 raw_tokens += estimate_bpe_tokens(&content);
-                let trimmed = content.trim_end_matches(&['\r', '\n'][..]);
-                let lines: Vec<&str> = if trimmed.is_empty() {
-                    Vec::new()
-                } else {
-                    trimmed.split('\n').map(|l| l.trim_end_matches('\r')).collect()
-                };
+                let lines: Vec<&str> = content.lines().collect();
                 if lines.is_empty() {
                     range_blocks.push(format!("=== FILE: {f} (empty) ==="));
                     continue;
@@ -1019,12 +1014,7 @@ impl ToolDispatcher {
             total_bytes += sz as usize;
             if sz <= 256 * 1024 {
                 let content = fs::read_to_string(f).unwrap_or_default();
-                let trimmed = content.trim_end_matches(&['\r', '\n'][..]);
-                let lines: Vec<&str> = if trimmed.is_empty() {
-                    Vec::new()
-                } else {
-                    trimmed.split('\n').map(|l| l.trim_end_matches('\r')).collect()
-                };
+                let lines: Vec<&str> = content.lines().collect();
                 total_lines += lines.len();
                 raw_tokens += estimate_bpe_tokens(&content);
                 if query.is_empty() && total_lines <= max_lines {
@@ -2287,7 +2277,7 @@ impl ToolDispatcher {
             };
         }
         let original = fs::read_to_string(&path).unwrap_or_default();
-        let orig_lines: Vec<&str> = original.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        let orig_lines: Vec<&str> = original.lines().collect();
         let start_line = num_usize(args.get("startLine"), 1).max(1).min(orig_lines.len().max(1));
         let end_line = num_usize(args.get("endLine"), orig_lines.len())
             .max(start_line)

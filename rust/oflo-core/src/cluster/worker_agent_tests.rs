@@ -1384,6 +1384,16 @@ fn stage_gguf_shards_for_worker_orders_split_shards_and_ignores_mmproj() {
     assert_eq!(fs::metadata(&s2).unwrap().len(), fs::metadata(dir.join("sha256-bbbb")).unwrap().len());
     assert!(!staged_dir.join("model-00003-of-00003.gguf").exists());
 
+    // Incomplete 1-of-2 must not be relabeled as a complete 1-shard model.
+    let tmp_partial = tempfile::tempdir().unwrap();
+    let partial = tmp_partial.path();
+    fs::write(partial.join("sha256-only0"), build_minimal_gguf(Some((0, 2)), 200)).unwrap();
+    assert!(
+        stage_gguf_shards_for_worker(partial).is_none(),
+        "partial split set must not stage as of-00001"
+    );
+    assert!(!partial.join("staged-shards").join("model-00001-of-00001.gguf").exists());
+
     // Standalone model + mmproj must pick the standalone model directly without linking mmproj
     let tmp2 = tempfile::tempdir().unwrap();
     let d2 = tmp2.path();

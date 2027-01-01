@@ -367,6 +367,8 @@ public sealed record GgufShardState(
             string missing = "";
             if (MissingIndices is { Length: > 0 })
             {
+                // oflo-core catalog + InspectShardSet emit 1-based shard numbers.
+                // A 0 in the list means a legacy/engine 0-based payload; shift those to 1-based for display.
                 bool zeroBased = MissingIndices.Any(i => i == 0);
                 missing = $" (missing shard{(MissingIndices.Length == 1 ? "" : "s")}: {string.Join(", ", MissingIndices.Select(i => zeroBased ? i + 1 : i))})";
             }
