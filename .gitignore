@@ -42,7 +42,9 @@ jstack.local.json
 local-aide/engine/engine-config.json
 local-aide/engine/active-shards/
 local-aide/engine/active-shards.manifest.json
+server-mode/server-mode.json
 server-mode/server-mode.local.json
+server-mode/*.corrupt.*.json
 
 # Python & virtual environments
 .venv/
