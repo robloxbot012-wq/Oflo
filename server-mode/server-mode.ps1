@@ -74,7 +74,9 @@ function Restore-PowerPlanIfAutoReconciled {
             $origGuid = [string]$base['power']['originalSchemeGuid']
             $null = & powercfg /setactive $origGuid 2>&1
         }
-    } catch {}
+    } catch {
+        Write-Warning "Failed to restore original power plan after auto-reconcile: $($_.Exception.Message)"
+    }
 }
 
 function Get-HelperInstalledFlag {
@@ -89,10 +91,15 @@ function Get-HelperInstalledFlag {
 function Emit-OpResult {
     param([System.Collections.IDictionary]$OpObj)
     if (-not $simOnly -and $Action -in @('Apply', 'Restore', 'Reconcile', 'SweepProcesses', 'InstallHelper', 'UninstallHelper')) {
-        try { Write-AtomicJson -Path $lastOpPath -Object $OpObj } catch {}
+        try { Write-AtomicJson -Path $lastOpPath -Object $OpObj } catch {
+            Write-Warning "Failed to write last-op result '$lastOpPath': $($_.Exception.Message)"
+        }
     }
     if ($ResultFile) {
-        try { Write-AtomicJson -Path $ResultFile -Object $OpObj } catch {}
+        try { Write-AtomicJson -Path $ResultFile -Object $OpObj } catch {
+            Write-Warning "Failed to write ResultFile '$ResultFile': $($_.Exception.Message)"
+            throw
+        }
     }
     if ($Json) {
         Write-Output ($OpObj | ConvertTo-Json -Depth 10)
@@ -146,7 +153,9 @@ if ($Action -eq 'Status') {
     $liveSnap = Get-SystemMetricsSnapshot
     Restore-PowerPlanIfAutoReconciled -ReconciledState $reconciled -LiveSnap $liveSnap
     if (-not $simOnly -and $reconciled.Contains('autoReconciledReboot') -and [bool]$reconciled['autoReconciledReboot']) {
-        try { Write-AtomicJson -Path $statePath -Object $reconciled } catch {}
+        try { Write-AtomicJson -Path $statePath -Object $reconciled } catch {
+            Write-Warning "Failed to persist reconciled server-mode state: $($_.Exception.Message)"
+        }
     }
     $reconciled['currentMetrics'] = $liveSnap
     $statusActiveLevel = if ([bool]$reconciled['enabled'] -and $reconciled.Contains('activeLevel') -and $reconciled['activeLevel']) { [string]$reconciled['activeLevel'] } else { 'desktop' }
@@ -248,7 +257,9 @@ try {
             $state['lastSweepUtc'] = $sweepRes['sweptAtUtc']
             $state['clusterSweep'] = $sweepRes
             $state['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            try { Write-AtomicJson -Path $statePath -Object $state } catch {}
+            try { Write-AtomicJson -Path $statePath -Object $state } catch {
+                Write-Warning "Failed to persist cluster sweep state: $($_.Exception.Message)"
+            }
         }
         $sweepExit = if ($sweepRes['status'] -eq 'Failed') { 1 } else { 0 }
         $sweepSummary = if ($simOnly) {

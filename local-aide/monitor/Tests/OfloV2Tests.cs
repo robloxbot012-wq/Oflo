@@ -1371,6 +1371,40 @@ public sealed class OfloV2Tests : IDisposable
         }
     }
 
+    [Fact]
+    public void CompatibilityProjection_DoesNotClobberCorruptLocalAideConfig()
+    {
+        string baseDir = MakeSubdir("compat-corrupt");
+        string localAideDir = Path.Combine(baseDir, "local-aide");
+        string stateDir = Path.Combine(localAideDir, "state");
+        string repoDir = Path.Combine(baseDir, "repo");
+        Directory.CreateDirectory(stateDir);
+        Directory.CreateDirectory(repoDir);
+
+        string localCfgPath = Path.Combine(localAideDir, "config.json");
+        File.WriteAllText(localCfgPath, "{not-json");
+
+        var store = new OfloConfigStore(stateDir, repoDir);
+        store.ProjectCompatibilityFiles(OfloConfig.Default with { ActiveModel = OfloConfig.Default.ActiveModel with { Tag = "qwen-test" } });
+
+        Assert.Equal("{not-json", File.ReadAllText(localCfgPath));
+        Assert.False(string.IsNullOrWhiteSpace(store.LastCompatibilityProjectionError));
+        Assert.Contains("config.json", store.LastCompatibilityProjectionError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SaveSecrets_ThrowsWhenGatewayTokenPathIsDirectory()
+    {
+        string stateDir = MakeSubdir("secrets-gw-dir");
+        Directory.CreateDirectory(Path.Combine(stateDir, "gateway-token.txt"));
+        var store = new OfloConfigStore(stateDir);
+        var ex = Assert.ThrowsAny<Exception>(() => store.SaveSecrets(new OfloSecrets
+        {
+            HostAuthToken = new string('a', 64)
+        }));
+        Assert.False(string.IsNullOrWhiteSpace(ex.Message));
+    }
+
     private sealed class MockHttpHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

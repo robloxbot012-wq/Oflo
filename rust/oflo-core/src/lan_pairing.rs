@@ -24,6 +24,7 @@ pub enum PairClaimOutcome {
     PinExpired,
     InvalidPin,
     PinRevoked,
+    PersistFailed,
 }
 
 #[derive(Debug, Clone)]
@@ -297,21 +298,49 @@ impl LanPairingManager {
             };
         }
 
-        // Single-use burn immediately inside lock
+        let mut token = match self.config_store.ensure_host_auth_token() {
+            Ok(tok) => tok,
+            Err(err) => {
+                return PairClaimResult {
+                    outcome: PairClaimOutcome::PersistFailed,
+                    status_code: 500,
+                    error: format!("Failed to persist host auth token: {err}"),
+                    response: None,
+                    paired_client: None,
+                    retry_after_seconds: None,
+                };
+            }
+        };
+        if token.len() < 64 {
+            token = match self.config_store.rotate_host_auth_token() {
+                Ok(tok) => tok,
+                Err(err) => {
+                    return PairClaimResult {
+                        outcome: PairClaimOutcome::PersistFailed,
+                        status_code: 500,
+                        error: format!("Failed to rotate host auth token: {err}"),
+                        response: None,
+                        paired_client: None,
+                        retry_after_seconds: None,
+                    };
+                }
+            };
+        }
+        if token.trim().len() < 32 {
+            return PairClaimResult {
+                outcome: PairClaimOutcome::PersistFailed,
+                status_code: 500,
+                error: "Host auth token is missing after persist.".to_string(),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
+
+        // Single-use burn only after the host token is durably persisted.
         st.active_pin = None;
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
-
-        let mut token = self
-            .config_store
-            .ensure_host_auth_token()
-            .unwrap_or_default();
-        if token.len() < 64 {
-            token = self
-                .config_store
-                .rotate_host_auth_token()
-                .unwrap_or_default();
-        }
 
         let mut norm_client = if client_name.trim().is_empty() {
             ip_key.clone()
@@ -323,7 +352,16 @@ impl LanPairingManager {
         }
 
         let record = upsert_paired_client(&mut st.paired_clients, &norm_client, &ip_key, now);
-        save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        if let Err(err) = save_paired_clients(&self.paired_clients_path, &st.paired_clients) {
+            return PairClaimResult {
+                outcome: PairClaimOutcome::PersistFailed,
+                status_code: 500,
+                error: format!("Failed to persist paired client record: {err}"),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
 
         let host_lan_ip = resolve_host_lan_ip_for_client(norm_ip);
         let mut host_lan_ips = lan_policy::get_local_cluster_ips(
@@ -440,7 +478,9 @@ impl LanPairingManager {
             }
         }
         if updated {
-            save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+            if let Err(err) = save_paired_clients(&self.paired_clients_path, &st.paired_clients) {
+                eprintln!("[lan-pairing] failed to persist client last-seen timestamps: {err}");
+            }
         }
     }
 
@@ -451,8 +491,12 @@ impl LanPairingManager {
         st.active_pin = None;
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
-        let _ = self.config_store.rotate_host_auth_token();
-        save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        if let Err(err) = self.config_store.rotate_host_auth_token() {
+            eprintln!("[lan-pairing] failed to rotate host auth token during revoke-all: {err}");
+        }
+        if let Err(err) = save_paired_clients(&self.paired_clients_path, &st.paired_clients) {
+            eprintln!("[lan-pairing] failed to persist revoked client list: {err}");
+        }
         revoked
     }
 }
@@ -508,10 +552,12 @@ fn load_paired_clients(path: &PathBuf) -> Vec<PairedClientRecord> {
         .unwrap_or_default()
 }
 
-fn save_paired_clients(path: &std::path::Path, clients: &[PairedClientRecord]) {
-    if let Ok(json) = serde_json::to_string_pretty(clients) {
-        let _ = write_atomic(path, &(json + "\n"));
-    }
+fn save_paired_clients(
+    path: &std::path::Path,
+    clients: &[PairedClientRecord],
+) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(clients).map_err(|e| e.to_string())?;
+    write_atomic(path, &(json + "\n")).map_err(|e| e.to_string())
 }
 
 fn resolve_host_lan_ip_for_client(client_ip: IpAddr) -> String {

@@ -221,7 +221,12 @@ impl OfloControlClient {
             if let (Some(ref claimed), Some(ref store)) = (&res.data, &self.config_store) {
                 let mut sec = store.load_secrets();
                 sec.paired_host_token = claimed.token.clone();
-                let _ = store.save_secrets(&sec);
+                if let Err(err) = store.save_secrets(&sec) {
+                    return OfloApiResult::fail(
+                        500,
+                        format!("Paired with host but failed to persist paired token: {err}"),
+                    );
+                }
 
                 let local = store.load();
                 let mut merged = merge_remote_host_config(&local, &claimed.config);
@@ -259,7 +264,12 @@ impl OfloControlClient {
                 };
                 merged.lan_host = Some(binding.clone());
                 merged.last_known_lan_host = Some(binding);
-                let _ = store.save(merged, true);
+                if let Err(err) = store.save(merged, true) {
+                    return OfloApiResult::fail(
+                        500,
+                        format!("Paired with host but failed to persist client config: {err}"),
+                    );
+                }
             }
         }
         res
@@ -319,7 +329,14 @@ impl OfloControlClient {
             if let (Some(ref claimed), Some(ref store)) = (&res.data, &self.config_store) {
                 let mut sec = store.load_secrets();
                 sec.paired_host_token = claimed.token.clone();
-                let _ = store.save_secrets(&sec);
+                if let Err(err) = store.save_secrets(&sec) {
+                    return OfloApiResult::fail(
+                        500,
+                        format!(
+                            "Paired with coordinator but failed to persist paired token: {err}"
+                        ),
+                    );
+                }
 
                 let local = store.load();
                 let mut merged = merge_remote_host_config(&local, &claimed.config);
@@ -378,7 +395,14 @@ impl OfloControlClient {
                         }
                     }
                 }
-                let _ = store.save(merged, false);
+                if let Err(err) = store.save(merged, false) {
+                    return OfloApiResult::fail(
+                        500,
+                        format!(
+                            "Paired with coordinator but failed to persist cluster config: {err}"
+                        ),
+                    );
+                }
             }
         }
         res

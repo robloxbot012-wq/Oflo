@@ -278,7 +278,9 @@ impl GitHubAuthService {
             sec.github_access_token = tok.to_string();
             sec.github_auth_mode = "device_flow".to_string();
             sec.github_login = login.clone();
-            let _ = self.config_store.save_secrets(&sec);
+            if let Err(err) = self.config_store.save_secrets(&sec) {
+                return DeviceFlowPollOutcome::Error(format!("Failed to save DPAPI token: {err}"));
+            }
             return DeviceFlowPollOutcome::Authorized {
                 access_token: tok.to_string(),
                 login,

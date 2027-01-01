@@ -63,6 +63,9 @@ public sealed class OfloConfigStore
     public event Action<OfloConfig>? ConfigChanged;
     public event Action<OfloConfig, ConfigSaveOrigin>? ConfigChangedWithOrigin;
 
+    /// <summary>Last compatibility-projection failure, or empty when the last projection succeeded.</summary>
+    public string LastCompatibilityProjectionError { get; private set; } = "";
+
     public OfloConfigStore(string stateDir, string? repoRootOverride = null)
     {
         _stateDir = stateDir;
@@ -1171,7 +1174,11 @@ public sealed class OfloConfigStore
                 {
                     WriteAtomicFile(gwPath, secrets.HostAuthToken.Trim());
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"[OfloConfigStore] Failed to sync gateway-token.txt: {ex.Message}");
+                    throw;
+                }
             }
         }
     }
@@ -1430,6 +1437,7 @@ public sealed class OfloConfigStore
     /// </summary>
     public void ProjectCompatibilityFiles(OfloConfig cfg)
     {
+        LastCompatibilityProjectionError = "";
         string userLocalAideRoot = Path.GetDirectoryName(_stateDir) ?? _stateDir;
         string repoRoot = ResolveRepoRoot();
         bool isUnpairedClient = ResolveEngineTargetMode(cfg) == EngineTargetMode.ClientUnpaired;
@@ -1442,7 +1450,10 @@ public sealed class OfloConfigStore
                 string resolvedCache = Path.Combine(_stateDir, "resolved-endpoint.json");
                 if (File.Exists(resolvedCache)) File.Delete(resolvedCache);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                NoteCompatibilityProjectionFailure(resolvedCache, ex);
+            }
         }
 
         // 2. Project local-aide/config.json (LAN hosts + active model; never Tailscale)
@@ -1476,7 +1487,10 @@ public sealed class OfloConfigStore
             obj.Remove("tailscaleHost");
             WriteJsonAtomic(localCfgPath, obj);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            NoteCompatibilityProjectionFailure(Path.Combine(userLocalAideRoot, "config.json"), ex);
+        }
 
         // 3. Project local-aide/swarm-config.json (localAgentsFirst = resolvedCount)
         foreach (var swarmPath in new[]
@@ -1493,7 +1507,10 @@ public sealed class OfloConfigStore
                 obj["maxLocalSlots"] = cfg.Slots.ResolvedCount;
                 WriteJsonAtomic(swarmPath, obj);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                NoteCompatibilityProjectionFailure(swarmPath, ex);
+            }
         }
 
         // 4. Surgical patch jstack.local.json if present in repo root
@@ -1535,7 +1552,10 @@ public sealed class OfloConfigStore
                 WriteJsonAtomic(jstackLocalPath, root);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            NoteCompatibilityProjectionFailure(Path.Combine(repoRoot, "jstack.local.json"), ex);
+        }
 
         // 5. Project engine-config.json only when running a local engine (never on Client or Cluster Host)
         bool repoIsGit = !string.IsNullOrWhiteSpace(repoRoot) && Directory.Exists(Path.Combine(repoRoot, ".git"));
@@ -1605,7 +1625,10 @@ public sealed class OfloConfigStore
                     obj["ollamaBlobsDir"] = Path.Combine(ResolveDefaultOllamaModelsDir(cfg), "blobs");
                     WriteJsonAtomic(engPath, obj);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    NoteCompatibilityProjectionFailure(engPath, ex);
+                }
             }
         }
 
@@ -1736,23 +1759,30 @@ public sealed class OfloConfigStore
                     obj["clusterTraining"] = ctObj;
                     WriteJsonAtomic(trPath, obj);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    NoteCompatibilityProjectionFailure(trPath, ex);
+                }
             }
         }
     }
 
+    private void NoteCompatibilityProjectionFailure(string path, Exception ex)
+    {
+        string msg = $"Failed to project compatibility file '{path}': {ex.Message}";
+        LastCompatibilityProjectionError = string.IsNullOrEmpty(LastCompatibilityProjectionError)
+            ? msg
+            : LastCompatibilityProjectionError + "; " + msg;
+        Trace.WriteLine($"[OfloConfigStore] {msg}");
+    }
+
     private static JsonObject ReadJsonObjectOrNew(string path)
     {
-        try
-        {
-            if (File.Exists(path))
-            {
-                string raw = File.ReadAllText(path).TrimStart('\uFEFF');
-                if (JsonNode.Parse(raw) is JsonObject parsed) return parsed;
-            }
-        }
-        catch { }
-        return new JsonObject();
+        if (!File.Exists(path)) return new JsonObject();
+        string raw = File.ReadAllText(path).TrimStart('\uFEFF');
+        if (string.IsNullOrWhiteSpace(raw)) return new JsonObject();
+        if (JsonNode.Parse(raw) is JsonObject parsed) return parsed;
+        throw new InvalidDataException($"'{path}' is not a JSON object.");
     }
 
     private static void WriteJsonAtomic(string path, JsonNode node)

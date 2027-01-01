@@ -523,7 +523,19 @@ pub async fn run_start_engine_cli(args: &[String]) -> i32 {
                 gguf: plan.gguf_header.clone(),
             };
             cfg.slots = plan.slot_plan.clone();
-            let _ = store.save(cfg, true);
+            if let Err(err) = store.save(cfg, true) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": false,
+                        "action": "start-engine",
+                        "modelTag": plan.model_tag,
+                        "error": format!("engine started but failed to persist active model config: {err}")
+                    }))
+                    .unwrap_or_default()
+                );
+                return 1;
+            }
 
             let out = json!({
                 "ok": stack.ok,

@@ -2773,7 +2773,9 @@ async fn main() {
                 );
             }
             if updated && last_flush.elapsed() >= Duration::from_secs(5) {
-                let _ = store.save(&cal_state_dir);
+                if let Err(err) = store.save(&cal_state_dir) {
+                    eprintln!("strata calibration save failed: {err}");
+                }
                 last_flush = Instant::now();
             }
         }
