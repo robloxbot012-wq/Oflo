@@ -1174,10 +1174,24 @@ public sealed class OfloV2Tests : IDisposable
         Assert.Equal(OffloadRoutingMode.Low, JsonSerializer.Deserialize<OffloadRoutingMode>("\"low\""));
         Assert.Equal(OffloadRoutingMode.Aggressive, JsonSerializer.Deserialize<OffloadRoutingMode>("\"aggressive\""));
 
+        // Aliases accepted by Rust RoutingMode::parse_loose must survive C# load/save.
+        Assert.Equal("low", RoutingPolicyConfig.NormalizeMode("cloud-first"));
+        Assert.Equal("medium", RoutingPolicyConfig.NormalizeMode("med"));
+        Assert.Equal("aggressive", RoutingPolicyConfig.NormalizeMode("max"));
+        Assert.True(RoutingPolicyConfig.TryParseMode("agg", out string aggNorm));
+        Assert.Equal("aggressive", aggNorm);
+        Assert.False(RoutingPolicyConfig.TryParseMode("turbo", out _));
+
         // Legacy v1/v2 JSON missing "routing" deserializes seamlessly with default "medium"
         var legacyCfg = JsonSerializer.Deserialize<OfloConfig>("{\"schemaVersion\":2,\"role\":\"Host\"}");
         Assert.NotNull(legacyCfg);
         Assert.Equal("medium", legacyCfg!.Routing.Mode);
+
+        var aliasCfg = JsonSerializer.Deserialize<OfloConfig>("{\"schemaVersion\":2,\"routing\":{\"mode\":\"max\"}}");
+        Assert.NotNull(aliasCfg);
+        Assert.Equal("aggressive", aliasCfg!.Routing.Mode);
+        var cloudCfg = JsonSerializer.Deserialize<OfloConfig>("{\"schemaVersion\":2,\"routing\":{\"mode\":\"cloud\"}}");
+        Assert.Equal("low", cloudCfg!.Routing.Mode);
         Assert.True(legacyCfg.Routing.AutoEscalateOnFailure);
 
         // 2. Persistence across low / medium / aggressive + canonical SHA-256 hash idempotency
@@ -1213,6 +1227,13 @@ public sealed class OfloV2Tests : IDisposable
         Assert.True(chAgg);
         Assert.Equal("aggressive", store.Load().Routing.Mode);
         Assert.True(store.Load().Routing.AutoEscalateOnFailure);
+
+        var (sAlias, chAlias) = store.SaveConfig(
+            sAgg with { Routing = new RoutingPolicyConfig { Mode = "max", AutoEscalateOnFailure = true } },
+            projectCompatFiles: false);
+        Assert.False(chAlias);
+        Assert.Equal("aggressive", sAlias.Routing.Mode);
+        Assert.Equal("aggressive", store.Load().Routing.Mode);
 
         // Switch back to "medium"
         var (sMed, chMed) = store.SaveConfig(

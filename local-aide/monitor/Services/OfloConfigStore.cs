@@ -765,10 +765,29 @@ public sealed class OfloConfigStore
         if (cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client)
         {
             var c = cfg.Cluster ?? ClusterConfigDto.Default;
-            return c.TransportMode.AllowsWiredLinkLocal()
-                || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+            return TransportAllowsWiredLinkLocal(c.TransportMode, cfg.NetworkLinkMode, c.NetworkLinkMode);
         }
         return false;
+    }
+
+    /// <summary>
+    /// EthernetSwitch and WifiLan never permit RFC 3927 169.254/16, even when
+    /// <see cref="ClusterNetworkLinkMode.Ethernet"/> is the coarse link bucket.
+    /// Auto/Mixed/Direct still allow wired link-local, including a stale Ethernet
+    /// top-level link mode whose transport has not been rewritten yet.
+    /// </summary>
+    internal static bool TransportAllowsWiredLinkLocal(
+        ClusterTransportMode transport,
+        ClusterNetworkLinkMode topLinkMode,
+        ClusterNetworkLinkMode clusterLinkMode)
+    {
+        if (transport is ClusterTransportMode.EthernetSwitch or ClusterTransportMode.WifiLan)
+            return false;
+        if (topLinkMode == ClusterNetworkLinkMode.Wifi || clusterLinkMode == ClusterNetworkLinkMode.Wifi)
+            return false;
+        return transport.AllowsWiredLinkLocal()
+            || topLinkMode == ClusterNetworkLinkMode.Ethernet
+            || clusterLinkMode == ClusterNetworkLinkMode.Ethernet;
     }
 
     public static bool IsEthernetOnlyMode(OfloConfig? cfg)
@@ -1262,7 +1281,7 @@ public sealed class OfloConfigStore
         ClusterNetworkLinkMode canonicalTopLinkMode = effectiveTransportMode.ToNetworkLinkMode();
         bool allowDirectLinkLocalForLanHost =
             cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client
-            && (effectiveTransportMode.AllowsWiredLinkLocal() || canonicalTopLinkMode == ClusterNetworkLinkMode.Ethernet);
+            && TransportAllowsWiredLinkLocal(effectiveTransportMode, canonicalTopLinkMode, canonicalTopLinkMode);
         var cleanHost = cfg.LanHost;
         if (cleanHost != null)
         {

@@ -312,6 +312,9 @@ public partial class NetworkClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
+                _nodeMode = cluster.NodeMode;
+                _contributeHostHardware = cluster.ContributeHostHardware;
+                SelectTransportModeInCombo(cluster.TransportMode);
                 SyncContextWindowFromConfig(cfg);
                 SyncLeaseTtlBoxFromConfig(cfg);
                 UpdateRoleAndLinkToggleVisuals(cfg, cluster);
@@ -964,8 +967,8 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
         var nextCluster = curCluster with
         {
-            NodeMode = _nodeMode,
-            ContributeHostHardware = _contributeHostHardware,
+            NodeMode = curCluster.NodeMode,
+            ContributeHostHardware = curCluster.ContributeHostHardware,
             TransportMode = mode,
             NetworkLinkMode = mode.ToNetworkLinkMode(),
             FastestDrivePolicy = drivePolicy,

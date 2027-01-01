@@ -118,6 +118,7 @@ public sealed class HostAndEthernetModeTests
                 Cluster = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.EthernetSwitch }
             };
             Assert.Equal((false, true, false), LanDiscoveryService.ResolveLinkPolicy(ethSwitchCfg));
+            Assert.False(OfloConfigStore.AllowsWiredLinkLocal(ethSwitchCfg));
 
             // WifiLan MUST disable 169.254.0.0/16 and set wifiOnly=true
             var wifiCfg = OfloConfig.Default with
@@ -137,6 +138,33 @@ public sealed class HostAndEthernetModeTests
                 allowWiredLinkLocal: false,
                 ethernetOnly: false,
                 wifiOnly: true));
+
+        // Switching a paired 169.254 host onto EthernetSwitch must drop the link-local LanHost.
+        string switchDir = CreateTempDir("eth-switch-sanitize");
+        try
+        {
+            var store = new OfloConfigStore(switchDir);
+            var savedDirect = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                LanHost = new LanHostBinding("169.254.44.10", "GPU-SERVER-ETH", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.EthernetDirect }
+            }, projectCompatFiles: false);
+            Assert.NotNull(savedDirect.LanHost);
+
+            var savedSwitch = store.Save(savedDirect with
+            {
+                Cluster = savedDirect.Cluster with { TransportMode = ClusterTransportMode.EthernetSwitch }
+            }, projectCompatFiles: false);
+            Assert.Equal(ClusterTransportMode.EthernetSwitch, savedSwitch.Cluster.TransportMode);
+            Assert.Null(savedSwitch.LanHost);
+            Assert.Equal(EngineTargetMode.ClientUnpaired, OfloConfigStore.ResolveEngineTargetMode(savedSwitch));
+        }
+        finally
+        {
+            try { Directory.Delete(switchDir, true); } catch { }
+        }
     }
 
     [Fact]
