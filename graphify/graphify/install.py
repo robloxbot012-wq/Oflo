@@ -1552,14 +1552,18 @@ def _antigravity_install(project_dir: Path) -> None:
     print("codebase questions. Run /graphify first to build the graph.")
     print()
     print(
-        "To enable full MCP architecture navigation, add this to ~/.gemini/antigravity/mcp_config.json:"
+        "To enable full MCP architecture navigation, add this to ~/.gemini/config/mcp_config.json:"
     )
-    print('  "graphify": {')
-    print('    "command": "uv",')
+    print("{")
+    print('  "mcpServers": {')
+    print('    "graphify": {')
+    print('      "command": "uv",')
     print(
-        '    "args": ["run", "--with", "graphifyy", "--with", "mcp", "-m", "graphify.serve", "${workspace.path}/graphify-out/graph.json"]'
+        '      "args": ["run", "--with", "graphifyy", "--with", "mcp", "-m", "graphify.serve", "${workspace.path}/graphify-out/graph.json"]'
     )
+    print("    }")
     print("  }")
+    print("}")
 def _antigravity_uninstall(project_dir: Path, *, project: bool = False) -> None:
     """Remove graphify Antigravity rules, workflow, and skill files."""
     # Remove rules file

@@ -1,4 +1,6 @@
 use super::*;
+use std::path::Path;
+use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
@@ -335,4 +337,51 @@ fn oflo_engine_args_omit_legacy_cuda_device_and_skip_ggml_rpc_dll_checks() {
         !args.iter().any(|a| a == "--device" || a == "CUDA0"),
         "oflo-engine auto-probes GPUs and falls back to CPU without --device CUDA0: {args:?}"
     );
+}
+
+#[test]
+fn connect_host_for_upstream_remaps_wildcard_and_localhost_to_loopback() {
+    assert_eq!(connect_host_for_upstream("0.0.0.0"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("::"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("[::]"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("localhost"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("LOCALHOST"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("::1"), "127.0.0.1");
+    assert_eq!(connect_host_for_upstream("192.168.137.1"), "192.168.137.1");
+    assert_eq!(
+        format_upstream_http_base("0.0.0.0", 11436),
+        "http://127.0.0.1:11436"
+    );
+    assert_eq!(
+        format_upstream_http_base("2001:db8::1", 11436),
+        "http://[2001:db8::1]:11436"
+    );
+}
+
+#[test]
+fn apply_jstack_router_connection_env_pins_connect_host_and_ports() {
+    let mut cmd = Command::new("jstack-router");
+    apply_jstack_router_connection_env(
+        &mut cmd,
+        Path::new("/tmp/engine-config.json"),
+        "0.0.0.0",
+        11434,
+        "0.0.0.0",
+        11436,
+        7,
+    );
+    let envs: std::collections::HashMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(envs.get("LOCAL_AIDE_ENGINE_HOST").map(String::as_str), Some("127.0.0.1"));
+    assert_eq!(envs.get("LOCAL_AIDE_ENGINE_PORT").map(String::as_str), Some("11436"));
+    assert_eq!(envs.get("LOCAL_AIDE_ROUTER_PORT").map(String::as_str), Some("11434"));
+    assert_eq!(envs.get("LOCAL_AIDE_ROUTER_HOST").map(String::as_str), Some("0.0.0.0"));
+    assert_eq!(envs.get("OFLO_DAEMON_EPOCH").map(String::as_str), Some("7"));
 }
