@@ -479,6 +479,30 @@ impl OfloConfigStore {
         self.rotate_host_auth_token_unlocked()
     }
 
+    /// Clears the paired remote host binding and `paired_host_token` while preserving
+    /// `last_known_lan_host` so an unpaired Client/Cluster PC can still show reconnect history.
+    pub fn unpair_client(&self, project_compat_files: bool) -> io::Result<OfloConfig> {
+        let current = self.load();
+        let preserved_last = current
+            .lan_host
+            .clone()
+            .or_else(|| current.last_known_lan_host.clone());
+        let mut updated = current.clone();
+        updated.role = if current.role == OfloRole::Cluster {
+            OfloRole::Cluster
+        } else {
+            OfloRole::Client
+        };
+        updated.lan_host = None;
+        updated.last_known_lan_host = preserved_last;
+        let mut secrets = self.load_secrets();
+        if !secrets.paired_host_token.is_empty() {
+            secrets.paired_host_token.clear();
+            self.save_secrets(&secrets)?;
+        }
+        Ok(self.save(updated, project_compat_files)?.config)
+    }
+
     pub fn rotate_host_auth_token(&self) -> io::Result<String> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.rotate_host_auth_token_unlocked()

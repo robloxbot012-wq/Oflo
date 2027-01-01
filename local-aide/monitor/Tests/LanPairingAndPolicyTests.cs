@@ -753,4 +753,79 @@ public sealed class LanPairingAndPolicyTests
         Assert.Equal(1.25, parsed.DpoRewardMargin);
         Assert.Equal(0.81, parsed.DpoWinAccuracy);
     }
+
+    [Fact]
+    public async Task LanUnpair_DoesNotDropOtherClientsBySharedHostName()
+    {
+        string tempDir = CreateTempDir("unpair-name");
+        try
+        {
+            var store = new OfloConfigStore(Path.Combine(tempDir, "state"), repoRootOverride: tempDir);
+            var pairing = new LanPairingManager(store);
+            pairing.StartPairing();
+            var first = pairing.ClaimPin(IPAddress.Parse("192.168.50.10"), pairing.GetActivePinInfo().Pin, "SHARED-PC");
+            Assert.Equal(PairClaimOutcome.Success, first.Outcome);
+            pairing.StartPairing();
+            var second = pairing.ClaimPin(IPAddress.Parse("192.168.50.11"), pairing.GetActivePinInfo().Pin, "SHARED-PC");
+            Assert.Equal(PairClaimOutcome.Success, second.Outcome);
+            Assert.Equal(2, pairing.GetPairedClients().Count);
+
+            using var srv = new LanStatsServer(
+                new TelemetryStore(Path.Combine(tempDir, "state")),
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: store,
+                pairingManager: pairing)
+            {
+                RemoteIpResolverOverride = _ => IPAddress.Parse("192.168.50.10")
+            };
+            srv.Start();
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            using var unpairReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{srv.BoundPort}/oflo/pair/unpair")
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new PairUnpairRequest("SHARED-PC", "host-shared-pc")),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            unpairReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", first.Response!.Token);
+            using var unpairResp = await http.SendAsync(unpairReq);
+            Assert.Equal(HttpStatusCode.OK, unpairResp.StatusCode);
+
+            var remaining = pairing.GetPairedClients();
+            Assert.Single(remaining);
+            Assert.Equal("192.168.50.11", remaining[0].RemoteIp);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ServerUnpair_PersistsRevokedIpAcrossPairingManagerReload()
+    {
+        string tempDir = CreateTempDir("revoke-persist");
+        try
+        {
+            string stateDir = Path.Combine(tempDir, "state");
+            var store = new OfloConfigStore(stateDir, repoRootOverride: tempDir);
+            var pairing = new LanPairingManager(store);
+            var started = pairing.StartPairing();
+            var claimed = pairing.ClaimPin(IPAddress.Parse("192.168.50.77"), started.Pin, "Laptop-Z");
+            Assert.Equal(PairClaimOutcome.Success, claimed.Outcome);
+
+            Assert.Equal(1, pairing.RemovePairedClient("192.168.50.77", "Laptop-Z", markIpRevoked: true));
+            Assert.True(pairing.IsRemoteIpRevoked(IPAddress.Parse("192.168.50.77")));
+
+            var reloaded = new LanPairingManager(store);
+            Assert.True(reloaded.IsRemoteIpRevoked(IPAddress.Parse("192.168.50.77")));
+            Assert.Empty(reloaded.GetPairedClients());
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

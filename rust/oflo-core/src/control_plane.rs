@@ -1305,7 +1305,26 @@ fn check_control_plane_auth(
         LanAddressPolicy::loopback_only()
     };
     let expected = st.config_store.load_secrets().host_auth_token;
-    lan_policy::check_policy_oflo_auth(policy, remote.ip(), headers, Some(expected.as_str()))
+    lan_policy::check_policy_oflo_auth(policy, remote.ip(), headers, Some(expected.as_str()))?;
+    if !lan_policy::is_loopback(remote.ip()) && st.pairing.is_remote_ip_revoked(remote.ip()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "client_unpaired" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn loopback_only_pairing_admin(addr: SocketAddr) -> Result<(), Response> {
+    if !lan_policy::is_loopback(addr.ip()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "loopback_only" })),
+        )
+            .into_response());
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1351,9 +1370,172 @@ pub async fn handle_pair_claim(
         }
         _ => {
             let status = StatusCode::from_u16(result.status_code).unwrap_or(StatusCode::UNAUTHORIZED);
-            (status, Json(json!({ "ok": false, "error": result.error }))).into_response()
+            let mut resp =
+                (status, Json(json!({ "ok": false, "error": result.error }))).into_response();
+            if let Some(secs) = result.retry_after_seconds {
+                if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert("Retry-After", val);
+                }
+            }
+            resp
         }
     }
+}
+
+/// Loopback-only `POST /pair/start` so the authoritative `:11438` daemon can open a PIN window.
+pub async fn handle_pair_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = loopback_only_pairing_admin(addr) {
+        return resp;
+    }
+    let bound_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    Json(st.pairing.start_pairing(DEFAULT_ROUTER_PORT, bound_port)).into_response()
+}
+
+fn parse_unpair_request(body: &Bytes) -> crate::models::PairUnpairRequest {
+    if body.is_empty() {
+        return crate::models::PairUnpairRequest::default();
+    }
+    serde_json::from_slice(body).unwrap_or_default()
+}
+
+fn apply_pair_unpair(
+    st: &ClusterSupervisorState,
+    remote_ip: std::net::IpAddr,
+    req: &crate::models::PairUnpairRequest,
+    mark_ip_revoked: bool,
+    allow_named_target: bool,
+) -> crate::models::PairUnpairResponse {
+    let caller_ip = lan_policy::normalize_ip(remote_ip);
+    let loopback = lan_policy::is_loopback(caller_ip);
+    let requested_ip = req
+        .remote_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_ip = if loopback {
+        requested_ip
+            .map(str::to_string)
+            .unwrap_or_else(|| caller_ip.to_string())
+    } else {
+        caller_ip.to_string()
+    };
+    let match_ip = if effective_ip == "127.0.0.1" || effective_ip == "::1" {
+        None
+    } else {
+        Some(effective_ip.as_str())
+    };
+    // LAN callers may only drop their own IP record. Loopback admin (or named
+    // remove-client) may also target by client name / id.
+    let match_name = if allow_named_target || loopback {
+        req.client_name.as_deref()
+    } else {
+        None
+    };
+    let match_id = if allow_named_target || loopback {
+        req.client_id.as_deref()
+    } else {
+        None
+    };
+    let removed = st.pairing.remove_paired_client(
+        match_ip,
+        match_name,
+        match_id,
+        mark_ip_revoked,
+    );
+    st.remove_host_contributions_for_unpair(match_ip, req.node_id.as_deref(), match_name);
+    crate::models::PairUnpairResponse {
+        ok: true,
+        unpaired: true,
+        removed_count: removed,
+    }
+}
+
+/// Authenticated client-initiated unpair. Does not revoke the IP so the same PC can re-pair.
+pub async fn handle_pair_unpair(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_control_plane_auth(&st, addr, &headers) {
+        return resp;
+    }
+    if !lan_policy::is_loopback(addr.ip()) {
+        st.pairing.touch_client_last_seen(addr.ip());
+    }
+    let req = parse_unpair_request(&body);
+    Json(apply_pair_unpair(&st, addr.ip(), &req, false, false)).into_response()
+}
+
+/// Loopback-only admin removal of one paired client; marks the IP revoked until re-pair.
+pub async fn handle_pair_remove_client(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = loopback_only_pairing_admin(addr) {
+        return resp;
+    }
+    let req = parse_unpair_request(&body);
+    Json(apply_pair_unpair(&st, addr.ip(), &req, true, true)).into_response()
+}
+
+/// Loopback-only revoke-all: rotate host token and drop every paired client.
+pub async fn handle_pair_revoke(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = loopback_only_pairing_admin(addr) {
+        return resp;
+    }
+    let revoked = st.pairing.revoke_all_clients();
+    st.clear_all_host_contributions();
+    Json(crate::models::OfloRevokeResponse {
+        ok: true,
+        revoked_clients: revoked,
+        token_rotated: true,
+    })
+    .into_response()
+}
+
+pub async fn handle_pair_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_control_plane_auth(&st, addr, &headers) {
+        return resp;
+    }
+    if !lan_policy::is_loopback(addr.ip()) {
+        if st.pairing.is_remote_ip_revoked(addr.ip()) || !st.pairing.is_paired_remote_ip(addr.ip())
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "client_unpaired" })),
+            )
+                .into_response();
+        }
+        st.pairing.touch_client_last_seen(addr.ip());
+    }
+    let cfg = st.config_store.load();
+    let allow_ll = crate::config::allows_wired_link_local(&cfg)
+        || st.has_physical_wired_link_local_nic();
+    let raw_ips = lan_policy::get_local_cluster_ips(
+        cfg.cluster.transport_mode,
+        cfg.cluster.preferred_nic_name.as_deref(),
+    );
+    let lan_ips = lan_policy::filter_advertisable_peer_ips(&raw_ips, allow_ll);
+    Json(crate::models::PairStatusResponse {
+        ok: true,
+        paired: true,
+        host_name: live_os_machine_name(),
+        paired_client_count: st.pairing.get_paired_clients().len(),
+        lan_ips,
+    })
+    .into_response()
 }
 
 pub async fn handle_oflo_info(

@@ -384,6 +384,58 @@ impl OfloControlClient {
         res
     }
 
+    pub async fn notify_unpair(
+        &self,
+        host_ip: &str,
+        monitor_port: u16,
+        bearer: Option<&str>,
+        client_name: Option<&str>,
+        node_id: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<crate::models::PairUnpairResponse> {
+        let req = crate::models::PairUnpairRequest {
+            client_name: client_name.map(str::to_string),
+            node_id: node_id.map(str::to_string),
+            client_id: None,
+            remote_ip: None,
+        };
+        let port = if monitor_port > 0 { monitor_port } else { 11435 };
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/pair/unpair",
+            Some(&req),
+            true,
+            host_ip,
+            port,
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    pub async fn check_pair_status(
+        &self,
+        host_ip: &str,
+        monitor_port: u16,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<crate::models::PairStatusResponse> {
+        let port = if monitor_port > 0 { monitor_port } else { 11435 };
+        self.send_cluster_json(
+            reqwest::Method::GET,
+            "/oflo/pair/status",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            port,
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
     pub async fn get_config(
         &self,
         host_ip: Option<&str>,

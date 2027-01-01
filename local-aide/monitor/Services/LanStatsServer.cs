@@ -1155,24 +1155,28 @@ public sealed partial class LanStatsServer : IDisposable
         catch { }
 
         IPAddress? effectiveIp = remoteIp;
+        bool loopbackCaller = IsLoopbackIp(remoteIp);
         if (!string.IsNullOrWhiteSpace(req?.RemoteIp) && IPAddress.TryParse(req.RemoteIp.Trim(), out var parsedOverride))
         {
-            if (IsLoopbackIp(remoteIp))
+            if (loopbackCaller)
                 effectiveIp = parsedOverride;
         }
         string ipStr = effectiveIp != null
             ? (effectiveIp.IsIPv4MappedToIPv6 ? effectiveIp.MapToIPv4() : effectiveIp).ToString()
             : "";
 
+        // LAN callers may only unpair their own IP. Matching by client name would let
+        // one paired PC drop a different machine that happens to share a hostname.
+        bool allowNamedTarget = loopbackCaller || markIpRevoked;
         int removedClients = PairingManager?.RemovePairedClient(
             remoteIp: string.Equals(ipStr, "127.0.0.1", StringComparison.Ordinal) ? null : ipStr,
-            clientName: req?.ClientName,
-            clientId: req?.ClientId,
+            clientName: allowNamedTarget ? req?.ClientName : null,
+            clientId: allowNamedTarget ? req?.ClientId : null,
             markIpRevoked: markIpRevoked) ?? 0;
         RemoveHostContribution(
             string.Equals(ipStr, "127.0.0.1", StringComparison.Ordinal) ? null : effectiveIp,
             nodeId: req?.NodeId,
-            machineName: req?.ClientName);
+            machineName: allowNamedTarget ? req?.ClientName : null);
 
         return ("200 OK", JsonSerializer.Serialize(new PairUnpairResponse(true, true, removedClients)));
     }
@@ -5513,6 +5517,13 @@ public sealed partial class LanStatsServer : IDisposable
                     }
                     if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/pair/status")
                     {
+                        if (!IsLoopbackIp(remoteIp)
+                            && PairingManager != null
+                            && (PairingManager.IsRemoteIpRevoked(remoteIp) || !PairingManager.IsRemoteIpPaired(remoteIp)))
+                        {
+                            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+                            return;
+                        }
                         if (!IsLoopbackIp(remoteIp))
                             PairingManager?.TouchClientLastSeen(remoteIp);
                         var curCfg = OfloConfigStore?.Load();

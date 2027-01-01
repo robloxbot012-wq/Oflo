@@ -4,7 +4,7 @@ use crate::models::{ActivePinInfo, PairClaimResponse, PairStartResponse, PairedC
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use rustc_hash::FxHashMap;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -42,6 +42,7 @@ struct PairingState {
     failed_claim_count: u32,
     ip_attempt_windows: FxHashMap<String, VecDeque<DateTime<Utc>>>,
     paired_clients: Vec<PairedClientRecord>,
+    revoked_client_ips: HashSet<String>,
 }
 
 /// Manages Host-side LAN pairing PIN lifecycle:
@@ -55,22 +56,27 @@ struct PairingState {
 pub struct LanPairingManager {
     config_store: Arc<OfloConfigStore>,
     paired_clients_path: PathBuf,
+    revoked_clients_path: PathBuf,
     state: Mutex<PairingState>,
 }
 
 impl LanPairingManager {
     pub fn new(config_store: Arc<OfloConfigStore>) -> Self {
         let paired_clients_path = config_store.state_dir().join("paired-clients.json");
+        let revoked_clients_path = config_store.state_dir().join("revoked-clients.json");
         let paired_clients = load_paired_clients(&paired_clients_path);
+        let revoked_client_ips = load_revoked_client_ips(&revoked_clients_path);
         Self {
             config_store,
             paired_clients_path,
+            revoked_clients_path,
             state: Mutex::new(PairingState {
                 active_pin: None,
                 pin_expires_at: None,
                 failed_claim_count: 0,
                 ip_attempt_windows: FxHashMap::default(),
                 paired_clients,
+                revoked_client_ips,
             }),
         }
     }
@@ -160,7 +166,11 @@ impl LanPairingManager {
             expires_at_utc: expires_at,
             lan_ips,
             host_name: cfg.machine_name,
-            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            monitor_port: if monitor_port > 0 {
+                monitor_port
+            } else {
+                11435
+            },
             router_port: if router_port > 0 { router_port } else { 11434 },
         }
     }
@@ -237,7 +247,9 @@ impl LanPairingManager {
             return PairClaimResult {
                 outcome: PairClaimOutcome::RateLimited,
                 status_code: 429,
-                error: format!("Too many pairing attempts from {ip_key}. Try again in {retry_after}s."),
+                error: format!(
+                    "Too many pairing attempts from {ip_key}. Try again in {retry_after}s."
+                ),
                 response: None,
                 paired_client: None,
                 retry_after_seconds: Some(retry_after),
@@ -263,14 +275,15 @@ impl LanPairingManager {
             return PairClaimResult {
                 outcome: PairClaimOutcome::PinExpired,
                 status_code: 401,
-                error: "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC.".to_string(),
+                error: "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC."
+                    .to_string(),
                 response: None,
                 paired_client: None,
                 retry_after_seconds: None,
             };
         }
 
-        let candidate = submitted_pin.trim();
+        let candidate = normalize_submitted_pin(submitted_pin);
         if !constant_time_eq(active_pin.as_bytes(), candidate.as_bytes()) {
             st.failed_claim_count += 1;
             if st.failed_claim_count >= MAX_TOTAL_FAILED_CLAIMS {
@@ -297,10 +310,15 @@ impl LanPairingManager {
             };
         }
 
-        // Single-use burn immediately inside lock
+        // Single-use burn immediately inside lock; valid claims clear rate-limit
+        // and revocation state for this IP so rapid pair/unpair/re-pair stays open.
         st.active_pin = None;
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
+        st.ip_attempt_windows.remove(&ip_key);
+        if st.revoked_client_ips.remove(&ip_key) {
+            save_revoked_client_ips(&self.revoked_clients_path, &st.revoked_client_ips);
+        }
 
         let mut token = self
             .config_store
@@ -344,7 +362,11 @@ impl LanPairingManager {
             lan_ip: host_lan_ip,
             lan_ips: host_lan_ips,
             router_port: if router_port > 0 { router_port } else { 11434 },
-            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            monitor_port: if monitor_port > 0 {
+                monitor_port
+            } else {
+                11435
+            },
             paired_at_utc: now,
             config: cfg,
         };
@@ -433,7 +455,10 @@ impl LanPairingManager {
         let mut updated = false;
         for client in &mut st.paired_clients {
             if client.remote_ip.eq_ignore_ascii_case(&ip_str)
-                && now.signed_duration_since(client.last_seen_utc).num_seconds() >= 30
+                && now
+                    .signed_duration_since(client.last_seen_utc)
+                    .num_seconds()
+                    >= 30
             {
                 client.last_seen_utc = now;
                 updated = true;
@@ -447,13 +472,95 @@ impl LanPairingManager {
     pub fn revoke_all_clients(&self) -> usize {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let revoked = st.paired_clients.len();
+        let revoked_ips: Vec<String> = st
+            .paired_clients
+            .iter()
+            .map(|c| c.remote_ip.trim().to_string())
+            .filter(|ip| !ip.is_empty())
+            .collect();
+        for ip in revoked_ips {
+            st.revoked_client_ips.insert(ip);
+        }
         st.paired_clients.clear();
         st.active_pin = None;
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
         let _ = self.config_store.rotate_host_auth_token();
         save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        save_revoked_client_ips(&self.revoked_clients_path, &st.revoked_client_ips);
         revoked
+    }
+
+    pub fn is_remote_ip_revoked(&self, remote_ip: IpAddr) -> bool {
+        let ip_str = lan_policy::normalize_ip(remote_ip).to_string();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.revoked_client_ips.contains(&ip_str)
+    }
+
+    pub fn is_paired_remote_ip(&self, remote_ip: IpAddr) -> bool {
+        let ip_str = lan_policy::normalize_ip(remote_ip).to_string();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paired_clients
+            .iter()
+            .any(|c| c.remote_ip.eq_ignore_ascii_case(&ip_str))
+    }
+
+    /// Removes paired client records matching IP, name, or id.
+    /// When `mark_ip_revoked` is true the IP stays blocked until a fresh PIN claim.
+    pub fn remove_paired_client(
+        &self,
+        remote_ip: Option<&str>,
+        client_name: Option<&str>,
+        client_id: Option<&str>,
+        mark_ip_revoked: bool,
+    ) -> usize {
+        let clean_ip = remote_ip.unwrap_or("").trim().to_string();
+        let clean_ip = clean_ip
+            .parse::<IpAddr>()
+            .map(|ip| lan_policy::normalize_ip(ip).to_string())
+            .unwrap_or(clean_ip);
+        let clean_name = client_name.unwrap_or("").trim().to_string();
+        let clean_id = client_id.unwrap_or("").trim().to_string();
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = Vec::with_capacity(st.paired_clients.len());
+        let mut removed = 0usize;
+        let mut revoked_changed = false;
+        let mut newly_revoked = Vec::new();
+        for client in st.paired_clients.drain(..) {
+            let matched = (!clean_id.is_empty() && client.id.eq_ignore_ascii_case(&clean_id))
+                || (!clean_ip.is_empty() && client.remote_ip.eq_ignore_ascii_case(&clean_ip))
+                || (!clean_name.is_empty() && client.client_name.eq_ignore_ascii_case(&clean_name));
+            if matched {
+                removed += 1;
+                if mark_ip_revoked && !client.remote_ip.trim().is_empty() {
+                    newly_revoked.push(client.remote_ip.trim().to_string());
+                }
+            } else {
+                kept.push(client);
+            }
+        }
+        st.paired_clients = kept;
+        if !newly_revoked.is_empty() {
+            for ip in newly_revoked {
+                st.revoked_client_ips.insert(ip);
+            }
+            revoked_changed = true;
+        }
+        if mark_ip_revoked
+            && !clean_ip.is_empty()
+            && !clean_ip.eq_ignore_ascii_case("127.0.0.1")
+            && st.revoked_client_ips.insert(clean_ip)
+        {
+            revoked_changed = true;
+        }
+        if removed > 0 {
+            save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        }
+        if revoked_changed {
+            save_revoked_client_ips(&self.revoked_clients_path, &st.revoked_client_ips);
+        }
+        removed
     }
 }
 
@@ -512,6 +619,31 @@ fn save_paired_clients(path: &std::path::Path, clients: &[PairedClientRecord]) {
     if let Ok(json) = serde_json::to_string_pretty(clients) {
         let _ = write_atomic(path, &(json + "\n"));
     }
+}
+
+fn load_revoked_client_ips(path: &PathBuf) -> HashSet<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ip| ip.trim().to_string())
+        .filter(|ip| !ip.is_empty())
+        .collect()
+}
+
+fn save_revoked_client_ips(path: &std::path::Path, ips: &HashSet<String>) {
+    let mut list: Vec<&String> = ips.iter().collect();
+    list.sort();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = write_atomic(path, &(json + "\n"));
+    }
+}
+
+fn normalize_submitted_pin(pin: &str) -> String {
+    pin.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
 }
 
 fn resolve_host_lan_ip_for_client(client_ip: IpAddr) -> String {
@@ -601,5 +733,55 @@ mod host_direct_ethernet_pairing_tests {
             11435,
         );
         assert_eq!(ll_blocked.outcome, PairClaimOutcome::ForbiddenIp);
+    }
+
+    #[test]
+    fn formatted_pin_claim_succeeds_and_rapid_repair_is_not_rate_limited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let client_ip: std::net::IpAddr = "192.168.50.30".parse().unwrap();
+
+        for i in 0..8 {
+            let started = mgr.start_pairing(11434, 11435);
+            let submitted = if i % 2 == 0 {
+                format!("{} {}", &started.pin[..3], &started.pin[3..])
+            } else {
+                started.pin.clone()
+            };
+            let claimed = mgr.claim_pin(client_ip, &submitted, "DESKTOP-HOST", 11434, 11435);
+            assert_eq!(
+                claimed.outcome,
+                PairClaimOutcome::Success,
+                "cycle {i} claim failed: {}",
+                claimed.error
+            );
+            assert_eq!(mgr.get_paired_clients().len(), 1);
+            let removed =
+                mgr.remove_paired_client(Some("192.168.50.30"), Some("DESKTOP-HOST"), None, false);
+            assert_eq!(removed, 1);
+            assert!(mgr.get_paired_clients().is_empty());
+        }
+    }
+
+    #[test]
+    fn server_unpair_revokes_ip_across_manager_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let started = mgr.start_pairing(11434, 11435);
+        let client_ip: std::net::IpAddr = "192.168.50.44".parse().unwrap();
+        let claimed = mgr.claim_pin(client_ip, &started.pin, "Laptop-A", 11434, 11435);
+        assert_eq!(claimed.outcome, PairClaimOutcome::Success);
+        assert_eq!(
+            mgr.remove_paired_client(Some("192.168.50.44"), Some("Laptop-A"), None, true),
+            1
+        );
+        assert!(mgr.is_remote_ip_revoked(client_ip));
+        assert!(!mgr.is_paired_remote_ip(client_ip));
+
+        let reloaded = LanPairingManager::new(store);
+        assert!(reloaded.is_remote_ip_revoked(client_ip));
+        assert!(reloaded.get_paired_clients().is_empty());
     }
 }

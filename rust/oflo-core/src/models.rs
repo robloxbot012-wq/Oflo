@@ -1041,6 +1041,41 @@ pub struct OfloRevokeResponse {
     pub token_rotated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PairUnpairRequest {
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub remote_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairUnpairResponse {
+    pub ok: bool,
+    pub unpaired: bool,
+    #[serde(default)]
+    pub removed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairStatusResponse {
+    pub ok: bool,
+    pub paired: bool,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub paired_client_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ips: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfloModelsResponse {

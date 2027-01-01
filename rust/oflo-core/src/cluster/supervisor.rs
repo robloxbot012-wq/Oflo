@@ -2702,6 +2702,42 @@ impl ClusterSupervisorState {
         earliest
     }
 
+    /// Drops live GPU contribution rows for an unpaired Host PC so cluster metrics
+    /// stop counting that machine immediately.
+    pub fn remove_host_contributions_for_unpair(
+        &self,
+        remote_ip: Option<&str>,
+        node_id: Option<&str>,
+        machine_name: Option<&str>,
+    ) -> usize {
+        let clean_ip = remote_ip.unwrap_or("").trim();
+        let clean_node = node_id.unwrap_or("").trim();
+        let clean_machine = machine_name.unwrap_or("").trim();
+        let mut map = self
+            .host_contributions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|key, entry| {
+            let match_node = !clean_node.is_empty()
+                && (key.eq_ignore_ascii_case(clean_node)
+                    || entry.node.node_id.eq_ignore_ascii_case(clean_node));
+            let match_machine = !clean_machine.is_empty()
+                && entry.node.machine_name.eq_ignore_ascii_case(clean_machine);
+            let match_ip =
+                !clean_ip.is_empty() && entry.lan_ip.eq_ignore_ascii_case(clean_ip);
+            !(match_node || match_machine || match_ip)
+        });
+        before.saturating_sub(map.len())
+    }
+
+    pub fn clear_all_host_contributions(&self) {
+        self.host_contributions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Removes any reported Host GPU contributions whose 30s TTL has expired.
     pub fn prune_expired_host_contributions(&self, now: DateTime<Utc>) -> usize {
         let mut map = self
@@ -5434,6 +5470,23 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
     Router::new()
         // Authoritative Control Plane v3 routes (:11438)
         .route("/pair/claim", post(crate::control_plane::handle_pair_claim))
+        .route("/pair/start", post(crate::control_plane::handle_pair_start))
+        .route(
+            "/oflo/pair/unpair",
+            post(crate::control_plane::handle_pair_unpair),
+        )
+        .route(
+            "/oflo/pair/status",
+            get(crate::control_plane::handle_pair_status),
+        )
+        .route(
+            "/oflo/pair/revoke",
+            post(crate::control_plane::handle_pair_revoke),
+        )
+        .route(
+            "/oflo/pair/remove-client",
+            post(crate::control_plane::handle_pair_remove_client),
+        )
         .route("/oflo/info", get(crate::control_plane::handle_oflo_info))
         .route(
             "/oflo/routing",

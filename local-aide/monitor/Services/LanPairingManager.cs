@@ -72,6 +72,7 @@ public sealed class LanPairingManager
     private readonly object _gate = new();
     private readonly OfloConfigStore _configStore;
     private readonly string _pairedClientsPath;
+    private readonly string _revokedClientsPath;
     private readonly Dictionary<string, Queue<DateTimeOffset>> _ipAttemptWindows = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _revokedClientIps = new(StringComparer.OrdinalIgnoreCase);
     private List<PairedClientRecord> _pairedClients = new();
@@ -88,7 +89,10 @@ public sealed class LanPairingManager
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _pairedClientsPath = Path.Combine(configStore.StateDir, "paired-clients.json");
+        _revokedClientsPath = Path.Combine(configStore.StateDir, "revoked-clients.json");
         _pairedClients = LoadPairedClientsFromDisk();
+        foreach (var ip in LoadRevokedClientIpsFromDisk())
+            _revokedClientIps.Add(ip);
     }
 
     private DateTimeOffset UtcNow() => UtcNowOverride?.Invoke() ?? DateTimeOffset.UtcNow;
@@ -283,6 +287,7 @@ public sealed class LanPairingManager
                     _failedClaimCount = 0;
                     _ipAttemptWindows.Remove(ipKey);
                     _revokedClientIps.Remove(ipKey);
+                    SaveRevokedClientIpsUnsafe();
                     stateChanged = true;
 
                     // Issue 256-bit Bearer token via DPAPI-backed OfloConfigStore
@@ -408,6 +413,17 @@ public sealed class LanPairingManager
         }
     }
 
+    public bool IsRemoteIpPaired(IPAddress? remoteIp)
+    {
+        if (remoteIp == null) return false;
+        if (remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
+        string ipStr = remoteIp.ToString();
+        lock (_gate)
+        {
+            return _pairedClients.Any(c => string.Equals(c.RemoteIp, ipStr, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
     /// <summary>
     /// Removes a specific paired client (called either when the remote Host/Client notifies
     /// POST /oflo/pair/unpair, or when the Server owner clicks [ UNPAIR ] on that client row).
@@ -448,6 +464,8 @@ public sealed class LanPairingManager
             {
                 _revokedClientIps.Add(cleanIp);
             }
+            if (markIpRevoked)
+                SaveRevokedClientIpsUnsafe();
         }
 
         if (removed > 0)
@@ -477,6 +495,7 @@ public sealed class LanPairingManager
             _failedClaimCount = 0;
             _configStore.RotateHostAuthToken();
             SavePairedClientsUnsafe();
+            SaveRevokedClientIpsUnsafe();
         }
 
         PairingStateChanged?.Invoke();
@@ -577,6 +596,63 @@ public sealed class LanPairingManager
         catch (Exception ex)
         {
             Trace.WriteLine($"[LanPairingManager] SavePairedClients failed ({_pairedClientsPath}): {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static bool IsValidRevokedClientsJson(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(raw, JsonOpts) != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private List<string> LoadRevokedClientIpsFromDisk()
+    {
+        try
+        {
+            if (AtomicFileStore.TryReadTextWithRecovery(
+                    _revokedClientsPath,
+                    IsValidRevokedClientsJson,
+                    out string? raw,
+                    out _,
+                    out _)
+                && !string.IsNullOrWhiteSpace(raw))
+            {
+                var parsed = JsonSerializer.Deserialize<List<string>>(raw, JsonOpts);
+                if (parsed != null)
+                {
+                    return parsed
+                        .Where(ip => !string.IsNullOrWhiteSpace(ip))
+                        .Select(ip => ip.Trim())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LanPairingManager] LoadRevokedClients failed ({_revokedClientsPath}): {ex.GetType().Name}: {ex.Message}");
+        }
+        return new List<string>();
+    }
+
+    private void SaveRevokedClientIpsUnsafe()
+    {
+        try
+        {
+            var list = _revokedClientIps.OrderBy(ip => ip, StringComparer.OrdinalIgnoreCase).ToList();
+            string json = JsonSerializer.Serialize(list, JsonOpts);
+            AtomicFileStore.WriteTextAtomic(_revokedClientsPath, json, IsValidRevokedClientsJson);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[LanPairingManager] SaveRevokedClients failed ({_revokedClientsPath}): {ex.GetType().Name}: {ex.Message}");
         }
     }
 

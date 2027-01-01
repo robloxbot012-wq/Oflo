@@ -431,6 +431,48 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
     let tr_saved = authed_client.apply_training_config(&tr, None, None, None).await;
     assert!(tr_saved.ok);
 
+    // Authoritative :11438 must expose pair status + client unpair (claim advertises this port).
+    let token = client_store.load_secrets().paired_host_token.clone();
+    let pair_status = authed_client
+        .check_pair_status("127.0.0.1", port, Some(token.as_str()), false)
+        .await;
+    assert!(
+        pair_status.ok,
+        "GET /oflo/pair/status failed: {}",
+        pair_status.error
+    );
+    assert!(pair_status.data.unwrap().paired);
+    let unpaired = authed_client
+        .notify_unpair(
+            "127.0.0.1",
+            port,
+            Some(token.as_str()),
+            Some("ClientLaptop"),
+            None,
+            false,
+        )
+        .await;
+    assert!(
+        unpaired.ok,
+        "POST /oflo/pair/unpair failed: {}",
+        unpaired.error
+    );
+    assert!(pairing.get_paired_clients().is_empty());
+    let local_unpaired = client_store.unpair_client(false).unwrap();
+    assert!(local_unpaired.lan_host.is_none());
+    assert_eq!(
+        local_unpaired
+            .last_known_lan_host
+            .as_ref()
+            .map(|h| h.ip.as_str()),
+        Some("127.0.0.1")
+    );
+    assert!(client_store
+        .load_secrets()
+        .paired_host_token
+        .trim()
+        .is_empty());
+
     let _ = shutdown_tx.send(());
     let _ = srv_handle.await;
 }
