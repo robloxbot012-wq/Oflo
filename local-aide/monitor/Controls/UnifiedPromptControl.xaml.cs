@@ -244,9 +244,9 @@ public partial class UnifiedPromptControl : UserControl
     private void ApplyControlPlaneSnapshot(ControlPlaneSnapshot snap)
     {
         if (!IsInitialized || snap == null) return;
-        if (snap.Models is { Count: > 0 })
+        if (snap.Models != null)
         {
-            PopulateModelPicker(snap.Models, snap.ActiveModelId);
+            PopulateModelPicker(snap.Models, snap.ActiveModelId ?? "");
         }
         else if (!string.IsNullOrWhiteSpace(snap.ActiveModelId))
         {

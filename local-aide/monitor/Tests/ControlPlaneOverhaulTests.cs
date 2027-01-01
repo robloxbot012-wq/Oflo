@@ -675,6 +675,80 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
         Assert.Equal(15UL, deltaEv.StateVersion);
     }
 
+    [Fact]
+    public void ApplyControlPlaneEvent_ReadyDelta_ClearsStaleLastErrorAndActiveModel()
+    {
+        var stateDir = Path.Combine(_root, "stale-ctrl");
+        Directory.CreateDirectory(stateDir);
+        var store = new OfloConfigStore(stateDir);
+        using var poller = new StatsPoller(new TelemetryStore(stateDir), store);
+
+        poller.ApplyControlPlaneEvent(new ControlPlaneSseEvent(
+            EventId: "1",
+            EventType: "snapshot",
+            StateVersion: 1,
+            CatalogVersion: 1,
+            Snapshot: new ControlPlaneSnapshot(
+                StateVersion: 1,
+                Role: ConnectivityRole.Standalone,
+                Readiness: InferenceReadiness.Degraded,
+                ControlOnline: true,
+                ActiveModelId: "gguf/OldModel",
+                LastError: "previous engine fault",
+                UpdatedUtc: DateTimeOffset.UtcNow)));
+
+        Assert.Equal("previous engine fault", poller.LatestControlSnapshot?.LastError);
+        Assert.Equal("gguf/OldModel", poller.LatestControlSnapshot?.ActiveModelId);
+
+        poller.ApplyControlPlaneEvent(new ControlPlaneSseEvent(
+            EventId: "2",
+            EventType: "delta",
+            StateVersion: 2,
+            CatalogVersion: 1,
+            ReadinessDelta: InferenceReadiness.Ready,
+            ActiveModelIdDelta: ""));
+
+        Assert.Equal(InferenceReadiness.Ready, poller.LatestControlSnapshot?.Readiness);
+        Assert.Null(poller.LatestControlSnapshot?.LastError);
+        Assert.Equal("", poller.LatestControlSnapshot?.ActiveModelId);
+    }
+
+    [Fact]
+    public void ReloadOfloConfig_LeavingLocalDaemonRole_ClearsStaleControlSnapshot()
+    {
+        var stateDir = Path.Combine(_root, "stale-reload");
+        Directory.CreateDirectory(stateDir);
+        var store = new OfloConfigStore(stateDir);
+        store.Save(OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Server
+            }
+        }, projectCompatFiles: false);
+
+        using var poller = new StatsPoller(new TelemetryStore(stateDir), store);
+        poller.ReloadOfloConfig();
+        poller.ApplyControlPlaneEvent(new ControlPlaneSseEvent(
+            EventId: "9",
+            EventType: "snapshot",
+            StateVersion: 9,
+            CatalogVersion: 1,
+            Snapshot: new ControlPlaneSnapshot(
+                StateVersion: 9,
+                Role: ConnectivityRole.ClusterServer,
+                Readiness: InferenceReadiness.Ready,
+                ControlOnline: true,
+                UpdatedUtc: DateTimeOffset.UtcNow)));
+
+        store.Save(OfloConfig.Default with { Role = OfloRole.Client }, projectCompatFiles: false);
+        poller.ReloadOfloConfig();
+
+        Assert.Null(poller.LatestControlSnapshot);
+    }
+
     private sealed class DelegateHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _fn;

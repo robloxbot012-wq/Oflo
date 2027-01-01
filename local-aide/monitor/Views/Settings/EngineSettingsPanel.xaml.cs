@@ -364,6 +364,7 @@ public partial class EngineSettingsPanel : UserControl
             if (structuralChange)
             {
                 _lastObservedActiveModelTag = activeTag;
+                _lastRemoteModels = Array.Empty<OllamaModelDescriptor>();
                 RefreshView();
                 return;
             }
@@ -589,6 +590,7 @@ public partial class EngineSettingsPanel : UserControl
         if (targetMode == EngineTargetMode.ClientUnpaired)
         {
             StopTimers();
+            HideDownloadProgressPanel();
             UnpairedClientGateCard.Visibility = Visibility.Visible;
             EngineControlsPanel.Visibility = Visibility.Collapsed;
 
@@ -664,6 +666,7 @@ public partial class EngineSettingsPanel : UserControl
                 if (!_pullTimer.IsEnabled) _pullTimer.Start();
                 return;
             }
+            HideDownloadProgressPanel();
             var store = ResolveConfigStore();
             if (store == null) return;
             OfloControlClient? owned = null;
@@ -700,6 +703,17 @@ public partial class EngineSettingsPanel : UserControl
     public void StopTimers()
     {
         _pullTimer.Stop();
+    }
+
+    private void HideDownloadProgressPanel()
+    {
+        if (PullProgressPanel != null)
+            PullProgressPanel.Visibility = Visibility.Collapsed;
+        _activeDownloadJobId = "";
+        if (PullModelBtn != null)
+            PullModelBtn.IsEnabled = true;
+        if (_pullTimer != null)
+            _pullTimer.Stop();
     }
 
     private void GoToConnectTab_Click(object sender, RoutedEventArgs e)

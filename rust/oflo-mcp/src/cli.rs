@@ -517,20 +517,26 @@ pub fn probe_or_load_runtime_health(store: &OfloConfigStore) -> (RuntimeHealth, 
                 ROUTER_HEALTH_OFFLINE_TTL_MS
             };
             if age_ms >= 0 && age_ms <= ttl {
-                let health = RuntimeHealth {
-                    gpu_online: cached.gpu_online,
-                    training_active: training_active || cached.training_active,
-                    free_slots: cached.free_slots,
-                    circuit_open: circuit_open || cached.circuit_open,
-                    live_slot_ctx_cap: cached.live_slot_ctx_cap,
-                    backend_ready: cached.backend_ready,
-                };
-                let src = if cached.endpoint.is_empty() {
-                    "cache:router-health-cache.json".into()
+                // Live lock/circuit files win immediately; a cached true must not
+                // keep routing fail-open after training ends or the breaker closes.
+                if cached.training_active != training_active || cached.circuit_open != circuit_open {
+                    // Fall through to a live probe so slot counts stay honest too.
                 } else {
-                    format!("cache:{}", cached.endpoint)
-                };
-                return (health, src);
+                    let health = RuntimeHealth {
+                        gpu_online: cached.gpu_online,
+                        training_active,
+                        free_slots: cached.free_slots,
+                        circuit_open,
+                        live_slot_ctx_cap: cached.live_slot_ctx_cap,
+                        backend_ready: cached.backend_ready,
+                    };
+                    let src = if cached.endpoint.is_empty() {
+                        "cache:router-health-cache.json".into()
+                    } else {
+                        format!("cache:{}", cached.endpoint)
+                    };
+                    return (health, src);
+                }
             }
         }
     }

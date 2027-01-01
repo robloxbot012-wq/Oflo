@@ -184,20 +184,24 @@ public sealed partial class StatsPoller : IDisposable
             Volatile.Write(ref _latestControlSnapshot, ev.Snapshot);
             try { ControlSnapshotUpdated?.Invoke(ev.Snapshot); } catch { }
         }
-        else if (ev.ReadinessDelta.HasValue || ev.ModelsDelta != null || ev.RoleDelta.HasValue || !string.IsNullOrWhiteSpace(ev.ActiveModelIdDelta))
+        else if (ev.ReadinessDelta.HasValue || ev.ModelsDelta != null || ev.RoleDelta.HasValue || ev.ActiveModelIdDelta != null)
         {
             var prevSnap = Volatile.Read(ref _latestControlSnapshot);
             if (prevSnap != null)
             {
+                var nextReadiness = ev.ReadinessDelta ?? prevSnap.Readiness;
+                string? nextError = ev.ReadinessDetailDelta;
+                if (nextError == null)
+                    nextError = nextReadiness == InferenceReadiness.Ready ? null : prevSnap.LastError;
                 var mergedSnap = prevSnap with
                 {
                     StateVersion = ev.StateVersion > 0 ? ev.StateVersion : prevSnap.StateVersion,
                     CatalogVersion = ev.CatalogVersion > 0 ? ev.CatalogVersion : prevSnap.CatalogVersion,
-                    Readiness = ev.ReadinessDelta ?? prevSnap.Readiness,
-                    LastError = ev.ReadinessDetailDelta ?? prevSnap.LastError,
+                    Readiness = nextReadiness,
+                    LastError = nextError,
                     Models = ev.ModelsDelta ?? prevSnap.Models,
                     Role = ev.RoleDelta ?? prevSnap.Role,
-                    ActiveModelId = !string.IsNullOrWhiteSpace(ev.ActiveModelIdDelta) ? ev.ActiveModelIdDelta : prevSnap.ActiveModelId,
+                    ActiveModelId = ev.ActiveModelIdDelta ?? prevSnap.ActiveModelId,
                     UpdatedUtc = DateTimeOffset.UtcNow
                 };
                 Volatile.Write(ref _latestControlSnapshot, mergedSnap);
@@ -453,6 +457,62 @@ public sealed partial class StatsPoller : IDisposable
     public ClusterStatusSnapshot? LatestLocalClusterStatus { get; private set; }
     public string LastClusterDaemonError { get; private set; } = "";
     private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
+    private DateTime _lastControlSnapshotFetchUtc = DateTime.MinValue;
+
+    internal void ClearLiveControlSnapshot()
+    {
+        Volatile.Write(ref _latestControlSnapshot, null);
+        _lastSseEventId = "";
+        _lastControlSnapshotFetchUtc = DateTime.MinValue;
+    }
+
+    private async Task RefreshLiveControlSnapshotIfStaleAsync(OfloConfig cfg)
+    {
+        var role = ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+        if (!role.RunsLocalControlDaemon())
+        {
+            ClearLiveControlSnapshot();
+            return;
+        }
+
+        var current = Volatile.Read(ref _latestControlSnapshot);
+        var now = DateTime.UtcNow;
+        bool sseFresh = current != null
+            && current.UpdatedUtc != default
+            && (now - current.UpdatedUtc.UtcDateTime).TotalSeconds < 2.0;
+        if (sseFresh) return;
+
+        _lastControlSnapshotFetchUtc = now;
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            var res = await _controlClient.GetControlSnapshotAsync(ct: cts.Token).ConfigureAwait(false);
+            if (res.Ok && res.Data != null)
+            {
+                Volatile.Write(ref _latestControlSnapshot, res.Data);
+                try { ControlSnapshotUpdated?.Invoke(res.Data); } catch { }
+            }
+            else if (current != null
+                && current.UpdatedUtc != default
+                && (now - current.UpdatedUtc.UtcDateTime).TotalSeconds >= 5.0)
+            {
+                ClearLiveControlSnapshot();
+            }
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+            if (current != null
+                && current.UpdatedUtc != default
+                && (now - current.UpdatedUtc.UtcDateTime).TotalSeconds >= 5.0)
+            {
+                ClearLiveControlSnapshot();
+            }
+        }
+    }
 
     private ClusterDaemonService? ResolveClusterDaemon() =>
         ClusterDaemon ?? App.Instance?.ClusterDaemonService;
@@ -1514,20 +1574,25 @@ public sealed partial class StatsPoller : IDisposable
         var cfg = _ofloStore.Load();
         string reloadIdentity =
             $"{cfg.Role}|{cfg.LanHost?.Ip ?? ""}|{cfg.LanHost?.MonitorPort ?? 0}|{cfg.NetworkLinkMode}|{cfg.Cluster?.NodeMode}|{cfg.Cluster?.TransportMode}";
-        bool topologyChanged = !string.Equals(_lastReloadIdentity, reloadIdentity, StringComparison.OrdinalIgnoreCase);
+        bool topologyChanged = _lastReloadIdentity != null
+            && !string.Equals(_lastReloadIdentity, reloadIdentity, StringComparison.OrdinalIgnoreCase);
         _lastReloadIdentity = reloadIdentity;
+
+        if (topologyChanged)
+        {
+            _activeServerHost = "";
+            _lastRemoteSnap = null;
+            _lastRemoteSnapUtc = DateTime.MinValue;
+            _consecutiveRemoteFailures = 0;
+            _lastSyncedRemoteConfigVersion = 0;
+            var nextRole = ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+            if (!nextRole.RunsLocalControlDaemon())
+                ClearLiveControlSnapshot();
+        }
 
         if (OfloConfigStore.UsesRemoteServerEngine(cfg))
         {
             TeardownHostServer();
-            if (topologyChanged)
-            {
-                _activeServerHost = "";
-                _lastRemoteSnap = null;
-                _lastRemoteSnapUtc = DateTime.MinValue;
-                _consecutiveRemoteFailures = 0;
-                _lastSyncedRemoteConfigVersion = 0;
-            }
             return;
         }
 
@@ -1569,6 +1634,7 @@ public sealed partial class StatsPoller : IDisposable
                 var role = ControlPlaneRoleExtensions.FromOfloConfig(cfg);
                 if (!role.RunsLocalControlDaemon())
                 {
+                    ClearLiveControlSnapshot();
                     try { await Task.Delay(2000, _cts.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { break; }
                     continue;
@@ -2071,7 +2137,8 @@ public sealed partial class StatsPoller : IDisposable
         var pollCfg = _ofloStore.Load();
         var clusterTask = RefreshLiveClusterStatusForPollAsync(snap, pollCfg);
         var routerTask = ProbeRouterStatusAsync(snap);
-        await Task.WhenAll(clusterTask, routerTask);
+        var controlTask = RefreshLiveControlSnapshotIfStaleAsync(pollCfg);
+        await Task.WhenAll(clusterTask, routerTask, controlTask);
         if (snap.ContributingNodes is { Count: > 1 })
             snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
         var routerSnap = routerTask.Result;
