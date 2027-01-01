@@ -17,13 +17,14 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-GRADER_VERSION = 2
+GRADER_VERSION = 3
 MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024
 DEFAULT_PYTHON_TIMEOUT_SEC = 3
 
@@ -48,18 +49,66 @@ BLOCKED_OS_ATTRS = frozenset({
 })
 BLOCKED_CALL_NAMES = frozenset({
     "open", "eval", "exec", "compile", "__import__", "input", "breakpoint",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "hasattr",
+    "memoryview",
 })
+BLOCKED_NAME_REFS = frozenset({
+    "builtins", "__builtins__", "__import__", "__loader__", "__spec__",
+    "__file__", "__cached__", "__package__",
+})
+ALLOWED_DUNDER_ATTRS = frozenset({
+    "__init__", "__str__", "__repr__", "__len__", "__iter__", "__next__",
+    "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__",
+    "__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__",
+    "__pow__", "__neg__", "__abs__", "__bool__", "__int__", "__float__",
+    "__contains__", "__getitem__", "__setitem__",
+})
+BLOCKED_ATTR_PREFIXES = ("tb_", "f_", "gi_", "cr_", "ag_", "co_")
 BLOCKED_DUNDER_ATTRS = frozenset({
-    "__subclasses__", "__bases__", "__mro__", "__globals__", "__builtins__",
-    "__code__", "__closure__", "__dict__",
+    "__subclasses__", "__bases__", "__base__", "__mro__", "__globals__",
+    "__builtins__", "__code__", "__closure__", "__dict__", "__class__",
+    "__getattribute__", "__traceback__", "__cause__", "__context__",
+    "__func__", "__self__", "__wrapped__", "__reduce__", "__reduce_ex__",
+    "__loader__", "__spec__",
 })
 
 _CHILD_RUNNER = r"""
-import json, sys
+import json, sys, builtins as _bi
 payload = json.loads(sys.stdin.read())
 code = payload["code"]
 tests = payload["tests"]
-ns = {}
+allowed = {
+    "math", "re", "json", "collections", "itertools", "functools",
+    "heapq", "bisect", "typing", "dataclasses", "datetime", "decimal",
+    "fractions", "statistics", "string", "copy", "operator", "enum", "os",
+}
+safe_names = (
+    "__build_class__",
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "dict", "divmod",
+    "enumerate", "filter", "float", "format", "frozenset", "hash", "hex",
+    "id", "int", "isinstance", "issubclass", "iter", "len", "list", "map",
+    "max", "min", "next", "object", "oct", "ord", "pow", "print", "property",
+    "range", "repr", "reversed", "round", "set", "slice", "sorted",
+    "staticmethod", "str", "sum", "super", "tuple", "type", "zip",
+    "Exception", "BaseException", "ValueError", "TypeError", "KeyError",
+    "IndexError", "ZeroDivisionError", "RuntimeError", "StopIteration",
+    "AssertionError", "AttributeError", "OverflowError", "ArithmeticError",
+    "NotImplementedError", "RecursionError", "True", "False", "None",
+)
+safe_builtins = {k: getattr(_bi, k) for k in safe_names if hasattr(_bi, k)}
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0:
+        raise ImportError("Relative imports are blocked in sandbox")
+    full = str(name or "")
+    top = full.split(".", 1)[0]
+    if top not in allowed:
+        raise ImportError(f"Import of {full!r} is blocked in sandbox")
+    return __import__(name, globals, locals, fromlist, level)
+
+safe_builtins["__import__"] = _safe_import
+ns = {"__builtins__": safe_builtins, "__name__": "__sandbox__"}
 try:
     exec(compile(code, "<probe>", "exec"), ns, ns)
 except Exception as exc:
@@ -149,6 +198,13 @@ def load_probe_suite(path: Path) -> Tuple[List[Dict[str, Any]], SuiteIdentity]:
             raise ValueError(f"{path}:{line_no}: missing probe id")
         if pid in seen_ids:
             raise ValueError(f"{path}:{line_no}: duplicate probe id {pid!r}")
+        cat = str(obj.get("aa_category") or "").strip()
+        sub = str(obj.get("sub_benchmark") or "").strip()
+        if cat or sub:
+            if cat not in VALID_CATEGORIES:
+                raise ValueError(f"{path}:{line_no}: invalid aa_category {cat!r}")
+            if sub not in VALID_SUB_BENCHMARKS.get(cat, ()):
+                raise ValueError(f"{path}:{line_no}: invalid sub_benchmark {sub!r} for {cat!r}")
         seen_ids.add(pid)
         probes.append(obj)
     return probes, compute_suite_identity(probes, raw_bytes=raw_bytes)
@@ -280,16 +336,42 @@ def _validate_ast_safety(tree: ast.AST) -> Optional[str]:
                 if root not in ALLOWED_IMPORTS:
                     return f"sandbox_blocked_import:{root}"
         elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                return "sandbox_blocked_relative_import"
             root = (node.module or "").split(".", 1)[0]
             if root not in ALLOWED_IMPORTS:
                 return f"sandbox_blocked_import:{root}"
-        elif isinstance(node, ast.Name) and node.id in BLOCKED_CALL_NAMES:
-            return f"sandbox_blocked_builtin:{node.id}"
+            if root == "os":
+                for alias in node.names:
+                    if alias.name == "*" or alias.name in BLOCKED_OS_ATTRS:
+                        return f"sandbox_blocked_os:{alias.name}"
+        elif isinstance(node, ast.Name):
+            if node.id in BLOCKED_CALL_NAMES:
+                return f"sandbox_blocked_builtin:{node.id}"
+            if node.id in BLOCKED_NAME_REFS:
+                return f"sandbox_blocked_name:{node.id}"
         elif isinstance(node, ast.Attribute):
-            if node.attr in BLOCKED_DUNDER_ATTRS:
-                return f"sandbox_blocked_attr:{node.attr}"
-            if node.attr in BLOCKED_OS_ATTRS and isinstance(node.value, ast.Name) and node.value.id == "os":
-                return f"sandbox_blocked_os:{node.attr}"
+            attr = node.attr
+            if attr in BLOCKED_DUNDER_ATTRS:
+                return f"sandbox_blocked_attr:{attr}"
+            if attr.startswith("__") and attr.endswith("__") and attr not in ALLOWED_DUNDER_ATTRS:
+                return f"sandbox_blocked_attr:{attr}"
+            if attr.startswith(BLOCKED_ATTR_PREFIXES):
+                return f"sandbox_blocked_attr:{attr}"
+            if attr in BLOCKED_OS_ATTRS:
+                return f"sandbox_blocked_os:{attr}"
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in BLOCKED_CALL_NAMES:
+                return f"sandbox_blocked_builtin:{fn.id}"
+            if isinstance(fn, ast.Attribute):
+                attr = fn.attr
+                if attr in BLOCKED_OS_ATTRS:
+                    return f"sandbox_blocked_os:{attr}"
+                if attr in BLOCKED_DUNDER_ATTRS or (
+                    attr.startswith("__") and attr.endswith("__") and attr not in ALLOWED_DUNDER_ATTRS
+                ):
+                    return f"sandbox_blocked_attr:{attr}"
     return None
 
 
@@ -303,6 +385,14 @@ def _kill_process_tree(pid: int) -> None:
                 timeout=5,
                 check=False,
             )
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
 
@@ -330,13 +420,18 @@ def _grade_python_exec(code: str, tests: List[str], chk: Dict[str, Any]) -> Tupl
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     with tempfile.TemporaryDirectory(prefix="aa_sandbox_") as tmpdir:
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": tmpdir,
+            "env": env,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", "-c", _CHILD_RUNNER],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=tmpdir,
-            env=env,
+            **popen_kwargs,
         )
         try:
             out, err = proc.communicate(input=payload, timeout=timeout_sec)
@@ -482,8 +577,6 @@ def grade_probe(probe: Dict[str, Any], response: str) -> Tuple[float, str]:
             else:
                 mismatches.append(f"{k}:{got[k]!r}!={ev!r}")
         extra_keys = len(set(got.keys()) - set(exp.keys()))
-        if matched == len(exp) and extra_keys == 0:
-            return 1.0, "ok"
         if matched == len(exp) and extra_keys == 0:
             return 1.0, "ok"
         return 0.0, f"json_mismatch:{matched}/{len(exp)} extra={extra_keys} ({', '.join(mismatches[:2])})"

@@ -53,6 +53,26 @@ def _json_finite(val: Any) -> Optional[float]:
     return float(val) if _is_finite_number(val) else None
 
 
+def _eval_score_percent(eval_obj: Any) -> float:
+    """Normalize evaluate_model scores to 0-100.
+
+    `evaluate_model` already emits `score` on a 0-100 scale. A legacy `score_pct`
+    field is accepted as-is when present. Values strictly between 0 and 1 are
+    treated as fractions so a 1.0 score (1%) is never inflated to 100%.
+    """
+    if not isinstance(eval_obj, dict):
+        return 0.0
+    if _is_finite_number(eval_obj.get("score_pct")):
+        raw = float(eval_obj["score_pct"])
+    elif _is_finite_number(eval_obj.get("score")):
+        raw = float(eval_obj["score"])
+    else:
+        return 0.0
+    if 0.0 < raw < 1.0:
+        return raw * 100.0
+    return raw
+
+
 STATUS_FILE = _training_dir() / "state" / "training-status.json"
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -535,7 +555,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             aa_ok = True
             if not args.skip_aa:
                 if aa_identity is None:
-                    aa_ok = True
+                    aa_ok = False
                     report["aa_gate_reason"] = "incomplete_aa_result"
                 else:
                     try:
@@ -575,7 +595,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             live_probe_score=float(live_eval.get("score", 0.0)) if isinstance(live_eval, dict) else 0.0,
                         )
                     else:
-                        aa_ok = True
+                        aa_ok = False
                         aa_gate_reason = "incomplete_aa_result"
                     report["aa_gate_reason"] = aa_gate_reason
 
@@ -756,14 +776,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     adapter_state.atomic_write_json(latest_path, report)
 
     if status_writer:
-        raw_live = float(live_eval.get("score_pct", live_eval.get("score", 0.0))) if isinstance(live_eval, dict) else 0.0
-        baseline_score = raw_live * 100.0 if raw_live <= 1.0 else raw_live
-        raw_cand = (
-            float(cand_eval.get("score_pct", cand_eval.get("score", 0.0)))
-            if isinstance(cand_eval, dict)
-            else baseline_score
-        )
-        cand_score = raw_cand * 100.0 if raw_cand <= 1.0 else raw_cand
+        raw_live = _eval_score_percent(live_eval) if isinstance(live_eval, dict) else 0.0
+        baseline_score = raw_live
+        raw_cand = _eval_score_percent(cand_eval) if isinstance(cand_eval, dict) else baseline_score
+        cand_score = raw_cand
         last_score = cand_score if isinstance(cand_eval, dict) and report.get("promoted") else baseline_score
 
         cur_st: Dict[str, Any] = {}
