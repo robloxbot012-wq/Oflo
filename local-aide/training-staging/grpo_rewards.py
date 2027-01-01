@@ -662,6 +662,12 @@ def run_python_sandboxed(
                 job.terminate()
                 job.close()
             _kill_process_tree_fallback(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     raw_out = (stdout_b or b"")[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
     if not raw_out:

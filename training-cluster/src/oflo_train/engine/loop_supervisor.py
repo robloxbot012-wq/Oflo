@@ -185,14 +185,21 @@ def _replace_with_retries(
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    fd_owned = True
     try:
         with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         _replace_with_retries(tmp_name, path)
         _fsync_dir(path.parent)
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:

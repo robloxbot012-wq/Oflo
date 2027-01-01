@@ -196,6 +196,7 @@ function Test-SingleBinaryPurity {
     $tmpOut = Join-Path $env:TEMP ("oflo_purity_out_" + [guid]::NewGuid().ToString('N') + '.txt')
     $tmpErr = Join-Path $env:TEMP ("oflo_purity_err_" + [guid]::NewGuid().ToString('N') + '.txt')
     if ($SmokeMode -eq 'help') {
+        $proc = $null
         try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             $proc = Start-Process -FilePath $ExePath -ArgumentList '--help' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
@@ -207,6 +208,7 @@ function Test-SingleBinaryPurity {
                 return $false
             }
         } finally {
+            if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
             $env:PATH = $origPath
             Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
         }
@@ -249,6 +251,7 @@ function Test-SingleBinaryPurity {
                 try { $proc.Kill() } catch {}
                 try { [void]$proc.WaitForExit(3000) } catch {}
             }
+            if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
             $env:PATH = $origPath
             if ($null -eq $prevRouterHost) { Remove-Item Env:LOCAL_AIDE_ROUTER_HOST -ErrorAction SilentlyContinue } else { $env:LOCAL_AIDE_ROUTER_HOST = $prevRouterHost }
             if ($null -eq $prevRouterPort) { Remove-Item Env:LOCAL_AIDE_ROUTER_PORT -ErrorAction SilentlyContinue } else { $env:LOCAL_AIDE_ROUTER_PORT = $prevRouterPort }

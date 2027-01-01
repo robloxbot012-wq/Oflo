@@ -117,8 +117,10 @@ def cleanup_cuda_memory() -> bool:
 def _fallback_atomic_write(path: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    fd_owned = True
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            fd_owned = False
             f.write(data)
         for attempt in range(8):
             try:
@@ -129,6 +131,11 @@ def _fallback_atomic_write(path: Path, data: str) -> None:
                     raise
                 time.sleep(0.05)
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:

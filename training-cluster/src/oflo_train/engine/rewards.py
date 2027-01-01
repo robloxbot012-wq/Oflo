@@ -547,6 +547,12 @@ def score_code_pytest(
                 return 0.0, False, True, f"timeout:{timeout_sec}s"
             finally:
                 _close_windows_job(job)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
     payload = json.dumps({"code": code_src, "tests": tests_src})
     popen_kwargs: Dict[str, Any] = {
@@ -572,6 +578,12 @@ def score_code_pytest(
         return 0.0, False, True, f"timeout:{timeout_sec}s"
     finally:
         _close_windows_job(job)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     if proc.returncode != 0:
         return 0.0, False, False, (stderr or stdout or f"rc={proc.returncode}").strip()[:300]

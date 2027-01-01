@@ -133,17 +133,25 @@ try {
     $isolatedExe = Join-Path $isolatedDir 'Oflo.exe'
     Copy-Item -Force -LiteralPath $StageExe -Destination $isolatedExe
     $stProc = Start-Process -FilePath $isolatedExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -Wait -PassThru
-    if ($stProc.ExitCode -ne 0) {
-        $errLog = Join-Path $StateDir 'self-test-error.log'
-        if (Test-Path -LiteralPath $errLog) {
-            Write-Warning (Get-Content -LiteralPath $errLog -Raw)
+    try {
+        if ($stProc.ExitCode -ne 0) {
+            $errLog = Join-Path $StateDir 'self-test-error.log'
+            if (Test-Path -LiteralPath $errLog) {
+                Write-Warning (Get-Content -LiteralPath $errLog -Raw)
+            }
+            throw "Isolated standalone Oflo.exe --self-test failed (exit $($stProc.ExitCode))"
         }
-        throw "Isolated standalone Oflo.exe --self-test failed (exit $($stProc.ExitCode))"
+    } finally {
+        if ($null -ne $stProc) { $stProc.Dispose() }
     }
 
     $mcpProc = Start-Process -FilePath $McpExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -Wait -PassThru -NoNewWindow
-    if ($mcpProc.ExitCode -ne 0) {
-        throw "rust/bin/oflo-mcp.exe --self-test failed (exit $($mcpProc.ExitCode))"
+    try {
+        if ($mcpProc.ExitCode -ne 0) {
+            throw "rust/bin/oflo-mcp.exe --self-test failed (exit $($mcpProc.ExitCode))"
+        }
+    } finally {
+        if ($null -ne $mcpProc) { $mcpProc.Dispose() }
     }
 } finally {
     Remove-Item -LiteralPath $isolatedDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -314,6 +322,7 @@ if (-not $SkipServerPush) {
             Remove-Item -LiteralPath $pushStatusPath -Force -ErrorAction SilentlyContinue
         }
         $pushProc = Start-Process -FilePath $DistExe -ArgumentList @('--push-server-update', '--force') -WorkingDirectory $DistDir -Wait -PassThru
+        if ($null -ne $pushProc) { $pushProc.Dispose() }
         if (Test-Path -LiteralPath $pushStatusPath) {
             try {
                 $pushRes = Get-Content -LiteralPath $pushStatusPath -Raw | ConvertFrom-Json

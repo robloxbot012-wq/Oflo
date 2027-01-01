@@ -178,7 +178,9 @@ if (-not (Test-IsAdmin)) {
                 Write-Error "Elevated firewall configuration did not start."
                 exit 5
             }
-            exit $proc.ExitCode
+            $elevatedExit = $proc.ExitCode
+            $proc.Dispose()
+            exit $elevatedExit
         } catch {
             Write-Error "UAC elevation cancelled or failed: $($_.Exception.Message)"
             exit 5

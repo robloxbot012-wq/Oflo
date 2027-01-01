@@ -91,28 +91,31 @@ foreach ($s in $sizes) { [void]$pngs.Add((Render-IconPng $s)) }
 
 $fs = [System.IO.File]::Open($outIco, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
 $bw = New-Object System.IO.BinaryWriter($fs)
-$bw.Write([uint16]0)
-$bw.Write([uint16]1)
-$bw.Write([uint16]$sizes.Count)
-
-$offset = 6 + (16 * $sizes.Count)
-for ($i = 0; $i -lt $sizes.Count; $i++) {
-    $sz = $sizes[$i]
-    $dim = if ($sz -ge 256) { [byte]0 } else { [byte]$sz }
-    $data = $pngs[$i]
-    $bw.Write($dim)
-    $bw.Write($dim)
-    $bw.Write([byte]0)
-    $bw.Write([byte]0)
+try {
+    $bw.Write([uint16]0)
     $bw.Write([uint16]1)
-    $bw.Write([uint16]32)
-    $bw.Write([uint32]$data.Length)
-    $bw.Write([uint32]$offset)
-    $offset += $data.Length
+    $bw.Write([uint16]$sizes.Count)
+
+    $offset = 6 + (16 * $sizes.Count)
+    for ($i = 0; $i -lt $sizes.Count; $i++) {
+        $sz = $sizes[$i]
+        $dim = if ($sz -ge 256) { [byte]0 } else { [byte]$sz }
+        $data = $pngs[$i]
+        $bw.Write($dim)
+        $bw.Write($dim)
+        $bw.Write([byte]0)
+        $bw.Write([byte]0)
+        $bw.Write([uint16]1)
+        $bw.Write([uint16]32)
+        $bw.Write([uint32]$data.Length)
+        $bw.Write([uint32]$offset)
+        $offset += $data.Length
+    }
+    for ($i = 0; $i -lt $sizes.Count; $i++) {
+        $bw.Write([byte[]]$pngs[$i])
+    }
+} finally {
+    $bw.Close()
+    $fs.Close()
 }
-for ($i = 0; $i -lt $sizes.Count; $i++) {
-    $bw.Write([byte[]]$pngs[$i])
-}
-$bw.Close()
-$fs.Close()
 Write-Host "Generated $outIco ($((Get-Item -LiteralPath $outIco).Length) bytes, sizes: $($sizes -join ', '))"

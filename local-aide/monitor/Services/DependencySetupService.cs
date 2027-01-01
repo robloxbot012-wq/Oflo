@@ -173,7 +173,7 @@ public static class DependencySetupService
                 UseShellExecute = true,
                 WorkingDirectory = Path.GetDirectoryName(scriptPath) ?? AppContext.BaseDirectory
             };
-            Process.Start(psi);
+            Process.Start(psi)?.Dispose();
             return (true, "Launched Oflo Dependency Install Wizard.");
         }
         catch (Exception ex)
