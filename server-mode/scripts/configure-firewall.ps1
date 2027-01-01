@@ -108,7 +108,7 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterAllPorts = @(11434, 11435, 11436, 11437, 11438, 11441, 11442, 50052)
+    $clusterAllPorts = @(11434, 11435, 11437, 11438, 50052)
 
     # Remove any conflicting inbound Block rules for Oflo executables (Windows Firewall evaluates Block before Allow)
     if (-not $simOnly) {

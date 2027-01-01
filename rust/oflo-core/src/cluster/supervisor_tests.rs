@@ -2960,7 +2960,7 @@ async fn multi_nic_bound_listener_meta_routes_per_peer_url_and_conservatively_do
 
     let client = reqwest::Client::new();
 
-    // Case 1: Wired-claiming peer hitting Wi-Fi listener -> downgraded to LanWifi, 25s TTL, Wi-Fi URL!
+    // Case 1: Wired-claiming peer hitting Wi-Fi listener -> downgraded to LanWifi, 35s TTL, Wi-Fi URL!
     let mut peer_claims_wired = ClusterNodeCapability {
         node_id: "peer-over-wifi".into(),
         host_name: "LAPTOP-WIFI".into(),
@@ -3009,7 +3009,7 @@ async fn multi_nic_bound_listener_meta_routes_per_peer_url_and_conservatively_do
         Some(format!("http://192.168.137.1:{wired_port}").as_str())
     );
 
-    // Case 3: Wi-Fi peer hitting wired listener -> conservative min(EthernetDirect, LanWifi) == LanWifi (25s)!
+    // Case 3: Wi-Fi peer hitting wired listener -> conservative min(EthernetDirect, LanWifi) == LanWifi (35s)!
     let mut wifi_peer_on_eth = peer_claims_wired;
     wifi_peer_on_eth.node_id = "peer-wifi-on-eth".into();
     wifi_peer_on_eth.host_name = "WIFI-ON-ETH".into();

@@ -516,10 +516,10 @@
                                            VerticalAlignment="Center"/>
                             </DockPanel>
                             <TextBlock x:Name="ClusterLinkWifiTagline"
-                                       Text="25s Lease"
+                                       Text="35s Lease"
                                        Style="{DynamicResource TypeCaption}"
                                        Margin="0,0,0,3"/>
-                            <TextBlock Text="Wireless private LAN with 25s lease and lossless zstd deltas."
+                            <TextBlock Text="Wireless private LAN with 35s lease and lossless zstd deltas."
                                        Style="{DynamicResource TypeCallout}"
                                        TextWrapping="Wrap"/>
                         </StackPanel>
@@ -536,7 +536,7 @@
                         <ComboBoxItem Tag="EthernetDirect" Content="Direct Ethernet Cable (RFC 3927 169.254.0.0/16 + Wi-Fi Internet)"/>
                         <ComboBoxItem Tag="EthernetSwitch" Content="Wired Ethernet Switch (RFC1918 Wired NICs Only)"/>
                         <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Async / Tier-3 Helpers)"/>
-                        <ComboBoxItem Tag="WifiLan" Content="Wi-Fi LAN (Wireless Private LAN · 25s Lease + Lossless zstd)"/>
+                        <ComboBoxItem Tag="WifiLan" Content="Wi-Fi LAN (Wireless Private LAN · 35s Lease + Lossless zstd)"/>
                     </ComboBox>
 
                     <TextBlock x:Name="TransportHintText"
@@ -961,14 +961,14 @@
                                  LostFocus="CacheOrLeaseInput_LostFocus"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2">
-                        <TextBlock Text="Lease TTL (6–15s wired · 25s Wi-Fi)"
+                        <TextBlock Text="Lease TTL (10–30s wired · 35s Wi-Fi)"
                                    Style="{DynamicResource TypeCaption}"
                                    Margin="0,0,0,4"/>
                         <TextBox x:Name="LeaseTtlSecBox"
-                                 Text="12"
+                                 Text="20"
                                  Style="{StaticResource TerminalInputStyle}"
                                  FontFamily="{StaticResource MonoFontFamily}"
-                                 ToolTip="Wired Ethernet failover TTL (6–15s). Wi-Fi peers automatically use a 25s lease."
+                                 ToolTip="Wired Ethernet failover TTL (10–30s). Wi-Fi peers automatically use a 35s lease."
                                  LostFocus="CacheOrLeaseInput_LostFocus"/>
                     </StackPanel>
                 </Grid>

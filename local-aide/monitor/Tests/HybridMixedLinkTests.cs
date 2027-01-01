@@ -507,7 +507,7 @@ public sealed class HybridMixedLinkTests
         Assert.Contains("ETH DIRECT 192.168.137.1:11438 (Ethernet 2.5GbE)", epSummary);
         Assert.Contains("LAN WI-FI 192.168.1.50:11438 (Wi-Fi 6E)", epSummary);
 
-        // Wi-Fi peer defaults to 25s TTL and displays CoordinatorRouteIp, LAN WI-FI badge, RTT/goodput, ASYNC τ=1
+        // Wi-Fi peer defaults to 35s TTL and displays CoordinatorRouteIp, LAN WI-FI badge, RTT/goodput, ASYNC τ=1
         var wifiPeer = new ClusterPeerDto
         {
             NodeId = "node-wifi-1",
@@ -533,10 +533,10 @@ public sealed class HybridMixedLinkTests
         Assert.Contains("Route 192.168.1.50", wifiDetail);
         Assert.Contains("RTT 42.3 ms", wifiDetail);
         Assert.Contains("320 Mbps", wifiDetail);
-        Assert.Contains("Lease TTL 25s (Wi-Fi, 23s rem)", wifiDetail);
+        Assert.Contains("Lease TTL 35s (Wi-Fi, 23s rem)", wifiDetail);
         Assert.Contains("zstd 1.8x", wifiDetail);
 
-        // Wired Direct Ethernet peer defaults to 12s TTL
+        // Wired Direct Ethernet peer defaults to 20s TTL
         var wiredPeer = new ClusterPeerDto
         {
             NodeId = "node-eth-1",
@@ -557,7 +557,7 @@ public sealed class HybridMixedLinkTests
         Assert.Contains("Route 192.168.137.1", wiredDetail);
         Assert.Contains("RTT 0.5 ms", wiredDetail);
         Assert.Contains("2350 Mbps", wiredDetail);
-        Assert.Contains("Lease TTL 12s (Wired, 11s rem)", wiredDetail);
+        Assert.Contains("Lease TTL 20s (Wired, 11s rem)", wiredDetail);
     }
 
     [Fact]
@@ -652,11 +652,13 @@ public sealed class HybridMixedLinkTests
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
         Assert.Contains("v8.2.2-test.5", settingsXaml);
 
-        // Rust lease.rs parity: legacy <= 12s Wi-Fi TTL requests auto-upgrade to 25s
-        Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));
-        Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("wifi", null));
-        Assert.Equal(18, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 18));
+        // Rust lease.rs parity: legacy <= 20s Wi-Fi TTL requests auto-upgrade to 35s
+        Assert.Equal(35, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));
+        Assert.Equal(35, ClusterConfigDto.ResolveLeaseTtlForLink("wifi", null));
+        Assert.Equal(35, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 18));
+        Assert.Equal(28, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 28));
         Assert.Equal(12, ClusterConfigDto.ResolveLeaseTtlForLink("ethernetDirect", 12));
+        Assert.Equal(20, ClusterConfigDto.ResolveLeaseTtlForLink("ethernetDirect", null));
     }
 
     [Fact]

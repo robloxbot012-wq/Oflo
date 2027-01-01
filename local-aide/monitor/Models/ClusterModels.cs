@@ -1259,7 +1259,7 @@ public static class ClusterTelemetryFormatter
     /// shows misleading combinations like <c>SYNCING SCRIPTS · RPC BACKEND</c> or
     /// <c>TRAINING · RPC BACKEND</c>. Enriches mixed-link nodes with <c>ETH DIRECT</c> /
     /// <c>ETH SWITCH</c> / <c>LAN WI-FI</c>, RTT ms, goodput Mbps, <c>ASYNC τ=N</c>,
-    /// <c>25s</c> vs <c>12s</c> lease TTL, and lossless <c>zstd</c> compression ratio.
+    /// <c>35s</c> vs <c>20s</c> lease TTL, and lossless <c>zstd</c> compression ratio.
     /// </summary>
     public static string FormatNodePhaseAndRoleBadges(
         string? workerPhase,
@@ -1583,7 +1583,7 @@ public static class ClusterEnumExtensions
     public static string ToDisplayLabel(this ClusterNetworkLinkMode mode) => mode switch
     {
         ClusterNetworkLinkMode.Ethernet => "Ethernet (Direct Cable 169.254.x.x / Wired Switch)",
-        ClusterNetworkLinkMode.Wifi => "Wi-Fi (Wireless Private LAN · 25s Lease + Lossless zstd)",
+        ClusterNetworkLinkMode.Wifi => "Wi-Fi (Wireless Private LAN · 35s Lease + Lossless zstd)",
         _ => "LAN (Mixed LAN · Wi-Fi + Wired)"
     };
 
@@ -1674,7 +1674,7 @@ public static class ClusterTransportModeExtensions
     {
         ClusterTransportMode.EthernetDirect => "Direct Ethernet-to-Ethernet Cable (169.254.x.x)",
         ClusterTransportMode.EthernetSwitch => "Wired Ethernet Switch",
-        ClusterTransportMode.WifiLan => "Wi-Fi LAN (Wireless Private LAN · 25s Lease + zstd)",
+        ClusterTransportMode.WifiLan => "Wi-Fi LAN (Wireless Private LAN · 35s Lease + zstd)",
         ClusterTransportMode.MixedLan => "Mixed LAN (Ethernet + Wi-Fi)",
         _ => "Auto (Prefer Wired Ethernet)"
     };
@@ -2131,13 +2131,13 @@ public sealed record ClusterConfigDto
     public const int DefaultRpcBackendPort = 50053;
     public const int DefaultHelperDraftPort = 11440;
     public const int DefaultVerifydPort = 11441;
-    public const int MinLeaseTtlSec = 6;
-    public const int MaxLeaseTtlSec = 15;
-    public const int DefaultLeaseTtlSec = 12;
-    public const int MinWifiLeaseTtlSec = 15;
-    public const int DefaultWifiLeaseTtlSec = 25;
-    public const int MaxWifiLeaseTtlSec = 30;
-    public const long DefaultLeaseTtlMs = 15_000;
+    public const int MinLeaseTtlSec = 10;
+    public const int MaxLeaseTtlSec = 30;
+    public const int DefaultLeaseTtlSec = 20;
+    public const int MinWifiLeaseTtlSec = 20;
+    public const int DefaultWifiLeaseTtlSec = 35;
+    public const int MaxWifiLeaseTtlSec = 45;
+    public const long DefaultLeaseTtlMs = 20_000;
 
     private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
     private bool _isCoordinator = true;
@@ -2152,7 +2152,7 @@ public sealed record ClusterConfigDto
     {
         if (ClusterTelemetryFormatter.IsWifiLinkClass(linkClass))
         {
-            // Match Rust lease.rs: legacy <= 12s wired requests auto-upgrade to 25s on Wi-Fi.
+            // Match Rust lease.rs: legacy <= 20s wired requests auto-upgrade to 35s on Wi-Fi.
             int raw = requestedSec is int r && r > DefaultLeaseTtlSec ? r : DefaultWifiLeaseTtlSec;
             return Math.Clamp(raw, MinWifiLeaseTtlSec, MaxWifiLeaseTtlSec);
         }

@@ -39,7 +39,8 @@ use crate::cluster::models::{
     PipelineInferenceStage, PlacementPlan, RouterBackendsPushPayload, SessionPhase,
     StorageDriveProfile, SyncCoupling, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
     WorkerPhaseUpdateRequest, WorkerWakeRequest, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
+    DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
+    DEFAULT_SLOT_GUARD_PORT,
 };
 use crate::cluster::profiler::{
     build_local_node_capability, probe_local_node_hardware, probe_ram_profile, GOODPUT_PROBE_BYTES,
@@ -642,7 +643,7 @@ pub struct WorkerLeaseRequest {
 }
 
 fn default_ttl_ms() -> u64 {
-    15_000
+    DEFAULT_CLUSTER_LEASE_TTL_MS
 }
 fn default_backbone_role() -> String {
     "Backbone".to_string()

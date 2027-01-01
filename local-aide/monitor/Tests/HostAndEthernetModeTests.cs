@@ -489,7 +489,7 @@ public sealed class HostAndEthernetModeTests
     }
 
     [Fact]
-    public void ClusterDaemonService_BuildLocalConfigPushDto_EnforcesWifi25sVsEthernet12sLeaseTtl_AndSanitizesPeers()
+    public void ClusterDaemonService_BuildLocalConfigPushDto_EnforcesWifi35sVsEthernet12sLeaseTtl_AndSanitizesPeers()
     {
         var baseCfg = OfloConfig.Default with
         {
@@ -529,7 +529,7 @@ public sealed class HostAndEthernetModeTests
             Cluster = baseCfg.Cluster with { TransportMode = ClusterTransportMode.WifiLan }
         };
         var wifiDto = ClusterDaemonService.BuildLocalConfigPushDto(wifiCfg);
-        Assert.Equal(25, wifiDto.LeaseTtlSec);
+        Assert.Equal(35, wifiDto.LeaseTtlSec);
         Assert.DoesNotContain("169.254.10.1", wifiDto.CoordinatorIps!);
         Assert.Contains("192.168.1.50", wifiDto.CoordinatorIps!);
     }
@@ -562,11 +562,11 @@ public sealed class HostAndEthernetModeTests
         // Auto: all 3 interfaces
         Assert.Equal(3, NetworkClusterSettingsPanel.FilterInterfacesForLinkMode(mixedNics, "auto", ClusterTransportMode.Auto).Count);
 
-        // Displayed lease TTL: 12s (or custom 10s) for Ethernet vs 25s for Wi-Fi
+        // Displayed lease TTL: 20s default (or custom 10s) for Ethernet vs 35s for Wi-Fi
         var ethCluster = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.EthernetDirect, LeaseTtlSec = 10 };
         Assert.Equal(10, NetworkClusterSettingsPanel.ResolveDisplayedLeaseTtlSec(ethCluster, ClusterNetworkLinkMode.Ethernet));
         var wifiCluster = ethCluster with { TransportMode = ClusterTransportMode.WifiLan };
-        Assert.Equal(25, NetworkClusterSettingsPanel.ResolveDisplayedLeaseTtlSec(wifiCluster, ClusterNetworkLinkMode.Wifi));
+        Assert.Equal(35, NetworkClusterSettingsPanel.ResolveDisplayedLeaseTtlSec(wifiCluster, ClusterNetworkLinkMode.Wifi));
 
         // Manual peer IP lifecycle: add, dedupe, policy enforcement, and remove
         var hostEthCfg = OfloConfig.Default with
@@ -640,7 +640,7 @@ public sealed class HostAndEthernetModeTests
                     var panel = new NetworkClusterSettingsPanel();
                     panel.Configure(store);
 
-                    // Verify Manual Peer IP controls & initial Ethernet 12s lease display
+                    // Verify Manual Peer IP controls & initial Ethernet 12s lease display (explicit saved value)
                     Assert.NotNull(panel.FindName("ManualPeerIpInputBox"));
                     Assert.NotNull(panel.FindName("AddManualPeerIpBtn"));
                     Assert.NotNull(panel.FindName("ManualPeerIpsPanel"));
@@ -657,7 +657,7 @@ public sealed class HostAndEthernetModeTests
                     };
                     panel.ClearStaleTransientUiState(soloCfg);
 
-                    // Switch to Wi-Fi Host and verify RefreshView displays 25s lease cleanly
+                    // Switch to Wi-Fi Host and verify RefreshView displays 35s lease cleanly
                     store.Save(OfloConfig.Default with
                     {
                         Role = OfloRole.Host,
@@ -670,7 +670,7 @@ public sealed class HostAndEthernetModeTests
                         }
                     }, projectCompatFiles: false);
                     panel.RefreshView();
-                    Assert.Equal("25", leaseBox.Text);
+                    Assert.Equal("35", leaseBox.Text);
                     Assert.True(leaseBox.IsReadOnly);
                     panel.StopTimers();
                 }
