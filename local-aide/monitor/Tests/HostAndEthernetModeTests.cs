@@ -118,6 +118,7 @@ public sealed class HostAndEthernetModeTests
                 Cluster = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.EthernetSwitch }
             };
             Assert.Equal((false, true, false), LanDiscoveryService.ResolveLinkPolicy(ethSwitchCfg));
+            Assert.False(OfloConfigStore.AllowsWiredLinkLocal(ethSwitchCfg));
 
             // WifiLan MUST disable 169.254.0.0/16 and set wifiOnly=true
             var wifiCfg = OfloConfig.Default with

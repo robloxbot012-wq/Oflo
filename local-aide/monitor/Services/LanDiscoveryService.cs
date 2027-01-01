@@ -313,7 +313,7 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly)>? linkPolicyProvider = null)
+    public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)>? linkPolicyProvider = null)
     {
         lock (_lifecycleLock)
         {
@@ -321,9 +321,18 @@ public sealed class LanDiscoveryService : IDisposable
             StopClientListenerUnsafe();
             _clientCts = new CancellationTokenSource();
             var ct = _clientCts.Token;
-            var policy = linkPolicyProvider ?? (() => (false, false));
+            var policy = linkPolicyProvider ?? (() => (false, false, false));
             _ = Task.Run(() => ClientListenLoopAsync(policy, ct), ct);
         }
+    }
+
+    public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider)
+    {
+        StartClientListener(() =>
+        {
+            var (ll, eth) = linkPolicyProvider();
+            return (ll, eth, false);
+        });
     }
 
     public void StopClientListener()
@@ -384,6 +393,12 @@ public sealed class LanDiscoveryService : IDisposable
 
         void RecordHost(DiscoveredLanHost host)
         {
+            if (LanAddressPolicy.IsLocalSelfIp(host.LanIp))
+                return;
+            if (IPAddress.TryParse(host.LanIp, out var parsedIp)
+                && LanAddressPolicy.IsApipaLinkLocal(parsedIp)
+                && (!includeLl || !LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic()))
+                return;
             if (effectiveEthOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
                 return;
             if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
@@ -397,9 +412,10 @@ public sealed class LanDiscoveryService : IDisposable
             }
         }
 
-        // Gather ARP neighbors + wired direct .1/.2 + explicit hint IPs (e.g. LastKnownLanHost)
-        var neighborIps = LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, effectiveEthOnly).ToList();
-        var neighborSeen = new HashSet<string>(neighborIps.Select(i => i.ToString()), StringComparer.OrdinalIgnoreCase);
+        // Probe explicit hints first (LastKnownLanHost / manual peers), then ARP neighbors
+        // and direct-cable .1/.2. Hint IPs must not be dropped by a later neighbor cap.
+        var neighborIps = new List<IPAddress>();
+        var neighborSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (hintIps != null)
         {
             foreach (var rawHint in hintIps)
@@ -415,6 +431,11 @@ public sealed class LanDiscoveryService : IDisposable
                 if (neighborSeen.Add(normHint))
                     neighborIps.Add(hintIp);
             }
+        }
+        foreach (var cand in LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, effectiveEthOnly))
+        {
+            if (neighborSeen.Add(cand.ToString()))
+                neighborIps.Add(cand);
         }
 
         try
@@ -449,7 +470,7 @@ public sealed class LanDiscoveryService : IDisposable
                         try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(IPAddress.Broadcast, _port)); }
                         catch { }
                     }
-                    foreach (var nIp in neighborIps.Take(16))
+                    foreach (var nIp in neighborIps)
                     {
                         try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(nIp, _port)); }
                         catch { }
@@ -473,7 +494,7 @@ public sealed class LanDiscoveryService : IDisposable
             //    (succeeds in <20ms even when Windows Firewall blocks UDP :11437 on Public Ethernet!)
             if (neighborIps.Count > 0)
             {
-                tasks.Add(ProbeHttpInfoNeighborsAsync(neighborIps.Take(32).ToList(), RecordHost, scanCts.Token));
+                tasks.Add(ProbeHttpInfoNeighborsAsync(neighborIps.Take(64).ToList(), RecordHost, scanCts.Token));
             }
 
             if (tasks.Count == 0)
@@ -669,7 +690,23 @@ public sealed class LanDiscoveryService : IDisposable
                     byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
                     if (payload.Length <= MaxDatagramBytes)
                     {
-                        await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                        // Direct-Ethernet 169.254/16 replies must leave the matching wired NIC.
+                        // The shared 0.0.0.0 listener can otherwise egress over Wi-Fi on dual-homed hosts.
+                        bool sentViaIface = false;
+                        if (LanAddressPolicy.IsApipaLinkLocal(remoteIp)
+                            && IPAddress.TryParse(replyLanIp, out var bindIp))
+                        {
+                            try
+                            {
+                                using var ifaceSock = new UdpClient(new IPEndPoint(bindIp, 0));
+                                TryDisableUdpConnReset(ifaceSock);
+                                await ifaceSock.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                                sentViaIface = true;
+                            }
+                            catch { }
+                        }
+                        if (!sentViaIface)
+                            await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -701,7 +738,7 @@ public sealed class LanDiscoveryService : IDisposable
     }
 
     private async Task ClientListenLoopAsync(
-        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
         int bindBackoffMs = 250;
@@ -718,11 +755,7 @@ public sealed class LanDiscoveryService : IDisposable
             bindBackoffMs = 250;
             await ReceiveBeaconsUntilCancelledAsync(
                 listener,
-                () =>
-                {
-                    var (ll, eth) = linkPolicyProvider();
-                    return (ll, eth, false);
-                },
+                linkPolicyProvider,
                 null,
                 ct);
             if (!ct.IsCancellationRequested)
@@ -758,6 +791,12 @@ public sealed class LanDiscoveryService : IDisposable
                         allowWiredLinkLocal: includeLl)
                     && host != null)
                 {
+                    if (LanAddressPolicy.IsLocalSelfIp(host.LanIp))
+                        continue;
+                    if (IPAddress.TryParse(host.LanIp, out var apipaIp)
+                        && LanAddressPolicy.IsApipaLinkLocal(apipaIp)
+                        && (!includeLl || !LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic()))
+                        continue;
                     if (onHost != null)
                     {
                         onHost(host);
@@ -843,7 +882,7 @@ public sealed class LanDiscoveryService : IDisposable
         if (wifiOnly && LanAddressPolicy.IsApipaLinkLocal(remoteIp))
             return "";
         bool effectiveEthOnly = ethernetOnly && !wifiOnly;
-        bool includeLl = !wifiOnly && (allowWiredLinkLocal || LanAddressPolicy.IsApipaLinkLocal(remoteIp));
+        bool includeLl = !wifiOnly && allowWiredLinkLocal;
         var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(effectiveEthOnly, includeLl, wifiOnly);
         if (ifaces.Count == 0 && effectiveEthOnly)
             ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: includeLl, wifiOnly: false);
@@ -854,7 +893,6 @@ public sealed class LanDiscoveryService : IDisposable
             if (remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
             if (remoteIp.AddressFamily == AddressFamily.InterNetwork)
             {
-                var rb = remoteIp.GetAddressBytes();
                 if (LanAddressPolicy.IsApipaLinkLocal(remoteIp))
                 {
                     foreach (var iface in ifaces)
@@ -862,17 +900,11 @@ public sealed class LanDiscoveryService : IDisposable
                         if (iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
                             return iface.Address.ToString();
                     }
+                    return "";
                 }
                 foreach (var iface in ifaces)
                 {
-                    var ab = iface.Address.GetAddressBytes();
-                    if (ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2])
-                        return iface.Address.ToString();
-                }
-                foreach (var iface in ifaces)
-                {
-                    var ab = iface.Address.GetAddressBytes();
-                    if (ab[0] == rb[0] && ab[1] == rb[1])
+                    if (LanAddressPolicy.IsSameSubnet(remoteIp, iface))
                         return iface.Address.ToString();
                 }
             }

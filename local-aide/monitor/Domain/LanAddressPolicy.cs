@@ -227,6 +227,8 @@ public static class LanAddressPolicy
             || combined.Contains("hyper-v")
             || combined.Contains("vethernet")
             || combined.Contains("wsl")
+            || combined.Contains("docker")
+            || combined.Contains("npcap")
             || combined.Contains("virtualbox")
             || combined.Contains("vmware");
         if (isVirtualNonPhysical)
@@ -402,8 +404,10 @@ public static class LanAddressPolicy
     public static IReadOnlyList<LocalClusterInterfaceInfo> GetDiscoveryInterfacesForMode(
         Models.ClusterTransportMode mode) => mode switch
     {
-        Models.ClusterTransportMode.EthernetDirect or Models.ClusterTransportMode.EthernetSwitch =>
+        Models.ClusterTransportMode.EthernetDirect =>
             GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true, wifiOnly: false),
+        Models.ClusterTransportMode.EthernetSwitch =>
+            GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: false, wifiOnly: false),
         Models.ClusterTransportMode.WifiLan =>
             GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: false, wifiOnly: true),
         _ =>
@@ -468,8 +472,11 @@ public static class LanAddressPolicy
         };
     }
 
-    private static bool IsSameSubnet(IPAddress peerIp, LocalClusterInterfaceInfo iface)
+    public static bool IsSameSubnet(IPAddress peerIp, LocalClusterInterfaceInfo iface)
     {
+        if (peerIp.IsIPv4MappedToIPv6) peerIp = peerIp.MapToIPv4();
+        if (peerIp.AddressFamily != AddressFamily.InterNetwork)
+            return false;
         var pb = peerIp.GetAddressBytes();
         var ab = iface.Address.GetAddressBytes();
         var mb = ResolveSubnetMaskBytes(iface);
@@ -556,13 +563,11 @@ public static class LanAddressPolicy
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback
-                    || nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
-                    continue;
-                string desc = (nic.Description ?? "") + " " + (nic.Name ?? "");
-                if (desc.Contains("Tailscale", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("WireGuard", StringComparison.OrdinalIgnoreCase)
-                    || desc.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase))
+                var (linkClass, skipVpnOrVirtual) = ClassifyAdapterLinkClass(
+                    nic.NetworkInterfaceType,
+                    nic.Description,
+                    nic.Name);
+                if (skipVpnOrVirtual || linkClass == ClusterLinkClass.Loopback)
                     continue;
 
                 IPInterfaceProperties props;

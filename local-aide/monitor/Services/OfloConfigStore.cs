@@ -765,6 +765,12 @@ public sealed class OfloConfigStore
         if (cfg.Role is OfloRole.Cluster or OfloRole.Host or OfloRole.Client)
         {
             var c = cfg.Cluster ?? ClusterConfigDto.Default;
+            // EthernetSwitch maps to NetworkLinkMode.Ethernet but must not inherit
+            // RFC 3927 169.254.0.0/16; that range is reserved for Auto/Direct/Mixed.
+            if (c.TransportMode == ClusterTransportMode.EthernetSwitch
+                || c.TransportMode == ClusterTransportMode.WifiLan
+                || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Wifi)
+                return false;
             return c.TransportMode.AllowsWiredLinkLocal()
                 || cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         }
