@@ -241,6 +241,175 @@ public sealed class ConnectionResilienceOverhaulTests
     }
 
     [Fact]
+    public void ClusterStatusSnapshot_DeserializesCoordinatorConnectionErrorKind_CamelAndSnake()
+    {
+        const string camel = @"{
+            ""active"": true,
+            ""daemonOnline"": true,
+            ""connectionState"": ""disconnected"",
+            ""connectionErrorKind"": ""connection_refused"",
+            ""activeCoordinatorUrl"": ""http://192.168.1.50:11438"",
+            ""clusterErrors"": [
+                { ""nodeId"": ""host-1"", ""code"": ""timeout"", ""message"": """" },
+                { ""node_id"": ""worker-2"", ""error_kind"": ""network_unreachable"", ""message"": """" }
+            ]
+        }";
+        var camelParsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(camel);
+        Assert.NotNull(camelParsed);
+        Assert.Equal(ClusterConnectionState.Disconnected, camelParsed!.ConnectionState);
+        Assert.Equal(ClusterConnectionErrorKind.ConnectionRefused, camelParsed.ConnectionErrorKind);
+        Assert.Equal(2, camelParsed.ClusterErrors.Count);
+        Assert.Contains("heartbeat timed out", camelParsed.ClusterErrors[0], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("unreachable", camelParsed.ClusterErrors[1], StringComparison.OrdinalIgnoreCase);
+
+        const string snake = @"{
+            ""active"": true,
+            ""connection_state"": ""reconnecting"",
+            ""connection_error_kind"": ""timeout""
+        }";
+        var snakeParsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(snake);
+        Assert.NotNull(snakeParsed);
+        Assert.Equal(ClusterConnectionState.Reconnecting, snakeParsed!.ConnectionState);
+        Assert.Equal(ClusterConnectionErrorKind.Timeout, snakeParsed.ConnectionErrorKind);
+
+        string? line = ClusterConnectionErrors.FormatFromSnapshot(camelParsed);
+        Assert.False(string.IsNullOrWhiteSpace(line));
+        Assert.Contains("connection refused", line, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("192.168.1.50", line);
+    }
+
+    [Fact]
+    public void ClusterConnectionErrors_FormatHealthBanner_DistinguishesTimeoutRefusedAndUnreachable()
+    {
+        string timeout = ClusterConnectionErrors.FormatHealthBanner(new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Reconnecting,
+            ErrorKind = ClusterConnectionErrorKind.Timeout,
+            ActiveServerIp = "192.168.1.50",
+            MonitorReachable = true
+        })!;
+        Assert.Contains("OFLO_ERR_RPC_TIMEOUT", timeout);
+        Assert.Contains("timed out", timeout, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("192.168.1.50", timeout);
+
+        string refused = ClusterConnectionErrors.FormatHealthBanner(new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Disconnected,
+            ErrorKind = ClusterConnectionErrorKind.ConnectionRefused,
+            ActiveServerIp = "192.168.1.50",
+            MonitorReachable = true
+        })!;
+        Assert.Contains("OFLO_ERR_RPC_DISCONNECTED", refused);
+        Assert.Contains("refused", refused, StringComparison.OrdinalIgnoreCase);
+
+        string offline = ClusterConnectionErrors.FormatHealthBanner(new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Disconnected,
+            ActiveServerIp = "192.168.1.50"
+        })!;
+        Assert.Contains("OFLO_ERR_RPC_DISCONNECTED", offline);
+        Assert.Contains("unreachable", offline, StringComparison.OrdinalIgnoreCase);
+
+        var (banner, tone) = NetworkClusterSettingsPanel.FormatPairedServerBanner(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                LanHost = new LanHostBinding("192.168.1.50", "MAIN-SERVER", 11434, 11435, DateTimeOffset.UtcNow)
+            },
+            new ConnectionHealthSnapshot
+            {
+                State = ClusterConnectionState.Disconnected,
+                ErrorKind = ClusterConnectionErrorKind.Timeout,
+                HostName = "MAIN-SERVER",
+                ActiveServerIp = "192.168.1.50",
+                ActiveMonitorPort = 11435,
+                MonitorReachable = true
+            });
+        Assert.Contains("COORDINATOR CONNECTION FAILED", banner);
+        Assert.Contains("timed out", banner, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CONNECTED TO MAIN SERVER PC", banner);
+        Assert.Equal("SignalDanger", tone);
+    }
+
+    [Fact]
+    public async Task StatsPoller_OverlaysCoordinatorHeartbeatError_OnConnectedMonitor()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"oflo-coord-err-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var store = new OfloConfigStore(tmp);
+            var cfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "HOST-WORKSTATION",
+                LanHost = new LanHostBinding("192.168.1.50", "MAIN-SERVER", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    ContributeHostHardware = true,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                    ManualPeerIps = new List<string> { "192.168.1.50" }
+                }
+            };
+            store.Save(cfg, projectCompatFiles: false);
+            var sec = store.LoadSecrets();
+            sec.PairedHostToken = new string('a', 64);
+            store.SaveSecrets(sec);
+
+            using var poller = new StatsPoller(new TelemetryStore(tmp), store)
+            {
+                RemoteStatsFetcherOverride = (host, port, bearer, ct) =>
+                    Task.FromResult<StatsSnapshot?>(new StatsSnapshot
+                    {
+                        ServerOnline = true,
+                        ServerHost = "MAIN-SERVER",
+                        ServerLanIps = new List<string> { "192.168.1.50" },
+                        Gpu = new GpuInfo { Available = true, Name = "RTX PRO 4000", VramTotalMb = 24000 }
+                    }),
+                RemotePairStatusCheckerOverride = (host, port, bearer, ct) => Task.FromResult<int?>(200)
+            };
+
+            poller.LatestClusterStatus = new ClusterStatusSnapshot
+            {
+                Active = true,
+                DaemonOnline = true,
+                ContributingNodes = new List<ContributingGpuNodeDto>
+                {
+                    new()
+                    {
+                        NodeId = StatsPoller.BuildLocalHostNodeId(cfg),
+                        MachineName = "HOST-WORKSTATION",
+                        Role = "host",
+                        Online = true
+                    }
+                }
+            };
+            poller.LatestLocalClusterStatus = new ClusterStatusSnapshot
+            {
+                Active = true,
+                DaemonOnline = true,
+                IsCoordinator = false,
+                ConnectionState = ClusterConnectionState.Disconnected,
+                ConnectionErrorKind = ClusterConnectionErrorKind.ConnectionRefused,
+                ActiveCoordinatorUrl = "http://192.168.1.50:11438"
+            };
+
+            await poller.PollOnceAsync();
+            Assert.True(poller.LatestConnectionHealth.MonitorReachable);
+            Assert.Equal(ClusterConnectionState.Disconnected, poller.LatestConnectionHealth.State);
+            Assert.Equal(ClusterConnectionErrorKind.ConnectionRefused, poller.LatestConnectionHealth.ErrorKind);
+            Assert.Contains("refused", poller.LatestConnectionHealth.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("CONNECTED", NetworkClusterSettingsPanel.FormatPairedServerBanner(cfg, poller.LatestConnectionHealth).Text);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    [Fact]
     public void LanPairingManager_ClaimPin_IncludesMultiNicLanIps_InResponse()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"oflo-pair-lanips-{Guid.NewGuid():N}");

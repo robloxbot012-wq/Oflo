@@ -230,6 +230,9 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
         int routerPort = health is { ActiveRouterPort: > 0 } ? health.ActiveRouterPort : (cfg.LanHost.RouterPort > 0 ? cfg.LanHost.RouterPort : 11434);
         var state = health?.State ?? ClusterConnectionState.Connecting;
+        string kindDetail = health?.ErrorKind is ClusterConnectionErrorKind k && k.IsFault()
+            ? ClusterConnectionErrors.FormatShort(k)
+            : "";
         return state switch
         {
             ClusterConnectionState.Connected => (
@@ -238,14 +241,23 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ClusterConnectionState.Degraded when health?.RouterReachable == false => (
                 $"CONTROL REACHABLE, INFERENCE PORT :{routerPort} UNREACHABLE: {hostName} ({activeIp}:{port}{linkPart}) — check firewall or router",
                 "SignalWarning"),
+            ClusterConnectionState.Degraded when !string.IsNullOrEmpty(kindDetail) => (
+                $"COORDINATOR CONNECTION DEGRADED: {hostName} ({activeIp}:{port}{linkPart}) — {kindDetail}",
+                "SignalWarning"),
             ClusterConnectionState.Degraded => (
                 $"SYNCING CLUSTER WORKER: {hostName} ({activeIp}:{port}{linkPart}) — Monitor online, self-healing worker lease...",
                 "SignalWarning"),
             ClusterConnectionState.Reconnecting => (
-                $"RECONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port}) — {(string.IsNullOrWhiteSpace(health?.LastError) ? "trying backup routes..." : health!.LastError)}",
+                $"RECONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port}) — {(string.IsNullOrEmpty(kindDetail) ? (string.IsNullOrWhiteSpace(health?.LastError) ? "trying backup routes..." : health!.LastError) : kindDetail)}",
                 "SignalWarning"),
             ClusterConnectionState.AuthRejected => (
                 $"PAIRING TOKEN REJECTED: {hostName} ({activeIp}:{port}) — Re-pair with a fresh 6-digit PIN",
+                "SignalDanger"),
+            ClusterConnectionState.Disconnected when health?.MonitorReachable == true && !string.IsNullOrEmpty(kindDetail) => (
+                $"COORDINATOR CONNECTION FAILED: {hostName} ({activeIp}:{port}{linkPart}) — {kindDetail}",
+                "SignalDanger"),
+            ClusterConnectionState.Disconnected when !string.IsNullOrEmpty(kindDetail) => (
+                $"OFFLINE — MAIN SERVER PC UNREACHABLE: {hostName} ({activeIp}:{port}) — {kindDetail}",
                 "SignalDanger"),
             ClusterConnectionState.Disconnected => (
                 $"OFFLINE — MAIN SERVER PC UNREACHABLE: {hostName} ({activeIp}:{port}) — auto-reconnecting...",
@@ -1522,6 +1534,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
             extraErrors.AddRange(status.ClusterErrors);
         if (!string.IsNullOrWhiteSpace(status?.LocalWorkerError))
             extraErrors.Add(status!.LocalWorkerError!.Trim());
+        string? coordErr = ClusterConnectionErrors.FormatFromSnapshot(status);
+        if (!string.IsNullOrWhiteSpace(coordErr)
+            && extraErrors.TrueForAll(e => e.IndexOf(coordErr, StringComparison.OrdinalIgnoreCase) < 0))
+            extraErrors.Add(coordErr);
 
         var pres = BuildClusterBannerPresentation(nodes, extraErrors, daemonErr, localMachine);
         if (pres.Visible)

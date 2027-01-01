@@ -177,13 +177,10 @@ public sealed class FlexibleClusterErrorsConverter : JsonConverter<List<string>>
             {
                 using var doc = JsonDocument.ParseValue(ref reader);
                 var el = doc.RootElement;
-                string nodeId = el.TryGetProperty("nodeId", out var nEl) && nEl.ValueKind == JsonValueKind.String
-                    ? (nEl.GetString() ?? "").Trim() : "";
-                string msg = el.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String
-                    ? (mEl.GetString() ?? "").Trim() : "";
-                string code = el.TryGetProperty("code", out var cEl) && cEl.ValueKind == JsonValueKind.String
-                    ? (cEl.GetString() ?? "").Trim() : "";
-                string summary = !string.IsNullOrEmpty(msg) ? msg : code;
+                string nodeId = ReadFlexibleString(el, "nodeId", "node_id");
+                string msg = ReadFlexibleString(el, "message", "msg");
+                string code = ReadFlexibleString(el, "code", "errorKind", "error_kind", "connectionErrorKind", "connection_error_kind");
+                string summary = !string.IsNullOrEmpty(msg) ? msg : FormatStructuredErrorCode(code);
                 if (!string.IsNullOrEmpty(summary))
                     result.Add(string.IsNullOrEmpty(nodeId) ? summary : $"{nodeId}: {summary}");
             }
@@ -207,6 +204,29 @@ public sealed class FlexibleClusterErrorsConverter : JsonConverter<List<string>>
             }
         }
         writer.WriteEndArray();
+    }
+
+    private static string ReadFlexibleString(JsonElement el, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                string s = (prop.GetString() ?? "").Trim();
+                if (!string.IsNullOrEmpty(s))
+                    return s;
+            }
+        }
+        return "";
+    }
+
+    private static string FormatStructuredErrorCode(string code)
+    {
+        if (string.IsNullOrEmpty(code)) return "";
+        var kind = ClusterConnectionErrors.ParseKind(code);
+        if (kind.IsFault() && kind != ClusterConnectionErrorKind.Unknown)
+            return ClusterConnectionErrors.FormatUserMessage(kind);
+        return code;
     }
 }
 
@@ -1620,6 +1640,237 @@ public enum ClusterConnectionState
 }
 
 /// <summary>
+/// Wire enum for Rust <c>ConnectionErrorKind</c> (<c>rename_all = "snake_case"</c>) on
+/// <c>/oflo/cluster/status</c>. The UI previously deserialized this and never displayed it.
+/// </summary>
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterConnectionErrorKind>))]
+public enum ClusterConnectionErrorKind
+{
+    None,
+    Timeout,
+    ConnectionRefused,
+    NetworkUnreachable,
+    AuthRejected,
+    ForbiddenPolicy,
+    EpochConflict,
+    ServerError,
+    InvalidPayload,
+    Unknown
+}
+
+/// <summary>
+/// Maps coordinator heartbeat <see cref="ClusterConnectionErrorKind"/> values into the same
+/// <c>OFLO_ERR_*</c> banners the rest of the desktop UI already shows.
+/// </summary>
+public static class ClusterConnectionErrors
+{
+    public static bool IsFault(this ClusterConnectionErrorKind kind) =>
+        kind != ClusterConnectionErrorKind.None;
+
+    public static ClusterConnectionErrorKind ParseKind(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return ClusterConnectionErrorKind.None;
+        string s = raw.Trim();
+        if (Enum.TryParse(s, ignoreCase: true, out ClusterConnectionErrorKind parsed)
+            && parsed != ClusterConnectionErrorKind.None)
+            return parsed;
+        string compact = s.Replace("_", "", StringComparison.Ordinal).Replace("-", "", StringComparison.Ordinal);
+        if (Enum.TryParse(compact, ignoreCase: true, out parsed))
+            return parsed;
+        return ClassifyFromMessage(s);
+    }
+
+    public static ClusterConnectionErrorKind ClassifyFromMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return ClusterConnectionErrorKind.None;
+        string s = message.ToLowerInvariant();
+        if (s.Contains("auth", StringComparison.Ordinal)
+            || s.Contains("unauthorized", StringComparison.Ordinal)
+            || s.Contains("401", StringComparison.Ordinal)
+            || s.Contains("token rejected", StringComparison.Ordinal)
+            || s.Contains("re-pair", StringComparison.Ordinal)
+            || s.Contains("unpaired", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.AuthRejected;
+        if (s.Contains("forbidden", StringComparison.Ordinal)
+            || s.Contains("403", StringComparison.Ordinal)
+            || s.Contains("rfc1918", StringComparison.Ordinal)
+            || s.Contains("tailscale", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.ForbiddenPolicy;
+        if (s.Contains("epoch", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.EpochConflict;
+        if (s.Contains("timed out", StringComparison.Ordinal) || s.Contains("timeout", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.Timeout;
+        if (s.Contains("refused", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.ConnectionRefused;
+        if (s.Contains("unreachable", StringComparison.Ordinal)
+            || s.Contains("network is down", StringComparison.Ordinal)
+            || s.Contains("no route", StringComparison.Ordinal)
+            || s.Contains("host is down", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.NetworkUnreachable;
+        if (s.Contains("invalid payload", StringComparison.Ordinal)
+            || s.Contains("invalid json", StringComparison.Ordinal)
+            || s.Contains("malformed", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.InvalidPayload;
+        if (s.Contains("500", StringComparison.Ordinal)
+            || s.Contains("502", StringComparison.Ordinal)
+            || s.Contains("503", StringComparison.Ordinal)
+            || s.Contains("server error", StringComparison.Ordinal))
+            return ClusterConnectionErrorKind.ServerError;
+        return ClusterConnectionErrorKind.Unknown;
+    }
+
+    public static string ToOfloErrorCode(
+        ClusterConnectionErrorKind kind,
+        ClusterConnectionState state,
+        bool routerUnreachable = false)
+    {
+        if (state == ClusterConnectionState.AuthRejected || kind == ClusterConnectionErrorKind.AuthRejected)
+            return "OFLO_ERR_AUTH_INVALID";
+        if (routerUnreachable)
+            return "OFLO_ERR_ENGINE_UNAVAILABLE";
+        return kind switch
+        {
+            ClusterConnectionErrorKind.Timeout => "OFLO_ERR_RPC_TIMEOUT",
+            ClusterConnectionErrorKind.ForbiddenPolicy => "OFLO_ERR_FORBIDDEN_PEER",
+            ClusterConnectionErrorKind.EpochConflict => "OFLO_ERR_RPC_STALE_EPOCH",
+            ClusterConnectionErrorKind.InvalidPayload => "OFLO_ERR_BAD_REQUEST",
+            ClusterConnectionErrorKind.ServerError => "OFLO_ERR_INTERNAL",
+            ClusterConnectionErrorKind.ConnectionRefused => "OFLO_ERR_RPC_DISCONNECTED",
+            ClusterConnectionErrorKind.NetworkUnreachable => "OFLO_ERR_RPC_DISCONNECTED",
+            _ => "OFLO_ERR_RPC_DISCONNECTED"
+        };
+    }
+
+    public static string FormatShort(ClusterConnectionErrorKind kind) => kind switch
+    {
+        ClusterConnectionErrorKind.Timeout => "coordinator heartbeat timed out",
+        ClusterConnectionErrorKind.ConnectionRefused => "coordinator connection refused",
+        ClusterConnectionErrorKind.NetworkUnreachable => "coordinator unreachable",
+        ClusterConnectionErrorKind.AuthRejected => "pairing token rejected — re-pair required",
+        ClusterConnectionErrorKind.ForbiddenPolicy => "LAN policy rejected this peer",
+        ClusterConnectionErrorKind.EpochConflict => "cluster epoch conflict — wait for rebalance",
+        ClusterConnectionErrorKind.ServerError => "coordinator returned a server error",
+        ClusterConnectionErrorKind.InvalidPayload => "coordinator rejected heartbeat payload",
+        ClusterConnectionErrorKind.Unknown => "coordinator connection failed",
+        _ => ""
+    };
+
+    public static string FormatUserMessage(ClusterConnectionErrorKind kind, string? host = null, int port = 11438)
+    {
+        string where = string.IsNullOrWhiteSpace(host)
+            ? ""
+            : $" ({host.Trim()}{(port > 0 ? ":" + port : "")})";
+        return kind switch
+        {
+            ClusterConnectionErrorKind.Timeout =>
+                $"Coordinator heartbeat timed out{where} — check LAN congestion, firewall, or click Self-Heal",
+            ClusterConnectionErrorKind.ConnectionRefused =>
+                $"Coordinator connection refused{where} — is the cluster daemon listening on :11438?",
+            ClusterConnectionErrorKind.NetworkUnreachable =>
+                $"Coordinator unreachable{where} — check Ethernet/LAN link or click Self-Heal",
+            ClusterConnectionErrorKind.AuthRejected =>
+                $"Pairing token rejected by coordinator{where} — re-pair in Settings → Network & Cluster",
+            ClusterConnectionErrorKind.ForbiddenPolicy =>
+                $"LAN policy rejected this peer{where} — use RFC1918 or Ethernet Direct, not Tailscale/public IPs",
+            ClusterConnectionErrorKind.EpochConflict =>
+                $"Cluster epoch conflict{where} — wait for pool rebalance, then retry",
+            ClusterConnectionErrorKind.ServerError =>
+                $"Coordinator returned a server error{where} — check Main Server logs or click Self-Heal",
+            ClusterConnectionErrorKind.InvalidPayload =>
+                $"Coordinator rejected heartbeat payload{where} — update both PCs to the same Oflo version",
+            ClusterConnectionErrorKind.Unknown =>
+                $"Coordinator connection failed{where} — check LAN and click Self-Heal",
+            _ => ""
+        };
+    }
+
+    public static string? FormatFromSnapshot(ClusterStatusSnapshot? status)
+    {
+        if (status == null) return null;
+        var kind = status.ConnectionErrorKind ?? ClusterConnectionErrorKind.None;
+        var state = status.ConnectionState;
+        if (kind == ClusterConnectionErrorKind.None
+            && (state is null
+                or ClusterConnectionState.Connected
+                or ClusterConnectionState.Unpaired
+                or ClusterConnectionState.Connecting))
+            return null;
+        if (kind == ClusterConnectionErrorKind.None && state == ClusterConnectionState.AuthRejected)
+            kind = ClusterConnectionErrorKind.AuthRejected;
+        string host = !string.IsNullOrWhiteSpace(status.ActiveCoordinatorUrl)
+            ? status.ActiveCoordinatorUrl!
+            : status.ActiveNicIp;
+        if (kind.IsFault())
+            return FormatUserMessage(kind, host);
+        return state switch
+        {
+            ClusterConnectionState.Disconnected => $"Coordinator disconnected ({host})",
+            ClusterConnectionState.Reconnecting => $"Reconnecting to coordinator ({host})",
+            ClusterConnectionState.AuthRejected => FormatUserMessage(ClusterConnectionErrorKind.AuthRejected, host),
+            _ => null
+        };
+    }
+
+    public static string? FormatHealthBanner(ConnectionHealthSnapshot? health)
+    {
+        if (health == null) return null;
+        string ip = (health.ActiveServerIp ?? "").Trim();
+        int routerPort = health.ActiveRouterPort > 0 ? health.ActiveRouterPort : 11434;
+
+        if (health.State == ClusterConnectionState.AuthRejected
+            || health.ErrorKind == ClusterConnectionErrorKind.AuthRejected)
+        {
+            return "[OFLO_ERR_AUTH_INVALID] Pairing token rejected by Main Server — re-pair in Settings → Network & Cluster.";
+        }
+
+        if (health.State == ClusterConnectionState.Degraded && health.RouterReachable == false)
+        {
+            string host = string.IsNullOrEmpty(ip) ? "paired server" : ip;
+            return $"[OFLO_ERR_ENGINE_UNAVAILABLE] Control reachable ({host}), but inference port :{routerPort} is unreachable — check firewall or click Self-Heal.";
+        }
+
+        if (health.ErrorKind.IsFault())
+        {
+            string code = ToOfloErrorCode(health.ErrorKind, health.State, routerUnreachable: false);
+            string summary = FormatUserMessage(health.ErrorKind, string.IsNullOrEmpty(ip) ? null : ip);
+            return $"[{code}] {summary}";
+        }
+
+        if (health.State == ClusterConnectionState.Disconnected && !string.IsNullOrEmpty(ip))
+            return $"[OFLO_ERR_RPC_DISCONNECTED] Main Server {ip} unreachable — check Ethernet/LAN link.";
+
+        if (health.State == ClusterConnectionState.Reconnecting && !string.IsNullOrEmpty(ip))
+            return $"[OFLO_ERR_RPC_DISCONNECTED] Reconnecting to Main Server {ip} — check Ethernet/LAN link.";
+
+        return null;
+    }
+
+    public static ClusterConnectionState OverlayCoordinatorState(
+        ClusterConnectionState pollerState,
+        bool monitorReachable,
+        ClusterConnectionState? coordState,
+        ClusterConnectionErrorKind coordKind)
+    {
+        if (coordKind == ClusterConnectionErrorKind.AuthRejected
+            || coordState == ClusterConnectionState.AuthRejected)
+            return ClusterConnectionState.AuthRejected;
+
+        if (!monitorReachable)
+            return pollerState;
+
+        if (coordState == ClusterConnectionState.Disconnected)
+            return ClusterConnectionState.Disconnected;
+        if (coordState == ClusterConnectionState.Reconnecting)
+            return ClusterConnectionState.Reconnecting;
+        if (coordKind.IsFault() && coordState != ClusterConnectionState.Connected)
+            return coordState == ClusterConnectionState.Connecting
+                ? ClusterConnectionState.Connecting
+                : ClusterConnectionState.Degraded;
+        return pollerState;
+    }
+}
+
+/// <summary>
 /// Canonical bidirectional connection truth computed by <see cref="Services.StatsPoller"/>
 /// combining live <c>:11435</c> Monitor reachability AND live <c>:11438</c> Cluster lease confirmation
 /// so neither PC falsely displays "Connected" during split-brain or transport drops.
@@ -1642,6 +1893,7 @@ public sealed record ConnectionHealthSnapshot
     public DateTimeOffset? LastSuccessUtc { get; init; }
     public string LastError { get; init; } = "";
     public string LastSelfHealAction { get; init; } = "";
+    public ClusterConnectionErrorKind ErrorKind { get; init; } = ClusterConnectionErrorKind.None;
 }
 
 [JsonConverter(typeof(CamelCaseEnumConverter<ClusterLinkClass>))]
@@ -2283,6 +2535,8 @@ public sealed record ClusterStatusSnapshot
     private string? _localHardwareBackend;
     private string? _clusterError;
     private string? _degradedSoloReason;
+    private ClusterConnectionState? _connectionState;
+    private ClusterConnectionErrorKind? _connectionErrorKind;
 
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("daemonOnline")] public bool DaemonOnline { get; init; }
@@ -2320,10 +2574,14 @@ public sealed record ClusterStatusSnapshot
     public double? LocalWorkerThroughput { get; init; }
     [JsonPropertyName("connectionState")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? ConnectionState { get; init; }
+    public ClusterConnectionState? ConnectionState { get => _connectionState; init => _connectionState = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("connection_state"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ClusterConnectionState? ConnectionStateSnake { get => null; init { if (value != null && _connectionState == null) _connectionState = value; } }
     [JsonPropertyName("connectionErrorKind")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? ConnectionErrorKind { get; init; }
+    public ClusterConnectionErrorKind? ConnectionErrorKind { get => _connectionErrorKind; init => _connectionErrorKind = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("connection_error_kind"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ClusterConnectionErrorKind? ConnectionErrorKindSnake { get => null; init { if (value != null && _connectionErrorKind == null) _connectionErrorKind = value; } }
     [JsonPropertyName("lastHeartbeatAckUtc")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LastHeartbeatAckUtc { get; init; }
