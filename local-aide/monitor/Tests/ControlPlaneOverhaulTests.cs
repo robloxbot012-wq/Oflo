@@ -296,6 +296,58 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
             isCachedFallback: false));
     }
 
+    [Fact]
+    public void ResolveServerOnline_RemoteReconnectDoesNotKeepStaleGreen()
+    {
+        var reconnecting = new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Reconnecting,
+            MonitorReachable = false,
+            RouterReachable = false,
+            ActiveServerIp = "192.168.137.1"
+        };
+        Assert.False(StatsPoller.ResolveServerOnline(
+            ConnectivityRole.ClusterWorker,
+            controlSnap: null,
+            currentServerOnline: true,
+            routerSnap: null,
+            connHealth: reconnecting,
+            isCachedFallback: false));
+
+        var connected = reconnecting with { State = ClusterConnectionState.Connected, MonitorReachable = true, RouterReachable = true };
+        Assert.True(StatsPoller.ResolveServerOnline(
+            ConnectivityRole.ClusterWorker,
+            controlSnap: null,
+            currentServerOnline: true,
+            routerSnap: null,
+            connHealth: connected,
+            isCachedFallback: false));
+
+        var degradedRouterDown = connected with { State = ClusterConnectionState.Degraded, RouterReachable = false };
+        Assert.False(StatsPoller.ResolveServerOnline(
+            ConnectivityRole.LanClient,
+            controlSnap: null,
+            currentServerOnline: true,
+            routerSnap: null,
+            connHealth: degradedRouterDown,
+            isCachedFallback: false));
+
+        var reconnectAlert = JStackWorkflowCoordinator.ComputeSupervisorAlert(
+            new SupervisorRollupDto(),
+            trainingLockout: false,
+            quietLockout: false,
+            trainState: "idle",
+            serverOnline: false,
+            isClientUnpaired: false,
+            ownsLocalInference: false,
+            isStartingEngine: false,
+            remoteHostLabel: "MAIN-SERVER",
+            connectionState: ClusterConnectionState.Reconnecting);
+        Assert.NotNull(reconnectAlert);
+        Assert.Equal("RECONNECTING", reconnectAlert!.Label);
+        Assert.DoesNotContain("UNREACHABLE", reconnectAlert.Label, StringComparison.OrdinalIgnoreCase);
+    }
+
     // ── 5. LocalInferenceClient + UnifiedPromptControl Selection Invariants ──
 
     [Fact]

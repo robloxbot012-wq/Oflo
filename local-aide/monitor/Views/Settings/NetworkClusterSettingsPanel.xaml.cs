@@ -205,70 +205,34 @@ public partial class NetworkClusterSettingsPanel : UserControl
             if (_isUnloaded || _configStore == null) return;
             var cfg = _configStore.Load();
             ApplyPairedServerBanner(cfg, health);
+            ApplyCoordinatorPillFromHealth(cfg, health);
         });
     }
 
     public static (string Text, string ToneResourceKey) FormatPairedServerBanner(
         OfloConfig cfg,
         ConnectionHealthSnapshot? health)
-    {
-        if (cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
-            return ("", "TextSecondary");
-
-        string hostName = !string.IsNullOrWhiteSpace(health?.HostName)
-            ? health!.HostName
-            : (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName : cfg.LanHost.Ip);
-        string activeIp = !string.IsNullOrWhiteSpace(health?.ActiveServerIp)
-            ? health!.ActiveServerIp
-            : cfg.LanHost.Ip;
-        int port = health is { ActiveMonitorPort: > 0 } ? health.ActiveMonitorPort : cfg.LanHost.MonitorPort;
-        string linkPart = !string.IsNullOrWhiteSpace(health?.ActiveLinkClass) ? $" · {health!.ActiveLinkClass}" : "";
-        string rttPart = health?.LastRttMs is double rtt && double.IsFinite(rtt) ? $" · {rtt:0.#} ms" : "";
-        string backupPart = health?.CandidateEndpoints is { Count: > 1 }
-            ? $" · {health.CandidateEndpoints.Count} redundant links"
-            : "";
-
-        int routerPort = health is { ActiveRouterPort: > 0 } ? health.ActiveRouterPort : (cfg.LanHost.RouterPort > 0 ? cfg.LanHost.RouterPort : 11434);
-        var state = health?.State ?? ClusterConnectionState.Connecting;
-        return state switch
-        {
-            ClusterConnectionState.Connected => (
-                $"CONNECTED TO MAIN SERVER PC: {hostName} ({activeIp}:{port}{linkPart}{rttPart}{backupPart})",
-                "SignalLocal"),
-            ClusterConnectionState.Degraded when health?.RouterReachable == false => (
-                $"CONTROL REACHABLE, INFERENCE PORT :{routerPort} UNREACHABLE: {hostName} ({activeIp}:{port}{linkPart}) — check firewall or router",
-                "SignalWarning"),
-            ClusterConnectionState.Degraded => (
-                $"SYNCING CLUSTER WORKER: {hostName} ({activeIp}:{port}{linkPart}) — Monitor online, self-healing worker lease...",
-                "SignalWarning"),
-            ClusterConnectionState.Reconnecting => (
-                $"RECONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port}) — {(string.IsNullOrWhiteSpace(health?.LastError) ? "trying backup routes..." : health!.LastError)}",
-                "SignalWarning"),
-            ClusterConnectionState.AuthRejected => (
-                $"PAIRING TOKEN REJECTED: {hostName} ({activeIp}:{port}) — Re-pair with a fresh 6-digit PIN",
-                "SignalDanger"),
-            ClusterConnectionState.Disconnected => (
-                $"OFFLINE — MAIN SERVER PC UNREACHABLE: {hostName} ({activeIp}:{port}) — auto-reconnecting...",
-                "SignalDanger"),
-            _ => (
-                $"CONNECTING TO MAIN SERVER PC: {hostName} ({activeIp}:{port})...",
-                "SignalWarning")
-        };
-    }
+        => CoordinatorConnectionUi.FormatPairedServerBanner(cfg, health);
 
     private void ApplyPairedServerBanner(OfloConfig cfg, ConnectionHealthSnapshot? health)
     {
         if (ClusterPairedServerBanner == null || ClusterPairedServerText == null) return;
         bool isServer = NetworkClusterViewState.ResolveMachineMode(cfg) == BasicMachineMode.MainServer;
-        if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        var (text, tone) = FormatPairedServerBanner(cfg, health);
+        if (!isServer && !string.IsNullOrWhiteSpace(text))
         {
-            var (text, tone) = FormatPairedServerBanner(cfg, health);
             ClusterPairedServerBanner.Visibility = Visibility.Visible;
             ClusterPairedServerText.Text = text;
             ClusterPairedServerText.SetResourceReference(TextBlock.ForegroundProperty, tone);
             ClusterPairedServerBanner.SetResourceReference(Border.BorderBrushProperty, tone);
             if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
-                ClusterCoordIpBox.Text = cfg.LanHost.Ip;
+            {
+                string fillIp = cfg.LanHost?.Ip;
+                if (string.IsNullOrWhiteSpace(fillIp))
+                    fillIp = cfg.LastKnownLanHost?.Ip;
+                if (!string.IsNullOrWhiteSpace(fillIp))
+                    ClusterCoordIpBox.Text = fillIp;
+            }
         }
         else
         {
@@ -282,6 +246,50 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 ClusterCoordIpBox.Text = cfg.LastKnownLanHost.Ip;
             }
         }
+    }
+
+    private void ApplyCoordinatorPillFromHealth(OfloConfig cfg, ConnectionHealthSnapshot? health)
+    {
+        if (ClusterStatusPillText == null || ClusterStatusDot == null) return;
+        bool isCoordinator = NetworkClusterViewState.ResolveMachineMode(cfg) == BasicMachineMode.MainServer;
+        if (cfg.Role == OfloRole.Client)
+        {
+            bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+            var (pill, tone) = CoordinatorConnectionUi.FormatClientStatusPill(paired, health);
+            ClusterStatusPillText.Text = pill;
+            ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, tone);
+            return;
+        }
+        if (isCoordinator) return;
+
+        string localPill = ClusterStatusPillText.Text;
+        string localTone = "AccentPrimary";
+        if (_lastStatus != null)
+        {
+            if (_lastStatus.Active)
+            {
+                localPill = $"Active · Epoch {_lastStatus.ClusterEpoch}";
+                localTone = "SignalLocal";
+            }
+            else if (_lastStatus.DaemonOnline)
+            {
+                localPill = "Ready";
+                localTone = "AccentPrimary";
+            }
+            else
+            {
+                localPill = "Standby";
+                localTone = "TextTertiary";
+            }
+        }
+
+        var (overlay, overlayTone) = CoordinatorConnectionUi.OverlayWorkerCoordinatorPill(
+            localPill,
+            localTone,
+            isCoordinator: false,
+            health);
+        ClusterStatusPillText.Text = overlay;
+        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, overlayTone);
     }
 
     private void OnPairingStateChanged()
@@ -2401,8 +2409,10 @@ public partial class NetworkClusterSettingsPanel : UserControl
                 break;
             case OfloRole.Client:
                 bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
-                ClusterStatusPillText.Text = paired ? "Paired Client" : "Unpaired";
-                ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, paired ? "SignalLocal" : "TextTertiary");
+                var (pill, tone) = CoordinatorConnectionUi.FormatClientStatusPill(
+                    paired, App.Instance?.StatsPoller?.LatestConnectionHealth);
+                ClusterStatusPillText.Text = pill;
+                ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, tone);
                 break;
         }
     }
@@ -2453,14 +2463,23 @@ public partial class NetworkClusterSettingsPanel : UserControl
     private void RenderOfflineStatus(string detail)
     {
         if (ClusterStatusPillText == null || ClusterStatusPill == null || ClusterStatusDot == null) return;
-        ClusterStatusPillText.Text = "Starting...";
+        var health = App.Instance?.StatsPoller?.LatestConnectionHealth;
+        bool hadLiveStatus = _lastStatus != null || health?.State == ClusterConnectionState.Reconnecting;
+        var (pill, tone) = CoordinatorConnectionUi.FormatDaemonOfflinePill(hadLiveStatus);
+        if (health != null && NetworkClusterViewState.ResolveMachineMode(_configStore?.Load() ?? OfloConfig.Default) != BasicMachineMode.MainServer)
+        {
+            (pill, tone) = CoordinatorConnectionUi.OverlayWorkerCoordinatorPill(pill, tone, isCoordinator: false, health);
+        }
+        ClusterStatusPillText.Text = pill;
         ClusterStatusPill.Background = Brushes.Transparent;
         ClusterStatusPill.BorderBrush = Brushes.Transparent;
-        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
+        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, tone);
         if (RooflineBottleneckText != null)
         {
             RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
-                ? "Cluster daemon (:11438) starting automatically..."
+                ? (hadLiveStatus
+                    ? "Cluster daemon (:11438) reconnecting automatically..."
+                    : "Cluster daemon (:11438) starting automatically...")
                 : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
         }
         UpdateClusterErrorsBanner(null, !string.IsNullOrWhiteSpace(_daemonService?.LastError) ? _daemonService!.LastError : detail);
@@ -2486,6 +2505,9 @@ public partial class NetworkClusterSettingsPanel : UserControl
             ClusterStatusPillText.Text = "Standby";
             ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
         }
+
+        if (_configStore != null)
+            ApplyCoordinatorPillFromHealth(_configStore.Load(), App.Instance?.StatsPoller?.LatestConnectionHealth);
 
         string endpointsSummary = FormatBoundCoordinatorEndpoints(status.BoundCoordinatorEndpoints);
         string compactNic = ClusterTelemetryFormatter.FormatCompactNicBadge(status.BoundCoordinatorEndpoints);

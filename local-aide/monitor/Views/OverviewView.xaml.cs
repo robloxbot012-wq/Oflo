@@ -115,14 +115,17 @@ public partial class OverviewView : UserControl
         }
         else
         {
-            ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-            ClusterGpuPoolHeadline.Text = "Cluster Host · Waiting for Main Server";
-            ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            var waiting = CoordinatorConnectionUi.FormatOverviewClusterWaiting(
+                App.Instance?.StatsPoller?.LatestConnectionHealth);
+            ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, waiting.ToneResourceKey);
+            ClusterGpuPoolHeadline.Text = waiting.Headline;
+            ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, waiting.ToneResourceKey);
             ClusterGpuPoolDetail.Text = FormatOverviewClusterSummary(snap);
-            ClusterGpuPoolVramBadgeText.Text = "WAITING";
-            ClusterGpuPoolVramBadge.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
-            ClusterGpuPoolVramBadge.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-            ClusterGpuPoolVramBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            ClusterGpuPoolVramBadgeText.Text = waiting.Badge;
+            string tint = waiting.ToneResourceKey == "SignalDanger" ? "TintDangerBg" : "TintWarningBg";
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BackgroundProperty, tint);
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BorderBrushProperty, waiting.ToneResourceKey);
+            ClusterGpuPoolVramBadgeText.SetResourceReference(TextBlock.ForegroundProperty, waiting.ToneResourceKey);
         }
     }
 

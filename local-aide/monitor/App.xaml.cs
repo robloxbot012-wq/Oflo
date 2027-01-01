@@ -2137,15 +2137,20 @@ public partial class App : System.Windows.Application
     private void UpdateTray(StatsSnapshot snap)
     {
         if (_trayIcon == null) return;
+        var connState = _poller?.LatestConnectionHealth?.State;
+        bool reconnecting = connState is ClusterConnectionState.Reconnecting or ClusterConnectionState.Connecting;
         Drawing.Icon? targetIcon = snap.ActiveLocked
             ? _iconAmber
-            : (snap.ServerOnline ? _iconGreen : _iconRed);
+            : (reconnecting ? _iconAmber : (snap.ServerOnline ? _iconGreen : _iconRed));
         if (targetIcon != null && !ReferenceEquals(_trayIcon.Icon, targetIcon))
             _trayIcon.Icon = targetIcon;
 
         string state = snap.ActiveLocked
             ? "Training"
-            : (snap.PausedForQuery ? "Paused (Query)" : (snap.ServerOnline ? "Online" : "Offline"));
+            : (snap.PausedForQuery ? "Paused (Query)"
+            : (reconnecting ? "Reconnecting"
+            : (connState == ClusterConnectionState.AuthRejected ? "Re-pair"
+            : (snap.ServerOnline ? "Online" : "Offline"))));
         string tip = $"Oflo ({state}) | {snap.ActiveSlots}/{snap.MaxSlots} slots | {snap.CurrentTps:0.0} t/s";
         _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
         UpdateServerModeMenu(snap.ServerMode);

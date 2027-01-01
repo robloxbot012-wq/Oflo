@@ -334,4 +334,96 @@ public sealed class ConnectionResilienceOverhaulTests
             try { Directory.Delete(tmp, true); } catch { }
         }
     }
+
+    [Fact]
+    public void CoordinatorUi_ReconnectAndUnpair_StayHonestAcrossBannersSidebarAndPills()
+    {
+        var unpairedCfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            LastKnownLanHost = new LanHostBinding("192.168.137.1", "MAIN-SERVER", 11434, 11435, DateTimeOffset.UtcNow)
+        };
+        var authHealth = new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.AuthRejected,
+            HostName = "MAIN-SERVER",
+            ActiveServerIp = "192.168.137.1",
+            ActiveMonitorPort = 11435,
+            LastError = "Unpaired by Server PC."
+        };
+        var (authText, authTone) = CoordinatorConnectionUi.FormatPairedServerBanner(unpairedCfg, authHealth);
+        Assert.Contains("PAIRING TOKEN REJECTED", authText);
+        Assert.Contains("192.168.137.1", authText);
+        Assert.Equal("SignalDanger", authTone);
+
+        var reconnectHealth = new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Reconnecting,
+            HostName = "MAIN-SERVER",
+            ActiveServerIp = "192.168.1.50",
+            ActiveMonitorPort = 11435,
+            LastError = "trying backup routes..."
+        };
+        var (reText, reTone) = CoordinatorConnectionUi.FormatPairedServerBanner(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                LanHost = new LanHostBinding("192.168.137.1", "MAIN-SERVER", 11434, 11435, DateTimeOffset.UtcNow)
+            },
+            reconnectHealth);
+        Assert.Contains("RECONNECTING TO MAIN SERVER PC", reText);
+        Assert.DoesNotContain("CONNECTED TO MAIN SERVER", reText);
+        Assert.Equal("SignalWarning", reTone);
+
+        string reconnectBanner = CoordinatorConnectionUi.FormatInferenceConnectionBanner(reconnectHealth);
+        Assert.Contains("OFLO_ERR_RPC_RECONNECTING", reconnectBanner);
+        Assert.Contains("192.168.1.50", reconnectBanner);
+
+        var (hostLabel, hostTone, hostTip) = CoordinatorConnectionUi.FormatSidebarRoleBadge(
+            OfloRole.Cluster, isClusterServer: false, paired: true, contributeHostHardware: true, reconnectHealth);
+        Assert.Equal("Cluster Host (Pool) · Reconnecting", hostLabel);
+        Assert.Equal("SignalWarning", hostTone);
+        Assert.Contains("Reconnecting", hostTip);
+
+        var (clientLabel, clientTone, _) = CoordinatorConnectionUi.FormatSidebarRoleBadge(
+            OfloRole.Client, isClusterServer: false, paired: false, contributeHostHardware: false, authHealth);
+        Assert.Equal("Client PC · Re-pair", clientLabel);
+        Assert.Equal("SignalDanger", clientTone);
+
+        var staleOnlineSnap = new StatsSnapshot
+        {
+            ServerOnline = true,
+            Source = "lan-host (192.168.1.50)",
+            SourceKind = SnapshotSourceKind.RemoteLanHost,
+            Gpu = new GpuInfo { Available = true, Name = "RTX PRO 4000" }
+        };
+        var (sideText, sideTone) = CoordinatorConnectionUi.FormatSideServerStatus(staleOnlineSnap, reconnectHealth);
+        Assert.Equal("Cluster Reconnecting", sideText);
+        Assert.Equal("SignalWarning", sideTone);
+
+        var (waitingHeadline, waitingBadge, waitingTone) = CoordinatorConnectionUi.FormatOverviewClusterWaiting(reconnectHealth);
+        Assert.Contains("Reconnecting", waitingHeadline);
+        Assert.Equal("RECONNECTING", waitingBadge);
+        Assert.Equal("SignalWarning", waitingTone);
+
+        var (offlinePill, offlineTone) = CoordinatorConnectionUi.FormatDaemonOfflinePill(hadLiveStatus: true);
+        Assert.Equal("Reconnecting...", offlinePill);
+        Assert.Equal("SignalWarning", offlineTone);
+        var (startPill, startTone) = CoordinatorConnectionUi.FormatDaemonOfflinePill(hadLiveStatus: false);
+        Assert.Equal("Starting...", startPill);
+        Assert.Equal("AccentPrimary", startTone);
+
+        var (workerPill, workerTone) = CoordinatorConnectionUi.OverlayWorkerCoordinatorPill(
+            "Active · Epoch 4", "SignalLocal", isCoordinator: false, reconnectHealth);
+        Assert.Equal("Reconnecting", workerPill);
+        Assert.Equal("SignalWarning", workerTone);
+        var (recoveredPill, recoveredTone) = CoordinatorConnectionUi.OverlayWorkerCoordinatorPill(
+            "Active · Epoch 4", "SignalLocal", isCoordinator: false,
+            new ConnectionHealthSnapshot { State = ClusterConnectionState.Connected, MonitorReachable = true, RouterReachable = true, ActiveServerIp = "192.168.1.50" });
+        Assert.Equal("Active · Epoch 4", recoveredPill);
+        Assert.Equal("SignalLocal", recoveredTone);
+
+        Assert.True(CoordinatorConnectionUi.IsUninitialized(new ConnectionHealthSnapshot()));
+        Assert.False(CoordinatorConnectionUi.IsUninitialized(reconnectHealth));
+    }
 }

@@ -257,11 +257,21 @@ public sealed partial class StatsPoller : IDisposable
             return routerSnap != null && !routerSnap.Locked && routerSnap.Slots.Count > 0;
         }
 
-        // Remote roles (LanClient / ClusterWorker): honor paired host health & router reachability
+        // Remote roles (LanClient / ClusterWorker): honor paired host health & router reachability.
+        // Stale grace snapshots stay SourceKind=RemoteLanHost during reconnect; health.State is
+        // the UI truth so ServerOnline cannot stay green while the coordinator is down.
         if (isCachedFallback) return false;
-        if (connHealth != null && connHealth.MonitorReachable && !connHealth.RouterReachable)
-            return false;
-        return currentServerOnline || (connHealth?.RouterReachable == true);
+        if (connHealth != null)
+        {
+            return connHealth.State switch
+            {
+                ClusterConnectionState.Connected => true,
+                ClusterConnectionState.Degraded => connHealth.RouterReachable,
+                ClusterConnectionState.Connecting => connHealth.MonitorReachable && connHealth.RouterReachable,
+                _ => false
+            };
+        }
+        return currentServerOnline;
     }
 
     public async Task<SavedLossHistory> SyncLossHistoryAsync()

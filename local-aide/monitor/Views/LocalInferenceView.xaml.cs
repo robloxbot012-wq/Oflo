@@ -560,16 +560,8 @@ public partial class LocalInferenceView : UserControl
 
             if (string.IsNullOrEmpty(errBanner))
             {
-                var connHealth = App.Instance?.StatsPoller?.LatestConnectionHealth;
-                if (connHealth != null)
-                {
-                    if (connHealth.State == ClusterConnectionState.AuthRejected)
-                        errBanner = "[OFLO_ERR_AUTH_INVALID] Pairing token rejected by Main Server — re-pair in Settings → Network & Cluster.";
-                    else if (connHealth.State == ClusterConnectionState.Degraded && !connHealth.RouterReachable)
-                        errBanner = $"[OFLO_ERR_ENGINE_UNAVAILABLE] Control reachable ({connHealth.ActiveServerIp}), but inference port :{connHealth.ActiveRouterPort} is unreachable — check firewall or trigger Self-Heal.";
-                    else if (connHealth.State == ClusterConnectionState.Disconnected && !string.IsNullOrWhiteSpace(connHealth.ActiveServerIp))
-                        errBanner = $"[OFLO_ERR_RPC_DISCONNECTED] Main Server {connHealth.ActiveServerIp} unreachable — check LAN/Ethernet link.";
-                }
+                errBanner = CoordinatorConnectionUi.FormatInferenceConnectionBanner(
+                    App.Instance?.StatsPoller?.LatestConnectionHealth);
             }
 
             if (!string.IsNullOrEmpty(errBanner))
