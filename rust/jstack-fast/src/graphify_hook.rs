@@ -1,4 +1,4 @@
-use crate::dialect::{arg_val, find_jstack_root, read_stdin_all};
+use crate::dialect::{arg_val, clean_hook_stdin, find_jstack_root, parse_apply_patch, read_stdin_all};
 use crate::runtime::{now_unix_ms, user_home};
 use oflo_core::{
     evaluate_warm_pre_grep, evaluate_warm_pre_read, evaluate_warm_session_seed,
@@ -470,6 +470,38 @@ impl HookEnvelope {
 
     fn target_paths(&self, base_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        // Codex apply_patch (and some hosts) send tool_input as a raw patch string,
+        // not an object. Collect those paths first so the later closure can own `out`.
+        let mut extra_paths: Vec<String> = Vec::new();
+        if self.tool_name_and_args().1.is_none()
+            && self.file_path.as_deref().unwrap_or("").is_empty()
+            && self.path.as_deref().unwrap_or("").is_empty()
+            && self.target_file.as_deref().unwrap_or("").is_empty()
+        {
+            if let Some(raw) = self
+                .tool_input
+                .as_ref()
+                .and_then(Value::as_str)
+                .or_else(|| self.input.as_ref().and_then(Value::as_str))
+            {
+                if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, Value>>(raw) {
+                    for k in [
+                        "Path",
+                        "TargetFile",
+                        "AbsolutePath",
+                        "path",
+                        "file_path",
+                        "target_file",
+                    ] {
+                        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                            extra_paths.push(s.to_string());
+                        }
+                    }
+                } else {
+                    extra_paths.extend(parse_apply_patch(raw).files);
+                }
+            }
+        }
         let mut push_raw = |raw: &str| {
             let t = raw.trim();
             if t.is_empty() {
@@ -522,6 +554,9 @@ impl HookEnvelope {
         .flatten()
         {
             push_raw(s);
+        }
+        for p in extra_paths {
+            push_raw(&p);
         }
         out
     }
@@ -925,7 +960,8 @@ pub fn evaluate_warm_graphify_event_with_home(
         return None;
     }
 
-    let parsed: HookEnvelope = serde_json::from_str(raw_stdin.trim()).unwrap_or_default();
+    let parsed: HookEnvelope =
+        serde_json::from_str(clean_hook_stdin(raw_stdin)).unwrap_or_default();
 
     // Ultra-fast mid-turn exit for Antigravity PreInvocation(invocationNum > 0)
     if host == "antigravity" && matches!(event, "preinvocation" | "turn_start") {
@@ -1989,6 +2025,100 @@ mod tests {
         let reloaded_fresh = load_session_cursor_in(&auto_home, "antigravity", &pid, conv, &repo_norm);
         assert!(reloaded_fresh.turn_graph_queried);
         assert_eq!(reloaded_fresh.last_denied_key, "read:src/router.rs");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_path_accepts_utf8_bom_stdin() {
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-graphify-bom-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let auto_home = tmp.join("graphify-home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&auto_home).unwrap();
+        let router_rs = repo.join("src").join("router.rs");
+        fs::write(&router_rs, "pub fn decide_route_v2() {}\n").unwrap();
+        write_test_warm_gidx(&repo, 1);
+
+        let stdin = format!(
+            "\u{feff}{}",
+            json!({
+                "conversationId": "bom-conv-1",
+                "workspacePaths": [repo.to_string_lossy()],
+                "toolCall": {
+                    "toolName": "read_file",
+                    "args": { "AbsolutePath": router_rs.to_string_lossy() }
+                }
+            })
+        );
+        let out = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &stdin,
+            &[],
+            &auto_home,
+            false,
+        )
+        .expect("BOM-prefixed stdin must stay on the warm Rust path");
+        assert!(
+            out.contains("deny") || out.contains("allow") || out == "{}",
+            "warm path should emit a host decision, got: {out}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_tool_apply_patch_string_enqueues_edited_files() {
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-graphify-patch-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let auto_home = tmp.join("graphify-home");
+        let out_dir = repo.join("graphify-out");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&auto_home).unwrap();
+        fs::write(repo.join("src").join("app.ts"), "const a = 1;\n").unwrap();
+        write_test_warm_gidx(&repo, 1);
+
+        let patch = "*** Begin Patch\n*** Update File: src/app.ts\n@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;\n*** End Patch\n";
+        let stdin = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "apply_patch",
+            "tool_input": patch,
+            "cwd": repo.to_string_lossy(),
+            "turn_id": "t-patch-1",
+            "session_id": "codex-sess-1"
+        })
+        .to_string();
+        let out = evaluate_warm_graphify_event_with_home(
+            "codex",
+            "posttooluse",
+            &stdin,
+            &[],
+            &auto_home,
+            false,
+        )
+        .expect("warm post-tool path");
+        assert_eq!(out, "{}");
+        let drops: Vec<_> = fs::read_dir(out_dir.join(".auto_pending"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(drops.len(), 1, "apply_patch string payload must enqueue the edited file");
+        let drop_json: Value =
+            serde_json::from_str(&fs::read_to_string(drops[0].path()).unwrap()).unwrap();
+        assert_eq!(drop_json["paths"][0], "src/app.ts");
 
         let _ = fs::remove_dir_all(&tmp);
     }

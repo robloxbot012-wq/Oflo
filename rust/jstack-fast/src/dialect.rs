@@ -93,6 +93,13 @@ pub fn read_stdin_all() -> String {
     s
 }
 
+/// Strip a UTF-8 BOM and surrounding whitespace from hook stdin.
+/// Windows hosts often prefix JSON with U+FEFF; `str::trim` does not remove it,
+/// so a raw parse would fail open and skip every guard.
+pub fn clean_hook_stdin(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}').trim().trim_start_matches('\u{feff}')
+}
+
 fn sniff_host(raw: &Value) -> HostId {
     if raw.get("toolCall").is_some()
         || raw.get("conversationId").is_some()
@@ -131,8 +138,8 @@ fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &str) -> NormalizedEvent {
-    let mut raw: Value =
-        serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| Value::Object(Map::new()));
+    let mut raw: Value = serde_json::from_str(clean_hook_stdin(raw_stdin))
+        .unwrap_or_else(|_| Value::Object(Map::new()));
 
     let host = arg_val(args, "--host")
         .or_else(|| arg_val(args, "--platform"))
@@ -730,6 +737,18 @@ mod tests {
         let k = session_key(&ev).unwrap();
         assert_eq!(k.len(), 20);
         assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn parse_strips_utf8_bom_so_guards_see_the_tool() {
+        let payload = "\u{feff}{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"src/lib.rs\"},\"session_id\":\"s1\",\"hook_event_name\":\"PreToolUse\"}";
+        let ev = parse_normalized_event(payload, &["--host".into(), "claude".into()], "pre_tool");
+        assert_eq!(ev.tool_name, "Read");
+        assert_eq!(
+            ev.input.get("file_path").and_then(Value::as_str),
+            Some("src/lib.rs")
+        );
+        assert_eq!(ev.session_id, "s1");
     }
 
     #[test]

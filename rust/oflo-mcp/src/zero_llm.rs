@@ -647,12 +647,46 @@ fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
     Some(format!("/{}", segs.join("/")))
 }
 
+/// Lexically collapse `.` / `..` after unifying `\` to `/`, including Windows
+/// drive paths that the host `Path` API does not treat as absolute on Unix.
+fn normalize_mixed_separators(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    let (prefix, rest) = if unified.len() >= 2 && unified.as_bytes()[1] == b':' {
+        (unified[..2].to_string(), unified[2..].trim_start_matches('/'))
+    } else if let Some(stripped) = unified.strip_prefix('/') {
+        ("/".to_string(), stripped)
+    } else {
+        (String::new(), unified.as_str())
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            seg => segs.push(seg),
+        }
+    }
+    if prefix == "/" {
+        format!("/{}", segs.join("/"))
+    } else if prefix.is_empty() {
+        segs.join("/")
+    } else {
+        format!("{prefix}/{}", segs.join("/"))
+    }
+}
+
 pub fn is_sensitive_write_path(target_path: &str) -> bool {
     static SENSITIVE_RX: OnceLock<Regex> = OnceLock::new();
     let rx = SENSITIVE_RX.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.git[\\/]hooks)(?:[\\/]|$)|^[a-z]:[\\/]windows(?:[\\/]|$)|^/(?:etc|bin|sbin|usr|boot|sys|proc)(?:/|$)").unwrap()
     });
     let trimmed = target_path.trim();
+    let mixed = normalize_mixed_separators(trimmed);
+    if rx.is_match(&mixed) {
+        return true;
+    }
     if let Some(posix_norm) = normalize_posix_leading_slash(trimmed) {
         if rx.is_match(&posix_norm) {
             return true;
