@@ -27,6 +27,8 @@ def test_help_survives_reader_closing_pipe_early():
     producer.stdout.close()  # let the producer see EPIPE when the reader exits
     reader.wait()
     rc = producer.wait()
+    if reader.stdin is not None:
+        reader.stdin.close()
     # 0 (our handled-and-succeed convention). Never the 255 unhandled-exception code.
     assert rc == 0, f"expected clean exit after early pipe close, got {rc}"
 
@@ -46,4 +48,6 @@ def test_small_buffered_output_survives_reader_that_reads_nothing():
     producer.stdout.close()
     reader.wait()
     rc = producer.wait()
+    if reader.stdin is not None:
+        reader.stdin.close()
     assert rc == 0, f"expected clean exit when reader reads nothing, got {rc}"

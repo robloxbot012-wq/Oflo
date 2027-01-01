@@ -470,7 +470,7 @@ public partial class GitHubView : UserControl
     {
         try
         {
-            Process.Start(new ProcessStartInfo(_activeDeviceVerificationUrl) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(_activeDeviceVerificationUrl) { UseShellExecute = true })?.Dispose();
         }
         catch (Exception ex)
         {

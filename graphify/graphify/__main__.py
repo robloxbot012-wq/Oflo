@@ -726,7 +726,10 @@ def _silence_broken_pipe() -> None:
     exit 0 — the reader (head, `Select-Object -First N`, `sed q`) has what it needs."""
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
     except Exception:
         pass
     sys.exit(0)

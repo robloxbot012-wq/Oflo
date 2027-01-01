@@ -2229,7 +2229,7 @@ public sealed class AutoUpdateService : IDisposable
                 applyPsi.ArgumentList.Add("Bypass");
                 applyPsi.ArgumentList.Add("-File");
                 applyPsi.ArgumentList.Add(scriptPath);
-                Process.Start(applyPsi);
+                Process.Start(applyPsi)?.Dispose();
             }
 
             if (delayShutdownForHttpReply)

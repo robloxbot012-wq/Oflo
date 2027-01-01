@@ -81,6 +81,10 @@ def test_windows_multiprocess_writers_readers_and_crash_recovery(monkeypatch, tm
 
     for w in writers:
         out_b, err_b = w.communicate(timeout=30)
+        if w.stdout is not None:
+            w.stdout.close()
+        if w.stderr is not None:
+            w.stderr.close()
         assert w.returncode == 0, f"writer failed: {err_b.decode(errors='replace')}"
 
     # Final blocking sync ensures all pending drops drain
@@ -89,6 +93,10 @@ def test_windows_multiprocess_writers_readers_and_crash_recovery(monkeypatch, tm
     total_reads = 0
     for r in readers:
         out_s, err_s = r.communicate(timeout=20)
+        if r.stdout is not None:
+            r.stdout.close()
+        if r.stderr is not None:
+            r.stderr.close()
         assert r.returncode == 0, f"reader failed: {err_s}"
         res = json.loads(out_s.strip())
         assert res["decode_errors"] == 0, f"corrupt JSON observed by reader: {res}"
@@ -127,6 +135,10 @@ def test_windows_multiprocess_writers_readers_and_crash_recovery(monkeypatch, tm
     assert line == "LOCKED"
     holder.kill()
     holder.wait(timeout=5)
+    if holder.stdout is not None:
+        holder.stdout.close()
+    if holder.stderr is not None:
+        holder.stderr.close()
 
     (repo / "after_crash.py").write_text("def survived_crash():\n    return True\n", encoding="utf-8")
     assert run_worker(repo, reason="recovery", blocking=True, coalesce_ms=0) is True

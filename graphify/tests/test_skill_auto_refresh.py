@@ -288,6 +288,10 @@ def test_a_directory_another_process_is_refreshing_is_skipped():
         mainmod._refresh_stale_skills()
     finally:
         proc.communicate(timeout=30)
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
     assert _stamp(dst) == OLD
 
@@ -364,6 +368,10 @@ def test_install_and_uninstall_wait_for_a_refresh_in_progress(write):
             assert _stamp(dst) == OLD
     finally:
         proc.communicate(timeout=30)
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
         worker.join(30)
 
     assert not worker.is_alive()

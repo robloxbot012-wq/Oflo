@@ -330,27 +330,27 @@ def _grade_python_exec(code: str, tests: List[str], chk: Dict[str, Any]) -> Tupl
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     with tempfile.TemporaryDirectory(prefix="aa_sandbox_") as tmpdir:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", "-c", _CHILD_RUNNER],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=tmpdir,
             env=env,
-        )
-        try:
-            out, err = proc.communicate(input=payload, timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc.pid)
+        ) as proc:
             try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.communicate(timeout=2)
-            except Exception:
-                pass
-            return 0.0, f"exec_timeout:{timeout_sec}s"
+                out, err = proc.communicate(input=payload, timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                return 0.0, f"exec_timeout:{timeout_sec}s"
     if len(out) > MAX_SUBPROCESS_OUTPUT_BYTES or len(err) > MAX_SUBPROCESS_OUTPUT_BYTES:
         return 0.0, "exec_output_limit_exceeded"
     if proc.returncode != 0:

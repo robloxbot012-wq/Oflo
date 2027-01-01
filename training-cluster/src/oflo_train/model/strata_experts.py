@@ -1288,10 +1288,17 @@ class _Win32DirectArenaFile:
             self.direct_io = True
 
         self._handle = handle
-        self._events = [
-            self._k32.CreateEventW(None, True, False, None) for _ in range(self.queue_depth)
-        ]
-        self._ensure_file_size(self.total_size)
+        self._events = []
+        try:
+            for _ in range(self.queue_depth):
+                ev = self._k32.CreateEventW(None, True, False, None)
+                if not ev:
+                    raise OSError(ctypes.get_last_error(), f"CreateEventW failed for {path}")
+                self._events.append(ev)
+            self._ensure_file_size(self.total_size)
+        except Exception:
+            self.close()
+            raise
 
     def _bind_win32_apis(self) -> None:
         k = self._k32

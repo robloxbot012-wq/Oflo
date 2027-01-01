@@ -328,7 +328,7 @@ public sealed class RedundancyAndWatchdogTests
             File.WriteAllText(tmpPath, "{\"v\":2}", new UTF8Encoding(false));
 
             using var started = new ManualResetEventSlim(false);
-            var lockStream = new FileStream(destPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            using var lockStream = new FileStream(destPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
             var releaser = Task.Run(async () =>
             {
@@ -344,8 +344,15 @@ public sealed class RedundancyAndWatchdogTests
             });
 
             started.Set();
-            LanStatsServer.MoveFileAtomicWithRetry(tmpPath, destPath, maxAttempts: 6);
-            await releaser;
+            try
+            {
+                LanStatsServer.MoveFileAtomicWithRetry(tmpPath, destPath, maxAttempts: 6);
+                await releaser;
+            }
+            finally
+            {
+                lockStream.Dispose();
+            }
 
             Assert.False(File.Exists(tmpPath));
             Assert.Equal("{\"v\":2}", File.ReadAllText(destPath, Encoding.UTF8));

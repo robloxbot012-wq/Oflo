@@ -95,13 +95,16 @@ public sealed class OfloConfigStore
             var deadline = Stopwatch.StartNew();
             while (true)
             {
+                FileStream? fs = null;
                 try
                 {
-                    var fs = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    fs = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     byte[] pidBytes = Encoding.ASCII.GetBytes(Environment.ProcessId.ToString());
                     fs.Write(pidBytes, 0, pidBytes.Length);
                     fs.Flush();
-                    return new CrossProcessFileLock(lockPath, fs);
+                    var acquired = new CrossProcessFileLock(lockPath, fs);
+                    fs = null;
+                    return acquired;
                 }
                 catch (IOException)
                 {
@@ -122,6 +125,14 @@ public sealed class OfloConfigStore
                 catch
                 {
                     return null;
+                }
+                finally
+                {
+                    if (fs != null)
+                    {
+                        try { fs.Dispose(); } catch { }
+                        try { if (File.Exists(lockPath)) File.Delete(lockPath); } catch { }
+                    }
                 }
             }
         }

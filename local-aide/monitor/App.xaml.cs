@@ -2260,7 +2260,7 @@ public partial class App : System.Windows.Application
         {
             try
             {
-                Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Oflo Server Mode kernel tier reboot\"") { UseShellExecute = false, CreateNoWindow = true });
+                Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Oflo Server Mode kernel tier reboot\"") { UseShellExecute = false, CreateNoWindow = true })?.Dispose();
             }
             catch (Exception ex)
             {
@@ -2282,7 +2282,7 @@ public partial class App : System.Windows.Application
         if (!File.Exists(healthScript)) return;
         try
         {
-            Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -NoExit -ExecutionPolicy Bypass -File \"{healthScript}\"") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -NoExit -ExecutionPolicy Bypass -File \"{healthScript}\"") { UseShellExecute = true })?.Dispose();
         }
         catch { }
     }

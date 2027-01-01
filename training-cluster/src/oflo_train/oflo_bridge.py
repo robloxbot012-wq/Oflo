@@ -189,8 +189,10 @@ def atomic_write_json(path: Path | str, data: Any, indent: int = 2) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=indent) + "\n"
     fd, tmp_path = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    fd_owned = True
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            fd_owned = False
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
@@ -203,6 +205,11 @@ def atomic_write_json(path: Path | str, data: Any, indent: int = 2) -> None:
                     raise
                 time.sleep(0.04 * (attempt + 1))
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
