@@ -2806,3 +2806,58 @@ async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn router_health_reports_loading_not_unavailable_when_engine_returns_503() {
+    let mock_app = Router::new().route(
+        "/health",
+        get(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({
+                    "status": "loading model",
+                    "error": { "code": "OFLO_ERR_MODEL_LOADING", "message": "Loading model" }
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = env::temp_dir().join(format!("jstack-router-loading-health-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let state = test_state(EngineConfig::default(), addr.port(), tmp.clone());
+
+    let v1h_resp = handle_v1_health(State(state.clone()), HeaderMap::new()).await;
+    assert_eq!(v1h_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let v1h_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(v1h_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v1h_json["ok"], false);
+    assert_eq!(v1h_json["backendReady"], false);
+    assert_eq!(v1h_json["status"], "loading model");
+    assert!(
+        v1h_json.get("error").is_none(),
+        "loading 503 must not be reported as an unreachable-engine error: {v1h_json}"
+    );
+
+    let h_resp = handle_router_health(State(state)).await;
+    assert_eq!(h_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let h_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(h_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(h_json["ok"], false);
+    assert!(
+        h_json.get("error").is_none(),
+        "router health must surface engine loading instead of Engine HTTP 503: {h_json}"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}

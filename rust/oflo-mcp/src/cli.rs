@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -442,11 +442,23 @@ fn http_get_json_fast(
     timeout_ms: u64,
     bearer: Option<&str>,
 ) -> Option<Value> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
-    let addr = *addrs.first()?;
-    let dur = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, dur).ok()?;
+    let dur = Duration::from_millis(timeout_ms.max(1));
+    let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut stream = if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), dur).ok()?
+    } else {
+        let mut addrs: Vec<SocketAddr> = (trimmed_host, port).to_socket_addrs().ok()?.collect();
+        // Prefer IPv4 so Windows `localhost` hits 127.0.0.1 before [::1] when the server is v4-only.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, dur) {
+                connected = Some(s);
+                break;
+            }
+        }
+        connected?
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(dur));
     let _ = stream.set_write_timeout(Some(dur));

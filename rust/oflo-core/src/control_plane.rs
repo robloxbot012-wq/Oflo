@@ -1200,7 +1200,8 @@ async fn respawn_inference_stack_via_job_object(
     let engine_pid = engine_guard.pid();
     st.process_supervisor.attach_engine_child(engine_guard);
 
-    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let engine_probe_host = engine::health_probe_host(&plan.engine_host);
+    let engine_health_url = format!("http://{engine_probe_host}:{}/health", plan.engine_port);
     let healthy = engine::wait_for_health_or_exit(
         &engine_health_url,
         Some(engine_pid),
@@ -1227,17 +1228,19 @@ async fn respawn_inference_stack_via_job_object(
     let router_pid = router_guard.pid();
     st.process_supervisor.attach_router_child(router_guard);
 
-    let router_health_url = format!("http://127.0.0.1:{}/v1/health", plan.router_port);
+    let router_probe_host = engine::health_probe_host(&plan.router_host);
+    let router_health_url =
+        format!("http://{router_probe_host}:{}/router/health", plan.router_port);
     let r_healthy = engine::wait_for_health_or_exit(
         &router_health_url,
         Some(router_pid),
-        Duration::from_secs(15),
+        Duration::from_secs(20),
     )
     .await?;
     if !r_healthy {
         st.process_supervisor.stop_inference_children();
         return Err(format!(
-            "jstack-router (PID {router_pid}) failed /v1/health at {router_health_url} within 15s"
+            "jstack-router (PID {router_pid}) failed /router/health at {router_health_url} within 20s"
         ));
     }
 

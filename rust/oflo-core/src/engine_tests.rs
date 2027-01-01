@@ -336,3 +336,15 @@ fn oflo_engine_args_omit_legacy_cuda_device_and_skip_ggml_rpc_dll_checks() {
         "oflo-engine auto-probes GPUs and falls back to CPU without --device CUDA0: {args:?}"
     );
 }
+
+#[test]
+fn health_probe_host_rewrites_bind_all_and_preserves_lan_ips() {
+    assert_eq!(health_probe_host("0.0.0.0"), "127.0.0.1");
+    assert_eq!(health_probe_host("::"), "127.0.0.1");
+    assert_eq!(health_probe_host("[::]"), "127.0.0.1");
+    assert_eq!(health_probe_host("*"), "127.0.0.1");
+    assert_eq!(health_probe_host(""), "127.0.0.1");
+    assert_eq!(health_probe_host("127.0.0.1"), "127.0.0.1");
+    assert_eq!(health_probe_host("192.168.137.1"), "192.168.137.1");
+    assert_eq!(health_probe_host("169.254.10.1"), "169.254.10.1");
+}

@@ -1284,19 +1284,23 @@ async fn fetch_upstream_model_ids(state: &AppState) -> Vec<String> {
 }
 
 async fn fetch_engine_json(state: &AppState, path: &str, timeout_ms: u64) -> Result<Value, String> {
-    let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path);
-    let res = state
-        .client
+    let probe_host = oflo_core::engine::health_probe_host(&state.engine_host);
+    let url = format!("http://{probe_host}:{}{}", state.engine_port, path);
+    // Dedicated short-connect client: the inference client uses a 5s connect timeout, which
+    // makes `/v1/health` and `/router/health` hang while :11436 is still binding.
+    let res = oflo_core::http_clients::loopback_health_client()
         .get(&url)
-        .timeout(Duration::from_millis(timeout_ms))
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let status = res.status();
-    if !status.is_success() {
-        return Err(format!("Engine HTTP {}", status.as_u16()));
+    let v = res.json::<Value>().await.map_err(|e| e.to_string())?;
+    if status.is_success() || status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        Ok(v)
+    } else {
+        Err(format!("Engine HTTP {}", status.as_u16()))
     }
-    res.json::<Value>().await.map_err(|e| e.to_string())
 }
 
 async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1583,10 +1587,11 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
     let total_backends = endpoints.len();
     let mut futs = Vec::with_capacity(total_backends);
     for (node_id, base_url, auth_token) in endpoints {
-        let client = state.client.clone();
         futs.push(async move {
             let url = format!("{}/metrics", base_url.trim_end_matches('/'));
-            let mut req = client.get(&url).timeout(Duration::from_millis(350));
+            let mut req = oflo_core::http_clients::loopback_health_client()
+                .get(&url)
+                .timeout(Duration::from_millis(350));
             if let Some(tok) = auth_token {
                 if !tok.trim().is_empty() {
                     req = req.bearer_auth(tok);
@@ -1879,7 +1884,31 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     };
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_json = state.cluster_bridge.telemetry_json();
-    let mtp_json = scrape_pool_mtp_telemetry(&state).await;
+    // `/router/status` is a liveness probe (oflo-mcp uses a 40ms budget). Never block it on
+    // a cold `:11436/metrics` scrape; refresh MTP in the background from cache.
+    let mtp_json = {
+        let cached = {
+            let cache = state.mtp_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.as_ref().map(|c| (c.payload.clone(), c.fetched_at.elapsed()))
+        };
+        match cached {
+            Some((payload, age)) if age < Duration::from_secs(2) => payload,
+            Some((payload, _)) => {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = scrape_pool_mtp_telemetry(&st).await;
+                });
+                payload
+            }
+            None => {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = scrape_pool_mtp_telemetry(&st).await;
+                });
+                json!({})
+            }
+        }
+    };
     let live_load_mode = fs::read_to_string(state.config_dir.join("engine-config.json"))
         .or_else(|_| {
             fs::read_to_string(

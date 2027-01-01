@@ -1,6 +1,9 @@
 # Build & package outputs
 **/bin/
 !/bin/
+# Rust crate source binaries live under src/bin/ and must stay in git.
+!**/src/bin/
+!**/src/bin/**
 obj/
 **/obj/
 dist/

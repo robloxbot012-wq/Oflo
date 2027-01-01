@@ -1400,6 +1400,16 @@ fn spawn_post_health_warmup(
     });
 }
 
+/// Maps a listen/bind host to a host that local health probes can actually connect to.
+/// Bind-all addresses (`0.0.0.0`, `::`, `*`) are rewritten to loopback; any other host is
+/// probed as-is so a LAN-only bind is not false-failed on `127.0.0.1`.
+pub fn health_probe_host(bind_host: &str) -> &str {
+    match bind_host.trim() {
+        "" | "0.0.0.0" | "*" | "::" | "[::]" | "::0" => "127.0.0.1",
+        other => other,
+    }
+}
+
 /// Probes an HTTP health endpoint once (`2xx` => `true`).
 pub async fn probe_http_health(url: &str, timeout: Duration) -> bool {
     match shared_health_http_client()
@@ -2295,14 +2305,20 @@ pub async fn start_engine_stack(
         &staged_model_path,
     )?;
 
-    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let engine_probe_host = health_probe_host(&plan.engine_host);
+    let engine_health_url = format!("http://{engine_probe_host}:{}/health", plan.engine_port);
     let engine_healthy =
         match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
             .await
         {
             Ok(true) => {
                 let api_key = plan.engine_config.get("apiKey").and_then(Value::as_str);
-                spawn_post_health_warmup("127.0.0.1", plan.engine_port, &plan.model_tag, api_key);
+                spawn_post_health_warmup(
+                    engine_probe_host,
+                    plan.engine_port,
+                    &plan.model_tag,
+                    api_key,
+                );
                 true
             }
             Ok(false) => {
@@ -2380,7 +2396,8 @@ pub async fn start_engine_stack(
     let router_pid = r_child.id();
     let _ = resilience::write_pid_file(&router_pid_path, router_pid);
 
-    let router_health_url = format!("http://127.0.0.1:{}/router/health", plan.router_port);
+    let router_probe_host = health_probe_host(&plan.router_host);
+    let router_health_url = format!("http://{router_probe_host}:{}/router/health", plan.router_port);
     let router_healthy =
         match wait_for_health_or_exit(&router_health_url, Some(router_pid), Duration::from_secs(20))
             .await

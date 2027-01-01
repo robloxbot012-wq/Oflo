@@ -67,7 +67,8 @@ pub use diagnostics::{OfloDiagnosticError, OfloErrorCode};
 pub use discovery::discover_environment;
 pub use engine::{
     build_engine_plan, build_engine_plan_with_options, build_llama_server_args,
-    probe_http_health, resolve_rpc_server_exe, resolve_verifyd_exe, restore_engine_config_backup,
+    health_probe_host, probe_http_health, resolve_rpc_server_exe, resolve_verifyd_exe,
+    restore_engine_config_backup, wait_for_health_or_exit,
     run_doctor, run_doctor_with_options, stage_model_shards_atomic, start_engine_stack,
     stop_engine_stack, switch_engine_atomic, switch_engine_atomic_with_recovery,
     switch_engine_atomic_with_starter, write_engine_config_with_backup, DoctorCheck, DoctorReport,

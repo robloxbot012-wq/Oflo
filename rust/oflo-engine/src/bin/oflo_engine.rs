@@ -6,14 +6,134 @@
 //! and `/metrics`.
 
 use oflo_engine::{
-    build_http_router, summarize_plan, HardwareBudgetSpec, HttpServerState, LoadPhase, OfloEngine,
-    RemoteStagePeer, StartupProgress,
+    build_http_router, summarize_plan, ChatMessage, EngineTelemetry, GenerationEvent,
+    GenerationRequest, HardwareBudgetSpec, HttpEngineBackend, HttpServerState, LoadPhase,
+    OfloEngine, RemoteStagePeer, StartupProgress,
 };
 use oflo_rpc::WireDtype;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+/// Serves `/health` 503 until the real engine is installed after model load.
+struct DeferredHttpBackend {
+    inner: RwLock<Option<Arc<dyn HttpEngineBackend>>>,
+    telemetry: Arc<EngineTelemetry>,
+    model_id: RwLock<String>,
+}
+
+impl DeferredHttpBackend {
+    fn loading(model_id: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: RwLock::new(None),
+            telemetry: Arc::new(EngineTelemetry::default()),
+            model_id: RwLock::new(model_id.into()),
+        })
+    }
+
+    fn install(&self, backend: Arc<dyn HttpEngineBackend>) {
+        if let Ok(mut id) = self.model_id.write() {
+            *id = backend.model_id();
+        }
+        if let Ok(mut inner) = self.inner.write() {
+            *inner = Some(backend);
+        }
+    }
+}
+
+impl HttpEngineBackend for DeferredHttpBackend {
+    fn model_id(&self) -> String {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.model_id();
+            }
+        }
+        self.model_id
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "loading".to_string())
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|backend| backend.is_ready()))
+            .unwrap_or(false)
+    }
+
+    fn telemetry(&self) -> Arc<EngineTelemetry> {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.telemetry();
+            }
+        }
+        Arc::clone(&self.telemetry)
+    }
+
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>, String> {
+        let inner = self.inner.read().map_err(|e| e.to_string())?;
+        match inner.as_ref() {
+            Some(backend) => backend.tokenize(text, add_special),
+            None => Err("Loading model".to_string()),
+        }
+    }
+
+    fn detokenize(&self, tokens: &[u32]) -> Result<String, String> {
+        let inner = self.inner.read().map_err(|e| e.to_string())?;
+        match inner.as_ref() {
+            Some(backend) => backend.detokenize(tokens),
+            None => Err("Loading model".to_string()),
+        }
+    }
+
+    fn format_chat(&self, messages: &[ChatMessage]) -> String {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.format_chat(messages);
+            }
+        }
+        String::new()
+    }
+
+    fn format_chat_with_options(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+    ) -> oflo_gguf::FormattedPrompt {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.format_chat_with_options(messages, enable_thinking);
+            }
+        }
+        oflo_gguf::FormattedPrompt {
+            text: String::new(),
+            already_has_bos: false,
+        }
+    }
+
+    fn eog_tokens(&self) -> Vec<u32> {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.eog_tokens();
+            }
+        }
+        Vec::new()
+    }
+
+    fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(backend) = inner.as_ref() {
+                return backend.start_generation(req);
+            }
+        }
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx.try_send(GenerationEvent::Error("Loading model".into()));
+        rx
+    }
+}
 
 #[derive(Debug, Clone)]
 struct EngineCliArgs {
@@ -332,23 +452,10 @@ async fn main() {
         }
     }
 
-    let engine = match OfloEngine::from_discovered(discovered, &budget, &peers, startup) {
-        Ok(e) => Arc::new(e),
-        Err(e) => {
-            print_cli_error(
-                "OFLO_CLI_ERR_ENGINE_INIT",
-                &format!("engine initialization failed: {e}"),
-                "Check available VRAM/RAM, or pass `--force-track cpu` to force CPU execution.",
-            );
-            std::process::exit(1);
-        }
-    };
-    engine.startup.set(LoadPhase::Ready);
-    eprintln!("oflo-engine loaded: {}", summarize_plan(&engine.plan));
-
-    let state = HttpServerState::new(engine);
-    state.set_ready(true);
-    let app = build_http_router(state);
+    // Bind HTTP before weight load so GET /health is reachable (503) during initialization.
+    let deferred = DeferredHttpBackend::loading(discovered.hyper.model_name.clone());
+    let state = HttpServerState::new(Arc::clone(&deferred) as Arc<dyn HttpEngineBackend>);
+    let app = build_http_router(state.clone());
     let bind_addr = SocketAddr::new(args.host, args.port);
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -361,18 +468,62 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("oflo-engine HTTP server listening on http://{bind_addr}");
+    eprintln!("oflo-engine HTTP server listening on http://{bind_addr} (loading)");
 
-    let serve = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
     });
-    if let Err(e) = serve.await {
-        print_cli_error(
-            "OFLO_CLI_ERR_SERVER_RUNTIME",
-            &format!("HTTP server exited with error: {e}"),
-            "Inspect stderr logs and restart oflo-engine.",
-        );
-        std::process::exit(1);
+
+    let engine = match tokio::task::spawn_blocking(move || {
+        OfloEngine::from_discovered(discovered, &budget, &peers, startup)
+    })
+    .await
+    {
+        Ok(Ok(e)) => Arc::new(e),
+        Ok(Err(e)) => {
+            print_cli_error(
+                "OFLO_CLI_ERR_ENGINE_INIT",
+                &format!("engine initialization failed: {e}"),
+                "Check available VRAM/RAM, or pass `--force-track cpu` to force CPU execution.",
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            print_cli_error(
+                "OFLO_CLI_ERR_ENGINE_INIT",
+                &format!("engine load task failed: {e}"),
+                "Inspect stderr logs and restart oflo-engine.",
+            );
+            std::process::exit(1);
+        }
+    };
+    engine.startup.set(LoadPhase::Ready);
+    deferred.install(Arc::clone(&engine) as Arc<dyn HttpEngineBackend>);
+    state.set_ready(true);
+    eprintln!("oflo-engine loaded: {}", summarize_plan(&engine.plan));
+
+    match serve_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            print_cli_error(
+                "OFLO_CLI_ERR_SERVER_RUNTIME",
+                &format!("HTTP server exited with error: {e}"),
+                "Inspect stderr logs and restart oflo-engine.",
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            print_cli_error(
+                "OFLO_CLI_ERR_SERVER_RUNTIME",
+                &format!("HTTP server task failed: {e}"),
+                "Inspect stderr logs and restart oflo-engine.",
+            );
+            std::process::exit(1);
+        }
     }
 }
 
@@ -419,5 +570,75 @@ mod tests {
         assert!(parse_cli_args(["-ub", "0"]).is_err());
         assert!(parse_cli_args(["--vram-cache-frac", "NaN"]).is_err());
         assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    struct StubReadyBackend {
+        ready: std::sync::atomic::AtomicBool,
+        telemetry: Arc<EngineTelemetry>,
+    }
+
+    impl HttpEngineBackend for StubReadyBackend {
+        fn model_id(&self) -> String {
+            "Qwen4-35B-A3B".into()
+        }
+        fn is_ready(&self) -> bool {
+            self.ready.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn telemetry(&self) -> Arc<EngineTelemetry> {
+            Arc::clone(&self.telemetry)
+        }
+        fn tokenize(&self, _text: &str, _add_special: bool) -> Result<Vec<u32>, String> {
+            Ok(vec![1])
+        }
+        fn detokenize(&self, _tokens: &[u32]) -> Result<String, String> {
+            Ok("ok".into())
+        }
+        fn format_chat(&self, _messages: &[ChatMessage]) -> String {
+            String::new()
+        }
+        fn start_generation(&self, _req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn health_is_reachable_with_503_before_backend_install() {
+        let deferred = DeferredHttpBackend::loading("Qwen4-35B-A3B");
+        let state = HttpServerState::new(Arc::clone(&deferred) as Arc<dyn HttpEngineBackend>);
+        let app = build_http_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let loading = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health while loading");
+        assert_eq!(loading.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body = loading.text().await.expect("body");
+        assert!(body.contains("Loading model"), "{body}");
+
+        let backend = Arc::new(StubReadyBackend {
+            ready: std::sync::atomic::AtomicBool::new(true),
+            telemetry: Arc::new(EngineTelemetry::default()),
+        });
+        deferred.install(backend);
+        state.set_ready(true);
+
+        let ready = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health after install");
+        assert_eq!(ready.status(), reqwest::StatusCode::OK);
+        let ready_json: serde_json::Value = ready.json().await.expect("json");
+        assert_eq!(ready_json["status"], "ok");
+
+        server.abort();
     }
 }

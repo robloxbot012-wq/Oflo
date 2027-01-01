@@ -7,8 +7,9 @@ use oflo_core::config::{
     build_lan_host_binding, compute_semantic_hash, merge_remote_host_config, OfloConfigStore,
 };
 use oflo_core::engine::{
-    build_engine_plan_with_options, probe_http_health, restore_engine_config_backup, run_doctor,
-    run_doctor_with_options, switch_engine_atomic_with_starter, write_engine_config_with_backup,
+    build_engine_plan_with_options, health_probe_host, probe_http_health,
+    restore_engine_config_backup, run_doctor, run_doctor_with_options,
+    switch_engine_atomic_with_starter, wait_for_health_or_exit, write_engine_config_with_backup,
     DoctorStatus, EnginePlanOptions, EngineStackStartResult,
 };
 use oflo_core::cluster::supervisor::{start_cluster_daemon, ClusterSupervisorState};
@@ -857,6 +858,48 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     assert!(probe_http_health(&format!("http://{addr}/router/health"), std::time::Duration::from_secs(2)).await);
     assert!(!probe_http_health(&format!("http://{addr}/missing"), std::time::Duration::from_secs(2)).await);
     srv.abort();
+
+    // 4b. Loading 503 is not ready, then 200 is ready — connection-refused is distinct from loading.
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_flag = ready.clone();
+    let loading_app = Router::new().route(
+        "/health",
+        get(move || {
+            let ready = ready_flag.clone();
+            async move {
+                if ready.load(std::sync::atomic::Ordering::Acquire) {
+                    (axum::http::StatusCode::OK, Json(json!({ "status": "ok" })))
+                } else {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "status": "loading model" })),
+                    )
+                }
+            }
+        }),
+    );
+    let loading_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loading_addr = loading_listener.local_addr().unwrap();
+    let loading_srv = tokio::spawn(async move {
+        let _ = axum::serve(loading_listener, loading_app).await;
+    });
+    let loading_url = format!("http://{loading_addr}/health");
+    assert!(
+        !probe_http_health(&loading_url, std::time::Duration::from_millis(400)).await,
+        "HTTP 503 loading must not count as healthy"
+    );
+    let wait_handle = tokio::spawn({
+        let url = loading_url.clone();
+        async move {
+            wait_for_health_or_exit(&url, None, std::time::Duration::from_secs(3)).await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    let waited = wait_handle.await.expect("join wait").expect("wait result");
+    assert!(waited, "wait_for_health_or_exit must succeed after 503 flips to 200");
+    loading_srv.abort();
+    assert_eq!(health_probe_host("0.0.0.0"), "127.0.0.1");
 
     // 5. Structured run_doctor diagnostics across all required checks (pure oflo-engine + GGUF catalog)!
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
