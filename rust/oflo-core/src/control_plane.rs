@@ -1624,7 +1624,16 @@ pub async fn handle_models_scan(
                     }
                 }
                 if changed {
-                    let _ = st.config_store.save(cfg, false);
+                    if let Err(err) = st.config_store.save(cfg, false) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "ok": false,
+                                "error": format!("failed to persist model dirs: {err}")
+                            })),
+                        )
+                            .into_response();
+                    }
                     let _ = st.catalog.start_watcher();
                 }
             }
@@ -2008,7 +2017,16 @@ pub async fn handle_config_post(
     if let Some(ref raw_tok) = req.hf_token {
         let mut sec = st.config_store.load_secrets();
         sec.hf_token = raw_tok.trim().to_string();
-        let _ = st.config_store.save_secrets(&sec);
+        if let Err(err) = st.config_store.save_secrets(&sec) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("failed to persist Hugging Face token: {err}")
+                })),
+            )
+                .into_response();
+        }
     }
 
     let mut cfg = req.config.unwrap_or_else(|| st.config_store.load());

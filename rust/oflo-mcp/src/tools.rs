@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -1744,13 +1745,15 @@ impl ToolDispatcher {
             if enable_syntax {
                 let (ok, syn_err) = run_syntax_check(&abs_path);
                 if !ok {
-                    if file_exists {
-                        let _ = write_file_atomic(&abs_path, &original);
-                    } else {
-                        let _ = fs::remove_file(&abs_path);
-                    }
+                    let rollback = rollback_written_file(&abs_path, &original, file_exists);
                     self.llm.finalize_deferred_telemetry(pending_llm, false);
-                    error_summaries.push(format!("{bn}: syntax-error (rolled back): {syn_err}"));
+                    match rollback {
+                        Ok(()) => error_summaries
+                            .push(format!("{bn}: syntax-error (rolled back): {syn_err}")),
+                        Err(rb_err) => error_summaries.push(format!(
+                            "{bn}: syntax-error ({syn_err}); rollback failed: {rb_err}"
+                        )),
+                    }
                     continue;
                 }
             }
@@ -2417,14 +2420,20 @@ impl ToolDispatcher {
         if enable_syntax {
             let (syn_ok, syn_err) = run_syntax_check(&path);
             if !syn_ok {
-                let _ = write_file_atomic(&path, &original);
+                let rollback = rollback_written_file(&path, &original, true);
                 self.llm.finalize_deferred_telemetry(pending_telemetry, false);
                 self.record_calibration_outcome("execute:edit_file", args, &res, false);
                 self.record_oscillation_step("execute:edit_file", args, &original, Some("syntax_error"), 0);
                 self.record_local_failure("execute:edit_file", args);
+                let text = match rollback {
+                    Ok(()) => format!("local_edit_file: syntax-error (rolled back): {syn_err}"),
+                    Err(rb_err) => format!(
+                        "local_edit_file: syntax-error ({syn_err}); rollback failed: {rb_err}"
+                    ),
+                };
                 return ToolCallOutput {
                     is_error: true,
-                    text: format!("local_edit_file: syntax-error (rolled back): {syn_err}"),
+                    text,
                     op: "execute:edit_file".into(),
                 };
             }
@@ -2629,7 +2638,12 @@ impl ToolDispatcher {
                 }
                 let (syn_ok, _) = run_syntax_check(&abs_edit);
                 if !syn_ok {
-                    let _ = write_file_atomic(&abs_edit, &orig);
+                    if let Err(rb_err) = write_file_atomic(&abs_edit, &orig) {
+                        eprintln!(
+                            "local_apply_patch_set: rollback failed for {}: {rb_err}",
+                            abs_edit.display()
+                        );
+                    }
                     continue;
                 }
                 if !changed.iter().any(|c| c == ep) {
@@ -2728,7 +2742,14 @@ impl ToolDispatcher {
         }
 
         let agents_dir = self.store.state_dir().join("agents");
-        let _ = fs::create_dir_all(&agents_dir);
+        if let Err(err) = fs::create_dir_all(&agents_dir) {
+            self.record_local_failure("agent:start", args);
+            return ToolCallOutput {
+                is_error: true,
+                text: format!("local_agent(start): failed to create agents dir: {err}"),
+                op: "agent:start".into(),
+            };
+        }
         let caller_harness = detect_caller_platform("");
         let caller_model = detect_caller_model("", &caller_harness);
         let caller_chat_id = detect_caller_chat_id("", &caller_harness);
@@ -2741,6 +2762,7 @@ impl ToolDispatcher {
         let self_exe = env::current_exe().ok();
 
         let mut launched = Vec::new();
+        let mut launch_errors = Vec::new();
         for (i, task_val) in tasks_arr.iter().take(max_slots).enumerate() {
             let empty_map = Map::new();
             let t = task_val.as_object().unwrap_or(&empty_map);
@@ -2797,10 +2819,13 @@ impl ToolDispatcher {
             }
 
             let job_file = agents_dir.join(format!("{job_id}.json"));
-            let _ = write_file_atomic(
+            if let Err(err) = write_file_atomic(
                 &job_file,
                 &(serde_json::to_string_pretty(&state_obj).unwrap_or_default() + "\n"),
-            );
+            ) {
+                launch_errors.push(format!("{job_id}: failed to write job file: {err}"));
+                continue;
+            }
 
             // Spawn detached worker (prefer native oflo-mcp agent-worker, or fallback runner script)
             let mut spawned = false;
@@ -2826,7 +2851,18 @@ impl ToolDispatcher {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 hide_window(&mut cmd);
-                let _ = cmd.spawn();
+                match cmd.spawn() {
+                    Ok(_) => spawned = true,
+                    Err(err) => {
+                        launch_errors.push(format!("{job_id}: failed to spawn worker: {err}"));
+                    }
+                }
+            }
+            if !spawned {
+                if launch_errors.iter().all(|e| !e.starts_with(&job_id)) {
+                    launch_errors.push(format!("{job_id}: failed to spawn local agent worker"));
+                }
+                continue;
             }
 
             launched.push(json!({
@@ -2840,10 +2876,24 @@ impl ToolDispatcher {
         }
 
         self.telemetry.touch_session_files(false);
-        let _ = fs::write(
+        if let Err(err) = fs::write(
             self.store.state_dir().join("last-agents.txt"),
             Utc::now().to_rfc3339(),
-        );
+        ) {
+            eprintln!("local_agent(start): failed to write last-agents.txt: {err}");
+        }
+
+        if launched.is_empty() {
+            self.record_local_failure("agent:start", args);
+            return ToolCallOutput {
+                is_error: true,
+                text: format!(
+                    "local_agent(start): no workers launched ({})",
+                    launch_errors.join("; ")
+                ),
+                op: "agent:start".into(),
+            };
+        }
 
         let free_slots = max_slots.saturating_sub(launched.len());
         let job_ids: Vec<Value> = launched
@@ -2855,9 +2905,10 @@ impl ToolDispatcher {
             "maxSlots": max_slots,
             "freeSlots": free_slots,
             "agents": launched,
+            "errors": launch_errors,
         });
         ToolCallOutput {
-            is_error: false,
+            is_error: !launch_errors.is_empty(),
             text: serde_json::to_string_pretty(&payload).unwrap_or_default(),
             op: "agent:start".into(),
         }
@@ -3176,6 +3227,18 @@ fn wants_deep_analysis(prompt: &str) -> bool {
     ]
     .iter()
     .any(|kw| low.contains(kw))
+}
+
+fn rollback_written_file(path: &Path, original: &str, file_exists: bool) -> Result<(), String> {
+    if file_exists {
+        write_file_atomic(path, original).map_err(|e| e.to_string())
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
 }
 
 fn run_program(exe: &str, args: &[&str], cwd: Option<&Path>) -> Result<(i32, String, String), String> {

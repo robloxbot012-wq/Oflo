@@ -436,7 +436,7 @@ impl OfloConfigStore {
         }
         if !secrets.host_auth_token.trim().is_empty() {
             let gw_path = self.state_dir.join("gateway-token.txt");
-            let _ = write_atomic(&gw_path, secrets.host_auth_token.trim());
+            write_atomic(&gw_path, secrets.host_auth_token.trim())?;
         }
         Ok(())
     }
@@ -495,7 +495,7 @@ impl OfloConfigStore {
             *cache = Some((self.secrets_file_sig(), sec));
         }
         let gw_path = self.state_dir.join("gateway-token.txt");
-        let _ = write_atomic(&gw_path, &token);
+        write_atomic(&gw_path, &token)?;
         Ok(token)
     }
 
@@ -520,38 +520,44 @@ impl OfloConfigStore {
         if !unpaired_client_guard {
             let resolved_cache = self.state_dir.join("resolved-endpoint.json");
             if resolved_cache.exists() {
-                let _ = fs::remove_file(&resolved_cache);
+                if let Err(err) = fs::remove_file(&resolved_cache) {
+                    log_compat_error(&resolved_cache, err);
+                }
             }
         }
 
         // 2. Project local-aide/config.json (LAN hosts + active model; never Tailscale)
         {
             let local_cfg_path = user_local_aide_root.join("config.json");
-            let mut obj = read_json_object_or_new(&local_cfg_path);
-            if !cfg.active_model.tag.trim().is_empty() {
-                obj.insert(
-                    "model".to_string(),
-                    Value::String(cfg.active_model.tag.clone()),
-                );
-            }
-
-            let allow_ll = allows_wired_link_local(cfg);
-            let preserve_existing_hosts =
-                unpaired_client_guard && json_array_has_valid_lan_ip(obj.get("hosts"), allow_ll);
-            if !preserve_existing_hosts {
-                let mut hosts = Vec::new();
-                if uses_remote_engine {
-                    if let Some(ref lh) = cfg.lan_host {
-                        if !lh.ip.trim().is_empty() {
-                            hosts.push(Value::String(lh.ip.clone()));
-                        }
+            match read_json_object_or_new(&local_cfg_path) {
+                Ok(mut obj) => {
+                    if !cfg.active_model.tag.trim().is_empty() {
+                        obj.insert(
+                            "model".to_string(),
+                            Value::String(cfg.active_model.tag.clone()),
+                        );
                     }
+
+                    let allow_ll = allows_wired_link_local(cfg);
+                    let preserve_existing_hosts = unpaired_client_guard
+                        && json_array_has_valid_lan_ip(obj.get("hosts"), allow_ll);
+                    if !preserve_existing_hosts {
+                        let mut hosts = Vec::new();
+                        if uses_remote_engine {
+                            if let Some(ref lh) = cfg.lan_host {
+                                if !lh.ip.trim().is_empty() {
+                                    hosts.push(Value::String(lh.ip.clone()));
+                                }
+                            }
+                        }
+                        hosts.push(Value::String("127.0.0.1".to_string()));
+                        obj.insert("hosts".to_string(), Value::Array(hosts));
+                    }
+                    obj.remove("tailscaleHost");
+                    persist_compat_json(&local_cfg_path, &Value::Object(obj));
                 }
-                hosts.push(Value::String("127.0.0.1".to_string()));
-                obj.insert("hosts".to_string(), Value::Array(hosts));
+                Err(err) => log_compat_error(&local_cfg_path, err),
             }
-            obj.remove("tailscaleHost");
-            let _ = write_json_atomic(&local_cfg_path, &Value::Object(obj));
         }
 
         // 3. Project local-aide/swarm-config.json
@@ -562,54 +568,62 @@ impl OfloConfigStore {
             if !swarm_path.is_file() {
                 continue;
             }
-            let mut obj = read_json_object_or_new(&swarm_path);
-            obj.insert(
-                "localAgentsFirst".to_string(),
-                Value::from(cfg.slots.resolved_count),
-            );
-            obj.insert(
-                "maxLocalSlots".to_string(),
-                Value::from(cfg.slots.resolved_count),
-            );
-            let _ = write_json_atomic(&swarm_path, &Value::Object(obj));
+            match read_json_object_or_new(&swarm_path) {
+                Ok(mut obj) => {
+                    obj.insert(
+                        "localAgentsFirst".to_string(),
+                        Value::from(cfg.slots.resolved_count),
+                    );
+                    obj.insert(
+                        "maxLocalSlots".to_string(),
+                        Value::from(cfg.slots.resolved_count),
+                    );
+                    persist_compat_json(&swarm_path, &Value::Object(obj));
+                }
+                Err(err) => log_compat_error(&swarm_path, err),
+            }
         }
 
         // 4. Surgical patch jstack.local.json if present in repo root
         {
             let jstack_local_path = repo_root.join("jstack.local.json");
             if jstack_local_path.is_file() {
-                let mut root = read_json_object_or_new(&jstack_local_path);
-                let la_val = root
-                    .entry("localAide".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !la_val.is_object() {
-                    *la_val = Value::Object(Map::new());
-                }
-                if let Some(la) = la_val.as_object_mut() {
-                    if !cfg.active_model.tag.trim().is_empty() {
-                        la.insert(
-                            "model".to_string(),
-                            Value::String(cfg.active_model.tag.clone()),
-                        );
-                    }
-                    let allow_ll = allows_wired_link_local(cfg);
-                    let preserve_existing =
-                        unpaired_client_guard && json_array_has_valid_lan_ip(la.get("lanHosts"), allow_ll);
-                    if !preserve_existing {
-                        let mut lan_hosts = Vec::new();
-                        if uses_remote_engine {
-                            if let Some(ref lh) = cfg.lan_host {
-                                if !lh.ip.trim().is_empty() {
-                                    lan_hosts.push(Value::String(lh.ip.clone()));
-                                }
-                            }
+                match read_json_object_or_new(&jstack_local_path) {
+                    Ok(mut root) => {
+                        let la_val = root
+                            .entry("localAide".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if !la_val.is_object() {
+                            *la_val = Value::Object(Map::new());
                         }
-                        lan_hosts.push(Value::String("127.0.0.1".to_string()));
-                        la.insert("lanHosts".to_string(), Value::Array(lan_hosts));
+                        if let Some(la) = la_val.as_object_mut() {
+                            if !cfg.active_model.tag.trim().is_empty() {
+                                la.insert(
+                                    "model".to_string(),
+                                    Value::String(cfg.active_model.tag.clone()),
+                                );
+                            }
+                            let allow_ll = allows_wired_link_local(cfg);
+                            let preserve_existing = unpaired_client_guard
+                                && json_array_has_valid_lan_ip(la.get("lanHosts"), allow_ll);
+                            if !preserve_existing {
+                                let mut lan_hosts = Vec::new();
+                                if uses_remote_engine {
+                                    if let Some(ref lh) = cfg.lan_host {
+                                        if !lh.ip.trim().is_empty() {
+                                            lan_hosts.push(Value::String(lh.ip.clone()));
+                                        }
+                                    }
+                                }
+                                lan_hosts.push(Value::String("127.0.0.1".to_string()));
+                                la.insert("lanHosts".to_string(), Value::Array(lan_hosts));
+                            }
+                            la.remove("tailscaleHost");
+                        }
+                        persist_compat_json(&jstack_local_path, &Value::Object(root));
                     }
-                    la.remove("tailscaleHost");
+                    Err(err) => log_compat_error(&jstack_local_path, err),
                 }
-                let _ = write_json_atomic(&jstack_local_path, &Value::Object(root));
             }
         }
 
@@ -631,7 +645,13 @@ impl OfloConfigStore {
                 if !eng_path.is_file() {
                     continue;
                 }
-                let mut obj = read_json_object_or_new(&eng_path);
+                let mut obj = match read_json_object_or_new(&eng_path) {
+                    Ok(obj) => obj,
+                    Err(err) => {
+                        log_compat_error(&eng_path, err);
+                        continue;
+                    }
+                };
                 if !cfg.active_model.tag.trim().is_empty() {
                     let prev_tag = obj
                         .get("modelTag")
@@ -753,7 +773,7 @@ impl OfloConfigStore {
                     "ollamaBlobsDir".to_string(),
                     Value::String(blobs_dir.to_string_lossy().to_string()),
                 );
-                let _ = write_json_atomic(&eng_path, &Value::Object(obj));
+                persist_compat_json(&eng_path, &Value::Object(obj));
             }
         }
 
@@ -773,7 +793,13 @@ impl OfloConfigStore {
                 if !tr_path.is_file() {
                     continue;
                 }
-                let mut obj = read_json_object_or_new(&tr_path);
+                let mut obj = match read_json_object_or_new(&tr_path) {
+                    Ok(obj) => obj,
+                    Err(err) => {
+                        log_compat_error(&tr_path, err);
+                        continue;
+                    }
+                };
                 obj.insert(
                     "training_method".to_string(),
                     Value::String(cfg.training.method.as_key().to_string()),
@@ -995,7 +1021,7 @@ impl OfloConfigStore {
                     "contributeHostHardware".to_string(),
                     Value::Bool(cfg.cluster.contribute_host_hardware),
                 );
-                let _ = write_json_atomic(&tr_path, &Value::Object(obj));
+                persist_compat_json(&tr_path, &Value::Object(obj));
             }
         }
     }
@@ -1519,14 +1545,36 @@ fn json_array_has_valid_lan_ip(val: Option<&Value>, allow_wired_link_local: bool
     })
 }
 
-fn read_json_object_or_new(path: &Path) -> Map<String, Value> {
-    if let Ok(raw) = fs::read_to_string(path) {
-        let clean = raw.trim_start_matches('\u{feff}');
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(clean) {
-            return map;
-        }
+fn log_compat_error(path: &Path, err: impl std::fmt::Display) {
+    eprintln!(
+        "[oflo-config] compatibility projection failed for {}: {err}",
+        path.display()
+    );
+}
+
+fn persist_compat_json(path: &Path, val: &Value) {
+    if let Err(err) = write_json_atomic(path, val) {
+        log_compat_error(path, err);
     }
-    Map::new()
+}
+
+fn read_json_object_or_new(path: &Path) -> io::Result<Map<String, Value>> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    let clean = raw.trim_start_matches('\u{feff}');
+    if clean.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(clean) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a JSON object", path.display()),
+        )),
+        Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
+    }
 }
 
 fn write_json_atomic(path: &Path, val: &Value) -> io::Result<()> {
@@ -2476,5 +2524,43 @@ mod cluster_config_tests {
         // Primary on disk must now be valid JSON (not left corrupt!)
         let disk_raw = fs::read_to_string(store.config_path()).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&disk_raw).is_ok());
+    }
+
+    #[test]
+    fn save_secrets_fails_when_gateway_token_cannot_be_written() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir(state_dir.join("gateway-token.txt")).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        let mut secrets = OfloSecrets::default();
+        secrets.host_auth_token = "a".repeat(64);
+        let err = store
+            .save_secrets(&secrets)
+            .expect_err("gateway-token.txt directory must surface as a write failure");
+        assert!(
+            err.kind() == io::ErrorKind::IsADirectory
+                || err.kind() == io::ErrorKind::PermissionDenied
+                || err.kind() == io::ErrorKind::Other
+                || err.to_string().to_ascii_lowercase().contains("directory")
+                || err.to_string().to_ascii_lowercase().contains("denied"),
+            "unexpected gateway write error: {err}"
+        );
+    }
+
+    #[test]
+    fn compatibility_projection_does_not_clobber_unreadable_config_json() {
+        let tmp = TempDir::new().unwrap();
+        let local_aide = tmp.path().join("local-aide");
+        let state_dir = local_aide.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = local_aide.join("config.json");
+        fs::write(&cfg_path, "{not-json").unwrap();
+        let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
+        let mut cfg = OfloConfig::default();
+        cfg.active_model.tag = "qwen-test".into();
+        store.project_compatibility_files(&cfg);
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(raw, "{not-json");
     }
 }

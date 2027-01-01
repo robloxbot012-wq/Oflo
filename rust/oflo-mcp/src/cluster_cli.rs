@@ -1053,14 +1053,23 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         } else {
             sec.host_auth_token = tok;
         }
-        let _ = store.save_secrets(&sec);
+        if let Err(err) = store.save_secrets(&sec) {
+            eprintln!("Failed to persist --token into oflo-secrets.bin: {err}");
+            return 1;
+        }
     }
-    let _ = store.ensure_host_auth_token();
+    if let Err(err) = store.ensure_host_auth_token() {
+        eprintln!("Failed to ensure host auth token: {err}");
+        return 1;
+    }
 
     if let Some(cap_gb) = flag_value(args, "--cache-cap-gb").and_then(|s| s.parse::<u64>().ok()) {
         let mut cfg = store.load();
         cfg.cluster.model_cache_cap_gb = cap_gb.max(1);
-        let _ = store.save(cfg, false);
+        if let Err(err) = store.save(cfg, false) {
+            eprintln!("Failed to persist --cache-cap-gb: {err}");
+            return 1;
+        }
     }
 
     if is_worker {
@@ -1076,7 +1085,10 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             cfg.set_connectivity_role(ConnectivityRole::ClusterWorker);
             cfg.cluster.manual_peer_ips.retain(|ip| ip != &join_ip);
             cfg.cluster.manual_peer_ips.insert(0, join_ip);
-            let _ = store.save(cfg, false);
+            if let Err(err) = store.save(cfg, false) {
+                eprintln!("Failed to persist --join coordinator IP: {err}");
+                return 1;
+            }
         }
     }
 
@@ -1447,7 +1459,7 @@ mod tests {
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         let store = Arc::new(OfloConfigStore::new(&state_dir, None));
-        let _ = store.ensure_host_auth_token();
+        store.ensure_host_auth_token().expect("host auth token");
         let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
         let sm = Arc::new(ServerModeController::new(None, Some(state_dir)));
         let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));

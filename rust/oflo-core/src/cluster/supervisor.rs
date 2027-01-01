@@ -7779,7 +7779,16 @@ async fn handle_cluster_config_patch(
             cfg.cluster.training.rollback_eval_tolerance = tol;
         }
     }
-    let _ = st.config_store.save(cfg.clone(), false);
+    if let Err(err) = st.config_store.save(cfg.clone(), false) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("failed to persist cluster config: {err}")
+            })),
+        )
+            .into_response();
+    }
     st.lease_registry.notify_config_updated();
     st.worker_wake_notify.notify_waiters();
     st.notify_inference_reconcile(TransitionReason::ConfigChanged);
@@ -9927,7 +9936,22 @@ async fn handle_node_join(
     let mut pre_cfg: OfloConfig = st.config_store.load();
     pre_cfg.cluster.set_transport_mode(mode);
     let machine_name = pre_cfg.machine_name.clone();
-    let _ = st.config_store.save(pre_cfg, false);
+    if let Err(err) = st.config_store.save(pre_cfg, false) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(NodeCommandResultDto {
+                ok: false,
+                message: format!("Failed to persist transport mode before pairing: {err}"),
+                exit_code: 500,
+                dry_run: false,
+                would_kill_count: 0,
+                estimated_reclaimed_mb: 0.0,
+                swept_processes: Vec::new(),
+                updated_status: None,
+            }),
+        )
+            .into_response();
+    }
 
     let monitor_port = req.monitor_port.unwrap_or(11435);
     let client = OfloControlClient::new(Some(Arc::clone(&st.config_store)));
@@ -10032,7 +10056,24 @@ async fn handle_node_join(
             monitor_port,
             paired_at_utc: Utc::now(),
         });
-        let _ = st.config_store.save(post_cfg, false);
+        if let Err(err) = st.config_store.save(post_cfg, false) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(NodeCommandResultDto {
+                    ok: false,
+                    message: format!(
+                        "Paired with Coordinator but failed to persist node config: {err}"
+                    ),
+                    exit_code: 500,
+                    dry_run: false,
+                    would_kill_count: 0,
+                    estimated_reclaimed_mb: 0.0,
+                    swept_processes: Vec::new(),
+                    updated_status: None,
+                }),
+            )
+                .into_response();
+        }
     }
     let paired_token = st
         .pairing
@@ -10085,7 +10126,22 @@ async fn handle_node_transport(
         .unwrap_or(ClusterTransportMode::Auto);
     let mut cfg = st.config_store.load();
     cfg.cluster.set_transport_mode(mode);
-    let _ = st.config_store.save(cfg, false);
+    if let Err(err) = st.config_store.save(cfg, false) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(NodeCommandResultDto {
+                ok: false,
+                message: format!("Failed to persist transport mode: {err}"),
+                exit_code: 500,
+                dry_run: false,
+                would_kill_count: 0,
+                estimated_reclaimed_mb: 0.0,
+                swept_processes: Vec::new(),
+                updated_status: None,
+            }),
+        )
+            .into_response();
+    }
     if let Some(wc) = st
         .worker_control
         .lock()

@@ -4857,9 +4857,13 @@ impl WorkerAgent {
                     .retain(|ip| !ip.eq_ignore_ascii_case(&ip_str));
                 persisted.cluster.manual_peer_ips.insert(0, ip_str.clone());
                 if let Some(ref mut lh) = persisted.lan_host {
-                    lh.ip = ip_str;
+                    lh.ip = ip_str.clone();
                 }
-                let _ = store.save(persisted, false);
+                if let Err(err) = store.save(persisted, false) {
+                    eprintln!(
+                        "[cluster-worker] failed to persist healed coordinator IP {ip_str}: {err}"
+                    );
+                }
             }
             return Some(best_url);
         }

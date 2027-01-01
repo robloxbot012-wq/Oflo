@@ -542,7 +542,9 @@ impl HarnessRegistryService {
         let mut cfg = self.config_store.load();
         if cfg.connected_harnesses != connected {
             cfg.connected_harnesses = connected;
-            let _ = self.config_store.save(cfg, false);
+            if let Err(err) = self.config_store.save(cfg, false) {
+                eprintln!("[harnesses] failed to persist connected harness list: {err}");
+            }
         }
     }
 

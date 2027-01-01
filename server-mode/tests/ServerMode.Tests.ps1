@@ -750,6 +750,10 @@ Assert-True -Condition ($fwSrc -match 'Set-NetFirewallRule -DisplayName \$ruleNa
 $svcSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\service-tuner.ps1') -Raw
 Assert-True -Condition ($svcSrc -match 'Stop-Service -Name \$svc\.Name -Force -ErrorAction Stop') -Message 'service-tuner.ps1 does not swallow Stop-Service failures'
 
+$serverModeSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'server-mode.ps1') -Raw
+Assert-True -Condition ($serverModeSrc -notmatch 'Write-AtomicJson -Path \$ResultFile -Object \$OpObj \} catch \{\}') -Message 'server-mode.ps1 does not swallow ResultFile write failures'
+Assert-True -Condition ($serverModeSrc -match 'Failed to write ResultFile') -Message 'server-mode.ps1 surfaces ResultFile write failures'
+
 $tmpFwState = Join-Path $env:TEMP ("sm-fw-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $tmpFwState -Force | Out-Null
 try {

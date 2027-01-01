@@ -550,7 +550,16 @@ public sealed class AutoUpdateService : IDisposable
                         }
                     }
                 }
-                catch { }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    string err = $"Auto-update poll failed: {ex.Message}";
+                    Trace.WriteLine($"[AutoUpdateService] {err}");
+                    UpdateStatus(err);
+                }
 
                 try { await Task.Delay(PollInterval, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
@@ -583,7 +592,12 @@ public sealed class AutoUpdateService : IDisposable
                 }
             }
             catch (OperationCanceledException) { }
-            catch { }
+            catch (Exception ex)
+            {
+                string err = $"Peer update sync failed: {ex.Message}";
+                Trace.WriteLine($"[AutoUpdateService] {err}");
+                UpdatePeerSyncStatus(err);
+            }
         });
     }
 
@@ -998,7 +1012,12 @@ public sealed class AutoUpdateService : IDisposable
             }
             StageStrataEngineDropInFromZip(tmpZip, expectedStrataSha, engineDir);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            string err = $"Strata engine drop-in failed: {ex.Message}";
+            Trace.WriteLine($"[AutoUpdateService] {err}");
+            UpdateStatus(err);
+        }
         finally
         {
             try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
@@ -1852,7 +1871,12 @@ public sealed class AutoUpdateService : IDisposable
                     pushedCount++;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            string err = $"Cluster node update sync failed: {ex.Message}";
+            Trace.WriteLine($"[AutoUpdateService] {err}");
+            UpdatePeerSyncStatus(err);
+        }
         return pushedCount;
     }
 
@@ -2894,7 +2918,12 @@ Write-ApplyLog ""Apply complete for v$newVersion""
             File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOpts), new UTF8Encoding(false));
             File.Move(tmp, _statePath, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            string err = $"Failed to persist auto-update state: {ex.Message}";
+            Trace.WriteLine($"[AutoUpdateService] {err}");
+            LastStatusMessage = err;
+        }
     }
 
     private void UpdateStatus(string message)
