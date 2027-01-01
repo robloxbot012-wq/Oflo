@@ -1031,6 +1031,13 @@ pub struct OfloHostInfo {
     pub slots: i32,
     pub pairing_open: bool,
     pub config_version: u64,
+    /// Present so HTTP `:11435/:11438 /oflo/info` discovery can tell a Cluster
+    /// coordinator from a worker/Host PC. Omitted by older daemons (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_coordinator: Option<bool>,
+    /// `"server"` | `"host"` | `"client"` | `"worker"` — same wire names as C# `OfloHostInfo`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -398,7 +398,10 @@ async fn lan_policy_pairing_tailscale_403_and_live_axum_server() {
 
     let info = client.get_info(Some("127.0.0.1"), Some(port)).await;
     assert!(info.ok, "GET /oflo/info failed: {}", info.error);
-    assert_eq!(info.data.unwrap().app, "Oflo");
+    let info_data = info.data.unwrap();
+    assert_eq!(info_data.app, "Oflo");
+    assert_eq!(info_data.is_coordinator, Some(true));
+    assert!(!info_data.node_mode.is_empty());
 
     // Start pairing on host and claim via OfloControlClient into a separate Client store
     let pair_pin = pairing.start_pairing(11434, port).pin;

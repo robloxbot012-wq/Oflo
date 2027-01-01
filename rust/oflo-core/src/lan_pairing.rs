@@ -221,19 +221,27 @@ impl LanPairingManager {
 
         // Per-IP sliding window rate limit: max 5 attempts / 60s -> HTTP 429
         let window_cutoff = now - Duration::seconds(RATE_LIMIT_WINDOW_SECS);
-        let attempts = st.ip_attempt_windows.entry(ip_key.clone()).or_default();
-        while let Some(&front) = attempts.front() {
-            if front <= window_cutoff {
-                attempts.pop_front();
-            } else {
-                break;
+        let retry_after = {
+            let attempts = st.ip_attempt_windows.entry(ip_key.clone()).or_default();
+            while let Some(&front) = attempts.front() {
+                if front <= window_cutoff {
+                    attempts.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
-        if attempts.len() >= MAX_ATTEMPTS_PER_IP_PER_WINDOW {
-            let oldest = *attempts.front().expect("non-empty");
-            let retry_after = (oldest + Duration::seconds(RATE_LIMIT_WINDOW_SECS) - now)
-                .num_seconds()
-                .max(1) as u64;
+            if attempts.len() >= MAX_ATTEMPTS_PER_IP_PER_WINDOW {
+                let oldest = *attempts.front().expect("non-empty");
+                Some(
+                    (oldest + Duration::seconds(RATE_LIMIT_WINDOW_SECS) - now)
+                        .num_seconds()
+                        .max(1) as u64,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(retry_after) = retry_after {
             return PairClaimResult {
                 outcome: PairClaimOutcome::RateLimited,
                 status_code: 429,
@@ -243,9 +251,9 @@ impl LanPairingManager {
                 retry_after_seconds: Some(retry_after),
             };
         }
-        attempts.push_back(now);
 
-        let Some(ref active_pin) = st.active_pin else {
+        let Some(active_pin) = st.active_pin.clone() else {
+            record_failed_claim_attempt(&mut st, &ip_key, now);
             return PairClaimResult {
                 outcome: PairClaimOutcome::NoActivePin,
                 status_code: 401,
@@ -257,6 +265,7 @@ impl LanPairingManager {
         };
 
         if st.pin_expires_at.is_some_and(|exp| now >= exp) {
+            record_failed_claim_attempt(&mut st, &ip_key, now);
             st.active_pin = None;
             st.pin_expires_at = None;
             st.failed_claim_count = 0;
@@ -270,8 +279,9 @@ impl LanPairingManager {
             };
         }
 
-        let candidate = submitted_pin.trim();
+        let candidate = normalize_pairing_pin(submitted_pin);
         if !constant_time_eq(active_pin.as_bytes(), candidate.as_bytes()) {
+            record_failed_claim_attempt(&mut st, &ip_key, now);
             st.failed_claim_count += 1;
             if st.failed_claim_count >= MAX_TOTAL_FAILED_CLAIMS {
                 st.active_pin = None;
@@ -297,10 +307,12 @@ impl LanPairingManager {
             };
         }
 
-        // Single-use burn immediately inside lock
+        // Single-use burn immediately inside lock; valid claims clear per-IP rate-limit
+        // so pair → unpair → re-pair from the same LAN IP does not 429.
         st.active_pin = None;
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
+        st.ip_attempt_windows.remove(&ip_key);
 
         let mut token = self
             .config_store
@@ -468,6 +480,21 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Strips whitespace and dashes so `"123 456"` / `"123-456"` match a 6-digit PIN,
+/// matching C# `LanPairingManager` (typed or grouped PIN entry).
+pub fn normalize_pairing_pin(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
+}
+
+fn record_failed_claim_attempt(st: &mut PairingState, ip_key: &str, now: DateTime<Utc>) {
+    st.ip_attempt_windows
+        .entry(ip_key.to_string())
+        .or_default()
+        .push_back(now);
+}
+
 fn expire_pin_if_needed(st: &mut PairingState, now: DateTime<Utc>) {
     if st.active_pin.is_some() && st.pin_expires_at.is_some_and(|exp| now >= exp) {
         st.active_pin = None;
@@ -601,5 +628,54 @@ mod host_direct_ethernet_pairing_tests {
             11435,
         );
         assert_eq!(ll_blocked.outcome, PairClaimOutcome::ForbiddenIp);
+    }
+
+    #[test]
+    fn pairing_pin_accepts_grouped_whitespace_and_dashes() {
+        assert_eq!(normalize_pairing_pin(" 123-456 \n"), "123456");
+        assert_eq!(normalize_pairing_pin("12 34 56"), "123456");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let started = mgr.start_pairing(11434, 11435);
+        let grouped = format!("{}-{}", &started.pin[..3], &started.pin[3..]);
+        let grouped_res = mgr.claim_pin(
+            "192.168.1.20".parse().unwrap(),
+            &grouped,
+            "Grouped",
+            11434,
+            11435,
+        );
+        assert_eq!(grouped_res.outcome, PairClaimOutcome::Success);
+
+        let started2 = mgr.start_pairing(11434, 11435);
+        let spaced = format!("{} {}", &started2.pin[..3], &started2.pin[3..]);
+        let spaced_res = mgr.claim_pin(
+            "192.168.1.21".parse().unwrap(),
+            &spaced,
+            "Spaced",
+            11434,
+            11435,
+        );
+        assert_eq!(spaced_res.outcome, PairClaimOutcome::Success);
+    }
+
+    #[test]
+    fn successful_claims_do_not_rate_limit_rapid_repair_from_same_ip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let peer: std::net::IpAddr = "192.168.50.40".parse().unwrap();
+
+        for i in 0..8 {
+            let started = mgr.start_pairing(11434, 11435);
+            let res = mgr.claim_pin(peer, &started.pin, "DESKTOP-HOST", 11434, 11435);
+            assert_eq!(
+                res.outcome,
+                PairClaimOutcome::Success,
+                "rapid re-pair cycle {i} must not 429"
+            );
+        }
     }
 }

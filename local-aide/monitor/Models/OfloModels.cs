@@ -533,7 +533,10 @@ public sealed record LanBeaconPacket(
     [property: JsonPropertyName("vramTotalMb")] int VramTotalMb,
     [property: JsonPropertyName("activeModel")] string ActiveModel,
     [property: JsonPropertyName("slots")] int Slots,
-    [property: JsonPropertyName("pairingOpen")] bool PairingOpen
+    [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
+    [property: JsonPropertyName("clusterCapable")] bool ClusterCapable = false,
+    [property: JsonPropertyName("clusterPort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ClusterPort = 0,
+    [property: JsonPropertyName("linkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ClusterLinkClass LinkClass = ClusterLinkClass.Unknown
 );
 
 public sealed record DiscoveredLanHost(
@@ -546,7 +549,10 @@ public sealed record DiscoveredLanHost(
     [property: JsonPropertyName("activeModel")] string ActiveModel,
     [property: JsonPropertyName("slots")] int Slots,
     [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
-    [property: JsonPropertyName("lastSeenUtc")] DateTimeOffset LastSeenUtc
+    [property: JsonPropertyName("lastSeenUtc")] DateTimeOffset LastSeenUtc,
+    [property: JsonPropertyName("clusterCapable")] bool ClusterCapable = false,
+    [property: JsonPropertyName("clusterPort")] int? ClusterPort = null,
+    [property: JsonPropertyName("linkClass")] ClusterLinkClass? LinkClass = null
 );
 
 public sealed record PairStartResponse(

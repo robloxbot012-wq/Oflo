@@ -154,6 +154,9 @@ public sealed class LanDiscoveryService : IDisposable
         string gpuName = (pkt.GpuName ?? "").Trim();
         string activeModel = (pkt.ActiveModel ?? "").Trim();
 
+        int? clusterPort = pkt.ClusterPort is >= 1 and <= 65535 ? pkt.ClusterPort : null;
+        ClusterLinkClass? linkClass = pkt.LinkClass != ClusterLinkClass.Unknown ? pkt.LinkClass : null;
+
         host = new DiscoveredLanHost(
             HostName: hostName,
             LanIp: normalizedLanIp,
@@ -164,7 +167,10 @@ public sealed class LanDiscoveryService : IDisposable
             ActiveModel: activeModel,
             Slots: slots,
             PairingOpen: pkt.PairingOpen,
-            LastSeenUtc: nowUtc);
+            LastSeenUtc: nowUtc,
+            ClusterCapable: pkt.ClusterCapable,
+            ClusterPort: clusterPort,
+            LinkClass: linkClass);
         return true;
     }
 
@@ -280,6 +286,10 @@ public sealed class LanDiscoveryService : IDisposable
                     catch { }
                 }
 
+                bool clusterCapable = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
+                int clusterPort = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                    ? cfg.Cluster.CoordinatorPort
+                    : ClusterConfigDto.DefaultCoordinatorPort;
                 return new LanBeaconPacket(
                     Proto: BeaconProtocol,
                     HostName: string.IsNullOrWhiteSpace(cfg.MachineName) ? Environment.MachineName : cfg.MachineName,
@@ -290,7 +300,9 @@ public sealed class LanDiscoveryService : IDisposable
                     VramTotalMb: vramTotalMb,
                     ActiveModel: activeModel,
                     Slots: slots,
-                    PairingOpen: pairingOpen);
+                    PairingOpen: pairingOpen,
+                    ClusterCapable: clusterCapable,
+                    ClusterPort: clusterCapable ? clusterPort : 0);
             },
             linkPolicyProvider: () =>
             {
@@ -315,14 +327,23 @@ public sealed class LanDiscoveryService : IDisposable
 
     public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly)>? linkPolicyProvider = null)
     {
+        var basePolicy = linkPolicyProvider ?? (() => (false, false));
+        StartClientListener(() =>
+        {
+            var (ll, eth) = basePolicy();
+            return (ll, eth, false);
+        });
+    }
+
+    public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider)
+    {
         lock (_lifecycleLock)
         {
             if (_disposed) return;
             StopClientListenerUnsafe();
             _clientCts = new CancellationTokenSource();
             var ct = _clientCts.Token;
-            var policy = linkPolicyProvider ?? (() => (false, false));
-            _ = Task.Run(() => ClientListenLoopAsync(policy, ct), ct);
+            _ = Task.Run(() => ClientListenLoopAsync(linkPolicyProvider, ct), ct);
         }
     }
 
@@ -533,17 +554,12 @@ public sealed class LanDiscoveryService : IDisposable
                 if (!resp.IsSuccessStatusCode) return;
                 string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var info = JsonSerializer.Deserialize<OfloHostInfo>(body, JsonOpts);
-                if (info == null || !string.Equals(info.App, "Oflo", StringComparison.OrdinalIgnoreCase))
-                    return;
-                if (info.Role != OfloRole.Host && info.Role != OfloRole.Cluster)
-                    return;
-                // Never treat a Cluster Worker/Consumer Host as a discoverable Main Server PC.
-                if (info.Role == OfloRole.Cluster
-                    && (info.IsCoordinator == false
-                        || string.Equals(info.NodeMode, "host", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(info.NodeMode, "worker", StringComparison.OrdinalIgnoreCase)))
+                if (info == null || !IsDiscoverableMainServer(info))
                     return;
 
+                bool clusterCapable = info.IsCoordinator == true
+                    || info.Role == OfloRole.Host
+                    || string.Equals(info.NodeMode, "server", StringComparison.OrdinalIgnoreCase);
                 var discovered = new DiscoveredLanHost(
                     HostName: string.IsNullOrWhiteSpace(info.HostName) ? ipStr : info.HostName.Trim(),
                     LanIp: ipStr,
@@ -554,7 +570,9 @@ public sealed class LanDiscoveryService : IDisposable
                     ActiveModel: (info.ActiveModel ?? "").Trim(),
                     Slots: Math.Clamp(info.Slots > 0 ? info.Slots : 1, 1, 8),
                     PairingOpen: info.PairingOpen,
-                    LastSeenUtc: DateTimeOffset.UtcNow);
+                    LastSeenUtc: DateTimeOffset.UtcNow,
+                    ClusterCapable: clusterCapable,
+                    ClusterPort: clusterCapable ? ClusterConfigDto.DefaultCoordinatorPort : null);
                 onHost(discovered);
             }
             catch { }
@@ -585,7 +603,8 @@ public sealed class LanDiscoveryService : IDisposable
                         var pkt = packetFactory(ipStr) with
                         {
                             Proto = BeaconProtocol,
-                            LanIp = ipStr
+                            LanIp = ipStr,
+                            LinkClass = iface.LinkClass
                         };
                         byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
                         if (payload.Length > MaxDatagramBytes) continue;
@@ -666,10 +685,25 @@ public sealed class LanDiscoveryService : IDisposable
                         Proto = BeaconProtocol,
                         LanIp = replyLanIp
                     };
+                    if (IPAddress.TryParse(replyLanIp, out var replyAddr)
+                        && LanAddressPolicy.IsApipaLinkLocal(replyAddr)
+                        && pkt.LinkClass == ClusterLinkClass.Unknown)
+                    {
+                        pkt = pkt with { LinkClass = ClusterLinkClass.WiredEthernet };
+                    }
                     byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
                     if (payload.Length <= MaxDatagramBytes)
                     {
-                        await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                        bool sentViaIface = false;
+                        if (ShouldSendProbeReplyViaBoundInterface(replyLanIp)
+                            && IPAddress.TryParse(replyLanIp, out var ifaceAddr))
+                        {
+                            sentViaIface = await TrySendViaInterfaceAsync(ifaceAddr, payload, result.RemoteEndPoint);
+                        }
+                        if (!sentViaIface)
+                        {
+                            await listener.SendAsync(payload, payload.Length, result.RemoteEndPoint);
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -701,7 +735,7 @@ public sealed class LanDiscoveryService : IDisposable
     }
 
     private async Task ClientListenLoopAsync(
-        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly, bool WifiOnly)> linkPolicyProvider,
         CancellationToken ct)
     {
         int bindBackoffMs = 250;
@@ -718,11 +752,7 @@ public sealed class LanDiscoveryService : IDisposable
             bindBackoffMs = 250;
             await ReceiveBeaconsUntilCancelledAsync(
                 listener,
-                () =>
-                {
-                    var (ll, eth) = linkPolicyProvider();
-                    return (ll, eth, false);
-                },
+                linkPolicyProvider,
                 null,
                 ct);
             if (!ct.IsCancellationRequested)
@@ -803,6 +833,53 @@ public sealed class LanDiscoveryService : IDisposable
                 try { await Task.Delay(backoffMs, ct); }
                 catch (OperationCanceledException) { break; }
             }
+        }
+    }
+
+    /// <summary>
+    /// Direct-Ethernet 169.254/16 probe replies must leave the wired NIC; sending from the
+    /// shared 0.0.0.0:11437 socket is misrouted over Wi-Fi on dual-homed Windows hosts.
+    /// </summary>
+    internal static bool ShouldSendProbeReplyViaBoundInterface(string? replyLanIp)
+        => IPAddress.TryParse(replyLanIp, out var ip) && LanAddressPolicy.IsApipaLinkLocal(ip);
+
+    internal static bool IsDiscoverableMainServer(OfloHostInfo? info)
+    {
+        if (info == null || !string.Equals(info.App, "Oflo", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (info.Role == OfloRole.Host)
+            return true;
+        if (info.Role != OfloRole.Cluster)
+            return false;
+        if (info.IsCoordinator == true)
+            return true;
+        if (string.Equals(info.NodeMode, "server", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(info.NodeMode, "coordinator", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // Older daemons omitted isCoordinator/nodeMode. Keep Host-role servers discoverable
+        // above; Cluster workers advertise host/worker and must not look like the Main Server.
+        if (info.IsCoordinator == false)
+            return false;
+        if (string.Equals(info.NodeMode, "host", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(info.NodeMode, "worker", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(info.NodeMode, "node", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
+
+    private static async Task<bool> TrySendViaInterfaceAsync(IPAddress localIp, byte[] payload, IPEndPoint remote)
+    {
+        try
+        {
+            using var ifaceSock = new UdpClient(new IPEndPoint(localIp, 0));
+            TryDisableUdpConnReset(ifaceSock);
+            ifaceSock.EnableBroadcast = true;
+            await ifaceSock.SendAsync(payload, payload.Length, remote);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

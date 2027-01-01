@@ -198,7 +198,7 @@ impl OfloControlClient {
                 std::env::var("COMPUTERNAME").unwrap_or_else(|_| "oflo-client".to_string())
             });
         let req_payload = PairClaimRequest {
-            pin: pin.trim().to_string(),
+            pin: crate::lan_pairing::normalize_pairing_pin(pin),
             client_name: cname,
         };
         let port = if monitor_port > 0 { monitor_port } else { 11435 };
@@ -284,7 +284,7 @@ impl OfloControlClient {
             Ok(ip) => ip,
             Err(err) => return OfloApiResult::fail(403, err),
         };
-        let clean_pin = pin.trim();
+        let clean_pin = crate::lan_pairing::normalize_pairing_pin(pin);
         if clean_pin.len() != 6 || !clean_pin.bytes().all(|b| b.is_ascii_digit()) {
             return OfloApiResult::fail(400, "Pairing PIN must be exactly 6 numeric digits.");
         }

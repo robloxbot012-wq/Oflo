@@ -48,6 +48,10 @@ fn disable_windows_udp_connreset(_sock: &Socket) {}
 pub fn bind_shared_udp_listener(port: u16) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    // Linux/BSD: SO_REUSEADDR alone does not deliver the same datagram to two
+    // listeners (oflo-mcp + oflo-node). SO_REUSEPORT is required for coexistence.
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
     let _ = sock.set_broadcast(true);
     disable_windows_udp_connreset(&sock);
     sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
@@ -371,7 +375,11 @@ impl LanDiscoveryService {
                                 }
                             }
                         }
-                        _ => break,
+                        Ok(Err(_)) => {
+                            // Transient ICMP/recv error: keep scanning until the window ends.
+                            continue;
+                        }
+                        Err(_) => break,
                     }
                 }
             }));
