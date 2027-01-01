@@ -448,16 +448,16 @@ fn build_capability_toggles_rpc_server_ready_and_llama_cpp_ready_accurately() {
         Arc::new(Notify::new()),
     );
 
-    let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
-    let ggml_rpc_name = if cfg!(windows) {
+    let rpc_name = if cfg!(windows) { "oflo-rpc.exe" } else { "oflo-rpc" };
+    let legacy_rpc_name = if cfg!(windows) {
         "ggml-rpc-server.exe"
     } else {
         "ggml-rpc-server"
     };
-    let llama_name = if cfg!(windows) {
-        "llama-server.exe"
+    let engine_name = if cfg!(windows) {
+        "oflo-engine.exe"
     } else {
-        "llama-server"
+        "oflo-engine"
     };
 
     let global_rpc = resolve_rpc_server_exe(&ws, &cfg_engine).is_some();
@@ -467,7 +467,7 @@ fn build_capability_toggles_rpc_server_ready_and_llama_cpp_ready_accurately() {
     assert_eq!(cap_initial.rpc_server_ready, global_rpc);
     assert_eq!(cap_initial.llama_cpp_ready, global_llama);
 
-    // Place only rpc-server.exe in <workspace>/engine -> rpc_server_ready flips true independently
+    // Place only native oflo-rpc.exe in <workspace>/engine -> rpc_server_ready flips true independently
     let ws_engine = ws.join("engine");
     fs::create_dir_all(&ws_engine).unwrap();
     let ws_rpc = ws_engine.join(rpc_name);
@@ -476,18 +476,17 @@ fn build_capability_toggles_rpc_server_ready_and_llama_cpp_ready_accurately() {
     assert!(cap_rpc_only.rpc_server_ready);
     assert_eq!(cap_rpc_only.llama_cpp_ready, global_llama);
 
-    // Swap rpc-server.exe -> ggml-rpc-server.exe + add llama-server.exe -> both true
-    fs::remove_file(&ws_rpc).unwrap();
-    let ws_ggml = ws_engine.join(ggml_rpc_name);
-    let ws_llama = ws_engine.join(llama_name);
-    fs::write(&ws_ggml, b"MZ-ggml").unwrap();
-    fs::write(&ws_llama, b"MZ-llama").unwrap();
+    // Add native oflo-engine.exe alongside oflo-rpc.exe -> both true
+    let ws_llama = ws_engine.join(engine_name);
+    fs::write(&ws_llama, b"MZ-oflo-engine").unwrap();
     let cap_both = agent.build_capability();
     assert!(cap_both.rpc_server_ready);
     assert!(cap_both.llama_cpp_ready);
 
-    // Remove ggml-rpc-server.exe -> rpc_server_ready drops back cleanly while llama_cpp_ready stays true
-    fs::remove_file(&ws_ggml).unwrap();
+    // Swap oflo-rpc.exe -> legacy ggml-rpc-server.exe -> rpc_server_ready drops back cleanly while engine stays true
+    fs::remove_file(&ws_rpc).unwrap();
+    let ws_legacy = ws_engine.join(legacy_rpc_name);
+    fs::write(&ws_legacy, b"MZ-ggml").unwrap();
     let cap_llama_only = agent.build_capability();
     assert_eq!(cap_llama_only.rpc_server_ready, global_rpc);
     assert!(cap_llama_only.llama_cpp_ready);
@@ -506,11 +505,11 @@ async fn sync_engine_bundle_downloads_extracts_and_handles_404_calmly() {
     let tmp = tempdir().unwrap();
     let src_dir = tmp.path().join("src-engine");
     fs::create_dir_all(&src_dir).unwrap();
-    let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+    let rpc_name = if cfg!(windows) { "oflo-rpc.exe" } else { "oflo-rpc" };
     let llama_name = if cfg!(windows) {
-        "llama-server.exe"
+        "oflo-engine.exe"
     } else {
-        "llama-server"
+        "oflo-engine"
     };
     let src_rpc = src_dir.join(rpc_name);
     let src_llama = src_dir.join(llama_name);

@@ -798,6 +798,115 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.Equal("[Thinking]\n37*40=1480, +111=1591\n\n[Answer]\n37 * 43 = 1591", streamed.ToString());
     }
 
+    [Fact]
+    public void StreamTokenPacer_InstantFirstToken_SmoothsBurstyClumps_AndPreservesSurrogatePairs()
+    {
+        var pacer = new StreamTokenPacer();
+
+        // First chunk flushes immediately (0 ms TTFT overhead).
+        Assert.Equal("Hello", pacer.Enqueue("Hello", nowMs: 10.0));
+        Assert.Equal(0, pacer.BufferedLength);
+
+        // Large bursty arrival queues and drains smoothly across multiple 16 ms frames instead of one clump.
+        string burst = " world 🚀 this is a bursty token clump arriving after an NVMe stall!";
+        Assert.Equal("", pacer.Enqueue(burst, nowMs: 180.0));
+        Assert.Equal(burst.Length, pacer.BufferedLength);
+
+        var reassembled = new StringBuilder();
+        int frames = 0;
+        double t = 196.0;
+        while (pacer.BufferedLength > 0 && frames < 64)
+        {
+            string frame = pacer.DequeueFrame(t);
+            Assert.NotEmpty(frame);
+            // Verify no broken UTF-16 surrogate halves in any single frame chunk.
+            for (int i = 0; i < frame.Length; i++)
+            {
+                if (char.IsHighSurrogate(frame[i]))
+                    Assert.True(i + 1 < frame.Length && char.IsLowSurrogate(frame[i + 1]), "split high surrogate");
+                if (char.IsLowSurrogate(frame[i]))
+                    Assert.True(i > 0 && char.IsHighSurrogate(frame[i - 1]), "orphaned low surrogate");
+            }
+            reassembled.Append(frame);
+            frames++;
+            t += 16.0;
+        }
+        reassembled.Append(pacer.DrainAll());
+
+        Assert.Equal(burst, reassembled.ToString());
+        Assert.True(frames >= 3, $"Expected burst to pace smoothly across >=3 frames, got {frames}");
+    }
+
+    [Fact]
+    public void StreamTokenPacer_ContinuousUnderJitterySlowMoE_BridgesGapsAndGlidesToFinish()
+    {
+        var pacer = new StreamTokenPacer();
+
+        // Simulate a realistic jittery ~8 tok/s MoE stream (4-6 char tokens with 60..280 ms gaps).
+        var arrivals = new (double ms, string text)[]
+        {
+            (0.0, "Sure,"),
+            (90.0, " let's"),
+            (310.0, " solve"),
+            (380.0, " 37 *"),
+            (640.0, " 43 ="),
+            (710.0, " 1591"),
+            (980.0, " cleanly"),
+            (1050.0, " without"),
+            (1320.0, " any"),
+            (1400.0, " jagged"),
+            (1680.0, " pauses!"),
+        };
+
+        var expected = new StringBuilder();
+        var rendered = new StringBuilder();
+        int nextIdx = 0;
+
+        // First arrival flushes immediately (0 ms TTFT).
+        string first = pacer.Enqueue(arrivals[0].text, arrivals[0].ms);
+        Assert.Equal(arrivals[0].text, first);
+        expected.Append(arrivals[0].text);
+        rendered.Append(first);
+        nextIdx = 1;
+
+        double lastVisualEmitMs = 0.0;
+        double maxVisualGapMs = 0.0;
+        int emitFramesAfterFirst = 0;
+
+        // Simulate 120 Hz VSync frames (8.333 ms) across the entire stream.
+        for (double t = 8.333; t <= 2200.0; t += 8.333)
+        {
+            while (nextIdx < arrivals.Length && arrivals[nextIdx].ms <= t)
+            {
+                Assert.Equal("", pacer.Enqueue(arrivals[nextIdx].text, arrivals[nextIdx].ms));
+                expected.Append(arrivals[nextIdx].text);
+                nextIdx++;
+                if (nextIdx == arrivals.Length)
+                    pacer.MarkCompleted();
+            }
+
+            string chunk = pacer.DequeueFrame(t);
+            if (!string.IsNullOrEmpty(chunk))
+            {
+                rendered.Append(chunk);
+                if (t >= 350.0 && nextIdx < arrivals.Length)
+                    maxVisualGapMs = Math.Max(maxVisualGapMs, t - lastVisualEmitMs);
+                lastVisualEmitMs = t;
+                emitFramesAfterFirst++;
+            }
+
+            if (pacer.IsCompleted && pacer.BufferedLength == 0)
+                break;
+        }
+        rendered.Append(pacer.DrainAll());
+
+        Assert.Equal(expected.ToString(), rendered.ToString());
+        // Raw token gaps hit 280 ms, but continuous elastic pacing keeps visual gaps much shorter!
+        Assert.True(maxVisualGapMs < 170.0, $"Expected continuous glide (<170 ms max visual gap across 280 ms stalls), got {maxVisualGapMs:F1} ms");
+        // Characters flow continuously across many frames rather than dumping in 10 token clumps.
+        Assert.True(emitFramesAfterFirst >= 30, $"Expected fine continuous character glide (>=30 emitting frames), got {emitFramesAfterFirst}");
+    }
+
     private static void WriteMinimalGguf(string path, string arch)
     {
         using var fs = File.Create(path);

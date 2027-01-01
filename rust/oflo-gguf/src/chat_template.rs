@@ -4,6 +4,7 @@
 //! strict fuel & recursion guards.
 
 use crate::header::{GgufHeader, GgufValue};
+use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error as MiniJinjaError, ErrorKind as MiniJinjaErrorKind, State, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,6 +33,9 @@ pub struct ChatTemplateEvalOptions<'a> {
     /// Optional OpenAI-style tool definitions (`tools` variable inside HF Jinja2 chat templates).
     pub tools: Option<&'a [serde_json::Value]>,
     pub enable_thinking: Option<bool>,
+    /// Optional reasoning effort hint (`"low"`, `"medium"`, `"high"`, `"max"`, `"none"`, etc.)
+    /// consumed by templates such as DeepSeek-V4 / DeepSeek-V4.1.
+    pub reasoning_effort: Option<&'a str>,
     /// Instruction fuel limit (`None` -> [`DEFAULT_JINJA_FUEL`]).
     pub max_fuel: Option<u64>,
     /// Recursion depth limit (`None` -> [`DEFAULT_JINJA_RECURSION_LIMIT`]).
@@ -689,6 +693,36 @@ pub fn render_jinja_chat_template(
         // Deterministic safe date string without pulling external datetime crates into leaf oflo-gguf.
         "1970-01-01".to_string()
     });
+    env.add_function(
+        "dict",
+        |args: Rest<Value>, kwargs: Kwargs| -> Result<Value, MiniJinjaError> {
+            let mut map: BTreeMap<String, Value> = BTreeMap::new();
+            for arg in args.iter() {
+                if arg.kind() == ValueKind::Map {
+                    for k in arg.try_iter()? {
+                        if let Some(ks) = k.as_str() {
+                            let v = arg.get_item(&k).unwrap_or(Value::UNDEFINED);
+                            map.insert(ks.to_string(), v);
+                        }
+                    }
+                }
+            }
+            for k in kwargs.args() {
+                let v: Value = kwargs.get(k)?;
+                map.insert(k.to_string(), v);
+            }
+            Ok(Value::from(map))
+        },
+    );
+    env.add_filter("from_json", |s: String| -> Result<Value, MiniJinjaError> {
+        let parsed: serde_json::Value = serde_json::from_str(&s).map_err(|e| {
+            MiniJinjaError::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                format!("from_json parse error: {e}"),
+            )
+        })?;
+        Ok(Value::from_serialize(&parsed))
+    });
 
     env.add_template("chat", template)
         .map_err(|e| format!("jinja template syntax error: {e}"))?;
@@ -714,6 +748,9 @@ pub fn render_jinja_chat_template(
     }
     if let Some(thinking) = opts.enable_thinking {
         ctx.insert("enable_thinking", Value::from(thinking));
+    }
+    if let Some(effort) = opts.reasoning_effort {
+        ctx.insert("reasoning_effort", Value::from(effort));
     }
 
     let rendered = tmpl
@@ -773,6 +810,7 @@ pub fn format_chat_prompt_from_header(
         eos_token: opts.eos_token.or(hdr_eos.as_deref()),
         tools: opts.tools,
         enable_thinking: opts.enable_thinking,
+        reasoning_effort: opts.reasoning_effort,
         max_fuel: opts.max_fuel,
         max_recursion_depth: opts.max_recursion_depth,
     };
@@ -1058,5 +1096,123 @@ mod tests {
             fb2.text,
             "<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    #[test]
+    fn jinja2_renders_deepseek_v41_dict_and_reasoning_effort_template() {
+        // Exercises the exact Jinja2 idioms used by official `DeepSeek-V4.1-Flash-1214/chat_template.jinja`:
+        // `dict(base, key=val)`, `reasoning_effort` effort_map, `enable_thinking`, `drop_thinking`,
+        // `namespace(...)`, `m.get(...)`, and multi-turn assistant `</think>` / `<｜end▁of▁sentence｜>`.
+        let tmpl = r#"{%- if enable_thinking is defined and enable_thinking is not none -%}
+{%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+{%- else -%}
+{%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+{%- endif -%}
+{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100} -%}
+{%- set budget = effort_map[reasoning_effort] -%}
+{%- set mns = namespace(list=[]) -%}
+{%- for msg in messages -%}
+{%- if msg.role == "user" -%}
+{%- set mns.list = mns.list + [dict(msg, content_blocks=[{"type": "text", "text": msg.content}])] -%}
+{%- else -%}
+{%- set mns.list = mns.list + [msg] -%}
+{%- endif -%}
+{%- endfor -%}
+{%- set thinking = thinking_mode == "thinking" -%}
+{{- "<｜begin▁of▁sentence｜>" -}}
+{%- for m in mns.list -%}
+{%- set idx = loop.index0 -%}
+{%- if idx == 0 -%}
+{%- if thinking or m.role == "system" -%}{{- "<｜System｜>" -}}{%- endif -%}
+{%- if thinking -%}{{- "Reasoning Effort: " ~ budget ~ " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" -}}{%- endif -%}
+{%- endif -%}
+{%- if m.role == "system" -%}
+{{- m.content -}}
+{%- elif m.role == "user" -%}
+{{- "<｜User｜>" ~ m.content_blocks[0].text -}}
+{%- elif m.role == "assistant" -%}
+{{- m.content ~ "<｜end▁of▁sentence｜>" -}}
+{%- endif -%}
+{%- if loop.last and m.role == "user" and add_generation_prompt -%}
+{{- "<｜Assistant｜>" ~ ("<think>" if thinking else "</think>") -}}
+{%- elif not loop.last and m.role == "user" and mns.list[idx + 1].role == "assistant" -%}
+{{- "<｜Assistant｜></think>" -}}
+{%- endif -%}
+{%- endfor -%}"#;
+
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Hi".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Hello!".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "What is 37 * 43?".into(),
+            },
+        ];
+
+        let low = render_jinja_chat_template(
+            tmpl,
+            &msgs,
+            &ChatTemplateEvalOptions {
+                add_generation_prompt: true,
+                bos_token: Some("<｜begin▁of▁sentence｜>"),
+                eos_token: Some("<｜end▁of▁sentence｜>"),
+                enable_thinking: Some(true),
+                reasoning_effort: Some("low"),
+                ..ChatTemplateEvalOptions::default()
+            },
+        )
+        .expect("DeepSeek-V4.1 Jinja2 template with dict() and reasoning_effort must render");
+        assert!(low.already_has_bos);
+        assert_eq!(
+            low.text,
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>What is 37 * 43?<｜Assistant｜><think>"
+        );
+
+        let no_think = render_jinja_chat_template(
+            tmpl,
+            &msgs,
+            &ChatTemplateEvalOptions {
+                add_generation_prompt: true,
+                bos_token: Some("<｜begin▁of▁sentence｜>"),
+                eos_token: Some("<｜end▁of▁sentence｜>"),
+                enable_thinking: Some(false),
+                reasoning_effort: Some("none"),
+                ..ChatTemplateEvalOptions::default()
+            },
+        )
+        .expect("non-thinking mode must render");
+        assert_eq!(
+            no_think.text,
+            "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>What is 37 * 43?<｜Assistant｜></think>"
+        );
+
+        // Optional local verification against real upstream DeepSeek-V4.1 & DeepSeek-V4 Jinja
+        // templates when present in scratch/env during development.
+        if let Ok(path) = std::env::var("OFLO_TEST_JINJA_PATH") {
+            let real_tmpl = std::fs::read_to_string(&path).expect("read OFLO_TEST_JINJA_PATH");
+            let out = render_jinja_chat_template(
+                &real_tmpl,
+                &msgs,
+                &ChatTemplateEvalOptions {
+                    add_generation_prompt: true,
+                    bos_token: Some("<｜begin▁of▁sentence｜>"),
+                    eos_token: Some("<｜end▁of▁sentence｜>"),
+                    enable_thinking: Some(true),
+                    reasoning_effort: Some("low"),
+                    ..ChatTemplateEvalOptions::default()
+                },
+            )
+            .expect("real upstream Jinja template must render without error");
+            eprintln!("RENDERED({path}):\n{}", out.text);
+            assert!(out.already_has_bos);
+            assert!(out.text.ends_with("<｜Assistant｜><think>"));
+        }
     }
 }

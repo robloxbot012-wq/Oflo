@@ -693,42 +693,76 @@ public partial class UnifiedPromptControl : UserControl
             _userExplicitModelId = null; // Now matches active model!
         }
 
-        var pendingUi = new StringBuilder();
+        var pacer = new StreamTokenPacer();
         var uiSw = Stopwatch.StartNew();
-        long lastFlushMs = 0;
-        bool flushedFirst = false;
+        PromptExecutionMetrics? latestMetrics = null;
+        var metricsGate = new object();
         var endpoint = _endpoint;
         var historySnapshot = new List<Dictionary<string, string>>(_history);
 
-        void FlushUi(bool force, PromptExecutionMetrics? metrics)
+        void ApplyUiChunk(string delta, PromptExecutionMetrics? metrics)
         {
-            string delta;
-            lock (pendingUi)
+            if (reqId != Interlocked.Read(ref _activeReqId)) return;
+            if (!string.IsNullOrEmpty(delta))
             {
-                if (!force && pendingUi.Length == 0) return;
-                delta = pendingUi.ToString();
-                pendingUi.Clear();
-            }
-            var prio = !flushedFirst
-                ? System.Windows.Threading.DispatcherPriority.Render
-                : System.Windows.Threading.DispatcherPriority.Background;
-            flushedFirst = true;
-            _ = Dispatcher.BeginInvoke(new Action(() =>
-            {
-                if (reqId != Interlocked.Read(ref _activeReqId)) return;
-                if (!string.IsNullOrEmpty(delta))
-                {
-                    TranscriptBox.AppendText(delta);
+                bool stickToBottom = TranscriptBox.ExtentHeight <= TranscriptBox.ViewportHeight + 24
+                    || (TranscriptBox.VerticalOffset + TranscriptBox.ViewportHeight >= TranscriptBox.ExtentHeight - 32);
+                TranscriptBox.AppendText(delta);
+                if (stickToBottom)
                     TranscriptBox.ScrollToEnd();
-                }
-                if (metrics != null)
-                {
-                    MetricsBadgeText.Text = metrics.FormatBadge();
-                    if (metrics.MetricsMeasured && metrics.DecodeTokPerSec is double tps && tps > 0.05)
-                        LiveThroughputObserved?.Invoke(tps);
-                }
-            }), prio);
+            }
+            if (metrics != null)
+            {
+                MetricsBadgeText.Text = metrics.FormatBadge();
+                if (metrics.MetricsMeasured && metrics.DecodeTokPerSec is double tps && tps > 0.05)
+                    LiveThroughputObserved?.Invoke(tps);
+            }
         }
+
+        // VSync-locked CompositionTarget.Rendering frame pacer (60/120/144/240 Hz native refresh)
+        // eliminates WM_TIMER 15.6 ms quantization judder and glides tokens continuously across
+        // MoE/NVMe arrival gaps without start-stop pauses.
+        var drainDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TimeSpan lastRenderTime = TimeSpan.MinValue;
+        bool renderHooked = false;
+
+        EventHandler? onRenderFrame = null;
+        void StopRenderLoop()
+        {
+            if (!renderHooked) return;
+            renderHooked = false;
+            if (onRenderFrame != null)
+                CompositionTarget.Rendering -= onRenderFrame;
+            drainDone.TrySetResult(true);
+        }
+
+        onRenderFrame = (_, e) =>
+        {
+            if (e is RenderingEventArgs re)
+            {
+                if (re.RenderingTime == lastRenderTime) return;
+                lastRenderTime = re.RenderingTime;
+            }
+            if (reqId != Interlocked.Read(ref _activeReqId))
+            {
+                StopRenderLoop();
+                return;
+            }
+            string chunk = pacer.DequeueFrame(uiSw.Elapsed.TotalMilliseconds);
+            PromptExecutionMetrics? snap;
+            lock (metricsGate)
+            {
+                snap = latestMetrics;
+                latestMetrics = null;
+            }
+            if (!string.IsNullOrEmpty(chunk) || snap != null)
+                ApplyUiChunk(chunk, snap);
+
+            if (pacer.IsCompleted && pacer.BufferedLength == 0)
+                StopRenderLoop();
+        };
+        CompositionTarget.Rendering += onRenderFrame;
+        renderHooked = true;
 
         try
         {
@@ -741,12 +775,16 @@ public partial class UnifiedPromptControl : UserControl
                 http: ResolveHttp(),
                 onToken: (piece, m) =>
                 {
-                    lock (pendingUi) pendingUi.Append(piece);
-                    long nowMs = uiSw.ElapsedMilliseconds;
-                    if (!flushedFirst || nowMs - lastFlushMs >= 33)
+                    string immediate = pacer.Enqueue(piece, uiSw.Elapsed.TotalMilliseconds);
+                    if (!string.IsNullOrEmpty(immediate))
                     {
-                        lastFlushMs = nowMs;
-                        FlushUi(false, m);
+                        _ = Dispatcher.BeginInvoke(
+                            new Action(() => ApplyUiChunk(immediate, m)),
+                            System.Windows.Threading.DispatcherPriority.Render);
+                    }
+                    else
+                    {
+                        lock (metricsGate) latestMetrics = m;
                     }
                 },
                 onStatus: st =>
@@ -755,16 +793,25 @@ public partial class UnifiedPromptControl : UserControl
                     {
                         if (reqId == Interlocked.Read(ref _activeReqId))
                             MetricsBadgeText.Text = st;
-                    }));
+                    }), System.Windows.Threading.DispatcherPriority.Render);
                 },
                 ct: cts.Token,
                 cfg: cfg).ConfigureAwait(false);
 
-            FlushUi(true, result.Metrics);
+            // On normal completion, let VSync glide the remaining tail smoothly (~110 ms,
+            // hard-capped at 350 ms) instead of snapping it onto the screen in one abrupt dump.
+            if (!result.Canceled && result.Error == null && pacer.BufferedLength > 0)
+            {
+                pacer.MarkCompleted();
+                await Task.WhenAny(drainDone.Task, Task.Delay(350)).ConfigureAwait(false);
+            }
 
             await Dispatcher.InvokeAsync(() =>
             {
+                StopRenderLoop();
                 if (reqId != Interlocked.Read(ref _activeReqId)) return;
+                string tail = pacer.DrainAll();
+                ApplyUiChunk(tail, result.Metrics);
                 if (result.Canceled)
                 {
                     if (string.IsNullOrEmpty(result.AnswerText) && _history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
@@ -794,7 +841,9 @@ public partial class UnifiedPromptControl : UserControl
         {
             await Dispatcher.InvokeAsync(() =>
             {
+                StopRenderLoop();
                 if (reqId != Interlocked.Read(ref _activeReqId)) return;
+                ApplyUiChunk(pacer.DrainAll(), null);
                 TranscriptBox.AppendText(" [stopped]");
                 MetricsBadgeText.Text = "Stopped";
             });
@@ -804,7 +853,9 @@ public partial class UnifiedPromptControl : UserControl
             var diag = ClusterPromptDiagnostics.ParseOrClassify(null, null, ex, endpoint.PrimaryInferenceUrl, endpoint.IsRemote);
             await Dispatcher.InvokeAsync(() =>
             {
+                StopRenderLoop();
                 if (reqId != Interlocked.Read(ref _activeReqId)) return;
+                ApplyUiChunk(pacer.DrainAll(), null);
                 TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
                 TranscriptBox.ScrollToEnd();
                 MetricsBadgeText.Text = diag.ErrorCode;
@@ -813,7 +864,11 @@ public partial class UnifiedPromptControl : UserControl
         }
         finally
         {
-            await Dispatcher.InvokeAsync(() => FinishRequest(cts));
+            await Dispatcher.InvokeAsync(() =>
+            {
+                StopRenderLoop();
+                FinishRequest(cts);
+            });
         }
     }
 

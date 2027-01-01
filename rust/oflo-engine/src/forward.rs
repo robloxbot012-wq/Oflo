@@ -60,7 +60,7 @@ use oflo_cuda::{
     StreamSet,
 };
 use oflo_gguf::{
-    format_chat_prompt_with_options, ChatMessage as GgufChatMessage,
+    format_chat_prompt_with_template, ChatMessage as GgufChatMessage, ChatTemplateEvalOptions,
     ChatTemplateKind, FormattedPrompt, GgufTokenizer, StreamingUtf8Detokenizer,
 };
 use oflo_kv::{
@@ -19370,6 +19370,7 @@ pub struct OfloEngine {
     pub token_to_id: HashMap<String, u32>,
     pub gguf_tokenizer: Option<GgufTokenizer>,
     pub chat_template: ChatTemplateKind,
+    pub raw_chat_template: Option<String>,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
     pub eog_tokens: Vec<u32>,
@@ -19732,6 +19733,7 @@ impl OfloEngine {
             engine.contract_digest = vc.contract_digest;
         }
         engine.chat_template = discovered.chat_template;
+        engine.raw_chat_template = discovered.raw_chat_template;
         engine.startup.set(LoadPhase::ReadyStreaming);
         Ok(engine)
     }
@@ -19782,6 +19784,7 @@ impl OfloEngine {
             token_to_id,
             gguf_tokenizer: None,
             chat_template: ChatTemplateKind::ChatMl,
+            raw_chat_template: None,
             bos_token_id,
             eos_token_id,
             eog_tokens: vec![eos_token_id],
@@ -21863,6 +21866,15 @@ impl HttpEngineBackend for OfloEngine {
         messages: &[ChatMessage],
         enable_thinking: Option<bool>,
     ) -> FormattedPrompt {
+        self.format_chat_with_reasoning_options(messages, enable_thinking, None)
+    }
+
+    fn format_chat_with_reasoning_options(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> FormattedPrompt {
         let gguf_msgs: Vec<GgufChatMessage> = messages
             .iter()
             .map(|m| GgufChatMessage {
@@ -21870,7 +21882,28 @@ impl HttpEngineBackend for OfloEngine {
                 content: m.text_content(),
             })
             .collect();
-        format_chat_prompt_with_options(self.chat_template, &gguf_msgs, true, enable_thinking)
+        let bos_token = self
+            .vocab_tokens
+            .get(self.bos_token_id as usize)
+            .map(String::as_str);
+        let eos_token = self
+            .vocab_tokens
+            .get(self.eos_token_id as usize)
+            .map(String::as_str);
+        format_chat_prompt_with_template(
+            self.raw_chat_template.as_deref(),
+            self.chat_template,
+            &gguf_msgs,
+            &ChatTemplateEvalOptions {
+                add_generation_prompt: true,
+                bos_token,
+                eos_token,
+                tools: None,
+                enable_thinking,
+                reasoning_effort,
+                ..ChatTemplateEvalOptions::default()
+            },
+        )
     }
 
     fn eog_tokens(&self) -> Vec<u32> {

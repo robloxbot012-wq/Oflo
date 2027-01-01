@@ -554,6 +554,28 @@ impl DeepSeek41LayerKvCache {
         self.pending_count == ratio
     }
 
+    /// Non-mutating pre-flight check verifying whether [`Self::rollback`] to `new_raw_len`
+    /// can succeed without resetting the cache (used by [`CpuTypedState::try_rollback`] to keep
+    /// multi-layer rollback atomic before mutating any layer).
+    pub fn can_rollback(&self, new_raw_len: usize, ratio: usize) -> bool {
+        if new_raw_len == 0
+            || new_raw_len >= self.raw_len
+            || ratio == 0
+            || (self.comp_len == 0 && self.pending_count == 0)
+        {
+            return true;
+        }
+        let rem = new_raw_len % ratio;
+        if rem == 0 {
+            return true;
+        }
+        let first_pos = (new_raw_len / ratio) * ratio;
+        if self.pending_count >= rem && self.pending_first_pos == first_pos {
+            return true;
+        }
+        (0..rem).all(|slot| self.pending_rollback_ring.find(first_pos + slot).is_some())
+    }
+
     /// Rolls back KV and compressed KV state to `new_raw_len`.
     ///
     /// - When `new_raw_len % ratio != 0`, restores exact `pending_kv`, `pending_score`,

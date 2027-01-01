@@ -249,13 +249,35 @@ impl CpuTypedState {
         let _ = self.try_rollback(contract, new_len);
     }
 
-    /// Rolls back all per-layer KV/SSM state to `new_len`, returning `Err` if a DeepSeek-V4.1
-    /// odd-position truncation exceeds `pending_rollback_ring` depth and required safe cache reset.
+    /// Atomically rolls back all per-layer KV/SSM state to `new_len`.
+    ///
+    /// Pre-validates every DeepSeek-V4.1 layer before mutating any state so a rejected deep
+    /// odd-position rollback never partially wipes `kv_source` layers while leaving sibling
+    /// layers truncated — allowing callers to retry cleanly at `new_len & !1` without desync.
     pub fn try_rollback(
         &mut self,
         contract: &ValidatedModelContract,
         new_len: usize,
     ) -> Result<(), String> {
+        if new_len > 0 {
+            for (st, l) in self.layers.iter().zip(&contract.layers) {
+                if let (LayerKvState::DeepSeek41(c), ValidatedMixer::DeepSeek41(d)) = (st, &l.mixer)
+                {
+                    let eff_ratio = if d.kv_source_layer == l.layer_idx as i32 {
+                        d.compress_ratio as usize
+                    } else {
+                        0
+                    };
+                    if !c.can_rollback(new_len, eff_ratio) {
+                        return Err(format!(
+                            "DeepSeek41 layer {} cannot roll back to odd new_len={} \
+                             (ratio={}, ring_cap={}); state preserved for aligned retry",
+                            l.layer_idx, new_len, eff_ratio, c.pending_rollback_ring.capacity
+                        ));
+                    }
+                }
+            }
+        }
         self.token_history.truncate(new_len);
         let mut first_err: Option<String> = None;
         for (st, l) in self.layers.iter_mut().zip(&contract.layers) {
@@ -1428,23 +1450,19 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
             apply_rope_f32(&mut scratch.idx_q[..idxh * idxd], idxh, idxd, pos, &d41.rope_idx);
             weights.matvec_2d(iw_id, &scratch.normed[..d_emb], &mut scratch.idx_w[..idxh])?;
 
-            // Count compressed rows strictly before `swa_start` (`cp + ratio <= swa_start`) so
-            // no token inside the raw sliding window is double-attended via a compressed row.
+            // Exact llama.cpp (`llama-kv-cache-dsv4.cpp:521`) & DeepSeek-V4.1 reference
+            // (`inference/model.py:565`): `n_visible = (pos + 1) / ratio`, i.e. every causally
+            // completed compressed group (`cp + ratio <= pos + 1`) is visible alongside raw SWA KV.
             let (n_comp, n_vis) = {
                 let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                     return Err("invalid kv_src cache".into());
-                };
-                let swa_start = if d41.swa_window > 0 && pos + 1 > d41.swa_window {
-                    pos + 1 - d41.swa_window
-                } else {
-                    0
                 };
                 let ratio = d41.compress_ratio as usize;
                 let vis = kv_src_c
                     .comp_pos
                     .iter()
                     .take(kv_src_c.comp_len)
-                    .take_while(|&&cp| cp + ratio <= swa_start)
+                    .take_while(|&&cp| cp + ratio <= pos + 1)
                     .count();
                 (kv_src_c.comp_len, vis)
             };
@@ -1930,21 +1948,18 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                 apply_rope_f32(&mut scratch.idx_q[..idxh * idxd], idxh, idxd, pos, &d41.rope_idx);
                 weights.matvec_2d(iw_id, &scratch.normed[..d_emb], &mut scratch.idx_w[..idxh])?;
 
+                // Exact llama.cpp (`llama-kv-cache-dsv4.cpp:521`) & DeepSeek-V4.1 reference
+                // (`inference/model.py:565`): `n_visible = (pos + 1) / ratio` (`cp + ratio <= pos + 1`).
                 let (n_comp, n_vis) = {
                     let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                         return Err("invalid kv_src cache".into());
-                    };
-                    let swa_start = if d41.swa_window > 0 && pos + 1 > d41.swa_window {
-                        pos + 1 - d41.swa_window
-                    } else {
-                        0
                     };
                     let ratio = d41.compress_ratio as usize;
                     let vis = kv_src_c
                         .comp_pos
                         .iter()
                         .take(kv_src_c.comp_len)
-                        .take_while(|&&cp| cp + ratio <= swa_start)
+                        .take_while(|&&cp| cp + ratio <= pos + 1)
                         .count();
                     (kv_src_c.comp_len, vis)
                 };
@@ -4033,19 +4048,40 @@ mod tests {
                 None,
             )
             .expect("serial forward");
-            // Bug #3 invariant: at pos=128 (swa_start=1), compressed row cp=0 ([0,1]) must NOT
-            // overlap raw SWA [1..=128], so last_topk is empty; at pos=129 (swa_start=2), cp=0
-            // becomes visible (0 + 2 <= 2)!
-            if pos == 128 {
+            // Exact llama.cpp (`llama-kv-cache-dsv4.cpp:521`) & DeepSeek-V4.1 reference
+            // (`inference/model.py:565`) visibility invariant: `n_visible = (pos + 1) / ratio`.
+            // With `ratio = 2`, pos=0 has 0 completed compressed rows, pos=1 exposes row 0 ([0,1]),
+            // pos=3 exposes rows [0, 1], and pos=129 selects `top_k = 4` rows out of 65 visible.
+            if pos == 0 {
                 if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
                     assert!(
                         kv0.last_topk.is_empty(),
-                        "pos=128 must not double-attend compressed row [0,1] overlapping swa_start=1"
+                        "pos=0 (ratio=2) has no completed compressed row yet"
+                    );
+                }
+            } else if pos == 1 {
+                if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
+                    assert_eq!(
+                        kv0.last_topk,
+                        vec![0],
+                        "pos=1 (ratio=2) must immediately attend to completed compressed row 0"
+                    );
+                }
+            } else if pos == 3 {
+                if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
+                    assert_eq!(
+                        kv0.last_topk,
+                        vec![0, 1],
+                        "pos=3 (ratio=2) must attend to completed compressed rows [0, 1]"
                     );
                 }
             } else if pos == 129 {
                 if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
-                    assert_eq!(kv0.last_topk, vec![0], "pos=129 must include compressed row 0");
+                    assert_eq!(
+                        kv0.last_topk.len(),
+                        4,
+                        "pos=129 (ratio=2) must select top_k=4 rows out of 65 visible compressed rows"
+                    );
                 }
             }
             serial_logits_by_pos.push(logits);
@@ -4189,6 +4225,70 @@ mod tests {
                 "post odd-rollback logits drifted at pos={pos}: max_diff={diff}"
             );
         }
+
+        // Atomic rollback regression: deep odd rollback (pos=25, far beyond ring depth from 142)
+        // must fail WITHOUT corrupting/wiping any layer so an immediate retry at even boundary 24
+        // preserves exact compressed KV and matches a clean reference prefill bit-for-bit!
+        assert!(
+            state_batch.try_rollback(&contract, 25).is_err(),
+            "deep odd rollback to 25 beyond ring depth must return Err"
+        );
+        state_batch
+            .try_rollback(&contract, 24)
+            .expect("aligned even retry to 24 after rejected deep odd rollback must succeed");
+        if let LayerKvState::DeepSeek41(ref kv0) = state_batch.layers[0] {
+            assert_eq!(kv0.raw_len, 24);
+            assert_eq!(kv0.comp_len, 12);
+            assert_eq!(kv0.pending_count, 0);
+        }
+        let mut ref24_state = CpuTypedState::new(&contract, 160);
+        let mut ref24_scratch = CpuTypedScratch::new(&contract, 160);
+        let mut ref24_logits = vec![0.0_f32; contract.vocab_size];
+        for (pos, &tok) in tokens[..24].iter().enumerate() {
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut ref24_state,
+                &mut ref24_scratch,
+                tok,
+                pos,
+                &mut ref24_logits,
+                None,
+            )
+            .expect("ref24 prefix");
+        }
+        let mut retry_logits = vec![0.0_f32; contract.vocab_size];
+        forward_token_typed(
+            &contract,
+            &bank,
+            &mut state_batch,
+            &mut scratch_batch,
+            tokens[24],
+            24,
+            &mut retry_logits,
+            None,
+        )
+        .expect("post even-retry decode");
+        forward_token_typed(
+            &contract,
+            &bank,
+            &mut ref24_state,
+            &mut ref24_scratch,
+            tokens[24],
+            24,
+            &mut ref24_logits,
+            None,
+        )
+        .expect("ref24 decode");
+        let retry_diff = retry_logits
+            .iter()
+            .zip(ref24_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            retry_diff < 1e-5,
+            "even retry after rejected deep odd rollback drifted: max_diff={retry_diff}"
+        );
     }
 
     fn weights_lm_head_single(
@@ -4212,5 +4312,206 @@ mod tests {
         bank.matvec_2d(contract.lm_head, &scratch.normed[..d_emb], logits_out)
             .expect("lm head");
         logit_scale_softcap_f32(logits_out, contract.logit_scale, contract.final_logit_softcap);
+    }
+
+    #[test]
+    fn deepseek41_ratio1_compressed_kv_visible_from_pos0_and_matches_batched_prefill() {
+        use oflo_gguf::GgufValue;
+
+        // 2-layer DeepSeek-V4.1 model matching layers 20..39 of DeepSeek-V4.1-Flash-1214
+        // (`compress_ratio = 1`, no `attn_compressor_gate`, kv_source=0, topk_source=0).
+        let meta = GgufModelMeta {
+            architecture: "deepseek41".into(),
+            block_count: 2,
+            embedding_length: 8,
+            context_length: 64,
+            head_count: 2,
+            head_count_kv: 1,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 16,
+            rope_dim: 4,
+            expert_count: 4,
+            expert_used_count: 2,
+            expert_ffn_length: 8,
+            shared_ffn_length: 8,
+            expert_shared_count: 1,
+            hyper_connection_count: 4,
+            q_lora_rank: 6,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: Some(true),
+            expert_group_count: 1,
+            expert_group_used_count: 1,
+            sliding_window: 128,
+            ..GgufModelMeta::default()
+        };
+
+        let mut raw_kv = FxHashMap::default();
+        raw_kv.insert(
+            "deepseek41.attention.output_group_count".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.output_lora_rank".into(),
+            GgufValue::Uint32(4),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.head_count".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.key_length".into(),
+            GgufValue::Uint32(8),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.top_k".into(),
+            GgufValue::Uint32(4),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.compress_ratios".into(),
+            GgufValue::Array(vec![GgufValue::Uint32(1), GgufValue::Uint32(1)]),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.kv_source_layers".into(),
+            GgufValue::Array(vec![GgufValue::Uint32(0)]),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.source_layers".into(),
+            GgufValue::Array(vec![GgufValue::Uint32(0)]),
+        );
+        raw_kv.insert(
+            "deepseek41.swiglu_clamp_exp".into(),
+            GgufValue::Float32(10.0),
+        );
+
+        let mut idx = HashMap::new();
+        let mut add = |name: &str, dims: &[u64]| {
+            idx.insert(
+                name.to_string(),
+                GgufTensorMeta {
+                    name: name.to_string(),
+                    dims: dims.to_vec(),
+                    ggml_type: 0,
+                    rel_offset: 0,
+                    shard_idx: 0,
+                },
+            );
+        };
+        add("token_embd.weight", &[8, 32]);
+        add("output_norm.weight", &[8]);
+        add("output.weight", &[8, 32]);
+        for l in 0..2 {
+            add(&format!("blk.{l}.attn_norm.weight"), &[8]);
+            add(&format!("blk.{l}.attn_sinks.weight"), &[2]);
+            add(&format!("blk.{l}.attn_q_a.weight"), &[8, 6]);
+            add(&format!("blk.{l}.attn_q_a_norm.weight"), &[6]);
+            add(&format!("blk.{l}.attn_q_b.weight"), &[6, 32]);
+            add(&format!("blk.{l}.attn_kv.weight"), &[8, 16]);
+            add(&format!("blk.{l}.attn_kv_a_norm.weight"), &[16]);
+            add(&format!("blk.{l}.attn_output_a.weight"), &[16, 4, 2]);
+            add(&format!("blk.{l}.attn_output_b.weight"), &[8, 8]);
+            add(&format!("blk.{l}.hc_attn_fn.weight"), &[32, 24]);
+            add(&format!("blk.{l}.hc_attn_scale.weight"), &[3]);
+            add(&format!("blk.{l}.hc_attn_base.weight"), &[24]);
+            add(&format!("blk.{l}.hc_ffn_fn.weight"), &[32, 24]);
+            add(&format!("blk.{l}.hc_ffn_scale.weight"), &[3]);
+            add(&format!("blk.{l}.hc_ffn_base.weight"), &[24]);
+            add(&format!("blk.{l}.ffn_norm.weight"), &[8]);
+            add(&format!("blk.{l}.ffn_gate_inp.weight"), &[8, 4]);
+            add(&format!("blk.{l}.exp_probs_b.bias"), &[4]);
+            add(&format!("blk.{l}.ffn_gate_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_up_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_down_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_gate_shexp.weight"), &[8, 8]);
+            add(&format!("blk.{l}.ffn_up_shexp.weight"), &[8, 8]);
+            add(&format!("blk.{l}.ffn_down_shexp.weight"), &[8, 8]);
+        }
+        // Layer 0 (ratio = 1): NO attn_compressor_gate tensor
+        add("blk.0.attn_compressor_kv.weight", &[8, 16]);
+        add("blk.0.attn_compressor_norm.weight", &[16]);
+        add("blk.0.indexer.attn_k.weight", &[16, 8]);
+        add("blk.0.indexer.k_norm.weight", &[8]);
+        add("blk.0.indexer.attn_q_b.weight", &[6, 16]);
+        add("blk.0.indexer.proj.weight", &[8, 2]);
+
+        let contract = ContractValidator::validate(ContractValidationInput {
+            meta: &meta,
+            raw_kv: &raw_kv,
+            tensor_index: &idx,
+            eog_tokens: &[1],
+            backend_quant_caps: QuantCapabilityMask::from_formats(QuantFormat::ALL),
+        })
+        .expect("ratio=1 deepseek41 contract");
+
+        let mut bank = InMemoryF32Weights::default();
+        for (i, t) in contract.tensors.iter().enumerate() {
+            let elems: usize = t.dims.iter().product::<u64>() as usize;
+            let data = if t.dims.len() == 1 && !t.name.contains("bias") && !t.name.contains("base")
+            {
+                vec![0.5_f32; elems]
+            } else {
+                det_data(1200 + i as u64, elems, 0.15)
+            };
+            bank.data.push(data);
+            bank.dims.push(t.dims.iter().map(|&d| d as usize).collect());
+        }
+
+        let tokens = [3u32, 7, 11, 15, 19, 23];
+        let mut state_serial = CpuTypedState::new(&contract, 16);
+        let mut scratch_serial = CpuTypedScratch::new(&contract, 16);
+        let mut serial_logits = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut logits = vec![0.0_f32; contract.vocab_size];
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut state_serial,
+                &mut scratch_serial,
+                tok,
+                pos,
+                &mut logits,
+                None,
+            )
+            .expect("ratio=1 serial forward");
+            if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
+                assert_eq!(kv0.comp_len, pos + 1);
+                assert_eq!(
+                    kv0.last_topk.len(),
+                    (pos + 1).min(4),
+                    "ratio=1 layer must attend to compressed KV immediately at pos={pos}"
+                );
+            }
+            serial_logits.push(logits);
+        }
+
+        let mut state_batch = CpuTypedState::new(&contract, 16);
+        let mut scratch_batch = CpuTypedScratch::new(&contract, 16);
+        let mut hidden_batch = vec![0.0_f32; tokens.len() * contract.d_emb];
+        forward_dsv41_trunk_batch(
+            &contract,
+            &bank,
+            &mut state_batch,
+            &mut scratch_batch,
+            &tokens,
+            0,
+            &mut hidden_batch,
+        )
+        .expect("ratio=1 batch prefill");
+
+        for (pos, expected) in serial_logits.iter().enumerate() {
+            let mut got = vec![0.0_f32; contract.vocab_size];
+            let h = &hidden_batch[pos * contract.d_emb..(pos + 1) * contract.d_emb];
+            weights_lm_head_single(&contract, &bank, &mut scratch_batch, h, &mut got);
+            let max_diff = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "ratio=1 batched vs serial drift at pos={pos}: max_diff={max_diff}"
+            );
+        }
     }
 }

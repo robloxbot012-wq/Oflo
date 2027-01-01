@@ -1828,9 +1828,11 @@ mod win_ioring {
         queue_depth: usize,
         config: IoRingConfig,
         files_registered: bool,
-        buffers_registered: bool,
+        buffers_registered: AtomicBool,
         registered_slot_count: usize,
         registered_slot_bytes: usize,
+        registered_slab_count: AtomicUsize,
+        registered_slab_max_bytes: AtomicUsize,
         zero_bounce_active: AtomicBool,
         slab_ring_registered: AtomicBool,
         fg_waiters: AtomicUsize,
@@ -2049,9 +2051,11 @@ mod win_ioring {
                     queue_depth: qd,
                     config: eff_config,
                     files_registered,
-                    buffers_registered,
+                    buffers_registered: AtomicBool::new(buffers_registered),
                     registered_slot_count,
                     registered_slot_bytes,
+                    registered_slab_count: AtomicUsize::new(0),
+                    registered_slab_max_bytes: AtomicUsize::new(0),
                     zero_bounce_active: AtomicBool::new(false),
                     slab_ring_registered: AtomicBool::new(false),
                     fg_waiters: AtomicUsize::new(0),
@@ -2105,7 +2109,7 @@ mod win_ioring {
 
         #[inline]
         pub fn has_registered_buffers(&self) -> bool {
-            self.state.buffers_registered
+            self.state.buffers_registered.load(Ordering::Acquire)
         }
 
         /// Returns `true` when zero-bounce direct NVMe-to-DDR5 DMA is active (either via
@@ -2130,8 +2134,27 @@ mod win_ioring {
         /// `Ok(false)` if OS MDL quotas or pinned-memory restrictions reject registration.
         pub fn register_slab_ring(&self, slabs: &[(*mut u8, usize)]) -> Result<bool, BwError> {
             let ring = RegisteredSlabRing::from_raw_slabs(slabs)?;
+            let slab_count = ring.slab_count();
+            let max_slab_bytes = ring
+                .slabs()
+                .iter()
+                .map(|s| s.len)
+                .max()
+                .unwrap_or(0);
             let mut inner = self.state.inner.lock().unwrap();
             let active = inner.register_external_slabs(ring)?;
+            let buffers_active = inner.buffers_registered;
+            drop(inner);
+            self.state
+                .buffers_registered
+                .store(buffers_active, Ordering::Release);
+            self.state
+                .registered_slab_count
+                .store(if active { slab_count } else { 0 }, Ordering::Release);
+            self.state.registered_slab_max_bytes.store(
+                if active { max_slab_bytes } else { 0 },
+                Ordering::Release,
+            );
             self.state
                 .slab_ring_registered
                 .store(active, Ordering::Release);
@@ -2146,6 +2169,15 @@ mod win_ioring {
         pub fn unregister_slab_ring(&self) -> Result<(), BwError> {
             let mut inner = self.state.inner.lock().unwrap();
             inner.reregister_fallback_arena();
+            let buffers_active = inner.buffers_registered;
+            drop(inner);
+            self.state
+                .buffers_registered
+                .store(buffers_active, Ordering::Release);
+            self.state.registered_slab_count.store(0, Ordering::Release);
+            self.state
+                .registered_slab_max_bytes
+                .store(0, Ordering::Release);
             self.state
                 .slab_ring_registered
                 .store(false, Ordering::Release);
@@ -2189,9 +2221,17 @@ mod win_ioring {
                     .zero_syscall_cqe_pops
                     .load(Ordering::Relaxed),
                 registered_files_active: st.files_registered,
-                registered_buffers_active: st.buffers_registered,
-                registered_slot_count: st.registered_slot_count,
-                registered_slot_bytes: st.registered_slot_bytes,
+                registered_buffers_active: st.buffers_registered.load(Ordering::Acquire),
+                registered_slot_count: if st.slab_ring_registered.load(Ordering::Acquire) {
+                    st.registered_slab_count.load(Ordering::Acquire)
+                } else {
+                    st.registered_slot_count
+                },
+                registered_slot_bytes: if st.slab_ring_registered.load(Ordering::Acquire) {
+                    st.registered_slab_max_bytes.load(Ordering::Acquire)
+                } else {
+                    st.registered_slot_bytes
+                },
                 zero_bounce_active: st.zero_bounce_active.load(Ordering::Acquire),
                 zero_bounce_bytes_read: st.counters.zero_bounce_bytes_read.load(Ordering::Relaxed),
                 bounce_fallback_bytes_read: st
@@ -2474,8 +2514,15 @@ mod win_ioring {
             // 1. Zero-bounce direct DMA path (RegisteredSlabRing registered buffers or direct
             //    4 KiB-aligned pinned slice DMA — zero `.copy_from_slice()`!).
             if !aligned_indices.is_empty() {
-                let slot_cap = (st.registered_slot_bytes as u64)
-                    .clamp(SECTOR_SIZE_4K, MAX_IORING_SLOT_BYTES as u64);
+                let direct_cap = if st.slab_ring_registered.load(Ordering::Acquire) {
+                    st.registered_slab_max_bytes
+                        .load(Ordering::Acquire)
+                        .max(st.registered_slot_bytes)
+                } else {
+                    MAX_IORING_SLOT_BYTES
+                };
+                let slot_cap =
+                    (direct_cap as u64).clamp(SECTOR_SIZE_4K, MAX_IORING_SLOT_BYTES as u64);
                 let min_stripe = align_up_4k(st.config.min_stripe_bytes.max(SECTOR_SIZE_4K))
                     .min(slot_cap);
                 let effective_chunk = if aligned_indices.len() < effective_qd
@@ -2486,6 +2533,12 @@ mod win_ioring {
                 } else {
                     slot_cap
                 };
+
+                if priority == IoRingPriority::BgWarm {
+                    while st.fg_waiters.load(Ordering::Acquire) > 0 {
+                        std::thread::yield_now();
+                    }
+                }
 
                 // Build DirectReadOps under a brief inspection of `slab_ring` (or per BgWarm chunk).
                 let direct_ops: Vec<DirectReadOp> = {
@@ -2524,8 +2577,9 @@ mod win_ioring {
                     ops
                 };
 
-                if priority == IoRingPriority::BgWarm && direct_ops.len() > effective_qd {
-                    // Drain BgWarm in QD/4-capped windows, yielding cleanly if FgCritical arrives.
+                if priority == IoRingPriority::BgWarm {
+                    // Drain BgWarm in QD/4-capped windows, yielding cleanly before every window
+                    // whenever FgCritical work is waiting.
                     for chunk in direct_ops.chunks(effective_qd) {
                         while st.fg_waiters.load(Ordering::Acquire) > 0 {
                             std::thread::yield_now();
@@ -2567,10 +2621,10 @@ mod win_ioring {
 
                 let mut fb_bytes = 0u64;
                 {
-                    if priority == IoRingPriority::BgWarm
-                        && st.fg_waiters.load(Ordering::Acquire) > 0
-                    {
-                        std::thread::yield_now();
+                    if priority == IoRingPriority::BgWarm {
+                        while st.fg_waiters.load(Ordering::Acquire) > 0 {
+                            std::thread::yield_now();
+                        }
                     }
                     let mut inner = st.inner.lock().unwrap();
                     let deliveries = &plan.deliveries;
@@ -2847,6 +2901,10 @@ mod win_ioring {
     }
 }
 
+pub use crate::multi_shard_expert::{
+    IoRingBatchStats, IoRingMultiShardExpertReader, MultiShardExpertReaderConfig, ShardReadRequest,
+    DEFAULT_EXPERT_SLAB_BYTES, DEFAULT_EXPERT_SLAB_COUNT, MAX_EXPERT_SLAB_COUNT,
+};
 pub use win_ioring::{capabilities, is_available, IoRingCapabilities, IoRingDirectIoReader};
 
 #[cfg(test)]

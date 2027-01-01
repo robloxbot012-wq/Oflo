@@ -363,6 +363,9 @@ pub struct DiscoveredGgufModel {
     pub vocab_tokens: Vec<String>,
     pub tokenizer: Option<GgufTokenizer>,
     pub chat_template: ChatTemplateKind,
+    /// Raw embedded GGUF `tokenizer.chat_template` Jinja2 source when present in GGUF metadata
+    /// (or restored from `.oflo-idx`), enabling exact `llama.cpp --jinja` prompt parity.
+    pub raw_chat_template: Option<String>,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
     pub eog_tokens: Vec<u32>,
@@ -1540,36 +1543,40 @@ fn discover_and_parse_gguf_for_layers_internal(
 
     // Build tokenizer & chat template directly from the single-pass `tok_header_opt` (ZERO second
     // file open, ZERO duplicate 11 MiB GGUF header re-parse, ZERO 248k-String vocab clone!).
-    let (tokenizer, chat_template, mut vocab_tokens, warm_tok_state) = if load_vocab {
-        if let Some(mut hdr) = tok_header_opt {
-            let tmpl = ChatTemplateKind::detect_from_header(&hdr);
-            let tok = GgufTokenizer::from_gguf_header(&hdr).ok();
-            let warm_ts = if capture_warm_tok_state {
-                WarmTokenizerState::from_gguf_header(&hdr, tok.as_ref())
+    let (tokenizer, chat_template, raw_chat_template, mut vocab_tokens, warm_tok_state) =
+        if load_vocab {
+            if let Some(mut hdr) = tok_header_opt {
+                let tmpl = ChatTemplateKind::detect_from_header(&hdr);
+                let raw_tmpl = hdr
+                    .get_str("tokenizer.chat_template")
+                    .map(ToString::to_string);
+                let tok = GgufTokenizer::from_gguf_header(&hdr).ok();
+                let warm_ts = if capture_warm_tok_state {
+                    WarmTokenizerState::from_gguf_header(&hdr, tok.as_ref())
+                } else {
+                    None
+                };
+                let vocab = if let Some(GgufValue::Array(arr)) =
+                    hdr.metadata.remove("tokenizer.ggml.tokens")
+                {
+                    arr.into_iter()
+                        .map(|v| match v {
+                            GgufValue::String(s) => s,
+                            _ => String::new(),
+                        })
+                        .collect()
+                } else if let Some(ref t) = tok {
+                    t.vocab.clone()
+                } else {
+                    Vec::new()
+                };
+                (tok, tmpl, raw_tmpl, vocab, warm_ts)
             } else {
-                None
-            };
-            let vocab = if let Some(GgufValue::Array(arr)) =
-                hdr.metadata.remove("tokenizer.ggml.tokens")
-            {
-                arr.into_iter()
-                    .map(|v| match v {
-                        GgufValue::String(s) => s,
-                        _ => String::new(),
-                    })
-                    .collect()
-            } else if let Some(ref t) = tok {
-                t.vocab.clone()
-            } else {
-                Vec::new()
-            };
-            (tok, tmpl, vocab, warm_ts)
+                (None, ChatTemplateKind::ChatMl, None, Vec::new(), None)
+            }
         } else {
-            (None, ChatTemplateKind::ChatMl, Vec::new(), None)
-        }
-    } else {
-        (None, ChatTemplateKind::ChatMl, Vec::new(), None)
-    };
+            (None, ChatTemplateKind::ChatMl, None, Vec::new(), None)
+        };
 
     if vocab_tokens.is_empty() {
         if let Some(GgufVal::ArrStr(v)) = merged_kvs.remove("tokenizer.ggml.tokens") {
@@ -1584,6 +1591,7 @@ fn discover_and_parse_gguf_for_layers_internal(
         vocab_tokens,
         tokenizer,
         chat_template,
+        raw_chat_template,
         total_bytes,
         active_layer_range,
     )?;
@@ -1697,6 +1705,18 @@ pub fn discovered_from_warm_index(
         (None, Vec::new())
     };
 
+    let raw_chat_template = warm_idx
+        .tokenizer_state
+        .as_ref()
+        .and_then(|ts| ts.chat_template_raw.clone())
+        .or_else(|| {
+            warm_idx
+                .metadata
+                .get("tokenizer.chat_template")
+                .and_then(GgufValue::as_str)
+                .map(ToString::to_string)
+        });
+
     let mut discovered = finalize_discovered_from_parts(
         shards,
         tensor_index,
@@ -1704,6 +1724,7 @@ pub fn discovered_from_warm_index(
         vocab_tokens,
         tokenizer,
         warm_idx.chat_template,
+        raw_chat_template,
         total_bytes,
         active_layer_range,
     )?;
@@ -1725,9 +1746,16 @@ fn finalize_discovered_from_parts(
     vocab_tokens: Vec<String>,
     tokenizer: Option<GgufTokenizer>,
     chat_template: ChatTemplateKind,
+    raw_chat_template: Option<String>,
     total_bytes: u64,
     active_layer_range: Option<Range<usize>>,
 ) -> Result<DiscoveredGgufModel, String> {
+    let raw_chat_template = raw_chat_template.or_else(|| {
+        merged_kvs
+            .get("tokenizer.chat_template")
+            .and_then(GgufVal::as_str)
+            .map(ToString::to_string)
+    });
 
     let raw_arch = merged_kvs
         .get("general.architecture")
@@ -2111,6 +2139,7 @@ fn finalize_discovered_from_parts(
         vocab_tokens,
         tokenizer,
         chat_template,
+        raw_chat_template,
         bos_token_id,
         eos_token_id,
         eog_tokens,

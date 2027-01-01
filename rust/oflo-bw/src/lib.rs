@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod engram_ple;
 pub mod format;
+pub mod multi_shard_expert;
 pub mod nvme_ioring;
 pub mod nvme_overlapped;
 pub mod repack_tile128;
@@ -20,9 +21,14 @@ pub use format::{
     OfloBwTensorEntry, TargetSmTrack, OFLO_BW_FLAG_EXPERT_SLAB_4K, OFLO_BW_FLAG_TILE128_SOA,
     OFLO_BW_FLAG_VERBATIM_LOOKUPS, OFLO_BW_HEADER_SECTOR_BYTES, OFLO_BW_MAGIC, OFLO_BW_VERSION,
 };
+pub use multi_shard_expert::{
+    IoRingBatchStats, IoRingMultiShardExpertReader, MultiShardExpertReaderConfig, ShardReadRequest,
+    DEFAULT_EXPERT_SLAB_BYTES, DEFAULT_EXPERT_SLAB_COUNT, MAX_EXPERT_SLAB_COUNT,
+};
 pub use nvme_ioring::{
-    capabilities as ioring_capabilities, is_available as ioring_is_available, IoRingCapabilities,
-    IoRingDirectIoReader,
+    bg_warm_qd_cap, capabilities as ioring_capabilities, is_available as ioring_is_available,
+    IoRingCapabilities, IoRingConfig, IoRingDirectIoReader, IoRingPriority, IoRingStats,
+    PrioritizedIoSpan, RegisteredSlabDesc, RegisteredSlabRing,
 };
 pub use nvme_overlapped::{
     AlignedIoBuffer, DirectIoBackendKind, NvmeDirectReader, OverlappedDirectIoReader,

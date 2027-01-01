@@ -21,8 +21,12 @@ pub enum TokenizerModelKind {
 enum PreTokenizerKind {
     /// Qwen2 / Qwen3 / Qwen4 / DeepSeek-R1-Qwen (`\p{N}` single-digit split).
     Qwen2,
-    /// Llama-3 / DeepSeek-V3 (`\p{N}{1,3}` up to 3-digit split).
+    /// Llama-3 / GLM-4 (`\p{N}{1,3}` up to 3-digit split).
     Llama3,
+    /// DeepSeek-V3 / V3.1 / V3.2 / V4 / V4.1 (`LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM`):
+    /// isolated `\p{N}{1,3}`, isolated `[一-龥぀-ゟ゠-ヿ]+`, then ASCII-punct+ASCII-alpha,
+    /// optional-non-punct-prefix+letters, optional-space+punct+crlf, and whitespace rules.
+    DeepSeek3,
     /// Classic GPT-2 (`'s|'t|...| ?\p{L}+| ?\p{N}+|...`).
     Gpt2,
 }
@@ -413,6 +417,237 @@ fn is_unicode_punct(ch: char) -> bool {
 }
 
 #[inline(always)]
+fn is_dsv3_cjk(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}')
+}
+
+#[inline(always)]
+fn is_unicode_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+#[inline(always)]
+fn is_dsv3_letter_or_mark(ch: char) -> bool {
+    !is_dsv3_cjk(ch) && (is_unicode_letter(ch) || is_unicode_combining_mark(ch))
+}
+
+#[inline(always)]
+fn is_dsv3_punct_or_symbol(ch: char) -> bool {
+    if ch.is_ascii() {
+        (ch as u8).is_ascii_punctuation()
+    } else {
+        !ch.is_whitespace()
+            && !ch.is_control()
+            && !is_unicode_letter(ch)
+            && !is_unicode_combining_mark(ch)
+            && !is_unicode_number(ch)
+    }
+}
+
+#[inline]
+fn next_pretoken_end_deepseek3(s: &str, bytes: &[u8], i: usize) -> usize {
+    let len = bytes.len();
+    let b = bytes[i];
+
+    // Stage 1 (Isolated): \p{N}{1,3}
+    if b < 128 {
+        if ASCII_CLASS[b as usize] == CLS_DIGIT {
+            return scan_digits(s, bytes, i + 1, 2);
+        }
+    } else {
+        let (ch, clen) = decode_char_at(s, i);
+        if is_unicode_number(ch) {
+            return scan_digits(s, bytes, i + clen, 2);
+        }
+        // Stage 2 (Isolated): [一-龥぀-ゟ゠-ヿ]+
+        if is_dsv3_cjk(ch) {
+            let mut j = i + clen;
+            while j < len && bytes[j] >= 128 {
+                let (c2, l2) = decode_char_at(s, j);
+                if is_dsv3_cjk(c2) {
+                    j += l2;
+                } else {
+                    break;
+                }
+            }
+            return j;
+        }
+    }
+
+    // Helper: check whether `pos` hits a Stage 1 (digit) or Stage 2 (CJK) boundary.
+    let is_stage12_boundary = |pos: usize| -> bool {
+        if pos >= len {
+            return true;
+        }
+        let cb = bytes[pos];
+        if cb < 128 {
+            ASCII_CLASS[cb as usize] == CLS_DIGIT
+        } else {
+            let (c2, _) = decode_char_at(s, pos);
+            is_unicode_number(c2) || is_dsv3_cjk(c2)
+        }
+    };
+
+    // Stage 3 Branch 1: [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+    if b.is_ascii_punctuation() && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+        let mut j = i + 2;
+        while j < len && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        return j;
+    }
+
+    let scan_dsv3_letters = |mut j: usize| -> usize {
+        while j < len {
+            let cb = bytes[j];
+            if cb < 128 {
+                if ASCII_CLASS[cb as usize] == CLS_LETTER {
+                    j += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let (c2, l2) = decode_char_at(s, j);
+                if is_dsv3_letter_or_mark(c2) {
+                    j += l2;
+                } else {
+                    break;
+                }
+            }
+        }
+        j
+    };
+
+    let scan_dsv3_punct = |mut j: usize| -> usize {
+        while j < len {
+            let cb = bytes[j];
+            if cb < 128 {
+                if cb.is_ascii_punctuation() {
+                    j += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let (c2, l2) = decode_char_at(s, j);
+                if is_dsv3_punct_or_symbol(c2) {
+                    j += l2;
+                } else {
+                    break;
+                }
+            }
+        }
+        while j < len && (bytes[j] == b'\r' || bytes[j] == b'\n') {
+            j += 1;
+        }
+        j
+    };
+
+    // Stage 3 Branch 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    let (ch0, clen0) = if b < 128 {
+        (b as char, 1usize)
+    } else {
+        decode_char_at(s, i)
+    };
+    if is_dsv3_letter_or_mark(ch0) {
+        return scan_dsv3_letters(i + clen0);
+    }
+    if ch0 != '\r'
+        && ch0 != '\n'
+        && !is_dsv3_punct_or_symbol(ch0)
+        && i + clen0 < len
+        && !is_stage12_boundary(i + clen0)
+    {
+        let nb = bytes[i + clen0];
+        if nb < 128 {
+            if ASCII_CLASS[nb as usize] == CLS_LETTER {
+                return scan_dsv3_letters(i + clen0 + 1);
+            }
+        } else {
+            let (nch, nlen) = decode_char_at(s, i + clen0);
+            if is_dsv3_letter_or_mark(nch) {
+                return scan_dsv3_letters(i + clen0 + nlen);
+            }
+        }
+    }
+
+    // Stage 3 Branch 3: ` ?[\p{P}\p{S}]+[\r\n]*`
+    if is_dsv3_punct_or_symbol(ch0) {
+        return scan_dsv3_punct(i + clen0);
+    }
+    if b == b' ' && i + 1 < len && !is_stage12_boundary(i + 1) {
+        let nb = bytes[i + 1];
+        let next_is_ps = if nb < 128 {
+            nb.is_ascii_punctuation()
+        } else {
+            is_dsv3_punct_or_symbol(decode_char_at(s, i + 1).0)
+        };
+        if next_is_ps {
+            return scan_dsv3_punct(i + 1);
+        }
+    }
+
+    // Stage 3 Branch 4: `\s*[\r\n]+|\s+(?!\S)|\s+` (bounded by Stage 1/2 isolated segment!)
+    if ch0.is_whitespace() {
+        let mut j = i;
+        let mut last_nl_end = i;
+        let mut prev_ws_start = i;
+        while j < len {
+            let cb = bytes[j];
+            if cb < 128 {
+                let ccls = ASCII_CLASS[cb as usize];
+                if !is_ascii_ws(ccls) {
+                    break;
+                }
+                prev_ws_start = j;
+                j += 1;
+                if ccls == CLS_NEWLINE {
+                    last_nl_end = j;
+                }
+            } else {
+                let (wch, wlen) = decode_char_at(s, j);
+                if !wch.is_whitespace() {
+                    break;
+                }
+                prev_ws_start = j;
+                j += wlen;
+            }
+        }
+        if last_nl_end > i {
+            return last_nl_end;
+        }
+        // Only split off the trailing whitespace char if the next char is in the SAME Stage 3
+        // subslice (not EOF and not a Stage 1 digit or Stage 2 CJK boundary!).
+        if !is_stage12_boundary(j) && prev_ws_start > i {
+            return prev_ws_start;
+        }
+        return j;
+    }
+
+    i + clen0
+}
+
+#[inline(always)]
 fn decode_char_at(s: &str, idx: usize) -> (char, usize) {
     let ch = s[idx..].chars().next().unwrap_or('\0');
     (ch, ch.len_utf8())
@@ -523,6 +758,7 @@ fn next_pretoken_end(s: &str, bytes: &[u8], i: usize, kind: PreTokenizerKind) ->
     let b = bytes[i];
 
     match kind {
+        PreTokenizerKind::DeepSeek3 => next_pretoken_end_deepseek3(s, bytes, i),
         PreTokenizerKind::Qwen2 | PreTokenizerKind::Llama3 => {
             let max_digits = if kind == PreTokenizerKind::Qwen2 {
                 1
@@ -1967,7 +2203,18 @@ fn process_utf8_stream_bytes<F: FnMut(&str)>(
 }
 
 fn classify_pre_tokenizer(pre: &str) -> PreTokenizerKind {
-    if pre.eq_ignore_ascii_case("llama3")
+    if pre.eq_ignore_ascii_case("deepseek-v3")
+        || pre.eq_ignore_ascii_case("deepseek-v3.1")
+        || pre.eq_ignore_ascii_case("deepseek-v3.2")
+        || pre.eq_ignore_ascii_case("deepseek-v4")
+        || pre.eq_ignore_ascii_case("deepseek-v4.1")
+        || pre.eq_ignore_ascii_case("deepseek-v41")
+        || pre.eq_ignore_ascii_case("deepseek41")
+        || pre.eq_ignore_ascii_case("joyai-llm")
+        || pre.eq_ignore_ascii_case("hunyuan-dense")
+    {
+        PreTokenizerKind::DeepSeek3
+    } else if pre.eq_ignore_ascii_case("llama3")
         || pre.eq_ignore_ascii_case("llama4")
         || pre.eq_ignore_ascii_case("llama-bpe")
         || pre.eq_ignore_ascii_case("falcon3")
@@ -1975,15 +2222,7 @@ fn classify_pre_tokenizer(pre: &str) -> PreTokenizerKind {
         || pre.eq_ignore_ascii_case("tekken")
         || pre.eq_ignore_ascii_case("dbrx")
         || pre.eq_ignore_ascii_case("smaug-bpe")
-        || pre.eq_ignore_ascii_case("deepseek-v3")
-        || pre.eq_ignore_ascii_case("deepseek-v3.1")
-        || pre.eq_ignore_ascii_case("deepseek-v3.2")
-        || pre.eq_ignore_ascii_case("deepseek-v4")
-        || pre.eq_ignore_ascii_case("deepseek-v4.1")
-        || pre.eq_ignore_ascii_case("deepseek-v41")
-        || pre.eq_ignore_ascii_case("deepseek41")
         || pre.eq_ignore_ascii_case("deepseek-llm")
-        || pre.eq_ignore_ascii_case("joyai-llm")
         || pre.eq_ignore_ascii_case("glm4")
         || pre.eq_ignore_ascii_case("kimi-k2")
     {
@@ -2347,6 +2586,39 @@ mod tests {
         assert_eq!(
             split_all("sum 12345's", PreTokenizerKind::Gpt2),
             vec!["sum", " 12345", "'s"]
+        );
+        // DeepSeek3 (DeepSeek-V3 / V4 / V4.1): isolated \p{N}{1,3}, isolated CJK/Kana,
+        // ASCII punct + ASCII alpha, optional non-punct prefix + letters, space+punct+nl
+        assert_eq!(
+            classify_pre_tokenizer("deepseek-v3"),
+            PreTokenizerKind::DeepSeek3
+        );
+        assert_eq!(
+            classify_pre_tokenizer("deepseek41"),
+            PreTokenizerKind::DeepSeek3
+        );
+        assert_eq!(
+            split_all(
+                "What is 37 * 43? Show one short line of work.",
+                PreTokenizerKind::DeepSeek3
+            ),
+            vec![
+                "What", " is", " ", "37", " *", " ", "43", "?", " Show", " one", " short",
+                " line", " of", " work", "."
+            ]
+        );
+        assert_eq!(
+            split_all("   123   世界 hello世界! \"hi\" (foo) val=12345", PreTokenizerKind::DeepSeek3),
+            vec![
+                "   ", "123", "   ", "世界", " hello", "世界", "!", " \"", "hi", "\"", " (",
+                "foo", ")", " val", "=", "123", "45"
+            ]
+        );
+        assert_eq!(
+            split_all("def foo(a, b):\n    return a + b\n", PreTokenizerKind::DeepSeek3),
+            vec![
+                "def", " foo", "(a", ",", " b", "):\n", "   ", " return", " a", " +", " b", "\n"
+            ]
         );
     }
 

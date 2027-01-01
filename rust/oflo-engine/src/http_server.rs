@@ -633,6 +633,14 @@ pub trait HttpEngineBackend: Send + Sync + 'static {
             already_has_bos: false,
         }
     }
+    fn format_chat_with_reasoning_options(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+        _reasoning_effort: Option<&str>,
+    ) -> oflo_gguf::FormattedPrompt {
+        self.format_chat_with_options(messages, enable_thinking)
+    }
     fn eog_tokens(&self) -> Vec<u32> {
         Vec::new()
     }
@@ -2943,8 +2951,18 @@ async fn handle_chat_completions(
         .infer_worker
         .dispatch(move || {
             let tok_t0 = Instant::now();
-            let formatted = backend_for_worker
-                .format_chat_with_options(&messages, effective_enable_thinking);
+            let template_reasoning_effort = match effective_effort {
+                ReasoningEffort::Auto => None,
+                ReasoningEffort::Off => Some("none"),
+                ReasoningEffort::Low => Some("low"),
+                ReasoningEffort::Medium => Some("medium"),
+                ReasoningEffort::High => Some("high"),
+            };
+            let formatted = backend_for_worker.format_chat_with_reasoning_options(
+                &messages,
+                effective_enable_thinking,
+                template_reasoning_effort,
+            );
             let mode = resolve_reasoning_mode(
                 &formatted.text,
                 effective_effort,
@@ -2952,12 +2970,12 @@ async fn handle_chat_completions(
             );
             let close_think_tokens = if mode != ReasoningMode::Disabled {
                 backend_for_worker
-                    .tokenize("</think>\n", false)
+                    .tokenize("</think>", false)
                     .ok()
                     .filter(|v| !v.is_empty())
                     .or_else(|| {
                         backend_for_worker
-                            .tokenize("</think>", false)
+                            .tokenize("</think>\n", false)
                             .ok()
                             .filter(|v| !v.is_empty())
                     })

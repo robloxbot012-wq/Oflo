@@ -12,6 +12,8 @@
 
 pub mod arch;
 pub mod contract;
+pub mod dsv41_gpu_trunk;
+pub mod expert_io;
 pub mod forward;
 pub mod gpu_moe_pool;
 pub mod graph_compile;
@@ -33,6 +35,12 @@ pub mod verify_adapter;
 pub use contract::{
     ContractValidationInput, ContractValidator, ModelContractError, TensorId,
     ValidatedModelContract,
+};
+pub use expert_io::{
+    build_expert_slice_span, AsyncExpertIoEngine, BackgroundRepackQueue, ExpertIoBackendKind,
+    ExpertIoConfig, ExpertIoTelemetry, ExpertIoTelemetrySnapshot, ExpertSlabBufferPool,
+    ExpertSliceSpan, LoadedExpertRaw, PrefetchReadyCallback, RepackJob, RepackUpgradeCallback,
+    RepackedExpertReady,
 };
 pub use gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader, GpuWeightSlice, MoeSliceKey};
 pub use parity_tap::{ParityStage, ParityTapEvent, ParityTapSink, RecordingParityTapSink};
