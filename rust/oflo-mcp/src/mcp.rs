@@ -150,8 +150,8 @@ pub async fn handle_jsonrpc_request(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
+                "protocolVersion": negotiate_protocol_version(params),
+                "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
                     "name": "oflo-mcp",
                     "version": env!("CARGO_PKG_VERSION")
@@ -160,13 +160,16 @@ pub async fn handle_jsonrpc_request(
         }));
     }
 
-    if method == "notifications/initialized" || id_opt.is_none() {
+    if method == "notifications/initialized"
+        || method == "notifications/cancelled"
+        || id_opt.is_none()
+    {
         return None;
     }
 
     let id = id_opt.cloned().unwrap_or(Value::Null);
 
-    if method == "ping" {
+    if method == "ping" || method == "logging/setLevel" {
         return Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -189,11 +192,8 @@ pub async fn handle_jsonrpc_request(
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let empty_args = Map::new();
-        let args = params
-            .and_then(|p| p.get("arguments"))
-            .and_then(Value::as_object)
-            .unwrap_or(&empty_args);
+        let args_owned = parse_tool_arguments(params);
+        let args = &args_owned;
 
         return match resolve_operation(tool_name, args) {
             ResolvedOp::UnknownTool => Some(json!({
@@ -268,6 +268,58 @@ where
 
     while in_flight.join_next().await.is_some() {}
     loop_res
+}
+
+fn negotiate_protocol_version(params: Option<&Value>) -> String {
+    let requested = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    // Echo YYYY-MM-DD MCP versions so Antigravity/Cursor/Claude stay connected.
+    // This server implements the tools subset of 2024-11-05, which is compatible.
+    if requested.len() == 10
+        && requested.as_bytes().get(4) == Some(&b'-')
+        && requested.as_bytes().get(7) == Some(&b'-')
+        && requested.starts_with("202")
+        && requested[0..4].chars().all(|c| c.is_ascii_digit())
+        && requested[5..7].chars().all(|c| c.is_ascii_digit())
+        && requested[8..10].chars().all(|c| c.is_ascii_digit())
+    {
+        requested.to_string()
+    } else {
+        "2024-11-05".to_string()
+    }
+}
+
+fn parse_tool_arguments(params: Option<&Value>) -> Map<String, Value> {
+    let Some(p) = params else {
+        return Map::new();
+    };
+    if let Some(obj) = p.get("arguments").and_then(Value::as_object) {
+        return obj.clone();
+    }
+    if let Some(s) = p.get("arguments").and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if let Ok(obj) = serde_json::from_str::<Map<String, Value>>(trimmed) {
+            return obj;
+        }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            return obj;
+        }
+    }
+    if let Some(obj) = p.get("input").and_then(Value::as_object) {
+        return obj.clone();
+    }
+    if let Some(obj) = p.as_object() {
+        let mut m = obj.clone();
+        m.remove("name");
+        m.remove("arguments");
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    Map::new()
 }
 
 pub async fn run_stdio_server(dispatcher: Arc<ToolDispatcher>) -> io::Result<()> {

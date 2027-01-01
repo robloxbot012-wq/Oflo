@@ -2191,6 +2191,8 @@ fn archive_raw(raw: &str) -> Option<String> {
 
 fn is_local_mcp_tool(lower_tool: &str) -> bool {
     lower_tool.starts_with("local_")
+        || lower_tool == "call_mcp_tool"
+        || lower_tool == "callmcptool"
         || (lower_tool.starts_with("mcp_") && lower_tool.contains("local_"))
         || (lower_tool.starts_with("mcp__") && lower_tool.contains("local_"))
         || lower_tool.contains("local-aide")
@@ -2429,6 +2431,9 @@ fn run_track_call(ev: &NormalizedEvent) {
         if let Some(s) = ev.input.get("toolName").and_then(Value::as_str) {
             parts.push(s);
         }
+        if let Some(s) = ev.input.get("ToolName").and_then(Value::as_str) {
+            parts.push(s);
+        }
         if let Some(s) = ev.input.get("name").and_then(Value::as_str) {
             parts.push(s);
         }
@@ -2623,6 +2628,8 @@ mod tests {
     #[test]
     fn skip_local_mcp_tools_in_post_compress() {
         assert!(is_local_mcp_tool("local_analyze"));
+        assert!(is_local_mcp_tool("call_mcp_tool"));
+        assert!(is_local_mcp_tool("callmcptool"));
         assert!(is_local_mcp_tool("mcp_jstack_local-aide_local_execute"));
         assert!(is_local_mcp_tool("mcp__local-aide__local_agent"));
         assert!(!is_local_mcp_tool("run_command"));

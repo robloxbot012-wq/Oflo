@@ -148,10 +148,12 @@ pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &
         let tool_call = raw.get("toolCall").and_then(Value::as_object);
         let mut t = str_at(&raw, "tool_name");
         if t.is_empty() { t = str_at(&raw, "toolName"); }
+        if t.is_empty() { t = str_at(&raw, "ToolName"); }
         if t.is_empty() {
             if let Some(tc) = tool_call {
                 t = tc.get("toolName")
                     .or_else(|| tc.get("name"))
+                    .or_else(|| tc.get("ToolName"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
             }
@@ -287,6 +289,8 @@ pub fn parse_normalized_event(raw_stdin: &str, args: &[String], default_event: &
         Map::new()
     };
 
+    let (tool_name, input) = unwrap_mcp_proxy_tool(&tool_name, input);
+
     let output = if let Some(raw_map) = raw.as_object_mut() {
         [
             "tool_output",
@@ -391,7 +395,46 @@ pub fn output_text(v: &Value) -> Option<Cow<'_, str>> {
 
 fn mcp_tool_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r"^(mcp_|mcp__|MCP[:_]|CallMcpTool$|local_)").unwrap())
+    RX.get_or_init(|| {
+        Regex::new(r"(?i)^(mcp_|mcp__|MCP[:_]|call_mcp_tool$|callmcptool$|local_)").unwrap()
+    })
+}
+
+fn json_object_or_parse(v: &Value) -> Option<Map<String, Value>> {
+    match v {
+        Value::Object(m) => Some(m.clone()),
+        Value::String(s) => serde_json::from_str::<Map<String, Value>>(s.trim()).ok().or_else(|| {
+            serde_json::from_str::<Value>(s.trim())
+                .ok()
+                .and_then(|parsed| parsed.as_object().cloned())
+        }),
+        _ => None,
+    }
+}
+
+/// Antigravity lazy MCP tools arrive as `call_mcp_tool` with PascalCase
+/// `ServerName` / `ToolName` / `Arguments`. Unwrap to the inner Oflo tool.
+fn unwrap_mcp_proxy_tool(tool_name: &str, input: Map<String, Value>) -> (String, Map<String, Value>) {
+    let lower = tool_name.to_ascii_lowercase();
+    let is_proxy = matches!(
+        lower.as_str(),
+        "call_mcp_tool" | "callmcptool" | "mcp_call_tool"
+    );
+    if !is_proxy {
+        return (tool_name.to_string(), input);
+    }
+    let inner_name = ["ToolName", "toolName", "tool_name", "name"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .map(str::to_string);
+    let inner_args = ["Arguments", "arguments", "args", "input"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(json_object_or_parse));
+    match (inner_name, inner_args) {
+        (Some(n), Some(a)) => (n, a),
+        (Some(n), None) => (n, input),
+        _ => (tool_name.to_string(), input),
+    }
 }
 
 fn native_event_name(ev: &str) -> &'static str {
@@ -765,5 +808,56 @@ mod tests {
         );
         assert_eq!(raw_ev.host, HostId::Codex);
         assert_eq!(raw_ev.input.get("patch").and_then(Value::as_str), Some(codex_patch));
+    }
+
+    #[test]
+    fn unwraps_antigravity_lazy_call_mcp_tool() {
+        let ev = parse_normalized_event(
+            &json!({
+                "conversationId": "c1",
+                "cwd": "C:/repo",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "local-aide",
+                        "ToolName": "local_execute",
+                        "Arguments": {"mode": "edit_file", "path": "src/a.py"}
+                    }
+                }
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "pre_tool",
+        );
+        assert_eq!(ev.host, HostId::Antigravity);
+        assert_eq!(ev.tool_name, "local_execute");
+        assert_eq!(ev.input.get("mode").and_then(Value::as_str), Some("edit_file"));
+        assert_eq!(ev.input.get("path").and_then(Value::as_str), Some("src/a.py"));
+        assert!(mcp_tool_rx().is_match("call_mcp_tool"));
+        assert!(mcp_tool_rx().is_match("CallMcpTool"));
+        assert!(mcp_tool_rx().is_match("local_analyze"));
+    }
+
+    #[test]
+    fn unwraps_antigravity_call_mcp_tool_string_arguments() {
+        let ev = parse_normalized_event(
+            &json!({
+                "conversationId": "c1",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "local-aide",
+                        "ToolName": "local_analyze",
+                        "Arguments": "{\"mode\":\"search\",\"pattern\":\"foo\"}"
+                    }
+                }
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "pre_tool",
+        );
+        assert_eq!(ev.tool_name, "local_analyze");
+        assert_eq!(ev.input.get("mode").and_then(Value::as_str), Some("search"));
+        assert_eq!(ev.input.get("pattern").and_then(Value::as_str), Some("foo"));
     }
 }

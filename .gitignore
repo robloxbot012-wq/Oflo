@@ -1,6 +1,8 @@
 # Build & package outputs
 **/bin/
 !/bin/
+!**/src/bin/
+!**/src/bin/**
 obj/
 **/obj/
 dist/
@@ -17,6 +19,11 @@ local-aide/training-staging/reports/
 rust/target/
 local-aide/monitor/rust-engine/target/
 **/target/
+
+# CUDA CMake/Ninja intermediates (keep committed AOT fatbins)
+cuda/build/*
+!cuda/build/fatbins/
+!cuda/build/fatbins/**
 *.exe
 *.dll
 *.pdb

@@ -67,7 +67,8 @@ pub use control_plane::{
 pub use diagnostics::{OfloDiagnosticError, OfloErrorCode};
 pub use discovery::discover_environment;
 pub use engine::{
-    build_engine_plan, build_engine_plan_with_options, build_llama_server_args,
+    apply_jstack_router_connection_env, build_engine_plan, build_engine_plan_with_options,
+    build_llama_server_args, connect_host_for_upstream, format_upstream_http_base,
     probe_http_health, resolve_rpc_server_exe, resolve_verifyd_exe, restore_engine_config_backup,
     run_doctor, run_doctor_with_options, stage_model_shards_atomic, start_engine_stack,
     stop_engine_stack, switch_engine_atomic, switch_engine_atomic_with_recovery,
