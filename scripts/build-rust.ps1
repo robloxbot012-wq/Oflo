@@ -84,8 +84,7 @@ function Copy-BinarySafe {
                 Write-Host "[build-rust] $Label $Destination ($sizeKb KB) [self-healed locked EXE via rename-aside -> $(Split-Path -Leaf $oldPath)]" -ForegroundColor Yellow
                 return
             } catch {
-                Write-Warning "[build-rust] Rename-aside fallback failed for locked binary ${Destination}: $($_.Exception.Message) (initial copy error: $($copyErr.Exception.Message))"
-                return
+                throw "[build-rust] Failed to stage locked binary ${Destination}: $($_.Exception.Message) (initial copy error: $($copyErr.Exception.Message))"
             }
         }
         throw $copyErr
@@ -177,6 +176,11 @@ foreach ($b in $cliBins) {
     if ($InstallToLocalAide) {
         Copy-BinarySafe -Source $src -Destination (Join-Path $localBin $b) -Label 'Installed'
     }
+}
+
+Copy-BinarySafe -Source $RustEngineDll -Destination (Join-Path $BinDir 'jstack_graph_engine.dll') -Label 'Staged'
+if ($InstallToLocalAide -and $localBin) {
+    Copy-BinarySafe -Source $RustEngineDll -Destination (Join-Path $localBin 'jstack_graph_engine.dll') -Label 'Installed'
 }
 
 $fatbinsSrc = @(

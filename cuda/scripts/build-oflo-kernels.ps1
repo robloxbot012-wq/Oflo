@@ -97,6 +97,32 @@ if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir
 }
 
+# Drop a CMake cache generated on another machine or source tree. A committed
+# Windows cache otherwise makes Linux/macOS and relocated checkouts fail immediately.
+$cacheFile = Join-Path $BuildDir "CMakeCache.txt"
+if (Test-Path -LiteralPath $cacheFile) {
+    $cacheText = Get-Content -LiteralPath $cacheFile -Raw
+    $cudaDirFull = [System.IO.Path]::GetFullPath($CudaDir)
+    $cudaDirUnix = $cudaDirFull.Replace('\', '/')
+    $cacheHomeMatch = [regex]::Match($cacheText, '(?m)^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$')
+    $cacheDirMatch = [regex]::Match($cacheText, '(?m)^# For build in directory: (.+)$')
+    $homeOk = $false
+    if ($cacheHomeMatch.Success) {
+        $cachedHome = $cacheHomeMatch.Groups[1].Value.Trim().TrimEnd('\', '/')
+        $homeOk = ($cachedHome -ieq $cudaDirFull.TrimEnd('\', '/')) -or ($cachedHome -ieq $cudaDirUnix.TrimEnd('/'))
+    }
+    $buildDirFull = [System.IO.Path]::GetFullPath($BuildDir)
+    $buildOk = $true
+    if ($cacheDirMatch.Success) {
+        $cachedBuild = $cacheDirMatch.Groups[1].Value.Trim().TrimEnd('\', '/')
+        $buildOk = ($cachedBuild -ieq $buildDirFull.TrimEnd('\', '/')) -or ($cachedBuild -ieq $buildDirFull.Replace('\', '/').TrimEnd('/'))
+    }
+    if (-not $homeOk -or -not $buildOk) {
+        Write-Warning "[oflo-cuda-build] Removing stale CMake cache in $BuildDir (generated for a different source/build path)."
+        Remove-Item -Recurse -Force $BuildDir
+    }
+}
+
 & $cmake -S $CudaDir -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$nvcc"
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configure failed with exit code $LASTEXITCODE"
@@ -113,14 +139,22 @@ Write-Host "[oflo-cuda-build] Built $($fatbins.Count) AOT fatbins under $(Join-P
 # Strict Dual-Track Blackwell Purity Audit: assert ZERO tcgen05 / TMEM in sm120 fatbins!
 if (-not $SkipSassAudit) {
     $cuobjdump = Get-Command cuobjdump -ErrorAction SilentlyContinue
-    if ($cuobjdump) {
-        $sm120Fatbins = Get-ChildItem (Join-Path $BuildDir "fatbins\sm120") -Filter "*.fatbin"
-        foreach ($fb in $sm120Fatbins) {
-            $sass = & $cuobjdump.Source --dump-sass $fb.FullName 2>&1 | Out-String
-            if ($sass -match "(?i)tcgen05|UTCMMA|TMEM") {
-                throw "BLACKWELL PURITY VIOLATION: datacenter tcgen05/TMEM instruction found in sm120 fatbin $($fb.Name)"
-            }
-        }
-        Write-Host "[oflo-cuda-build] SASS Purity Audit PASSED: 0 tcgen05/TMEM instructions in $($sm120Fatbins.Count) sm120 fatbins"
+    if (-not $cuobjdump) {
+        throw "cuobjdump not found on PATH; cannot run sm120 SASS purity audit. Install the CUDA cuobjdump component or pass -SkipSassAudit."
     }
+    $sm120Dir = Join-Path $BuildDir "fatbins\sm120"
+    if (-not (Test-Path -LiteralPath $sm120Dir)) {
+        throw "sm120 fatbin directory not found at $sm120Dir"
+    }
+    $sm120Fatbins = @(Get-ChildItem -LiteralPath $sm120Dir -Filter "*.fatbin")
+    if ($sm120Fatbins.Count -eq 0) {
+        throw "No sm120 fatbins found under $sm120Dir"
+    }
+    foreach ($fb in $sm120Fatbins) {
+        $sass = & $cuobjdump.Source --dump-sass $fb.FullName 2>&1 | Out-String
+        if ($sass -match "(?i)tcgen05|UTCMMA|TMEM") {
+            throw "BLACKWELL PURITY VIOLATION: datacenter tcgen05/TMEM instruction found in sm120 fatbin $($fb.Name)"
+        }
+    }
+    Write-Host "[oflo-cuda-build] SASS Purity Audit PASSED: 0 tcgen05/TMEM instructions in $($sm120Fatbins.Count) sm120 fatbins"
 }

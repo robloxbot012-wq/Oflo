@@ -41,6 +41,12 @@ jobs:
           cargo test --manifest-path rust\Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build & stage native Rust binaries
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-rust.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test & build native Rust graph engine DLL
         shell: powershell
         run: |
