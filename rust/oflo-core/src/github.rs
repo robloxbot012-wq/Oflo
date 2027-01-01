@@ -216,17 +216,24 @@ impl GitHubAuthService {
             .json()
             .await
             .map_err(|e| format!("Invalid device flow JSON: {e}"))?;
+        let device_code = v
+            .get("device_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let user_code = v
+            .get("user_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if device_code.is_empty() || user_code.is_empty() {
+            return Err("GitHub device flow response missing device_code or user_code".to_string());
+        }
         Ok(DeviceFlowStartResponse {
-            device_code: v
-                .get("device_code")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            user_code: v
-                .get("user_code")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            device_code,
+            user_code,
             verification_uri: v
                 .get("verification_uri")
                 .and_then(Value::as_str)
@@ -270,15 +277,21 @@ impl GitHubAuthService {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            let login = self
-                .fetch_viewer_login(tok)
-                .await
-                .unwrap_or_else(|_| "github-user".to_string());
+            let login = match self.fetch_viewer_login(tok).await {
+                Ok(login) => login,
+                Err(err) => {
+                    return DeviceFlowPollOutcome::Error(format!(
+                        "GitHub token issued but identity lookup failed: {err}"
+                    ));
+                }
+            };
             let mut sec = self.config_store.load_secrets();
             sec.github_access_token = tok.to_string();
             sec.github_auth_mode = "device_flow".to_string();
             sec.github_login = login.clone();
-            let _ = self.config_store.save_secrets(&sec);
+            if let Err(err) = self.config_store.save_secrets(&sec) {
+                return DeviceFlowPollOutcome::Error(format!("Failed to save DPAPI token: {err}"));
+            }
             return DeviceFlowPollOutcome::Authorized {
                 access_token: tok.to_string(),
                 login,

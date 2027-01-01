@@ -312,6 +312,16 @@ impl LanPairingManager {
                 .rotate_host_auth_token()
                 .unwrap_or_default();
         }
+        if token.len() < 64 {
+            return PairClaimResult {
+                outcome: PairClaimOutcome::NoActivePin,
+                status_code: 500,
+                error: "Host authentication token could not be issued.".to_string(),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
 
         let mut norm_client = if client_name.trim().is_empty() {
             ip_key.clone()

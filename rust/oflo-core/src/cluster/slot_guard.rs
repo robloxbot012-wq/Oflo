@@ -202,15 +202,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn check_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let exp = expected.trim();
-    if exp.is_empty() {
-        return true;
+    if exp.len() < 24 {
+        return false;
     }
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim)
-        .unwrap_or("");
+    let provided = lan_policy::extract_bearer_token(headers).unwrap_or_default();
     !provided.is_empty() && constant_time_eq(provided.as_bytes(), exp.as_bytes())
 }
 
@@ -546,6 +541,29 @@ mod tests {
         assert!(!guard.renew_lease(Duration::from_secs(5)));
         guard.shutdown().await;
         bt.abort();
+    }
+
+    #[test]
+    fn slot_guard_bearer_fails_closed_when_token_missing_or_short() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer secret-slot-token-1234567890123456"),
+        );
+        assert!(!check_bearer(&headers, ""));
+        assert!(!check_bearer(&headers, "short"));
+        assert!(check_bearer(
+            &headers,
+            "secret-slot-token-1234567890123456"
+        ));
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("BEARER secret-slot-token-1234567890123456"),
+        );
+        assert!(check_bearer(
+            &headers,
+            "secret-slot-token-1234567890123456"
+        ));
     }
 
     #[test]
