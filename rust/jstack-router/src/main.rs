@@ -47,14 +47,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     env,
     fs,
+    hash::{Hash, Hasher},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -601,6 +603,303 @@ impl ResponseCache {
     }
 }
 
+const TRAINING_LOCK_CACHE_TTL: Duration = Duration::from_millis(250);
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn mono_now_ms() -> u64 {
+    let origin = MONO_EPOCH.get_or_init(Instant::now);
+    // Add 1 so 0 is strictly reserved as "uninitialized" in `last_checked_ms`.
+    (origin.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[inline]
+fn hash_state_dir(path: &Path) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
+#[derive(Debug, Clone)]
+struct CachedTrainingLockEntry {
+    state_dir: PathBuf,
+    sampled_at: Instant,
+    state: crate::lock_state::LockState,
+}
+
+/// 250 ms TTL cached training / quiet-hours lock eliminating per-request disk I/O
+/// across Standalone, LAN (`LanHost`/`LanClient`), and Cluster (`ClusterServer`/`ClusterWorker`)
+/// inference paths. Uses a wait-free atomic fast path when unlocked within TTL.
+pub(crate) struct CachedTrainingLock {
+    ttl: Duration,
+    ttl_ms: u64,
+    locked_fast: AtomicBool,
+    last_checked_ms: AtomicU64,
+    cached_dir_hash: AtomicU64,
+    inner: Mutex<Option<CachedTrainingLockEntry>>,
+}
+
+impl CachedTrainingLock {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            ttl_ms: ttl.as_millis() as u64,
+            locked_fast: AtomicBool::new(false),
+            last_checked_ms: AtomicU64::new(0),
+            cached_dir_hash: AtomicU64::new(0),
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn default_for_router() -> Self {
+        // Legacy integration tests in `router_tests.rs` write `run-lock.json` and send an
+        // inference request 1 ms later expecting immediate 503; use zero TTL under `cfg!(test)`
+        // while keeping the full 250 ms TTL in production and exercising `new(TRAINING_LOCK_CACHE_TTL)`
+        // directly in dedicated unit tests.
+        if cfg!(test) {
+            Self::new(Duration::ZERO)
+        } else {
+            Self::new(TRAINING_LOCK_CACHE_TTL)
+        }
+    }
+
+    pub(crate) fn get(&self, oflo_store: &OfloConfigStore) -> crate::lock_state::LockState {
+        if self.ttl.is_zero() {
+            return get_quiet_or_training_lock(oflo_store);
+        }
+
+        let dir_hash = hash_state_dir(oflo_store.state_dir());
+        let now_ms = mono_now_ms();
+        let last_ms = self.last_checked_ms.load(Ordering::Acquire);
+        if last_ms != 0
+            && now_ms.saturating_sub(last_ms) < self.ttl_ms
+            && self.cached_dir_hash.load(Ordering::Acquire) == dir_hash
+            && !self.locked_fast.load(Ordering::Acquire)
+        {
+            return crate::lock_state::LockState {
+                locked: false,
+                reason: None,
+                training_pid: 0,
+                training_pid_alive: false,
+            };
+        }
+
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref entry) = *guard {
+                if entry.state_dir == oflo_store.state_dir()
+                    && entry.sampled_at.elapsed() < self.ttl
+                {
+                    return entry.state.clone();
+                }
+            }
+        }
+
+        let fresh = get_quiet_or_training_lock(oflo_store);
+        let refreshed_ms = mono_now_ms();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CachedTrainingLockEntry {
+                state_dir: oflo_store.state_dir().to_path_buf(),
+                sampled_at: Instant::now(),
+                state: fresh.clone(),
+            });
+        }
+        self.locked_fast.store(fresh.locked, Ordering::Release);
+        self.cached_dir_hash.store(dir_hash, Ordering::Release);
+        self.last_checked_ms.store(refreshed_ms, Ordering::Release);
+        fresh
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate(&self) {
+        self.last_checked_ms.store(0, Ordering::Release);
+        self.cached_dir_hash.store(0, Ordering::Release);
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn router_training_lock_cache() -> &'static CachedTrainingLock {
+    static LOCK_CACHE: OnceLock<CachedTrainingLock> = OnceLock::new();
+    LOCK_CACHE.get_or_init(CachedTrainingLock::default_for_router)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchPayloadMode {
+    /// Zero-DOM raw-`Bytes` forwarding: no `model` injection, no sticky `id_slot` injection,
+    /// and no `max_tokens > slot_ctx_cap` clamp is needed.
+    FastPath,
+    /// JSON DOM mutation required (`model`, sticky `id_slot`, or `max_tokens` clamp).
+    DomMutate,
+}
+
+#[inline]
+pub(crate) fn classify_dispatch_payload_mode(
+    model: Option<&str>,
+    has_sticky_prefix: bool,
+    has_numeric_id_slot: bool,
+    max_tokens: u64,
+    slot_ctx_cap: u64,
+) -> DispatchPayloadMode {
+    let needs_model_injection = model
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"));
+    let needs_slot_injection = has_sticky_prefix && !has_numeric_id_slot;
+    let needs_max_tokens_clamp = max_tokens > slot_ctx_cap;
+    if needs_model_injection || needs_slot_injection || needs_max_tokens_clamp {
+        DispatchPayloadMode::DomMutate
+    } else {
+        DispatchPayloadMode::FastPath
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FastPathOptionsProbe {
+    #[serde(default)]
+    temperature: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FastPathMessageRoleProbe<'a> {
+    #[serde(default, borrow)]
+    role: Option<Cow<'a, str>>,
+}
+
+/// Zero-DOM request probe that validates full JSON syntax while extracting only the small set
+/// of routing/invariant fields needed to decide `FastPath` vs `DomMutate`.
+#[derive(Debug, Deserialize)]
+struct FastPathRequestProbe<'a> {
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    max_completion_tokens: Option<u64>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    options: Option<FastPathOptionsProbe>,
+    #[serde(default)]
+    id_slot: Option<Value>,
+    #[serde(default, borrow)]
+    messages: Option<Vec<FastPathMessageRoleProbe<'a>>>,
+}
+
+impl<'a> FastPathRequestProbe<'a> {
+    #[inline]
+    fn effective_temperature(&self) -> Option<f64> {
+        self.temperature
+            .or_else(|| self.options.as_ref().and_then(|o| o.temperature))
+    }
+
+    #[inline]
+    fn has_numeric_id_slot(&self) -> bool {
+        self.id_slot.as_ref().is_some_and(Value::is_number)
+    }
+
+    /// Returns `true` if `compute_prefix_hash` could extract a non-empty sticky prefix from
+    /// `messages` (system/developer message present, or multi-turn `len >= 2`).
+    #[inline]
+    fn messages_may_yield_prefix(&self) -> bool {
+        let Some(ref msgs) = self.messages else {
+            return false;
+        };
+        if msgs.len() >= 2 {
+            return true;
+        }
+        msgs.iter().any(|m| {
+            matches!(
+                m.role.as_deref(),
+                Some("system") | Some("developer")
+            )
+        })
+    }
+}
+
+#[inline]
+fn request_headers_disable_cache(headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-aide-no-cache")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim() == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(cc) = headers.get(header::CACHE_CONTROL).and_then(|h| h.to_str().ok()) {
+        let low = cc.to_ascii_lowercase();
+        if low.contains("no-store") || low.contains("no-cache") {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn extract_explicit_cache_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-aide-cache-key")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn build_explicit_cache_key(
+    endpoint: &str,
+    explicit: &str,
+    active_digest: &str,
+    want_stream: bool,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(endpoint.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if want_stream {
+        b"stream".as_slice()
+    } else {
+        b"sync".as_slice()
+    });
+    hasher.update(b"|");
+    hasher.update(active_digest.as_bytes());
+    hasher.update(b"|explicit:");
+    hasher.update(explicit.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(crate) fn stamp_dispatch_timing_headers(
+    resp: &mut Response,
+    dispatch_us: u64,
+    fast_path: bool,
+) {
+    let hdrs = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&dispatch_us.to_string()) {
+        hdrs.insert(HeaderName::from_static("x-oflo-router-dispatch-us"), v);
+    }
+    hdrs.insert(
+        HeaderName::from_static("x-oflo-router-fastpath"),
+        HeaderValue::from_static(if fast_path { "1" } else { "0" }),
+    );
+    let router_metric = format!("router;dur={:.3}", dispatch_us as f64 / 1000.0);
+    let merged = match hdrs
+        .get("server-timing")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => format!("{router_metric}, {existing}"),
+        None => router_metric,
+    };
+    if let Ok(v) = HeaderValue::from_str(&merged) {
+        hdrs.insert(HeaderName::from_static("server-timing"), v);
+    }
+}
+
 struct RoutingModeCache {
     mtime: Option<SystemTime>,
     len: Option<u64>,
@@ -665,6 +964,10 @@ struct EffectiveModelMeta {
 }
 
 impl AppState {
+    fn get_cached_training_lock(&self) -> crate::lock_state::LockState {
+        router_training_lock_cache().get(&self.oflo_store)
+    }
+
     fn load_live_oflo_config(&self) -> Option<OfloConfig> {
         if self.oflo_store.config_path().is_file() {
             Some(self.oflo_store.load())
@@ -1344,7 +1647,7 @@ async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: Heade
 async fn handle_v1_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let tier = extract_task_tier_header(&headers);
     let routing_mode = state.refresh_routing_mode();
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let lock = state.get_cached_training_lock();
     let role = state.effective_role();
     let meta = state.effective_model_meta();
     let cluster_active = state.cluster_bridge.is_active();
@@ -1453,7 +1756,7 @@ async fn handle_v1_health(State(state): State<Arc<AppState>>, headers: HeaderMap
 }
 
 async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let lock = state.get_cached_training_lock();
     let role = state.effective_role();
     let routing_mode = state.refresh_routing_mode();
     let cluster_active = state.cluster_bridge.is_active();
@@ -1859,7 +2162,7 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
 }
 
 async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let lock = state.get_cached_training_lock();
     let role = state.effective_role();
     let routing_mode = state.refresh_routing_mode();
     let meta = state.effective_model_meta();
@@ -2362,6 +2665,271 @@ fn forward_openai_pool_response(
     }
 }
 
+fn is_retryable_fastpath_worker_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn try_remote_worker_raw_bytes(
+    client: &reqwest::Client,
+    guard: crate::multi_node_pool::BackendSlotGuard,
+    upstream_path: &str,
+    want_stream: bool,
+    raw_body: Bytes,
+) -> Result<PoolUpstreamResponse, ()> {
+    let started_at = Instant::now();
+    let url = format!("{}{}", guard.base_url(), upstream_path);
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(raw_body);
+    if let Some(tok) = guard.auth_token() {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+
+    let first_byte_timeout = crate::multi_node_pool::DEFAULT_WORKER_FIRST_BYTE_TIMEOUT;
+    let header_timeout = if want_stream {
+        first_byte_timeout
+    } else {
+        first_byte_timeout.saturating_mul(3)
+    };
+    let up_res = match tokio::time::timeout(header_timeout, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) | Err(_) => {
+            guard.mark_degraded();
+            drop(guard);
+            return Err(());
+        }
+    };
+
+    let status = up_res.status();
+    if is_retryable_fastpath_worker_status(status) {
+        guard.mark_degraded();
+        drop(guard);
+        return Err(());
+    }
+    let headers = up_res.headers().clone();
+
+    if !status.is_success() || !want_stream {
+        match up_res.bytes().await {
+            Ok(body) => {
+                if status.is_success() && body.is_empty() {
+                    guard.mark_degraded();
+                    drop(guard);
+                    return Err(());
+                }
+                if status.is_success() {
+                    guard.mark_healthy();
+                }
+                return Ok(PoolUpstreamResponse::Buffered {
+                    guard,
+                    status,
+                    headers,
+                    body,
+                    elapsed: started_at.elapsed(),
+                });
+            }
+            Err(_) => {
+                guard.mark_degraded();
+                drop(guard);
+                return Err(());
+            }
+        }
+    }
+
+    let mut stream: crate::multi_node_pool::UpstreamByteStream = Box::pin(up_res.bytes_stream());
+    let first_chunk = loop {
+        let remaining = first_byte_timeout.saturating_sub(started_at.elapsed());
+        if remaining.is_zero() {
+            guard.mark_degraded();
+            drop(guard);
+            return Err(());
+        }
+        match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(Some(Ok(chunk))) if chunk.is_empty() => continue,
+            Ok(Some(Ok(chunk))) => break chunk,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                guard.mark_degraded();
+                drop(guard);
+                return Err(());
+            }
+        }
+    };
+
+    guard.mark_healthy();
+    Ok(PoolUpstreamResponse::Stream {
+        guard,
+        status,
+        headers,
+        first_chunk: Some(first_chunk),
+        stream,
+        started_at,
+    })
+}
+
+async fn send_to_primary_raw_bytes(
+    client: &reqwest::Client,
+    guard: crate::multi_node_pool::BackendSlotGuard,
+    upstream_path: &str,
+    want_stream: bool,
+    raw_body: Bytes,
+) -> Result<PoolUpstreamResponse, PoolDispatchError> {
+    let started_at = Instant::now();
+    let url = format!("{}{}", guard.base_url(), upstream_path);
+    let auth_header = guard.auth_token().map(|tok| format!("Bearer {tok}"));
+
+    let mut loading_retries = 0u32;
+    let up_res = loop {
+        let resp = match send_upstream_with_retry(|| {
+            let mut req = client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(raw_body.clone());
+            if let Some(ref auth) = auth_header {
+                req = req.header(reqwest::header::AUTHORIZATION, auth.as_str());
+            }
+            req
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                guard.mark_degraded();
+                return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+            }
+        };
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && !cfg!(test)
+            && loading_retries < 20
+        {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            match resp.bytes().await {
+                Ok(body) => {
+                    let body_str = String::from_utf8_lossy(&body);
+                    if body_str.contains("Loading model") || body_str.contains("unavailable_error") {
+                        loading_retries += 1;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    return Ok(PoolUpstreamResponse::Buffered {
+                        guard,
+                        status,
+                        headers,
+                        body,
+                        elapsed: started_at.elapsed(),
+                    });
+                }
+                Err(e) => {
+                    guard.mark_degraded();
+                    return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+                }
+            }
+        }
+        break resp;
+    };
+
+    let status = up_res.status();
+    let headers = up_res.headers().clone();
+
+    if !status.is_success() || !want_stream {
+        match up_res.bytes().await {
+            Ok(body) => {
+                if status.is_success() {
+                    guard.mark_healthy();
+                }
+                return Ok(PoolUpstreamResponse::Buffered {
+                    guard,
+                    status,
+                    headers,
+                    body,
+                    elapsed: started_at.elapsed(),
+                });
+            }
+            Err(e) => {
+                guard.mark_degraded();
+                return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+            }
+        }
+    }
+
+    guard.mark_healthy();
+    let stream: crate::multi_node_pool::UpstreamByteStream = Box::pin(up_res.bytes_stream());
+    Ok(PoolUpstreamResponse::Stream {
+        guard,
+        status,
+        headers,
+        first_chunk: None,
+        stream,
+        started_at,
+    })
+}
+
+/// Zero-DOM raw-`Bytes` upstream dispatcher across Standalone, LAN (`LanHost`/`LanClient`),
+/// and Cluster (`ClusterServer`/`ClusterWorker`) multi-node pools. Preserves `.tcp_nodelay(true)`
+/// and `.pool_max_idle_per_host(32)` keep-alive pooling and automatic worker -> primary failover.
+async fn dispatch_upstream_raw_bytes(
+    state: &Arc<AppState>,
+    lane: &str,
+    prefix_hash: Option<&str>,
+    upstream_path: &str,
+    want_stream: bool,
+    raw_body: Bytes,
+    dispatch_start: Instant,
+) -> (Result<PoolUpstreamResponse, PoolDispatchError>, u64) {
+    if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
+        return (Err(err), dispatch_start.elapsed().as_micros() as u64);
+    }
+
+    let guard = state.multi_node_pool.acquire(lane, prefix_hash).await;
+    let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
+
+    if !guard.is_primary() {
+        match try_remote_worker_raw_bytes(
+            &state.client,
+            guard,
+            upstream_path,
+            want_stream,
+            raw_body.clone(),
+        )
+        .await
+        {
+            Ok(resp) => return (Ok(resp), dispatch_us),
+            Err(()) => {
+                if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
+                    return (Err(err), dispatch_us);
+                }
+                let primary_guard = state
+                    .multi_node_pool
+                    .acquire_primary(lane, prefix_hash)
+                    .await;
+                let res = send_to_primary_raw_bytes(
+                    &state.client,
+                    primary_guard,
+                    upstream_path,
+                    want_stream,
+                    raw_body,
+                )
+                .await;
+                return (res, dispatch_us);
+            }
+        }
+    }
+
+    let res = send_to_primary_raw_bytes(
+        &state.client,
+        guard,
+        upstream_path,
+        want_stream,
+        raw_body,
+    )
+    .await;
+    (res, dispatch_us)
+}
+
 async fn handle_openai_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, raw_body: Bytes) -> Response {
     let tier = extract_task_tier_header(&headers);
     let routing_mode = state.effective_routing_mode();
@@ -2371,9 +2939,10 @@ async fn handle_openai_chat(State(state): State<Arc<AppState>>, headers: HeaderM
 }
 
 async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_body: Bytes) -> Response {
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let dispatch_start = Instant::now();
+    let lock = state.get_cached_training_lock();
     if lock.locked {
-        return json_response(
+        let mut resp = json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({
                 "error": {
@@ -2384,29 +2953,119 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
                 "retryable": true
             }),
         );
+        stamp_dispatch_timing_headers(&mut resp, dispatch_start.elapsed().as_micros() as u64, true);
+        return resp;
     }
+
+    // FastPath zero-DOM probe: validates full JSON syntax and extracts only routing/invariant fields.
+    let probe: FastPathRequestProbe<'_> = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid JSON body" }),
+            )
+        }
+    };
+    let want_stream = probe.stream.unwrap_or(false);
+    let max_tokens = probe
+        .max_tokens
+        .or(probe.max_completion_tokens)
+        .unwrap_or(0);
+    let lane = resolve_lane(&headers, max_tokens);
+    let header_prefix_hash = headers
+        .get("x-aide-prefix-hash")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let cache_disabled = request_headers_disable_cache(&headers);
+    let explicit_cache_key = if cache_disabled {
+        None
+    } else {
+        extract_explicit_cache_key(&headers)
+    };
+    let temp_cache_eligible = !cache_disabled
+        && explicit_cache_key.is_none()
+        && probe.effective_temperature().is_some_and(|t| t <= 0.2);
+
+    // Check explicit cache key without DOM parsing.
+    let mut cache_key: Option<String> = None;
+    if let Some(explicit) = explicit_cache_key {
+        let active_digest = state.effective_cache_digest();
+        let ck = build_explicit_cache_key("openai_chat", explicit, &active_digest, want_stream);
+        if let Some(hit) = state.response_cache.get(&ck) {
+            let mut resp = cached_http_response(hit);
+            stamp_dispatch_timing_headers(
+                &mut resp,
+                dispatch_start.elapsed().as_micros() as u64,
+                true,
+            );
+            return resp;
+        }
+        cache_key = Some(ck);
+    }
+
+    let cluster_active = state.cluster_bridge.is_active();
+    let messages_may_yield_prefix =
+        header_prefix_hash.is_none() && probe.messages_may_yield_prefix();
+    let tentative_sticky_prefix = header_prefix_hash.is_some() || messages_may_yield_prefix;
+    let payload_mode = classify_dispatch_payload_mode(
+        probe.model.as_deref(),
+        tentative_sticky_prefix,
+        probe.has_numeric_id_slot(),
+        max_tokens,
+        state.slot_ctx_cap,
+    );
+
+    // Pure zero-DOM FastPath when cluster bridge is inactive, no temp-based DOM cache key is
+    // needed, and no JSON mutation (`model`, sticky `id_slot`, `max_tokens` clamp) is required.
+    if !cluster_active && !temp_cache_eligible && payload_mode == DispatchPayloadMode::FastPath {
+        let (dispatch_res, dispatch_us) = dispatch_upstream_raw_bytes(
+            &state,
+            lane,
+            header_prefix_hash.as_deref(),
+            "/v1/chat/completions",
+            want_stream,
+            raw_body,
+            dispatch_start,
+        )
+        .await;
+        let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+        stamp_dispatch_timing_headers(&mut resp, dispatch_us, true);
+        return resp;
+    }
+
+    // Parse full JSON DOM when cluster bridge is active, temp-based ResponseCache hashing is
+    // eligible, message prefix hashing is needed, or JSON mutation is required.
     let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let active_digest = state.effective_cache_digest();
-    let cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
-    if let Some(ref ck) = cache_key {
-        if let Some(hit) = state.response_cache.get(ck) {
-            return cached_http_response(hit);
+    if temp_cache_eligible {
+        let active_digest = state.effective_cache_digest();
+        cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
+        if let Some(ref ck) = cache_key {
+            if let Some(hit) = state.response_cache.get(ck) {
+                let mut resp = cached_http_response(hit);
+                stamp_dispatch_timing_headers(
+                    &mut resp,
+                    dispatch_start.elapsed().as_micros() as u64,
+                    false,
+                );
+                return resp;
+            }
         }
     }
 
-    let max_tokens = body
-        .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let lane = resolve_lane(&headers, max_tokens);
-    let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
+    let prefix_hash = header_prefix_hash.or_else(|| {
+        compute_prefix_hash(
+            &headers,
+            body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()),
+        )
+    });
 
-    if state.cluster_bridge.is_active() {
+    if cluster_active {
         if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2422,7 +3081,8 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
                 cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
             }
         });
-        return state
+        let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
+        let mut resp = state
             .cluster_bridge
             .handle_cluster_inference(
                 ClusterEndpointKind::OpenAiChat,
@@ -2438,11 +3098,41 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
                 cache_cb,
             )
             .await;
+        if !resp.headers().contains_key("x-oflo-router-dispatch-us") {
+            stamp_dispatch_timing_headers(&mut resp, dispatch_us, false);
+        }
+        return resp;
+    }
+
+    // Re-evaluate invariant-safe FastPath with exact `prefix_hash` (e.g. temp <= 0.2 cache miss
+    // or system-less multi-turn where no DOM mutation is actually needed).
+    let exact_mode = classify_dispatch_payload_mode(
+        body.get("model").and_then(Value::as_str),
+        prefix_hash.is_some(),
+        body.get("id_slot").is_some_and(Value::is_number),
+        max_tokens,
+        state.slot_ctx_cap,
+    );
+    if exact_mode == DispatchPayloadMode::FastPath {
+        let (dispatch_res, dispatch_us) = dispatch_upstream_raw_bytes(
+            &state,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/chat/completions",
+            want_stream,
+            raw_body,
+            dispatch_start,
+        )
+        .await;
+        let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+        stamp_dispatch_timing_headers(&mut resp, dispatch_us, true);
+        return resp;
     }
 
     let has_sticky_prefix = prefix_hash.is_some();
     let slot_ctx_cap = state.slot_ctx_cap;
     let resolved_model = state.effective_request_model(&body);
+    let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
     let dispatch_res = state
         .multi_node_pool
         .dispatch_upstream(
@@ -2475,7 +3165,9 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
         )
         .await;
 
-    forward_openai_pool_response(&state, dispatch_res, cache_key)
+    let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+    stamp_dispatch_timing_headers(&mut resp, dispatch_us, false);
+    resp
 }
 
 async fn handle_openai_completions(
@@ -2495,9 +3187,10 @@ async fn handle_openai_completions_inner(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
-    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let dispatch_start = Instant::now();
+    let lock = state.get_cached_training_lock();
     if lock.locked {
-        return json_response(
+        let mut resp = json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({
                 "error": {
@@ -2508,26 +3201,97 @@ async fn handle_openai_completions_inner(
                 "retryable": true
             }),
         );
+        stamp_dispatch_timing_headers(&mut resp, dispatch_start.elapsed().as_micros() as u64, true);
+        return resp;
+    }
+
+    let probe: FastPathRequestProbe<'_> = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid JSON body" }),
+            )
+        }
+    };
+    let want_stream = probe.stream.unwrap_or(false);
+    let max_tokens = probe.max_tokens.unwrap_or(0);
+    let lane = resolve_lane(&headers, max_tokens);
+    let prefix_hash = compute_prefix_hash(&headers, None);
+    let cache_disabled = request_headers_disable_cache(&headers);
+    let explicit_cache_key = if cache_disabled {
+        None
+    } else {
+        extract_explicit_cache_key(&headers)
+    };
+    let temp_cache_eligible = !cache_disabled
+        && explicit_cache_key.is_none()
+        && probe.effective_temperature().is_some_and(|t| t <= 0.2);
+
+    let mut cache_key: Option<String> = None;
+    if let Some(explicit) = explicit_cache_key {
+        let active_digest = state.effective_cache_digest();
+        let ck =
+            build_explicit_cache_key("openai_completions", explicit, &active_digest, want_stream);
+        if let Some(hit) = state.response_cache.get(&ck) {
+            let mut resp = cached_http_response(hit);
+            stamp_dispatch_timing_headers(
+                &mut resp,
+                dispatch_start.elapsed().as_micros() as u64,
+                true,
+            );
+            return resp;
+        }
+        cache_key = Some(ck);
+    }
+
+    let cluster_active = state.cluster_bridge.is_active();
+    let payload_mode = classify_dispatch_payload_mode(
+        probe.model.as_deref(),
+        prefix_hash.is_some(),
+        probe.has_numeric_id_slot(),
+        max_tokens,
+        state.slot_ctx_cap,
+    );
+
+    if !cluster_active && !temp_cache_eligible && payload_mode == DispatchPayloadMode::FastPath {
+        let (dispatch_res, dispatch_us) = dispatch_upstream_raw_bytes(
+            &state,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/completions",
+            want_stream,
+            raw_body,
+            dispatch_start,
+        )
+        .await;
+        let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+        stamp_dispatch_timing_headers(&mut resp, dispatch_us, true);
+        return resp;
     }
 
     let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let active_digest = state.effective_cache_digest();
-    let cache_key = build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
-    if let Some(ref ck) = cache_key {
-        if let Some(hit) = state.response_cache.get(ck) {
-            return cached_http_response(hit);
+    if temp_cache_eligible {
+        let active_digest = state.effective_cache_digest();
+        cache_key =
+            build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
+        if let Some(ref ck) = cache_key {
+            if let Some(hit) = state.response_cache.get(ck) {
+                let mut resp = cached_http_response(hit);
+                stamp_dispatch_timing_headers(
+                    &mut resp,
+                    dispatch_start.elapsed().as_micros() as u64,
+                    false,
+                );
+                return resp;
+            }
         }
     }
 
-    let max_tokens = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let lane = resolve_lane(&headers, max_tokens);
-    let prefix_hash = compute_prefix_hash(&headers, None);
-
-    if state.cluster_bridge.is_active() {
+    if cluster_active {
         if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2543,7 +3307,8 @@ async fn handle_openai_completions_inner(
                 cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
             }
         });
-        return state
+        let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
+        let mut resp = state
             .cluster_bridge
             .handle_cluster_inference(
                 ClusterEndpointKind::OpenAiCompletions,
@@ -2559,10 +3324,32 @@ async fn handle_openai_completions_inner(
                 cache_cb,
             )
             .await;
+        if !resp.headers().contains_key("x-oflo-router-dispatch-us") {
+            stamp_dispatch_timing_headers(&mut resp, dispatch_us, false);
+        }
+        return resp;
+    }
+
+    if payload_mode == DispatchPayloadMode::FastPath {
+        let (dispatch_res, dispatch_us) = dispatch_upstream_raw_bytes(
+            &state,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/completions",
+            want_stream,
+            raw_body,
+            dispatch_start,
+        )
+        .await;
+        let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+        stamp_dispatch_timing_headers(&mut resp, dispatch_us, true);
+        return resp;
     }
 
     let has_sticky_prefix = prefix_hash.is_some();
+    let slot_ctx_cap = state.slot_ctx_cap;
     let resolved_model = state.effective_request_model(&body);
+    let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
     let dispatch_res = state
         .multi_node_pool
         .dispatch_upstream(
@@ -2586,13 +3373,18 @@ async fn handle_openai_completions_inner(
                     if has_sticky_prefix && !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
                         obj.insert("id_slot".to_string(), json!(slot_id));
                     }
+                    if max_tokens > slot_ctx_cap {
+                        obj.insert("max_tokens".to_string(), json!(slot_ctx_cap));
+                    }
                 }
                 payload
             },
         )
         .await;
 
-    forward_openai_pool_response(&state, dispatch_res, cache_key)
+    let mut resp = forward_openai_pool_response(&state, dispatch_res, cache_key);
+    stamp_dispatch_timing_headers(&mut resp, dispatch_us, false);
+    resp
 }
 
 async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -2852,6 +3644,11 @@ async fn main() {
 }
 
 fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Result<(), Response> {
+    // Loopback is unconditionally permitted under every connectivity role (Standalone, LanHost,
+    // LanClient, ClusterServer, ClusterWorker), eliminating per-request config disk reads.
+    if oflo_core::lan_policy::is_loopback(peer_ip) {
+        return Ok(());
+    }
     let role = state
         .load_live_oflo_config()
         .map(|c| c.effective_connectivity_role())

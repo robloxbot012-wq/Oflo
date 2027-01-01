@@ -18,6 +18,7 @@ pub mod graph_compile;
 pub mod http_server;
 pub mod hw_profile;
 pub mod parity_tap;
+pub mod reasoning;
 pub mod runtime_cpu_typed;
 pub mod runtime_mla_gpu;
 pub mod runtime_std_gpu;

@@ -21,9 +21,15 @@
 
 use oflo_tensor::OFLO_TILE128_ROWS;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Generic neutral fallback host DDR GEMV bandwidth (`GB/s`) when unmeasured.
 pub const DEFAULT_FALLBACK_RAM_GEMV_GBPS: f32 = 40.0;
+/// Default aggregate DDR5 headroom fraction (`0.85 * B_ddr5_measured`) enforced by
+/// [`Ddr5ContentionGovernor`] so concurrent `IoRing` DMA writes, PCIe H2D reads, and CPU GEMV
+/// reads never saturate host memory controllers into latency collapse.
+pub const DEFAULT_DDR5_HEADROOM_FRACTION: f32 = 0.85;
 /// Generic neutral fallback PCIe effective H2D+compute bandwidth (`GB/s`) when unmeasured.
 pub const DEFAULT_FALLBACK_PCIE_EFF_GBPS: f32 = 32.0;
 /// Default CPU `SpinPool` physical-core wakeup overhead (microseconds).
@@ -862,6 +868,336 @@ impl OnlineSplitController {
         let cpu = aligned.min(total_rows);
         (cpu, total_rows - cpu)
     }
+
+    /// Makespan-optimal cold-expert split constrained by [`Ddr5ContentionGovernor`].
+    ///
+    /// When `B_ioring_write + B_h2d_read + B_cpu_gemv_read > 0.85 * B_ddr5_measured`, throttles
+    /// `Ddr5GpuPromoteDma` (`pcie_dma_count`) FIRST so `IoRing` NVMe writes and `Ddr5CpuDirect`
+    /// host GEMV reads remain unstarved.
+    pub fn partition_cold_with_ddr5_governor(
+        &self,
+        total_cold_experts: usize,
+        expert_bytes: usize,
+        gpu_hot_overlap_us: f32,
+        governor: &Ddr5ContentionGovernor,
+    ) -> ColdPartitionDecision {
+        let mut decision =
+            self.partition_cold_makespan(total_cold_experts, expert_bytes, gpu_hot_overlap_us);
+        if decision.pcie_dma_count == 0 {
+            return decision;
+        }
+        let allowed_dma = governor.throttle_gpu_promote_count(decision.pcie_dma_count);
+        if allowed_dma < decision.pcie_dma_count {
+            let shifted = decision.pcie_dma_count - allowed_dma;
+            decision.pcie_dma_count = allowed_dma;
+            decision.cpu_count += shifted;
+            let bytes_per_exp = expert_bytes.max(1) as f64;
+            let ram_us_per_exp = (bytes_per_exp / ((self.b_ram_gemv_gbps as f64) * 1_000.0)) as f32;
+            let pcie_us_per_exp =
+                (bytes_per_exp / ((self.b_pcie_eff_gbps as f64) * 1_000.0)) as f32;
+            decision.est_cpu_us = if decision.cpu_count == 0 {
+                0.0
+            } else {
+                self.cpu_wake_us + (decision.cpu_count as f32) * ram_us_per_exp
+            };
+            let est_pcie_us = if decision.pcie_dma_count == 0 {
+                0.0
+            } else {
+                self.pcie_launch_us + (decision.pcie_dma_count as f32) * pcie_us_per_exp
+            };
+            let hot_us = sanitize_finite(gpu_hot_overlap_us, 0.0).max(0.0);
+            decision.est_gpu_side_us = hot_us.max(est_pcie_us);
+            decision.est_makespan_us = decision.est_cpu_us.max(decision.est_gpu_side_us);
+        }
+        decision
+    }
+}
+
+/// Probes live host DRAM streaming bandwidth (`GB/s`) dynamically once per process via a short
+/// sequential read/copy sweep over a 16 MiB scratch buffer (zero hardcoded DDR4/DDR5 assumptions).
+pub fn probe_ddr5_bandwidth_gbps() -> f32 {
+    static PROBED_GBPS: OnceLock<f32> = OnceLock::new();
+    *PROBED_GBPS.get_or_init(|| {
+        const PROBE_BYTES: usize = 16 * 1024 * 1024;
+        const PASSES: usize = 3;
+        let words = PROBE_BYTES / std::mem::size_of::<u64>();
+        let mut src = vec![0x5A5A_A5A5_1234_5678u64; words];
+        let mut dst = vec![0u64; words];
+        // Pre-fault both buffers so page faults do not skew the bandwidth probe.
+        for i in (0..words).step_by(512) {
+            src[i] = i as u64;
+            dst[i] = 0;
+        }
+        let mut best_gbps = DEFAULT_FALLBACK_RAM_GEMV_GBPS;
+        let mut sink = 0u64;
+        for _ in 0..PASSES {
+            let t0 = Instant::now();
+            dst.copy_from_slice(&src);
+            sink ^= dst[words - 1];
+            let dt = t0.elapsed().as_secs_f64();
+            if dt > 1e-6 {
+                // `copy_from_slice` performs 1 read stream + 1 write stream = 2 * PROBE_BYTES.
+                let gbps = ((2 * PROBE_BYTES) as f64 / dt / 1e9) as f32;
+                if gbps.is_finite() && gbps > best_gbps {
+                    best_gbps = gbps;
+                }
+            }
+        }
+        std::hint::black_box(sink);
+        best_gbps.clamp(4.0, MAX_BW_GBPS)
+    })
+}
+
+/// Measured per-window host DDR5 traffic split across the 3 concurrent memory consumers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ddr5TrafficSample {
+    /// NVMe `IoRing` DirectIO DMA writes landing in DDR5 (`GB/s`).
+    pub b_ioring_write_gbps: f32,
+    /// PCIe H2D DMA reads out of DDR5 (including `Ddr5GpuPromoteDma` promotions, `GB/s`).
+    pub b_h2d_read_gbps: f32,
+    /// Host CPU `Ddr5CpuDirect` AVX-512/AVX2 GEMV reads from DDR5 (`GB/s`).
+    pub b_cpu_gemv_read_gbps: f32,
+}
+
+impl Ddr5TrafficSample {
+    /// Converts exact byte counts transferred during `window_us` microseconds into SI `GB/s`.
+    #[inline]
+    pub fn from_bytes_and_us(
+        ioring_write_bytes: u64,
+        h2d_read_bytes: u64,
+        cpu_gemv_read_bytes: u64,
+        window_us: f32,
+    ) -> Self {
+        let w = sanitize_finite(window_us, 0.0);
+        if w <= 1e-3 {
+            return Self::default();
+        }
+        let denom = (w as f64) * 1_000.0;
+        Self {
+            b_ioring_write_gbps: ((ioring_write_bytes as f64) / denom) as f32,
+            b_h2d_read_gbps: ((h2d_read_bytes as f64) / denom) as f32,
+            b_cpu_gemv_read_gbps: ((cpu_gemv_read_bytes as f64) / denom) as f32,
+        }
+    }
+
+    #[inline]
+    pub fn total_gbps(&self) -> f32 {
+        sanitize_finite(self.b_ioring_write_gbps, 0.0).max(0.0)
+            + sanitize_finite(self.b_h2d_read_gbps, 0.0).max(0.0)
+            + sanitize_finite(self.b_cpu_gemv_read_gbps, 0.0).max(0.0)
+    }
+}
+
+/// Output decision from [`Ddr5ContentionGovernor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ddr5GovernorDecision {
+    /// Aggregate DDR5 cap (`headroom_fraction * B_ddr5_measured`, default `0.85 * B_ddr5_measured`).
+    pub budget_gbps: f32,
+    /// Current EWMA aggregate demand `B_ioring_write + B_h2d_read + B_cpu_gemv_read`.
+    pub total_demand_gbps: f32,
+    /// Fraction of `B_ddr5_measured` currently demanded (`total_demand_gbps / B_ddr5_measured`).
+    pub utilization: f32,
+    /// `true` iff `Ddr5GpuPromoteDma` promotions have positive remaining DDR5 headroom.
+    pub allow_gpu_promote_dma: bool,
+    /// Remaining DDR5 bandwidth (`GB/s`) available to `Ddr5GpuPromoteDma` after protecting
+    /// `IoRing` writes and `Ddr5CpuDirect` reads.
+    pub max_gpu_promote_gbps: f32,
+    /// Throttle multiplier in `[0.0, 1.0]` applied ONLY to `Ddr5GpuPromoteDma` promotions
+    /// (`1.0` = unthrottled, `0.0` = fully paused so `IoRing` and `Ddr5CpuDirect` stay unstarved).
+    pub promote_throttle_scale: f32,
+    /// Protected `IoRing` write bandwidth (`GB/s`, never starved by promotions).
+    pub ioring_protected_gbps: f32,
+    /// Protected `Ddr5CpuDirect` GEMV read bandwidth (`GB/s`, never starved by promotions).
+    pub cpu_direct_protected_gbps: f32,
+}
+
+/// Dynamic host DDR5 contention governor enforcing:
+///
+/// ```text
+///     B_ioring_write + B_h2d_read + B_cpu_gemv_read <= 0.85 * B_ddr5_measured
+/// ```
+///
+/// Throttles `Ddr5GpuPromoteDma` promotions FIRST whenever aggregate demand approaches or exceeds
+/// the 85% host memory bandwidth ceiling so `IoRing` DirectIO writes and `Ddr5CpuDirect` host GEMV
+/// reads remain completely unstarved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ddr5ContentionGovernor {
+    b_ddr5_measured_gbps: f32,
+    headroom_fraction: f32,
+    ema_alpha: f32,
+    ema_ioring_write_gbps: f32,
+    ema_h2d_read_gbps: f32,
+    ema_cpu_gemv_read_gbps: f32,
+    throttle_events: u64,
+    observations: u64,
+}
+
+impl Default for Ddr5ContentionGovernor {
+    fn default() -> Self {
+        Self::new_probed()
+    }
+}
+
+impl Ddr5ContentionGovernor {
+    /// Creates a governor calibrated from a live dynamic probe of host DRAM bandwidth (`0.85` cap).
+    pub fn new_probed() -> Self {
+        Self::from_measured_ddr5(probe_ddr5_bandwidth_gbps())
+    }
+
+    /// Creates a governor from an externally measured host DRAM bandwidth (`GB/s`) at `0.85` cap.
+    pub fn from_measured_ddr5(b_ddr5_measured_gbps: f32) -> Self {
+        Self::with_headroom(b_ddr5_measured_gbps, DEFAULT_DDR5_HEADROOM_FRACTION)
+    }
+
+    /// Creates a governor with an explicit headroom cap in `[0.50, 0.98]`.
+    pub fn with_headroom(b_ddr5_measured_gbps: f32, headroom_fraction: f32) -> Self {
+        let bw = sanitize_finite(b_ddr5_measured_gbps, DEFAULT_FALLBACK_RAM_GEMV_GBPS)
+            .clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        let frac = sanitize_finite(headroom_fraction, DEFAULT_DDR5_HEADROOM_FRACTION).clamp(0.50, 0.98);
+        Self {
+            b_ddr5_measured_gbps: bw,
+            headroom_fraction: frac,
+            ema_alpha: 0.25,
+            ema_ioring_write_gbps: 0.0,
+            ema_h2d_read_gbps: 0.0,
+            ema_cpu_gemv_read_gbps: 0.0,
+            throttle_events: 0,
+            observations: 0,
+        }
+    }
+
+    #[inline]
+    pub fn b_ddr5_measured_gbps(&self) -> f32 {
+        self.b_ddr5_measured_gbps
+    }
+
+    #[inline]
+    pub fn headroom_fraction(&self) -> f32 {
+        self.headroom_fraction
+    }
+
+    #[inline]
+    pub fn budget_gbps(&self) -> f32 {
+        self.b_ddr5_measured_gbps * self.headroom_fraction
+    }
+
+    #[inline]
+    pub fn throttle_events(&self) -> u64 {
+        self.throttle_events
+    }
+
+    #[inline]
+    pub fn observations(&self) -> u64 {
+        self.observations
+    }
+
+    /// Updates `B_ddr5_measured` if live telemetry proves higher sustained host DRAM throughput.
+    pub fn update_measured_ddr5_gbps(&mut self, measured_gbps: f32) {
+        if measured_gbps.is_finite() && measured_gbps >= MIN_BW_GBPS {
+            self.b_ddr5_measured_gbps = measured_gbps.clamp(MIN_BW_GBPS, MAX_BW_GBPS);
+        }
+    }
+
+    /// Feeds one traffic window into the governor and returns the updated throttling decision.
+    pub fn observe(&mut self, sample: Ddr5TrafficSample) -> Ddr5GovernorDecision {
+        let io_w = sanitize_finite(sample.b_ioring_write_gbps, 0.0).clamp(0.0, MAX_BW_GBPS);
+        let h2d_r = sanitize_finite(sample.b_h2d_read_gbps, 0.0).clamp(0.0, MAX_BW_GBPS);
+        let cpu_r = sanitize_finite(sample.b_cpu_gemv_read_gbps, 0.0).clamp(0.0, MAX_BW_GBPS);
+
+        if self.observations == 0 {
+            self.ema_ioring_write_gbps = io_w;
+            self.ema_h2d_read_gbps = h2d_r;
+            self.ema_cpu_gemv_read_gbps = cpu_r;
+        } else {
+            let a = self.ema_alpha;
+            self.ema_ioring_write_gbps = a * io_w + (1.0 - a) * self.ema_ioring_write_gbps;
+            self.ema_h2d_read_gbps = a * h2d_r + (1.0 - a) * self.ema_h2d_read_gbps;
+            self.ema_cpu_gemv_read_gbps = a * cpu_r + (1.0 - a) * self.ema_cpu_gemv_read_gbps;
+        }
+        self.observations = self.observations.saturating_add(1);
+
+        let decision = self.evaluate();
+        if decision.promote_throttle_scale < 0.999 {
+            self.throttle_events = self.throttle_events.saturating_add(1);
+        }
+        decision
+    }
+
+    /// Evaluates the current `0.85 * B_ddr5_measured` budget without mutating EWMA state.
+    pub fn evaluate(&self) -> Ddr5GovernorDecision {
+        let budget = self.budget_gbps();
+        let ioring_protected = self.ema_ioring_write_gbps;
+        let cpu_protected = self.ema_cpu_gemv_read_gbps;
+        let protected = ioring_protected + cpu_protected;
+        let h2d = self.ema_h2d_read_gbps;
+        let total = protected + h2d;
+        let max_promote = (budget - protected).max(0.0);
+
+        let promote_throttle_scale = if total <= budget {
+            1.0
+        } else if h2d > 1e-3 {
+            (max_promote / h2d).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let allow_gpu_promote_dma = max_promote > 0.25 && promote_throttle_scale > 0.05;
+
+        Ddr5GovernorDecision {
+            budget_gbps: budget,
+            total_demand_gbps: total,
+            utilization: (total / self.b_ddr5_measured_gbps.max(1e-3)).max(0.0),
+            allow_gpu_promote_dma,
+            max_gpu_promote_gbps: max_promote,
+            promote_throttle_scale,
+            ioring_protected_gbps: ioring_protected,
+            cpu_direct_protected_gbps: cpu_protected,
+        }
+    }
+
+    /// Scales a requested `Ddr5GpuPromoteDma` expert count by the current throttle factor.
+    #[inline]
+    pub fn throttle_gpu_promote_count(&self, requested_promotions: usize) -> usize {
+        if requested_promotions == 0 {
+            return 0;
+        }
+        let dec = self.evaluate();
+        if !dec.allow_gpu_promote_dma {
+            return 0;
+        }
+        if dec.promote_throttle_scale >= 0.999 {
+            return requested_promotions;
+        }
+        ((requested_promotions as f32) * dec.promote_throttle_scale)
+            .floor()
+            .max(0.0) as usize
+    }
+
+    /// Caps `Ddr5GpuPromoteDma` bytes for a `window_us` interval so aggregate DDR5 stays `<= 0.85 * B_ddr5_measured`.
+    #[inline]
+    pub fn throttle_gpu_promote_bytes(&self, requested_bytes: u64, window_us: f32) -> u64 {
+        if requested_bytes == 0 {
+            return 0;
+        }
+        let dec = self.evaluate();
+        if !dec.allow_gpu_promote_dma {
+            return 0;
+        }
+        let w = sanitize_finite(window_us, 0.0);
+        if w <= 0.0 {
+            return ((requested_bytes as f64) * (dec.promote_throttle_scale as f64))
+                .floor()
+                .max(0.0) as u64;
+        }
+        let max_bytes = ((dec.max_gpu_promote_gbps as f64) * (w as f64) * 1_000.0).floor() as u64;
+        requested_bytes.min(max_bytes)
+    }
+
+    /// Returns `true` iff `partition` should be throttled under current DDR5 pressure.
+    /// Only `Ddr5GpuPromoteDma` is throttled; `IoRing` and `Ddr5CpuDirect` stay unstarved.
+    #[inline]
+    pub fn should_throttle_gpu_promote(&self) -> bool {
+        self.evaluate().promote_throttle_scale < 0.999
+    }
 }
 
 #[inline]
@@ -1132,5 +1468,60 @@ mod tests {
         assert_eq!(ctrl.observations(), 0);
         assert_eq!(ctrl.ema_gpu_wait_us(), 0.0);
         assert_eq!(ctrl.ema_cpu_wait_us(), 0.0);
+    }
+
+    #[test]
+    fn test_ddr5_contention_governor_throttles_gpu_promote_first() {
+        let probed = probe_ddr5_bandwidth_gbps();
+        assert!(probed.is_finite() && (4.0..=2000.0).contains(&probed));
+
+        // 100 GB/s measured DDR5 -> 85 GB/s aggregate cap
+        let mut gov = Ddr5ContentionGovernor::from_measured_ddr5(100.0);
+        assert!((gov.budget_gbps() - 85.0).abs() < 1e-4);
+
+        // Uncontended: 14 GB/s IoRing + 20 GB/s H2D + 30 GB/s CPU GEMV = 64 GB/s <= 85 GB/s
+        let d_ok = gov.observe(Ddr5TrafficSample {
+            b_ioring_write_gbps: 14.0,
+            b_h2d_read_gbps: 20.0,
+            b_cpu_gemv_read_gbps: 30.0,
+        });
+        assert!(d_ok.allow_gpu_promote_dma);
+        assert!((d_ok.promote_throttle_scale - 1.0).abs() < 1e-5);
+        assert_eq!(gov.throttle_gpu_promote_count(4), 4);
+
+        // Contended: 14 GB/s IoRing + 55 GB/s CPU GEMV = 69 GB/s protected -> only 16 GB/s left for H2D!
+        // With 32 GB/s H2D demand, total = 101 GB/s > 85 GB/s -> throttle H2D by ~0.50!
+        let mut gov2 = Ddr5ContentionGovernor::from_measured_ddr5(100.0);
+        let d_mid = gov2.observe(Ddr5TrafficSample {
+            b_ioring_write_gbps: 14.0,
+            b_h2d_read_gbps: 32.0,
+            b_cpu_gemv_read_gbps: 55.0,
+        });
+        assert!(d_mid.allow_gpu_promote_dma);
+        assert!((d_mid.max_gpu_promote_gbps - 16.0).abs() < 1e-3);
+        assert!((d_mid.promote_throttle_scale - 0.5).abs() < 1e-3);
+        assert!((d_mid.ioring_protected_gbps - 14.0).abs() < 1e-3);
+        assert!((d_mid.cpu_direct_protected_gbps - 55.0).abs() < 1e-3);
+        assert_eq!(gov2.throttle_gpu_promote_count(4), 2);
+        assert!(gov2.throttle_events() >= 1);
+
+        // Saturated by IoRing (15) + CPU GEMV (72) = 87 GB/s >= 85 GB/s -> pause Ddr5GpuPromoteDma completely!
+        let mut gov3 = Ddr5ContentionGovernor::from_measured_ddr5(100.0);
+        let d_full = gov3.observe(Ddr5TrafficSample {
+            b_ioring_write_gbps: 15.0,
+            b_h2d_read_gbps: 25.0,
+            b_cpu_gemv_read_gbps: 72.0,
+        });
+        assert!(!d_full.allow_gpu_promote_dma);
+        assert_eq!(d_full.promote_throttle_scale, 0.0);
+        assert_eq!(gov3.throttle_gpu_promote_count(6), 0);
+
+        // Integration with OnlineSplitController shifts throttled PCIe promotions to Ddr5CpuDirect
+        let split = OnlineSplitController::from_measured_bandwidth(53.0, 45.0, 14 * GIB, 24 * GIB);
+        let d_unthrottled = split.partition_cold_makespan(6, 1_500_000, 0.0);
+        assert!(d_unthrottled.pcie_dma_count >= 2);
+        let d_throttled = split.partition_cold_with_ddr5_governor(6, 1_500_000, 0.0, &gov3);
+        assert_eq!(d_throttled.pcie_dma_count, 0);
+        assert_eq!(d_throttled.cpu_count, 6);
     }
 }

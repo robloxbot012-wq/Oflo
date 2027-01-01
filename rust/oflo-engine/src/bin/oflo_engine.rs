@@ -5,15 +5,27 @@
 //! `/v1/health`, `/tokenize`, `/detokenize`, `/health` (HTTP 503 during load -> HTTP 200 ready),
 //! and `/metrics`.
 
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use oflo_engine::startup::{
+    GraphPrewarmConfig, StaticPrefetchMode, WarmStartupConfig, WarmStartupLoader,
+};
 use oflo_engine::{
-    build_http_router, summarize_plan, HardwareBudgetSpec, HttpServerState, LoadPhase, OfloEngine,
-    RemoteStagePeer, StartupProgress,
+    build_http_router, summarize_plan, ChatMessage, EngineTelemetry, GenerationEvent,
+    GenerationRequest, HardwareBudgetSpec, HttpEngineBackend, HttpServerState, LoadPhase,
+    OfloEngine, RemoteStagePeer, StartupProgress,
 };
 use oflo_rpc::WireDtype;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone)]
 struct EngineCliArgs {
@@ -207,8 +219,280 @@ fn print_cli_error(code: &str, message: &str, remediation: &str) {
     eprintln!("{payload}");
 }
 
+/// Shared `t = 0` bootstrap state enabling immediate `/health` and `/v1/health` HTTP responses
+/// (`503` with live `LoadPhase` JSON while loading -> `200` on `ReadyStreaming`/`Ready`) on the
+/// already-bound [`TcpListener`] before GGUF discovery or VRAM initialization begins.
+#[derive(Clone)]
+struct BootstrapState {
+    model_hint: String,
+    startup: Arc<StartupProgress>,
+    boot_t0: Instant,
+    boot_telemetry: Arc<EngineTelemetry>,
+    engine: Arc<OnceLock<Arc<OfloEngine>>>,
+    load_error: Arc<OnceLock<String>>,
+}
+
+impl BootstrapState {
+    fn new(model_hint: String, startup: Arc<StartupProgress>, boot_t0: Instant) -> Self {
+        Self {
+            model_hint,
+            startup,
+            boot_t0,
+            boot_telemetry: Arc::new(EngineTelemetry::default()),
+            engine: Arc::new(OnceLock::new()),
+            load_error: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn is_serving_ready(&self) -> bool {
+        self.startup.is_ready() && self.engine.get().is_some()
+    }
+
+    fn loading_503_response(&self) -> Response {
+        let phase = self.startup.get();
+        let failed = phase == LoadPhase::Failed;
+        let elapsed_ms = self.boot_t0.elapsed().as_secs_f64() * 1000.0;
+        let msg = if failed {
+            self.load_error
+                .get()
+                .cloned()
+                .unwrap_or_else(|| "Model initialization failed".to_string())
+        } else {
+            format!("Loading model ({})", phase.as_str())
+        };
+        let payload = serde_json::json!({
+            "status": if failed { "failed" } else { "loading" },
+            "ready": false,
+            "phase": phase.as_str(),
+            "phase_code": phase as u8,
+            "elapsed_ms": elapsed_ms,
+            "warm_index_hit": self.startup.warm_index_hit(),
+            "engine": "oflo-engine",
+            "version": "8.2.2",
+            "model": self.model_hint,
+            "error": {
+                "code": if failed { "OFLO_ERR_MODEL_LOAD_FAILED" } else { "OFLO_ERR_MODEL_LOADING" },
+                "message": msg,
+                "type": "unavailable_error",
+                "remediation": "Wait for model initialization to complete and retry after the Retry-After interval.",
+                "retryable": !failed,
+                "http_status": 503,
+            }
+        });
+        let mut resp = (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        resp
+    }
+
+    fn health_response(&self, detailed: bool) -> Response {
+        let phase = self.startup.get();
+        if !phase.is_ready() {
+            return self.loading_503_response();
+        }
+        let Some(engine) = self.engine.get() else {
+            return self.loading_503_response();
+        };
+        let startup_report = engine.startup_timing_report();
+        if detailed {
+            let tel = engine.telemetry();
+            let req_proc = tel.requests_processing.load(Ordering::Relaxed);
+            let req_total = tel.requests_total.load(Ordering::Relaxed);
+            let last_ttft_ms = tel.last_ttft_us.load(Ordering::Relaxed) as f64 / 1000.0;
+            let prompt_toks = tel.prompt_tokens_total.load(Ordering::Relaxed);
+            let pred_toks = tel.tokens_predicted_total.load(Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "ready": true,
+                    "phase": phase.as_str(),
+                    "phase_code": phase as u8,
+                    "engine": "oflo-engine",
+                    "version": "8.2.2",
+                    "model": engine.model_id(),
+                    "startup": startup_report,
+                    "requests_processing": req_proc,
+                    "requests_total": req_total,
+                    "prompt_tokens_total": prompt_toks,
+                    "tokens_predicted_total": pred_toks,
+                    "last_ttft_ms": last_ttft_ms,
+                })),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "ready": true,
+                    "phase": phase.as_str(),
+                    "phase_code": phase as u8,
+                    "engine": "oflo-engine",
+                    "version": "8.2.2",
+                    "model": engine.model_id(),
+                    "startup": startup_report,
+                })),
+            )
+                .into_response()
+        }
+    }
+
+    fn models_response(&self) -> Response {
+        if !self.is_serving_ready() {
+            return self.loading_503_response();
+        }
+        let Some(engine) = self.engine.get() else {
+            return self.loading_503_response();
+        };
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "object": "list",
+                "data": [{
+                    "id": engine.model_id(),
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "oflo-engine",
+                }]
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Lock-free `OnceLock`-backed [`HttpEngineBackend`] adapter bound at `t = 0` and populated as
+/// soon as background model initialization finishes.
+struct LazyEngineBackend {
+    bootstrap: BootstrapState,
+}
+
+impl HttpEngineBackend for LazyEngineBackend {
+    fn model_id(&self) -> String {
+        self.bootstrap
+            .engine
+            .get()
+            .map(|e| e.model_id())
+            .unwrap_or_else(|| self.bootstrap.model_hint.clone())
+    }
+
+    fn is_ready(&self) -> bool {
+        self.bootstrap.is_serving_ready()
+    }
+
+    fn telemetry(&self) -> Arc<EngineTelemetry> {
+        self.bootstrap
+            .engine
+            .get()
+            .map(|e| e.telemetry())
+            .unwrap_or_else(|| Arc::clone(&self.bootstrap.boot_telemetry))
+    }
+
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>, String> {
+        let engine = self
+            .bootstrap
+            .engine
+            .get()
+            .ok_or_else(|| "engine is still loading".to_string())?;
+        engine.tokenize(text, add_special)
+    }
+
+    fn detokenize(&self, tokens: &[u32]) -> Result<String, String> {
+        let engine = self
+            .bootstrap
+            .engine
+            .get()
+            .ok_or_else(|| "engine is still loading".to_string())?;
+        engine.detokenize(tokens)
+    }
+
+    fn format_chat(&self, messages: &[ChatMessage]) -> String {
+        self.bootstrap
+            .engine
+            .get()
+            .map(|e| e.format_chat(messages))
+            .unwrap_or_default()
+    }
+
+    fn format_chat_with_options(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+    ) -> oflo_gguf::FormattedPrompt {
+        if let Some(engine) = self.bootstrap.engine.get() {
+            engine.format_chat_with_options(messages, enable_thinking)
+        } else {
+            oflo_gguf::FormattedPrompt {
+                text: String::new(),
+                already_has_bos: false,
+            }
+        }
+    }
+
+    fn eog_tokens(&self) -> Vec<u32> {
+        self.bootstrap
+            .engine
+            .get()
+            .map(|e| e.eog_tokens().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
+        if let Some(engine) = self.bootstrap.engine.get() {
+            Arc::clone(engine).start_generation_arc(req)
+        } else {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(GenerationEvent::Error("engine is still loading".to_string()));
+            rx
+        }
+    }
+
+    fn start_generation_arc(
+        self: Arc<Self>,
+        req: GenerationRequest,
+    ) -> mpsc::Receiver<GenerationEvent> {
+        if let Some(engine) = self.bootstrap.engine.get() {
+            Arc::clone(engine).start_generation_arc(req)
+        } else {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(GenerationEvent::Error("engine is still loading".to_string()));
+            rx
+        }
+    }
+}
+
+async fn bootstrap_gate_middleware(
+    State(bs): State<BootstrapState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match req.uri().path() {
+        "/health" => bs.health_response(false),
+        "/v1/health" => bs.health_response(true),
+        "/v1/models" => bs.models_response(),
+        "/metrics" => next.run(req).await,
+        _ => {
+            if !bs.is_serving_ready() {
+                bs.loading_503_response()
+            } else {
+                next.run(req).await
+            }
+        }
+    }
+}
+
+fn build_bootstrap_app(bootstrap: BootstrapState, http_state: HttpServerState) -> Router {
+    build_http_router(http_state)
+        .layer(middleware::from_fn_with_state(bootstrap, bootstrap_gate_middleware))
+}
+
 #[tokio::main]
 async fn main() {
+    let boot_t0 = Instant::now();
     let args = match parse_cli_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -272,7 +556,7 @@ async fn main() {
         return;
     }
 
-    let Some(model_path) = args.model else {
+    let Some(model_path) = args.model.clone() else {
         print_cli_error(
             "OFLO_CLI_ERR_MISSING_MODEL",
             "-m/--model <path> is required",
@@ -289,66 +573,9 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let gpu_caps = match args.force_track {
-        Some(ft) => oflo_cuda::OfloGpuCapabilities::probe_with_override(0, Some(ft)),
-        None => oflo_cuda::OfloGpuCapabilities::probe(),
-    };
-    let mut budget = HardwareBudgetSpec::from_gpu_caps(&gpu_caps);
-    budget.cpu_physical_cores = args.threads;
-    budget.vram_cache_fraction = args.vram_cache_frac;
-    budget.prefill_ubatch_tokens = args.ubatch_size;
-    budget.max_context_tokens = args.ctx_size;
-
-    let startup = Arc::new(StartupProgress::new());
-    let discovered = match oflo_engine::discover_and_parse_gguf(&model_path, true) {
-        Ok(d) => d,
-        Err(e) => {
-            print_cli_error(
-                "OFLO_CLI_ERR_MODEL_DISCOVERY",
-                &format!("failed discovering GGUF {}: {e}", model_path.display()),
-                "Ensure the path contains valid GGUF v2/v3 shard files and is not truncated.",
-            );
-            std::process::exit(1);
-        }
-    };
-
-    let n_backbone = discovered.hyper.backbone_blocks;
-    let mut peers = Vec::new();
-    if !args.rpc_peers.is_empty() {
-        let split_start = n_backbone / 2;
-        let per_peer = (n_backbone - split_start).div_ceil(args.rpc_peers.len());
-        for (idx, &addr) in args.rpc_peers.iter().enumerate() {
-            let start = split_start + idx * per_peer;
-            let end = (start + per_peer).min(n_backbone);
-            if start < end {
-                peers.push(RemoteStagePeer {
-                    stage_id: (idx + 1) as u16,
-                    endpoint: addr,
-                    layer_range: start..end,
-                    wire_dtype: args.wire_dtype,
-                    cluster_epoch: args.cluster_epoch,
-                });
-            }
-        }
-    }
-
-    let engine = match OfloEngine::from_discovered(discovered, &budget, &peers, startup) {
-        Ok(e) => Arc::new(e),
-        Err(e) => {
-            print_cli_error(
-                "OFLO_CLI_ERR_ENGINE_INIT",
-                &format!("engine initialization failed: {e}"),
-                "Check available VRAM/RAM, or pass `--force-track cpu` to force CPU execution.",
-            );
-            std::process::exit(1);
-        }
-    };
-    engine.startup.set(LoadPhase::Ready);
-    eprintln!("oflo-engine loaded: {}", summarize_plan(&engine.plan));
-
-    let state = HttpServerState::new(engine);
-    state.set_ready(true);
-    let app = build_http_router(state);
+    // Bind `TcpListener` at t = 0 BEFORE GPU probing, GGUF discovery, or model loading so
+    // `/health` and `/v1/health` respond immediately with live `503` `LoadPhase` JSON and flip
+    // to `200` on the exact same listener the instant `ReadyStreaming` / `Ready` is reached!
     let bind_addr = SocketAddr::new(args.host, args.port);
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -361,10 +588,149 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("oflo-engine HTTP server listening on http://{bind_addr}");
+    eprintln!(
+        "oflo-engine HTTP server listening on http://{bind_addr} (t=0 bind in {:.2} ms; loading model...)",
+        boot_t0.elapsed().as_secs_f64() * 1000.0
+    );
 
-    let serve = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    let model_hint = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("loading")
+        .to_string();
+    let startup = Arc::new(StartupProgress::new());
+    let bootstrap = BootstrapState::new(model_hint, Arc::clone(&startup), boot_t0);
+    let lazy_backend: Arc<dyn HttpEngineBackend> = Arc::new(LazyEngineBackend {
+        bootstrap: bootstrap.clone(),
+    });
+    let http_state = HttpServerState::new(lazy_backend);
+    let app = build_bootstrap_app(bootstrap.clone(), http_state.clone());
+
+    let load_failed_notify = Arc::new(Notify::new());
+    let load_failed_notify_bg = Arc::clone(&load_failed_notify);
+    let bootstrap_bg = bootstrap.clone();
+    let http_state_bg = http_state.clone();
+    let args_bg = args.clone();
+    let model_path_bg = model_path.clone();
+
+    let loader_thread = std::thread::Builder::new()
+        .name("oflo-bootstrap-loader".to_string())
+        .spawn(move || {
+            let gpu_caps = match args_bg.force_track {
+                Some(ft) => oflo_cuda::OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+                None => oflo_cuda::OfloGpuCapabilities::probe(),
+            };
+            let mut budget = HardwareBudgetSpec::from_gpu_caps(&gpu_caps);
+            budget.cpu_physical_cores = args_bg.threads;
+            budget.vram_cache_fraction = args_bg.vram_cache_frac;
+            budget.prefill_ubatch_tokens = args_bg.ubatch_size;
+            budget.max_context_tokens = args_bg.ctx_size;
+
+            let preload_mtp = std::env::var("OFLO_MTP_DRAFT_TOKENS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                > 0;
+            let bw_cache_dir = std::env::var("OFLO_BW_CACHE_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let warm_cfg = WarmStartupConfig {
+                bw_cache_dir,
+                load_vocab: true,
+                preload_mtp,
+                static_prefetch_mode: StaticPrefetchMode::MmapPageWarm,
+                num_threads: budget.cpu_physical_cores.max(1),
+                graph_prewarm: GraphPrewarmConfig {
+                    enabled: budget.has_cuda,
+                    async_background: true,
+                    ..GraphPrewarmConfig::default()
+                },
+                ..WarmStartupConfig::default()
+            };
+
+            let build_peers = |n_backbone: usize| -> Vec<RemoteStagePeer> {
+                let mut peers = Vec::new();
+                if !args_bg.rpc_peers.is_empty() {
+                    let split_start = n_backbone / 2;
+                    let per_peer = (n_backbone - split_start).div_ceil(args_bg.rpc_peers.len());
+                    for (idx, &addr) in args_bg.rpc_peers.iter().enumerate() {
+                        let start = split_start + idx * per_peer;
+                        let end = (start + per_peer).min(n_backbone);
+                        if start < end {
+                            peers.push(RemoteStagePeer {
+                                stage_id: (idx + 1) as u16,
+                                endpoint: addr,
+                                layer_range: start..end,
+                                wire_dtype: args_bg.wire_dtype,
+                                cluster_epoch: args_bg.cluster_epoch,
+                            });
+                        }
+                    }
+                }
+                peers
+            };
+
+            let engine_res = match WarmStartupLoader::load(&model_path_bg, &warm_cfg, &startup) {
+                Ok(warm) => {
+                    let peers = build_peers(warm.discovered.hyper.backbone_blocks);
+                    OfloEngine::from_warm_startup(warm, &budget, &peers, Arc::clone(&startup))
+                }
+                Err(warm_err) => {
+                    // Fallback cleanly for any non-standard GGUF input where fast fingerprint fails.
+                    match oflo_engine::discover_and_parse_gguf(&model_path_bg, true) {
+                        Ok(discovered) => {
+                            let peers = build_peers(discovered.hyper.backbone_blocks);
+                            OfloEngine::from_discovered(
+                                discovered,
+                                &budget,
+                                &peers,
+                                Arc::clone(&startup),
+                            )
+                        }
+                        Err(e) => Err(format!(
+                            "failed discovering GGUF {} ({warm_err}; fallback: {e})",
+                            model_path_bg.display()
+                        )),
+                    }
+                }
+            };
+
+            match engine_res {
+                Ok(engine) => {
+                    let engine = Arc::new(engine);
+                    let rep = engine.startup_timing_report();
+                    let _ = bootstrap_bg.engine.set(Arc::clone(&engine));
+                    http_state_bg.set_ready(true);
+                    eprintln!(
+                        "oflo-engine loaded: {} (ready_streaming={:.1} ms, ready_full={:.1} ms, warm_index_hit={}, vram_layers={}/{})",
+                        summarize_plan(&engine.plan),
+                        rep.ready_streaming_ms,
+                        rep.ready_full_ms,
+                        rep.warm_index_hit,
+                        rep.layers_in_vram,
+                        rep.layers_total,
+                    );
+                }
+                Err(e) => {
+                    let _ = bootstrap_bg.load_error.set(e.clone());
+                    startup.set(LoadPhase::Failed);
+                    print_cli_error(
+                        "OFLO_CLI_ERR_ENGINE_INIT",
+                        &format!("engine initialization failed: {e}"),
+                        "Ensure the path contains valid GGUF v2/v3 shards and check available VRAM/RAM, or pass `--force-track cpu`.",
+                    );
+                    load_failed_notify_bg.notify_waiters();
+                }
+            }
+        })
+        .expect("spawn oflo-bootstrap-loader thread");
+
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = load_failed_notify.notified() => {}
+        }
     });
     if let Err(e) = serve.await {
         print_cli_error(
@@ -372,6 +738,10 @@ async fn main() {
             &format!("HTTP server exited with error: {e}"),
             "Inspect stderr logs and restart oflo-engine.",
         );
+        std::process::exit(1);
+    }
+    let _ = loader_thread.join();
+    if bootstrap.startup.get() == LoadPhase::Failed {
         std::process::exit(1);
     }
 }
@@ -419,5 +789,140 @@ mod tests {
         assert!(parse_cli_args(["-ub", "0"]).is_err());
         assert!(parse_cli_args(["--vram-cache-frac", "NaN"]).is_err());
         assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn t0_bind_serves_503_load_phase_json_then_flips_to_200_on_ready_streaming_and_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind t=0");
+        let addr = listener.local_addr().expect("local addr");
+
+        let startup = Arc::new(StartupProgress::new());
+        startup.set(LoadPhase::DiscoveringShards);
+        let bootstrap = BootstrapState::new(
+            "test-model.gguf".to_string(),
+            Arc::clone(&startup),
+            Instant::now(),
+        );
+        let lazy_backend: Arc<dyn HttpEngineBackend> = Arc::new(LazyEngineBackend {
+            bootstrap: bootstrap.clone(),
+        });
+        let http_state = HttpServerState::new(lazy_backend);
+        let app = build_bootstrap_app(bootstrap.clone(), http_state.clone());
+
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown_bg.notified().await })
+                .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Phase 1: DiscoveringShards -> 503 with LoadPhase JSON on both /health and /v1/health
+        for ep in ["/health", "/v1/health"] {
+            let resp = client.get(format!("{base}{ep}")).send().await.expect("get");
+            assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            let body: serde_json::Value = resp.json().await.expect("json");
+            assert_eq!(body["ready"], false);
+            assert_eq!(body["phase"], "discovering_shards");
+            assert_eq!(body["phase_code"], LoadPhase::DiscoveringShards as u8);
+        }
+
+        // Phase 2: AllocatingVram -> still 503 with updated LoadPhase JSON
+        startup.set(LoadPhase::AllocatingVram);
+        let resp = client
+            .get(format!("{base}/v1/health"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = resp.json().await.expect("json");
+        assert_eq!(body["phase"], "allocating_vram");
+
+        // Phase 3: Install engine & transition to ReadyStreaming -> flips to HTTP 200 OK!
+        let hyper = oflo_engine::arch::ModelHyperParams {
+            arch: oflo_engine::arch::ModelArchKind::Qwen3,
+            raw_arch_name: "qwen3".to_string(),
+            model_name: "test-model".to_string(),
+            vocab_size: 16,
+            block_count: 2,
+            backbone_blocks: 2,
+            nextn_predict_layers: 0,
+            context_length: 256,
+            embedding_length: 32,
+            head_count: 2,
+            head_count_kv: 2,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 64,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_length: 0,
+            shared_ffn_length: 0,
+            rope_dim: 16,
+            rope_freq_base: 10_000.0,
+            rope_sections: [0; 4],
+            rms_eps: 1e-6,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 16,
+            ssm_group_count: 2,
+            ssm_time_step_rank: 2,
+            ssm_inner_size: 32,
+            recurrent_layers: Vec::new(),
+            full_attention_interval: 1,
+            indexer_head_count: 0,
+            indexer_key_length: 0,
+            indexer_top_k: 0,
+            compress_ratios: Vec::new(),
+            kv_lora_rank: 0,
+            q_lora_rank: 0,
+            leading_dense_blocks: 0,
+            hyper_connection: None,
+            ple: None,
+            engram: None,
+        };
+        let plan = oflo_engine::compile_execution_plan(
+            hyper,
+            &HardwareBudgetSpec::default(),
+            &[],
+        );
+        let backend: Arc<dyn oflo_engine::LayerComputeBackend> =
+            Arc::new(oflo_engine::ReferenceCpuBackend::from_plan(&plan));
+        let engine = Arc::new(OfloEngine::with_backend(
+            plan,
+            backend,
+            vec!["<bos>".into(), "<eos>".into()],
+            0,
+            1,
+            Arc::clone(&startup),
+        ));
+        let _ = bootstrap.engine.set(engine);
+        startup.set(LoadPhase::ReadyStreaming);
+        http_state.set_ready(true);
+
+        for ep in ["/health", "/v1/health"] {
+            let resp = client.get(format!("{base}{ep}")).send().await.expect("get");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body: serde_json::Value = resp.json().await.expect("json");
+            assert_eq!(body["ready"], true);
+            assert_eq!(body["phase"], "ready_streaming");
+            assert_eq!(body["status"], "ok");
+        }
+
+        // Phase 4: Ready -> remains HTTP 200 OK with phase = "ready"
+        startup.set(LoadPhase::Ready);
+        let resp = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("json");
+        assert_eq!(body["phase"], "ready");
+
+        shutdown.notify_waiters();
+        let _ = server.await;
     }
 }

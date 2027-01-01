@@ -570,7 +570,17 @@ impl KernelDispatcher {
         )
     }
 
+    /// Returns `true` iff `cols` satisfies `oflo_gemv_iq_sm120`'s 256-element K-tile
+    /// invariant (`k_tiles = cols >> 8`, `cols > 0 && cols % 256 == 0`).
+    #[inline]
+    pub const fn gemv_iq_supports_cols(cols: u32) -> bool {
+        cols > 0 && (cols & 255) == 0
+    }
+
     pub unsafe fn gemv_iq(&self, stream: CudaStreamHandle, mut desc: OfloGemvDesc) -> CudaResult<()> {
+        if !Self::gemv_iq_supports_cols(desc.cols) {
+            return self.gemv(stream, desc);
+        }
         let f = require(self.lib.table().gemv_iq, "oflo_gemv_iq")?;
         let warps_per_cta = 4u32;
         let rows_per_cta = warps_per_cta * 4;

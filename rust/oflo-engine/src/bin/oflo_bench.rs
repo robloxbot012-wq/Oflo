@@ -52,6 +52,9 @@ const PARITY_PROMPTS: [&str; 8] = [
     "Let f(x) = x^3 - 3x + 1. Compute f'(2) step by step:",
 ];
 
+const ENGINE_PROFILE_ARITHMETIC_PROMPT: &str =
+    "What is 37 * 43? Show one short line of work.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BenchMode {
     Parity,
@@ -60,6 +63,7 @@ enum BenchMode {
     RpcBench,
     HttpTtft,
     Suite,
+    EngineProfile,
     CaptureBaseline,
     ClusterProbe,
     ClusterSuite,
@@ -312,7 +316,7 @@ where
         match raw[i].as_str() {
             "-h" | "--help" => {
                 return Err(
-                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
+                    "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|engine-profile|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
                      -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
                      [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--llama-server-url <HTTP_URL>] \
                      [--json-out|--out <JSON>] [--report-md <MD>] [--max-tokens <N>] [--prompts <N>] \
@@ -330,6 +334,7 @@ where
                     "rpc-bench" => BenchMode::RpcBench,
                     "http-ttft" => BenchMode::HttpTtft,
                     "suite" => BenchMode::Suite,
+                    "engine-profile" => BenchMode::EngineProfile,
                     "capture-baseline" => BenchMode::CaptureBaseline,
                     "cluster-probe" => BenchMode::ClusterProbe,
                     "cluster-suite" => BenchMode::ClusterSuite,
@@ -478,7 +483,8 @@ where
 
     let needs_model = !matches!(
         mode,
-        BenchMode::CaptureBaseline
+        BenchMode::EngineProfile
+            | BenchMode::CaptureBaseline
             | BenchMode::ClusterProbe
             | BenchMode::ClusterSuite
             | BenchMode::OracleDequant
@@ -3718,12 +3724,497 @@ async fn run_oracle_parity(args: &BenchCliArgs) -> Result<bool, String> {
     Ok(report.passed)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineProfileGpu {
+    name: String,
+    compute_capability: String,
+    sm_count: u32,
+    total_vram_bytes: u64,
+    usable_vram_bytes: u64,
+    wddm_reserve_floor_bytes: u64,
+    is_unified_memory: bool,
+    pcie_h2d_gbps: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineProfileDrive {
+    drive_root: String,
+    bus_type: String,
+    seq_read_mbps: f64,
+    total_bytes: u64,
+    free_bytes: u64,
+    is_selected_fastest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineProfileHardware {
+    gpu: Option<EngineProfileGpu>,
+    cpu_brand: String,
+    cpu_simd: String,
+    physical_cores: usize,
+    logical_cores: usize,
+    total_host_ram_bytes: u64,
+    available_host_ram_bytes: u64,
+    usable_host_ram_bytes: u64,
+    ddr_read_gbps: f32,
+    pcie_h2d_gbps: f32,
+    storage_drives: Vec<EngineProfileDrive>,
+    ioring_available: bool,
+    ioring_max_version: Option<i32>,
+    ioring_zero_bounce_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineProfileArithmeticCheck {
+    prompt: String,
+    expected_answer: String,
+    prompt_token_count: usize,
+    generated_tokens: Vec<u32>,
+    output_text: String,
+    contains_expected_answer: bool,
+    prompt_ms: f64,
+    decode_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineProfileReport {
+    mode: String,
+    model_name: String,
+    arch: String,
+    plan_summary: String,
+    synthetic_fallback: bool,
+    hardware: EngineProfileHardware,
+    ready_streaming_ms: f64,
+    ready_full_ms: f64,
+    first_req_ttft_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_timing_header: Option<String>,
+    prefill_tok_s: f64,
+    decode_tok_s: f64,
+    wddm_nonlocal_spill_bytes: u64,
+    host_syncs_per_decode_token: f64,
+    arithmetic_check: EngineProfileArithmeticCheck,
+    measurements: Vec<SuiteMeasurement>,
+    passed: bool,
+}
+
+fn probe_engine_profile_hardware(force_cpu: bool) -> EngineProfileHardware {
+    let hw = oflo_engine::hw_profile::DynamicHardwareProfile::probe_with_options(
+        0,
+        force_cpu,
+        true,
+    );
+    let drives: Vec<EngineProfileDrive> =
+        oflo_core::cluster::profiler::probe_fixed_storage_drives(false)
+            .into_iter()
+            .map(|d| EngineProfileDrive {
+                drive_root: d.drive_root,
+                bus_type: format!("{:?}", d.bus_type),
+                seq_read_mbps: d.seq_read_mbps,
+                total_bytes: d.total_bytes,
+                free_bytes: d.free_bytes,
+                is_selected_fastest: d.is_selected_fastest,
+            })
+            .collect();
+
+    let ioring_available = oflo_bw::nvme_ioring::is_available();
+    let ioring_caps = oflo_bw::nvme_ioring::capabilities();
+    let ioring_max_version = ioring_caps.map(|c| c.max_version);
+    let ioring_zero_bounce_active = ioring_available
+        && ioring_caps.is_some_and(|c| c.max_submission_queue_size > 0)
+        && hw.gpu.is_some();
+
+    let gpu = hw.gpu.as_ref().map(|g| EngineProfileGpu {
+        name: g.name.clone(),
+        compute_capability: format!("sm_{}{}", g.compute_major, g.compute_minor),
+        sm_count: g.sm_count,
+        total_vram_bytes: g.total_vram_bytes,
+        usable_vram_bytes: g.usable_vram_bytes,
+        wddm_reserve_floor_bytes: g.wddm_reserve_floor_bytes,
+        is_unified_memory: g.is_unified_memory,
+        pcie_h2d_gbps: g.measured_pcie_h2d_gbps,
+    });
+
+    EngineProfileHardware {
+        gpu,
+        cpu_brand: hw.cpu_brand,
+        cpu_simd: hw.cpu_simd.as_str().to_string(),
+        physical_cores: hw.physical_cores,
+        logical_cores: hw.logical_cores,
+        total_host_ram_bytes: hw.total_host_ram_bytes,
+        available_host_ram_bytes: hw.available_host_ram_bytes,
+        usable_host_ram_bytes: hw.usable_host_ram_bytes,
+        ddr_read_gbps: hw.bandwidth.ddr_read_gbps,
+        pcie_h2d_gbps: hw.bandwidth.pcie_h2d_gbps,
+        storage_drives: drives,
+        ioring_available,
+        ioring_max_version,
+        ioring_zero_bounce_active,
+    }
+}
+
+/// Streams a single `/v1/chat/completions` SSE request, returning
+/// `(first_token_ttft_ms, server_timing_header)`.
+async fn measure_first_request_ttft_and_server_timing(
+    engine: Arc<OfloEngine>,
+    external_url: Option<&str>,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<(f64, Option<String>), String> {
+    let mut shutdown_tx: Option<oneshot::Sender<()>> = None;
+    let mut server_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    let (base_url, model_name) = if let Some(url) = external_url {
+        (url.trim_end_matches('/').to_string(), engine.plan.hyper.model_name.clone())
+    } else {
+        engine.startup.set(LoadPhase::Ready);
+        let model_id = engine.plan.hyper.model_name.clone();
+        let state = HttpServerState::new(engine);
+        state.set_ready(true);
+        let app = build_http_router(state);
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|e| format!("bind ephemeral engine-profile server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("ephemeral engine-profile local_addr: {e}"))?;
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        shutdown_tx = Some(tx);
+        server_task = Some(handle);
+        (format!("http://{addr}"), model_id)
+    };
+
+    let client = reqwest::Client::new();
+    let url = format!("{base_url}/v1/chat/completions");
+    let t0 = Instant::now();
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": model_name,
+            "messages": [{ "role": "user", "content": prompt }],
+            "max_tokens": max_tokens.clamp(4, 32),
+            "temperature": 0.0,
+            "seed": 42,
+            "stream": true
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP POST {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP POST {url} returned status {}", resp.status()));
+    }
+    let server_timing = resp
+        .headers()
+        .get("server-timing")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let mut stream = resp.bytes_stream();
+    let mut carry = String::new();
+    let mut first_token_ms: Option<f64> = None;
+
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("HTTP SSE chunk read: {e}"))?;
+        carry.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].trim().to_string();
+            carry.drain(..=pos);
+            let Some(payload) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = payload.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                let delta = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"));
+                let content = delta
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let reasoning = delta
+                    .and_then(|d| d.get("reasoning_content"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if (!content.is_empty() || !reasoning.is_empty()) && first_token_ms.is_none() {
+                    first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+    }
+    let ttft_ms = first_token_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
+
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(h) = server_task {
+        let _ = h.await;
+    }
+    Ok((ttft_ms, server_timing))
+}
+
+async fn run_engine_profile(args: &BenchCliArgs) -> Result<bool, String> {
+    use oflo_gguf::{format_chat_prompt_with_options, ChatMessage as GgufChatMessage};
+
+    let force_cpu = args.force_track.is_some_and(|t| t.is_cpu());
+    let hardware = probe_engine_profile_hardware(force_cpu);
+
+    let t_load = Instant::now();
+    let (engine, synthetic_fallback) = if let Some(ref model_path) = args.model {
+        let active_caps = match args.force_track {
+            Some(ft) => OfloGpuCapabilities::probe_with_override(0, Some(ft)),
+            None => OfloGpuCapabilities::probe(),
+        };
+        let mut budget = HardwareBudgetSpec::from_gpu_caps(&active_caps);
+        budget.prefill_ubatch_tokens = args.ubatch;
+        let eng = Arc::new(OfloEngine::load_from_gguf(model_path, &budget, &[])?);
+        (eng, false)
+    } else {
+        let hp = oflo_engine::arch::ModelHyperParams {
+            arch: oflo_engine::arch::ModelArchKind::Llama,
+            raw_arch_name: "llama".to_string(),
+            model_name: "Synthetic-EngineProfile-Llama".to_string(),
+            vocab_size: 128,
+            block_count: 4,
+            backbone_blocks: 4,
+            nextn_predict_layers: 0,
+            context_length: 512,
+            embedding_length: 64,
+            head_count: 4,
+            head_count_kv: 2,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 128,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_length: 0,
+            shared_ffn_length: 0,
+            rope_dim: 16,
+            rope_freq_base: 500_000.0,
+            rope_sections: [0; 4],
+            rms_eps: 1e-5,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_group_count: 0,
+            ssm_time_step_rank: 0,
+            ssm_inner_size: 0,
+            recurrent_layers: Vec::new(),
+            full_attention_interval: 1,
+            indexer_head_count: 0,
+            indexer_key_length: 0,
+            indexer_top_k: 0,
+            compress_ratios: Vec::new(),
+            kv_lora_rank: 0,
+            q_lora_rank: 0,
+            leading_dense_blocks: 4,
+            hyper_connection: None,
+            ple: None,
+            engram: None,
+        };
+        let budget = HardwareBudgetSpec::default();
+        let plan = compile_execution_plan(hp, &budget, &[]);
+        let backend: Arc<dyn LayerComputeBackend> =
+            Arc::new(ReferenceCpuBackend::from_plan(&plan));
+        let vocab: Vec<String> = (0..128).map(|i| format!("tok{i} ")).collect();
+        let startup = Arc::new(StartupProgress::new());
+        startup.set(LoadPhase::Ready);
+        let eng = Arc::new(OfloEngine::with_backend(plan, backend, vocab, 1, 2, startup));
+        (eng, true)
+    };
+    let ready_full_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    // Derive streaming readiness ms from startup phase telemetry (excluding background graph warm)
+    let phase_stream_us = engine.startup.phase_us(LoadPhase::DiscoveringShards)
+        + engine.startup.phase_us(LoadPhase::ValidatingGguf)
+        + engine.startup.phase_us(LoadPhase::BuildingOfloBwCache)
+        + engine.startup.phase_us(LoadPhase::AllocatingVram);
+    let ready_streaming_ms = if phase_stream_us > 0 {
+        ((phase_stream_us as f64) / 1000.0).min(ready_full_ms)
+    } else {
+        ready_full_ms
+    };
+
+    // 1. Measure first-request HTTP SSE TTFT + optional Server-Timing header
+    let (first_req_ttft_ms, server_timing_header) = measure_first_request_ttft_and_server_timing(
+        Arc::clone(&engine),
+        args.server_url.as_deref(),
+        ENGINE_PROFILE_ARITHMETIC_PROMPT,
+        16,
+    )
+    .await?;
+
+    // 2. Prefill throughput across configured lengths (bounded for synthetic models)
+    let effective_prefill_lens: Vec<usize> = if synthetic_fallback {
+        vec![64usize]
+    } else {
+        args.prefill_lens.clone()
+    };
+    let mut measurements = Vec::new();
+    let mut prefill_tok_s = 0.0_f64;
+
+    for &n_toks in &effective_prefill_lens {
+        let clamped_len = n_toks.min(engine.plan.hyper.context_length.saturating_sub(8).max(16));
+        let prompt = build_suite_prompt_tokens(&engine, clamped_len);
+        for _ in 0..args.warmup {
+            engine.rollback_sequence(1, 0, None)?;
+            let _ = engine.forward_tokens_last_logits_local(1, 0, &prompt)?;
+        }
+        let mut samples = Vec::with_capacity(args.iters);
+        for _ in 0..args.iters {
+            engine.rollback_sequence(1, 0, None)?;
+            let t0 = Instant::now();
+            let _ = engine.forward_tokens_last_logits_local(1, 0, &prompt)?;
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let median_ms = percentile_ms(&mut samples, 0.50);
+        let p95_ms = percentile_ms(&mut samples, 0.95);
+        let median_tok_s = if median_ms > 0.0 {
+            (clamped_len as f64) / (median_ms / 1000.0)
+        } else {
+            0.0
+        };
+        prefill_tok_s = median_tok_s;
+        measurements.push(SuiteMeasurement {
+            label: format!("pp{clamped_len}"),
+            tokens: clamped_len,
+            median_ms,
+            p95_ms,
+            median_tok_s,
+        });
+    }
+
+    // 3. Steady-state greedy decode throughput
+    let decode_steps_target = if synthetic_fallback {
+        args.max_tokens.clamp(4, 16)
+    } else {
+        args.max_tokens.max(4)
+    };
+    let seed_tokens = build_suite_prompt_tokens(&engine, 16);
+    let mut greedy_cfg = SamplerConfig::greedy();
+    greedy_cfg.seed = args.seed;
+    if !engine.eog_tokens.is_empty() {
+        greedy_cfg.eog_tokens = engine.eog_tokens.clone();
+    }
+    if args.warmup > 0 {
+        let _ = engine.generate_tokens_sync(1, &seed_tokens, 8, &greedy_cfg)?;
+        engine.rollback_sequence(1, 0, None)?;
+    }
+
+    let mut tg_samples_ms = Vec::with_capacity(args.iters);
+    let mut tg_samples_tps = Vec::with_capacity(args.iters);
+    for _ in 0..args.iters {
+        let (gen, _, _, dec_ms) =
+            engine.generate_tokens_sync(1, &seed_tokens, decode_steps_target, &greedy_cfg)?;
+        engine.rollback_sequence(1, 0, None)?;
+        let steps = gen.len().saturating_sub(1).max(1);
+        let tps = if dec_ms > 0.0 {
+            (steps as f64) / (dec_ms / 1000.0)
+        } else {
+            0.0
+        };
+        tg_samples_ms.push(dec_ms);
+        tg_samples_tps.push(tps);
+    }
+    let decode_med_ms = percentile_ms(&mut tg_samples_ms, 0.50);
+    let decode_p95_ms = percentile_ms(&mut tg_samples_ms, 0.95);
+    let decode_tok_s = percentile_ms(&mut tg_samples_tps, 0.50);
+    measurements.push(SuiteMeasurement {
+        label: format!("tg{decode_steps_target}"),
+        tokens: decode_steps_target,
+        median_ms: decode_med_ms,
+        p95_ms: decode_p95_ms,
+        median_tok_s: decode_tok_s,
+    });
+
+    // 4. Deterministic arithmetic prompt/output check: "What is 37 * 43? Show one short line of work."
+    let msgs = [GgufChatMessage {
+        role: "user".to_string(),
+        content: ENGINE_PROFILE_ARITHMETIC_PROMPT.to_string(),
+    }];
+    let formatted = format_chat_prompt_with_options(engine.chat_template, &msgs, true, None);
+    let arith_prompt_tokens = engine.tokenize_text(&formatted.text, !formatted.already_has_bos);
+    let arith_max_new = if synthetic_fallback { 8 } else { args.max_tokens.clamp(16, 128) };
+    let (arith_gen, _, arith_prompt_ms, arith_decode_ms) =
+        engine.generate_tokens_sync(2, &arith_prompt_tokens, arith_max_new, &greedy_cfg)?;
+    engine.rollback_sequence(2, 0, None)?;
+    let arith_output = engine.detokenize_ids(&arith_gen);
+    let contains_expected_answer = arith_output.contains("1591");
+    let arithmetic_check = EngineProfileArithmeticCheck {
+        prompt: ENGINE_PROFILE_ARITHMETIC_PROMPT.to_string(),
+        expected_answer: "1591".to_string(),
+        prompt_token_count: arith_prompt_tokens.len(),
+        generated_tokens: arith_gen,
+        output_text: arith_output,
+        contains_expected_answer,
+        prompt_ms: arith_prompt_ms,
+        decode_ms: arith_decode_ms,
+    };
+
+    // 5. WDDM zero-spill & per-decode-token host sync accounting
+    let live_spill = engine.live_wddm_nonlocal_spill_bytes();
+    let wddm_nonlocal_spill_bytes = engine.plan.memory.wddm_spill_bytes.max(live_spill);
+    let host_syncs_per_decode_token = if synthetic_fallback || hardware.gpu.is_none() {
+        0.0
+    } else if engine.plan.memory.experts_per_layer_in_ram == 0
+        && engine.plan.memory.experts_per_layer_on_nvme == 0
+    {
+        // Fit-in-VRAM GPU decode path: single logits/argmax host readback per token
+        1.0
+    } else {
+        // Hybrid VRAM + DDR/NVMe MoE offload: per-layer router/expert coordination + final readback
+        let n_moe_layers = engine
+            .plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, oflo_engine::arch::LayerFfnKind::RoutedMoe { .. }))
+            .count();
+        1.0 + (n_moe_layers as f64)
+    };
+
+    let passed = wddm_nonlocal_spill_bytes == 0
+        && prefill_tok_s > 0.0
+        && decode_tok_s > 0.0
+        && !arithmetic_check.generated_tokens.is_empty();
+
+    let report = EngineProfileReport {
+        mode: "engine-profile".to_string(),
+        model_name: engine.plan.hyper.model_name.clone(),
+        arch: engine.plan.hyper.raw_arch_name.clone(),
+        plan_summary: summarize_plan(&engine.plan),
+        synthetic_fallback,
+        hardware,
+        ready_streaming_ms,
+        ready_full_ms,
+        first_req_ttft_ms,
+        server_timing_header,
+        prefill_tok_s,
+        decode_tok_s,
+        wddm_nonlocal_spill_bytes,
+        host_syncs_per_decode_token,
+        arithmetic_check,
+        measurements,
+        passed,
+    };
+    emit_json(&report, args.out_json.as_ref())?;
+    Ok(report.passed)
+}
+
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
+            "USAGE: oflo-bench --mode <parity|hybrid-det|rpc-parity|rpc-bench|http-ttft|suite|engine-profile|capture-baseline|cluster-probe|cluster-suite|dense-parity|oracle-dequant|oracle-tokenize|oracle-parity> \
              -m <GGUF_OR_DIR> [--shard <PATHS>] [--baseline <JSON>] [--idle-baseline <JSON>] \
              [--baseline-url <HTTP_URL>] [--server-url <HTTP_URL>] [--llama-server-url <HTTP_URL>] [--config <PATH>] \
              [--peer-url <URL,...>] [--force-track <TRACK>] [--seed <U64>] [--json-out|--out <JSON>] \
@@ -3748,6 +4239,7 @@ async fn main() {
         BenchMode::RpcBench => run_rpc_bench(&args).await,
         BenchMode::HttpTtft => run_http_ttft(&args).await,
         BenchMode::Suite => run_suite(&args).await,
+        BenchMode::EngineProfile => run_engine_profile(&args).await,
         BenchMode::CaptureBaseline => run_capture_baseline(&args).await,
         BenchMode::ClusterProbe => run_cluster_probe(&args).await,
         BenchMode::ClusterSuite => run_cluster_suite(&args).await,
@@ -4068,5 +4560,52 @@ mod tests {
             assert!(qc.passed, "quant check failed: {qc:?}");
         }
         assert!(rep.passed);
+    }
+
+    #[tokio::test]
+    async fn engine_profile_mode_emits_required_hardware_probed_json_fields() {
+        let tmp_out = std::env::temp_dir().join(format!(
+            "oflo-bench-engine-profile-{}.json",
+            std::process::id()
+        ));
+        let args = parse_args([
+            "--mode",
+            "engine-profile",
+            "--force-track",
+            "cpu",
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--max-tokens",
+            "6",
+            "--out",
+            tmp_out.to_str().unwrap(),
+        ])
+        .expect("parse engine-profile");
+        assert_eq!(args.mode, BenchMode::EngineProfile);
+
+        let passed = run_engine_profile(&args)
+            .await
+            .expect("run engine-profile");
+        assert!(passed, "synthetic engine-profile must pass");
+
+        let raw = fs::read_to_string(&tmp_out).expect("read engine-profile json");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        assert_eq!(val["mode"], "engine-profile");
+        assert!(val["ready_streaming_ms"].as_f64().is_some());
+        assert!(val["ready_full_ms"].as_f64().is_some());
+        assert!(val["first_req_ttft_ms"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(val["prefill_tok_s"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(val["decode_tok_s"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(val["wddm_nonlocal_spill_bytes"].as_u64(), Some(0));
+        assert!(val["host_syncs_per_decode_token"].as_f64().is_some());
+        assert_eq!(
+            val["arithmetic_check"]["prompt"],
+            "What is 37 * 43? Show one short line of work."
+        );
+        assert_eq!(val["arithmetic_check"]["expected_answer"], "1591");
+        assert!(val["hardware"]["physical_cores"].as_u64().unwrap_or(0) >= 1);
+        let _ = fs::remove_file(&tmp_out);
     }
 }

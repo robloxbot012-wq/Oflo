@@ -455,15 +455,248 @@ fn build_system_prompt(extra: &str) -> String {
     }
 }
 
-fn prompt_cache_hash(model: &str, sys: &str, usr: &str) -> String {
+fn prompt_cache_hash(model: &str, reasoning_effort: &str, sys: &str, usr: &str) -> String {
     let mut h = Sha256::new();
-    h.update(b"v3|");
+    h.update(b"v4|");
+    h.update(reasoning_effort.as_bytes());
+    h.update(b"|");
     h.update(model.as_bytes());
     h.update(b"|");
     h.update(sys.trim().as_bytes());
     h.update(b"|");
     h.update(usr.trim().as_bytes());
     hex::encode(h.finalize())
+}
+
+/// Normalizes a caller-provided reasoning effort hint into canonical `oflo-engine` values.
+pub fn normalize_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" | "adaptive" => Some("auto"),
+        "low" | "minimal" | "brief" | "short" | "fast" => Some("low"),
+        "medium" | "med" | "moderate" | "balanced" | "normal" => Some("medium"),
+        "high" | "max" | "deep" | "unconstrained" | "thorough" => Some("high"),
+        "off" | "none" | "disabled" | "false" | "0" | "no" => Some("off"),
+        _ => None,
+    }
+}
+
+fn has_deep_research_cue(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    const DEEP_CUES: &[&str] = &[
+        "root cause",
+        "root-cause",
+        "deadlock",
+        "race condition",
+        "architecture",
+        "security audit",
+        "deep dive",
+        "deep research",
+        "in-depth",
+        "multi-file",
+        "cross-crate",
+        "regression",
+        "formal proof",
+        "benchmark",
+        "profile",
+        "memory leak",
+        "undefined behavior",
+    ];
+    DEEP_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Resolves the `reasoning_effort` hint sent to `/v1/chat/completions` based on task mode,
+/// prompt depth, and any explicit caller override.
+pub fn resolve_reasoning_effort_for_request(
+    mode: &str,
+    prompt: &str,
+    explicit_override: Option<&str>,
+) -> &'static str {
+    if let Some(eff) = explicit_override.and_then(normalize_reasoning_effort) {
+        return eff;
+    }
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "compact" | "git" | "files" | "search" | "diff" | "triage" | "extract" | "summarize" => {
+            if has_deep_research_cue(prompt) {
+                "medium"
+            } else {
+                "low"
+            }
+        }
+        "investigate" | "swarm" | "test-fix" | "local-agent" => {
+            if has_deep_research_cue(prompt) {
+                "high"
+            } else {
+                "medium"
+            }
+        }
+        "edit" | "write" | "review" | "eval-ab" => "medium",
+        _ => "auto",
+    }
+}
+
+pub(crate) fn build_chat_completion_payload(
+    model: &str,
+    sys_prompt: &str,
+    prompt: &str,
+    num_predict: u64,
+    reasoning_effort: &str,
+) -> Value {
+    let enable_thinking = reasoning_effort != "off";
+    json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": prompt }
+        ],
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": 0.0,
+        "max_tokens": if num_predict > 0 { num_predict } else { 4096 },
+        "reasoning_effort": reasoning_effort,
+        "chat_template_kwargs": { "enable_thinking": enable_thinking }
+    })
+}
+
+/// Removes any inline `<think>...</think>` or implicit-open `...</think>` scratchpad blocks
+/// if a fallback backend did not split `reasoning_content` server-side. Never leaks scratchpad
+/// text back to cloud callers.
+pub(crate) fn strip_inline_think_blocks(raw: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+
+    if !raw.contains(OPEN) && !raw.contains(CLOSE) {
+        return raw.trim().to_string();
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let open_pos = rest.find(OPEN);
+        let close_pos = rest.find(CLOSE);
+        match (open_pos, close_pos) {
+            // Implicitly-opened reasoning block ending before any explicit `<think>`.
+            (Some(o), Some(c)) if c < o => {
+                out.clear();
+                rest = &rest[c + CLOSE.len()..];
+            }
+            (None, Some(c)) => {
+                out.clear();
+                rest = &rest[c + CLOSE.len()..];
+            }
+            // Explicit `<think>...</think>` block: preserve text before `<think>` and drop block.
+            (Some(o), Some(c)) => {
+                out.push_str(&rest[..o]);
+                rest = &rest[c + CLOSE.len()..];
+            }
+            // Unclosed `<think>...` tail: preserve text before `<think>` and discard scratchpad.
+            (Some(o), None) => {
+                out.push_str(&rest[..o]);
+                break;
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Accumulates OpenAI chat completion chunks (streaming SSE `delta` or non-streaming `message`),
+/// capturing ONLY `content` while isolating `reasoning_content`/`reasoning` scratchpads.
+#[derive(Debug, Default)]
+pub(crate) struct OpenAiContentAccumulator {
+    pub content: String,
+    pub saw_reasoning: bool,
+    pub prompt_tokens: i64,
+    pub cached_kv_tokens: i64,
+    pub completion_tokens: i64,
+    pub measured_tps: f64,
+}
+
+impl OpenAiContentAccumulator {
+    pub(crate) fn apply_event(&mut self, v: &Value) -> bool {
+        let mut has_tok = false;
+        if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    if !c.is_empty() {
+                        self.content.push_str(c);
+                        has_tok = true;
+                    }
+                }
+                let has_reasoning_delta = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty());
+                if has_reasoning_delta {
+                    self.saw_reasoning = true;
+                    has_tok = true;
+                }
+            } else if let Some(msg) = choice.get("message") {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    if !c.is_empty() {
+                        self.content.push_str(c);
+                        has_tok = true;
+                    }
+                }
+                let has_reasoning_msg = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty());
+                if has_reasoning_msg {
+                    self.saw_reasoning = true;
+                }
+            }
+        }
+        if let Some(usage) = v.get("usage") {
+            if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
+                self.prompt_tokens = p;
+            }
+            if let Some(c) = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_i64)
+            {
+                self.cached_kv_tokens = c;
+            }
+            if let Some(e) = usage.get("completion_tokens").and_then(Value::as_i64) {
+                self.completion_tokens = e;
+            }
+        }
+        if let Some(timings) = v.get("timings") {
+            if let Some(tps) = timings
+                .get("predicted_per_second")
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                self.measured_tps = tps;
+            }
+            if self.cached_kv_tokens == 0 {
+                if let Some(cn) = timings.get("cache_n").and_then(Value::as_i64) {
+                    self.cached_kv_tokens = cn;
+                }
+            }
+        }
+        has_tok
+    }
+
+    pub(crate) fn into_clean_content(self) -> Result<String, &'static str> {
+        let had_inline_think =
+            self.content.contains("<think>") || self.content.contains("</think>");
+        let cleaned = strip_inline_think_blocks(&self.content);
+        if cleaned.is_empty() {
+            if self.saw_reasoning || had_inline_think {
+                Err("empty content after reasoning scratchpad (local model produced reasoning_content without final answer)")
+            } else {
+                Err("empty completion from local model")
+            }
+        } else {
+            Ok(cleaned)
+        }
+    }
 }
 
 const CIRCUIT_FAILURE_WINDOW_MS: i64 = 3 * 60 * 1000;
@@ -733,7 +966,17 @@ impl LocalLlmClient {
     }
 
     pub async fn run(&self, req: LlmRequest) -> LlmResponse {
-        let (resp, pending) = self.run_deferred(req).await;
+        self.run_with_reasoning_effort(req, None).await
+    }
+
+    pub async fn run_with_reasoning_effort(
+        &self,
+        req: LlmRequest,
+        reasoning_effort: Option<&str>,
+    ) -> LlmResponse {
+        let (resp, pending) = self
+            .run_deferred_with_reasoning_effort(req, reasoning_effort)
+            .await;
         self.finalize_deferred_telemetry(pending, !resp.is_error);
         resp
     }
@@ -780,6 +1023,14 @@ impl LocalLlmClient {
     pub async fn run_deferred(
         &self,
         req: LlmRequest,
+    ) -> (LlmResponse, Option<PendingLlmTelemetry>) {
+        self.run_deferred_with_reasoning_effort(req, None).await
+    }
+
+    pub async fn run_deferred_with_reasoning_effort(
+        &self,
+        req: LlmRequest,
+        reasoning_effort_override: Option<&str>,
     ) -> (LlmResponse, Option<PendingLlmTelemetry>) {
         if let Some(reason) = check_training_disabled_reason(&self.store) {
             return (
@@ -929,7 +1180,9 @@ impl LocalLlmClient {
 
         let model = resolve_active_model_name(&self.store);
         let sys_prompt = build_system_prompt(&req.system_prompt);
-        let cache_key = prompt_cache_hash(&model, &sys_prompt, &prompt);
+        let reasoning_effort =
+            resolve_reasoning_effort_for_request(&req.mode, &prompt, reasoning_effort_override);
+        let cache_key = prompt_cache_hash(&model, reasoning_effort, &sys_prompt, &prompt);
         let prompt_bytes = prompt.len();
         let est_prompt_tokens = estimate_bpe_tokens(&prompt);
         let job_id = new_job_id();
@@ -1019,18 +1272,13 @@ impl LocalLlmClient {
             hex::encode(&h.finalize()[..8])
         };
 
-        let payload = json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": sys_prompt },
-                { "role": "user", "content": prompt }
-            ],
-            "stream": true,
-            "stream_options": { "include_usage": true },
-            "temperature": 0.0,
-            "max_tokens": if req.num_predict > 0 { req.num_predict } else { 4096 },
-            "chat_template_kwargs": { "enable_thinking": false }
-        });
+        let payload = build_chat_completion_payload(
+            &model,
+            &sys_prompt,
+            &prompt,
+            req.num_predict,
+            reasoning_effort,
+        );
 
         let primary_ep = &endpoints[0];
         let start_ev = self.telemetry.build_running_event(
@@ -1088,6 +1336,7 @@ impl LocalLlmClient {
                 .stream_openai_chat(
                     ep,
                     &payload,
+                    reasoning_effort,
                     &prefix_hash,
                     &cache_key,
                     remaining,
@@ -1257,6 +1506,7 @@ impl LocalLlmClient {
         &self,
         ep: &ResolvedEndpoint,
         payload: &Value,
+        reasoning_effort: &str,
         prefix_hash: &str,
         cache_key: &str,
         timeout: Duration,
@@ -1283,6 +1533,7 @@ impl LocalLlmClient {
             .header("X-Aide-Prefix-Hash", prefix_hash)
             .header("X-Aide-Cache-Key", cache_key)
             .header("X-Oflo-Task-Tier", task_tier)
+            .header("X-Oflo-Reasoning-Effort", reasoning_effort)
             .json(payload);
         if let Some(ref tok) = ep.bearer_token {
             rb = rb.bearer_auth(tok);
@@ -1315,79 +1566,12 @@ impl LocalLlmClient {
             return Err(StreamChatError::Retryable(msg));
         }
 
-        let mut content = String::new();
-        let mut prompt_tokens = 0i64;
-        let mut cached_kv_tokens = 0i64;
-        let mut completion_tokens = 0i64;
-        let mut measured_tps = 0.0f64;
+        let mut acc = OpenAiContentAccumulator::default();
         let mut tok_chunks = 0u64;
         let mut prev_tick_chunks = 0u64;
         let mut first_tok: Option<Instant> = None;
         let mut last_tick = Instant::now();
         let mut buf: Vec<u8> = Vec::new();
-
-        let apply_openai_event = |v: &Value,
-                                  content: &mut String,
-                                  prompt_tokens: &mut i64,
-                                  cached_kv_tokens: &mut i64,
-                                  completion_tokens: &mut i64,
-                                  measured_tps: &mut f64|
-         -> bool {
-            let mut has_tok = false;
-            if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
-                if let Some(delta) = choice.get("delta") {
-                    if let Some(c) = delta.get("content").and_then(Value::as_str) {
-                        if !c.is_empty() {
-                            content.push_str(c);
-                            has_tok = true;
-                        }
-                    } else if delta
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| !t.is_empty())
-                    {
-                        has_tok = true;
-                    }
-                } else if let Some(msg) = choice.get("message") {
-                    if let Some(c) = msg.get("content").and_then(Value::as_str) {
-                        if !c.is_empty() {
-                            content.push_str(c);
-                            has_tok = true;
-                        }
-                    }
-                }
-            }
-            if let Some(usage) = v.get("usage") {
-                if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
-                    *prompt_tokens = p;
-                }
-                if let Some(c) = usage
-                    .get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    *cached_kv_tokens = c;
-                }
-                if let Some(e) = usage.get("completion_tokens").and_then(Value::as_i64) {
-                    *completion_tokens = e;
-                }
-            }
-            if let Some(timings) = v.get("timings") {
-                if let Some(tps) = timings
-                    .get("predicted_per_second")
-                    .and_then(Value::as_f64)
-                    .filter(|x| x.is_finite() && *x > 0.0)
-                {
-                    *measured_tps = tps;
-                }
-                if *cached_kv_tokens == 0 {
-                    if let Some(cn) = timings.get("cache_n").and_then(Value::as_i64) {
-                        *cached_kv_tokens = cn;
-                    }
-                }
-            }
-            has_tok
-        };
 
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
@@ -1410,14 +1594,7 @@ impl LocalLlmClient {
                 let Ok(v) = serde_json::from_str::<Value>(data_str) else {
                     continue;
                 };
-                if apply_openai_event(
-                    &v,
-                    &mut content,
-                    &mut prompt_tokens,
-                    &mut cached_kv_tokens,
-                    &mut completion_tokens,
-                    &mut measured_tps,
-                ) {
+                if acc.apply_event(&v) {
                     if first_tok.is_none() {
                         first_tok = Some(Instant::now());
                         last_tick = Instant::now();
@@ -1468,24 +1645,18 @@ impl LocalLlmClient {
             let data_str = rem.strip_prefix("data:").map(str::trim).unwrap_or(rem);
             if !data_str.is_empty() && data_str != "[DONE]" {
                 if let Ok(v) = serde_json::from_str::<Value>(data_str) {
-                    let _ = apply_openai_event(
-                        &v,
-                        &mut content,
-                        &mut prompt_tokens,
-                        &mut cached_kv_tokens,
-                        &mut completion_tokens,
-                        &mut measured_tps,
-                    );
+                    let _ = acc.apply_event(&v);
                 }
             }
         }
 
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(StreamChatError::Retryable(
-                "empty completion from local model".into(),
-            ));
-        }
+        let prompt_tokens = acc.prompt_tokens;
+        let cached_kv_tokens = acc.cached_kv_tokens;
+        let completion_tokens = acc.completion_tokens;
+        let measured_tps = acc.measured_tps;
+        let trimmed = acc
+            .into_clean_content()
+            .map_err(|msg| StreamChatError::Retryable(msg.into()))?;
 
         Ok(StreamChatResult {
             content: trimmed,
@@ -1507,4 +1678,133 @@ struct StreamChatResult {
     measured_tps: f64,
     slot: i32,
     router_cache_hit: bool,
+}
+
+#[cfg(test)]
+mod reasoning_offload_tests {
+    use super::*;
+
+    #[test]
+    fn accumulator_isolates_reasoning_content_and_returns_only_final_content() {
+        let mut acc = OpenAiContentAccumulator::default();
+        assert!(acc.apply_event(&json!({
+            "choices": [{ "delta": { "content": "", "reasoning_content": "secret chain of thought" } }]
+        })));
+        assert!(acc.apply_event(&json!({
+            "choices": [{ "delta": { "reasoning_content": " more scratchpad" } }]
+        })));
+        assert!(acc.apply_event(&json!({
+            "choices": [{ "delta": { "content": "Verified answer: " } }]
+        })));
+        assert!(acc.apply_event(&json!({
+            "choices": [{ "delta": { "content": "1591" } }],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 45 }
+        })));
+        assert!(acc.saw_reasoning);
+        assert_eq!(acc.prompt_tokens, 20);
+        assert_eq!(acc.completion_tokens, 45);
+        let clean = acc.into_clean_content().expect("clean content");
+        assert_eq!(clean, "Verified answer: 1591");
+        assert!(!clean.contains("secret"));
+    }
+
+    #[test]
+    fn accumulator_handles_non_streaming_message_and_never_leaks_reasoning() {
+        let mut acc = OpenAiContentAccumulator::default();
+        assert!(acc.apply_event(&json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "private scratchpad",
+                    "content": "Compact summary."
+                }
+            }]
+        })));
+        let clean = acc.into_clean_content().expect("clean content");
+        assert_eq!(clean, "Compact summary.");
+        assert!(!clean.contains("private"));
+    }
+
+    #[test]
+    fn accumulator_rejects_empty_content_without_leaking_reasoning_scratchpad() {
+        let mut acc_stream = OpenAiContentAccumulator::default();
+        assert!(acc_stream.apply_event(&json!({
+            "choices": [{ "delta": { "reasoning_content": "ran out of max_tokens while thinking" } }]
+        })));
+        let err = acc_stream
+            .into_clean_content()
+            .expect_err("must not leak reasoning_content when content is empty");
+        assert!(err.contains("reasoning scratchpad"));
+
+        let mut acc_msg = OpenAiContentAccumulator::default();
+        let _ = acc_msg.apply_event(&json!({
+            "choices": [{ "message": { "role": "assistant", "content": null, "reasoning_content": "scratch" } }]
+        }));
+        let err_msg = acc_msg
+            .into_clean_content()
+            .expect_err("null content with reasoning must return clean error");
+        assert!(err_msg.contains("reasoning scratchpad"));
+
+        let acc_empty = OpenAiContentAccumulator::default();
+        let err_empty = acc_empty
+            .into_clean_content()
+            .expect_err("completely empty response must error");
+        assert_eq!(err_empty, "empty completion from local model");
+    }
+
+    #[test]
+    fn strip_inline_think_blocks_handles_explicit_implicit_and_unclosed_tags() {
+        assert_eq!(
+            strip_inline_think_blocks("<think>scratchpad</think>\n\nFinal answer."),
+            "Final answer."
+        );
+        assert_eq!(
+            strip_inline_think_blocks("implicit scratchpad</think>\n\nFinal answer."),
+            "Final answer."
+        );
+        assert_eq!(
+            strip_inline_think_blocks("<think>never closed scratchpad"),
+            ""
+        );
+        assert_eq!(
+            strip_inline_think_blocks("Normal text with no tags."),
+            "Normal text with no tags."
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_routing_distinguishes_routine_extraction_from_deep_research() {
+        assert_eq!(
+            resolve_reasoning_effort_for_request("compact", "Summarize git log", None),
+            "low"
+        );
+        assert_eq!(
+            resolve_reasoning_effort_for_request("files", "Extract exported symbols", None),
+            "low"
+        );
+        assert_eq!(
+            resolve_reasoning_effort_for_request("review", "Review diff for bugs", None),
+            "medium"
+        );
+        assert_eq!(
+            resolve_reasoning_effort_for_request(
+                "investigate",
+                "Find the root cause of the deadlock in scheduler.rs",
+                None
+            ),
+            "high"
+        );
+        assert_eq!(
+            resolve_reasoning_effort_for_request("compact", "anything", Some("high")),
+            "high"
+        );
+
+        let payload = build_chat_completion_payload("m", "sys", "usr", 1024, "low");
+        assert_eq!(payload["reasoning_effort"], "low");
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+
+        let payload_off = build_chat_completion_payload("m", "sys", "usr", 1024, "off");
+        assert_eq!(payload_off["reasoning_effort"], "off");
+        assert_eq!(payload_off["chat_template_kwargs"]["enable_thinking"], false);
+    }
 }

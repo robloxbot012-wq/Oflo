@@ -1393,6 +1393,11 @@ fn validate_dsv41_layers(
         }
     }
 
+    let comp_rope_base = if compress_rope_base > 0.0 {
+        compress_rope_base as f64
+    } else {
+        10_000.0_f64
+    };
     let yarn_scaling_base = build_rope_scaling(meta, raw_kv, raw_arch);
     let comp_yarn = match yarn_scaling_base {
         RopeScaling::Yarn {
@@ -1402,14 +1407,22 @@ fn validate_dsv41_layers(
             beta_slow,
             ext_factor,
             ..
-        } if factor > 1.0 && ext_factor != 0.0 => RopeScaling::Yarn {
-            factor,
-            orig_ctx,
-            beta_fast,
-            beta_slow,
-            ext_factor,
-            attn_factor: 1.0 / (1.0 + 0.1 * factor.ln()),
-        },
+        } if factor > 1.0
+            && ext_factor != 0.0
+            && orig_ctx > 0
+            && beta_fast > 0.0
+            && beta_slow > 0.0
+            && comp_rope_base > 1.0 =>
+        {
+            RopeScaling::Yarn {
+                factor,
+                orig_ctx,
+                beta_fast,
+                beta_slow,
+                ext_factor,
+                attn_factor: 1.0 / (1.0 + 0.1 * factor.ln()),
+            }
+        }
         other => other,
     };
 
@@ -3001,6 +3014,141 @@ mod tests {
                 assert!(sh.gate_inp_sigmoid.is_some());
             }
             other => panic!("expected UnfusedPerExpert MoE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deepseek41_comp_yarn_enforces_all_five_yarn_ramp_guards() {
+        let caps = QuantCapabilityMask::from_formats(QuantFormat::ALL);
+        let build_dsv41_contract =
+            |ext_factor: f32, beta_fast: f32, beta_slow: f32, comp_base: f32| {
+                let meta = GgufModelMeta {
+                    architecture: "deepseek41".into(),
+                    block_count: 1,
+                    embedding_length: 8,
+                    context_length: 8192,
+                    head_count: 2,
+                    head_count_kv: 1,
+                    key_length: 16,
+                    value_length: 16,
+                    feed_forward_length: 16,
+                    rope_dim: 4,
+                    expert_count: 2,
+                    expert_used_count: 1,
+                    expert_ffn_length: 8,
+                    q_lora_rank: 6,
+                    rope_scaling_type: Some("yarn".into()),
+                    rope_scaling_factor: 4.0,
+                    rope_scaling_orig_ctx: 4096,
+                    rope_scaling_yarn_beta_fast: beta_fast,
+                    rope_scaling_yarn_beta_slow: beta_slow,
+                    rope_scaling_yarn_ext_factor: ext_factor,
+                    rope_scaling_yarn_attn_factor: 1.0,
+                    ..GgufModelMeta::default()
+                };
+                let mut raw_kv = FxHashMap::default();
+                raw_kv.insert(
+                    "deepseek41.attention.compress_rope_freq_base".into(),
+                    GgufValue::Float32(comp_base),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.output_group_count".into(),
+                    GgufValue::Uint32(2),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.output_lora_rank".into(),
+                    GgufValue::Uint32(4),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.indexer.head_count".into(),
+                    GgufValue::Uint32(2),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.indexer.key_length".into(),
+                    GgufValue::Uint32(8),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.compress_ratios".into(),
+                    GgufValue::Array(vec![GgufValue::Uint32(2)]),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.kv_source_layers".into(),
+                    GgufValue::Array(vec![GgufValue::Uint32(0)]),
+                );
+                raw_kv.insert(
+                    "deepseek41.attention.indexer.source_layers".into(),
+                    GgufValue::Array(vec![GgufValue::Uint32(0)]),
+                );
+                let idx: HashMap<String, GgufTensorMeta> = [
+                    meta_tensor("token_embd.weight", &[8, 16], 0),
+                    meta_tensor("output_norm.weight", &[8], 0),
+                    meta_tensor("output.weight", &[8, 16], 0),
+                    meta_tensor("blk.0.attn_norm.weight", &[8], 0),
+                    meta_tensor("blk.0.attn_sinks.weight", &[2], 0),
+                    meta_tensor("blk.0.attn_q_a.weight", &[8, 6], 0),
+                    meta_tensor("blk.0.attn_q_a_norm.weight", &[6], 0),
+                    meta_tensor("blk.0.attn_q_b.weight", &[6, 32], 0),
+                    meta_tensor("blk.0.attn_kv.weight", &[8, 16], 0),
+                    meta_tensor("blk.0.attn_kv_a_norm.weight", &[16], 0),
+                    meta_tensor("blk.0.attn_output_a.weight", &[16, 4, 2], 0),
+                    meta_tensor("blk.0.attn_output_b.weight", &[8, 8], 0),
+                    meta_tensor("blk.0.hc_attn_fn.weight", &[32, 24], 0),
+                    meta_tensor("blk.0.hc_attn_scale.weight", &[3], 0),
+                    meta_tensor("blk.0.hc_attn_base.weight", &[24], 0),
+                    meta_tensor("blk.0.hc_ffn_fn.weight", &[32, 24], 0),
+                    meta_tensor("blk.0.hc_ffn_scale.weight", &[3], 0),
+                    meta_tensor("blk.0.hc_ffn_base.weight", &[24], 0),
+                    meta_tensor("blk.0.attn_compressor_kv.weight", &[8, 16], 0),
+                    meta_tensor("blk.0.attn_compressor_gate.weight", &[8, 16], 0),
+                    meta_tensor("blk.0.attn_compressor_norm.weight", &[16], 0),
+                    meta_tensor("blk.0.indexer.attn_k.weight", &[16, 8], 0),
+                    meta_tensor("blk.0.indexer.k_norm.weight", &[8], 0),
+                    meta_tensor("blk.0.indexer.attn_q_b.weight", &[6, 16], 0),
+                    meta_tensor("blk.0.indexer.proj.weight", &[8, 2], 0),
+                    meta_tensor("blk.0.ffn_norm.weight", &[8], 0),
+                    meta_tensor("blk.0.ffn_gate_inp.weight", &[8, 2], 0),
+                    meta_tensor("blk.0.ffn_gate_exps.weight", &[8, 8, 2], 0),
+                    meta_tensor("blk.0.ffn_up_exps.weight", &[8, 8, 2], 0),
+                    meta_tensor("blk.0.ffn_down_exps.weight", &[8, 8, 2], 0),
+                ]
+                .into_iter()
+                .collect();
+                let c = ContractValidator::validate(ContractValidationInput {
+                    meta: &meta,
+                    raw_kv: &raw_kv,
+                    tensor_index: &idx,
+                    eog_tokens: &[1],
+                    backend_quant_caps: caps,
+                })
+                .expect("dsv41 contract");
+                let ValidatedMixer::DeepSeek41(ref d41) = c.layers[0].mixer else {
+                    panic!("expected DeepSeek41");
+                };
+                d41.rope_fwd
+            };
+
+        // All 5 guards satisfied -> cancels (1 + 0.1 * ln(4.0)) so pair_sincos stays unit-norm
+        let valid = build_dsv41_contract(1.0, 32.0, 1.0, 10_000.0);
+        let (s, c) = valid.pair_sincos(17, 0);
+        assert!(
+            ((s * s + c * c) - 1.0).abs() < 1e-6,
+            "valid YaRN must keep unit norm, got {}",
+            s * s + c * c
+        );
+
+        // Failing any guard (ext_factor=0, beta_fast=0, beta_slow=0, base<=1.0) must NOT cancel mscale
+        for (label, rope) in [
+            ("ext_factor=0", build_dsv41_contract(0.0, 32.0, 1.0, 10_000.0)),
+            ("beta_fast=0", build_dsv41_contract(1.0, 0.0, 1.0, 10_000.0)),
+            ("beta_slow=0", build_dsv41_contract(1.0, 32.0, 0.0, 10_000.0)),
+            ("base<=1.0", build_dsv41_contract(1.0, 32.0, 1.0, 1.0)),
+        ] {
+            let (sv, cv) = rope.pair_sincos(17, 0);
+            assert!(
+                ((sv * sv + cv * cv) - 1.0).abs() < 1e-6,
+                "{label}: pair_sincos must stay unit norm instead of bogus 1/mscale, got {}",
+                sv * sv + cv * cv
+            );
         }
     }
 }

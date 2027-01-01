@@ -12,9 +12,10 @@
 //! any overflow tail layers execute seamlessly on Zen 5 AVX-512 CPU via [`runtime_cpu_typed`]
 //! with identical mathematical parity.
 
+use crate::arch::MoeGatingFunc;
 use crate::contract::{
-    DenseFfnBinding, FfnActivationKind, NormKind, PostNormMode, QkNormSpec, TensorId, ValidatedFfn,
-    ValidatedLayerContract, ValidatedMixer, ValidatedModelContract,
+    DenseFfnBinding, ExpertStorageBinding, FfnActivationKind, NormKind, PostNormMode, QkNormSpec,
+    TensorId, ValidatedFfn, ValidatedLayerContract, ValidatedMixer, ValidatedModelContract,
 };
 use crate::gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader};
 use crate::http_server::EngineTelemetry;
@@ -25,19 +26,28 @@ use crate::runtime_cpu_typed::{
 };
 use oflo_cpu::WeightLayout;
 use oflo_cuda::{
-    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStreamHandle, KernelDispatcher,
-    OfloActivationDtype, OfloFlashAttnDesc, OfloGemmDesc, OfloGemvDesc, OfloKvDtype,
-    OfloQuantFormat, OfloWeightLayout,
+    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaEvent, CudaGraphBucketCache, CudaStream,
+    CudaStreamHandle, GraphBucketKey, KernelDispatcher, OfloActivationDtype, OfloFlashAttnDesc,
+    OfloGemmDesc, OfloGemvDesc, OfloKvDtype, OfloMoeExpertDesc, OfloQuantFormat, OfloWeightLayout,
 };
 use oflo_tensor::QuantFormat;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const PAGE_TOKENS: usize = 16;
 const MAX_SPLITKV_SPLITS: usize = 8;
 const STREAM_PREFILL_MIN_BATCH: usize = 16;
+const GRAPH_FIXED_SPLITKV_SPLITS: u32 = 4;
+const MOE_RESIDENT_MAX_HITS: usize = 64;
+const MOE_RESIDENT_MAX_BATCH: usize = 8;
+
+#[inline]
+const fn align_up_256(n: usize) -> usize {
+    (n + 255) & !255
+}
 
 #[inline]
 fn force_fp32_prefill() -> bool {
@@ -59,7 +69,56 @@ struct GpuMatrix2d {
     use_iq_gemv: bool,
 }
 
-/// GPU-resident FFN weights for a standard GQA layer (Dense Split, Dense FusedGateUp, or MoE via `GpuMoeExpertPool`).
+/// Optional GPU-resident shared expert weights inside [`GpuMoeResidentLayer`].
+struct GpuMoeSharedExpert {
+    gate: GpuMatrix2d,
+    up: GpuMatrix2d,
+    down: GpuMatrix2d,
+    shared_dim: usize,
+    swiglu_clamp: f32,
+}
+
+/// 100% GPU-resident contiguous expert slab + router bundle for fit-in-VRAM MoE layers
+/// (OLMoE, Qwen3-MoE, Mixtral, GLM-4.5-Air, etc.), executing Router -> `moe_router_mailbox_v2`
+/// -> `moe_grouped_forward` entirely on GPU with ZERO host syncs and full CUDA Graph replay!
+struct GpuMoeResidentLayer {
+    router_w: GpuMatrix2d,
+    router_bias: Option<CudaDeviceBuffer>,
+    /// Identity `[0, 1, ..., n_experts - 1]` cache directory for `oflo_moe_router_mailbox_v2_f32`.
+    cache_dir: CudaDeviceBuffer,
+    /// Single contiguous VRAM buffer holding all `n_experts` packed `[gate, up, down]` slabs.
+    expert_slab_buf: CudaDeviceBuffer,
+    expert_slot_stride: u64,
+    up_offset: u64,
+    down_offset: u64,
+    n_experts: u32,
+    top_k: u32,
+    expert_dim: u32,
+    gating_func_code: u32,
+    n_groups: u32,
+    topk_groups: u32,
+    norm_topk_prob: u32,
+    routed_scaling_factor: f32,
+    gate_up_quant: OfloQuantFormat,
+    down_quant: OfloQuantFormat,
+    weight_layout: OfloWeightLayout,
+    shared: Option<GpuMoeSharedExpert>,
+}
+
+/// Reusable GPU device scratch for 100% GPU-resident [`GpuLayerFfn::MoeResident`] layers.
+struct GpuMoeResidentScratch {
+    d_router_logits: CudaDeviceBuffer,
+    d_hit_expert_ids: CudaDeviceBuffer,
+    d_hit_slot_ids: CudaDeviceBuffer,
+    d_hit_token_masks: CudaDeviceBuffer,
+    d_hit_weights: CudaDeviceBuffer,
+    d_hit_count: CudaDeviceBuffer,
+    d_moe_mid: CudaDeviceBuffer,
+    d_shexp_out: CudaDeviceBuffer,
+}
+
+/// GPU-resident FFN weights for a standard GQA layer (Dense Split, Dense FusedGateUp,
+/// 100% GPU-resident grouped MoE, or 3-tier `GpuMoeExpertPool` for oversized MoE).
 enum GpuLayerFfn {
     DenseSplit {
         gate: GpuMatrix2d,
@@ -71,7 +130,10 @@ enum GpuLayerFfn {
         down: GpuMatrix2d,
         ffn_dim: usize,
     },
-    /// MoE FFN executed via [`StandardGpuRuntime::moe_pool`] (Class 2 Regular MoE & Class 4 Oversized MoE).
+    /// 100% GPU-resident fit-in-VRAM MoE executed via `moe_router_mailbox_v2` + `moe_grouped_forward`
+    /// (zero host syncs, zero D2H/H2D bounces, full CUDA Graph replay for `m = 1, 2, 4, 8`!).
+    MoeResident(Box<GpuMoeResidentLayer>),
+    /// 3-tier MoE FFN executed via [`StandardGpuRuntime::moe_pool`] (oversized MoE / exotic routing).
     MoePool,
 }
 
@@ -117,6 +179,11 @@ struct GpuStdScratch {
     d_attn_gate: CudaDeviceBuffer,
     d_ffn_gate: CudaDeviceBuffer,
     d_ffn_up: CudaDeviceBuffer,
+    /// Pre-allocated contiguous `[cap, 2 * max_ffn]` scratch for `DenseFused` layers
+    /// (eliminates per-layer runtime `cuMemAlloc` + `cuStreamSynchronize`!).
+    d_ffn_fused_gu: Option<CudaDeviceBuffer>,
+    /// Pre-allocated scratch for 100% GPU-resident `GpuLayerFfn::MoeResident` layers.
+    moe_resident: Option<GpuMoeResidentScratch>,
     d_split_o: CudaDeviceBuffer,
     d_split_lse: CudaDeviceBuffer,
     d_page_table: CudaDeviceBuffer,
@@ -124,14 +191,19 @@ struct GpuStdScratch {
     d_logits: Option<CudaDeviceBuffer>,
 }
 
-/// Double-buffered PCIe staging bundle for streaming RAM-resident overflow layers through the GPU
-/// during both batched prefill AND `m == 1` decode (Class 3 Oversized Dense, e.g. 30B on 16 GiB
-/// VRAM at `0.0 MiB` WDDM spill!).
-struct GpuStreamStaging {
+/// 2-slot double-buffered asynchronous PCIe ring (`DenseLayerStreamRing`) for streaming
+/// RAM-resident overflow dense layers through the GPU with overlapped `dma_stream` H2D ||
+/// compute `stream` GEMM/GEMV synchronized solely by GPU `CudaEvent`s (`0.0 MiB` WDDM spill!).
+struct DenseLayerStreamRing {
     d_weight: CudaDeviceBuffer,
-    /// Optional second staging buffer enabling ping-pong double-buffered H2D/compute overlap.
+    /// Second weight staging slot enabling true ping-pong double-buffered async H2D/compute overlap.
     d_weight_b: Option<CudaDeviceBuffer>,
-    use_buf_b: bool,
+    dma_stream: Option<CudaStream>,
+    h2d_done: [Option<CudaEvent>; 2],
+    compute_done: [Option<CudaEvent>; 2],
+    /// Keeps host weight backing buffers alive across asynchronous `cuMemcpyHtoDAsync_v2`.
+    in_flight_host: [Option<Arc<Vec<u8>>>; 2],
+    next_slot: usize,
     d_tmp_k_cache: CudaDeviceBuffer,
     d_tmp_v_cache: CudaDeviceBuffer,
     d_norm_tmp: CudaDeviceBuffer,
@@ -146,6 +218,137 @@ struct GpuStreamStaging {
     host_kv_f32_tmp: Vec<f32>,
 }
 
+impl DenseLayerStreamRing {
+    #[inline]
+    fn has_double_buffer(&self) -> bool {
+        self.d_weight_b.is_some()
+            && self.dma_stream.is_some()
+            && self.h2d_done[0].is_some()
+            && self.h2d_done[1].is_some()
+            && self.compute_done[0].is_some()
+            && self.compute_done[1].is_some()
+    }
+
+    #[inline]
+    fn slot_buf(&self, slot: usize) -> &CudaDeviceBuffer {
+        if slot == 1 {
+            self.d_weight_b.as_ref().unwrap_or(&self.d_weight)
+        } else {
+            &self.d_weight
+        }
+    }
+
+    #[inline]
+    fn take_next_slot(&mut self) -> usize {
+        if self.d_weight_b.is_some() {
+            let s = self.next_slot & 1;
+            self.next_slot ^= 1;
+            s
+        } else {
+            0
+        }
+    }
+
+    /// Enqueues an asynchronous H2D upload of `bytes` into `slot` on `dma_stream` (waiting only
+    /// on `compute_done[slot]` on GPU — ZERO host sync!) and records `h2d_done[slot]`.
+    fn enqueue_h2d_slot(
+        &mut self,
+        ctx: &CudaContext,
+        slot: usize,
+        bytes: Arc<Vec<u8>>,
+    ) -> Result<CudaDevicePtr, String> {
+        let dev_buf = self.slot_buf(slot);
+        if bytes.len() > dev_buf.len() {
+            return Err(format!(
+                "streamed matrix {}B exceeds DenseLayerStreamRing slot[{slot}] {}B",
+                bytes.len(),
+                dev_buf.len()
+            ));
+        }
+        let dev_ptr = dev_buf.dev_ptr();
+        if let (Some(ref dma), Some(ref h2d_ev), Some(ref comp_ev)) = (
+            &self.dma_stream,
+            &self.h2d_done[slot],
+            &self.compute_done[slot],
+        ) {
+            // Wait on GPU for prior compute using `slot` to finish before overwriting it.
+            dma.wait_event(comp_ev)
+                .map_err(|e| format!("DenseLayerStreamRing dma wait compute_done: {e}"))?;
+            // Ensure previous host buffer on this slot is no longer read by DMA before dropping.
+            if self.in_flight_host[slot].is_some() {
+                h2d_ev
+                    .synchronize()
+                    .map_err(|e| format!("DenseLayerStreamRing h2d_ev sync: {e}"))?;
+                self.in_flight_host[slot] = None;
+            }
+            ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+            ctx.driver()
+                .check("cuMemcpyHtoDAsync_v2", unsafe {
+                    (ctx.driver().cu_memcpy_htod_async_v2)(
+                        dev_ptr.as_raw(),
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len(),
+                        dma.raw().as_raw(),
+                    )
+                })
+                .map_err(|e| format!("DenseLayerStreamRing h2d async: {e}"))?;
+            dma.record_event(h2d_ev)
+                .map_err(|e| format!("DenseLayerStreamRing record h2d_done: {e}"))?;
+            self.in_flight_host[slot] = Some(bytes);
+        } else {
+            memcpy_h2d_sync(ctx, dev_ptr, &bytes)?;
+        }
+        Ok(dev_ptr)
+    }
+
+    /// Makes compute `stream` wait on `h2d_done[slot]` on GPU (zero host sync!).
+    fn compute_wait_h2d(
+        &self,
+        ctx: &CudaContext,
+        compute_stream: CudaStreamHandle,
+        slot: usize,
+    ) -> Result<(), String> {
+        if let Some(ref h2d_ev) = self.h2d_done[slot] {
+            ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+            ctx.driver()
+                .check("cuStreamWaitEvent", unsafe {
+                    (ctx.driver().cu_stream_wait_event)(compute_stream.as_raw(), h2d_ev.raw(), 0)
+                })
+                .map_err(|e| format!("DenseLayerStreamRing compute wait h2d_done: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Records `compute_done[slot]` on compute `stream` so `dma_stream` can recycle `slot`.
+    fn record_compute_done(
+        &self,
+        ctx: &CudaContext,
+        compute_stream: CudaStreamHandle,
+        slot: usize,
+    ) -> Result<(), String> {
+        if let Some(ref comp_ev) = self.compute_done[slot] {
+            ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+            ctx.driver()
+                .check("cuEventRecord", unsafe {
+                    (ctx.driver().cu_event_record)(comp_ev.raw(), compute_stream.as_raw())
+                })
+                .map_err(|e| format!("DenseLayerStreamRing record compute_done: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn drain_dma_host_refs(&mut self) {
+        for slot in 0..2 {
+            if self.in_flight_host[slot].is_some() {
+                if let Some(ref h2d_ev) = self.h2d_done[slot] {
+                    let _ = h2d_ev.synchronize();
+                }
+                self.in_flight_host[slot] = None;
+            }
+        }
+    }
+}
+
 /// Plan-specialized hybrid GPU+CPU runtime for standard GQA/Dense/MoE/Hybrid architectures.
 pub struct StandardGpuRuntime {
     ctx: Arc<CudaContext>,
@@ -156,9 +359,20 @@ pub struct StandardGpuRuntime {
     lm_head: Option<GpuMatrix2d>,
     moe_pool: GpuMoeExpertPool,
     gpu_moe_layer_count: usize,
+    gpu_moe_resident_layer_count: usize,
     scratch: GpuStdScratch,
     prefill_batch_cap: usize,
-    stream_staging: Option<GpuStreamStaging>,
+    stream_staging: Option<DenseLayerStreamRing>,
+    /// Bounded LRU CUDA Graph cache (`m in {1, 2, 4, 8}`) for fit-in-VRAM trunks.
+    graph_cache: CudaGraphBucketCache,
+    graph_stream: Option<CudaStream>,
+    graph_plan_id: u64,
+    graph_captures: AtomicU64,
+    graph_replays: AtomicU64,
+    /// Host synchronization telemetry per decode token.
+    total_decode_host_syncs: AtomicU64,
+    total_decode_tokens: AtomicU64,
+    last_decode_host_syncs: AtomicU64,
     host_hidden_batch: Vec<f32>,
     host_pos_batch: Vec<u32>,
     max_seq_len: usize,
@@ -179,7 +393,32 @@ fn is_iq_lut_quant(q: QuantFormat) -> bool {
             | QuantFormat::IQ2S
             | QuantFormat::IQ3XXS
             | QuantFormat::IQ3S
+            | QuantFormat::IQ4NL
+            | QuantFormat::IQ4XS
     )
+}
+
+#[inline]
+fn memcpy_h2d_async(
+    ctx: &CudaContext,
+    dst: CudaDevicePtr,
+    src: &[u8],
+    stream: CudaStreamHandle,
+) -> Result<(), String> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    ctx.make_current().map_err(|e| format!("make_current: {e}"))?;
+    ctx.driver()
+        .check("cuMemcpyHtoDAsync_v2", unsafe {
+            (ctx.driver().cu_memcpy_htod_async_v2)(
+                dst.as_raw(),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.as_raw(),
+            )
+        })
+        .map_err(|e| format!("cuMemcpyHtoDAsync_v2: {e}"))
 }
 
 #[inline]
@@ -387,6 +626,9 @@ impl StandardGpuRuntime {
         let mut max_ffn = d_emb;
         let mut max_nh = 1usize;
         let mut max_hd = 64usize;
+        let mut max_n_experts = 0usize;
+        let mut max_moe_ed = 0usize;
+        let mut has_dense_fused = false;
         for l in &contract.layers {
             if let ValidatedMixer::Gqa(g) = &l.mixer {
                 max_q = max_q.max(g.n_head * g.key_head_dim);
@@ -394,21 +636,39 @@ impl StandardGpuRuntime {
                 max_nh = max_nh.max(g.n_head);
                 max_hd = max_hd.max(g.key_head_dim);
             }
-            if let ValidatedFfn::Dense { binding, .. } = &l.ffn {
-                let fd = match *binding {
-                    DenseFfnBinding::Split { ffn_dim, .. }
-                    | DenseFfnBinding::FusedGateUp { ffn_dim, .. } => ffn_dim,
-                };
-                max_ffn = max_ffn.max(fd);
+            match &l.ffn {
+                ValidatedFfn::Dense { binding, .. } => {
+                    let fd = match *binding {
+                        DenseFfnBinding::Split { ffn_dim, .. } => ffn_dim,
+                        DenseFfnBinding::FusedGateUp { ffn_dim, .. } => {
+                            has_dense_fused = true;
+                            ffn_dim
+                        }
+                    };
+                    max_ffn = max_ffn.max(fd);
+                }
+                ValidatedFfn::Moe {
+                    n_experts,
+                    expert_dim,
+                    shared,
+                    ..
+                } => {
+                    max_n_experts = max_n_experts.max(*n_experts);
+                    max_moe_ed = max_moe_ed.max(*expert_dim);
+                    if let Some(sh) = shared {
+                        max_ffn = max_ffn.max(sh.shared_dim);
+                    }
+                }
             }
         }
 
         // Reserve fixed GPU scratch buffers FIRST (try batched prefill cap 256 -> 128 -> 64 -> 1)
         let split_o_elems = MAX_SPLITKV_SPLITS * max_nh * max_hd;
-        let split_lse_elems = MAX_SPLITKV_SPLITS * max_nh;
+        let split_lse_elems = MAX_SPLITKV_SPLITS * max_nh * 2;
+        let fused_extra = if has_dense_fused { 2 * max_ffn } else { 0 };
         let mut prefill_batch_cap = 0usize;
         for &cand in &[256usize, 128, 64, 1] {
-            let need = ((cand * (4 * d_emb + 3 * max_q + 2 * max_kv + 2 * max_ffn)
+            let need = ((cand * (4 * d_emb + 3 * max_q + 2 * max_kv + 2 * max_ffn + fused_extra)
                 + split_o_elems
                 + split_lse_elems
                 + max_pages
@@ -439,6 +699,53 @@ impl StandardGpuRuntime {
             .map_err(|e| format!("upload page_table: {e}"))?;
 
         let cap = prefill_batch_cap;
+        let moe_resident_scratch = if max_n_experts > 0 && max_moe_ed > 0 {
+            let need_moe_sc = ((cap * max_n_experts
+                + MOE_RESIDENT_MAX_HITS * 3
+                + MOE_RESIDENT_MAX_HITS * MOE_RESIDENT_MAX_BATCH
+                + 4
+                + MOE_RESIDENT_MAX_HITS * MOE_RESIDENT_MAX_BATCH * max_moe_ed
+                + cap * d_emb)
+                * 4) as u64;
+            if try_reserve_vram(need_moe_sc) {
+                match (
+                    alloc_f32(cap * max_n_experts),
+                    alloc_f32(MOE_RESIDENT_MAX_HITS),
+                    alloc_f32(MOE_RESIDENT_MAX_HITS),
+                    alloc_f32(MOE_RESIDENT_MAX_HITS),
+                    alloc_f32(MOE_RESIDENT_MAX_HITS * MOE_RESIDENT_MAX_BATCH),
+                    alloc_f32(4),
+                    alloc_f32(MOE_RESIDENT_MAX_HITS * MOE_RESIDENT_MAX_BATCH * max_moe_ed),
+                    alloc_f32(cap * d_emb),
+                ) {
+                    (
+                        Ok(d_router_logits),
+                        Ok(d_hit_expert_ids),
+                        Ok(d_hit_slot_ids),
+                        Ok(d_hit_token_masks),
+                        Ok(d_hit_weights),
+                        Ok(d_hit_count),
+                        Ok(d_moe_mid),
+                        Ok(d_shexp_out),
+                    ) => Some(GpuMoeResidentScratch {
+                        d_router_logits,
+                        d_hit_expert_ids,
+                        d_hit_slot_ids,
+                        d_hit_token_masks,
+                        d_hit_weights,
+                        d_hit_count,
+                        d_moe_mid,
+                        d_shexp_out,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut scratch = GpuStdScratch {
             d_hidden: alloc_f32(cap * d_emb)?,
             d_residual: alloc_f32(cap * d_emb)?,
@@ -451,6 +758,12 @@ impl StandardGpuRuntime {
             d_attn_gate: alloc_f32(cap * max_q)?,
             d_ffn_gate: alloc_f32(cap * max_ffn)?,
             d_ffn_up: alloc_f32(cap * max_ffn)?,
+            d_ffn_fused_gu: if has_dense_fused {
+                Some(alloc_f32(cap * 2 * max_ffn)?)
+            } else {
+                None
+            },
+            moe_resident: moe_resident_scratch,
             d_split_o: alloc_f32(split_o_elems)?,
             d_split_lse: alloc_f32(split_lse_elems)?,
             d_page_table,
@@ -497,7 +810,8 @@ impl StandardGpuRuntime {
                 cols: cols as u32,
                 quant: oflo_q,
                 layout: oflo_l,
-                use_iq_gemv: is_iq_lut_quant(quant) && oflo_l == OfloWeightLayout::Tile128Soa,
+                use_iq_gemv: is_iq_lut_quant(quant)
+                    && KernelDispatcher::gemv_iq_supports_cols(cols as u32),
             }))
         };
 
@@ -532,7 +846,10 @@ impl StandardGpuRuntime {
         let mut layers = Vec::with_capacity(contract.n_layer);
         let mut gpu_layer_count = 0usize;
         let mut gpu_moe_layer_count = 0usize;
+        let mut gpu_moe_resident_layer_count = 0usize;
         let mut budget_full = false;
+        let mut resident_slab_stage: Vec<u8> = Vec::new();
+        let can_try_moe_resident_global = scratch.moe_resident.is_some();
         for (il, layer) in contract.layers.iter().enumerate() {
             if let Some(ref range) = active_layers {
                 if !range.contains(&il) {
@@ -619,8 +936,8 @@ impl StandardGpuRuntime {
                 false
             };
 
-            let mut layer_reserve = |bytes: u64| -> bool {
-                if pre_reserved {
+            let mut reserve_layer_or_extra = |bytes: u64, force_extra: bool| -> bool {
+                if pre_reserved && !force_extra {
                     true
                 } else {
                     try_reserve_vram(bytes)
@@ -628,6 +945,7 @@ impl StandardGpuRuntime {
             };
 
             let try_layer = (|| -> Result<Option<GpuGqaDenseLayer>, String> {
+                let mut layer_reserve = |bytes: u64| -> bool { reserve_layer_or_extra(bytes, false) };
                 let Some(attn_norm) = upload_1d(layer.attn_norm, &mut layer_reserve)? else {
                     return Ok(None);
                 };
@@ -726,6 +1044,7 @@ impl StandardGpuRuntime {
                     NormKind::LayerNorm { bias: Some(bid), .. } => upload_1d(bid, &mut layer_reserve)?,
                     _ => None,
                 };
+                drop(layer_reserve);
                 let ffn = match &layer.ffn {
                     ValidatedFfn::Dense {
                         binding:
@@ -737,13 +1056,14 @@ impl StandardGpuRuntime {
                             },
                         ..
                     } => {
-                        let Some(ffn_gate) = upload_2d(*fg_id, &mut layer_reserve)? else {
+                        let mut dense_reserve = |bytes: u64| -> bool { reserve_layer_or_extra(bytes, false) };
+                        let Some(ffn_gate) = upload_2d(*fg_id, &mut dense_reserve)? else {
                             return Ok(None);
                         };
-                        let Some(ffn_up) = upload_2d(*fu_id, &mut layer_reserve)? else {
+                        let Some(ffn_up) = upload_2d(*fu_id, &mut dense_reserve)? else {
                             return Ok(None);
                         };
-                        let Some(ffn_down) = upload_2d(*fd_id, &mut layer_reserve)? else {
+                        let Some(ffn_down) = upload_2d(*fd_id, &mut dense_reserve)? else {
                             return Ok(None);
                         };
                         GpuLayerFfn::DenseSplit {
@@ -761,10 +1081,11 @@ impl StandardGpuRuntime {
                             },
                         ..
                     } => {
-                        let Some(gu) = upload_2d(*gate_up, &mut layer_reserve)? else {
+                        let mut dense_reserve = |bytes: u64| -> bool { reserve_layer_or_extra(bytes, false) };
+                        let Some(gu) = upload_2d(*gate_up, &mut dense_reserve)? else {
                             return Ok(None);
                         };
-                        let Some(dn) = upload_2d(*down, &mut layer_reserve)? else {
+                        let Some(dn) = upload_2d(*down, &mut dense_reserve)? else {
                             return Ok(None);
                         };
                         GpuLayerFfn::DenseFused {
@@ -773,7 +1094,207 @@ impl StandardGpuRuntime {
                             ffn_dim: *ffn_dim,
                         }
                     }
-                    ValidatedFfn::Moe { .. } => GpuLayerFfn::MoePool,
+                    ValidatedFfn::Moe {
+                        router_w,
+                        router_bias,
+                        router_cfg,
+                        experts,
+                        n_experts,
+                        expert_dim,
+                        swiglu_clamp_exp,
+                        shared,
+                        swiglu_clamp_shexp,
+                    } => {
+                        let gating_code = match router_cfg.gating_func {
+                            MoeGatingFunc::Softmax => Some(1u32),
+                            MoeGatingFunc::Sigmoid => Some(2u32),
+                            MoeGatingFunc::SqrtSoftplus => Some(4u32),
+                            _ => None,
+                        };
+                        let eligible_resident = can_try_moe_resident_global
+                            && layer.ffn_activation == FfnActivationKind::SwiGlu
+                            && *swiglu_clamp_exp == 0.0
+                            && *n_experts > 0
+                            && *n_experts <= 512
+                            && router_cfg.top_k > 0
+                            && router_cfg.top_k <= 16
+                            && gating_code.is_some()
+                            && shared.as_ref().is_none_or(|s| s.gate_inp_sigmoid.is_none());
+
+                        let mut resident_opt: Option<GpuMoeResidentLayer> = None;
+                        if eligible_resident {
+                            let load_exp = |eid: usize| -> Result<(LoadedMatrix2d, LoadedMatrix2d, LoadedMatrix2d), String> {
+                                match experts {
+                                    ExpertStorageBinding::Packed3D {
+                                        gate_exps,
+                                        up_exps,
+                                        down_exps,
+                                    } => Ok((
+                                        source.load_moe_packed_slice(*gate_exps, eid, *expert_dim)?,
+                                        source.load_moe_packed_slice(*up_exps, eid, *expert_dim)?,
+                                        source.load_moe_packed_slice(*down_exps, eid, d_emb)?,
+                                    )),
+                                    ExpertStorageBinding::UnfusedPerExpert {
+                                        gate_exps,
+                                        up_exps,
+                                        down_exps,
+                                    } => Ok((
+                                        source.load_2d_bytes(gate_exps[eid])?,
+                                        source.load_2d_bytes(up_exps[eid])?,
+                                        source.load_2d_bytes(down_exps[eid])?,
+                                    )),
+                                }
+                            };
+                            if let Ok(((g0, _, _, gq, gl), (u0, _, _, uq, ul), (d0, _, _, dq, dl))) =
+                                load_exp(0)
+                            {
+                                if gq == uq && gl == ul && ul == dl {
+                                    let up_offset = align_up_256(g0.len());
+                                    let down_offset = align_up_256(up_offset + u0.len());
+                                    let slot_stride = align_up_256(down_offset + d0.len());
+                                    let slab_total = (*n_experts) * slot_stride;
+                                    let router_est =
+                                        source.matrix_2d_byte_len(*router_w).unwrap_or((*n_experts * d_emb * 4) as u64);
+                                    let cache_dir_bytes = (*n_experts * 4) as u64;
+                                    let extra_need = (slab_total as u64) + router_est + cache_dir_bytes;
+                                    if reserve_layer_or_extra(extra_need, true) {
+                                        let mut extra_reserve = |bytes: u64| -> bool {
+                                            reserve_layer_or_extra(bytes, true)
+                                        };
+                                        if let (Ok(expert_slab_buf), Ok(cache_dir), Some(rw)) = (
+                                            CudaDeviceBuffer::alloc(Arc::clone(&ctx), slab_total.max(4)),
+                                            CudaDeviceBuffer::alloc(Arc::clone(&ctx), (*n_experts * 4).max(4)),
+                                            upload_2d(*router_w, &mut |_| true)?,
+                                        ) {
+                                            let rb = match router_bias {
+                                                Some(bid) => upload_1d(*bid, &mut extra_reserve)?,
+                                                None => None,
+                                            };
+                                            let sh_gpu = match shared {
+                                                Some(sh) => {
+                                                    if let (Some(sg), Some(su), Some(sd)) = (
+                                                        upload_2d(sh.gate, &mut extra_reserve)?,
+                                                        upload_2d(sh.up, &mut extra_reserve)?,
+                                                        upload_2d(sh.down, &mut extra_reserve)?,
+                                                    ) {
+                                                        Some(GpuMoeSharedExpert {
+                                                            gate: sg,
+                                                            up: su,
+                                                            down: sd,
+                                                            shared_dim: sh.shared_dim,
+                                                            swiglu_clamp: *swiglu_clamp_shexp,
+                                                        })
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                None => None,
+                                            };
+                                            if shared.is_none() || sh_gpu.is_some() {
+                                                let dir_bytes: Vec<u8> = (0..*n_experts as u32)
+                                                    .flat_map(|e| e.to_le_bytes())
+                                                    .collect();
+                                                let mut ok_upload =
+                                                    cache_dir.copy_from_host_sync(&dir_bytes).is_ok();
+                                                if ok_upload {
+                                                    resident_slab_stage.resize(slot_stride, 0);
+                                                    for eid in 0..*n_experts {
+                                                        let triple = if eid == 0 {
+                                                            Ok((g0.clone(), u0.clone(), d0.clone()))
+                                                        } else {
+                                                            load_exp(eid).map(|(a, b, c)| (a.0, b.0, c.0))
+                                                        };
+                                                        let Ok((gb, ub, db)) = triple else {
+                                                            ok_upload = false;
+                                                            break;
+                                                        };
+                                                        if gb.len() > up_offset
+                                                            || up_offset + ub.len() > down_offset
+                                                            || down_offset + db.len() > slot_stride
+                                                        {
+                                                            ok_upload = false;
+                                                            break;
+                                                        }
+                                                        resident_slab_stage[..gb.len()]
+                                                            .copy_from_slice(&gb);
+                                                        resident_slab_stage
+                                                            [up_offset..up_offset + ub.len()]
+                                                            .copy_from_slice(&ub);
+                                                        resident_slab_stage
+                                                            [down_offset..down_offset + db.len()]
+                                                            .copy_from_slice(&db);
+                                                        let dst_ptr = expert_slab_buf
+                                                            .dev_ptr()
+                                                            .offset((eid * slot_stride) as u64);
+                                                        if memcpy_h2d_sync(
+                                                            &ctx,
+                                                            dst_ptr,
+                                                            &resident_slab_stage[..slot_stride],
+                                                        )
+                                                        .is_err()
+                                                        {
+                                                            ok_upload = false;
+                                                            break;
+                                                        }
+                                                        match experts {
+                                                            ExpertStorageBinding::Packed3D {
+                                                                gate_exps,
+                                                                up_exps,
+                                                                down_exps,
+                                                            } => {
+                                                                source.evict_host_moe_slice(*gate_exps, eid);
+                                                                source.evict_host_moe_slice(*up_exps, eid);
+                                                                source.evict_host_moe_slice(*down_exps, eid);
+                                                            }
+                                                            ExpertStorageBinding::UnfusedPerExpert {
+                                                                gate_exps,
+                                                                up_exps,
+                                                                down_exps,
+                                                            } => {
+                                                                source.evict_host_2d(gate_exps[eid]);
+                                                                source.evict_host_2d(up_exps[eid]);
+                                                                source.evict_host_2d(down_exps[eid]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if ok_upload {
+                                                    resident_opt = Some(GpuMoeResidentLayer {
+                                                        router_w: rw,
+                                                        router_bias: rb,
+                                                        cache_dir,
+                                                        expert_slab_buf,
+                                                        expert_slot_stride: slot_stride as u64,
+                                                        up_offset: up_offset as u64,
+                                                        down_offset: down_offset as u64,
+                                                        n_experts: *n_experts as u32,
+                                                        top_k: router_cfg.top_k as u32,
+                                                        expert_dim: *expert_dim as u32,
+                                                        gating_func_code: gating_code.unwrap(),
+                                                        n_groups: router_cfg.n_groups as u32,
+                                                        topk_groups: router_cfg.topk_groups as u32,
+                                                        norm_topk_prob: u32::from(
+                                                            router_cfg.norm_topk_prob,
+                                                        ),
+                                                        routed_scaling_factor: router_cfg
+                                                            .routed_scaling_factor,
+                                                        gate_up_quant: OfloQuantFormat::from(gq),
+                                                        down_quant: OfloQuantFormat::from(dq),
+                                                        weight_layout: to_oflo_layout(gl),
+                                                        shared: sh_gpu,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match resident_opt {
+                            Some(res) => GpuLayerFfn::MoeResident(Box::new(res)),
+                            None => GpuLayerFfn::MoePool,
+                        }
+                    }
                 };
                 let k_cache = CudaDeviceBuffer::alloc(Arc::clone(&ctx), kv_bytes_each)
                     .map_err(|e| format!("alloc k_cache: {e}"))?;
@@ -807,8 +1328,10 @@ impl StandardGpuRuntime {
 
             match try_layer {
                 Some(gpu_l) => {
-                    if matches!(gpu_l.ffn, GpuLayerFfn::MoePool) {
-                        gpu_moe_layer_count += 1;
+                    match gpu_l.ffn {
+                        GpuLayerFfn::MoePool => gpu_moe_layer_count += 1,
+                        GpuLayerFfn::MoeResident(_) => gpu_moe_resident_layer_count += 1,
+                        _ => {}
                     }
                     gpu_layer_count += 1;
                     layers.push(Some(gpu_l));
@@ -820,22 +1343,28 @@ impl StandardGpuRuntime {
             }
         }
 
-        // Initialize shared GDDR7 MoE expert slab pool for Class 2 Regular MoE & Class 4 Oversized MoE
-        let has_any_moe = contract
+        // Initialize shared 3-tier GDDR7 MoE expert slab pool ONLY when any MoE layer fell back
+        // to `GpuLayerFfn::MoePool` or CPU overflow (fit-in-VRAM `MoeResident` layers already own
+        // 100% of their contiguous expert slabs in GDDR7 with zero duplicate memory!).
+        let needs_moe_pool = contract
             .layers
             .iter()
             .enumerate()
             .any(|(il, l)| {
                 active_layers.as_ref().is_none_or(|r| r.contains(&il))
                     && matches!(l.ffn, ValidatedFfn::Moe { .. })
+                    && !matches!(
+                        layers[il].as_ref().map(|gl| &gl.ffn),
+                        Some(GpuLayerFfn::MoeResident(_))
+                    )
             });
-        let moe_pool = if has_any_moe {
+        let moe_pool = if needs_moe_pool {
             let adapter = PreloadMoeAdapter(source);
             GpuMoeExpertPool::try_init_for_contract(
                 Arc::clone(&ctx),
                 contract,
                 active_layers.clone(),
-                10.0,
+                0.25,
                 &adapter,
                 &mut try_reserve_vram,
             )
@@ -843,9 +1372,9 @@ impl StandardGpuRuntime {
             GpuMoeExpertPool::empty()
         };
 
-        // Allocate double-buffered PCIe staging when overflow dense layers exist and fit
-        // cleanly inside remaining WddmVramBudget (guarantees 0.0 MiB WDDM spill!).
-        let mut stream_staging: Option<GpuStreamStaging> = None;
+        // Allocate 2-slot double-buffered async `DenseLayerStreamRing` when overflow dense layers
+        // exist and fit cleanly inside remaining WddmVramBudget (`0.0 MiB` WDDM spill!).
+        let mut stream_staging: Option<DenseLayerStreamRing> = None;
         if gpu_layer_count < contract.n_layer {
             let mut max_overflow_2d = 0u64;
             let mut max_overflow_kv = 0usize;
@@ -919,16 +1448,30 @@ impl StandardGpuRuntime {
                         alloc_f32(max_kv),
                         alloc_f32(d_emb),
                     ) {
-                        // Optional ping-pong second buffer for double-buffered async H2D
+                        // Optional ping-pong second buffer + dedicated non-blocking DMA stream &
+                        // GPU events for 2-slot double-buffered async `DenseLayerStreamRing`!
                         let d_weight_b = if try_reserve_vram(max_overflow_2d) {
                             CudaDeviceBuffer::alloc(Arc::clone(&ctx), max_overflow_2d as usize).ok()
                         } else {
                             None
                         };
-                        stream_staging = Some(GpuStreamStaging {
+                        let dma_stream = CudaStream::new(Arc::clone(&ctx)).ok();
+                        let h2d_done = [
+                            CudaEvent::new(Arc::clone(&ctx), false).ok(),
+                            CudaEvent::new(Arc::clone(&ctx), false).ok(),
+                        ];
+                        let compute_done = [
+                            CudaEvent::new(Arc::clone(&ctx), false).ok(),
+                            CudaEvent::new(Arc::clone(&ctx), false).ok(),
+                        ];
+                        stream_staging = Some(DenseLayerStreamRing {
                             d_weight,
                             d_weight_b,
-                            use_buf_b: false,
+                            dma_stream,
+                            h2d_done,
+                            compute_done,
+                            in_flight_host: [None, None],
+                            next_slot: 0,
                             d_tmp_k_cache,
                             d_tmp_v_cache,
                             d_norm_tmp,
@@ -947,13 +1490,20 @@ impl StandardGpuRuntime {
             }
         }
 
+        let graph_stream = CudaStream::new(Arc::clone(&ctx)).ok();
+        let graph_plan_id = ((contract.n_layer as u64) << 32)
+            ^ ((contract.d_emb as u64) << 16)
+            ^ (contract.vocab_size as u64)
+            ^ ((gpu_layer_count as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
         eprintln!(
-            "[oflo-engine] StandardGpuRuntime: {gpu_layer_count}/{} layers (moe_gpu_layers={gpu_moe_layer_count}, moe_pool_slots={}) + lm_head={} resident in GDDR7 VRAM (max_seq_len={max_seq_len}, prefill_cap={prefill_batch_cap}, stream_staging={}, double_buf={})",
+            "[oflo-engine] StandardGpuRuntime: {gpu_layer_count}/{} layers (moe_resident_layers={gpu_moe_resident_layer_count}, moe_pool_layers={gpu_moe_layer_count}, moe_pool_slots={}) + lm_head={} resident in GDDR7 VRAM (max_seq_len={max_seq_len}, prefill_cap={prefill_batch_cap}, stream_ring={}, double_buf={}, graph_stream={})",
             contract.n_layer,
             moe_pool.capacity(),
             lm_head.is_some(),
             stream_staging.is_some(),
-            stream_staging.as_ref().is_some_and(|s| s.d_weight_b.is_some()),
+            stream_staging.as_ref().is_some_and(|s| s.has_double_buffer()),
+            graph_stream.is_some(),
         );
 
         let cpu_scratch = CpuTypedScratch::new(contract, max_seq_len);
@@ -966,9 +1516,18 @@ impl StandardGpuRuntime {
             lm_head,
             moe_pool,
             gpu_moe_layer_count,
+            gpu_moe_resident_layer_count,
             scratch,
             prefill_batch_cap,
             stream_staging,
+            graph_cache: CudaGraphBucketCache::new(),
+            graph_stream,
+            graph_plan_id,
+            graph_captures: AtomicU64::new(0),
+            graph_replays: AtomicU64::new(0),
+            total_decode_host_syncs: AtomicU64::new(0),
+            total_decode_tokens: AtomicU64::new(0),
+            last_decode_host_syncs: AtomicU64::new(0),
             host_hidden_batch: Vec::new(),
             host_pos_batch: Vec::new(),
             max_seq_len,
@@ -988,6 +1547,96 @@ impl StandardGpuRuntime {
 
     pub fn moe_pool_capacity(&self) -> usize {
         self.moe_pool.capacity()
+    }
+
+    /// Mean host synchronizations per decode token (`<= 2` on fit-in-VRAM CUDA Graph trunks).
+    #[inline]
+    pub fn host_syncs_per_decode_token(&self) -> f64 {
+        let toks = self.total_decode_tokens.load(Ordering::Relaxed);
+        if toks == 0 {
+            0.0
+        } else {
+            (self.total_decode_host_syncs.load(Ordering::Relaxed) as f64) / (toks as f64)
+        }
+    }
+
+    #[inline]
+    pub fn last_decode_host_syncs(&self) -> u64 {
+        self.last_decode_host_syncs.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn graph_replays(&self) -> u64 {
+        self.graph_replays.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn graph_captures(&self) -> u64 {
+        self.graph_captures.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn has_double_buffered_stream_ring(&self) -> bool {
+        self.stream_staging
+            .as_ref()
+            .is_some_and(|s| s.has_double_buffer())
+    }
+
+    #[inline]
+    fn can_replay_cuda_graph(
+        &self,
+        dispatcher: &KernelDispatcher,
+        contract: &ValidatedModelContract,
+        m: usize,
+        need_lm_head: bool,
+    ) -> bool {
+        if !matches!(m, 1 | 2 | 4 | 8) || m > self.prefill_batch_cap {
+            return false;
+        }
+        if self.graph_stream.is_none()
+            || self.gpu_layer_count != contract.n_layer
+            || self.gpu_moe_layer_count != 0
+            || self.active_layers.is_some()
+        {
+            return false;
+        }
+        if need_lm_head
+            && (self.output_norm.is_none()
+                || self.lm_head.is_none()
+                || self.scratch.d_logits.is_none())
+        {
+            return false;
+        }
+        if dispatcher
+            .library()
+            .table()
+            .flash_attn_decode_splitkv_posdev
+            .is_none()
+        {
+            return false;
+        }
+        // When any layer uses `MoeResident`, verify grouped MoE kernels + scratch are loaded.
+        if self.gpu_moe_resident_layer_count > 0 {
+            let tbl = dispatcher.library().table();
+            if self.scratch.moe_resident.is_none()
+                || tbl.moe_router_mailbox_v2.is_none()
+                || tbl.moe_grouped_gate_up_swiglu.is_none()
+                || tbl.moe_grouped_down_canonical.is_none()
+            {
+                return false;
+            }
+        }
+        // Ensure zero runtime allocations inside capture (DenseFused requires pre-allocated scratch).
+        let has_unbacked_fused = self.layers.iter().any(|opt| {
+            matches!(
+                opt,
+                Some(GpuGqaDenseLayer {
+                    ffn: GpuLayerFfn::DenseFused { .. },
+                    ..
+                })
+            ) && self.scratch.d_ffn_fused_gu.is_none()
+        });
+        !has_unbacked_fused
     }
 
     pub fn rollback_seq(&mut self, contract: &ValidatedModelContract, seq_id: u32, new_kv_len: usize) {
@@ -1080,11 +1729,119 @@ impl StandardGpuRuntime {
             &self.cpu_scratch.hidden[..d_emb],
         );
 
+        // Fit-in-VRAM CUDA Graph fast path (`m = 1` bucket): uploads embedding + pos asynchronously,
+        // captures/replays all layers + optional LM head in ONE `cuGraphLaunch` via device-indirect
+        // `oflo_flash_attn_decode_splitkv_posdev_sm120` -> 1 host sync per decode token!
+        if tap.is_none() && self.can_replay_cuda_graph(dispatcher, contract, 1, compute_lm_head) {
+            let gstream = self.graph_stream.as_ref().unwrap();
+            let graw = gstream.raw();
+            let pos_u32 = pos as u32;
+            let h_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.cpu_scratch.hidden.as_ptr() as *const u8,
+                    d_emb * 4,
+                )
+            };
+            memcpy_h2d_async(&self.ctx, self.scratch.d_positions.dev_ptr(), &pos_u32.to_le_bytes(), graw)?;
+            memcpy_h2d_async(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes, graw)?;
+
+            let plan_id = if compute_lm_head {
+                self.graph_plan_id
+            } else {
+                self.graph_plan_id ^ 1
+            };
+            let key = GraphBucketKey { plan_id, batch_m: 1 };
+            let was_cached = self.graph_cache.get(key).is_some();
+            let graph = self
+                .graph_cache
+                .get_or_capture(key, gstream, || {
+                    for il in 0..contract.n_layer {
+                        let layer = &contract.layers[il];
+                        let gpu_l = self.layers[il].as_ref().unwrap();
+                        execute_gpu_gqa_dense_layer_graph(
+                            &self.ctx,
+                            dispatcher,
+                            graw,
+                            layer,
+                            gpu_l,
+                            &self.scratch,
+                            d_emb,
+                        )
+                        .map_err(oflo_cuda::CudaError::InvalidArgument)?;
+                    }
+                    if compute_lm_head {
+                        let out_norm = self.output_norm.as_ref().unwrap();
+                        let lm_head = self.lm_head.as_ref().unwrap();
+                        let d_logits = self.scratch.d_logits.as_ref().unwrap();
+                        unsafe {
+                            launch_norm_gpu(
+                                dispatcher,
+                                graw,
+                                self.scratch.d_hidden.dev_ptr(),
+                                out_norm.dev_ptr(),
+                                self.output_norm_bias.as_ref().map(|b| b.dev_ptr()),
+                                self.scratch.d_normed.dev_ptr(),
+                                1,
+                                d_emb as u32,
+                                contract.output_norm_kind,
+                            )
+                            .map_err(oflo_cuda::CudaError::InvalidArgument)?;
+                            launch_gemv(
+                                dispatcher,
+                                graw,
+                                lm_head,
+                                self.scratch.d_normed.dev_ptr(),
+                                d_logits.dev_ptr(),
+                            )
+                            .map_err(oflo_cuda::CudaError::InvalidArgument)?;
+                            if (contract.logit_scale - 1.0).abs() > 0.0
+                                || contract.final_logit_softcap > 0.0
+                            {
+                                dispatcher.logit_scale_softcap_f32(
+                                    graw,
+                                    d_logits.dev_ptr(),
+                                    d_logits.dev_ptr(),
+                                    contract.vocab_size as u32,
+                                    contract.logit_scale,
+                                    contract.final_logit_softcap,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("StandardGpuRuntime CUDA Graph capture (m=1): {e}"))?;
+            if !was_cached {
+                self.graph_captures.fetch_add(1, Ordering::Relaxed);
+            }
+            graph
+                .launch(gstream)
+                .map_err(|e| format!("StandardGpuRuntime CUDA Graph launch (m=1): {e}"))?;
+            self.graph_replays.fetch_add(1, Ordering::Relaxed);
+            gstream
+                .synchronize()
+                .map_err(|e| format!("StandardGpuRuntime graph sync (m=1): {e}"))?;
+            if compute_lm_head {
+                let d_logits = self.scratch.d_logits.as_ref().unwrap();
+                let l_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        logits_out.as_mut_ptr() as *mut u8,
+                        contract.vocab_size * 4,
+                    )
+                };
+                d_logits
+                    .copy_to_host_sync(l_bytes)
+                    .map_err(|e| format!("download graph logits: {e}"))?;
+                self.last_decode_host_syncs.store(1, Ordering::Relaxed);
+                self.total_decode_host_syncs.fetch_add(1, Ordering::Relaxed);
+                self.total_decode_tokens.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+
+        let mut token_syncs = 0u64;
         let pos_u32 = pos as u32;
-        self.scratch
-            .d_positions
-            .copy_from_host_sync(&pos_u32.to_le_bytes())
-            .map_err(|e| format!("upload pos: {e}"))?;
+        memcpy_h2d_async(&self.ctx, self.scratch.d_positions.dev_ptr(), &pos_u32.to_le_bytes(), stream)?;
 
         let active_layers_clone = self.active_layers.clone();
         let cpu_state = self
@@ -1105,10 +1862,7 @@ impl StandardGpuRuntime {
                             d_emb * 4,
                         )
                     };
-                    self.scratch
-                        .d_hidden
-                        .copy_from_host_sync(h_bytes)
-                        .map_err(|e| format!("upload hidden: {e}"))?;
+                    memcpy_h2d_async(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes, stream)?;
                     on_gpu = true;
                 }
                 match &gpu_l.ffn {
@@ -1125,6 +1879,7 @@ impl StandardGpuRuntime {
                         )?;
                         // Sync post-attention hidden to host and run MoE FFN via shared GDDR7 GpuMoeExpertPool
                         sync_stream(&self.ctx, stream)?;
+                        token_syncs += 1;
                         let h_bytes = unsafe {
                             std::slice::from_raw_parts_mut(
                                 self.cpu_scratch.hidden.as_mut_ptr() as *mut u8,
@@ -1163,7 +1918,9 @@ impl StandardGpuRuntime {
                         )?;
                         apply_post_ffn_residual_cpu(layer, weights, &mut self.cpu_scratch, d_emb)?;
                     }
-                    GpuLayerFfn::DenseSplit { .. } | GpuLayerFfn::DenseFused { .. } => {
+                    GpuLayerFfn::DenseSplit { .. }
+                    | GpuLayerFfn::DenseFused { .. }
+                    | GpuLayerFfn::MoeResident(_) => {
                         execute_gpu_gqa_dense_layer(
                             &self.ctx,
                             dispatcher,
@@ -1178,7 +1935,8 @@ impl StandardGpuRuntime {
                 }
             } else {
                 if on_gpu {
-                    self.ctx.synchronize().map_err(|e| format!("cuda sync: {e}"))?;
+                    sync_stream(&self.ctx, stream)?;
+                    token_syncs += 1;
                     let h_bytes = unsafe {
                         std::slice::from_raw_parts_mut(
                             self.cpu_scratch.hidden.as_mut_ptr() as *mut u8,
@@ -1204,9 +1962,7 @@ impl StandardGpuRuntime {
 
         if !compute_lm_head {
             if on_gpu {
-                self.ctx
-                    .synchronize()
-                    .map_err(|e| format!("cuda prefill sync: {e}"))?;
+                sync_stream(&self.ctx, stream)?;
             }
             return Ok(());
         }
@@ -1222,26 +1978,20 @@ impl StandardGpuRuntime {
                         d_emb * 4,
                     )
                 };
-                self.scratch
-                    .d_hidden
-                    .copy_from_host_sync(h_bytes)
-                    .map_err(|e| format!("upload final hidden: {e}"))?;
+                memcpy_h2d_async(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes, stream)?;
             }
             unsafe {
-                dispatcher
-                    .rmsnorm_f32(
-                        stream,
-                        self.scratch.d_hidden.dev_ptr(),
-                        CudaDevicePtr::null(),
-                        out_norm.dev_ptr(),
-                        self.scratch.d_normed.dev_ptr(),
-                        CudaDevicePtr::null(),
-                        1,
-                        d_emb as u32,
-                        contract.output_norm_spec.eps,
-                        contract.output_norm_spec.weight_offset,
-                    )
-                    .map_err(|e| format!("gpu output rmsnorm: {e}"))?;
+                launch_norm_gpu(
+                    dispatcher,
+                    stream,
+                    self.scratch.d_hidden.dev_ptr(),
+                    out_norm.dev_ptr(),
+                    self.output_norm_bias.as_ref().map(|b| b.dev_ptr()),
+                    self.scratch.d_normed.dev_ptr(),
+                    1,
+                    d_emb as u32,
+                    contract.output_norm_kind,
+                )?;
                 launch_gemv(
                     dispatcher,
                     stream,
@@ -1262,9 +2012,8 @@ impl StandardGpuRuntime {
                         .map_err(|e| format!("gpu logit softcap: {e}"))?;
                 }
             }
-            self.ctx
-                .synchronize()
-                .map_err(|e| format!("cuda final sync: {e}"))?;
+            sync_stream(&self.ctx, stream)?;
+            token_syncs += 1;
             let l_bytes = unsafe {
                 std::slice::from_raw_parts_mut(
                     logits_out.as_mut_ptr() as *mut u8,
@@ -1276,7 +2025,8 @@ impl StandardGpuRuntime {
                 .map_err(|e| format!("download logits: {e}"))?;
         } else {
             if on_gpu {
-                self.ctx.synchronize().map_err(|e| format!("cuda sync: {e}"))?;
+                sync_stream(&self.ctx, stream)?;
+                token_syncs += 1;
                 let h_bytes = unsafe {
                     std::slice::from_raw_parts_mut(
                         self.cpu_scratch.hidden.as_mut_ptr() as *mut u8,
@@ -1304,6 +2054,12 @@ impl StandardGpuRuntime {
                 contract.final_logit_softcap,
             );
         }
+
+        self.last_decode_host_syncs
+            .store(token_syncs, Ordering::Relaxed);
+        self.total_decode_host_syncs
+            .fetch_add(token_syncs, Ordering::Relaxed);
+        self.total_decode_tokens.fetch_add(1, Ordering::Relaxed);
 
         emit_parity_tap(
             tap,
@@ -1383,12 +2139,9 @@ impl StandardGpuRuntime {
 
         let force_fp32 = force_fp32_prefill();
         let active_layers_clone = self.active_layers.clone();
-        let cpu_state = self
-            .cpu_states
-            .entry(seq_id)
-            .or_insert_with(|| {
-                CpuTypedState::new_for_layer_range(contract, self.max_seq_len, active_layers_clone)
-            });
+        self.cpu_states.entry(seq_id).or_insert_with(|| {
+            CpuTypedState::new_for_layer_range(contract, self.max_seq_len, active_layers_clone)
+        });
 
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -1427,7 +2180,138 @@ impl StandardGpuRuntime {
             let pos_bytes = unsafe {
                 std::slice::from_raw_parts(self.host_pos_batch.as_ptr() as *const u8, m * 4)
             };
-            memcpy_h2d_sync(&self.ctx, self.scratch.d_positions.dev_ptr(), pos_bytes)?;
+
+            // Fit-in-VRAM CUDA Graph replay for speculative decode buckets `m in {2, 4, 8}`!
+            if matches!(m, 2 | 4 | 8)
+                && self.can_replay_cuda_graph(dispatcher, contract, m, false)
+            {
+                let gstream = self.graph_stream.as_ref().unwrap();
+                let graw = gstream.raw();
+                let h_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        self.host_hidden_batch.as_ptr() as *const u8,
+                        m * d_emb * 4,
+                    )
+                };
+                memcpy_h2d_async(&self.ctx, self.scratch.d_positions.dev_ptr(), pos_bytes, graw)?;
+                memcpy_h2d_async(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes, graw)?;
+
+                let key = GraphBucketKey {
+                    plan_id: self.graph_plan_id ^ 0x100,
+                    batch_m: m as u32,
+                };
+                let was_cached = self.graph_cache.get(key).is_some();
+                let graph = self
+                    .graph_cache
+                    .get_or_capture(key, gstream, || {
+                        for il in 0..contract.n_layer {
+                            let layer = &contract.layers[il];
+                            let gpu_l = self.layers[il].as_ref().unwrap();
+                            execute_gpu_gqa_dense_layer_batch_graph(
+                                &self.ctx,
+                                dispatcher,
+                                graw,
+                                layer,
+                                gpu_l,
+                                &self.scratch,
+                                d_emb,
+                                m,
+                                force_fp32,
+                            )
+                            .map_err(oflo_cuda::CudaError::InvalidArgument)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| format!("StandardGpuRuntime CUDA Graph capture (m={m}): {e}"))?;
+                if !was_cached {
+                    self.graph_captures.fetch_add(1, Ordering::Relaxed);
+                }
+                graph
+                    .launch(gstream)
+                    .map_err(|e| format!("StandardGpuRuntime CUDA Graph launch (m={m}): {e}"))?;
+                self.graph_replays.fetch_add(1, Ordering::Relaxed);
+
+                let need_chunk_logits = compute_lm_head && (return_all_logits || is_last_chunk);
+                if !need_chunk_logits {
+                    gstream
+                        .synchronize()
+                        .map_err(|e| format!("graph bucket sync (m={m}): {e}"))?;
+                    offset += m;
+                    continue;
+                }
+                let first_logit_t = if return_all_logits { 0 } else { m - 1 };
+                if let (Some(ref out_norm), Some(ref lm_head), Some(ref d_logits)) =
+                    (&self.output_norm, &self.lm_head, &self.scratch.d_logits)
+                {
+                    for t in first_logit_t..m {
+                        let h_ptr = self
+                            .scratch
+                            .d_hidden
+                            .dev_ptr()
+                            .offset((t * d_emb * 4) as u64);
+                        unsafe {
+                            launch_norm_gpu(
+                                dispatcher,
+                                graw,
+                                h_ptr,
+                                out_norm.dev_ptr(),
+                                self.output_norm_bias.as_ref().map(|b| b.dev_ptr()),
+                                self.scratch.d_normed.dev_ptr(),
+                                1,
+                                d_emb as u32,
+                                contract.output_norm_kind,
+                            )?;
+                            launch_gemv(
+                                dispatcher,
+                                graw,
+                                lm_head,
+                                self.scratch.d_normed.dev_ptr(),
+                                d_logits.dev_ptr(),
+                            )?;
+                            if (contract.logit_scale - 1.0).abs() > 0.0
+                                || contract.final_logit_softcap > 0.0
+                            {
+                                dispatcher
+                                    .logit_scale_softcap_f32(
+                                        graw,
+                                        d_logits.dev_ptr(),
+                                        d_logits.dev_ptr(),
+                                        vocab as u32,
+                                        contract.logit_scale,
+                                        contract.final_logit_softcap,
+                                    )
+                                    .map_err(|e| format!("gpu graph batch logit softcap: {e}"))?;
+                            }
+                        }
+                        gstream
+                            .synchronize()
+                            .map_err(|e| format!("graph bucket logit sync: {e}"))?;
+                        let dst_slice = if return_all_logits {
+                            let gi = offset + t;
+                            &mut logits_dst[gi * vocab..(gi + 1) * vocab]
+                        } else {
+                            &mut logits_dst[..vocab]
+                        };
+                        let l_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                dst_slice.as_mut_ptr() as *mut u8,
+                                vocab * 4,
+                            )
+                        };
+                        d_logits
+                            .copy_to_host_sync(l_bytes)
+                            .map_err(|e| format!("download graph batch logits: {e}"))?;
+                    }
+                    offset += m;
+                    continue;
+                }
+                gstream
+                    .synchronize()
+                    .map_err(|e| format!("graph bucket fallback sync: {e}"))?;
+            }
+
+            memcpy_h2d_async(&self.ctx, self.scratch.d_positions.dev_ptr(), pos_bytes, stream)?;
+            let cpu_state = self.cpu_states.get_mut(&seq_id).unwrap();
 
             let mut on_gpu = false;
             for il in 0..contract.n_layer {
@@ -1440,7 +2324,7 @@ impl StandardGpuRuntime {
                                 m * d_emb * 4,
                             )
                         };
-                        memcpy_h2d_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
+                        memcpy_h2d_async(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes, stream)?;
                         on_gpu = true;
                     }
                     match &gpu_l.ffn {
@@ -1467,19 +2351,26 @@ impl StandardGpuRuntime {
                             memcpy_d2h_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
                             on_gpu = false;
                             let loader = ReaderMoeAdapter(weights);
-                            for t in 0..m {
-                                let row = &mut self.host_hidden_batch[t * d_emb..(t + 1) * d_emb];
-                                self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
-                                apply_norm_kind_f32(
-                                    &self.cpu_scratch.residual[..d_emb],
-                                    layer.ffn_norm,
-                                    layer.ffn_norm_kind,
-                                    weights,
-                                    &mut self.cpu_scratch.norm_w,
-                                    &mut self.cpu_scratch.bias_tmp,
-                                    &mut self.cpu_scratch.normed,
-                                )?;
-                                self.moe_pool.execute_moe_ffn_hybrid(
+                            if m >= STREAM_PREFILL_MIN_BATCH {
+                                // Long-context `m >= 16` MoE prefill: route through
+                                // `oflo_moe_prefill_bucket_gpu` + `oflo_gemm_bf16_mma`!
+                                let mut normed_batch = vec![0.0_f32; m * d_emb];
+                                let mut ffn_acc_batch = vec![0.0_f32; m * d_emb];
+                                for t in 0..m {
+                                    let row = &self.host_hidden_batch[t * d_emb..(t + 1) * d_emb];
+                                    apply_norm_kind_f32(
+                                        row,
+                                        layer.ffn_norm,
+                                        layer.ffn_norm_kind,
+                                        weights,
+                                        &mut self.cpu_scratch.norm_w,
+                                        &mut self.cpu_scratch.bias_tmp,
+                                        &mut self.cpu_scratch.normed,
+                                    )?;
+                                    normed_batch[t * d_emb..(t + 1) * d_emb]
+                                        .copy_from_slice(&self.cpu_scratch.normed[..d_emb]);
+                                }
+                                self.moe_pool.execute_moe_ffn_prefill_batch(
                                     &self.ctx,
                                     dispatcher,
                                     stream,
@@ -1487,21 +2378,65 @@ impl StandardGpuRuntime {
                                     weights,
                                     &loader,
                                     &mut self.cpu_scratch,
+                                    &normed_batch,
+                                    &mut ffn_acc_batch,
                                     d_emb,
-                                    chunk_pos + t,
+                                    m,
+                                    force_fp32,
                                     None,
-                                    &mut None,
                                 )?;
-                                apply_post_ffn_residual_cpu(
-                                    layer,
-                                    weights,
-                                    &mut self.cpu_scratch,
-                                    d_emb,
-                                )?;
-                                row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                for t in 0..m {
+                                    let row = &mut self.host_hidden_batch[t * d_emb..(t + 1) * d_emb];
+                                    self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
+                                    self.cpu_scratch.ffn_acc[..d_emb]
+                                        .copy_from_slice(&ffn_acc_batch[t * d_emb..(t + 1) * d_emb]);
+                                    apply_post_ffn_residual_cpu(
+                                        layer,
+                                        weights,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                    )?;
+                                    row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                }
+                            } else {
+                                for t in 0..m {
+                                    let row = &mut self.host_hidden_batch[t * d_emb..(t + 1) * d_emb];
+                                    self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
+                                    apply_norm_kind_f32(
+                                        &self.cpu_scratch.residual[..d_emb],
+                                        layer.ffn_norm,
+                                        layer.ffn_norm_kind,
+                                        weights,
+                                        &mut self.cpu_scratch.norm_w,
+                                        &mut self.cpu_scratch.bias_tmp,
+                                        &mut self.cpu_scratch.normed,
+                                    )?;
+                                    self.moe_pool.execute_moe_ffn_hybrid(
+                                        &self.ctx,
+                                        dispatcher,
+                                        stream,
+                                        layer,
+                                        weights,
+                                        &loader,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                        chunk_pos + t,
+                                        None,
+                                        &mut None,
+                                    )?;
+                                    apply_post_ffn_residual_cpu(
+                                        layer,
+                                        weights,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                    )?;
+                                    row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                }
                             }
                         }
-                        GpuLayerFfn::DenseSplit { .. } | GpuLayerFfn::DenseFused { .. } => {
+                        GpuLayerFfn::DenseSplit { .. }
+                        | GpuLayerFfn::DenseFused { .. }
+                        | GpuLayerFfn::MoeResident(_) => {
                             execute_gpu_gqa_dense_layer_batch(
                                 &self.ctx,
                                 dispatcher,
@@ -1750,6 +2685,7 @@ impl StandardGpuRuntime {
                 CpuTypedState::new_for_layer_range(contract, self.max_seq_len, active_layers_clone)
             });
 
+        let mut last_single_kept_on_gpu = false;
         let mut offset = 0usize;
         while offset < batch_tokens {
             let m = (batch_tokens - offset).min(self.prefill_batch_cap.max(1));
@@ -1816,19 +2752,24 @@ impl StandardGpuRuntime {
                             memcpy_d2h_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
                             on_gpu = false;
                             let loader = ReaderMoeAdapter(weights);
-                            for t in 0..m {
-                                let row = &mut chunk_slice[t * d_emb..(t + 1) * d_emb];
-                                self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
-                                apply_norm_kind_f32(
-                                    &self.cpu_scratch.residual[..d_emb],
-                                    layer.ffn_norm,
-                                    layer.ffn_norm_kind,
-                                    weights,
-                                    &mut self.cpu_scratch.norm_w,
-                                    &mut self.cpu_scratch.bias_tmp,
-                                    &mut self.cpu_scratch.normed,
-                                )?;
-                                self.moe_pool.execute_moe_ffn_hybrid(
+                            if m >= STREAM_PREFILL_MIN_BATCH {
+                                let mut normed_batch = vec![0.0_f32; m * d_emb];
+                                let mut ffn_acc_batch = vec![0.0_f32; m * d_emb];
+                                for t in 0..m {
+                                    let row = &chunk_slice[t * d_emb..(t + 1) * d_emb];
+                                    apply_norm_kind_f32(
+                                        row,
+                                        layer.ffn_norm,
+                                        layer.ffn_norm_kind,
+                                        weights,
+                                        &mut self.cpu_scratch.norm_w,
+                                        &mut self.cpu_scratch.bias_tmp,
+                                        &mut self.cpu_scratch.normed,
+                                    )?;
+                                    normed_batch[t * d_emb..(t + 1) * d_emb]
+                                        .copy_from_slice(&self.cpu_scratch.normed[..d_emb]);
+                                }
+                                self.moe_pool.execute_moe_ffn_prefill_batch(
                                     &self.ctx,
                                     dispatcher,
                                     stream,
@@ -1836,21 +2777,65 @@ impl StandardGpuRuntime {
                                     weights,
                                     &loader,
                                     &mut self.cpu_scratch,
+                                    &normed_batch,
+                                    &mut ffn_acc_batch,
                                     d_emb,
-                                    chunk_pos + t,
+                                    m,
+                                    force_fp32,
                                     telemetry,
-                                    &mut None,
                                 )?;
-                                apply_post_ffn_residual_cpu(
-                                    layer,
-                                    weights,
-                                    &mut self.cpu_scratch,
-                                    d_emb,
-                                )?;
-                                row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                for t in 0..m {
+                                    let row = &mut chunk_slice[t * d_emb..(t + 1) * d_emb];
+                                    self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
+                                    self.cpu_scratch.ffn_acc[..d_emb]
+                                        .copy_from_slice(&ffn_acc_batch[t * d_emb..(t + 1) * d_emb]);
+                                    apply_post_ffn_residual_cpu(
+                                        layer,
+                                        weights,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                    )?;
+                                    row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                }
+                            } else {
+                                for t in 0..m {
+                                    let row = &mut chunk_slice[t * d_emb..(t + 1) * d_emb];
+                                    self.cpu_scratch.residual[..d_emb].copy_from_slice(row);
+                                    apply_norm_kind_f32(
+                                        &self.cpu_scratch.residual[..d_emb],
+                                        layer.ffn_norm,
+                                        layer.ffn_norm_kind,
+                                        weights,
+                                        &mut self.cpu_scratch.norm_w,
+                                        &mut self.cpu_scratch.bias_tmp,
+                                        &mut self.cpu_scratch.normed,
+                                    )?;
+                                    self.moe_pool.execute_moe_ffn_hybrid(
+                                        &self.ctx,
+                                        dispatcher,
+                                        stream,
+                                        layer,
+                                        weights,
+                                        &loader,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                        chunk_pos + t,
+                                        telemetry,
+                                        &mut None,
+                                    )?;
+                                    apply_post_ffn_residual_cpu(
+                                        layer,
+                                        weights,
+                                        &mut self.cpu_scratch,
+                                        d_emb,
+                                    )?;
+                                    row.copy_from_slice(&self.cpu_scratch.hidden[..d_emb]);
+                                }
                             }
                         }
-                        GpuLayerFfn::DenseSplit { .. } | GpuLayerFfn::DenseFused { .. } => {
+                        GpuLayerFfn::DenseSplit { .. }
+                        | GpuLayerFfn::DenseFused { .. }
+                        | GpuLayerFfn::MoeResident(_) => {
                             if m == 1 {
                                 execute_gpu_gqa_dense_layer(
                                     &self.ctx,
@@ -1935,7 +2920,16 @@ impl StandardGpuRuntime {
                 }
             }
 
-            if on_gpu {
+            // When `batch_tokens == 1 && compute_lm_head` and the hidden state is ALREADY on GPU
+            // with GPU `lm_head`, keep `d_hidden` resident on GPU to avoid a redundant D2H+H2D!
+            let keep_single_hidden_on_gpu = on_gpu
+                && batch_tokens == 1
+                && compute_lm_head
+                && logits_out.is_some()
+                && self.output_norm.is_some()
+                && self.lm_head.is_some()
+                && self.scratch.d_logits.is_some();
+            if on_gpu && !keep_single_hidden_on_gpu {
                 sync_stream(&self.ctx, stream)?;
                 let h_bytes = unsafe {
                     std::slice::from_raw_parts_mut(
@@ -1944,6 +2938,8 @@ impl StandardGpuRuntime {
                     )
                 };
                 memcpy_d2h_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
+            } else if keep_single_hidden_on_gpu {
+                last_single_kept_on_gpu = true;
             }
             offset += m;
         }
@@ -1955,12 +2951,20 @@ impl StandardGpuRuntime {
                 if let (Some(ref out_norm), Some(ref lm_head), Some(ref d_logits)) =
                     (&self.output_norm, &self.lm_head, &self.scratch.d_logits)
                 {
+                    let already_on_gpu = last_single_kept_on_gpu;
                     for t in 0..batch_tokens {
-                        let row = &hidden_io[t * d_emb..(t + 1) * d_emb];
-                        let h_bytes = unsafe {
-                            std::slice::from_raw_parts(row.as_ptr() as *const u8, d_emb * 4)
-                        };
-                        memcpy_h2d_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
+                        if !already_on_gpu {
+                            let row = &hidden_io[t * d_emb..(t + 1) * d_emb];
+                            let h_bytes = unsafe {
+                                std::slice::from_raw_parts(row.as_ptr() as *const u8, d_emb * 4)
+                            };
+                            memcpy_h2d_async(
+                                &self.ctx,
+                                self.scratch.d_hidden.dev_ptr(),
+                                h_bytes,
+                                stream,
+                            )?;
+                        }
                         unsafe {
                             launch_norm_gpu(
                                 dispatcher,
@@ -2003,6 +3007,15 @@ impl StandardGpuRuntime {
                         d_logits
                             .copy_to_host_sync(l_bytes)
                             .map_err(|e| format!("download stage logits: {e}"))?;
+                    }
+                    if already_on_gpu {
+                        let h_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                hidden_io.as_mut_ptr() as *mut u8,
+                                d_emb * 4,
+                            )
+                        };
+                        memcpy_d2h_sync(&self.ctx, self.scratch.d_hidden.dev_ptr(), h_bytes)?;
                     }
                 } else {
                     crate::runtime_cpu_typed::lm_head_typed(
@@ -2166,7 +3179,7 @@ unsafe fn launch_linear_raw(
         .map_err(|e| format!("gpu gemv ({quant:?}): {e}"));
     }
 
-    if m >= 64 && !force_fp32 && !use_iq_gemv {
+    if m >= STREAM_PREFILL_MIN_BATCH && !force_fp32 && !use_iq_gemv {
         let desc = OfloGemmDesc {
             weight_ptr,
             a_ptr: a_ptr.as_raw(),
@@ -2705,6 +3718,21 @@ fn execute_gpu_gqa_attn_only_batch(
     Ok(())
 }
 
+/// CUDA Graph-capturable `m == 1` GQA + Dense layer using device-indirect
+/// `oflo_flash_attn_decode_splitkv_posdev_sm120` (zero runtime allocs, zero host syncs).
+#[allow(clippy::too_many_arguments)]
+fn execute_gpu_gqa_dense_layer_graph(
+    ctx: &Arc<CudaContext>,
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &ValidatedLayerContract,
+    gpu_l: &GpuGqaDenseLayer,
+    scratch: &GpuStdScratch,
+    d_emb: usize,
+) -> Result<(), String> {
+    execute_gpu_gqa_dense_layer_impl(ctx, dispatcher, stream, layer, gpu_l, scratch, d_emb, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_gpu_gqa_dense_layer(
     ctx: &Arc<CudaContext>,
@@ -2716,6 +3744,29 @@ fn execute_gpu_gqa_dense_layer(
     d_emb: usize,
     pos: usize,
 ) -> Result<(), String> {
+    execute_gpu_gqa_dense_layer_impl(
+        ctx,
+        dispatcher,
+        stream,
+        layer,
+        gpu_l,
+        scratch,
+        d_emb,
+        Some(pos),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_gpu_gqa_dense_layer_impl(
+    ctx: &Arc<CudaContext>,
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &ValidatedLayerContract,
+    gpu_l: &GpuGqaDenseLayer,
+    scratch: &GpuStdScratch,
+    d_emb: usize,
+    host_pos: Option<usize>,
+) -> Result<(), String> {
     let ValidatedMixer::Gqa(g) = &layer.mixer else {
         return Err("expected GQA mixer".into());
     };
@@ -2726,10 +3777,16 @@ fn execute_gpu_gqa_dense_layer(
                 | DenseFfnBinding::FusedGateUp { ffn_dim, .. },
             swiglu_clamp,
         } => (*ffn_dim, *swiglu_clamp),
-        _ => return Err("expected Dense FFN".into()),
+        ValidatedFfn::Moe {
+            expert_dim,
+            swiglu_clamp_exp,
+            ..
+        } => (*expert_dim, *swiglu_clamp_exp),
     };
-    if pos / PAGE_TOKENS >= gpu_l.max_pages {
-        return Err("GPU KV cache page overflow".into());
+    if let Some(pos) = host_pos {
+        if pos / PAGE_TOKENS >= gpu_l.max_pages {
+            return Err("GPU KV cache page overflow".into());
+        }
     }
 
     unsafe {
@@ -2776,13 +3833,54 @@ fn execute_gpu_gqa_dense_layer(
             scratch.d_v.dev_ptr(),
         )?;
 
-        // 3. Fused QKV biases + QK-Norm (RMS or L2) + Orthogonal RoPE V2 + Paged FP16 KV Write
-        let (qk_norm_mode, qk_eps, qk_off) = match g.qk_norm {
-            QkNormSpec::None => (0u32, layer.attn_norm_spec.eps, 0.0f32),
-            QkNormSpec::WeightedRms {
+        // 3. Fused QKV biases + QK-Norm (full-vec OLMoE/OLMo2 OR per-head Qwen3/Gemma) + RoPE V2 + KV Write
+        let (qk_norm_mode, qk_eps, qk_off) = if gpu_l.qk_norm_is_full_vec {
+            if let QkNormSpec::WeightedRms {
                 eps, weight_offset, ..
-            } => (1u32, eps, weight_offset),
-            QkNormSpec::ParameterFreeL2 { eps } => (2u32, eps, 0.0f32),
+            } = g.qk_norm
+            {
+                let q_full_dim = (g.n_head * g.key_head_dim) as u32;
+                let k_full_dim = (g.n_kv_head * g.key_head_dim) as u32;
+                if let (Some(ref qn), Some(ref kn)) = (&gpu_l.q_norm, &gpu_l.k_norm) {
+                    dispatcher
+                        .rmsnorm_f32(
+                            stream,
+                            scratch.d_q.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            qn.dev_ptr(),
+                            scratch.d_q.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            1,
+                            q_full_dim,
+                            eps,
+                            weight_offset,
+                        )
+                        .map_err(|e| format!("gpu full-vec q rmsnorm: {e}"))?;
+                    dispatcher
+                        .rmsnorm_f32(
+                            stream,
+                            scratch.d_k.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            kn.dev_ptr(),
+                            scratch.d_k.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            1,
+                            k_full_dim,
+                            eps,
+                            weight_offset,
+                        )
+                        .map_err(|e| format!("gpu full-vec k rmsnorm: {e}"))?;
+                }
+            }
+            (0u32, layer.attn_norm_spec.eps, 0.0f32)
+        } else {
+            match g.qk_norm {
+                QkNormSpec::None => (0u32, layer.attn_norm_spec.eps, 0.0f32),
+                QkNormSpec::WeightedRms {
+                    eps, weight_offset, ..
+                } => (1u32, eps, weight_offset),
+                QkNormSpec::ParameterFreeL2 { eps } => (2u32, eps, 0.0f32),
+            }
         };
         dispatcher
             .qk_norm_bias_rope_kv_write_v2(
@@ -2829,9 +3927,15 @@ fn execute_gpu_gqa_dense_layer(
             )
             .map_err(|e| format!("gpu qk_norm_bias_rope_kv_write_v2: {e}"))?;
 
-        // 4. Split-KV FlashAttention-2 Decode (with sliding_window, scale, logit_softcap)
-        let kv_len = (pos + 1) as u32;
-        let n_splits = if kv_len >= 256 { 4u32 } else { 1u32 };
+        // 4. Split-KV FlashAttention-2 Decode (device-indirect `pos_dev` when graph-capturing!)
+        let (kv_len, start_pos, n_splits) = match host_pos {
+            Some(pos) => {
+                let kvl = (pos + 1) as u32;
+                let ns = if kvl >= 256 { 4u32 } else { 1u32 };
+                (kvl, pos as u32, ns)
+            }
+            None => (1u32, 0u32, GRAPH_FIXED_SPLITKV_SPLITS),
+        };
         let fa_desc = OfloFlashAttnDesc {
             q_ptr: scratch.d_q.dev_ptr().as_raw(),
             k_cache_ptr: gpu_l.k_cache.dev_ptr().as_raw(),
@@ -2844,7 +3948,7 @@ fn execute_gpu_gqa_dense_layer(
             split_partial_lse_ptr: scratch.d_split_lse.dev_ptr().as_raw(),
             q_len: 1,
             kv_len,
-            start_pos: pos as u32,
+            start_pos,
             n_head: g.n_head as u32,
             n_kv: g.n_kv_head as u32,
             head_dim: g.key_head_dim as u32,
@@ -2858,9 +3962,15 @@ fn execute_gpu_gqa_dense_layer(
             causal: 1,
             _pad: 0,
         };
-        dispatcher
-            .flash_attn_decode_splitkv(stream, fa_desc)
-            .map_err(|e| format!("gpu flash_attn_decode_splitkv: {e}"))?;
+        if host_pos.is_none() {
+            dispatcher
+                .flash_attn_decode_splitkv_posdev(stream, fa_desc, scratch.d_positions.dev_ptr())
+                .map_err(|e| format!("gpu graph flash_attn_decode_splitkv_posdev: {e}"))?;
+        } else {
+            dispatcher
+                .flash_attn_decode_splitkv(stream, fa_desc)
+                .map_err(|e| format!("gpu flash_attn_decode_splitkv: {e}"))?;
+        }
 
         // 5. Optional separate attn_gate sigmoid multiply BEFORE wo (Muse-Glimmer!)
         if let Some(ref gate_w) = gpu_l.separate_attn_gate {
@@ -3000,19 +4110,21 @@ fn execute_gpu_gqa_dense_layer(
                 down,
                 ffn_dim: fd,
             } => {
-                // Use d_ffn_gate + d_ffn_up as contiguous 2*fd buffer? No, they are separate allocations.
-                // Launch fused GEMV into d_ffn_gate (if capacity >= 2*fd) or fall back to splitting via d_ffn_up.
-                let mut fused_tmp = CudaDeviceBuffer::alloc(Arc::clone(ctx), (2 * *fd) * 4)
-                    .map_err(|e| format!("alloc fused_gu tmp: {e}"))?;
+                // Use pre-allocated `scratch.d_ffn_fused_gu` (0 runtime alloc, 0 sync_stream!).
+                let fused_ptr = scratch
+                    .d_ffn_fused_gu
+                    .as_ref()
+                    .ok_or("missing pre-allocated d_ffn_fused_gu scratch")?
+                    .dev_ptr();
                 launch_gemv(
                     dispatcher,
                     stream,
                     gate_up,
                     scratch.d_normed.dev_ptr(),
-                    fused_tmp.dev_ptr(),
+                    fused_ptr,
                 )?;
-                let gate_ptr = fused_tmp.dev_ptr();
-                let up_ptr = fused_tmp.dev_ptr().offset((*fd * 4) as u64);
+                let gate_ptr = fused_ptr;
+                let up_ptr = fused_ptr.offset((*fd * 4) as u64);
                 launch_ffn_activation_gpu(
                     dispatcher,
                     stream,
@@ -3030,8 +4142,18 @@ fn execute_gpu_gqa_dense_layer(
                     scratch.d_ffn_gate.dev_ptr(),
                     scratch.d_proj_out.dev_ptr(),
                 )?;
-                sync_stream(ctx, stream)?;
-                let _ = &mut fused_tmp;
+            }
+            GpuLayerFfn::MoeResident(ref moe) => {
+                execute_gpu_moe_resident_ffn_batch(
+                    dispatcher,
+                    stream,
+                    layer,
+                    moe,
+                    scratch,
+                    d_emb,
+                    1,
+                    false,
+                )?;
             }
             GpuLayerFfn::MoePool => {
                 return Err("execute_gpu_gqa_dense_layer called on MoePool layer".into());
@@ -3077,6 +4199,34 @@ fn execute_gpu_gqa_dense_layer(
     Ok(())
 }
 
+/// CUDA Graph-capturable batched GQA+Dense layer for speculative buckets `m in {2, 4, 8}`
+/// using device-indirect `oflo_flash_attn_decode_splitkv_posdev_sm120` per token in the bucket.
+#[allow(clippy::too_many_arguments)]
+fn execute_gpu_gqa_dense_layer_batch_graph(
+    ctx: &Arc<CudaContext>,
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &ValidatedLayerContract,
+    gpu_l: &GpuGqaDenseLayer,
+    scratch: &GpuStdScratch,
+    d_emb: usize,
+    m: usize,
+    force_fp32: bool,
+) -> Result<(), String> {
+    execute_gpu_gqa_dense_layer_batch_impl(
+        ctx,
+        dispatcher,
+        stream,
+        layer,
+        gpu_l,
+        scratch,
+        d_emb,
+        None,
+        m,
+        force_fp32,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_gpu_gqa_dense_layer_batch(
     ctx: &Arc<CudaContext>,
@@ -3090,6 +4240,33 @@ fn execute_gpu_gqa_dense_layer_batch(
     m: usize,
     force_fp32: bool,
 ) -> Result<(), String> {
+    execute_gpu_gqa_dense_layer_batch_impl(
+        ctx,
+        dispatcher,
+        stream,
+        layer,
+        gpu_l,
+        scratch,
+        d_emb,
+        Some(start_pos),
+        m,
+        force_fp32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_gpu_gqa_dense_layer_batch_impl(
+    ctx: &Arc<CudaContext>,
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &ValidatedLayerContract,
+    gpu_l: &GpuGqaDenseLayer,
+    scratch: &GpuStdScratch,
+    d_emb: usize,
+    host_start_pos: Option<usize>,
+    m: usize,
+    force_fp32: bool,
+) -> Result<(), String> {
     let ValidatedMixer::Gqa(g) = &layer.mixer else {
         return Err("expected GQA mixer".into());
     };
@@ -3100,10 +4277,16 @@ fn execute_gpu_gqa_dense_layer_batch(
                 | DenseFfnBinding::FusedGateUp { ffn_dim, .. },
             swiglu_clamp,
         } => (*ffn_dim, *swiglu_clamp),
-        _ => return Err("expected Dense FFN".into()),
+        ValidatedFfn::Moe {
+            expert_dim,
+            swiglu_clamp_exp,
+            ..
+        } => (*expert_dim, *swiglu_clamp_exp),
     };
-    if (start_pos + m - 1) / PAGE_TOKENS >= gpu_l.max_pages {
-        return Err("GPU KV cache page overflow".into());
+    if let Some(start_pos) = host_start_pos {
+        if (start_pos + m - 1) / PAGE_TOKENS >= gpu_l.max_pages {
+            return Err("GPU KV cache page overflow".into());
+        }
     }
 
     let m_u32 = m as u32;
@@ -3163,13 +4346,54 @@ fn execute_gpu_gqa_dense_layer_batch(
             force_fp32,
         )?;
 
-        // 3. Fused QKV biases + QK-Norm + RoPE V2 + Paged FP16 KV Write
-        let (qk_norm_mode, qk_eps, qk_off) = match g.qk_norm {
-            QkNormSpec::None => (0u32, layer.attn_norm_spec.eps, 0.0f32),
-            QkNormSpec::WeightedRms {
+        // 3. Fused QKV biases + QK-Norm (full-vec OLMoE/OLMo2 OR per-head Qwen3/Gemma) + RoPE V2 + KV Write
+        let (qk_norm_mode, qk_eps, qk_off) = if gpu_l.qk_norm_is_full_vec {
+            if let QkNormSpec::WeightedRms {
                 eps, weight_offset, ..
-            } => (1u32, eps, weight_offset),
-            QkNormSpec::ParameterFreeL2 { eps } => (2u32, eps, 0.0f32),
+            } = g.qk_norm
+            {
+                let q_full_dim = (g.n_head * g.key_head_dim) as u32;
+                let k_full_dim = (g.n_kv_head * g.key_head_dim) as u32;
+                if let (Some(ref qn), Some(ref kn)) = (&gpu_l.q_norm, &gpu_l.k_norm) {
+                    dispatcher
+                        .rmsnorm_f32(
+                            stream,
+                            scratch.d_q.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            qn.dev_ptr(),
+                            scratch.d_q.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            m_u32,
+                            q_full_dim,
+                            eps,
+                            weight_offset,
+                        )
+                        .map_err(|e| format!("gpu batch full-vec q rmsnorm: {e}"))?;
+                    dispatcher
+                        .rmsnorm_f32(
+                            stream,
+                            scratch.d_k.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            kn.dev_ptr(),
+                            scratch.d_k.dev_ptr(),
+                            CudaDevicePtr::null(),
+                            m_u32,
+                            k_full_dim,
+                            eps,
+                            weight_offset,
+                        )
+                        .map_err(|e| format!("gpu batch full-vec k rmsnorm: {e}"))?;
+                }
+            }
+            (0u32, layer.attn_norm_spec.eps, 0.0f32)
+        } else {
+            match g.qk_norm {
+                QkNormSpec::None => (0u32, layer.attn_norm_spec.eps, 0.0f32),
+                QkNormSpec::WeightedRms {
+                    eps, weight_offset, ..
+                } => (1u32, eps, weight_offset),
+                QkNormSpec::ParameterFreeL2 { eps } => (2u32, eps, 0.0f32),
+            }
         };
         dispatcher
             .qk_norm_bias_rope_kv_write_v2(
@@ -3216,31 +4440,99 @@ fn execute_gpu_gqa_dense_layer_batch(
             )
             .map_err(|e| format!("gpu batch qk_norm_bias_rope_kv_write_v2: {e}"))?;
 
-        // 4. Causal / SWA FlashAttention-2 (looped splitkv for m <= 8, prefill kernel for m > 8)
+        // 4. Causal / SWA FlashAttention-2 (device-indirect posdev when capturing m<=8 graph,
+        //    looped splitkv for non-graph m<=8, prefill kernel for m > 8 / m >= 16)
         let q_stride_bytes = (g.n_head * g.key_head_dim * 4) as u64;
-        if m <= 8 {
-            for t in 0..m {
-                let pos = start_pos + t;
-                let kv_len = (pos + 1) as u32;
-                let n_splits = if kv_len >= 256 { 4u32 } else { 1u32 };
+        match host_start_pos {
+            None => {
+                for t in 0..m {
+                    let fa_desc = OfloFlashAttnDesc {
+                        q_ptr: scratch.d_q.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                        k_cache_ptr: gpu_l.k_cache.dev_ptr().as_raw(),
+                        v_cache_ptr: gpu_l.v_cache.dev_ptr().as_raw(),
+                        k_scales_ptr: 0,
+                        v_scales_ptr: 0,
+                        page_table_ptr: scratch.d_page_table.dev_ptr().as_raw(),
+                        out_ptr: scratch.d_attn_ctx.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                        split_partial_o_ptr: scratch.d_split_o.dev_ptr().as_raw(),
+                        split_partial_lse_ptr: scratch.d_split_lse.dev_ptr().as_raw(),
+                        q_len: 1,
+                        kv_len: 1,
+                        start_pos: 0,
+                        n_head: g.n_head as u32,
+                        n_kv: g.n_kv_head as u32,
+                        head_dim: g.key_head_dim as u32,
+                        page_tokens: PAGE_TOKENS as u32,
+                        n_splits: GRAPH_FIXED_SPLITKV_SPLITS,
+                        sliding_window: g.sliding_window.unwrap_or(0) as u32,
+                        scale: g.attn_scale,
+                        logit_softcap: g.attn_logit_softcap,
+                        kv_dtype: OfloKvDtype::Fp16 as u8,
+                        q_is_fp16: 0,
+                        causal: 1,
+                        _pad: 0,
+                    };
+                    let pos_ptr = scratch.d_positions.dev_ptr().offset((t * 4) as u64);
+                    dispatcher
+                        .flash_attn_decode_splitkv_posdev(stream, fa_desc, pos_ptr)
+                        .map_err(|e| format!("gpu graph batch flash_attn_decode_splitkv_posdev: {e}"))?;
+                }
+            }
+            Some(start_pos) if m <= 8 => {
+                for t in 0..m {
+                    let pos = start_pos + t;
+                    let kv_len = (pos + 1) as u32;
+                    let n_splits = if kv_len >= 256 { 4u32 } else { 1u32 };
+                    let fa_desc = OfloFlashAttnDesc {
+                        q_ptr: scratch.d_q.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                        k_cache_ptr: gpu_l.k_cache.dev_ptr().as_raw(),
+                        v_cache_ptr: gpu_l.v_cache.dev_ptr().as_raw(),
+                        k_scales_ptr: 0,
+                        v_scales_ptr: 0,
+                        page_table_ptr: scratch.d_page_table.dev_ptr().as_raw(),
+                        out_ptr: scratch.d_attn_ctx.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                        split_partial_o_ptr: scratch.d_split_o.dev_ptr().as_raw(),
+                        split_partial_lse_ptr: scratch.d_split_lse.dev_ptr().as_raw(),
+                        q_len: 1,
+                        kv_len,
+                        start_pos: pos as u32,
+                        n_head: g.n_head as u32,
+                        n_kv: g.n_kv_head as u32,
+                        head_dim: g.key_head_dim as u32,
+                        page_tokens: PAGE_TOKENS as u32,
+                        n_splits,
+                        sliding_window: g.sliding_window.unwrap_or(0) as u32,
+                        scale: g.attn_scale,
+                        logit_softcap: g.attn_logit_softcap,
+                        kv_dtype: OfloKvDtype::Fp16 as u8,
+                        q_is_fp16: 0,
+                        causal: 1,
+                        _pad: 0,
+                    };
+                    dispatcher
+                        .flash_attn_decode_splitkv(stream, fa_desc)
+                        .map_err(|e| format!("gpu batch flash_attn_decode_splitkv: {e}"))?;
+                }
+            }
+            Some(start_pos) => {
                 let fa_desc = OfloFlashAttnDesc {
-                    q_ptr: scratch.d_q.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                    q_ptr: scratch.d_q.dev_ptr().as_raw(),
                     k_cache_ptr: gpu_l.k_cache.dev_ptr().as_raw(),
                     v_cache_ptr: gpu_l.v_cache.dev_ptr().as_raw(),
                     k_scales_ptr: 0,
                     v_scales_ptr: 0,
                     page_table_ptr: scratch.d_page_table.dev_ptr().as_raw(),
-                    out_ptr: scratch.d_attn_ctx.dev_ptr().as_raw() + (t as u64) * q_stride_bytes,
+                    out_ptr: scratch.d_attn_ctx.dev_ptr().as_raw(),
                     split_partial_o_ptr: scratch.d_split_o.dev_ptr().as_raw(),
                     split_partial_lse_ptr: scratch.d_split_lse.dev_ptr().as_raw(),
-                    q_len: 1,
-                    kv_len,
-                    start_pos: pos as u32,
+                    q_len: m_u32,
+                    kv_len: (start_pos + m) as u32,
+                    start_pos: start_pos as u32,
                     n_head: g.n_head as u32,
                     n_kv: g.n_kv_head as u32,
                     head_dim: g.key_head_dim as u32,
                     page_tokens: PAGE_TOKENS as u32,
-                    n_splits,
+                    n_splits: 1,
                     sliding_window: g.sliding_window.unwrap_or(0) as u32,
                     scale: g.attn_scale,
                     logit_softcap: g.attn_logit_softcap,
@@ -3250,39 +4542,9 @@ fn execute_gpu_gqa_dense_layer_batch(
                     _pad: 0,
                 };
                 dispatcher
-                    .flash_attn_decode_splitkv(stream, fa_desc)
-                    .map_err(|e| format!("gpu batch flash_attn_decode_splitkv: {e}"))?;
+                    .flash_attn_prefill(stream, fa_desc)
+                    .map_err(|e| format!("gpu batch flash_attn_prefill: {e}"))?;
             }
-        } else {
-            let fa_desc = OfloFlashAttnDesc {
-                q_ptr: scratch.d_q.dev_ptr().as_raw(),
-                k_cache_ptr: gpu_l.k_cache.dev_ptr().as_raw(),
-                v_cache_ptr: gpu_l.v_cache.dev_ptr().as_raw(),
-                k_scales_ptr: 0,
-                v_scales_ptr: 0,
-                page_table_ptr: scratch.d_page_table.dev_ptr().as_raw(),
-                out_ptr: scratch.d_attn_ctx.dev_ptr().as_raw(),
-                split_partial_o_ptr: scratch.d_split_o.dev_ptr().as_raw(),
-                split_partial_lse_ptr: scratch.d_split_lse.dev_ptr().as_raw(),
-                q_len: m_u32,
-                kv_len: (start_pos + m) as u32,
-                start_pos: start_pos as u32,
-                n_head: g.n_head as u32,
-                n_kv: g.n_kv_head as u32,
-                head_dim: g.key_head_dim as u32,
-                page_tokens: PAGE_TOKENS as u32,
-                n_splits: 1,
-                sliding_window: g.sliding_window.unwrap_or(0) as u32,
-                scale: g.attn_scale,
-                logit_softcap: g.attn_logit_softcap,
-                kv_dtype: OfloKvDtype::Fp16 as u8,
-                q_is_fp16: 0,
-                causal: 1,
-                _pad: 0,
-            };
-            dispatcher
-                .flash_attn_prefill(stream, fa_desc)
-                .map_err(|e| format!("gpu batch flash_attn_prefill: {e}"))?;
         }
 
         // 5. Optional separate attn_gate sigmoid multiply BEFORE wo (Muse-Glimmer!)
@@ -3430,20 +4692,24 @@ fn execute_gpu_gqa_dense_layer_batch(
                 down,
                 ffn_dim: fd,
             } => {
-                let mut fused_tmp = CudaDeviceBuffer::alloc(Arc::clone(ctx), (m * 2 * *fd) * 4)
-                    .map_err(|e| format!("alloc batch fused_gu tmp: {e}"))?;
+                // Reuse pre-allocated `scratch.d_ffn_fused_gu` (0 runtime alloc, 0 sync_stream!).
+                let fused_ptr = scratch
+                    .d_ffn_fused_gu
+                    .as_ref()
+                    .ok_or("missing pre-allocated d_ffn_fused_gu scratch")?
+                    .dev_ptr();
                 launch_linear_batch(
                     dispatcher,
                     stream,
                     gate_up,
                     scratch.d_normed.dev_ptr(),
-                    fused_tmp.dev_ptr(),
+                    fused_ptr,
                     m,
                     force_fp32,
                 )?;
                 for t in 0..m {
-                    let g_ptr = fused_tmp.dev_ptr().offset((t * 2 * *fd * 4) as u64);
-                    let u_ptr = fused_tmp.dev_ptr().offset(((t * 2 + 1) * *fd * 4) as u64);
+                    let g_ptr = fused_ptr.offset((t * 2 * *fd * 4) as u64);
+                    let u_ptr = fused_ptr.offset(((t * 2 + 1) * *fd * 4) as u64);
                     let o_ptr = scratch.d_ffn_gate.dev_ptr().offset((t * *fd * 4) as u64);
                     launch_ffn_activation_gpu(
                         dispatcher,
@@ -3465,8 +4731,18 @@ fn execute_gpu_gqa_dense_layer_batch(
                     m,
                     force_fp32,
                 )?;
-                sync_stream(ctx, stream)?;
-                let _ = &mut fused_tmp;
+            }
+            GpuLayerFfn::MoeResident(ref moe) => {
+                execute_gpu_moe_resident_ffn_batch(
+                    dispatcher,
+                    stream,
+                    layer,
+                    moe,
+                    scratch,
+                    d_emb,
+                    m,
+                    force_fp32,
+                )?;
             }
             GpuLayerFfn::MoePool => {
                 return Err("execute_gpu_gqa_dense_layer_batch called on MoePool layer".into());
@@ -3512,9 +4788,178 @@ fn execute_gpu_gqa_dense_layer_batch(
     Ok(())
 }
 
+/// Executes a 100% GPU-resident fit-in-VRAM MoE FFN layer (`m = 1` decode, `m = 2/4/8` CUDA
+/// Graph speculative verify, or `m = 16..=256` prefill) using:
+/// `router_w` (`gemv` / `gemm_bf16_mma`) -> `oflo_moe_router_mailbox_v2_f32` (nullable mailbox)
+/// -> `oflo_moe_grouped_forward` (`oflo_moe_grouped_gate_up_swiglu` + `oflo_moe_grouped_down_canonical`)
+/// + optional GPU shared expert — ZERO host syncs, ZERO D2H/H2D bounces, 100% CUDA Graph capturable!
+#[allow(clippy::too_many_arguments)]
+unsafe fn execute_gpu_moe_resident_ffn_batch(
+    dispatcher: &KernelDispatcher,
+    stream: CudaStreamHandle,
+    layer: &ValidatedLayerContract,
+    moe: &GpuMoeResidentLayer,
+    scratch: &GpuStdScratch,
+    d_emb: usize,
+    m: usize,
+    force_fp32: bool,
+) -> Result<(), String> {
+    let ms = scratch
+        .moe_resident
+        .as_ref()
+        .ok_or("missing pre-allocated GpuMoeResidentScratch")?;
+
+    // 1. Router projection for all `m` tokens — keep FP32 exact (`force_fp32 = true`) to
+    //    preserve exact Top-K expert routing decisions even during BF16 Tensor Core prefill!
+    launch_linear_batch(
+        dispatcher,
+        stream,
+        &moe.router_w,
+        scratch.d_normed.dev_ptr(),
+        ms.d_router_logits.dev_ptr(),
+        m,
+        true,
+    )?;
+
+    // 2. Micro-batched `moe_router_mailbox_v2` + `moe_grouped_forward` in chunks where
+    //    `bt * top_k <= MOE_RESIDENT_MAX_HITS (64)` and `bt <= 8`, guaranteeing zero truncation.
+    let max_bt = (MOE_RESIDENT_MAX_HITS / (moe.top_k as usize).max(1))
+        .clamp(1, MOE_RESIDENT_MAX_BATCH);
+    let bias_ptr = moe
+        .router_bias
+        .as_ref()
+        .map_or(CudaDevicePtr::null(), |b| b.dev_ptr());
+    let mut t0 = 0usize;
+    while t0 < m {
+        let bt = (m - t0).min(max_bt);
+        let router_ptr = ms
+            .d_router_logits
+            .dev_ptr()
+            .offset((t0 * (moe.n_experts as usize) * 4) as u64);
+        let x_ptr = scratch
+            .d_normed
+            .dev_ptr()
+            .offset((t0 * d_emb * 4) as u64);
+        let out_ptr = scratch
+            .d_proj_out
+            .dev_ptr()
+            .offset((t0 * d_emb * 4) as u64);
+
+        dispatcher
+            .moe_router_mailbox_v2(
+                stream,
+                router_ptr,
+                bias_ptr,
+                moe.cache_dir.dev_ptr(),
+                x_ptr,
+                CudaDevicePtr::null(),
+                ms.d_hit_expert_ids.dev_ptr(),
+                ms.d_hit_slot_ids.dev_ptr(),
+                ms.d_hit_token_masks.dev_ptr(),
+                ms.d_hit_weights.dev_ptr(),
+                ms.d_hit_count.dev_ptr(),
+                CudaDevicePtr::null(),
+                layer.layer_idx as u32,
+                bt as u32,
+                d_emb as u32,
+                moe.n_experts,
+                moe.top_k,
+                moe.gating_func_code,
+                moe.n_groups,
+                moe.topk_groups,
+                moe.norm_topk_prob,
+                moe.routed_scaling_factor,
+                1,
+            )
+            .map_err(|e| format!("gpu moe_resident router_mailbox_v2: {e}"))?;
+
+        let desc = OfloMoeExpertDesc {
+            gate_up_down_base_ptr: moe.expert_slab_buf.dev_ptr().as_raw(),
+            expert_slot_stride: moe.expert_slot_stride,
+            gate_offset: 0,
+            up_offset: moe.up_offset,
+            down_offset: moe.down_offset,
+            x_ptr: x_ptr.as_raw(),
+            out_ptr: out_ptr.as_raw(),
+            hit_expert_ids_ptr: ms.d_hit_expert_ids.dev_ptr().as_raw(),
+            hit_slot_ids_ptr: ms.d_hit_slot_ids.dev_ptr().as_raw(),
+            hit_token_masks_ptr: ms.d_hit_token_masks.dev_ptr().as_raw(),
+            hit_weights_ptr: ms.d_hit_weights.dev_ptr().as_raw(),
+            hit_count_ptr: ms.d_hit_count.dev_ptr().as_raw(),
+            scratch_mid_ptr: ms.d_moe_mid.dev_ptr().as_raw(),
+            batch_tokens: bt as u32,
+            hidden_dim: d_emb as u32,
+            ffn_dim: moe.expert_dim,
+            max_hits: ((bt * (moe.top_k as usize)).min(MOE_RESIDENT_MAX_HITS)) as u32,
+            gate_up_quant: moe.gate_up_quant as u16,
+            down_quant: moe.down_quant as u16,
+            weight_layout: moe.weight_layout as u8,
+            _pad: [0; 3],
+        };
+        dispatcher
+            .moe_grouped_forward(stream, desc)
+            .map_err(|e| format!("gpu moe_resident grouped_forward: {e}"))?;
+
+        t0 += bt;
+    }
+
+    // 3. Optional GPU-resident shared expert (added directly into `d_proj_out` on GPU).
+    if let Some(ref sh) = moe.shared {
+        launch_linear_batch(
+            dispatcher,
+            stream,
+            &sh.gate,
+            scratch.d_normed.dev_ptr(),
+            scratch.d_ffn_gate.dev_ptr(),
+            m,
+            force_fp32,
+        )?;
+        launch_linear_batch(
+            dispatcher,
+            stream,
+            &sh.up,
+            scratch.d_normed.dev_ptr(),
+            scratch.d_ffn_up.dev_ptr(),
+            m,
+            force_fp32,
+        )?;
+        launch_ffn_activation_gpu(
+            dispatcher,
+            stream,
+            layer.ffn_activation,
+            scratch.d_ffn_gate.dev_ptr(),
+            scratch.d_ffn_up.dev_ptr(),
+            scratch.d_ffn_gate.dev_ptr(),
+            (m * sh.shared_dim) as u32,
+            sh.swiglu_clamp,
+        )?;
+        launch_linear_batch(
+            dispatcher,
+            stream,
+            &sh.down,
+            scratch.d_ffn_gate.dev_ptr(),
+            ms.d_shexp_out.dev_ptr(),
+            m,
+            force_fp32,
+        )?;
+        dispatcher
+            .smoke_vector_add(
+                stream,
+                scratch.d_proj_out.dev_ptr(),
+                ms.d_shexp_out.dev_ptr(),
+                scratch.d_proj_out.dev_ptr(),
+                (m * d_emb) as u32,
+            )
+            .map_err(|e| format!("gpu moe_resident shared add: {e}"))?;
+    }
+
+    Ok(())
+}
+
 /// Streams a RAM-resident overflow GQA+Dense layer through the GPU once per `m`-token chunk
-/// using `GpuStreamStaging`, keeping `cpu_kv` (`LayerKvState::Gqa`) bit-coherent for subsequent
-/// `M = 1` CPU decode.
+/// using the 2-slot double-buffered async [`DenseLayerStreamRing`], overlapping `dma_stream`
+/// H2D uploads with compute `stream` GEMM/GEMV via GPU `CudaEvent`s (zero per-matrix host
+/// `sync_stream`!) while keeping `cpu_kv` (`LayerKvState::Gqa`) bit-coherent.
 #[allow(clippy::too_many_arguments)]
 fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
     ctx: &CudaContext,
@@ -3523,7 +4968,7 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
     layer: &ValidatedLayerContract,
     weights: &W,
     cpu_kv: &mut LayerKvState,
-    staging: &mut GpuStreamStaging,
+    staging: &mut DenseLayerStreamRing,
     scratch: &GpuStdScratch,
     d_emb: usize,
     start_pos: usize,
@@ -3560,32 +5005,31 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
         memcpy_h2d_sync(ctx, dst.dev_ptr(), bytes)
     };
 
-    let stream_linear = |id: TensorId,
-                         a_ptr: CudaDevicePtr,
-                         c_ptr: CudaDevicePtr,
-                         d_weight: &CudaDeviceBuffer|
+    // Streams a single weight matrix through the 2-slot async `DenseLayerStreamRing` using
+    // GPU-event-only synchronization (`dma_stream` || compute `stream`, zero host `sync_stream`).
+    let stream_linear_ring = |ring: &mut DenseLayerStreamRing,
+                              id: TensorId,
+                              a_ptr: CudaDevicePtr,
+                              c_ptr: CudaDevicePtr|
      -> Result<(), String> {
         let Some((bytes, rows, cols, quant, layout)) = weights.load_2d_raw_for_gpu(id)? else {
             return Err("load_2d_raw_for_gpu unavailable for streamed prefill".into());
         };
-        if bytes.len() > d_weight.len() {
-            return Err(format!(
-                "streamed matrix {}B exceeds d_weight staging {}B",
-                bytes.len(),
-                d_weight.len()
-            ));
+        let slot = ring.take_next_slot();
+        if !ring.has_double_buffer() && ring.dma_stream.is_none() {
+            sync_stream(ctx, stream)?;
         }
-        // Sync compute stream before overwriting single reusable weight staging buffer.
-        sync_stream(ctx, stream)?;
-        memcpy_h2d_sync(ctx, d_weight.dev_ptr(), &bytes)?;
+        let dev_ptr = ring.enqueue_h2d_slot(ctx, slot, bytes)?;
+        ring.compute_wait_h2d(ctx, stream, slot)?;
         let oflo_q = OfloQuantFormat::from(quant);
         let oflo_l = to_oflo_layout(layout);
-        let use_iq = is_iq_lut_quant(quant) && oflo_l == OfloWeightLayout::Tile128Soa;
+        let use_iq = is_iq_lut_quant(quant)
+            && KernelDispatcher::gemv_iq_supports_cols(cols as u32);
         unsafe {
             launch_linear_raw(
                 dispatcher,
                 stream,
-                d_weight.dev_ptr().as_raw(),
+                dev_ptr.as_raw(),
                 rows as u32,
                 cols as u32,
                 oflo_q,
@@ -3595,8 +5039,102 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
                 c_ptr,
                 m,
                 force_fp32,
-            )
+            )?;
         }
+        ring.record_compute_done(ctx, stream, slot)
+    };
+
+    // Streams a sequence of independent weight projections (e.g. Q, K, V or Gate, Up) with
+    // lookahead H2D prefetch into the alternate ring slot so PCIe DMA overlaps GPU compute!
+    let stream_linear_pipelined = |ring: &mut DenseLayerStreamRing,
+                                   ops: &[(TensorId, CudaDevicePtr, CudaDevicePtr)]|
+     -> Result<(), String> {
+        if !ring.has_double_buffer() || ops.len() < 2 {
+            for &(id, a_ptr, c_ptr) in ops {
+                stream_linear_ring(ring, id, a_ptr, c_ptr)?;
+            }
+            return Ok(());
+        }
+        // Load & enqueue op[0] into slot A, then enqueue op[i+1] into slot B BEFORE launching
+        // op[i] so `dma_stream` transfers op[i+1] while compute `stream` executes op[i]!
+        struct Prepared {
+            slot: usize,
+            dev_ptr: CudaDevicePtr,
+            rows: u32,
+            cols: u32,
+            quant: OfloQuantFormat,
+            layout: OfloWeightLayout,
+            use_iq: bool,
+            a_ptr: CudaDevicePtr,
+            c_ptr: CudaDevicePtr,
+        }
+        let load_and_enqueue =
+            |ring: &mut DenseLayerStreamRing,
+             id: TensorId,
+             a_ptr: CudaDevicePtr,
+             c_ptr: CudaDevicePtr|
+             -> Result<Prepared, String> {
+                let Some((bytes, rows, cols, quant, layout)) = weights.load_2d_raw_for_gpu(id)?
+                else {
+                    return Err("load_2d_raw_for_gpu unavailable for streamed prefill".into());
+                };
+                let slot = ring.take_next_slot();
+                let dev_ptr = ring.enqueue_h2d_slot(ctx, slot, bytes)?;
+                Ok(Prepared {
+                    slot,
+                    dev_ptr,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    quant: OfloQuantFormat::from(quant),
+                    layout: to_oflo_layout(layout),
+                    use_iq: is_iq_lut_quant(quant)
+                        && KernelDispatcher::gemv_iq_supports_cols(cols as u32),
+                    a_ptr,
+                    c_ptr,
+                })
+            };
+
+        let mut cur = load_and_enqueue(ring, ops[0].0, ops[0].1, ops[0].2)?;
+        for next_op in &ops[1..] {
+            let next = load_and_enqueue(ring, next_op.0, next_op.1, next_op.2)?;
+            ring.compute_wait_h2d(ctx, stream, cur.slot)?;
+            unsafe {
+                launch_linear_raw(
+                    dispatcher,
+                    stream,
+                    cur.dev_ptr.as_raw(),
+                    cur.rows,
+                    cur.cols,
+                    cur.quant,
+                    cur.layout,
+                    cur.use_iq,
+                    cur.a_ptr,
+                    cur.c_ptr,
+                    m,
+                    force_fp32,
+                )?;
+            }
+            ring.record_compute_done(ctx, stream, cur.slot)?;
+            cur = next;
+        }
+        ring.compute_wait_h2d(ctx, stream, cur.slot)?;
+        unsafe {
+            launch_linear_raw(
+                dispatcher,
+                stream,
+                cur.dev_ptr.as_raw(),
+                cur.rows,
+                cur.cols,
+                cur.quant,
+                cur.layout,
+                cur.use_iq,
+                cur.a_ptr,
+                cur.c_ptr,
+                m,
+                force_fp32,
+            )?;
+        }
+        ring.record_compute_done(ctx, stream, cur.slot)
     };
 
     let m_u32 = m as u32;
@@ -3632,18 +5170,15 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
             .map_err(|e| format!("gpu streamed attn rmsnorm: {e}"))?;
     }
 
-    // Ping-pong active weight buffer when double-buffered staging is available
-    let active_weight_buf = if staging.use_buf_b {
-        staging.d_weight_b.as_ref().unwrap_or(&staging.d_weight)
-    } else {
-        &staging.d_weight
-    };
-    staging.use_buf_b = !staging.use_buf_b;
-
-    // 2. Q / K / V streamed batched linear
-    stream_linear(g.q, scratch.d_normed.dev_ptr(), scratch.d_q.dev_ptr(), active_weight_buf)?;
-    stream_linear(g.k, scratch.d_normed.dev_ptr(), scratch.d_k.dev_ptr(), &staging.d_weight)?;
-    stream_linear(g.v, scratch.d_normed.dev_ptr(), scratch.d_v.dev_ptr(), active_weight_buf)?;
+    // 2. Q / K / V double-buffered async streamed batched linear (H2D || compute overlap!)
+    stream_linear_pipelined(
+        staging,
+        &[
+            (g.q, scratch.d_normed.dev_ptr(), scratch.d_q.dev_ptr()),
+            (g.k, scratch.d_normed.dev_ptr(), scratch.d_k.dev_ptr()),
+            (g.v, scratch.d_normed.dev_ptr(), scratch.d_v.dev_ptr()),
+        ],
+    )?;
 
     // 3. Upload optional biases/QK-norms and prior CPU KV slice [win_lo..start_pos] if start_pos > 0
     sync_stream(ctx, stream)?;
@@ -3854,11 +5389,11 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
 
     // 6. Optional separate attn_gate sigmoid multiply BEFORE wo (Muse-Glimmer!)
     if let Some(gate_id) = g.separate_attn_gate {
-        stream_linear(
+        stream_linear_ring(
+            staging,
             gate_id,
             scratch.d_normed.dev_ptr(),
             scratch.d_attn_gate.dev_ptr(),
-            &staging.d_weight,
         )?;
         unsafe {
             dispatcher
@@ -3878,11 +5413,11 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
     }
 
     // 7. Output projection wo (+ optional wo_bias)
-    stream_linear(
+    stream_linear_ring(
+        staging,
         g.wo,
         scratch.d_attn_ctx.dev_ptr(),
         scratch.d_proj_out.dev_ptr(),
-        &staging.d_weight,
     )?;
     if let Some(wb_id) = g.wo_bias {
         sync_stream(ctx, stream)?;
@@ -3962,17 +5497,12 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
             )
             .map_err(|e| format!("gpu streamed ffn rmsnorm: {e}"))?;
     }
-    stream_linear(
-        *fg_id,
-        scratch.d_normed.dev_ptr(),
-        scratch.d_ffn_gate.dev_ptr(),
-        &staging.d_weight,
-    )?;
-    stream_linear(
-        *fu_id,
-        scratch.d_normed.dev_ptr(),
-        scratch.d_ffn_up.dev_ptr(),
-        &staging.d_weight,
+    stream_linear_pipelined(
+        staging,
+        &[
+            (*fg_id, scratch.d_normed.dev_ptr(), scratch.d_ffn_gate.dev_ptr()),
+            (*fu_id, scratch.d_normed.dev_ptr(), scratch.d_ffn_up.dev_ptr()),
+        ],
     )?;
     unsafe {
         dispatcher
@@ -3986,12 +5516,13 @@ fn execute_streamed_gqa_dense_layer_batch<W: CpuTypedWeightReader>(
             )
             .map_err(|e| format!("gpu streamed swiglu_clamp_f32: {e}"))?;
     }
-    stream_linear(
+    stream_linear_ring(
+        staging,
         *fd_id,
         scratch.d_ffn_gate.dev_ptr(),
         scratch.d_proj_out.dev_ptr(),
-        &staging.d_weight,
     )?;
+    staging.drain_dma_host_refs();
 
     match layer.post_norm {
         PostNormMode::Sandwich {

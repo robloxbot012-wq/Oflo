@@ -140,13 +140,31 @@ impl ModelArchKind {
             return Ok(Self::MuseGlimmer);
         }
 
-        // GLM / ChatGLM family: glm4moe, glm4_moe, glm45/4.5, glm4, chatglm*
+        // GLM / ChatGLM family: glm5, glm-5, glm_5, glm_dsa, glm4_moe_lite, glm4moe, glm45/4.5/4.6/4.7, glm4, chatglm*
+        if s.starts_with("glm5")
+            || s.starts_with("glm-5")
+            || s.starts_with("glm_5")
+            || s.starts_with("glm_dsa")
+            || s.starts_with("glm-dsa")
+            || s.starts_with("glm4_moe_lite")
+            || s.starts_with("glm4-moe-lite")
+        {
+            return Ok(Self::Glm4Moe);
+        }
         if s.starts_with("glm") || s.starts_with("chatglm") {
             return Ok(if s.contains("moe")
                 || s.contains("45")
                 || s.contains("4_5")
                 || s.contains("4.5")
                 || s.contains("4-5")
+                || s.contains("46")
+                || s.contains("4_6")
+                || s.contains("4.6")
+                || s.contains("4-6")
+                || s.contains("47")
+                || s.contains("4_7")
+                || s.contains("4.7")
+                || s.contains("4-7")
             {
                 Self::Glm4Moe
             } else {
@@ -159,11 +177,12 @@ impl ModelArchKind {
             return Ok(Self::Gemma);
         }
 
-        // Mixtral / Mistral family
+        // Mixtral / Mistral family (including mistral3, mistral4, mistral_large_3, magistral)
         if s.starts_with("mixtral") {
             return Ok(Self::Mixtral);
         }
         if s.starts_with("mistral")
+            || s.starts_with("magistral")
             || s.starts_with("pixtral")
             || s.starts_with("ministral")
             || s.starts_with("codestral")
@@ -346,18 +365,33 @@ impl ModelArchKind {
                             Self::Qwen3
                         }
                     }
+                    Self::Glm4Moe => {
+                        if hints.kv_lora_rank > 0 {
+                            Self::DeepSeek
+                        } else {
+                            Self::Glm4Moe
+                        }
+                    }
                     Self::Glm4 => {
                         if hints.kv_lora_rank > 0 {
                             Self::DeepSeek
-                        } else if hints.expert_count > 1 {
+                        } else if hints.expert_count > 0 {
                             Self::Glm4Moe
                         } else {
                             Self::Glm4
                         }
                     }
                     Self::Llama => {
+                        let is_mistral_family = lower.starts_with("mistral")
+                            || lower.starts_with("magistral")
+                            || lower.starts_with("pixtral")
+                            || lower.starts_with("ministral")
+                            || lower.starts_with("codestral")
+                            || lower.starts_with("devstral");
                         if hints.kv_lora_rank > 0 {
                             Self::DeepSeek
+                        } else if is_mistral_family && hints.expert_count > 0 {
+                            Self::Mixtral
                         } else if hints.expert_count > 1 {
                             if hints.has_qk_norm_tensors {
                                 Self::Qwen3Moe
@@ -1489,5 +1523,72 @@ mod tests {
             ..GgufArchHints::default()
         };
         assert!(ModelArchKind::from_gguf_arch_with_hints("incomplete_unknown", bad_hints).is_err());
+    }
+
+    #[test]
+    fn classifies_glm5_and_newest_mistral_with_mla_moe_dense_hints() {
+        let base_hints = GgufArchHints {
+            block_count: 40,
+            embedding_length: 4096,
+            head_count: 32,
+            ..GgufArchHints::default()
+        };
+        let mla_hints = GgufArchHints {
+            kv_lora_rank: 512,
+            expert_count: 256,
+            ..base_hints
+        };
+        let moe_hints = GgufArchHints {
+            expert_count: 128,
+            ..base_hints
+        };
+
+        // Newest GLM-5 family: MLA -> DeepSeek, MoE or default -> Glm4Moe
+        for arch in ["glm5", "glm-5", "glm_5", "glm_dsa", "glm4_moe_lite"] {
+            assert_eq!(
+                ModelArchKind::from_gguf_arch(arch).unwrap(),
+                ModelArchKind::Glm4Moe,
+                "default classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, mla_hints).unwrap(),
+                ModelArchKind::DeepSeek,
+                "MLA classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, moe_hints).unwrap(),
+                ModelArchKind::Glm4Moe,
+                "MoE classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, base_hints).unwrap(),
+                ModelArchKind::Glm4Moe,
+                "default-with-hints classification failed for '{arch}'"
+            );
+        }
+
+        // Newest Mistral family: MLA -> DeepSeek, MoE -> Mixtral, dense -> Llama
+        for arch in ["mistral3", "mistral4", "mistral_large_3", "magistral"] {
+            assert_eq!(
+                ModelArchKind::from_gguf_arch(arch).unwrap(),
+                ModelArchKind::Llama,
+                "default classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, mla_hints).unwrap(),
+                ModelArchKind::DeepSeek,
+                "MLA classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, moe_hints).unwrap(),
+                ModelArchKind::Mixtral,
+                "MoE classification failed for '{arch}'"
+            );
+            assert_eq!(
+                ModelArchKind::from_gguf_arch_with_hints(arch, base_hints).unwrap(),
+                ModelArchKind::Llama,
+                "dense classification failed for '{arch}'"
+            );
+        }
     }
 }

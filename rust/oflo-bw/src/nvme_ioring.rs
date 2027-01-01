@@ -26,7 +26,7 @@ use crate::BwError;
 use oflo_tensor::{align_up_4k, DirectIoSpan, SECTOR_SIZE_4K};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Default queue depth targeting PCIe Gen 4 / Gen 5 NVMe saturation.
 pub const DEFAULT_IORING_QUEUE_DEPTH: usize = 64;
@@ -90,6 +90,155 @@ impl IoRingConfig {
     }
 }
 
+/// Scheduling priority for NVMe DirectIO `IoRing` read batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum IoRingPriority {
+    /// Foreground critical decode/prefill/layer read — always drains first at full `QD`.
+    #[default]
+    FgCritical = 0,
+    /// Background warm-up / lookahead prefetch — drains strictly after `FgCritical` and is
+    /// capped to `(QD / 4).max(1)` in-flight slots so foreground NVMe latency stays unstarved.
+    BgWarm = 1,
+}
+
+/// A `DirectIoSpan` tagged with foreground vs background [`IoRingPriority`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrioritizedIoSpan {
+    pub span: DirectIoSpan,
+    pub priority: IoRingPriority,
+}
+
+impl PrioritizedIoSpan {
+    #[inline]
+    pub const fn fg_critical(span: DirectIoSpan) -> Self {
+        Self {
+            span,
+            priority: IoRingPriority::FgCritical,
+        }
+    }
+
+    #[inline]
+    pub const fn bg_warm(span: DirectIoSpan) -> Self {
+        Self {
+            span,
+            priority: IoRingPriority::BgWarm,
+        }
+    }
+}
+
+/// Computes the strict in-flight queue-depth cap for `BgWarm` reads (`(QD / 4).max(1)`).
+#[inline]
+pub const fn bg_warm_qd_cap(queue_depth: usize) -> usize {
+    let q = queue_depth / 4;
+    if q == 0 {
+        1
+    } else {
+        q
+    }
+}
+
+/// Descriptor of a caller-owned 4 KiB-aligned pinned slab (`<= 16 MiB`) eligible for
+/// `BuildIoRingRegisterBuffers` zero-bounce DMA via [`RegisteredSlabRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisteredSlabDesc {
+    pub addr: usize,
+    pub len: usize,
+}
+
+impl RegisteredSlabDesc {
+    /// Validates 4 KiB alignment and Windows MDL cap (`<= MAX_IORING_SLOT_BYTES` = 16 MiB).
+    pub fn new(ptr: *mut u8, len: usize) -> Result<Self, BwError> {
+        let addr = ptr as usize;
+        if addr == 0 || len == 0 {
+            return Err(BwError::InvalidShape(
+                "RegisteredSlabDesc requires non-null pointer and non-zero length".into(),
+            ));
+        }
+        if !addr.is_multiple_of(SECTOR_SIZE_4K as usize)
+            || !len.is_multiple_of(SECTOR_SIZE_4K as usize)
+        {
+            return Err(BwError::InvalidShape(format!(
+                "RegisteredSlabDesc addr={addr:#x} len={len} must be 4 KiB aligned"
+            )));
+        }
+        if len > MAX_IORING_SLOT_BYTES {
+            return Err(BwError::InvalidShape(format!(
+                "RegisteredSlabDesc len={len} exceeds MAX_IORING_SLOT_BYTES ({MAX_IORING_SLOT_BYTES})"
+            )));
+        }
+        Ok(Self { addr, len })
+    }
+}
+
+/// Table of `<= 16 MiB` 4 KiB-aligned pinned slabs registered via `BuildIoRingRegisterBuffers`
+/// so NVMe DMAs land directly in caller DDR5 memory with zero `.copy_from_slice()` bounce.
+#[derive(Debug, Clone, Default)]
+pub struct RegisteredSlabRing {
+    slabs: Vec<RegisteredSlabDesc>,
+    registered: bool,
+}
+
+impl RegisteredSlabRing {
+    pub fn empty() -> Self {
+        Self {
+            slabs: Vec::new(),
+            registered: false,
+        }
+    }
+
+    pub fn from_raw_slabs(raw: &[(*mut u8, usize)]) -> Result<Self, BwError> {
+        if raw.is_empty() {
+            return Err(BwError::InvalidShape(
+                "RegisteredSlabRing requires at least one slab".into(),
+            ));
+        }
+        let mut slabs = Vec::with_capacity(raw.len());
+        for &(ptr, len) in raw {
+            slabs.push(RegisteredSlabDesc::new(ptr, len)?);
+        }
+        Ok(Self {
+            slabs,
+            registered: false,
+        })
+    }
+
+    #[inline]
+    pub fn is_registered(&self) -> bool {
+        self.registered && !self.slabs.is_empty()
+    }
+
+    #[inline]
+    pub fn slab_count(&self) -> usize {
+        self.slabs.len()
+    }
+
+    #[inline]
+    pub fn slabs(&self) -> &[RegisteredSlabDesc] {
+        &self.slabs
+    }
+
+    /// Resolves `[ptr, ptr + len)` into `(buffer_index, offset_within_slab)` when strictly
+    /// contained inside a registered slab at a 4 KiB-aligned offset.
+    #[inline]
+    pub fn lookup_slice(&self, ptr: *const u8, len: usize) -> Option<(u32, u32)> {
+        if !self.registered || len == 0 {
+            return None;
+        }
+        let addr = ptr as usize;
+        let end = addr.checked_add(len)?;
+        for (idx, s) in self.slabs.iter().enumerate() {
+            let s_end = s.addr.checked_add(s.len)?;
+            if addr >= s.addr && end <= s_end {
+                let off = addr - s.addr;
+                if off.is_multiple_of(SECTOR_SIZE_4K as usize) {
+                    return Some((idx as u32, off as u32));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Runtime telemetry counters for [`IoRingDirectIoReader`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IoRingStats {
@@ -117,6 +266,17 @@ pub struct IoRingStats {
     pub registered_slot_count: usize,
     /// Byte capacity of each pinned ring buffer slot.
     pub registered_slot_bytes: usize,
+    /// Whether zero-bounce direct NVMe-to-slab DMA (`RegisteredSlabRing` or direct 4 KiB
+    /// aligned slice DMA without `VirtualRingArena` `.copy_from_slice()`) is active.
+    pub zero_bounce_active: bool,
+    /// Total bytes transferred directly into caller slices without a `VirtualRingArena` bounce.
+    pub zero_bounce_bytes_read: u64,
+    /// Total bytes transferred via the safe `VirtualRingArena` `.copy_from_slice()` fallback.
+    pub bounce_fallback_bytes_read: u64,
+    /// Completed foreground (`FgCritical`) logical span operations.
+    pub fg_ops_completed: u64,
+    /// Completed background (`BgWarm`, QD/4-capped) logical span operations.
+    pub bg_ops_completed: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -821,6 +981,7 @@ mod win_ioring {
         api: &'static IoRingApi,
         ring: HIoRing,
         arena: VirtualRingArena,
+        slab_ring: RegisteredSlabRing,
         files: Vec<OwnedFileHandle>,
         files_registered: bool,
         buffers_registered: bool,
@@ -829,6 +990,15 @@ mod win_ioring {
         // Reusable scratch buffers to keep steady-state batches allocation-minimal.
         free_slots: Vec<usize>,
         slot_states: Vec<Option<(usize, u32)>>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct DirectReadOp {
+        orig_idx: usize,
+        handle_idx: u32,
+        file_offset: u64,
+        length: u32,
+        buf_ref: IoRingBufferRef,
     }
 
     unsafe impl Send for RingInner {}
@@ -875,10 +1045,416 @@ mod win_ioring {
 
         #[inline]
         fn buffer_ref(&self, slot_idx: usize) -> IoRingBufferRef {
-            if self.buffers_registered {
+            // Only use registered slot indices for `self.arena` when the internal arena itself
+            // is the active registered buffer set (not when an external `RegisteredSlabRing` is
+            // registered on the ring).
+            if self.buffers_registered && !self.slab_ring.is_registered() {
                 IoRingBufferRef::from_registered(slot_idx as u32, 0)
             } else {
                 IoRingBufferRef::from_ptr(self.arena.slot_ptr(slot_idx) as *mut c_void)
+            }
+        }
+
+        /// Registers caller-owned `<= 16 MiB` aligned slabs via `BuildIoRingRegisterBuffers`,
+        /// falling back cleanly to re-registering `self.arena` (`VirtualRingArena`) if the OS
+        /// rejects MDL registration (e.g. working-set quota or CUDA pinned-page conflict).
+        fn register_external_slabs(&mut self, mut ring: RegisteredSlabRing) -> Result<bool, BwError> {
+            let can_reg = self.api.build_register_buffers.is_some()
+                && self
+                    .api
+                    .is_op_supported
+                    .is_none_or(|f| unsafe { f(self.ring, IORING_OP_REGISTER_BUFFERS) != 0 });
+            if !can_reg {
+                return Ok(false);
+            }
+            let reg_b = self.api.build_register_buffers.unwrap();
+
+            if self.buffers_registered {
+                unsafe {
+                    if reg_b(self.ring, 0, std::ptr::null(), TAG_UNREG_BUFFERS) >= 0 {
+                        let _ = submit_and_wait_sync_op(self.api, self.ring, TAG_UNREG_BUFFERS);
+                    }
+                }
+                self.buffers_registered = false;
+                self.slab_ring = RegisteredSlabRing::empty();
+            }
+
+            let infos: Vec<IoRingBufferInfo> = ring
+                .slabs()
+                .iter()
+                .map(|s| IoRingBufferInfo {
+                    address: s.addr as *mut c_void,
+                    length: s.len as u32,
+                })
+                .collect();
+
+            let build_hr = unsafe {
+                reg_b(
+                    self.ring,
+                    infos.len() as u32,
+                    infos.as_ptr(),
+                    TAG_REG_BUFFERS,
+                )
+            };
+            if build_hr >= 0 {
+                if let Ok(cqe_hr) =
+                    unsafe { submit_and_wait_sync_op(self.api, self.ring, TAG_REG_BUFFERS) }
+                {
+                    if cqe_hr >= 0 {
+                        ring.registered = true;
+                        self.slab_ring = ring;
+                        self.buffers_registered = true;
+                        return Ok(true);
+                    }
+                }
+            }
+
+            // Safe fallback: re-register the internal `VirtualRingArena` so bounce reads stay fast.
+            self.reregister_fallback_arena();
+            Ok(false)
+        }
+
+        fn reregister_fallback_arena(&mut self) {
+            self.slab_ring = RegisteredSlabRing::empty();
+            if let Some(reg_b) = self.api.build_register_buffers {
+                if self.buffers_registered {
+                    unsafe {
+                        if reg_b(self.ring, 0, std::ptr::null(), TAG_UNREG_BUFFERS) >= 0 {
+                            let _ = submit_and_wait_sync_op(self.api, self.ring, TAG_UNREG_BUFFERS);
+                        }
+                    }
+                    self.buffers_registered = false;
+                }
+                let infos = self.arena.build_buffer_infos();
+                let build_hr = unsafe {
+                    reg_b(
+                        self.ring,
+                        infos.len() as u32,
+                        infos.as_ptr(),
+                        TAG_REG_BUFFERS,
+                    )
+                };
+                if build_hr >= 0 {
+                    if let Ok(cqe_hr) =
+                        unsafe { submit_and_wait_sync_op(self.api, self.ring, TAG_REG_BUFFERS) }
+                    {
+                        if cqe_hr >= 0 {
+                            self.buffers_registered = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Executes zero-bounce direct NVMe-to-caller-slice `DirectReadOp`s without touching
+        /// `self.arena` or executing `.copy_from_slice()`.
+        fn execute_direct_ops(
+            &mut self,
+            ops: &[DirectReadOp],
+            max_in_flight: usize,
+            spin_poll_iters: u32,
+            counters: &IoRingCounters,
+            results: &mut [usize],
+        ) -> Result<(), BwError> {
+            if ops.is_empty() {
+                return Ok(());
+            }
+
+            let active_slots = max_in_flight.min(self.sq_capacity).max(1);
+            self.free_slots.clear();
+            for s in (0..active_slots).rev() {
+                self.free_slots.push(s);
+            }
+            if self.slot_states.len() < active_slots {
+                self.slot_states.resize(active_slots, None);
+            } else {
+                self.slot_states[..active_slots].fill(None);
+            }
+
+            let total_ops = ops.len();
+            let mut next_op = 0usize;
+            let mut in_flight = 0usize;
+            let mut pending_sqes = 0usize;
+            let mut first_error: Option<BwError> = None;
+
+            let mut local_sqes = 0u64;
+            let mut local_cqes = 0u64;
+            let mut local_phys_bytes = 0u64;
+            let mut local_submits = 0u64;
+            let mut local_zero_syscall_pops = 0u64;
+
+            let refill_batch = (active_slots / 4).clamp(1, 16);
+
+            let drain_direct_cqe = |ring_inner: &mut RingInner,
+                                        cqe: IoRingCqe,
+                                        in_flight: &mut usize,
+                                        first_error: &mut Option<BwError>,
+                                        local_cqes: &mut u64,
+                                        local_zero_syscall_pops: &mut u64,
+                                        local_phys_bytes: &mut u64,
+                                        results: &mut [usize]| {
+                *local_cqes += 1;
+                *local_zero_syscall_pops += 1;
+                let (slot_idx, cqe_gen) = decode_user_data(cqe.user_data);
+                if slot_idx >= active_slots {
+                    if first_error.is_none() {
+                        *first_error = Some(BwError::DirectIo(format!(
+                            "IoRing direct CQE corrupt user_data={:#x}",
+                            cqe.user_data
+                        )));
+                    }
+                    *in_flight = in_flight.saturating_sub(1);
+                } else if let Some((op_idx, expected_gen)) = ring_inner.slot_states[slot_idx].take()
+                {
+                    *in_flight -= 1;
+                    if cqe_gen != expected_gen && first_error.is_none() {
+                        *first_error = Some(BwError::DirectIo(format!(
+                            "IoRing direct CQE generation mismatch on slot {slot_idx}: got {cqe_gen}, expected {expected_gen}"
+                        )));
+                    } else if cqe.result_code >= 0 || is_eof_hresult(cqe.result_code) {
+                        let op = &ops[op_idx];
+                        let valid_bytes = cqe.information.min(op.length as usize);
+                        *local_phys_bytes += valid_bytes as u64;
+                        if first_error.is_none() {
+                            results[op.orig_idx] += valid_bytes;
+                        }
+                    } else if first_error.is_none() {
+                        let op = &ops[op_idx];
+                        *first_error = Some(BwError::DirectIo(format!(
+                            "IoRing direct CQE failed for op {op_idx} (offset={}, len={}): HRESULT {:#010x}",
+                            op.file_offset, op.length, cqe.result_code
+                        )));
+                    }
+                    ring_inner.free_slots.push(slot_idx);
+                } else {
+                    if first_error.is_none() {
+                        *first_error = Some(BwError::DirectIo(format!(
+                            "IoRing unexpected direct CQE for idle slot {slot_idx}"
+                        )));
+                    }
+                    *in_flight = in_flight.saturating_sub(1);
+                }
+            };
+
+            while next_op < total_ops || in_flight > 0 {
+                while first_error.is_none() && next_op < total_ops && in_flight < active_slots {
+                    let Some(slot_idx) = self.free_slots.pop() else {
+                        break;
+                    };
+                    let op = &ops[next_op];
+                    let gen = self.next_generation();
+                    let user_data = encode_user_data(slot_idx, gen);
+                    let hr = unsafe {
+                        (self.api.build_read)(
+                            self.ring,
+                            self.file_ref(op.handle_idx),
+                            op.buf_ref,
+                            op.length,
+                            op.file_offset,
+                            user_data,
+                            IORING_SQE_FLAGS_NONE,
+                        )
+                    };
+                    if hr == IORING_E_SUBMISSION_QUEUE_FULL {
+                        self.free_slots.push(slot_idx);
+                        break;
+                    }
+                    if hr < 0 {
+                        self.free_slots.push(slot_idx);
+                        first_error = Some(BwError::DirectIo(format!(
+                            "BuildIoRingReadFile(direct offset={}, len={}) failed with HRESULT {hr:#010x}",
+                            op.file_offset, op.length
+                        )));
+                        break;
+                    }
+                    self.slot_states[slot_idx] = Some((next_op, gen));
+                    in_flight += 1;
+                    pending_sqes += 1;
+                    local_sqes += 1;
+                    next_op += 1;
+                }
+
+                if pending_sqes > 0 {
+                    let prev_in_flight = in_flight - pending_sqes;
+                    let wait_ops = if total_ops <= 2 && next_op == total_ops {
+                        in_flight as u32
+                    } else {
+                        0u32
+                    };
+                    let wait_ms = if wait_ops > 0 { INFINITE } else { 0 };
+                    let mut submitted = 0u32;
+                    let hr =
+                        unsafe { (self.api.submit)(self.ring, wait_ops, wait_ms, &mut submitted) };
+                    local_submits += 1;
+                    if hr < 0 {
+                        let accepted = (submitted as usize).min(pending_sqes);
+                        in_flight = prev_in_flight + accepted;
+                        pending_sqes = 0;
+                        if first_error.is_none() {
+                            first_error = Some(BwError::DirectIo(format!(
+                                "SubmitIoRing(direct wait_ops={wait_ops}) failed with HRESULT {hr:#010x}"
+                            )));
+                        }
+                        if in_flight == 0 {
+                            break;
+                        }
+                    } else {
+                        pending_sqes = 0;
+                    }
+                }
+
+                if in_flight == 0 {
+                    break;
+                }
+
+                let target_free = if first_error.is_none() && next_op < total_ops {
+                    refill_batch.min(total_ops - next_op)
+                } else {
+                    in_flight
+                };
+
+                let mut fatal_ring_err = false;
+                while in_flight > 0 {
+                    let mut popped_now = 0usize;
+                    loop {
+                        let mut cqe = IoRingCqe::default();
+                        let pop_hr = unsafe { (self.api.pop_cqe)(self.ring, &mut cqe) };
+                        if pop_hr == S_OK {
+                            drain_direct_cqe(
+                                self,
+                                cqe,
+                                &mut in_flight,
+                                &mut first_error,
+                                &mut local_cqes,
+                                &mut local_zero_syscall_pops,
+                                &mut local_phys_bytes,
+                                results,
+                            );
+                            popped_now += 1;
+                            if in_flight == 0
+                                || (first_error.is_none()
+                                    && next_op < total_ops
+                                    && self.free_slots.len() >= target_free)
+                            {
+                                break;
+                            }
+                        } else if pop_hr == S_FALSE {
+                            break;
+                        } else {
+                            if first_error.is_none() {
+                                first_error = Some(BwError::DirectIo(format!(
+                                    "PopIoRingCompletion(direct) returned HRESULT {pop_hr:#010x}"
+                                )));
+                            }
+                            fatal_ring_err = true;
+                            break;
+                        }
+                    }
+
+                    if in_flight == 0 || fatal_ring_err {
+                        break;
+                    }
+                    if first_error.is_none()
+                        && next_op < total_ops
+                        && self.free_slots.len() >= target_free
+                    {
+                        break;
+                    }
+                    if popped_now > 0 {
+                        continue;
+                    }
+
+                    let mut cqe = IoRingCqe::default();
+                    let mut found = false;
+                    let mut spin_err = None;
+                    for _ in 0..spin_poll_iters {
+                        std::hint::spin_loop();
+                        let hr2 = unsafe { (self.api.pop_cqe)(self.ring, &mut cqe) };
+                        if hr2 == S_OK {
+                            found = true;
+                            break;
+                        }
+                        if hr2 != S_FALSE {
+                            spin_err = Some(hr2);
+                            break;
+                        }
+                    }
+                    if let Some(hr2) = spin_err {
+                        if first_error.is_none() {
+                            first_error = Some(BwError::DirectIo(format!(
+                                "PopIoRingCompletion(direct) failed with HRESULT {hr2:#010x}"
+                            )));
+                        }
+                        fatal_ring_err = true;
+                        break;
+                    }
+                    if found {
+                        drain_direct_cqe(
+                            self,
+                            cqe,
+                            &mut in_flight,
+                            &mut first_error,
+                            &mut local_cqes,
+                            &mut local_zero_syscall_pops,
+                            &mut local_phys_bytes,
+                            results,
+                        );
+                        if in_flight == 0
+                            || (first_error.is_none()
+                                && next_op < total_ops
+                                && self.free_slots.len() >= target_free)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if first_error.is_none() && next_op < total_ops && !self.free_slots.is_empty() {
+                        break;
+                    }
+
+                    let mut submitted = 0u32;
+                    let wait_timeout = if first_error.is_some() { 5000 } else { INFINITE };
+                    let wait_hr =
+                        unsafe { (self.api.submit)(self.ring, 1, wait_timeout, &mut submitted) };
+                    local_submits += 1;
+                    if wait_hr < 0 {
+                        if first_error.is_none() {
+                            first_error = Some(BwError::DirectIo(format!(
+                                "SubmitIoRing(direct wait=1) failed with HRESULT {wait_hr:#010x}"
+                            )));
+                        }
+                        fatal_ring_err = true;
+                        break;
+                    }
+                }
+                if fatal_ring_err {
+                    break;
+                }
+            }
+
+            counters
+                .physical_sqes_submitted
+                .fetch_add(local_sqes, Ordering::Relaxed);
+            counters
+                .physical_cqes_harvested
+                .fetch_add(local_cqes, Ordering::Relaxed);
+            counters
+                .physical_bytes_read
+                .fetch_add(local_phys_bytes, Ordering::Relaxed);
+            counters
+                .zero_bounce_bytes_read
+                .fetch_add(local_phys_bytes, Ordering::Relaxed);
+            counters
+                .submit_syscalls
+                .fetch_add(local_submits, Ordering::Relaxed);
+            counters
+                .zero_syscall_cqe_pops
+                .fetch_add(local_zero_syscall_pops, Ordering::Relaxed);
+
+            if let Some(err) = first_error {
+                Err(err)
+            } else {
+                Ok(())
             }
         }
 
@@ -1241,6 +1817,10 @@ mod win_ioring {
         coalesced_spans_merged: AtomicU64,
         submit_syscalls: AtomicU64,
         zero_syscall_cqe_pops: AtomicU64,
+        zero_bounce_bytes_read: AtomicU64,
+        bounce_fallback_bytes_read: AtomicU64,
+        fg_ops_completed: AtomicU64,
+        bg_ops_completed: AtomicU64,
     }
 
     struct IoRingState {
@@ -1251,6 +1831,9 @@ mod win_ioring {
         buffers_registered: bool,
         registered_slot_count: usize,
         registered_slot_bytes: usize,
+        zero_bounce_active: AtomicBool,
+        slab_ring_registered: AtomicBool,
+        fg_waiters: AtomicUsize,
         inner: Mutex<RingInner>,
         counters: IoRingCounters,
     }
@@ -1469,10 +2052,14 @@ mod win_ioring {
                     buffers_registered,
                     registered_slot_count,
                     registered_slot_bytes,
+                    zero_bounce_active: AtomicBool::new(false),
+                    slab_ring_registered: AtomicBool::new(false),
+                    fg_waiters: AtomicUsize::new(0),
                     inner: Mutex::new(RingInner {
                         api,
                         ring,
                         arena,
+                        slab_ring: RegisteredSlabRing::empty(),
                         files,
                         files_registered,
                         buffers_registered,
@@ -1521,6 +2108,53 @@ mod win_ioring {
             self.state.buffers_registered
         }
 
+        /// Returns `true` when zero-bounce direct NVMe-to-DDR5 DMA is active (either via
+        /// [`RegisteredSlabRing`] `BuildIoRingRegisterBuffers` on `<= 16 MiB` aligned pinned slabs
+        /// or direct 4 KiB-aligned destination DMA without a `VirtualRingArena` copy bounce).
+        #[inline]
+        pub fn ioring_zero_bounce_active(&self) -> bool {
+            self.state.zero_bounce_active.load(Ordering::Acquire)
+        }
+
+        /// Returns `true` specifically when caller-owned slabs are actively registered via
+        /// `BuildIoRingRegisterBuffers` in [`RegisteredSlabRing`].
+        #[inline]
+        pub fn has_registered_slab_ring(&self) -> bool {
+            self.state.slab_ring_registered.load(Ordering::Acquire)
+        }
+
+        /// Registers caller-owned `<= 16 MiB` 4 KiB-aligned pinned DDR5 slabs via
+        /// `BuildIoRingRegisterBuffers` (`RegisteredSlabRing`) so [`Self::read_spans_into_slices`]
+        /// DMAs directly from NVMe into caller memory with zero `.copy_from_slice()` bounce and
+        /// zero per-I/O kernel MDL locking. Falls back cleanly to `VirtualRingArena` returning
+        /// `Ok(false)` if OS MDL quotas or pinned-memory restrictions reject registration.
+        pub fn register_slab_ring(&self, slabs: &[(*mut u8, usize)]) -> Result<bool, BwError> {
+            let ring = RegisteredSlabRing::from_raw_slabs(slabs)?;
+            let mut inner = self.state.inner.lock().unwrap();
+            let active = inner.register_external_slabs(ring)?;
+            self.state
+                .slab_ring_registered
+                .store(active, Ordering::Release);
+            self.state
+                .zero_bounce_active
+                .store(active, Ordering::Release);
+            Ok(active)
+        }
+
+        /// Unregisters any external [`RegisteredSlabRing`] slabs and restores the internal
+        /// `VirtualRingArena` fallback. Call before freeing externally registered slabs.
+        pub fn unregister_slab_ring(&self) -> Result<(), BwError> {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.reregister_fallback_arena();
+            self.state
+                .slab_ring_registered
+                .store(false, Ordering::Release);
+            self.state
+                .zero_bounce_active
+                .store(false, Ordering::Release);
+            Ok(())
+        }
+
         #[inline]
         pub fn total_bytes_read(&self) -> u64 {
             self.state.counters.bytes_read.load(Ordering::Relaxed)
@@ -1558,6 +2192,14 @@ mod win_ioring {
                 registered_buffers_active: st.buffers_registered,
                 registered_slot_count: st.registered_slot_count,
                 registered_slot_bytes: st.registered_slot_bytes,
+                zero_bounce_active: st.zero_bounce_active.load(Ordering::Acquire),
+                zero_bounce_bytes_read: st.counters.zero_bounce_bytes_read.load(Ordering::Relaxed),
+                bounce_fallback_bytes_read: st
+                    .counters
+                    .bounce_fallback_bytes_read
+                    .load(Ordering::Relaxed),
+                fg_ops_completed: st.counters.fg_ops_completed.load(Ordering::Relaxed),
+                bg_ops_completed: st.counters.bg_ops_completed.load(Ordering::Relaxed),
             }
         }
 
@@ -1647,13 +2289,107 @@ mod win_ioring {
             Ok(results)
         }
 
-        /// Reads a batch of 4 KiB-aligned `DirectIoSpan`s directly into arbitrary caller slices
-        /// (e.g., pinned DDR5 slabs in `PinnedRamPool`) without intermediate `AlignedIoBuffer`
-        /// allocation, using the pre-registered pinned IoRing buffer ring.
+        /// Reads a batch of 4 KiB-aligned `DirectIoSpan`s directly into caller slices
+        /// (e.g., pinned DDR5 slabs in `PinnedRamPool`) with **zero `.copy_from_slice()` DDR5
+        /// bounce** whenever destination slices are 4 KiB-aligned:
+        /// - If a [`RegisteredSlabRing`] (`<= 16 MiB` pinned slabs registered via
+        ///   `BuildIoRingRegisterBuffers`) covers the slice, submits `IoRingBufferRef::from_registered`.
+        /// - Otherwise for 4 KiB-aligned slices, submits direct `IoRingBufferRef::from_ptr` DMA.
+        /// - Unaligned caller slices safely fall back to the pre-registered `VirtualRingArena`.
         pub fn read_spans_into_slices(
             &self,
             spans: &[DirectIoSpan],
             dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            self.read_spans_into_slices_with_priority(spans, dst_slices, IoRingPriority::FgCritical)
+        }
+
+        /// Reads background warm-up / prefetch spans with in-flight QD strictly capped to
+        /// `(QD / 4).max(1)` and yielding between chunks whenever foreground (`FgCritical`) work
+        /// is queued.
+        pub fn read_bg_warm_spans_into_slices(
+            &self,
+            spans: &[DirectIoSpan],
+            dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            self.read_spans_into_slices_with_priority(spans, dst_slices, IoRingPriority::BgWarm)
+        }
+
+        /// Foreground-first prioritized drain: drains all `FgCritical` spans at full `QD` FIRST,
+        /// then drains `BgWarm` spans strictly capped to `bg_warm_qd_cap(QD)` (`QD / 4`).
+        pub fn read_prioritized_spans_into_slices(
+            &self,
+            spans: &[PrioritizedIoSpan],
+            dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            if spans.len() != dst_slices.len() {
+                return Err(BwError::InvalidShape(format!(
+                    "IoRing prioritized batch mismatch: {} spans vs {} slices",
+                    spans.len(),
+                    dst_slices.len()
+                )));
+            }
+            if spans.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut results = vec![0usize; spans.len()];
+            let mut fg_idx = Vec::with_capacity(spans.len());
+            let mut bg_idx = Vec::new();
+            for (i, ps) in spans.iter().enumerate() {
+                match ps.priority {
+                    IoRingPriority::FgCritical => fg_idx.push(i),
+                    IoRingPriority::BgWarm => bg_idx.push(i),
+                }
+            }
+
+            // Convert `&mut [&mut [u8]]` to raw pointer+len pairs once so we can safely form
+            // disjoint `&mut [u8]` subsets for the FgCritical pass followed by the BgWarm pass.
+            let slice_ptrs: Vec<(*mut u8, usize)> = dst_slices
+                .iter_mut()
+                .map(|s| (s.as_mut_ptr(), s.len()))
+                .collect();
+
+            if !fg_idx.is_empty() {
+                let fg_spans: Vec<DirectIoSpan> = fg_idx.iter().map(|&i| spans[i].span).collect();
+                let mut fg_dsts: Vec<&mut [u8]> = fg_idx
+                    .iter()
+                    .map(|&i| unsafe { std::slice::from_raw_parts_mut(slice_ptrs[i].0, slice_ptrs[i].1) })
+                    .collect();
+                let fg_res = self.read_spans_into_slices_with_priority(
+                    &fg_spans,
+                    &mut fg_dsts,
+                    IoRingPriority::FgCritical,
+                )?;
+                for (&orig_i, n) in fg_idx.iter().zip(fg_res) {
+                    results[orig_i] = n;
+                }
+            }
+
+            if !bg_idx.is_empty() {
+                let bg_spans: Vec<DirectIoSpan> = bg_idx.iter().map(|&i| spans[i].span).collect();
+                let mut bg_dsts: Vec<&mut [u8]> = bg_idx
+                    .iter()
+                    .map(|&i| unsafe { std::slice::from_raw_parts_mut(slice_ptrs[i].0, slice_ptrs[i].1) })
+                    .collect();
+                let bg_res = self.read_spans_into_slices_with_priority(
+                    &bg_spans,
+                    &mut bg_dsts,
+                    IoRingPriority::BgWarm,
+                )?;
+                for (&orig_i, n) in bg_idx.iter().zip(bg_res) {
+                    results[orig_i] = n;
+                }
+            }
+
+            Ok(results)
+        }
+
+        pub fn read_spans_into_slices_with_priority(
+            &self,
+            spans: &[DirectIoSpan],
+            dst_slices: &mut [&mut [u8]],
+            priority: IoRingPriority,
         ) -> Result<Vec<usize>, BwError> {
             if spans.len() != dst_slices.len() {
                 return Err(BwError::InvalidShape(format!(
@@ -1666,7 +2402,29 @@ mod win_ioring {
                 return Ok(Vec::new());
             }
 
+            let st = &self.state;
+            let handle_count = st.file_lens.len();
             for (idx, (span, dst)) in spans.iter().zip(dst_slices.iter()).enumerate() {
+                if !span.sector_offset_4k.is_multiple_of(SECTOR_SIZE_4K)
+                    || !span.aligned_len.is_multiple_of(SECTOR_SIZE_4K)
+                {
+                    return Err(BwError::DirectIo(format!(
+                        "unaligned IoRing span offset={} len={}",
+                        span.sector_offset_4k, span.aligned_len
+                    )));
+                }
+                if span.sector_offset_4k.checked_add(span.aligned_len).is_none() {
+                    return Err(BwError::DirectIo(format!(
+                        "IoRing span overflow offset={} len={}",
+                        span.sector_offset_4k, span.aligned_len
+                    )));
+                }
+                if handle_count > 1 && (span.file_id as usize) >= handle_count {
+                    return Err(BwError::DirectIo(format!(
+                        "IoRing span file_id {} out of range ({handle_count} registered handles)",
+                        span.file_id
+                    )));
+                }
                 if dst.len() < span.aligned_len as usize {
                     return Err(BwError::InvalidShape(format!(
                         "IoRing dst_slices[{idx}] len {} < span aligned_len {}",
@@ -1676,36 +2434,170 @@ mod win_ioring {
                 }
             }
 
-            let st = &self.state;
-            let plan = plan_coalesced_reads(
-                spans,
-                st.file_lens.len(),
-                st.registered_slot_bytes,
-                st.config.min_stripe_bytes,
-                st.config.coalesce_gap_bytes,
-                st.queue_depth.min(st.registered_slot_count),
-            )?;
+            struct FgWaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for FgWaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
+            let _fg_guard = if priority == IoRingPriority::FgCritical {
+                st.fg_waiters.fetch_add(1, Ordering::AcqRel);
+                Some(FgWaiterGuard(&st.fg_waiters))
+            } else {
+                None
+            };
+
+            let effective_qd = match priority {
+                IoRingPriority::FgCritical => st.queue_depth.max(1),
+                IoRingPriority::BgWarm => bg_warm_qd_cap(st.queue_depth),
+            };
+
+            // Partition spans into 4 KiB-aligned zero-bounce direct targets vs unaligned fallback.
+            let mut aligned_indices = Vec::with_capacity(spans.len());
+            let mut fallback_indices = Vec::new();
+            let mut total_direct_bytes = 0u64;
+            for (i, (span, dst)) in spans.iter().zip(dst_slices.iter()).enumerate() {
+                if span.aligned_len == 0 {
+                    continue;
+                }
+                let ptr_aligned = (dst.as_ptr() as usize).is_multiple_of(SECTOR_SIZE_4K as usize);
+                if ptr_aligned {
+                    aligned_indices.push(i);
+                    total_direct_bytes += span.aligned_len;
+                } else {
+                    fallback_indices.push(i);
+                }
+            }
 
             let mut results = vec![0usize; spans.len()];
-            {
-                let mut inner = st.inner.lock().unwrap();
-                let deliveries = &plan.deliveries;
-                inner.execute_plan(
-                    &plan,
-                    st.queue_depth,
-                    st.config.spin_poll_iters,
-                    &st.counters,
-                    |op, slot_data| {
-                        for d in &deliveries[op.deliveries.clone()] {
-                            let valid = slot_data.len().saturating_sub(d.src_offset).min(d.len);
-                            if valid > 0 {
-                                dst_slices[d.orig_idx][d.dst_offset..d.dst_offset + valid]
-                                    .copy_from_slice(&slot_data[d.src_offset..d.src_offset + valid]);
-                                results[d.orig_idx] += valid;
-                            }
+
+            // 1. Zero-bounce direct DMA path (RegisteredSlabRing registered buffers or direct
+            //    4 KiB-aligned pinned slice DMA — zero `.copy_from_slice()`!).
+            if !aligned_indices.is_empty() {
+                let slot_cap = (st.registered_slot_bytes as u64)
+                    .clamp(SECTOR_SIZE_4K, MAX_IORING_SLOT_BYTES as u64);
+                let min_stripe = align_up_4k(st.config.min_stripe_bytes.max(SECTOR_SIZE_4K))
+                    .min(slot_cap);
+                let effective_chunk = if aligned_indices.len() < effective_qd
+                    && total_direct_bytes > min_stripe
+                {
+                    align_up_4k(total_direct_bytes.div_ceil(effective_qd as u64))
+                        .clamp(min_stripe, slot_cap)
+                } else {
+                    slot_cap
+                };
+
+                // Build DirectReadOps under a brief inspection of `slab_ring` (or per BgWarm chunk).
+                let direct_ops: Vec<DirectReadOp> = {
+                    let inner = st.inner.lock().unwrap();
+                    let mut ops = Vec::with_capacity(aligned_indices.len());
+                    for &orig_idx in &aligned_indices {
+                        let span = spans[orig_idx];
+                        let handle_idx = if handle_count <= 1 {
+                            0u32
+                        } else {
+                            span.file_id as u32
+                        };
+                        let base_ptr = dst_slices[orig_idx].as_mut_ptr();
+                        let mut off = 0u64;
+                        while off < span.aligned_len {
+                            let chunk_len =
+                                (span.aligned_len - off).min(effective_chunk) as usize;
+                            let chunk_ptr = unsafe { base_ptr.add(off as usize) };
+                            let buf_ref = if let Some((buf_idx, slab_off)) =
+                                inner.slab_ring.lookup_slice(chunk_ptr, chunk_len)
+                            {
+                                IoRingBufferRef::from_registered(buf_idx, slab_off)
+                            } else {
+                                IoRingBufferRef::from_ptr(chunk_ptr as *mut c_void)
+                            };
+                            ops.push(DirectReadOp {
+                                orig_idx,
+                                handle_idx,
+                                file_offset: span.sector_offset_4k + off,
+                                length: chunk_len as u32,
+                                buf_ref,
+                            });
+                            off += chunk_len as u64;
                         }
-                    },
+                    }
+                    ops
+                };
+
+                if priority == IoRingPriority::BgWarm && direct_ops.len() > effective_qd {
+                    // Drain BgWarm in QD/4-capped windows, yielding cleanly if FgCritical arrives.
+                    for chunk in direct_ops.chunks(effective_qd) {
+                        while st.fg_waiters.load(Ordering::Acquire) > 0 {
+                            std::thread::yield_now();
+                        }
+                        let mut inner = st.inner.lock().unwrap();
+                        inner.execute_direct_ops(
+                            chunk,
+                            effective_qd,
+                            st.config.spin_poll_iters,
+                            &st.counters,
+                            &mut results,
+                        )?;
+                    }
+                } else {
+                    let mut inner = st.inner.lock().unwrap();
+                    inner.execute_direct_ops(
+                        &direct_ops,
+                        effective_qd,
+                        st.config.spin_poll_iters,
+                        &st.counters,
+                        &mut results,
+                    )?;
+                }
+                st.zero_bounce_active.store(true, Ordering::Release);
+            }
+
+            // 2. Safe `VirtualRingArena` fallback for any unaligned caller slices.
+            if !fallback_indices.is_empty() {
+                let fb_spans: Vec<DirectIoSpan> =
+                    fallback_indices.iter().map(|&i| spans[i]).collect();
+                let plan = plan_coalesced_reads(
+                    &fb_spans,
+                    st.file_lens.len(),
+                    st.registered_slot_bytes,
+                    st.config.min_stripe_bytes,
+                    st.config.coalesce_gap_bytes,
+                    effective_qd.min(st.registered_slot_count),
                 )?;
+
+                let mut fb_bytes = 0u64;
+                {
+                    if priority == IoRingPriority::BgWarm
+                        && st.fg_waiters.load(Ordering::Acquire) > 0
+                    {
+                        std::thread::yield_now();
+                    }
+                    let mut inner = st.inner.lock().unwrap();
+                    let deliveries = &plan.deliveries;
+                    inner.execute_plan(
+                        &plan,
+                        effective_qd,
+                        st.config.spin_poll_iters,
+                        &st.counters,
+                        |op, slot_data| {
+                            for d in &deliveries[op.deliveries.clone()] {
+                                let valid = slot_data.len().saturating_sub(d.src_offset).min(d.len);
+                                if valid > 0 {
+                                    let real_idx = fallback_indices[d.orig_idx];
+                                    dst_slices[real_idx][d.dst_offset..d.dst_offset + valid]
+                                        .copy_from_slice(
+                                            &slot_data[d.src_offset..d.src_offset + valid],
+                                        );
+                                    results[real_idx] += valid;
+                                    fb_bytes += valid as u64;
+                                }
+                            }
+                        },
+                    )?;
+                }
+                st.counters
+                    .bounce_fallback_bytes_read
+                    .fetch_add(fb_bytes, Ordering::Relaxed);
             }
 
             let total_logical_bytes: u64 = results.iter().map(|&n| n as u64).sum();
@@ -1715,6 +2607,18 @@ mod win_ioring {
             st.counters
                 .ops_completed
                 .fetch_add(spans.len() as u64, Ordering::Relaxed);
+            match priority {
+                IoRingPriority::FgCritical => {
+                    st.counters
+                        .fg_ops_completed
+                        .fetch_add(spans.len() as u64, Ordering::Relaxed);
+                }
+                IoRingPriority::BgWarm => {
+                    st.counters
+                        .bg_ops_completed
+                        .fetch_add(spans.len() as u64, Ordering::Relaxed);
+                }
+            }
 
             Ok(results)
         }
@@ -1853,6 +2757,22 @@ mod win_ioring {
             false
         }
 
+        pub fn ioring_zero_bounce_active(&self) -> bool {
+            false
+        }
+
+        pub fn has_registered_slab_ring(&self) -> bool {
+            false
+        }
+
+        pub fn register_slab_ring(&self, _slabs: &[(*mut u8, usize)]) -> Result<bool, BwError> {
+            Err(BwError::DirectIo("IoRing unavailable".into()))
+        }
+
+        pub fn unregister_slab_ring(&self) -> Result<(), BwError> {
+            Err(BwError::DirectIo("IoRing unavailable".into()))
+        }
+
         pub fn total_bytes_read(&self) -> u64 {
             0
         }
@@ -1885,6 +2805,31 @@ mod win_ioring {
             &self,
             _spans: &[DirectIoSpan],
             _dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            Err(BwError::DirectIo("IoRing unavailable".into()))
+        }
+
+        pub fn read_bg_warm_spans_into_slices(
+            &self,
+            _spans: &[DirectIoSpan],
+            _dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            Err(BwError::DirectIo("IoRing unavailable".into()))
+        }
+
+        pub fn read_prioritized_spans_into_slices(
+            &self,
+            _spans: &[PrioritizedIoSpan],
+            _dst_slices: &mut [&mut [u8]],
+        ) -> Result<Vec<usize>, BwError> {
+            Err(BwError::DirectIo("IoRing unavailable".into()))
+        }
+
+        pub fn read_spans_into_slices_with_priority(
+            &self,
+            _spans: &[DirectIoSpan],
+            _dst_slices: &mut [&mut [u8]],
+            _priority: IoRingPriority,
         ) -> Result<Vec<usize>, BwError> {
             Err(BwError::DirectIo("IoRing unavailable".into()))
         }
@@ -2165,24 +3110,41 @@ mod tests {
 
         let mut buf = AlignedIoBuffer::alloc_4k(65536).unwrap();
         let sp = TensorFileSpan::new(0, 0, 65536).to_direct_io_span();
-        const CYCLES: u32 = 64;
-        for _ in 0..CYCLES {
+        const CYCLES: u32 = 256;
+        for cycle in 0..CYCLES {
             let reader = IoRingDirectIoReader::open(&path, 32).expect("open");
-            let n = reader.read_span(sp, &mut buf).expect("read");
-            assert_eq!(n, 65536);
+            if (cycle & 15) == 0 {
+                let raw = [(buf.as_mut_slice().as_mut_ptr(), buf.len())];
+                let _ = reader.register_slab_ring(&raw).expect("register_slab_ring");
+                let mut dsts: [&mut [u8]; 1] = [buf.as_mut_slice()];
+                let lens = reader
+                    .read_spans_into_slices(&[sp], &mut dsts)
+                    .expect("zero-bounce read");
+                assert_eq!(lens[0], 65536);
+                reader.unregister_slab_ring().expect("unregister_slab_ring");
+            } else {
+                let n = reader.read_span(sp, &mut buf).expect("read");
+                assert_eq!(n, 65536);
+            }
             assert_eq!(buf.as_slice()[0], 0x5A);
             assert_eq!(buf.as_slice()[65535], 0x5A);
         }
 
         let mut after_handles = 0u32;
         assert_ne!(unsafe { GetProcessHandleCount(proc, &mut after_handles) }, 0);
-        // `GetProcessHandleCount` is process-global, so parallel unit tests in the same
-        // test binary may transiently open a handful of handles. Over 64 cycles, any real
-        // handle leak (>=1 handle/cycle) will produce >=64 leaked handles, while sibling
-        // test jitter remains well below 24.
-        let leaked = after_handles.saturating_sub(before_handles);
+        // `GetProcessHandleCount` is process-global, so concurrent sibling tests in `oflo-bw`
+        // (e.g., `OverlappedDirectIoReader` with 32 Win32 event handles + file handles) can
+        // transiently add ~33-66 handles mid-run. Over 256 open/close cycles, any real leak
+        // (>= 1 handle/cycle) permanently leaks >= 256 handles. Re-sample once after a brief
+        // yield if transient sibling jitter appears, then enforce strict `< CYCLES / 2`.
+        let mut leaked = after_handles.saturating_sub(before_handles);
+        if leaked >= 48 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_ne!(unsafe { GetProcessHandleCount(proc, &mut after_handles) }, 0);
+            leaked = after_handles.saturating_sub(before_handles);
+        }
         assert!(
-            leaked < 24,
+            leaked < CYCLES / 2,
             "handle leak detected across {CYCLES} IoRing open/close cycles: before={before_handles}, after={after_handles}, delta={leaked}"
         );
     }
@@ -2428,5 +3390,64 @@ mod tests {
         println!(
             "[nvme_ioring] read_spans_batch QD=64 reused bufs: 64 MiB in {best_batch_ms:.2} ms = {best_batch_gbps:.2} GB/s"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_nvme_ioring_registered_slab_ring_zero_bounce_and_fg_priority() {
+        if !is_available() {
+            return;
+        }
+        assert_eq!(bg_warm_qd_cap(64), 16);
+        assert_eq!(bg_warm_qd_cap(32), 8);
+        assert_eq!(bg_warm_qd_cap(2), 1);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zero_bounce_slab.bin");
+        let total = 256 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(97) ^ (i >> 6)) & 0xFF) as u8).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let reader = IoRingDirectIoReader::open(&path, 32).expect("open IoRing");
+        // Allocate 2 x 64 KiB 4 KiB-aligned slabs (`<= 16 MiB`) and register via RegisteredSlabRing.
+        let mut slab_a = AlignedIoBuffer::alloc_4k(64 * 1024).unwrap();
+        let mut slab_b = AlignedIoBuffer::alloc_4k(64 * 1024).unwrap();
+        let raw_slabs = [
+            (slab_a.as_mut_slice().as_mut_ptr(), slab_a.len()),
+            (slab_b.as_mut_slice().as_mut_ptr(), slab_b.len()),
+        ];
+        let registered = reader.register_slab_ring(&raw_slabs).expect("register_slab_ring");
+        assert!(registered, "expected BuildIoRingRegisterBuffers on 64 KiB slabs to succeed");
+        assert!(reader.has_registered_slab_ring());
+        assert!(reader.ioring_zero_bounce_active());
+
+        // Mix BgWarm and FgCritical spans in one prioritized call -> zero-bounce direct DMA!
+        let p_spans = [
+            PrioritizedIoSpan::bg_warm(TensorFileSpan::new(0, 64 * 1024, 64 * 1024).to_direct_io_span()),
+            PrioritizedIoSpan::fg_critical(TensorFileSpan::new(0, 128 * 1024, 64 * 1024).to_direct_io_span()),
+        ];
+        let mut dsts: [&mut [u8]; 2] = [slab_a.as_mut_slice(), slab_b.as_mut_slice()];
+        let lens = reader
+            .read_prioritized_spans_into_slices(&p_spans, &mut dsts)
+            .expect("prioritized zero-bounce read");
+        assert_eq!(lens, vec![64 * 1024, 64 * 1024]);
+        assert_eq!(slab_a.as_slice(), &payload[64 * 1024..128 * 1024]);
+        assert_eq!(slab_b.as_slice(), &payload[128 * 1024..192 * 1024]);
+
+        let st = reader.stats();
+        assert!(st.zero_bounce_active);
+        assert_eq!(st.zero_bounce_bytes_read, 128 * 1024);
+        assert_eq!(st.bounce_fallback_bytes_read, 0);
+        assert_eq!(st.fg_ops_completed, 1);
+        assert_eq!(st.bg_ops_completed, 1);
+
+        // Unregister cleanly before slabs drop and verify fallback arena remains healthy.
+        reader.unregister_slab_ring().expect("unregister_slab_ring");
+        assert!(!reader.has_registered_slab_ring());
+        assert!(!reader.ioring_zero_bounce_active());
     }
 }

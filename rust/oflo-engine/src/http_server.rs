@@ -15,12 +15,16 @@
 //! - `POST /api/chat`, `POST /api/generate`, `GET /api/tags` â€” Ollama NDJSON streaming & JSON
 //!   drop-in compatibility (including Ollama `tool_calls` parity).
 
+use crate::reasoning::{
+    GuardAction, ReasoningBudgetAndLoopGuard, ReasoningEffort, ReasoningMode,
+    ReasoningStreamParser,
+};
 use crate::sampler::SamplerConfig;
 use crate::spec_mtp::{SpecDecodeMetrics, MAX_MTP_K};
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -30,10 +34,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Number of slots in each lock-free wait-free telemetry sample ring (must be a power of two).
 pub const METRICS_RING_CAPACITY: usize = 64;
@@ -224,10 +228,80 @@ const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+/// Bounded channel depth for the dedicated `"oflo-infer"` dispatch worker thread.
+const INFER_WORKER_CHANNEL_CAPACITY: usize = 8;
+
 const OPEN_TOOL_TAG: &str = "<tool_call>";
 const CLOSE_TOOL_TAG: &str = "</tool_call>";
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct InferWorkerJob {
+    rt_handle: Option<tokio::runtime::Handle>,
+    run: Box<dyn FnOnce() + Send + 'static>,
+}
+
+/// Dedicated `"oflo-infer"` OS worker thread backed by a bounded channel (`cap = 8`),
+/// eliminating per-request `tokio::task::spawn_blocking` thread-pool wakeup overhead on
+/// generation dispatch while remaining runtime-context safe for both native and mock backends.
+pub struct InferWorker {
+    tx: std::sync::mpsc::SyncSender<InferWorkerJob>,
+}
+
+impl InferWorker {
+    /// Spawns a dedicated `"oflo-infer"` worker thread with bounded queue capacity `8`.
+    pub fn spawn() -> Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<InferWorkerJob>(INFER_WORKER_CHANNEL_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("oflo-infer".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _rt_guard = job.rt_handle.as_ref().map(|h| h.enter());
+                    (job.run)();
+                }
+            });
+        Arc::new(Self { tx })
+    }
+
+    /// Shared process-wide `"oflo-infer"` worker thread instance.
+    pub fn global() -> Arc<Self> {
+        static WORKER: OnceLock<Arc<InferWorker>> = OnceLock::new();
+        Arc::clone(WORKER.get_or_init(Self::spawn))
+    }
+
+    /// Dispatches a generation job onto the dedicated `"oflo-infer"` worker thread without
+    /// blocking the Tokio async executor and awaits its result via a `oneshot` channel.
+    pub async fn dispatch<T, F>(&self, job: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (res_tx, res_rx) = oneshot::channel::<T>();
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let mut msg = InferWorkerJob {
+            rt_handle,
+            run: Box::new(move || {
+                let out = job();
+                let _ = res_tx.send(out);
+            }),
+        };
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    msg = returned;
+                    tokio::task::yield_now().await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("oflo-infer worker thread terminated".to_string());
+                }
+            }
+        }
+        res_rx
+            .await
+            .map_err(|_| "oflo-infer dispatch result channel closed".to_string())
+    }
+}
 
 /// Lock-free, wait-free fixed-size power-of-two ring buffer of atomic `u64` telemetry samples.
 #[derive(Debug)]
@@ -570,12 +644,14 @@ pub trait HttpEngineBackend: Send + Sync + 'static {
     }
 }
 
-/// Shared Axum state holding the engine backend, explicit readiness gate, and pre-rendered
-/// zero-alloc JSON templates for hot utility endpoints (`/health`, `/v1/models`, `/api/tags`).
+/// Shared Axum state holding the engine backend, explicit readiness gate, dedicated
+/// `"oflo-infer"` worker dispatcher, and pre-rendered zero-alloc JSON templates for hot
+/// utility endpoints (`/health`, `/v1/models`).
 #[derive(Clone)]
 pub struct HttpServerState {
     pub backend: Arc<dyn HttpEngineBackend>,
     pub ready_override: Arc<AtomicBool>,
+    infer_worker: Arc<InferWorker>,
     model_id_json: Bytes,
     health_ok_body: Bytes,
 }
@@ -599,6 +675,7 @@ impl HttpServerState {
         Self {
             backend,
             ready_override: Arc::new(AtomicBool::new(init_ready)),
+            infer_worker: InferWorker::global(),
             model_id_json,
             health_ok_body,
         }
@@ -769,6 +846,8 @@ struct ChatCompletionsRequest {
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1024,6 +1103,60 @@ fn extract_enable_thinking(
             .and_then(|v| v.get("enable_thinking"))
             .and_then(Value::as_bool)
     })
+}
+
+#[inline]
+fn extract_reasoning_effort(
+    top_level: Option<&str>,
+    chat_template_kwargs: Option<&Value>,
+) -> Option<ReasoningEffort> {
+    top_level
+        .and_then(ReasoningEffort::parse_loose)
+        .or_else(|| {
+            chat_template_kwargs
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .and_then(ReasoningEffort::parse_loose)
+        })
+}
+
+#[inline]
+fn resolve_reasoning_mode(
+    formatted_prompt: &str,
+    effective_effort: ReasoningEffort,
+    effective_enable_thinking: Option<bool>,
+) -> ReasoningMode {
+    if effective_effort == ReasoningEffort::Off || effective_enable_thinking == Some(false) {
+        ReasoningMode::Disabled
+    } else if formatted_prompt.trim_end().ends_with("<think>") {
+        ReasoningMode::ImplicitOpenThink
+    } else {
+        ReasoningMode::ExplicitThinkTags
+    }
+}
+
+#[inline]
+fn format_server_timing_header(tokenize_ms: f64, prefill_ms: f64) -> String {
+    let tok = if tokenize_ms.is_finite() && tokenize_ms >= 0.0 {
+        tokenize_ms
+    } else {
+        0.0
+    };
+    let pref = if prefill_ms.is_finite() && prefill_ms >= 0.0 {
+        prefill_ms
+    } else {
+        0.0
+    };
+    format!("tokenize;dur={tok:.3}, prefill;dur={pref:.3}")
+}
+
+#[inline]
+fn stamp_server_timing(resp: &mut Response, tokenize_ms: f64, prefill_ms: f64) {
+    let header_val = format_server_timing_header(tokenize_ms, prefill_ms);
+    if let Ok(hv) = HeaderValue::from_str(&header_val) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("server-timing"), hv);
+    }
 }
 
 #[inline]
@@ -1878,6 +2011,8 @@ struct DoneStats<'a> {
 struct OpenAiChatSseTemplate {
     first_content_prefix: Bytes,
     content_prefix: Bytes,
+    first_reasoning_prefix: Bytes,
+    reasoning_prefix: Bytes,
     delta_prefix: Bytes,
     usage_prefix: Bytes,
 }
@@ -1901,6 +2036,16 @@ impl OpenAiChatSseTemplate {
         content.extend_from_slice(&header_base);
         content.extend_from_slice(br#","choices":[{"index":0,"delta":{"content":"#);
 
+        let mut first_reasoning = BytesMut::with_capacity(header_base.len() + 74);
+        first_reasoning.extend_from_slice(&header_base);
+        first_reasoning.extend_from_slice(
+            br#","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"#,
+        );
+
+        let mut reasoning = BytesMut::with_capacity(header_base.len() + 58);
+        reasoning.extend_from_slice(&header_base);
+        reasoning.extend_from_slice(br#","choices":[{"index":0,"delta":{"reasoning_content":"#);
+
         let mut delta = BytesMut::with_capacity(header_base.len() + 36);
         delta.extend_from_slice(&header_base);
         delta.extend_from_slice(br#","choices":[{"index":0,"delta":{"#);
@@ -1912,6 +2057,8 @@ impl OpenAiChatSseTemplate {
         Self {
             first_content_prefix: first_content.freeze(),
             content_prefix: content.freeze(),
+            first_reasoning_prefix: first_reasoning.freeze(),
+            reasoning_prefix: reasoning.freeze(),
             delta_prefix: delta.freeze(),
             usage_prefix: usage.freeze(),
         }
@@ -1923,6 +2070,21 @@ impl OpenAiChatSseTemplate {
             &self.first_content_prefix
         } else {
             &self.content_prefix
+        };
+        let est = prefix.len() + text.len().saturating_mul(6) + 40;
+        ensure_slab_spare(slab, est);
+        slab.extend_from_slice(prefix);
+        push_json_escaped_bytes(slab, text);
+        slab.extend_from_slice(br#"},"finish_reason":null}]}"#);
+        slab.extend_from_slice(b"\n\n");
+    }
+
+    #[inline]
+    fn write_reasoning_delta(&self, slab: &mut BytesMut, text: &str, include_role: bool) {
+        let prefix = if include_role {
+            &self.first_reasoning_prefix
+        } else {
+            &self.reasoning_prefix
         };
         let est = prefix.len() + text.len().saturating_mul(6) + 40;
         ensure_slab_spare(slab, est);
@@ -2126,8 +2288,11 @@ impl OpenAiCompletionSseTemplate {
 
 struct OpenAiChatSseStream {
     rx: mpsc::Receiver<GenerationEvent>,
+    pending_first_event: Option<GenerationEvent>,
     template: OpenAiChatSseTemplate,
     stop_filter: StopStringStreamFilter,
+    reasoning_parser: ReasoningStreamParser,
+    reasoning_guard: ReasoningBudgetAndLoopGuard,
     parser: ToolCallStreamParser,
     slab: BytesMut,
     telemetry: Arc<EngineTelemetry>,
@@ -2138,20 +2303,27 @@ struct OpenAiChatSseStream {
 }
 
 impl OpenAiChatSseStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rx: mpsc::Receiver<GenerationEvent>,
+        pending_first_event: Option<GenerationEvent>,
         req_id: &str,
         created: u64,
         model: &str,
         enable_tools: bool,
         stop_strings: Vec<String>,
+        reasoning_mode: ReasoningMode,
+        reasoning_guard: ReasoningBudgetAndLoopGuard,
         telemetry: Arc<EngineTelemetry>,
     ) -> Self {
         let guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
         Self {
             rx,
+            pending_first_event,
             template: OpenAiChatSseTemplate::new(req_id, created, model),
             stop_filter: StopStringStreamFilter::new(stop_strings),
+            reasoning_parser: ReasoningStreamParser::new(reasoning_mode),
+            reasoning_guard,
             parser: ToolCallStreamParser::new(enable_tools),
             slab: BytesMut::with_capacity(SSE_SLAB_BYTES),
             telemetry,
@@ -2162,11 +2334,79 @@ impl OpenAiChatSseStream {
         }
     }
 
+    #[inline]
+    fn emit_reasoning_delta(
+        template: &OpenAiChatSseTemplate,
+        slab: &mut BytesMut,
+        role_sent: &mut bool,
+        telemetry: &EngineTelemetry,
+        parser: &mut ToolCallStreamParser,
+        delta: crate::reasoning::ReasoningDelta,
+    ) {
+        if !delta.reasoning.is_empty() {
+            let include_role = !*role_sent;
+            *role_sent = true;
+            template.write_reasoning_delta(slab, &delta.reasoning, include_role);
+        }
+        // Strictly isolate ToolCallStreamParser to Content chunks only (never reasoning scratchpads).
+        if !delta.content.is_empty() {
+            parser.push_text(&delta.content, |action| match action {
+                ToolStreamAction::Content(piece) => {
+                    let include_role = !*role_sent;
+                    *role_sent = true;
+                    template.write_content_delta(slab, piece, include_role);
+                }
+                ToolStreamAction::ToolStart { index, id, name } => {
+                    let include_role = !*role_sent;
+                    *role_sent = true;
+                    telemetry.record_tool_call();
+                    template.write_tool_start(slab, index, id, name, include_role);
+                }
+                ToolStreamAction::ToolArgsDelta { index, delta } => {
+                    template.write_tool_args_delta(slab, index, delta);
+                }
+                ToolStreamAction::ToolComplete { .. } => {}
+            });
+        }
+    }
+
+    fn flush_remaining_parsers(&mut self) {
+        let template = &self.template;
+        let slab = &mut self.slab;
+        let role_sent = &mut self.role_sent;
+        let telemetry = &self.telemetry;
+        let reasoning_parser = &mut self.reasoning_parser;
+        let parser = &mut self.parser;
+        self.stop_filter.finish(|tail| {
+            let delta = reasoning_parser.push(tail);
+            Self::emit_reasoning_delta(template, slab, role_sent, telemetry, parser, delta);
+        });
+        let trailing_delta = reasoning_parser.finish();
+        Self::emit_reasoning_delta(template, slab, role_sent, telemetry, parser, trailing_delta);
+        parser.finish(|action| match action {
+            ToolStreamAction::Content(piece) => {
+                let include_role = !*role_sent;
+                *role_sent = true;
+                template.write_content_delta(slab, piece, include_role);
+            }
+            ToolStreamAction::ToolStart { index, id, name } => {
+                let include_role = !*role_sent;
+                *role_sent = true;
+                telemetry.record_tool_call();
+                template.write_tool_start(slab, index, id, name, include_role);
+            }
+            ToolStreamAction::ToolArgsDelta { index, delta } => {
+                template.write_tool_args_delta(slab, index, delta);
+            }
+            ToolStreamAction::ToolComplete { .. } => {}
+        });
+    }
+
     fn handle_event(&mut self, ev: GenerationEvent) {
         let t0 = Instant::now();
         let before = self.slab.len();
         match ev {
-            GenerationEvent::Token { text, .. } => {
+            GenerationEvent::Token { token_id, text } => {
                 if self.stop_filter.is_stopped() {
                     return;
                 }
@@ -2174,26 +2414,28 @@ impl OpenAiChatSseStream {
                 let slab = &mut self.slab;
                 let role_sent = &mut self.role_sent;
                 let telemetry = &self.telemetry;
+                let reasoning_parser = &mut self.reasoning_parser;
                 let parser = &mut self.parser;
                 self.stop_filter.push_text(&text, |safe_chunk| {
-                    parser.push_text(safe_chunk, |action| match action {
-                        ToolStreamAction::Content(piece) => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            template.write_content_delta(slab, piece, include_role);
-                        }
-                        ToolStreamAction::ToolStart { index, id, name } => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            telemetry.record_tool_call();
-                            template.write_tool_start(slab, index, id, name, include_role);
-                        }
-                        ToolStreamAction::ToolArgsDelta { index, delta } => {
-                            template.write_tool_args_delta(slab, index, delta);
-                        }
-                        ToolStreamAction::ToolComplete { .. } => {}
-                    });
+                    let delta = reasoning_parser.push(safe_chunk);
+                    Self::emit_reasoning_delta(template, slab, role_sent, telemetry, parser, delta);
                 });
+                if !self.stop_filter.is_stopped() {
+                    let action = self
+                        .reasoning_guard
+                        .observe_token(token_id, self.reasoning_parser.is_in_thinking());
+                    if action == GuardAction::InjectCloseThink {
+                        let close_delta = self.reasoning_parser.push("</think>\n");
+                        Self::emit_reasoning_delta(
+                            &self.template,
+                            &mut self.slab,
+                            &mut self.role_sent,
+                            &self.telemetry,
+                            &mut self.parser,
+                            close_delta,
+                        );
+                    }
+                }
             }
             GenerationEvent::Done {
                 finish_reason,
@@ -2203,47 +2445,7 @@ impl OpenAiChatSseStream {
                 prompt_ms,
                 predicted_ms,
             } => {
-                let template = &self.template;
-                let slab = &mut self.slab;
-                let role_sent = &mut self.role_sent;
-                let telemetry = &self.telemetry;
-                let parser = &mut self.parser;
-                self.stop_filter.finish(|tail| {
-                    parser.push_text(tail, |action| match action {
-                        ToolStreamAction::Content(piece) => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            template.write_content_delta(slab, piece, include_role);
-                        }
-                        ToolStreamAction::ToolStart { index, id, name } => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            telemetry.record_tool_call();
-                            template.write_tool_start(slab, index, id, name, include_role);
-                        }
-                        ToolStreamAction::ToolArgsDelta { index, delta } => {
-                            template.write_tool_args_delta(slab, index, delta);
-                        }
-                        ToolStreamAction::ToolComplete { .. } => {}
-                    });
-                });
-                parser.finish(|action| match action {
-                    ToolStreamAction::Content(piece) => {
-                        let include_role = !*role_sent;
-                        *role_sent = true;
-                        template.write_content_delta(slab, piece, include_role);
-                    }
-                    ToolStreamAction::ToolStart { index, id, name } => {
-                        let include_role = !*role_sent;
-                        *role_sent = true;
-                        telemetry.record_tool_call();
-                        template.write_tool_start(slab, index, id, name, include_role);
-                    }
-                    ToolStreamAction::ToolArgsDelta { index, delta } => {
-                        template.write_tool_args_delta(slab, index, delta);
-                    }
-                    ToolStreamAction::ToolComplete { .. } => {}
-                });
+                self.flush_remaining_parsers();
                 let effective_reason = if self.parser.has_tool_calls() {
                     "tool_calls"
                 } else if self.stop_filter.is_stopped() {
@@ -2287,7 +2489,12 @@ impl Stream for OpenAiChatSseStream {
         }
 
         loop {
-            match this.rx.poll_recv(cx) {
+            let next_ev_poll = if let Some(first_ev) = this.pending_first_event.take() {
+                Poll::Ready(Some(first_ev))
+            } else {
+                this.rx.poll_recv(cx)
+            };
+            match next_ev_poll {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(ev)) => {
                     this.handle_event(ev);
@@ -2323,47 +2530,7 @@ impl Stream for OpenAiChatSseStream {
                     }
                 }
                 Poll::Ready(None) => {
-                    let template = &this.template;
-                    let slab = &mut this.slab;
-                    let role_sent = &mut this.role_sent;
-                    let telemetry = &this.telemetry;
-                    let parser = &mut this.parser;
-                    this.stop_filter.finish(|tail| {
-                        parser.push_text(tail, |action| match action {
-                            ToolStreamAction::Content(piece) => {
-                                let include_role = !*role_sent;
-                                *role_sent = true;
-                                template.write_content_delta(slab, piece, include_role);
-                            }
-                            ToolStreamAction::ToolStart { index, id, name } => {
-                                let include_role = !*role_sent;
-                                *role_sent = true;
-                                telemetry.record_tool_call();
-                                template.write_tool_start(slab, index, id, name, include_role);
-                            }
-                            ToolStreamAction::ToolArgsDelta { index, delta } => {
-                                template.write_tool_args_delta(slab, index, delta);
-                            }
-                            ToolStreamAction::ToolComplete { .. } => {}
-                        });
-                    });
-                    parser.finish(|action| match action {
-                        ToolStreamAction::Content(piece) => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            template.write_content_delta(slab, piece, include_role);
-                        }
-                        ToolStreamAction::ToolStart { index, id, name } => {
-                            let include_role = !*role_sent;
-                            *role_sent = true;
-                            telemetry.record_tool_call();
-                            template.write_tool_start(slab, index, id, name, include_role);
-                        }
-                        ToolStreamAction::ToolArgsDelta { index, delta } => {
-                            template.write_tool_args_delta(slab, index, delta);
-                        }
-                        ToolStreamAction::ToolComplete { .. } => {}
-                    });
+                    this.flush_remaining_parsers();
                     ensure_slab_spare(&mut this.slab, 16);
                     this.slab.extend_from_slice(b"data: [DONE]\n\n");
                     this.done = true;
@@ -2723,10 +2890,27 @@ async fn handle_chat_completions(
         should_enable_tool_parsing(req.tools.as_deref(), req.tool_choice.as_ref());
     let enable_thinking =
         extract_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref());
+    let explicit_effort = extract_reasoning_effort(
+        req.reasoning_effort.as_deref(),
+        req.chat_template_kwargs.as_ref(),
+    );
     let messages = prepare_chat_messages(req.messages, req.tools.as_deref(), enable_tools);
-    let formatted = state
-        .backend
-        .format_chat_with_options(&messages, enable_thinking);
+    let last_user_prompt = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(ChatMessage::text_content)
+        .unwrap_or_default();
+    let effective_effort = if enable_thinking == Some(false) && explicit_effort.is_none() {
+        ReasoningEffort::Off
+    } else {
+        ReasoningEffort::infer_for_prompt(&last_user_prompt, explicit_effort)
+    };
+    let effective_enable_thinking = match enable_thinking {
+        Some(v) => Some(v),
+        None if effective_effort == ReasoningEffort::Off => Some(false),
+        None => None,
+    };
     let max_tokens = requested_max.unwrap_or(1024);
     let stop_strings = parse_stop_strings(req.stop.as_ref());
     let mut sampler = SamplerConfig {
@@ -2744,33 +2928,80 @@ async fn handle_chat_completions(
     merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
 
     let telemetry = state.backend.telemetry();
-    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
-        prompt: formatted.text,
-        already_has_bos: formatted.already_has_bos,
-        max_tokens,
-        sampler,
-        stream: req.stream,
-    });
+    let backend_for_worker = Arc::clone(&state.backend);
+    let stream_flag = req.stream;
+    let (mut rx, reasoning_mode, tokenize_ms) = match state
+        .infer_worker
+        .dispatch(move || {
+            let tok_t0 = Instant::now();
+            let formatted = backend_for_worker
+                .format_chat_with_options(&messages, effective_enable_thinking);
+            let mode = resolve_reasoning_mode(
+                &formatted.text,
+                effective_effort,
+                effective_enable_thinking,
+            );
+            let tok_ms = tok_t0.elapsed().as_secs_f64() * 1000.0;
+            let rx = backend_for_worker.start_generation_arc(GenerationRequest {
+                prompt: formatted.text,
+                already_has_bos: formatted.already_has_bos,
+                max_tokens,
+                sampler,
+                stream: stream_flag,
+            });
+            (rx, mode, tok_ms)
+        })
+        .await
+    {
+        Ok(dispatched) => dispatched,
+        Err(err) => {
+            return structured_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "OFLO_ERR_DISPATCH_FAILED",
+                "server_error",
+                err,
+                "Retry the request or restart oflo-engine if the infer worker stopped.",
+                true,
+            );
+        }
+    };
+    let prefill_t0 = Instant::now();
+    let reasoning_guard = ReasoningBudgetAndLoopGuard::new(effective_effort, max_tokens, None)
+        .with_brevity_cue(ReasoningEffort::has_brevity_cue(&last_user_prompt));
     let created = unix_secs();
     let req_id = next_request_id("chatcmpl-oflo-", created);
 
     if req.stream {
+        // Await only the first post-prefill event so Server-Timing reflects real prefill
+        // latency while Poll #1 flushes token 1 immediately with zero extra buffering.
+        let first_event = rx.recv().await;
+        let prefill_ms = match &first_event {
+            Some(GenerationEvent::Done { prompt_ms, .. }) if *prompt_ms > 0.0 => *prompt_ms,
+            _ => prefill_t0.elapsed().as_secs_f64() * 1000.0,
+        };
         let stream = OpenAiChatSseStream::new(
             rx,
+            first_event,
             &req_id,
             created,
             &model,
             enable_tools,
             stop_strings,
+            reasoning_mode,
+            reasoning_guard,
             telemetry,
         );
-        return streaming_response(SSE_CONTENT_TYPE, stream);
+        let mut resp = streaming_response(SSE_CONTENT_TYPE, stream);
+        stamp_server_timing(&mut resp, tokenize_ms, prefill_ms);
+        return resp;
     }
 
     let _guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
-    let mut rx = rx;
     let mut stop_filter = StopStringStreamFilter::new(stop_strings);
+    let mut reasoning_parser = ReasoningStreamParser::new(reasoning_mode);
+    let mut reasoning_guard = reasoning_guard;
     let mut parser = ToolCallStreamParser::new(enable_tools);
+    let mut reasoning_content = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
     let mut finish_reason = "stop".to_string();
@@ -2779,31 +3010,72 @@ async fn handle_chat_completions(
     let mut completion_tokens = 0usize;
     let mut prompt_ms = 0.0_f64;
     let mut predicted_ms = 0.0_f64;
+    let mut first_token_ms: Option<f64> = None;
+
+    let apply_reasoning_delta = |delta: crate::reasoning::ReasoningDelta,
+                                 reasoning_content: &mut String,
+                                 parser: &mut ToolCallStreamParser,
+                                 content: &mut String,
+                                 tool_calls: &mut Vec<ParsedToolCall>,
+                                 telemetry: &EngineTelemetry| {
+        if !delta.reasoning.is_empty() {
+            reasoning_content.push_str(&delta.reasoning);
+        }
+        // Strictly isolate ToolCallStreamParser to Content chunks only.
+        if !delta.content.is_empty() {
+            parser.push_text(&delta.content, |action| match action {
+                ToolStreamAction::Content(piece) => content.push_str(piece),
+                ToolStreamAction::ToolComplete {
+                    id,
+                    name,
+                    arguments_json,
+                    ..
+                } => {
+                    telemetry.record_tool_call();
+                    tool_calls.push(ParsedToolCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        arguments_json: arguments_json.to_string(),
+                    });
+                }
+                ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
+            });
+        }
+    };
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            GenerationEvent::Token { text, .. } => {
+            GenerationEvent::Token { token_id, text } => {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(prefill_t0.elapsed().as_secs_f64() * 1000.0);
+                }
                 if !stop_filter.is_stopped() {
                     stop_filter.push_text(&text, |safe_chunk| {
-                        parser.push_text(safe_chunk, |action| match action {
-                            ToolStreamAction::Content(piece) => content.push_str(piece),
-                            ToolStreamAction::ToolComplete {
-                                id,
-                                name,
-                                arguments_json,
-                                ..
-                            } => {
-                                telemetry.record_tool_call();
-                                tool_calls.push(ParsedToolCall {
-                                    id: id.to_string(),
-                                    name: name.to_string(),
-                                    arguments_json: arguments_json.to_string(),
-                                });
-                            }
-                            ToolStreamAction::ToolStart { .. }
-                            | ToolStreamAction::ToolArgsDelta { .. } => {}
-                        });
+                        let delta = reasoning_parser.push(safe_chunk);
+                        apply_reasoning_delta(
+                            delta,
+                            &mut reasoning_content,
+                            &mut parser,
+                            &mut content,
+                            &mut tool_calls,
+                            &telemetry,
+                        );
                     });
+                    if !stop_filter.is_stopped()
+                        && reasoning_guard
+                            .observe_token(token_id, reasoning_parser.is_in_thinking())
+                            == GuardAction::InjectCloseThink
+                    {
+                        let close_delta = reasoning_parser.push("</think>\n");
+                        apply_reasoning_delta(
+                            close_delta,
+                            &mut reasoning_content,
+                            &mut parser,
+                            &mut content,
+                            &mut tool_calls,
+                            &telemetry,
+                        );
+                    }
                 }
             }
             GenerationEvent::Done {
@@ -2840,24 +3112,25 @@ async fn handle_chat_completions(
         }
     }
     stop_filter.finish(|tail| {
-        parser.push_text(tail, |action| match action {
-            ToolStreamAction::Content(piece) => content.push_str(piece),
-            ToolStreamAction::ToolComplete {
-                id,
-                name,
-                arguments_json,
-                ..
-            } => {
-                telemetry.record_tool_call();
-                tool_calls.push(ParsedToolCall {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    arguments_json: arguments_json.to_string(),
-                });
-            }
-            ToolStreamAction::ToolStart { .. } | ToolStreamAction::ToolArgsDelta { .. } => {}
-        });
+        let delta = reasoning_parser.push(tail);
+        apply_reasoning_delta(
+            delta,
+            &mut reasoning_content,
+            &mut parser,
+            &mut content,
+            &mut tool_calls,
+            &telemetry,
+        );
     });
+    let trailing_delta = reasoning_parser.finish();
+    apply_reasoning_delta(
+        trailing_delta,
+        &mut reasoning_content,
+        &mut parser,
+        &mut content,
+        &mut tool_calls,
+        &telemetry,
+    );
     parser.finish(|action| match action {
         ToolStreamAction::Content(piece) => content.push_str(piece),
         ToolStreamAction::ToolComplete {
@@ -2889,6 +3162,12 @@ async fn handle_chat_completions(
     } else {
         message.insert("content".to_string(), Value::String(content));
     }
+    if !reasoning_content.is_empty() {
+        message.insert(
+            "reasoning_content".to_string(),
+            Value::String(reasoning_content),
+        );
+    }
     if !tool_calls.is_empty() {
         let arr: Vec<Value> = tool_calls
             .into_iter()
@@ -2906,7 +3185,12 @@ async fn handle_chat_completions(
         message.insert("tool_calls".to_string(), Value::Array(arr));
     }
 
-    (
+    let effective_prefill_ms = if prompt_ms > 0.0 {
+        prompt_ms
+    } else {
+        first_token_ms.unwrap_or_else(|| prefill_t0.elapsed().as_secs_f64() * 1000.0)
+    };
+    let mut resp = (
         StatusCode::OK,
         Json(json!({
             "id": req_id,
@@ -2943,7 +3227,9 @@ async fn handle_chat_completions(
             }
         })),
     )
-        .into_response()
+        .into_response();
+    stamp_server_timing(&mut resp, tokenize_ms, effective_prefill_ms);
+    resp
 }
 
 async fn handle_completions(
@@ -2987,13 +3273,34 @@ async fn handle_completions(
     };
     merge_eog_tokens(&mut sampler.eog_tokens, state.backend.eog_tokens());
     let telemetry = state.backend.telemetry();
-    let rx = Arc::clone(&state.backend).start_generation_arc(GenerationRequest {
-        prompt,
-        already_has_bos: false,
-        max_tokens: req.max_tokens.unwrap_or(256),
-        sampler,
-        stream: req.stream,
-    });
+    let backend_for_worker = Arc::clone(&state.backend);
+    let max_tokens = req.max_tokens.unwrap_or(256);
+    let stream_flag = req.stream;
+    let rx = match state
+        .infer_worker
+        .dispatch(move || {
+            backend_for_worker.start_generation_arc(GenerationRequest {
+                prompt,
+                already_has_bos: false,
+                max_tokens,
+                sampler,
+                stream: stream_flag,
+            })
+        })
+        .await
+    {
+        Ok(rx) => rx,
+        Err(err) => {
+            return structured_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "OFLO_ERR_DISPATCH_FAILED",
+                "server_error",
+                err,
+                "Retry the request or restart oflo-engine if the infer worker stopped.",
+                true,
+            );
+        }
+    };
     let created = unix_secs();
     let req_id = next_request_id("cmpl-oflo-", created);
 
@@ -4305,5 +4612,164 @@ mod tests {
         }
         assert_eq!(tail_content, "hi \u{1f680}<|im_");
         server_task3.abort();
+    }
+
+    #[tokio::test]
+    async fn infer_worker_dispatches_on_named_thread_and_chat_emits_server_timing_and_reasoning_content() {
+        // 1. Verify InferWorker executes jobs on a dedicated OS thread named "oflo-infer".
+        let worker = InferWorker::global();
+        let thread_name = worker
+            .dispatch(|| std::thread::current().name().unwrap_or("").to_string())
+            .await
+            .expect("infer worker dispatch");
+        assert_eq!(thread_name, "oflo-infer");
+
+        // 2. Streaming & non-streaming reasoning separation + strict ToolCallStreamParser isolation:
+        //    a `<tool_call>` inside `<think>...</think>` MUST stay in `reasoning_content` and NEVER
+        //    trigger a tool call, while a `<tool_call>` in final `content` MUST parse cleanly.
+        let scripted_tokens = vec![
+            "<thi".to_string(),
+            "nk>Let me check <tool_call>{\"name\":\"ignored_in_think\",\"arguments\":{}}</tool_call>".to_string(),
+            " first.</thi".to_string(),
+            "nk>\n\nFinal answer ".to_string(),
+            "<tool_call>{\"name\":\"real_tool\",\"arguments\":{\"x\":1}}</tool_call>".to_string(),
+        ];
+        let backend = Arc::new(ScriptedBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            tokens: scripted_tokens,
+            gate_after_first: None,
+        });
+        let (addr, _state, server_task) = spawn_test_server(backend).await;
+        let client = reqwest::Client::new();
+        let tools_spec = json!([{
+            "type": "function",
+            "function": {
+                "name": "real_tool",
+                "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}
+            }
+        }]);
+
+        // 2a. Streaming SSE check
+        let sse_resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "compute"}],
+                "tools": tools_spec,
+                "reasoning_effort": "medium",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("reasoning sse");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let st_sse = sse_resp
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            st_sse.contains("tokenize;dur=") && st_sse.contains("prefill;dur="),
+            "streaming /v1/chat/completions must emit Server-Timing tokenize + prefill: {st_sse}"
+        );
+        let sse_body = sse_resp.text().await.expect("sse body");
+        let mut acc_reasoning = String::new();
+        let mut acc_content = String::new();
+        let mut tool_names: Vec<String> = Vec::new();
+        for line in sse_body.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let evt: Value = serde_json::from_str(payload).expect("valid sse json");
+            let Some(delta) = evt["choices"].get(0).and_then(|c| c.get("delta")) else {
+                continue;
+            };
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                acc_reasoning.push_str(r);
+            }
+            if let Some(c) = delta["content"].as_str() {
+                acc_content.push_str(c);
+            }
+            if let Some(tcs) = delta["tool_calls"].as_array() {
+                for tc in tcs {
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        tool_names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        assert!(acc_reasoning.contains("ignored_in_think"));
+        assert_eq!(acc_content, "Final answer ");
+        assert_eq!(
+            tool_names,
+            vec!["real_tool".to_string()],
+            "ToolCallStreamParser must be strictly isolated to Content chunks"
+        );
+
+        // 2b. Non-streaming JSON check
+        let json_resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "compute"}],
+                "tools": tools_spec,
+                "reasoning_effort": "high",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("reasoning json");
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        let st_json = json_resp
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            st_json.contains("tokenize;dur=") && st_json.contains("prefill;dur="),
+            "non-stream /v1/chat/completions must emit Server-Timing tokenize + prefill: {st_json}"
+        );
+        let body: Value = json_resp.json().await.expect("json");
+        assert!(body["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| s.contains("ignored_in_think")));
+        assert_eq!(body["choices"][0]["message"]["content"], "Final answer ");
+        let tcs = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["function"]["name"], "real_tool");
+
+        server_task.abort();
+
+        // 3. Verify `reasoning_effort: "off"` suppresses thinking via `enable_thinking = Some(false)`.
+        let cap_backend = Arc::new(CapturingBackend {
+            telemetry: Arc::new(EngineTelemetry::default()),
+            eog: vec![],
+            captured_requests: std::sync::Mutex::new(Vec::new()),
+            captured_thinking: std::sync::Mutex::new(Vec::new()),
+        });
+        let (addr2, _state2, server_task2) = spawn_test_server(cap_backend.clone()).await;
+        let off_resp = client
+            .post(format!("http://{addr2}/v1/chat/completions"))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "just answer"}],
+                "reasoning_effort": "off",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("effort off");
+        assert_eq!(off_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cap_backend.captured_thinking.lock().unwrap().as_slice(),
+            &[Some(false)]
+        );
+        server_task2.abort();
     }
 }

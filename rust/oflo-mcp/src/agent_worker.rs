@@ -1,4 +1,4 @@
-use crate::llm_client::{LlmRequest, LocalLlmClient};
+use crate::llm_client::{normalize_reasoning_effort, LlmRequest, LocalLlmClient};
 use crate::telemetry_emit::TelemetryEmitter;
 use crate::zero_llm::{
     apply_text_patches, build_kv_bounded_cue_hints, canonicalize_deepest_ancestor,
@@ -333,6 +333,82 @@ pub(crate) fn apply_agent_edits(
     files_changed
 }
 
+/// Selects the `reasoning_effort` hint for a local agent hop, distinguishing routine extraction
+/// tasks (`"low"`) from deeper multi-file research/debugging (`"medium"` / `"high"`).
+pub(crate) fn select_agent_reasoning_effort(
+    prompt: &str,
+    owns: &[String],
+    hop: usize,
+    explicit: Option<&str>,
+) -> &'static str {
+    if let Some(eff) = explicit.and_then(normalize_reasoning_effort) {
+        return eff;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    const DEEP_RESEARCH_CUES: &[&str] = &[
+        "root cause",
+        "root-cause",
+        "investigate",
+        "diagnose",
+        "debug",
+        "deadlock",
+        "race condition",
+        "architect",
+        "refactor",
+        "security audit",
+        "research",
+        "deep dive",
+        "regression",
+        "benchmark",
+        "optimize",
+        "compare",
+        "verify",
+    ];
+    const ROUTINE_EXTRACTION_CUES: &[&str] = &[
+        "extract",
+        "list all",
+        "list the",
+        "summarize",
+        "summary",
+        "find symbol",
+        "grep",
+        "locate",
+        "one short line",
+        "briefly",
+        "just the answer",
+        "no explanation",
+    ];
+
+    let is_deep = DEEP_RESEARCH_CUES.iter().any(|c| lower.contains(c));
+    let is_routine = ROUTINE_EXTRACTION_CUES.iter().any(|c| lower.contains(c));
+
+    if is_deep {
+        if hop >= 1 || owns.len() >= 3 {
+            "high"
+        } else {
+            "medium"
+        }
+    } else if is_routine && owns.len() <= 2 && hop == 0 {
+        "low"
+    } else if hop >= 1 || owns.len() >= 3 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+/// Computes a bounded `num_predict` token budget matching the selected reasoning effort tier.
+pub(crate) fn select_agent_num_predict(effort: &str, explicit_max: Option<u64>) -> u64 {
+    if let Some(m) = explicit_max.filter(|&v| v >= 256) {
+        return m.min(16_384);
+    }
+    match effort {
+        "off" | "low" => 2048,
+        "high" => 6144,
+        _ => 4096,
+    }
+}
+
 /// Lightweight native Rust worker invoked by `oflo-mcp agent-worker --job-file <path>`.
 /// Injects KV-bounded Graphify associative cues, supports a bounded 3-hop in-process tool loop
 /// (`graph_lookup`, `graph_query`, `read_slice`), applies patches or creates new files inside
@@ -398,6 +474,17 @@ pub async fn run_worker(args: &[String]) -> i32 {
                 .collect()
         })
         .unwrap_or_default();
+    let explicit_effort: Option<String> = state
+        .get("reasoningEffort")
+        .or_else(|| state.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let explicit_max_tokens: Option<u64> = state
+        .get("maxTokens")
+        .or_else(|| state.get("max_tokens"))
+        .and_then(Value::as_u64);
 
     update_job_state(&path, &mut state, "running", 1, "running local LLM", "", "");
 
@@ -437,7 +524,7 @@ Before your final answer, you may optionally request up to 3 fast local tool loo
 - {\"tool\":\"graph_lookup\",\"target\":\"relative/path_or_symbol\"}\n\
 - {\"tool\":\"graph_query\",\"query\":\"keywords\"}\n\
 - {\"tool\":\"read_slice\",\"file\":\"relative/path\",\"start\":1,\"end\":80}\n\
-When ready to finish, output either a concise summary or JSON edits: \
+When ready to finish, output ONLY a compact, verified answer or strict JSON edits (no scratchpad or filler): \
 {\"edits\":[{\"path\":\"...\",\"target\":\"exact verbatim text or 'entire file' for new files\",\"replacement\":\"...\"}]}.";
 
     let mut conversation = format!(
@@ -451,21 +538,34 @@ When ready to finish, output either a concise summary or JSON edits: \
 
     for hop in 0..=MAX_INPROCESS_HOPS {
         step = hop + 1;
+        let hop_effort = select_agent_reasoning_effort(
+            &prompt,
+            &owns,
+            hop,
+            explicit_effort.as_deref(),
+        );
+        let hop_num_predict = select_agent_num_predict(hop_effort, explicit_max_tokens);
+        if let Some(m) = state.as_object_mut() {
+            m.insert("reasoningEffort".into(), json!(hop_effort));
+        }
         let res = llm
-            .run(LlmRequest {
-                mode: "local-agent".into(),
-                prompt: conversation.clone(),
-                system_prompt: sys_prompt.into(),
-                files: if hop == 0 {
-                    context_files.clone()
-                } else {
-                    Vec::new()
+            .run_with_reasoning_effort(
+                LlmRequest {
+                    mode: "local-agent".into(),
+                    prompt: conversation.clone(),
+                    system_prompt: sys_prompt.into(),
+                    files: if hop == 0 {
+                        context_files.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    summary: format!("Agent: {name} (step {step})"),
+                    workspace_hint: workspace.clone(),
+                    num_predict: hop_num_predict,
+                    timeout_ms: 60_000,
                 },
-                summary: format!("Agent: {name} (step {step})"),
-                workspace_hint: workspace.clone(),
-                num_predict: 4096,
-                timeout_ms: 60_000,
-            })
+                Some(hop_effort),
+            )
             .await;
 
         if res.is_error {
@@ -545,4 +645,68 @@ fn update_job_state(
         path,
         &(serde_json::to_string_pretty(state).unwrap_or_default() + "\n"),
     );
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn selects_low_for_routine_extraction_and_scales_up_for_deep_research() {
+        let single_own = vec!["src/lib.rs".to_string()];
+        let multi_owns = vec![
+            "src/a.rs".to_string(),
+            "src/b.rs".to_string(),
+            "src/c.rs".to_string(),
+        ];
+
+        assert_eq!(
+            select_agent_reasoning_effort("Extract all public structs", &single_own, 0, None),
+            "low"
+        );
+        assert_eq!(
+            select_agent_reasoning_effort("Summarize this file briefly", &single_own, 0, None),
+            "low"
+        );
+        assert_eq!(
+            select_agent_reasoning_effort(
+                "Investigate the root cause of the scheduler deadlock",
+                &single_own,
+                0,
+                None
+            ),
+            "medium"
+        );
+        assert_eq!(
+            select_agent_reasoning_effort(
+                "Investigate the root cause of the scheduler deadlock",
+                &single_own,
+                1,
+                None
+            ),
+            "high"
+        );
+        assert_eq!(
+            select_agent_reasoning_effort(
+                "Refactor cross-module caching",
+                &multi_owns,
+                0,
+                None
+            ),
+            "high"
+        );
+        assert_eq!(
+            select_agent_reasoning_effort("Extract all structs", &single_own, 0, Some("high")),
+            "high"
+        );
+    }
+
+    #[test]
+    fn num_predict_scales_cleanly_with_effort_and_explicit_cap() {
+        assert_eq!(select_agent_num_predict("low", None), 2048);
+        assert_eq!(select_agent_num_predict("medium", None), 4096);
+        assert_eq!(select_agent_num_predict("high", None), 6144);
+        assert_eq!(select_agent_num_predict("low", Some(1024)), 1024);
+        assert_eq!(select_agent_num_predict("high", Some(50_000)), 16_384);
+    }
 }

@@ -13,6 +13,123 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Maximum MTP lookahead depth supported by adaptive scheduling.
 pub const MAX_MTP_K: usize = 5;
 
+/// Hysteresis margin required before increasing speculative depth `k` over a lower depth
+/// (prevents noisy speculation when expected speedup is marginally above `1.0`).
+const COST_MODEL_UPGRADE_MARGIN: f64 = 1.015;
+
+#[inline]
+fn resolve_u_eff(u_eff_per_k: &[f64], k: usize, max_k: usize) -> f64 {
+    if k == 0 || u_eff_per_k.is_empty() {
+        return 1.0;
+    }
+    let raw = if u_eff_per_k.len() > max_k {
+        // 0-indexed slice including k=0 at index 0.
+        u_eff_per_k[k]
+    } else if u_eff_per_k.len() == 1 {
+        // Broadcast scalar (e.g. &[1.0] for oversized dense).
+        u_eff_per_k[0]
+    } else {
+        // 1-indexed slice for k=1..=len.
+        let idx = (k - 1).min(u_eff_per_k.len() - 1);
+        u_eff_per_k[idx]
+    };
+    if raw.is_finite() {
+        raw.max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Evaluates expected net throughput speedup vs `k = 0` (`m = 1` decode) under the online
+/// MoE/dense speculative cost model:
+///
+/// ```text
+/// E[committed_tokens(k)] = 1 + sum_{i=0..k} prod_{j=0..=i} alpha_pos[j]
+/// E[step_cost(k)]        = (h + (1 - h) * U_eff(k)) + k * step_cost_ratio
+/// speedup(k)             = E[committed_tokens(k)] / E[step_cost(k)]
+/// ```
+///
+/// - For oversized dense (`U_eff(k) = 1.0`), weight-read I/O is invariant to `k`, so any
+///   acceptance rate overcoming `k * step_cost_ratio` yields speedup `> 1.0`.
+/// - For high-hit MoE (`cache_hit_rate -> 1.0`), cold expert expansion `(1 - h) * U_eff(k)`
+///   vanishes and higher `k` accelerates decode.
+/// - For cold uniform-routing MoE (`cache_hit_rate -> 0.0`, `U_eff(k) -> k + 1`), reading
+///   `U_eff(k)` unique cold experts dominates step latency so `speedup(k) < 1.0` and `k = 0`
+///   is selected automatically instead of stalling behind a static `disable_below_alpha` floor.
+pub fn estimate_cost_model_speedup(
+    k: usize,
+    cache_hit_rate: f64,
+    u_eff_per_k: &[f64],
+    alpha_pos: &[f64],
+    step_cost_ratio: f64,
+) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    let max_k = alpha_pos.len().min(MAX_MTP_K);
+    let k_eff = k.min(max_k);
+    if k_eff == 0 {
+        return 1.0;
+    }
+    let h = if cache_hit_rate.is_finite() {
+        cache_hit_rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r = if step_cost_ratio.is_finite() {
+        step_cost_ratio.clamp(0.0, 4.0)
+    } else {
+        0.25
+    };
+
+    let mut expected_tokens = 1.0_f64;
+    let mut survive_prob = 1.0_f64;
+    for &a_raw in alpha_pos.iter().take(k_eff) {
+        let a = if a_raw.is_finite() {
+            a_raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        survive_prob *= a;
+        expected_tokens += survive_prob;
+    }
+
+    let u_eff = resolve_u_eff(u_eff_per_k, k_eff, max_k);
+    let weight_io_factor = h + (1.0 - h) * u_eff;
+    let step_cost = (weight_io_factor + (k_eff as f64) * r).max(1e-6);
+    expected_tokens / step_cost
+}
+
+/// Online cost-model speculative depth selector (`k in 0..=max_k`, including `k = 0`).
+///
+/// Replaces static `disable_below_alpha` heuristics on cold uniform-routing MoE while
+/// accelerating high-hit MoE and oversized dense (`U_eff(k) = 1.0`).
+pub fn select_optimal_k(
+    cache_hit_rate: f64,
+    u_eff_per_k: &[f64],
+    alpha_pos: &[f64],
+    step_cost_ratio: f64,
+) -> usize {
+    let max_k = alpha_pos.len().min(MAX_MTP_K);
+    let mut best_k = 0usize;
+    let mut best_speedup = 1.0_f64;
+
+    for k in 1..=max_k {
+        let sp = estimate_cost_model_speedup(
+            k,
+            cache_hit_rate,
+            u_eff_per_k,
+            alpha_pos,
+            step_cost_ratio,
+        );
+        if sp > best_speedup * COST_MODEL_UPGRADE_MARGIN {
+            best_speedup = sp;
+            best_k = k;
+        }
+    }
+    best_k
+}
+
 /// Configuration for [`AdaptiveMtpController`].
 #[derive(Debug, Clone, Copy)]
 pub struct MtpConfig {
@@ -385,6 +502,62 @@ impl AdaptiveMtpController {
         }
         self.current_k = best_k;
     }
+
+    /// Evaluates the online cost-model [`select_optimal_k`] against the controller's live
+    /// per-position acceptance rates `alpha_pos[0..max_k]`, returning `k* in 0..=max_k`
+    /// (including `k = 0` when speculation is net-negative).
+    pub fn select_k_with_cost_model(
+        &self,
+        cache_hit_rate: f64,
+        u_eff_per_k: &[f64],
+        step_cost_ratio: f64,
+    ) -> usize {
+        if !self.cfg.enabled {
+            return 0;
+        }
+        select_optimal_k(
+            cache_hit_rate,
+            u_eff_per_k,
+            &self.alpha_pos[..self.cfg.max_k],
+            step_cost_ratio,
+        )
+        .min(self.cfg.max_k)
+    }
+
+    /// Cost-model outcome feedback replacing static `disable_below_alpha` gating with live
+    /// cache-hit + expert-union (`U_eff(k)`) + per-position acceptance optimization (`k = 0..=max_k`).
+    ///
+    /// When `k == 0` is optimal (e.g. cold uniform-routing MoE), sets `current_k = 0` cleanly
+    /// without clamping up to `min_k` or stalling behind a static cooldown.
+    pub fn observe_outcome_cost_model(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        cache_hit_rate: f64,
+        u_eff_per_k: &[f64],
+        step_cost_ratio: f64,
+        metrics: Option<&SpecDecodeMetrics>,
+    ) -> usize {
+        if drafted > 0 {
+            if let Some(m) = metrics {
+                m.record_step(drafted, accepted);
+            }
+            self.observed_steps = self.observed_steps.saturating_add(1);
+            let step_alpha = (accepted.min(drafted) as f64) / (drafted as f64);
+            self.ema_alpha =
+                (1.0 - self.cfg.ema_beta) * self.ema_alpha + self.cfg.ema_beta * step_alpha;
+            self.update_per_pos_alpha(drafted, accepted);
+        }
+
+        let k_opt = self.select_k_with_cost_model(cache_hit_rate, u_eff_per_k, step_cost_ratio);
+        self.cooldown_steps = 0;
+        self.current_k = if k_opt == 0 {
+            0
+        } else {
+            k_opt.clamp(self.cfg.min_k, self.cfg.max_k)
+        };
+        self.current_k
+    }
 }
 
 #[cfg(test)]
@@ -441,5 +614,41 @@ mod tests {
         }
         assert!(ctrl.current_k() >= 3);
         assert!(ctrl.estimated_speedup_for_k(ctrl.current_k()) > 2.0);
+    }
+
+    #[test]
+    fn cost_model_selects_k0_on_cold_uniform_moe_and_accelerates_hot_moe_and_dense() {
+        let u_eff_uniform_moe = [1.0, 1.90, 2.75, 3.55, 4.30, 5.00];
+        let alpha_moderate = [0.50, 0.35, 0.25, 0.15, 0.10];
+
+        // 1. Cold uniform-routing MoE (5% cache hit): static `disable_below_alpha = 0.12` would
+        //    keep speculating at alpha=0.50 and slow decode down by ~1.5x; cost model picks k = 0!
+        let k_cold = select_optimal_k(0.05, &u_eff_uniform_moe, &alpha_moderate, 0.12);
+        assert_eq!(k_cold, 0, "cold uniform-routing MoE must select k=0");
+
+        // 2. High-hit MoE (95% cache hit): cold expansion vanishes -> accelerates with k >= 2!
+        let alpha_high = [0.78, 0.62, 0.45, 0.25, 0.15];
+        let k_hot = select_optimal_k(0.95, &u_eff_uniform_moe, &alpha_high, 0.12);
+        assert!(k_hot >= 2, "high-hit MoE should accelerate, got k={k_hot}");
+
+        // 3. Oversized dense (U_eff(k) = 1.0 regardless of cache hit rate): accelerates cleanly!
+        let u_eff_dense = [1.0; 6];
+        let k_dense = select_optimal_k(0.0, &u_eff_dense, &alpha_moderate, 0.08);
+        assert!(
+            k_dense >= 2,
+            "oversized dense (U_eff=1.0) should accelerate even at h=0, got k={k_dense}"
+        );
+
+        // 4. AdaptiveMtpController cost-model integration can transition cleanly to k=0 and back!
+        let mut ctrl = AdaptiveMtpController::new(MtpConfig::default());
+        for _ in 0..10 {
+            ctrl.observe_outcome_cost_model(2, 1, 0.05, &u_eff_uniform_moe, 0.12, None);
+        }
+        assert_eq!(ctrl.current_k(), 0);
+        assert_eq!(ctrl.next_draft_k(), 0);
+
+        // Switching to oversized dense (U_eff = 1.0) immediately re-enables speculation!
+        let k_re = ctrl.observe_outcome_cost_model(0, 0, 0.0, &u_eff_dense, 0.08, None);
+        assert!(k_re >= 1, "dense workload should re-enable k >= 1, got {k_re}");
     }
 }

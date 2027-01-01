@@ -10,6 +10,7 @@ pub mod quant;
 pub mod ref_dequant;
 pub mod shards;
 pub mod tokenizer;
+pub mod warm_index;
 
 pub use chat_template::{
     extract_bos_eos_tokens, format_chat_prompt, format_chat_prompt_from_header,
@@ -39,6 +40,12 @@ pub use shards::{
     OFLO_ERR_INCOMPLETE_SHARDS,
 };
 pub use tokenizer::{GgufTokenizer, StreamingUtf8Detokenizer, TokenizerModelKind};
+pub use warm_index::{
+    crc32c, resolve_default_warm_index_dir, sidecar_path as warm_index_sidecar_path,
+    DiscoveredShard as WarmDiscoveredShard, WarmIndex, WarmIndexHeader, WarmIndexLoadOutcome,
+    WarmIndexMissReason, WarmTensorEntry, WarmTokenizerState, WARM_INDEX_HEADER_BYTES,
+    WARM_INDEX_MAGIC, WARM_INDEX_SCHEMA_VERSION,
+};
 
 use thiserror::Error;
 

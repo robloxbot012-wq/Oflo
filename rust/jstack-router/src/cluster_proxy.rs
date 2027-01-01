@@ -1165,6 +1165,7 @@ impl ClusterRouterBridge {
         let Some(rt) = rt_opt else {
             return backbone_degraded_response(kind, "cluster runtime not initialized");
         };
+        let dispatch_start = Instant::now();
         let in_flight_guard = InFlightGuard::enter(self);
 
         let prompt_text =
@@ -1190,9 +1191,11 @@ impl ClusterRouterBridge {
                         req_headers,
                         &model_name,
                         want_stream,
+                        max_tokens_cap,
                         slot_id,
                         slot_guard,
                         http_client,
+                        dispatch_start,
                         &msg,
                     )
                     .await;
@@ -1293,6 +1296,7 @@ impl ClusterRouterBridge {
         })));
 
         let t0 = Instant::now();
+        let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
 
         // 2. Await first token (prefill result) BEFORE committing HTTP 200 status headers!
         // If Backbone drops before first token, seamlessly escalate to fallback upstream or 503.
@@ -1312,9 +1316,11 @@ impl ClusterRouterBridge {
                         req_headers,
                         &model_name,
                         want_stream,
+                        max_tokens_cap,
                         slot_id,
                         slot_guard,
                         http_client,
+                        dispatch_start,
                         &msg,
                     )
                     .await;
@@ -1336,9 +1342,11 @@ impl ClusterRouterBridge {
                         req_headers,
                         &model_name,
                         want_stream,
+                        max_tokens_cap,
                         slot_id,
                         slot_guard,
                         http_client,
+                        dispatch_start,
                         &err_detail,
                     )
                     .await;
@@ -1420,6 +1428,11 @@ impl ClusterRouterBridge {
                     body_bytes.clone(),
                 );
             }
+            let server_timing = format!(
+                "router;dur={:.3}, cluster_ttft;dur={:.3}",
+                dispatch_us as f64 / 1000.0,
+                ttft_us as f64 / 1000.0
+            );
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -1427,6 +1440,8 @@ impl ClusterRouterBridge {
                 .header("X-Aide-Cache", "MISS")
                 .header("X-Oflo-Cluster-Active", "1")
                 .header("x-oflo-ttft-us", ttft_us.to_string())
+                .header("x-oflo-router-dispatch-us", dispatch_us.to_string())
+                .header("server-timing", server_timing)
                 .body(Body::from(body_bytes))
                 .unwrap();
         }
@@ -1542,6 +1557,11 @@ impl ClusterRouterBridge {
             }
             rx.poll_recv(cx)
         });
+        let server_timing = format!(
+            "router;dur={:.3}, cluster_ttft;dur={:.3}",
+            dispatch_us as f64 / 1000.0,
+            ttft_us as f64 / 1000.0
+        );
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
@@ -1551,6 +1571,8 @@ impl ClusterRouterBridge {
             .header("X-Aide-Cache", "MISS")
             .header("X-Oflo-Cluster-Active", "1")
             .header("x-oflo-ttft-us", ttft_us.to_string())
+            .header("x-oflo-router-dispatch-us", dispatch_us.to_string())
+            .header("server-timing", server_timing)
             .body(Body::from_stream(stream))
             .unwrap()
     }
@@ -1565,9 +1587,11 @@ impl ClusterRouterBridge {
         req_headers: &HeaderMap,
         model_name: &str,
         want_stream: bool,
+        max_tokens_cap: usize,
         slot_id: usize,
         slot_guard: G,
         http_client: &reqwest::Client,
+        dispatch_start: Instant,
         reason: &str,
     ) -> Response
     where
@@ -1592,12 +1616,46 @@ impl ClusterRouterBridge {
             }
         }
 
-        let forward_body: Bytes = if raw_request_body.is_empty() {
-            Bytes::from(serde_json::to_vec(body).unwrap_or_default())
-        } else {
-            // Zero-copy O(1) refcount bump instead of copying the raw prompt buffer!
+        let body_max_tokens = extract_max_tokens(body).unwrap_or(0) as u64;
+        let has_header_prefix = req_headers
+            .get("x-aide-prefix-hash")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let fast_path_mode = crate::classify_dispatch_payload_mode(
+            body.get("model").and_then(Value::as_str),
+            has_header_prefix,
+            body.get("id_slot").is_some_and(Value::is_number),
+            body_max_tokens,
+            max_tokens_cap as u64,
+        );
+        let used_fast_path = !raw_request_body.is_empty()
+            && fast_path_mode == crate::DispatchPayloadMode::FastPath;
+        let forward_body: Bytes = if used_fast_path {
+            // Zero-copy O(1) refcount bump when no DOM mutation is required.
             raw_request_body
+        } else {
+            let mut mutated = body.clone();
+            if let Some(obj) = mutated.as_object_mut() {
+                if obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"))
+                    && !model_name.trim().is_empty()
+                {
+                    obj.insert("model".to_string(), json!(model_name));
+                }
+                if has_header_prefix && !obj.get("id_slot").is_some_and(Value::is_number) {
+                    obj.insert("id_slot".to_string(), json!(slot_id));
+                }
+                if body_max_tokens > max_tokens_cap as u64 && max_tokens_cap > 0 {
+                    obj.insert("max_tokens".to_string(), json!(max_tokens_cap));
+                }
+            }
+            Bytes::from(serde_json::to_vec(&mutated).unwrap_or_default())
         };
+        let dispatch_us = dispatch_start.elapsed().as_micros() as u64;
 
         let up_res = match req_builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -1647,8 +1705,10 @@ impl ClusterRouterBridge {
                 std::task::Poll::Pending => std::task::Poll::Pending,
             }
         });
-        let _ = (model_name, want_stream, slot_id, t0);
-        builder.body(Body::from_stream(stream)).unwrap()
+        let _ = (want_stream, t0);
+        let mut resp = builder.body(Body::from_stream(stream)).unwrap();
+        crate::stamp_dispatch_timing_headers(&mut resp, dispatch_us, used_fast_path);
+        resp
     }
 }
 
@@ -2346,5 +2406,226 @@ mod tests {
             0,
             "in_flight_requests must return to 0 after draining stream"
         );
+    }
+
+    #[test]
+    fn cached_training_lock_enforces_250ms_ttl_zero_disk_io_and_refreshes_after_ttl() {
+        let tmp = std::env::temp_dir().join(format!(
+            "jstack-cached-lock-ttl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let training_dir = tmp.join("training");
+        std::fs::create_dir_all(training_dir.join("state")).unwrap();
+
+        let store = oflo_core::OfloConfigStore::new(&tmp, None);
+        let oflo_cfg = oflo_core::OfloConfig {
+            training_dir: training_dir.to_string_lossy().to_string(),
+            ..oflo_core::OfloConfig::default()
+        };
+        store.save(oflo_cfg, false).unwrap();
+
+        let lock_cache = crate::CachedTrainingLock::new(crate::TRAINING_LOCK_CACHE_TTL);
+        assert!(!lock_cache.get(&store).locked);
+
+        // Write active run-lock.json immediately; within 250 ms TTL, cache MUST return unlocked
+        // without performing disk I/O.
+        let run_lock_path = training_dir.join("state").join("run-lock.json");
+        std::fs::write(
+            &run_lock_path,
+            json!({ "pid": std::process::id() }).to_string(),
+        )
+        .unwrap();
+        assert!(
+            !lock_cache.get(&store).locked,
+            "within 250 ms TTL, CachedTrainingLock must serve cached unlocked state without disk I/O"
+        );
+
+        // Explicit invalidation forces an immediate refresh observing the lock.
+        lock_cache.invalidate();
+        assert!(lock_cache.get(&store).locked);
+
+        // Removing lock file within TTL stays cached locked until TTL expires.
+        let _ = std::fs::remove_file(&run_lock_path);
+        assert!(lock_cache.get(&store).locked);
+
+        std::thread::sleep(Duration::from_millis(270));
+        assert!(
+            !lock_cache.get(&store).locked,
+            "after 250 ms TTL expiry, CachedTrainingLock must refresh from disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fast_path_invariants_and_server_timing_merging_across_dom_and_raw_modes() {
+        use axum::{routing::post, Router};
+
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(Some("qwen4"), false, false, 512, 32768),
+            crate::DispatchPayloadMode::FastPath
+        );
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(Some("qwen4"), true, true, 512, 32768),
+            crate::DispatchPayloadMode::FastPath
+        );
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(None, false, false, 512, 32768),
+            crate::DispatchPayloadMode::DomMutate
+        );
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(Some("auto"), false, false, 512, 32768),
+            crate::DispatchPayloadMode::DomMutate
+        );
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(Some("qwen4"), true, false, 512, 32768),
+            crate::DispatchPayloadMode::DomMutate
+        );
+        assert_eq!(
+            crate::classify_dispatch_payload_mode(Some("qwen4"), false, false, 65536, 32768),
+            crate::DispatchPayloadMode::DomMutate
+        );
+
+        // Live mock upstream echoing raw bytes + Server-Timing header from oflo-engine.
+        let captured_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_for_srv = Arc::clone(&captured_bodies);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |raw: Bytes| {
+                let cap = Arc::clone(&cap_for_srv);
+                async move {
+                    cap.lock().unwrap().push(raw.to_vec());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("server-timing", "tokenize;dur=0.200, prefill;dur=3.500")
+                        .body(Body::from(
+                            json!({
+                                "id": "chatcmpl-fp-test",
+                                "choices": [{
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": { "role": "assistant", "content": "ok" }
+                                }],
+                                "usage": { "prompt_tokens": 8, "completion_tokens": 1 }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "jstack-fastpath-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = Arc::new(crate::AppState {
+            cfg: crate::EngineConfig {
+                model_tag: "resolved-model".to_string(),
+                ..crate::EngineConfig::default()
+            },
+            config_dir: tmp.clone(),
+            oflo_store: oflo_core::OfloConfigStore::new(&tmp, None),
+            engine_host: "127.0.0.1".into(),
+            engine_port: addr.port(),
+            daemon_epoch: 1,
+            max_slots: 4,
+            slot_ctx_cap: 1024,
+            scheduler: crate::SlotScheduler::new(4),
+            multi_node_pool: crate::multi_node_pool::MultiNodeSlotPool::new_solo(
+                "127.0.0.1",
+                addr.port(),
+                4,
+            ),
+            client: crate::build_upstream_client(),
+            routing_cache: Mutex::new(crate::RoutingModeCache::default()),
+            active_model_cache: Mutex::new(None),
+            mtp_cache: Mutex::new(None),
+            strata_metrics_prev: Mutex::new(crate::StrataMetricsPrev::default()),
+            strata_cal_tx: None,
+            response_cache: crate::ResponseCache::new(64, 1024 * 1024),
+            cluster_bridge: ClusterRouterBridge::inactive(),
+            radix_affinity: Arc::new(crate::radix_affinity::RadixAffinityRouter::new(Arc::new(
+                crate::radix_affinity::RadixAffinityIndex::new(),
+            ))),
+            local_pressure: Arc::new(crate::pressure_steering::AtomicEnginePressure::default()),
+            prewarm_guard: Arc::new(crate::prefix_prewarmer::ForegroundActivityGuard::new()),
+            confidence_probe_cfg:
+                oflo_core::confidence_escalation::ConfidenceProbeConfig::default(),
+            engine_watchdog: Arc::new(oflo_core::CrashWatchdog::new(
+                "jstack-router/test",
+                oflo_core::CrashWatchdogConfig::default(),
+            )),
+        });
+
+        // 1. Invariant-safe FastPath request -> raw bytes forwarded verbatim + merged Server-Timing!
+        let exact_raw = Bytes::from_static(
+            br#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"max_tokens":64,"temperature":0.7,"stream":false}"#,
+        );
+        let resp_fp = crate::handle_openai_chat(
+            axum::extract::State(Arc::clone(&state)),
+            HeaderMap::new(),
+            exact_raw.clone(),
+        )
+        .await;
+        assert_eq!(resp_fp.status(), StatusCode::OK);
+        assert_eq!(
+            resp_fp
+                .headers()
+                .get("x-oflo-router-fastpath")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(resp_fp.headers().get("x-oflo-router-dispatch-us").is_some());
+        let st_hdr = resp_fp
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(st_hdr.contains("router;dur="), "missing router dur in {st_hdr}");
+        assert!(
+            st_hdr.contains("tokenize;dur=0.200") && st_hdr.contains("prefill;dur=3.500"),
+            "must preserve upstream Server-Timing: {st_hdr}"
+        );
+        assert_eq!(
+            captured_bodies.lock().unwrap()[0],
+            exact_raw.as_ref(),
+            "FastPath must forward raw Bytes verbatim without DOM re-serialization"
+        );
+
+        // 2. Mutation-required request (`model: "auto"`, `max_tokens > slot_ctx_cap`) -> DOM fallback!
+        let dom_raw = Bytes::from_static(
+            br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":9999,"temperature":0.7,"stream":false}"#,
+        );
+        let resp_dom = crate::handle_openai_chat(
+            axum::extract::State(Arc::clone(&state)),
+            HeaderMap::new(),
+            dom_raw,
+        )
+        .await;
+        assert_eq!(resp_dom.status(), StatusCode::OK);
+        assert_eq!(
+            resp_dom
+                .headers()
+                .get("x-oflo-router-fastpath")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        let forwarded_dom: Value =
+            serde_json::from_slice(&captured_bodies.lock().unwrap()[1]).unwrap();
+        assert_eq!(forwarded_dom["model"], "resolved-model");
+        assert_eq!(forwarded_dom["max_tokens"], 1024);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

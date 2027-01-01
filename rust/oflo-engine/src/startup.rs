@@ -21,12 +21,17 @@ use oflo_gguf::shards::{
     ReadOnlyMmapWindow, ShardDescriptor, ShardSetCompleteness, HEADER_MMAP_WINDOW_BYTES,
     OFLO_ERR_INCOMPLETE_SHARDS,
 };
+use oflo_gguf::warm_index::{
+    resolve_default_warm_index_dir, DiscoveredShard as WarmDiscoveredShard, WarmIndex,
+    WarmIndexLoadOutcome, WarmTensorEntry, WarmTokenizerState,
+};
 use oflo_gguf::{
     calc_tensor_byte_len, ChatTemplateKind, GgufHeader, GgufTokenizer, GgufValue,
     GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC,
 };
 use oflo_tensor::{ExpertKey, QuantFormat, RepackLayout, TensorFileSpan};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -50,7 +55,8 @@ const MMAP_WARM_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 /// Page stride used to fault static weight pages into physical RAM (4 KiB).
 const PAGE_TOUCH_STRIDE: usize = 4096;
 
-/// Observable engine load phase backing `GET /health` HTTP 503 -> 200 readiness transitions.
+/// Observable engine load phase backing `GET /health` and `GET /v1/health` HTTP 503 -> 200
+/// readiness transitions (with `ReadyStreaming` flipping HTTP 200 as soon as Wave 0 is hot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LoadPhase {
@@ -61,6 +67,7 @@ pub enum LoadPhase {
     WarmingGraphs = 4,
     Ready = 5,
     Failed = 6,
+    ReadyStreaming = 7,
 }
 
 impl LoadPhase {
@@ -72,22 +79,182 @@ impl LoadPhase {
             3 => Self::AllocatingVram,
             4 => Self::WarmingGraphs,
             5 => Self::Ready,
+            7 => Self::ReadyStreaming,
             _ => Self::Failed,
         }
     }
 
+    #[inline]
     pub fn is_ready(self) -> bool {
+        matches!(self, Self::ReadyStreaming | Self::Ready)
+    }
+
+    #[inline]
+    pub fn is_fully_ready(self) -> bool {
         self == Self::Ready
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DiscoveringShards => "discovering_shards",
+            Self::ValidatingGguf => "validating_gguf",
+            Self::BuildingOfloBwCache => "building_oflo_bw_cache",
+            Self::AllocatingVram => "allocating_vram",
+            Self::WarmingGraphs => "warming_graphs",
+            Self::ReadyStreaming => "ready_streaming",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
     }
 }
 
+/// Lock-free per-layer weight residency state for progressive Wave 0/1/2 boot across Standalone,
+/// LAN, and Cluster stage ranges (`AtomicU8`: `Unloaded=0`, `InPinnedRam=1`, `InVram=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum LayerResidencyState {
+    Unloaded = 0,
+    InPinnedRam = 1,
+    InVram = 2,
+}
+
+impl LayerResidencyState {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::InPinnedRam,
+            2 => Self::InVram,
+            _ => Self::Unloaded,
+        }
+    }
+}
+
+/// Lock-free array of per-layer [`LayerResidencyState`] slots backed strictly by `AtomicU8`
+/// (zero mutexes on the decode or progressive-boot hot paths).
+#[derive(Debug)]
+pub struct LayerResidencyTable {
+    states: Vec<AtomicU8>,
+}
+
+impl LayerResidencyTable {
+    pub fn new(num_layers: usize) -> Self {
+        let mut states = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            states.push(AtomicU8::new(LayerResidencyState::Unloaded as u8));
+        }
+        Self { states }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, layer_idx: usize) -> LayerResidencyState {
+        self.states
+            .get(layer_idx)
+            .map(|a| LayerResidencyState::from_u8(a.load(Ordering::Acquire)))
+            .unwrap_or(LayerResidencyState::Unloaded)
+    }
+
+    #[inline]
+    pub fn set(&self, layer_idx: usize, state: LayerResidencyState) {
+        if let Some(slot) = self.states.get(layer_idx) {
+            slot.store(state as u8, Ordering::Release);
+        }
+    }
+
+    /// Monotonically promotes `layer_idx` to `target` using a lock-free CAS loop if its current
+    /// state is strictly lower (`Unloaded -> InPinnedRam -> InVram`). Returns `true` if updated.
+    pub fn promote_if_lower(&self, layer_idx: usize, target: LayerResidencyState) -> bool {
+        let Some(slot) = self.states.get(layer_idx) else {
+            return false;
+        };
+        let target_u8 = target as u8;
+        let mut cur = slot.load(Ordering::Acquire);
+        while cur < target_u8 {
+            match slot.compare_exchange_weak(
+                cur,
+                target_u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    pub fn count_in_state(&self, state: LayerResidencyState) -> usize {
+        let s = state as u8;
+        self.states
+            .iter()
+            .filter(|a| a.load(Ordering::Acquire) == s)
+            .count()
+    }
+
+    pub fn count_at_least(&self, min_state: LayerResidencyState) -> usize {
+        let m = min_state as u8;
+        self.states
+            .iter()
+            .filter(|a| a.load(Ordering::Acquire) >= m)
+            .count()
+    }
+
+    pub fn all_at_least(&self, range: Range<usize>, min_state: LayerResidencyState) -> bool {
+        let m = min_state as u8;
+        let end = range.end.min(self.states.len());
+        self.states[range.start.min(end)..end]
+            .iter()
+            .all(|a| a.load(Ordering::Acquire) >= m)
+    }
+
+    pub fn snapshot(&self) -> Vec<LayerResidencyState> {
+        self.states
+            .iter()
+            .map(|a| LayerResidencyState::from_u8(a.load(Ordering::Acquire)))
+            .collect()
+    }
+}
+
+/// Deterministic startup timing telemetry (`ready_streaming_ms`, `ready_full_ms`, `.oflo-idx`
+/// warm hit status, and layer residency counts) emitted on `/health`, `/v1/health`, and profiling.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartupTimingReport {
+    pub ready_streaming_ms: f64,
+    pub ready_full_ms: f64,
+    pub fingerprint_ms: f64,
+    pub discover_parse_ms: f64,
+    pub warm_index_hit: bool,
+    pub bw_cache_hit: bool,
+    pub static_prefetch_ms: f64,
+    pub lazy_bind_ms: f64,
+    pub graph_prewarm_launch_ms: f64,
+    pub static_bytes_prefetched: u64,
+    pub cold_bytes_deferred: u64,
+    pub layers_total: usize,
+    pub layers_in_pinned_ram: usize,
+    pub layers_in_vram: usize,
+}
+
 /// Atomic startup state tracker shared with HTTP `/health` handlers, with per-phase microsecond
-/// telemetry.
+/// telemetry and progressive `ready_streaming_us` / `ready_full_us` milestones.
 #[derive(Debug, Default)]
 pub struct StartupProgress {
     phase: AtomicU8,
-    phase_elapsed_us: [AtomicU64; 7],
+    phase_elapsed_us: [AtomicU64; 8],
+    ready_streaming_us: AtomicU64,
+    ready_full_us: AtomicU64,
     total_startup_us: AtomicU64,
+    warm_index_hit: AtomicBool,
 }
 
 impl StartupProgress {
@@ -95,7 +262,10 @@ impl StartupProgress {
         Self {
             phase: AtomicU8::new(LoadPhase::DiscoveringShards as u8),
             phase_elapsed_us: Default::default(),
+            ready_streaming_us: AtomicU64::new(0),
+            ready_full_us: AtomicU64::new(0),
             total_startup_us: AtomicU64::new(0),
+            warm_index_hit: AtomicBool::new(false),
         }
     }
 
@@ -111,16 +281,44 @@ impl StartupProgress {
         self.get().is_ready()
     }
 
+    pub fn is_fully_ready(&self) -> bool {
+        self.get().is_fully_ready()
+    }
+
     /// Records the measured duration in microseconds for a startup phase.
     pub fn record_phase_us(&self, phase: LoadPhase, elapsed_us: u64) {
-        let idx = (phase as usize).min(6);
+        let idx = (phase as usize).min(7);
         self.phase_elapsed_us[idx].store(elapsed_us, Ordering::Relaxed);
     }
 
     /// Returns the last recorded duration in microseconds for `phase`.
     pub fn phase_us(&self, phase: LoadPhase) -> u64 {
-        let idx = (phase as usize).min(6);
+        let idx = (phase as usize).min(7);
         self.phase_elapsed_us[idx].load(Ordering::Relaxed)
+    }
+
+    pub fn record_ready_streaming_us(&self, elapsed_us: u64) {
+        self.ready_streaming_us.store(elapsed_us, Ordering::Release);
+    }
+
+    pub fn ready_streaming_us(&self) -> u64 {
+        self.ready_streaming_us.load(Ordering::Acquire)
+    }
+
+    pub fn record_ready_full_us(&self, elapsed_us: u64) {
+        self.ready_full_us.store(elapsed_us, Ordering::Release);
+    }
+
+    pub fn ready_full_us(&self) -> u64 {
+        self.ready_full_us.load(Ordering::Acquire)
+    }
+
+    pub fn set_warm_index_hit(&self, hit: bool) {
+        self.warm_index_hit.store(hit, Ordering::Release);
+    }
+
+    pub fn warm_index_hit(&self) -> bool {
+        self.warm_index_hit.load(Ordering::Acquire)
     }
 
     /// Records total end-to-end startup duration in microseconds.
@@ -633,6 +831,61 @@ impl<'a> SliceHeaderParser<'a> {
     }
 }
 
+fn gguf_value_to_val_full(v: &GgufValue) -> GgufVal {
+    match v {
+        GgufValue::Uint8(x) => GgufVal::U8(*x),
+        GgufValue::Int8(x) => GgufVal::I8(*x),
+        GgufValue::Uint16(x) => GgufVal::U16(*x),
+        GgufValue::Int16(x) => GgufVal::I16(*x),
+        GgufValue::Uint32(x) => GgufVal::U32(*x),
+        GgufValue::Int32(x) => GgufVal::I32(*x),
+        GgufValue::Float32(x) => GgufVal::F32(*x),
+        GgufValue::Bool(x) => GgufVal::Bool(*x),
+        GgufValue::String(s) => GgufVal::Str(s.clone()),
+        GgufValue::Uint64(x) => GgufVal::U64(*x),
+        GgufValue::Int64(x) => GgufVal::I64(*x),
+        GgufValue::Float64(x) => GgufVal::F64(*x),
+        GgufValue::Array(arr) => match arr.first() {
+            Some(GgufValue::Uint32(_)) => GgufVal::ArrU32(
+                arr.iter()
+                    .filter_map(|e| e.as_u32())
+                    .collect(),
+            ),
+            Some(GgufValue::Uint64(_)) => GgufVal::ArrU64(
+                arr.iter()
+                    .filter_map(|e| e.as_u64())
+                    .collect(),
+            ),
+            Some(GgufValue::Int32(_)) => GgufVal::ArrI32(
+                arr.iter()
+                    .filter_map(|e| e.as_i64().map(|x| x as i32))
+                    .collect(),
+            ),
+            Some(GgufValue::Int64(_)) => GgufVal::ArrI64(
+                arr.iter()
+                    .filter_map(|e| e.as_i64())
+                    .collect(),
+            ),
+            Some(GgufValue::Float32(_)) => GgufVal::ArrF32(
+                arr.iter()
+                    .filter_map(|e| e.as_f32())
+                    .collect(),
+            ),
+            Some(GgufValue::Bool(_)) => GgufVal::ArrBool(
+                arr.iter()
+                    .filter_map(|e| e.as_bool())
+                    .collect(),
+            ),
+            Some(GgufValue::String(_)) => GgufVal::ArrStr(
+                arr.iter()
+                    .filter_map(|e| e.as_str().map(ToString::to_string))
+                    .collect(),
+            ),
+            _ => GgufVal::ArrOther,
+        },
+    }
+}
+
 fn gguf_value_to_val_scalar(v: &GgufValue) -> Option<GgufVal> {
     match v {
         GgufValue::Uint8(x) => Some(GgufVal::U8(*x)),
@@ -1123,6 +1376,21 @@ pub fn discover_and_parse_gguf_for_layers(
     load_vocab: bool,
     active_layer_range: Option<Range<usize>>,
 ) -> Result<DiscoveredGgufModel, String> {
+    let (discovered, _) = discover_and_parse_gguf_for_layers_internal(
+        input_path,
+        load_vocab,
+        active_layer_range,
+        false,
+    )?;
+    Ok(discovered)
+}
+
+fn discover_and_parse_gguf_for_layers_internal(
+    input_path: &Path,
+    load_vocab: bool,
+    active_layer_range: Option<Range<usize>>,
+    capture_warm_tok_state: bool,
+) -> Result<(DiscoveredGgufModel, Option<WarmTokenizerState>), String> {
     let mut candidate_paths = Vec::new();
     let mut pre_parsed_first: Option<ParsedShardBundle> = None;
 
@@ -1272,10 +1540,15 @@ pub fn discover_and_parse_gguf_for_layers(
 
     // Build tokenizer & chat template directly from the single-pass `tok_header_opt` (ZERO second
     // file open, ZERO duplicate 11 MiB GGUF header re-parse, ZERO 248k-String vocab clone!).
-    let (tokenizer, chat_template, mut vocab_tokens) = if load_vocab {
+    let (tokenizer, chat_template, mut vocab_tokens, warm_tok_state) = if load_vocab {
         if let Some(mut hdr) = tok_header_opt {
             let tmpl = ChatTemplateKind::detect_from_header(&hdr);
             let tok = GgufTokenizer::from_gguf_header(&hdr).ok();
+            let warm_ts = if capture_warm_tok_state {
+                WarmTokenizerState::from_gguf_header(&hdr, tok.as_ref())
+            } else {
+                None
+            };
             let vocab = if let Some(GgufValue::Array(arr)) =
                 hdr.metadata.remove("tokenizer.ggml.tokens")
             {
@@ -1290,12 +1563,12 @@ pub fn discover_and_parse_gguf_for_layers(
             } else {
                 Vec::new()
             };
-            (tok, tmpl, vocab)
+            (tok, tmpl, vocab, warm_ts)
         } else {
-            (None, ChatTemplateKind::ChatMl, Vec::new())
+            (None, ChatTemplateKind::ChatMl, Vec::new(), None)
         }
     } else {
-        (None, ChatTemplateKind::ChatMl, Vec::new())
+        (None, ChatTemplateKind::ChatMl, Vec::new(), None)
     };
 
     if vocab_tokens.is_empty() {
@@ -1303,6 +1576,158 @@ pub fn discover_and_parse_gguf_for_layers(
             vocab_tokens = v;
         }
     }
+
+    let discovered = finalize_discovered_from_parts(
+        shards,
+        tensor_index,
+        merged_kvs,
+        vocab_tokens,
+        tokenizer,
+        chat_template,
+        total_bytes,
+        active_layer_range,
+    )?;
+    Ok((discovered, warm_tok_state))
+}
+
+/// Constructs a binary [`WarmIndex`] sidecar from a discovered model and optional tokenizer state.
+pub fn build_warm_index_from_discovered(
+    fast_shard_fingerprint: [u8; 32],
+    discovered: &DiscoveredGgufModel,
+    tokenizer_state: Option<WarmTokenizerState>,
+) -> WarmIndex {
+    let shards: Vec<WarmDiscoveredShard> = discovered
+        .shards
+        .iter()
+        .map(|s| WarmDiscoveredShard {
+            path: s.path.clone(),
+            byte_len: s.byte_len,
+            split_no: s.split_no,
+            split_count: s.split_count,
+            tensor_count: s.tensor_count,
+            data_offset: s.data_offset,
+        })
+        .collect();
+
+    let mut tensors = Vec::with_capacity(discovered.tensor_index.len());
+    for s in &discovered.shards {
+        for t in &s.tensors {
+            tensors.push(WarmTensorEntry {
+                name: t.name.clone(),
+                dims: t.dims.clone(),
+                ggml_type: t.ggml_type,
+                rel_offset: t.rel_offset,
+                shard_idx: t.shard_idx as u32,
+            });
+        }
+    }
+
+    WarmIndex::new(
+        fast_shard_fingerprint,
+        shards,
+        tensors,
+        discovered.raw_kv.clone(),
+        discovered.chat_template,
+        discovered.bos_token_id,
+        discovered.eos_token_id,
+        discovered.eog_tokens.clone(),
+        discovered.vocab_tokens.clone(),
+        tokenizer_state,
+    )
+}
+
+/// Restores a complete [`DiscoveredGgufModel`] directly from a verified `.oflo-idx` [`WarmIndex`]
+/// without re-reading or re-parsing any GGUF shard headers on disk.
+pub fn discovered_from_warm_index(
+    warm_idx: &WarmIndex,
+    load_vocab: bool,
+    active_layer_range: Option<Range<usize>>,
+) -> Result<DiscoveredGgufModel, String> {
+    let mut shards: Vec<DiscoveredShard> = warm_idx
+        .shards
+        .iter()
+        .map(|s| DiscoveredShard {
+            path: s.path.clone(),
+            byte_len: s.byte_len,
+            split_no: s.split_no,
+            split_count: s.split_count,
+            tensor_count: s.tensor_count,
+            data_offset: s.data_offset,
+            tensors: Vec::with_capacity(s.tensor_count as usize),
+        })
+        .collect();
+    let total_bytes: u64 = shards
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.byte_len));
+
+    let mut tensor_index = HashMap::with_capacity(warm_idx.tensors.len());
+    for t in &warm_idx.tensors {
+        let sidx = t.shard_idx as usize;
+        let meta = GgufTensorMeta {
+            name: t.name.clone(),
+            dims: t.dims.clone(),
+            ggml_type: t.ggml_type,
+            rel_offset: t.rel_offset,
+            shard_idx: sidx,
+        };
+        if let Some(shard) = shards.get_mut(sidx) {
+            shard.tensors.push(meta.clone());
+        }
+        tensor_index.insert(t.name.clone(), meta);
+    }
+
+    let mut merged_kvs: HashMap<String, GgufVal> = HashMap::with_capacity(warm_idx.metadata.len());
+    for (k, v) in &warm_idx.metadata {
+        merged_kvs.insert(k.clone(), gguf_value_to_val_full(v));
+    }
+
+    let (tokenizer, vocab_tokens) = if load_vocab {
+        let tok = warm_idx
+            .build_tokenizer()
+            .map_err(|e| format!("rebuild tokenizer from warm_index: {e}"))?;
+        let vocab = if !warm_idx.vocab_tokens.is_empty() {
+            warm_idx.vocab_tokens.clone()
+        } else if let Some(ref t) = tok {
+            t.vocab.clone()
+        } else {
+            Vec::new()
+        };
+        (tok, vocab)
+    } else {
+        (None, Vec::new())
+    };
+
+    let mut discovered = finalize_discovered_from_parts(
+        shards,
+        tensor_index,
+        merged_kvs,
+        vocab_tokens,
+        tokenizer,
+        warm_idx.chat_template,
+        total_bytes,
+        active_layer_range,
+    )?;
+    discovered.bos_token_id = warm_idx.bos_token_id;
+    discovered.eos_token_id = warm_idx.eos_token_id;
+    for &t in &warm_idx.eog_tokens {
+        if !discovered.eog_tokens.contains(&t) {
+            discovered.eog_tokens.push(t);
+        }
+    }
+    Ok(discovered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_discovered_from_parts(
+    shards: Vec<DiscoveredShard>,
+    tensor_index: HashMap<String, GgufTensorMeta>,
+    merged_kvs: HashMap<String, GgufVal>,
+    vocab_tokens: Vec<String>,
+    tokenizer: Option<GgufTokenizer>,
+    chat_template: ChatTemplateKind,
+    total_bytes: u64,
+    active_layer_range: Option<Range<usize>>,
+) -> Result<DiscoveredGgufModel, String> {
 
     let raw_arch = merged_kvs
         .get("general.architecture")
@@ -1732,6 +2157,7 @@ fn is_routed_expert_tensor_name(name: &str) -> bool {
     if name.ends_with("ffn_gate_exps.weight")
         || name.ends_with("ffn_up_exps.weight")
         || name.ends_with("ffn_down_exps.weight")
+        || (name.contains("ffn_") && name.contains("_exps"))
     {
         return true;
     }
@@ -1750,12 +2176,20 @@ fn is_routed_expert_tensor_name(name: &str) -> bool {
 }
 
 /// Classifies a GGUF / `.oflo-bw` tensor into eager static prefetch vs lazy cold-tier binding.
+///
+/// Guarantees `token_embd`, `per_layer_token_embd`, `engram*`, and `ffn_*_exps` stay strictly
+/// lazy (`0 ms` boot I/O).
 pub fn classify_tensor_tier(
     name: &str,
     backbone_blocks: usize,
     preload_mtp: bool,
 ) -> StartupTensorTier {
-    if oflo_bw::is_verbatim_lookup_tensor(name) || name == "token_embd.weight" {
+    if oflo_bw::is_verbatim_lookup_tensor(name)
+        || name == "token_embd.weight"
+        || name == "per_layer_token_embd.weight"
+        || name.starts_with("engram")
+        || name.contains(".engram")
+    {
         return StartupTensorTier::LazyVerbatimLookup;
     }
     if !preload_mtp {
@@ -2325,6 +2759,9 @@ pub fn spawn_cuda_graph_prewarm(cfg: GraphPrewarmConfig) -> Option<GraphPrewarmH
 /// Configuration for [`WarmStartupLoader::load`].
 #[derive(Debug, Clone)]
 pub struct WarmStartupConfig {
+    /// Directory storing versioned binary `<fast_fingerprint>.oflo-idx` sidecar caches.
+    /// Defaults to [`resolve_default_warm_index_dir()`] (zero hardcoded machine paths).
+    pub warm_index_dir: Option<PathBuf>,
     /// Directory storing content-addressed `.oflo-bw` warm cache artifacts (if any).
     pub bw_cache_dir: Option<PathBuf>,
     /// Target Blackwell / Ampere SM track for `.oflo-bw` cache selection.
@@ -2352,6 +2789,9 @@ pub struct WarmStartupConfig {
     pub num_threads: usize,
     /// Optional assigned layer range for `oflo-rpc` workers (`None` = load all layers).
     pub active_layer_range: Option<Range<usize>>,
+    /// Number of leading active layers warmed in Wave 0 before marking `LoadPhase::ReadyStreaming`
+    /// (default `4` = `K_boot = 4`).
+    pub wave0_boot_layers: usize,
     /// Optional async CUDA Graph pre-warm configuration.
     pub graph_prewarm: GraphPrewarmConfig,
 }
@@ -2360,6 +2800,7 @@ impl Default for WarmStartupConfig {
     fn default() -> Self {
         let num_threads = oflo_cpu::detect_cpu_features().physical_cores.max(1);
         Self {
+            warm_index_dir: resolve_default_warm_index_dir(),
             bw_cache_dir: None,
             target_track: TargetSmTrack::Sm120GeForce,
             bw_spot_check_count: 2,
@@ -2372,6 +2813,7 @@ impl Default for WarmStartupConfig {
             max_static_heap_bytes: 4 * 1024 * 1024 * 1024,
             num_threads,
             active_layer_range: None,
+            wave0_boot_layers: 4,
             graph_prewarm: GraphPrewarmConfig::default(),
         }
     }
@@ -2387,7 +2829,10 @@ pub struct WarmStartupTimings {
     pub static_prefetch_us: u64,
     pub lazy_bind_us: u64,
     pub graph_prewarm_launch_us: u64,
+    pub ready_streaming_us: u64,
+    pub ready_full_us: u64,
     pub total_startup_us: u64,
+    pub warm_index_hit: bool,
     pub bw_cache_hit: bool,
     pub static_bytes_prefetched: u64,
     pub cold_bytes_deferred: u64,
@@ -2397,6 +2842,16 @@ impl WarmStartupTimings {
     #[inline]
     pub fn total_ms(&self) -> f64 {
         (self.total_startup_us as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn ready_streaming_ms(&self) -> f64 {
+        (self.ready_streaming_us as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn ready_full_ms(&self) -> f64 {
+        (self.ready_full_us as f64) / 1000.0
     }
 
     #[inline]
@@ -2424,15 +2879,20 @@ pub struct WarmStartupResult {
     pub static_weights: PrefetchedStaticWeights,
     pub cold_tier: LazyColdTierManifest,
     pub graph_prewarm: Option<GraphPrewarmHandle>,
+    pub layer_residency: Arc<LayerResidencyTable>,
     pub timings: WarmStartupTimings,
+    pub timing_report: StartupTimingReport,
 }
 
 /// High-throughput warm startup orchestrator uniting:
 /// 1. `< 5 ms` parallel shard boundary-block fingerprinting (`oflo-gguf`)
-/// 2. `< 5 ms` `.oflo-bw` directory SSE4.2 CRC32C warm validation (`oflo-bw`)
-/// 3. Parallel static-weight prefetch (work-stealing `HeapCopy` or zero-copy `MmapPageWarm`)
-/// 4. `< 1 ms` lazy cold-tier binding (`0` startup I/O on routed MoE experts & PLE/Engram)
-/// 5. Optional non-blocking async CUDA Graph pre-warm (`oflo-cuda`)
+/// 2. `< 35 ms` binary `.oflo-idx` sidecar restore with automatic invalidation & atomic rebuild
+/// 3. `< 5 ms` `.oflo-bw` directory SSE4.2 CRC32C warm validation (`oflo-bw`)
+/// 4. Progressive Wave 0 (`K_boot = 4` -> `ReadyStreaming`) / Wave 1 static-weight prefetch
+///    tracked via lock-free [`LayerResidencyTable`] (`AtomicU8`: `Unloaded -> InPinnedRam -> InVram`)
+/// 5. `< 1 ms` lazy cold-tier binding (`0 ms` boot I/O on `token_embd`, `per_layer_token_embd`,
+///    `engram*`, and `ffn_*_exps`)
+/// 6. Optional non-blocking async CUDA Graph pre-warm (`oflo-cuda`)
 pub struct WarmStartupLoader;
 
 impl WarmStartupLoader {
@@ -2444,41 +2904,71 @@ impl WarmStartupLoader {
         let total_t0 = Instant::now();
         progress.set(LoadPhase::DiscoveringShards);
 
-        // Stage 1: Overlap `< 5 ms` fast shard fingerprinting with parallel mmap GGUF discovery!
-        let (fp_res, disc_res) = std::thread::scope(|scope| {
-            let fp_handle = scope.spawn(|| {
-                let t0 = Instant::now();
-                let res = compute_fast_shard_fingerprint(model_path)
-                    .map_err(|e| format!("fast shard fingerprint {}: {e}", model_path.display()));
-                (res, t0.elapsed().as_micros() as u64)
-            });
-            let t_disc = Instant::now();
-            let disc = discover_and_parse_gguf_for_layers(
+        // Stage 1: Compute `< 5 ms` fast shard fingerprint, then restore from `.oflo-idx`
+        // binary sidecar on warm hit or fall back cleanly to parallel mmap GGUF discovery +
+        // atomic sidecar persistence on cold miss / invalidation.
+        let t_fp = Instant::now();
+        let fingerprint = match compute_fast_shard_fingerprint(model_path) {
+            Ok(fp) => fp,
+            Err(e) => {
+                progress.set(LoadPhase::Failed);
+                return Err(format!(
+                    "fast shard fingerprint {}: {e}",
+                    model_path.display()
+                ));
+            }
+        };
+        let fingerprint_us = t_fp.elapsed().as_micros() as u64;
+
+        let t_disc = Instant::now();
+        let mut warm_index_hit = false;
+        let mut discovered_opt: Option<DiscoveredGgufModel> = None;
+
+        if let Some(ref idx_dir) = cfg.warm_index_dir {
+            if let WarmIndexLoadOutcome::Hit(warm_idx) =
+                WarmIndex::load_and_validate(idx_dir, &fingerprint.gguf_sha256, cfg.load_vocab)
+            {
+                match discovered_from_warm_index(
+                    warm_idx.as_ref(),
+                    cfg.load_vocab,
+                    cfg.active_layer_range.clone(),
+                ) {
+                    Ok(d) => {
+                        warm_index_hit = true;
+                        discovered_opt = Some(d);
+                    }
+                    Err(_) => {
+                        // Fall through cleanly to full GGUF discovery and overwrite stale sidecar.
+                    }
+                }
+            }
+        }
+
+        let discovered = if let Some(d) = discovered_opt {
+            d
+        } else {
+            let capture_ts = cfg.warm_index_dir.is_some();
+            let (d, warm_ts) = match discover_and_parse_gguf_for_layers_internal(
                 model_path,
                 cfg.load_vocab,
                 cfg.active_layer_range.clone(),
-            );
-            let disc_us = t_disc.elapsed().as_micros() as u64;
-            let fp_out = fp_handle
-                .join()
-                .unwrap_or_else(|_| (Err("fingerprint thread panicked".to_string()), 0));
-            (fp_out, (disc, disc_us))
-        });
-
-        let (fingerprint, fingerprint_us) = match fp_res {
-            (Ok(fp), us) => (fp, us),
-            (Err(e), _) => {
-                progress.set(LoadPhase::Failed);
-                return Err(e);
+                capture_ts,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    progress.set(LoadPhase::Failed);
+                    return Err(e);
+                }
+            };
+            if let Some(ref idx_dir) = cfg.warm_index_dir {
+                let sidecar =
+                    build_warm_index_from_discovered(fingerprint.gguf_sha256, &d, warm_ts);
+                let _ = sidecar.write_atomic(idx_dir);
             }
+            d
         };
-        let (discovered, discover_parse_us) = match disc_res {
-            (Ok(d), us) => (d, us),
-            (Err(e), _) => {
-                progress.set(LoadPhase::Failed);
-                return Err(e);
-            }
-        };
+        let discover_parse_us = t_disc.elapsed().as_micros() as u64;
+        progress.set_warm_index_hit(warm_index_hit);
         progress.record_phase_us(LoadPhase::DiscoveringShards, discover_parse_us);
 
         // Stage 2: Fast `< 5 ms` `.oflo-bw` warm-cache validation (+ optional full SHA-256).
@@ -2555,8 +3045,17 @@ impl WarmStartupLoader {
             t_val.elapsed().as_micros() as u64,
         );
 
-        // Stage 3: Parallel static-weight prefetch + `< 1 ms` lazy cold-tier binding.
+        // Stage 3: Lock-free `LayerResidencyTable` + parallel static-weight prefetch (Wave 0 ->
+        // `ReadyStreaming`, Wave 1 -> full) overlapped with `< 1 ms` lazy cold-tier binding.
         progress.set(LoadPhase::AllocatingVram);
+        let layer_residency = Arc::new(LayerResidencyTable::new(discovered.hyper.block_count));
+        let active_range = discovered
+            .active_layer_range
+            .clone()
+            .unwrap_or(0..discovered.hyper.backbone_blocks);
+        let k_boot = cfg.wave0_boot_layers.max(1);
+        let wave0_end = active_range.start.saturating_add(k_boot).min(active_range.end);
+
         let shard_files: Vec<Arc<File>> = discovered
             .shards
             .iter()
@@ -2567,7 +3066,7 @@ impl WarmStartupLoader {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let (static_weights, cold_tier) = std::thread::scope(|scope| {
+        let (static_weights, cold_tier, ready_streaming_us) = std::thread::scope(|scope| {
             let cold_handle = scope.spawn(|| {
                 build_lazy_cold_tier_manifest(
                     &discovered,
@@ -2577,16 +3076,80 @@ impl WarmStartupLoader {
                 )
             });
 
-            let static_res = if let Some(ref bw) = bw_file {
-                prefetch_static_from_oflo_bw(bw, &discovered, cfg)
+            // Wave 0: warm non-block static weights + leading `K_boot` active layers first,
+            // promoting their residency to `InPinnedRam` and signalling `LoadPhase::ReadyStreaming`.
+            let wave0_res = if let Some(ref bw) = bw_file {
+                prefetch_static_from_oflo_bw_filtered(bw, &discovered, cfg, |layer_opt| {
+                    layer_opt.is_none_or(|l| l >= active_range.start && l < wave0_end)
+                })
             } else {
-                prefetch_static_from_gguf(&discovered, &shard_files, cfg)
+                prefetch_static_from_gguf_filtered(&discovered, &shard_files, cfg, |layer_opt| {
+                    layer_opt.is_none_or(|l| l >= active_range.start && l < wave0_end)
+                })
+            };
+
+            let static_res = match wave0_res {
+                Ok(mut w0) => {
+                    for l in active_range.start..wave0_end {
+                        layer_residency.promote_if_lower(l, LayerResidencyState::InPinnedRam);
+                    }
+                    let rs_us = total_t0.elapsed().as_micros() as u64;
+                    progress.record_ready_streaming_us(rs_us);
+                    progress.set(LoadPhase::ReadyStreaming);
+
+                    // Wave 1: warm remaining active layers (`wave0_end..active_range.end`).
+                    if wave0_end < active_range.end {
+                        let w1_res = if let Some(ref bw) = bw_file {
+                            prefetch_static_from_oflo_bw_filtered(
+                                bw,
+                                &discovered,
+                                cfg,
+                                |layer_opt| {
+                                    layer_opt.is_some_and(|l| l >= wave0_end && l < active_range.end)
+                                },
+                            )
+                        } else {
+                            prefetch_static_from_gguf_filtered(
+                                &discovered,
+                                &shard_files,
+                                cfg,
+                                |layer_opt| {
+                                    layer_opt.is_some_and(|l| l >= wave0_end && l < active_range.end)
+                                },
+                            )
+                        };
+                        match w1_res {
+                            Ok(w1) => {
+                                w0.tensor_count += w1.tensor_count;
+                                w0.bytes_prefetched =
+                                    w0.bytes_prefetched.saturating_add(w1.bytes_prefetched);
+                                w0.pages_warmed =
+                                    w0.pages_warmed.saturating_add(w1.pages_warmed);
+                                w0.crc_verified_tensors += w1.crc_verified_tensors;
+                                w0.elapsed_us = w0.elapsed_us.saturating_add(w1.elapsed_us);
+                                w0.buffers.extend(w1.buffers);
+                                for l in wave0_end..active_range.end {
+                                    layer_residency
+                                        .promote_if_lower(l, LayerResidencyState::InPinnedRam);
+                                }
+                                Ok((w0, rs_us))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok((w0, rs_us))
+                    }
+                }
+                Err(e) => Err(e),
             };
 
             let cold_res = cold_handle
                 .join()
                 .unwrap_or_else(|_| Err("lazy cold-tier binder panicked".to_string()));
-            (static_res, cold_res)
+            match static_res {
+                Ok((w, rs_us)) => (Ok(w), cold_res, rs_us),
+                Err(e) => (Err(e), cold_res, 0),
+            }
         });
 
         let static_weights = match static_weights {
@@ -2609,13 +3172,14 @@ impl WarmStartupLoader {
         );
 
         // Stage 4: Optional async CUDA Graph pre-warm (non-blocking background thread by default!).
-        progress.set(LoadPhase::WarmingGraphs);
         let t_graph = Instant::now();
         let graph_prewarm = spawn_cuda_graph_prewarm(cfg.graph_prewarm.clone());
         let graph_prewarm_launch_us = t_graph.elapsed().as_micros() as u64;
         progress.record_phase_us(LoadPhase::WarmingGraphs, graph_prewarm_launch_us);
 
-        let total_startup_us = total_t0.elapsed().as_micros() as u64;
+        let ready_full_us = total_t0.elapsed().as_micros() as u64;
+        let total_startup_us = ready_full_us;
+        progress.record_ready_full_us(ready_full_us);
         progress.set_total_startup_us(total_startup_us);
         progress.set(LoadPhase::Ready);
 
@@ -2627,10 +3191,31 @@ impl WarmStartupLoader {
             static_prefetch_us: static_weights.elapsed_us,
             lazy_bind_us: cold_tier.bind_elapsed_us,
             graph_prewarm_launch_us,
+            ready_streaming_us,
+            ready_full_us,
             total_startup_us,
+            warm_index_hit,
             bw_cache_hit,
             static_bytes_prefetched: static_weights.bytes_prefetched,
             cold_bytes_deferred: cold_tier.total_deferred_bytes(),
+        };
+
+        let timing_report = StartupTimingReport {
+            ready_streaming_ms: timings.ready_streaming_ms(),
+            ready_full_ms: timings.ready_full_ms(),
+            fingerprint_ms: timings.fingerprint_ms(),
+            discover_parse_ms: (timings.discover_parse_us as f64) / 1000.0,
+            warm_index_hit,
+            bw_cache_hit,
+            static_prefetch_ms: timings.static_prefetch_ms(),
+            lazy_bind_ms: (timings.lazy_bind_us as f64) / 1000.0,
+            graph_prewarm_launch_ms: (timings.graph_prewarm_launch_us as f64) / 1000.0,
+            static_bytes_prefetched: timings.static_bytes_prefetched,
+            cold_bytes_deferred: timings.cold_bytes_deferred,
+            layers_total: layer_residency.len(),
+            layers_in_pinned_ram: layer_residency
+                .count_in_state(LayerResidencyState::InPinnedRam),
+            layers_in_vram: layer_residency.count_in_state(LayerResidencyState::InVram),
         };
 
         Ok(WarmStartupResult {
@@ -2641,7 +3226,9 @@ impl WarmStartupLoader {
             static_weights,
             cold_tier,
             graph_prewarm,
+            layer_residency,
             timings,
+            timing_report,
         })
     }
 }
@@ -2680,11 +3267,15 @@ fn schedule_prefetch_jobs(jobs: &mut [PrefetchJob]) {
     });
 }
 
-fn prefetch_static_from_oflo_bw(
+fn prefetch_static_from_oflo_bw_filtered<F>(
     bw: &Arc<OfloBwFile>,
     discovered: &DiscoveredGgufModel,
     cfg: &WarmStartupConfig,
-) -> Result<PrefetchedStaticWeights, String> {
+    layer_filter: F,
+) -> Result<PrefetchedStaticWeights, String>
+where
+    F: Fn(Option<usize>) -> bool,
+{
     let t0 = Instant::now();
     let backbone = discovered.hyper.backbone_blocks;
     let mut jobs = Vec::with_capacity(bw.directory().tensors.len());
@@ -2695,10 +3286,14 @@ fn prefetch_static_from_oflo_bw(
         {
             continue;
         }
-        if let Some(layer_idx) = parse_blk_layer_index(&entry.name) {
+        let layer_opt = parse_blk_layer_index(&entry.name);
+        if let Some(layer_idx) = layer_opt {
             if !discovered.is_layer_active(layer_idx) {
                 continue;
             }
+        }
+        if !layer_filter(layer_opt) {
+            continue;
         }
         jobs.push(PrefetchJob {
             name: entry.name.clone(),
@@ -2812,11 +3407,15 @@ fn prefetch_static_from_oflo_bw(
     }
 }
 
-fn prefetch_static_from_gguf(
+fn prefetch_static_from_gguf_filtered<F>(
     discovered: &DiscoveredGgufModel,
     shard_files: &[Arc<File>],
     cfg: &WarmStartupConfig,
-) -> Result<PrefetchedStaticWeights, String> {
+    layer_filter: F,
+) -> Result<PrefetchedStaticWeights, String>
+where
+    F: Fn(Option<usize>) -> bool,
+{
     let t0 = Instant::now();
     let backbone = discovered.hyper.backbone_blocks;
     let shard_lens: Vec<u64> = discovered.shards.iter().map(|s| s.byte_len).collect();
@@ -2826,10 +3425,14 @@ fn prefetch_static_from_gguf(
         if classify_tensor_tier(name, backbone, cfg.preload_mtp) != StartupTensorTier::StaticHot {
             continue;
         }
-        if let Some(layer_idx) = parse_blk_layer_index(name) {
+        let layer_opt = parse_blk_layer_index(name);
+        if let Some(layer_idx) = layer_opt {
             if !discovered.is_layer_active(layer_idx) {
                 continue;
             }
+        }
+        if !layer_filter(layer_opt) {
+            continue;
         }
         let Some(shard) = discovered.shards.get(meta.shard_idx) else {
             continue;
@@ -4440,6 +5043,122 @@ mod tests {
         assert!(worker.static_weights.buffers.contains_key("blk.1.attn_q.weight"));
         assert!(!worker.static_weights.buffers.contains_key("blk.0.attn_q.weight"));
         assert!(worker.static_weights.buffers.contains_key("output_norm.weight"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn warm_index_sidecar_hit_invalidation_residency_and_lazy_boot_tiers() {
+        let base = std::env::temp_dir().join(format!(
+            "oflo-engine-warm-idx-integration-{}",
+            std::process::id()
+        ));
+        let model_dir = base.join("model");
+        let idx_dir = base.join("warm-index");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&idx_dir).unwrap();
+
+        fs::write(
+            model_dir.join("sha256-shard0"),
+            build_full_moe_gguf_shard_with_payloads(0, 2, false),
+        )
+        .unwrap();
+        fs::write(
+            model_dir.join("sha256-shard1"),
+            build_full_moe_gguf_shard_with_payloads(1, 2, true),
+        )
+        .unwrap();
+
+        // Verify lazy tier invariants (`0 ms` boot I/O on token_embd, PLE, engram*, ffn_*_exps)
+        assert_eq!(
+            classify_tensor_tier("token_embd.weight", 40, false),
+            StartupTensorTier::LazyVerbatimLookup
+        );
+        assert_eq!(
+            classify_tensor_tier("per_layer_token_embd.weight", 40, false),
+            StartupTensorTier::LazyVerbatimLookup
+        );
+        assert_eq!(
+            classify_tensor_tier("engram.table.weight", 40, false),
+            StartupTensorTier::LazyVerbatimLookup
+        );
+        assert_eq!(
+            classify_tensor_tier("blk.2.engram_proj.weight", 40, false),
+            StartupTensorTier::LazyVerbatimLookup
+        );
+        assert_eq!(
+            classify_tensor_tier("blk.5.ffn_gate_exps.weight", 40, false),
+            StartupTensorTier::LazyColdExpert
+        );
+        assert_eq!(
+            classify_tensor_tier("blk.5.ffn_up_exps.weight", 40, false),
+            StartupTensorTier::LazyColdExpert
+        );
+        assert_eq!(
+            classify_tensor_tier("blk.5.ffn_down_exps.weight", 40, false),
+            StartupTensorTier::LazyColdExpert
+        );
+
+        let cfg = WarmStartupConfig {
+            warm_index_dir: Some(idx_dir.clone()),
+            bw_cache_dir: None,
+            load_vocab: false,
+            static_prefetch_mode: StaticPrefetchMode::HeapCopy,
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: false,
+                ..GraphPrewarmConfig::default()
+            },
+            ..WarmStartupConfig::default()
+        };
+
+        // 1. Cold load writes `.oflo-idx` atomically
+        let p_cold = StartupProgress::new();
+        let cold = WarmStartupLoader::load(&model_dir, &cfg, &p_cold).expect("cold load");
+        assert!(!cold.timings.warm_index_hit);
+        assert!(cold.timing_report.ready_streaming_ms <= cold.timing_report.ready_full_ms + 0.01);
+        assert_eq!(
+            cold.layer_residency.get(0),
+            LayerResidencyState::InPinnedRam
+        );
+
+        // Lock-free monotonic residency promotion Unloaded(0) -> InPinnedRam(1) -> InVram(2)
+        assert!(cold
+            .layer_residency
+            .promote_if_lower(0, LayerResidencyState::InVram));
+        assert_eq!(cold.layer_residency.get(0), LayerResidencyState::InVram);
+        assert!(!cold
+            .layer_residency
+            .promote_if_lower(0, LayerResidencyState::InPinnedRam));
+        assert_eq!(cold.layer_residency.get(0), LayerResidencyState::InVram);
+
+        // 2. Warm restart hits `.oflo-idx` sidecar
+        let p_warm = StartupProgress::new();
+        let warm = WarmStartupLoader::load(&model_dir, &cfg, &p_warm).expect("warm load");
+        assert!(warm.timings.warm_index_hit, "expected .oflo-idx warm hit");
+        assert!(warm.timing_report.warm_index_hit);
+        assert_eq!(warm.discovered.tensor_index.len(), cold.discovered.tensor_index.len());
+        assert_eq!(warm.discovered.hyper.arch, cold.discovered.hyper.arch);
+        assert_eq!(warm.discovered.shards.len(), cold.discovered.shards.len());
+
+        // 3. Corrupt `.oflo-idx` sidecar -> auto-invalidates and rebuilds cleanly!
+        let idx_file =
+            oflo_gguf::warm_index_sidecar_path(&idx_dir, &warm.fingerprint.gguf_sha256);
+        assert!(idx_file.is_file());
+        {
+            let mut raw = fs::read(&idx_file).unwrap();
+            let last = raw.len() - 1;
+            raw[last] ^= 0x55;
+            fs::write(&idx_file, &raw).unwrap();
+        }
+        let p_heal = StartupProgress::new();
+        let healed = WarmStartupLoader::load(&model_dir, &cfg, &p_heal).expect("self-heal load");
+        assert!(!healed.timings.warm_index_hit, "corrupt sidecar must rebuild");
+        assert!(idx_file.is_file(), "rebuilt sidecar must be persisted atomically");
+
+        let p_after = StartupProgress::new();
+        let after = WarmStartupLoader::load(&model_dir, &cfg, &p_after).expect("post-heal hit");
+        assert!(after.timings.warm_index_hit, "post-heal load must hit again");
 
         let _ = fs::remove_dir_all(&base);
     }

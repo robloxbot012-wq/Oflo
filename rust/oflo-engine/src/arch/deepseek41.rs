@@ -26,6 +26,8 @@ use std::collections::HashMap;
 
 pub const DSV41_ENGRAM_DEAD: i64 = -1;
 pub const DSV41_HC_STREAMS: usize = 4;
+/// Maximum speculative draft horizon (`k`) backed by [`PendingRollbackRing`].
+pub const DSV41_MAX_SPEC_K: usize = 5;
 
 /// Builds per-layer [`CompiledLayerSpec`] blueprints for DeepSeek-V4.1 (`deepseek41`).
 pub fn build_layer_specs(hp: &ModelHyperParams) -> Vec<CompiledLayerSpec> {
@@ -371,9 +373,98 @@ impl DeepSeek41Config {
     }
 }
 
+/// Compact ring buffer of recent pre-compression pending entries `(pos, kv, score)` for exact
+/// odd-position speculative rollback when `new_raw_len % ratio != 0`.
+///
+/// Sized to `(DSV41_MAX_SPEC_K + 2) * (ratio - 1)` entries (~28 KiB for `ratio = 2, head_dim = 512`).
+#[derive(Debug, Clone)]
+pub struct PendingRollbackRing {
+    pub capacity: usize,
+    pub head_dim: usize,
+    /// Sequence position stored at each ring slot (`usize::MAX` when empty/invalidated).
+    pub positions: Vec<usize>,
+    /// Flat `[capacity * head_dim]` pre-compression `comp_state_kv` snapshots.
+    pub kv: Vec<f32>,
+    /// Flat `[capacity * head_dim]` pre-compression `comp_state_score` snapshots.
+    pub score: Vec<f32>,
+    /// Next write slot (`0..capacity`).
+    pub write_idx: usize,
+}
+
+impl PendingRollbackRing {
+    pub fn new(head_dim: usize, ratio: usize) -> Self {
+        let capacity = if ratio > 1 {
+            (DSV41_MAX_SPEC_K + 2) * (ratio - 1)
+        } else {
+            0
+        };
+        Self {
+            capacity,
+            head_dim,
+            positions: vec![usize::MAX; capacity],
+            kv: vec![0.0; capacity * head_dim],
+            score: vec![0.0; capacity * head_dim],
+            write_idx: 0,
+        }
+    }
+
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        (self.kv.len() + self.score.len()) * std::mem::size_of::<f32>()
+    }
+
+    /// Records a pre-compression `(pos, kv, score)` snapshot (updating in-place if `pos` already exists).
+    pub fn record(&mut self, pos: usize, kv: &[f32], score: &[f32]) {
+        if self.capacity == 0 || self.head_dim == 0 {
+            return;
+        }
+        let d = self.head_dim;
+        debug_assert!(kv.len() >= d && score.len() >= d);
+        let slot = if let Some(existing) = self.positions.iter().position(|&p| p == pos) {
+            existing
+        } else {
+            let s = self.write_idx;
+            self.write_idx = (s + 1) % self.capacity;
+            s
+        };
+        self.positions[slot] = pos;
+        self.kv[slot * d..(slot + 1) * d].copy_from_slice(&kv[..d]);
+        self.score[slot * d..(slot + 1) * d].copy_from_slice(&score[..d]);
+    }
+
+    /// Looks up the exact recorded `(kv, score)` slice for sequence position `pos`.
+    #[inline]
+    pub fn find(&self, pos: usize) -> Option<(&[f32], &[f32])> {
+        let d = self.head_dim;
+        let slot = self.positions.iter().position(|&p| p == pos)?;
+        Some((
+            &self.kv[slot * d..(slot + 1) * d],
+            &self.score[slot * d..(slot + 1) * d],
+        ))
+    }
+
+    /// Invalidates all entries at or after `min_pos` after a rollback.
+    #[inline]
+    pub fn invalidate_from(&mut self, min_pos: usize) {
+        for p in &mut self.positions {
+            if *p != usize::MAX && *p >= min_pos {
+                *p = usize::MAX;
+            }
+        }
+    }
+
+    /// Clears all ring entries.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.positions.fill(usize::MAX);
+        self.write_idx = 0;
+    }
+}
+
 /// Per-layer KV cache for DeepSeek-V4.1:
 /// - Raw sliding window cache (`[max_kv_len, head_dim]`, K==V)
 /// - Ratio-2 compressed KV + indexer K cache on `kv_source_layers` (`comp_kv`, `comp_ik`, pending group buffer)
+/// - Compact `pending_rollback_ring` preserving exact pending state across odd-position rollbacks
 /// - Shared `last_topk` indices cached on `topk_source_layers` and `cand_blocks` on `cand_source_layer`.
 #[derive(Debug, Clone)]
 pub struct DeepSeek41LayerKvCache {
@@ -387,6 +478,7 @@ pub struct DeepSeek41LayerKvCache {
     pub pending_score: Vec<f32>,
     pub pending_first_pos: usize,
     pub pending_count: usize,
+    pub pending_rollback_ring: PendingRollbackRing,
     pub comp_len: usize,
     pub comp_k: Vec<f32>,
     pub comp_ik: Vec<f32>,
@@ -400,6 +492,7 @@ pub struct DeepSeek41LayerKvCache {
 impl DeepSeek41LayerKvCache {
     pub fn new(head_dim: usize, idx_dim: usize, max_raw_len: usize, max_comp_len: usize, ratio: usize) -> Self {
         let pend_cap = ratio.max(1);
+        let ring_ratio = if max_comp_len > 0 { ratio } else { 0 };
         Self {
             head_dim,
             idx_dim,
@@ -410,6 +503,7 @@ impl DeepSeek41LayerKvCache {
             pending_score: vec![0.0; pend_cap * head_dim],
             pending_first_pos: 0,
             pending_count: 0,
+            pending_rollback_ring: PendingRollbackRing::new(head_dim, ring_ratio),
             comp_len: 0,
             comp_k: vec![0.0; max_comp_len * head_dim],
             comp_ik: vec![0.0; max_comp_len * idx_dim],
@@ -434,13 +528,108 @@ impl DeepSeek41LayerKvCache {
         Ok(())
     }
 
-    pub fn rollback(&mut self, new_raw_len: usize, ratio: usize) {
-        self.raw_len = self.raw_len.min(new_raw_len);
-        if let Some(keep_comp) = new_raw_len.checked_div(ratio) {
-            self.comp_len = self.comp_len.min(keep_comp);
-            self.comp_pos.truncate(self.comp_len);
-            self.pending_count = 0;
+    /// Appends one pre-compression token `(pos, comp_state_kv, comp_state_score)` into the pending
+    /// group buffer and records pre-flush slots (`slot < ratio - 1`) in `pending_rollback_ring`.
+    /// Returns `true` when `pending_count == ratio` and the group is ready to compress.
+    #[inline]
+    pub fn push_pending(
+        &mut self,
+        pos: usize,
+        ratio: usize,
+        comp_state_kv: &[f32],
+        comp_state_score: &[f32],
+    ) -> bool {
+        let d = self.head_dim;
+        if self.pending_count == 0 {
+            self.pending_first_pos = pos;
         }
+        let slot = self.pending_count;
+        self.pending_kv[slot * d..(slot + 1) * d].copy_from_slice(&comp_state_kv[..d]);
+        self.pending_score[slot * d..(slot + 1) * d].copy_from_slice(&comp_state_score[..d]);
+        if ratio > 1 && slot + 1 < ratio {
+            self.pending_rollback_ring
+                .record(pos, &comp_state_kv[..d], &comp_state_score[..d]);
+        }
+        self.pending_count += 1;
+        self.pending_count == ratio
+    }
+
+    /// Rolls back KV and compressed KV state to `new_raw_len`.
+    ///
+    /// - When `new_raw_len % ratio != 0`, restores exact `pending_kv`, `pending_score`,
+    ///   `pending_first_pos`, and `pending_count` from `pending_rollback_ring` within ring depth.
+    /// - If truncation exceeds ring depth, safely resets the cache to empty and returns `Err(...)`
+    ///   so callers can trigger clean re-prefill instead of silently corrupting group alignment.
+    pub fn rollback(&mut self, new_raw_len: usize, ratio: usize) -> Result<(), String> {
+        if new_raw_len >= self.raw_len {
+            return Ok(());
+        }
+        if new_raw_len == 0 {
+            self.raw_len = 0;
+            self.comp_len = 0;
+            self.comp_pos.clear();
+            self.pending_count = 0;
+            self.pending_first_pos = 0;
+            self.pending_rollback_ring.clear();
+            self.last_topk.clear();
+            self.last_cand_blocks.clear();
+            return Ok(());
+        }
+        self.raw_len = new_raw_len;
+        if ratio == 0 || (self.comp_len == 0 && self.pending_count == 0) {
+            return Ok(());
+        }
+        let keep_comp = new_raw_len / ratio;
+        let rem = new_raw_len % ratio;
+        self.comp_len = self.comp_len.min(keep_comp);
+        self.comp_pos.truncate(self.comp_len);
+        self.pending_rollback_ring.invalidate_from(new_raw_len);
+
+        if rem == 0 {
+            self.pending_count = 0;
+            self.pending_first_pos = 0;
+            return Ok(());
+        }
+
+        let first_pos = keep_comp * ratio;
+        // Fast path: needed pending entries are already intact in the active pending buffer.
+        if self.pending_count >= rem && self.pending_first_pos == first_pos {
+            self.pending_count = rem;
+            return Ok(());
+        }
+
+        // Verify all `rem` entries exist in `pending_rollback_ring` before mutating pending buffers.
+        for slot in 0..rem {
+            let need_pos = first_pos + slot;
+            if self.pending_rollback_ring.find(need_pos).is_none() {
+                self.raw_len = 0;
+                self.comp_len = 0;
+                self.comp_pos.clear();
+                self.pending_count = 0;
+                self.pending_first_pos = 0;
+                self.pending_rollback_ring.clear();
+                self.last_topk.clear();
+                self.last_cand_blocks.clear();
+                return Err(format!(
+                    "DeepSeek41LayerKvCache rollback to new_raw_len={new_raw_len} \
+                     (missing pending pos={need_pos}, ratio={ratio}) exceeds \
+                     pending_rollback_ring capacity={}; cache reset for safe re-prefill",
+                    self.pending_rollback_ring.capacity
+                ));
+            }
+        }
+
+        let d = self.head_dim;
+        for slot in 0..rem {
+            let need_pos = first_pos + slot;
+            if let Some((kv, score)) = self.pending_rollback_ring.find(need_pos) {
+                self.pending_kv[slot * d..(slot + 1) * d].copy_from_slice(kv);
+                self.pending_score[slot * d..(slot + 1) * d].copy_from_slice(score);
+            }
+        }
+        self.pending_first_pos = first_pos;
+        self.pending_count = rem;
+        Ok(())
     }
 }
 
@@ -1154,5 +1343,66 @@ mod tests {
         for i in 0..q.len() {
             assert!((q[i] - q_orig[i]).abs() < 1e-5, "mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn pending_rollback_ring_restores_odd_position_and_signals_deep_truncation() {
+        // Verify compact ~28 KiB ring footprint for ratio=2, head_dim=512
+        let full_cache = DeepSeek41LayerKvCache::new(512, 128, 64, 32, 2);
+        assert_eq!(full_cache.pending_rollback_ring.capacity, DSV41_MAX_SPEC_K + 2);
+        assert_eq!(full_cache.pending_rollback_ring.byte_size(), 28 * 1024);
+
+        // Verify exact odd-position restoration & deep-truncation signaling
+        let hd = 8;
+        let ratio = 2;
+        let mut cache = DeepSeek41LayerKvCache::new(hd, 4, 64, 32, ratio);
+        let mk_kv = |p: usize| -> Vec<f32> { (0..hd).map(|d| (p as f32) * 10.0 + d as f32).collect() };
+        let mk_sc = |p: usize| -> Vec<f32> { (0..hd).map(|d| -(p as f32) * 0.5 - d as f32).collect() };
+
+        for pos in 0..20 {
+            let kv = mk_kv(pos);
+            let sc = mk_sc(pos);
+            cache.write_raw(pos, &kv).unwrap();
+            if cache.push_pending(pos, ratio, &kv, &sc) {
+                let first_pos = cache.pending_first_pos;
+                cache.comp_pos.push(first_pos);
+                cache.comp_len += 1;
+                cache.pending_count = 0;
+            }
+        }
+        assert_eq!(cache.raw_len, 20);
+        assert_eq!(cache.comp_len, 10);
+        assert_eq!(cache.pending_count, 0);
+
+        // Rollback to odd new_raw_len = 15 (within 7-entry ring depth: ring holds 6,8,10,12,14,16,18)
+        cache.rollback(15, ratio).expect("odd rollback within ring depth must succeed");
+        assert_eq!(cache.raw_len, 15);
+        assert_eq!(cache.comp_len, 7);
+        assert_eq!(cache.comp_pos.len(), 7);
+        assert_eq!(cache.pending_first_pos, 14);
+        assert_eq!(cache.pending_count, 1);
+        assert_eq!(&cache.pending_kv[..hd], mk_kv(14).as_slice());
+        assert_eq!(&cache.pending_score[..hd], mk_sc(14).as_slice());
+
+        // Advance pos=15 -> completes group [14, 15] with exact restored pending_first_pos=14
+        let kv15 = mk_kv(15);
+        let sc15 = mk_sc(15);
+        cache.write_raw(15, &kv15).unwrap();
+        assert!(cache.push_pending(15, ratio, &kv15, &sc15));
+        assert_eq!(cache.pending_first_pos, 14);
+        assert_eq!(&cache.pending_kv[..hd], mk_kv(14).as_slice());
+        assert_eq!(&cache.pending_kv[hd..2 * hd], kv15.as_slice());
+        cache.comp_pos.push(cache.pending_first_pos);
+        cache.comp_len += 1;
+        cache.pending_count = 0;
+
+        // Deep odd rollback to new_raw_len = 3 (pos=2 was evicted from 7-entry ring) must signal Err and reset cleanly
+        let err = cache
+            .rollback(3, ratio)
+            .expect_err("deep odd rollback beyond ring depth must return Err");
+        assert!(err.contains("pending_rollback_ring"));
+        assert_eq!(cache.raw_len, 0);
+        assert_eq!(cache.comp_len, 0);
+        assert_eq!(cache.pending_count, 0);
     }
 }

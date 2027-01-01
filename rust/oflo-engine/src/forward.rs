@@ -37,8 +37,9 @@ use crate::spec_mtp::{AdaptiveMtpController, DraftSource, MtpConfig, MtpVerifySc
 use crate::spec_ngram::{NgramConfig, NgramDrafter};
 use crate::stage_dispatch::{ActiveStageRuntime, StageDispatchBackend};
 use crate::startup::{
-    discover_and_parse_gguf_for_layers, DiscoveredGgufModel, GgufTensorMeta, LoadPhase,
-    StartupProgress,
+    discover_and_parse_gguf_for_layers, DiscoveredGgufModel, GgufTensorMeta, GraphPrewarmConfig,
+    LayerResidencyState, LayerResidencyTable, LoadPhase, StartupProgress, StartupTimingReport,
+    StaticPrefetchMode, WarmStartupConfig, WarmStartupLoader, WarmStartupResult,
 };
 use crate::verify_adapter::{
     compute_tokenizer_sha256, EngineVerifyTarget, VerifyTokenizerFingerprint,
@@ -15013,6 +15014,8 @@ pub struct GgufCpuHybridBackend {
     typed_cpu_states: Mutex<HashMap<u32, CpuTypedState>>,
     /// Reusable canonical CPU scratch fallback when GPU runtime is unavailable.
     typed_cpu_scratch: Mutex<Option<CpuTypedScratch>>,
+    /// Lock-free per-layer residency state (`AtomicU8`: `Unloaded=0`, `InPinnedRam=1`, `InVram=2`).
+    pub layer_residency: Arc<LayerResidencyTable>,
 }
 
 /// Zero-copy adapter connecting [`GgufWeightStore`] + [`SpinPool`] + [`ValidatedModelContract`]
@@ -15339,6 +15342,15 @@ impl GgufCpuHybridBackend {
         discovered: &DiscoveredGgufModel,
         plan: CompiledExecutionPlan,
     ) -> Result<Self, String> {
+        let layer_residency = Arc::new(LayerResidencyTable::new(discovered.hyper.block_count));
+        Self::new_with_residency(discovered, plan, layer_residency)
+    }
+
+    pub fn new_with_residency(
+        discovered: &DiscoveredGgufModel,
+        plan: CompiledExecutionPlan,
+        layer_residency: Arc<LayerResidencyTable>,
+    ) -> Result<Self, String> {
         let store = Arc::new(GgufWeightStore::open(discovered)?);
         // Configure SpinPool with `pin_physical_cores: false` and `phys - 1` workers (7 on 8C/16T
         // 9800X3D) so Windows 11 desktop / WDDM DPCs NEVER trigger 15.6 ms preemption stalls on a
@@ -15530,7 +15542,16 @@ impl GgufCpuHybridBackend {
                             &reader,
                             &mut reserve_vram,
                         ) {
-                            Ok(rt) => typed_gpu_mla = Some(Mutex::new(rt)),
+                            Ok(rt) => {
+                                let promote_range = active_layer_range
+                                    .clone()
+                                    .unwrap_or(0..hp.backbone_blocks);
+                                for l in promote_range {
+                                    layer_residency
+                                        .promote_if_lower(l, LayerResidencyState::InVram);
+                                }
+                                typed_gpu_mla = Some(Mutex::new(rt));
+                            }
                             Err(e) => {
                                 eprintln!(
                                     "[oflo-engine] MlaGpuRuntime init skipped ({e}); using canonical CPU runtime"
@@ -15546,7 +15567,16 @@ impl GgufCpuHybridBackend {
                             &reader,
                             &mut reserve_vram,
                         ) {
-                            Ok(rt) => typed_gpu_std = Some(Mutex::new(rt)),
+                            Ok(rt) => {
+                                let promote_range = active_layer_range
+                                    .clone()
+                                    .unwrap_or(0..hp.backbone_blocks);
+                                for l in promote_range {
+                                    layer_residency
+                                        .promote_if_lower(l, LayerResidencyState::InVram);
+                                }
+                                typed_gpu_std = Some(Mutex::new(rt));
+                            }
                             Err(e) => {
                                 eprintln!(
                                     "[oflo-engine] StandardGpuRuntime init skipped ({e}); using canonical CPU runtime"
@@ -15598,7 +15628,12 @@ impl GgufCpuHybridBackend {
                                 | "indexer_k_proj"
                                 | "indexer_q_norm"
                                 | "indexer_k_norm"
-                        ) {
+                        ) || tname == "token_embd.weight"
+                            || tname == "per_layer_token_embd.weight"
+                            || tname.starts_with("engram")
+                            || tname.contains(".engram")
+                            || (tname.contains("ffn_") && tname.contains("_exps"))
+                        {
                             continue;
                         }
                         if let Some(meta) = store.meta(tname) {
@@ -15637,6 +15672,16 @@ impl GgufCpuHybridBackend {
                             {
                                 // Reclaim ~2.5 GiB duplicate host RAM once resident in GDDR7 VRAM!
                                 store.evict_static_host_copy(tname);
+                                if let Some(rest) = tname.strip_prefix("blk.") {
+                                    if let Some((num, _)) = rest.split_once('.') {
+                                        if let Ok(l_idx) = num.parse::<usize>() {
+                                            layer_residency.promote_if_lower(
+                                                l_idx,
+                                                LayerResidencyState::InVram,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -15807,6 +15852,7 @@ impl GgufCpuHybridBackend {
             active_layer_range,
             typed_cpu_states: Mutex::new(HashMap::new()),
             typed_cpu_scratch: Mutex::new(None),
+            layer_residency,
         })
     }
 
@@ -19344,6 +19390,10 @@ pub struct OfloEngine {
     local_shards_available: bool,
     /// Multi-slot KV/prefix pool replacing single-slot `http_gen_lock` + `seq_id = 1` wipes.
     slot_pool: Arc<SlotPool>,
+    /// Lock-free per-layer residency tracker (`AtomicU8`: `Unloaded=0`, `InPinnedRam=1`, `InVram=2`).
+    pub layer_residency: Arc<LayerResidencyTable>,
+    /// Recorded startup timing telemetry (`ready_streaming_ms`, `ready_full_ms`, `.oflo-idx` hit).
+    pub startup_timing: StartupTimingReport,
 }
 
 /// Multi-slot sequence pool with longest-prefix matching for KV reuse across concurrent HTTP requests.
@@ -19478,6 +19528,11 @@ impl OfloEngine {
 
     /// Loads a GGUF model with optional stage-selective `active_layer_range` so `oflo-rpc`
     /// workers allocate GPU/CPU weights and KV caches ONLY for `[layer_start..layer_end)`.
+    ///
+    /// Routes through [`WarmStartupLoader`] with `<cache_dir>/<fast_fingerprint>.oflo-idx`
+    /// binary index persistence, progressive Wave 0/1 residency (`LayerResidencyState`), and
+    /// strictly lazy binding (`0 ms` boot I/O) for `token_embd`, `per_layer_token_embd`,
+    /// `engram*`, and `ffn_*_exps`.
     pub fn load_from_gguf_stage_range(
         model_path: &Path,
         budget: &HardwareBudgetSpec,
@@ -19485,9 +19540,99 @@ impl OfloEngine {
         active_layer_range: Option<std::ops::Range<usize>>,
     ) -> Result<Self, String> {
         let startup = Arc::new(StartupProgress::new());
-        startup.set(LoadPhase::ValidatingGguf);
-        let discovered = discover_and_parse_gguf_for_layers(model_path, true, active_layer_range)?;
-        Self::from_discovered(discovered, budget, remote_peers, startup)
+        Self::load_from_gguf_stage_range_with_progress(
+            model_path,
+            budget,
+            remote_peers,
+            active_layer_range,
+            startup,
+        )
+    }
+
+    /// Same as [`Self::load_from_gguf_stage_range`], sharing a caller-owned [`StartupProgress`]
+    /// so `t = 0` HTTP `/health` and `/v1/health` listeners report live `LoadPhase` transitions.
+    pub fn load_from_gguf_stage_range_with_progress(
+        model_path: &Path,
+        budget: &HardwareBudgetSpec,
+        remote_peers: &[RemoteStagePeer],
+        active_layer_range: Option<std::ops::Range<usize>>,
+        startup: Arc<StartupProgress>,
+    ) -> Result<Self, String> {
+        let preload_mtp = std::env::var("OFLO_MTP_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            > 0;
+        let bw_cache_dir = std::env::var("OFLO_BW_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let warm_cfg = WarmStartupConfig {
+            bw_cache_dir,
+            load_vocab: true,
+            preload_mtp,
+            static_prefetch_mode: StaticPrefetchMode::MmapPageWarm,
+            num_threads: budget.cpu_physical_cores.max(1),
+            active_layer_range: active_layer_range.clone(),
+            graph_prewarm: GraphPrewarmConfig {
+                enabled: budget.has_cuda,
+                async_background: true,
+                ..GraphPrewarmConfig::default()
+            },
+            ..WarmStartupConfig::default()
+        };
+        match WarmStartupLoader::load(model_path, &warm_cfg, &startup) {
+            Ok(warm) => Self::from_warm_startup(warm, budget, remote_peers, startup),
+            Err(_) => {
+                // Fallback for synthetic fixtures where fast-fingerprint may not apply.
+                startup.set(LoadPhase::ValidatingGguf);
+                let discovered =
+                    discover_and_parse_gguf_for_layers(model_path, true, active_layer_range)?;
+                Self::from_discovered(discovered, budget, remote_peers, startup)
+            }
+        }
+    }
+
+    /// Constructs an [`OfloEngine`] directly from a [`WarmStartupResult`], preserving `.oflo-idx`
+    /// telemetry, lock-free [`LayerResidencyTable`], and `ready_streaming_ms` / `ready_full_ms`.
+    pub fn from_warm_startup(
+        warm: WarmStartupResult,
+        budget: &HardwareBudgetSpec,
+        remote_peers: &[RemoteStagePeer],
+        startup: Arc<StartupProgress>,
+    ) -> Result<Self, String> {
+        let init_t0 = Instant::now();
+        let layer_residency = Arc::clone(&warm.layer_residency);
+        let mut engine = Self::from_discovered_with_residency(
+            warm.discovered,
+            budget,
+            remote_peers,
+            Arc::clone(&startup),
+            Arc::clone(&layer_residency),
+        )?;
+        let backend_us = init_t0.elapsed().as_micros() as u64;
+        let ready_full_us = warm.timings.total_startup_us.saturating_add(backend_us);
+        let ready_streaming_us = if warm.timings.ready_streaming_us > 0 {
+            warm.timings.ready_streaming_us.min(ready_full_us)
+        } else {
+            ready_full_us
+        };
+        startup.record_ready_streaming_us(ready_streaming_us);
+        startup.record_ready_full_us(ready_full_us);
+        startup.set_total_startup_us(ready_full_us);
+        startup.set_warm_index_hit(warm.timings.warm_index_hit);
+        startup.set(LoadPhase::Ready);
+
+        let mut report = warm.timing_report;
+        report.ready_streaming_ms = (ready_streaming_us as f64) / 1000.0;
+        report.ready_full_ms = (ready_full_us as f64) / 1000.0;
+        report.layers_total = layer_residency.len();
+        report.layers_in_pinned_ram =
+            layer_residency.count_in_state(LayerResidencyState::InPinnedRam);
+        report.layers_in_vram = layer_residency.count_in_state(LayerResidencyState::InVram);
+        engine.layer_residency = layer_residency;
+        engine.startup_timing = report;
+        Ok(engine)
     }
 
     pub fn from_discovered(
@@ -19495,6 +19640,42 @@ impl OfloEngine {
         budget: &HardwareBudgetSpec,
         remote_peers: &[RemoteStagePeer],
         startup: Arc<StartupProgress>,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let layer_residency = Arc::new(LayerResidencyTable::new(discovered.hyper.block_count));
+        let mut engine = Self::from_discovered_with_residency(
+            discovered,
+            budget,
+            remote_peers,
+            Arc::clone(&startup),
+            Arc::clone(&layer_residency),
+        )?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        if startup.ready_streaming_us() == 0 {
+            startup.record_ready_streaming_us(elapsed_us);
+        }
+        startup.record_ready_full_us(elapsed_us);
+        startup.set_total_startup_us(elapsed_us);
+        startup.set(LoadPhase::Ready);
+        engine.startup_timing = StartupTimingReport {
+            ready_streaming_ms: (startup.ready_streaming_us() as f64) / 1000.0,
+            ready_full_ms: (elapsed_us as f64) / 1000.0,
+            warm_index_hit: startup.warm_index_hit(),
+            layers_total: layer_residency.len(),
+            layers_in_pinned_ram: layer_residency
+                .count_in_state(LayerResidencyState::InPinnedRam),
+            layers_in_vram: layer_residency.count_in_state(LayerResidencyState::InVram),
+            ..StartupTimingReport::default()
+        };
+        Ok(engine)
+    }
+
+    fn from_discovered_with_residency(
+        discovered: DiscoveredGgufModel,
+        budget: &HardwareBudgetSpec,
+        remote_peers: &[RemoteStagePeer],
+        startup: Arc<StartupProgress>,
+        layer_residency: Arc<LayerResidencyTable>,
     ) -> Result<Self, String> {
         startup.set(LoadPhase::AllocatingVram);
         let mut adj_budget = budget.clone();
@@ -19507,6 +19688,10 @@ impl OfloEngine {
                 .min(adj_budget.max_context_tokens)
                 .max(256);
         }
+        let active_range = discovered
+            .active_layer_range
+            .clone()
+            .unwrap_or(0..hyper.backbone_blocks);
         let plan = compile_execution_plan(hyper, &adj_budget, remote_peers);
         // Use the real quantized GGUF weight backend whenever the model file contains real
         // embedding & layer weight bytes (test fixtures without weight payloads fall back cleanly).
@@ -19516,8 +19701,15 @@ impl OfloEngine {
                 .iter()
                 .any(|s| s.byte_len > s.data_offset);
         let backend: Arc<dyn LayerComputeBackend> = if has_real_weights {
-            Arc::new(GgufCpuHybridBackend::new(&discovered, plan.clone())?)
+            Arc::new(GgufCpuHybridBackend::new_with_residency(
+                &discovered,
+                plan.clone(),
+                Arc::clone(&layer_residency),
+            )?)
         } else {
+            for l in active_range {
+                layer_residency.promote_if_lower(l, LayerResidencyState::InPinnedRam);
+            }
             Arc::new(ReferenceCpuBackend::from_plan(&plan))
         };
         let mut engine = Self::with_backend(
@@ -19528,6 +19720,7 @@ impl OfloEngine {
             discovered.eos_token_id,
             startup,
         );
+        engine.layer_residency = layer_residency;
         if let Some(tok) = discovered.tokenizer {
             engine.tokenizer_sha256 = tok.tokenizer_sha256.clone();
             engine.gguf_tokenizer = Some(tok);
@@ -19539,8 +19732,26 @@ impl OfloEngine {
             engine.contract_digest = vc.contract_digest;
         }
         engine.chat_template = discovered.chat_template;
-        engine.startup.set(LoadPhase::Ready);
+        engine.startup.set(LoadPhase::ReadyStreaming);
         Ok(engine)
+    }
+
+    /// Returns the recorded startup timing report (`ready_streaming_ms`, `ready_full_ms`, etc.).
+    pub fn startup_timing_report(&self) -> StartupTimingReport {
+        let mut rep = self.startup_timing.clone();
+        rep.layers_total = self.layer_residency.len();
+        rep.layers_in_pinned_ram = self
+            .layer_residency
+            .count_in_state(LayerResidencyState::InPinnedRam);
+        rep.layers_in_vram = self
+            .layer_residency
+            .count_in_state(LayerResidencyState::InVram);
+        rep
+    }
+
+    /// Returns the lock-free per-layer residency table (`AtomicU8`).
+    pub fn layer_residency(&self) -> &Arc<LayerResidencyTable> {
+        &self.layer_residency
     }
 
     pub fn with_backend(
@@ -19561,6 +19772,7 @@ impl OfloEngine {
             enabled: plan.mtp_enabled,
             ..MtpConfig::default()
         };
+        let num_layers = plan.hyper.block_count;
         Self {
             plan,
             backend,
@@ -19583,6 +19795,8 @@ impl OfloEngine {
             peer_failovers: Mutex::new(HashMap::new()),
             local_shards_available: true,
             slot_pool: Arc::new(SlotPool::new(8)),
+            layer_residency: Arc::new(LayerResidencyTable::new(num_layers)),
+            startup_timing: StartupTimingReport::default(),
         }
     }
 

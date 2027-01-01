@@ -274,13 +274,11 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
     };
     if let Some(host) = url.host_str() {
         let mapped = oflo_core::engine::connect_host_for_upstream(host);
-        if mapped != host {
-            if url.set_host(Some(&mapped)).is_err() {
-                return Ok(oflo_core::engine::format_upstream_http_base(
-                    &mapped,
-                    url.port_or_known_default().unwrap_or(80),
-                ));
-            }
+        if mapped != host && url.set_host(Some(&mapped)).is_err() {
+            return Ok(oflo_core::engine::format_upstream_http_base(
+                &mapped,
+                url.port_or_known_default().unwrap_or(80),
+            ));
         }
     }
     Ok(url.as_str().trim_end_matches('/').to_string())

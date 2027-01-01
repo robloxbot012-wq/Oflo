@@ -201,7 +201,10 @@ impl CpuTypedState {
                 }
                 ValidatedMixer::DeepSeek41(d) => {
                     let ratio = (d.compress_ratio as usize).max(1);
-                    let max_comp = if d.compress_ratio > 0 && layer_max > 0 {
+                    let max_comp = if d.compress_ratio > 0
+                        && d.kv_source_layer == il as i32
+                        && layer_max > 0
+                    {
                         layer_max.div_ceil(ratio)
                     } else {
                         0
@@ -243,14 +246,34 @@ impl CpuTypedState {
     }
 
     pub fn rollback(&mut self, contract: &ValidatedModelContract, new_len: usize) {
+        let _ = self.try_rollback(contract, new_len);
+    }
+
+    /// Rolls back all per-layer KV/SSM state to `new_len`, returning `Err` if a DeepSeek-V4.1
+    /// odd-position truncation exceeds `pending_rollback_ring` depth and required safe cache reset.
+    pub fn try_rollback(
+        &mut self,
+        contract: &ValidatedModelContract,
+        new_len: usize,
+    ) -> Result<(), String> {
         self.token_history.truncate(new_len);
+        let mut first_err: Option<String> = None;
         for (st, l) in self.layers.iter_mut().zip(&contract.layers) {
             match (st, &l.mixer) {
                 (LayerKvState::Gqa { len, .. }, _) | (LayerKvState::Mla { len, .. }, _) => {
                     *len = (*len).min(new_len);
                 }
                 (LayerKvState::DeepSeek41(c), ValidatedMixer::DeepSeek41(d)) => {
-                    c.rollback(new_len, d.compress_ratio as usize);
+                    let eff_ratio = if d.kv_source_layer == l.layer_idx as i32 {
+                        d.compress_ratio as usize
+                    } else {
+                        0
+                    };
+                    if let Err(err) = c.rollback(new_len, eff_ratio) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 (
                     LayerKvState::DeltaNet {
@@ -266,6 +289,10 @@ impl CpuTypedState {
                 }
                 _ => {}
             }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 }
@@ -341,6 +368,16 @@ pub struct CpuTypedScratch {
     pub idx_scores: Vec<f32>,
     pub idx_ranked: Vec<(f32, usize)>,
     pub cand_block_scores: Vec<(f32, usize)>,
+    /// Reusable per-token top-k compressed row indices for layer-major batched prefill.
+    pub batch_topk: Vec<Vec<usize>>,
+    /// Source layer index currently populating `batch_topk`.
+    pub batch_topk_layer: Option<usize>,
+    /// Reusable per-token candidate block indices for layer-major batched prefill.
+    pub batch_cand_blocks: Vec<Vec<usize>>,
+    /// Source layer index currently populating `batch_cand_blocks`.
+    pub batch_cand_layer: Option<usize>,
+    /// Scratch buffer for unused candidate block output when `is_cand_source == false`.
+    pub cand_blocks_scratch: Vec<usize>,
     pub engram_ids: Vec<i32>,
     pub engram_rows: Vec<f32>,
     pub engram_kv_out: Vec<f32>,
@@ -514,6 +551,11 @@ impl CpuTypedScratch {
             idx_scores: vec![0.0; max_seq_len.max(1)],
             idx_ranked: Vec::with_capacity(max_seq_len.max(1)),
             cand_block_scores: Vec::with_capacity(max_seq_len.max(1)),
+            batch_topk: Vec::new(),
+            batch_topk_layer: None,
+            batch_cand_blocks: Vec::new(),
+            batch_cand_layer: None,
+            cand_blocks_scratch: Vec::new(),
             engram_ids: vec![0; e_cols],
             engram_rows: vec![0.0; e_row_dim],
             engram_kv_out: vec![0.0; (hc_mult + 1) * d_emb],
@@ -1334,17 +1376,12 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
             let LayerKvState::DeepSeek41(ref mut kv_c) = state.layers[il] else {
                 return Err(format!("expected DeepSeek41 KV cache at layer {il}"));
             };
-            if kv_c.pending_count == 0 {
-                kv_c.pending_first_pos = pos;
-            }
-            let slot = kv_c.pending_count;
-            kv_c.pending_kv[slot * hd..(slot + 1) * hd]
-                .copy_from_slice(&scratch.comp_state_kv[..hd]);
-            kv_c.pending_score[slot * hd..(slot + 1) * hd]
-                .copy_from_slice(&scratch.comp_state_score[..hd]);
-            kv_c.pending_count += 1;
-
-            if kv_c.pending_count == ratio {
+            if kv_c.push_pending(
+                pos,
+                ratio,
+                &scratch.comp_state_kv[..hd],
+                &scratch.comp_state_score[..hd],
+            ) {
                 let first_pos = kv_c.pending_first_pos;
                 let idxd = d41.indexer_head_size;
                 weights.read_1d_f32(cn, &mut scratch.comp_norm_w[..hd])?;
@@ -1391,7 +1428,8 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
             apply_rope_f32(&mut scratch.idx_q[..idxh * idxd], idxh, idxd, pos, &d41.rope_idx);
             weights.matvec_2d(iw_id, &scratch.normed[..d_emb], &mut scratch.idx_w[..idxh])?;
 
-            // Count compressed rows causally visible (outside raw window or all completed before/at pos)
+            // Count compressed rows strictly before `swa_start` (`cp + ratio <= swa_start`) so
+            // no token inside the raw sliding window is double-attended via a compressed row.
             let (n_comp, n_vis) = {
                 let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                     return Err("invalid kv_src cache".into());
@@ -1401,11 +1439,12 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
                 } else {
                     0
                 };
+                let ratio = d41.compress_ratio as usize;
                 let vis = kv_src_c
                     .comp_pos
                     .iter()
                     .take(kv_src_c.comp_len)
-                    .take_while(|&&cp| cp < swa_start)
+                    .take_while(|&&cp| cp + ratio <= swa_start)
                     .count();
                 (kv_src_c.comp_len, vis)
             };
@@ -1659,6 +1698,15 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
     let mut expert_buckets: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
         std::collections::BTreeMap::new();
 
+    if scratch.batch_topk.len() < n_tok {
+        scratch.batch_topk.resize_with(n_tok, Vec::new);
+    }
+    if scratch.batch_cand_blocks.len() < n_tok {
+        scratch.batch_cand_blocks.resize_with(n_tok, Vec::new);
+    }
+    scratch.batch_topk_layer = None;
+    scratch.batch_cand_layer = None;
+
     for il in 0..contract.n_layer {
         let layer = &contract.layers[il];
         let ValidatedMixer::DeepSeek41(ref d41) = layer.mixer else {
@@ -1831,17 +1879,12 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                 let LayerKvState::DeepSeek41(ref mut kv_c) = state.layers[il] else {
                     return Err(format!("expected DeepSeek41 KV cache at layer {il}"));
                 };
-                if kv_c.pending_count == 0 {
-                    kv_c.pending_first_pos = pos;
-                }
-                let slot = kv_c.pending_count;
-                kv_c.pending_kv[slot * hd..(slot + 1) * hd]
-                    .copy_from_slice(&scratch.comp_state_kv[..hd]);
-                kv_c.pending_score[slot * hd..(slot + 1) * hd]
-                    .copy_from_slice(&scratch.comp_state_score[..hd]);
-                kv_c.pending_count += 1;
-
-                if kv_c.pending_count == ratio {
+                if kv_c.push_pending(
+                    pos,
+                    ratio,
+                    &scratch.comp_state_kv[..hd],
+                    &scratch.comp_state_score[..hd],
+                ) {
                     let first_pos = kv_c.pending_first_pos;
                     let idxd = d41.indexer_head_size;
                     weights.read_1d_f32(cn, &mut scratch.comp_norm_w[..hd])?;
@@ -1896,35 +1939,17 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                     } else {
                         0
                     };
+                    let ratio = d41.compress_ratio as usize;
                     let vis = kv_src_c
                         .comp_pos
                         .iter()
                         .take(kv_src_c.comp_len)
-                        .take_while(|&&cp| cp < swa_start)
+                        .take_while(|&&cp| cp + ratio <= swa_start)
                         .count();
                     (kv_src_c.comp_len, vis)
                 };
 
-                let mut cand_blocks_copy = Vec::new();
-                let allowed_cand = if d41.uses_cand_blocks {
-                    let cs_layer = contract.layers.iter().position(|cl| {
-                        matches!(&cl.mixer, ValidatedMixer::DeepSeek41(x) if x.is_cand_source)
-                    });
-                    if let Some(csl) = cs_layer {
-                        if let LayerKvState::DeepSeek41(ref csc) = state.layers[csl] {
-                            cand_blocks_copy.extend_from_slice(&csc.last_cand_blocks);
-                        }
-                        Some(cand_blocks_copy.as_slice())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let mut topk_tmp = Vec::new();
-                let mut cand_out_tmp = Vec::new();
-                {
+                if d41.is_cand_source {
                     let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                         return Err("invalid kv_src cache".into());
                     };
@@ -1937,21 +1962,72 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                         idxh,
                         idxd,
                         d41.indexer_top_k,
-                        d41.is_cand_source,
+                        true,
+                        d41.cand_block_size,
+                        d41.cand_topk_blocks,
+                        None,
+                        &mut scratch.idx_scores[..n_vis.max(1)],
+                        &mut scratch.idx_ranked,
+                        &mut scratch.cand_block_scores,
+                        &mut scratch.batch_cand_blocks[ti],
+                        &mut scratch.batch_topk[ti],
+                    );
+                    scratch.batch_cand_layer = Some(il);
+                } else {
+                    let allowed_cand = if d41.uses_cand_blocks {
+                        let cs_layer = contract.layers.iter().position(|cl| {
+                            matches!(&cl.mixer, ValidatedMixer::DeepSeek41(x) if x.is_cand_source)
+                        });
+                        if let Some(csl) = cs_layer {
+                            if scratch.batch_cand_layer == Some(csl) {
+                                Some(scratch.batch_cand_blocks[ti].as_slice())
+                            } else if let LayerKvState::DeepSeek41(ref csc) = state.layers[csl] {
+                                Some(csc.last_cand_blocks.as_slice())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
+                        return Err("invalid kv_src cache".into());
+                    };
+                    dsv41_lightning_indexer_select_f32(
+                        &scratch.idx_q[..idxh * idxd],
+                        &scratch.idx_w[..idxh],
+                        &kv_src_c.comp_ik[..n_comp * idxd],
+                        n_comp,
+                        n_vis,
+                        idxh,
+                        idxd,
+                        d41.indexer_top_k,
+                        false,
                         d41.cand_block_size,
                         d41.cand_topk_blocks,
                         allowed_cand,
                         &mut scratch.idx_scores[..n_vis.max(1)],
                         &mut scratch.idx_ranked,
                         &mut scratch.cand_block_scores,
-                        &mut cand_out_tmp,
-                        &mut topk_tmp,
+                        &mut scratch.cand_blocks_scratch,
+                        &mut scratch.batch_topk[ti],
                     );
                 }
-                if let LayerKvState::DeepSeek41(ref mut self_c) = state.layers[il] {
-                    self_c.last_topk = topk_tmp;
-                    if d41.is_cand_source {
-                        self_c.last_cand_blocks = cand_out_tmp;
+                scratch.batch_topk_layer = Some(il);
+
+                // Persist final token `n_tok - 1` into `state.layers[il]` after processing the batch.
+                if ti + 1 == n_tok {
+                    if let LayerKvState::DeepSeek41(ref mut self_c) = state.layers[il] {
+                        self_c.last_topk.clear();
+                        self_c.last_topk.extend_from_slice(&scratch.batch_topk[ti]);
+                        if d41.is_cand_source {
+                            self_c.last_cand_blocks.clear();
+                            self_c
+                                .last_cand_blocks
+                                .extend_from_slice(&scratch.batch_cand_blocks[ti]);
+                        }
                     }
                 }
             }
@@ -1970,15 +2046,16 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                     else {
                         return Err("invalid kv source cache".into());
                     };
-                    let LayerKvState::DeepSeek41(ref tks) =
-                        state.layers[d41.topk_source_layer as usize]
-                    else {
-                        return Err("invalid topk source cache".into());
+                    let topk_src = d41.topk_source_layer as usize;
+                    let sel = if scratch.batch_topk_layer == Some(topk_src) {
+                        scratch.batch_topk[ti].as_slice()
+                    } else {
+                        let LayerKvState::DeepSeek41(ref tks) = state.layers[topk_src] else {
+                            return Err("invalid topk source cache".into());
+                        };
+                        tks.last_topk.as_slice()
                     };
-                    (
-                        Some(&kvs.comp_k[..kvs.comp_len * hd]),
-                        tks.last_topk.as_slice(),
-                    )
+                    (Some(&kvs.comp_k[..kvs.comp_len * hd]), sel)
                 } else {
                     (None, &[])
                 };
@@ -3769,5 +3846,371 @@ mod tests {
         } else {
             panic!("expected DeepSeek41 cache");
         }
+    }
+
+    #[test]
+    fn deepseek41_batched_prefill_matches_serial_decode_across_pos_ge_128_and_odd_rollback() {
+        use oflo_gguf::GgufValue;
+
+        // 3-layer DeepSeek-V4.1 model with SWA=128, compress_ratio=2:
+        // - Layer 0: kv_source=0, topk_source=0, cand_source=0
+        // - Layer 1: consumer of Layer 0's kv_source & topk_source (exercises Bug #1 batch_topk)
+        // - Layer 2: topk_source=2 with uses_cand_blocks=true (exercises Bug #1 batch_cand_blocks)
+        let meta = GgufModelMeta {
+            architecture: "deepseek41".into(),
+            block_count: 3,
+            embedding_length: 8,
+            context_length: 256,
+            head_count: 2,
+            head_count_kv: 1,
+            key_length: 16,
+            value_length: 16,
+            feed_forward_length: 16,
+            rope_dim: 4,
+            expert_count: 4,
+            expert_used_count: 2,
+            expert_ffn_length: 8,
+            shared_ffn_length: 8,
+            expert_shared_count: 1,
+            hyper_connection_count: 4,
+            q_lora_rank: 6,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: Some(true),
+            expert_group_count: 1,
+            expert_group_used_count: 1,
+            sliding_window: 128,
+            ..GgufModelMeta::default()
+        };
+
+        let mut raw_kv = FxHashMap::default();
+        raw_kv.insert(
+            "deepseek41.attention.output_group_count".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.output_lora_rank".into(),
+            GgufValue::Uint32(4),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.head_count".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.key_length".into(),
+            GgufValue::Uint32(8),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.top_k".into(),
+            GgufValue::Uint32(4),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.candidate_source_layer".into(),
+            GgufValue::Int32(0),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.candidate_block_size".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.candidate_top_k_blocks".into(),
+            GgufValue::Uint32(2),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.compress_ratios".into(),
+            GgufValue::Array(vec![
+                GgufValue::Uint32(2),
+                GgufValue::Uint32(2),
+                GgufValue::Uint32(2),
+            ]),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.kv_source_layers".into(),
+            GgufValue::Array(vec![GgufValue::Uint32(0)]),
+        );
+        raw_kv.insert(
+            "deepseek41.attention.indexer.source_layers".into(),
+            GgufValue::Array(vec![GgufValue::Uint32(0), GgufValue::Uint32(2)]),
+        );
+        raw_kv.insert(
+            "deepseek41.swiglu_clamp_exp".into(),
+            GgufValue::Float32(10.0),
+        );
+
+        let mut idx = HashMap::new();
+        let mut add = |name: &str, dims: &[u64]| {
+            idx.insert(
+                name.to_string(),
+                GgufTensorMeta {
+                    name: name.to_string(),
+                    dims: dims.to_vec(),
+                    ggml_type: 0,
+                    rel_offset: 0,
+                    shard_idx: 0,
+                },
+            );
+        };
+        add("token_embd.weight", &[8, 32]);
+        add("output_norm.weight", &[8]);
+        add("output.weight", &[8, 32]);
+        for l in 0..3 {
+            add(&format!("blk.{l}.attn_norm.weight"), &[8]);
+            add(&format!("blk.{l}.attn_sinks.weight"), &[2]);
+            add(&format!("blk.{l}.attn_q_a.weight"), &[8, 6]);
+            add(&format!("blk.{l}.attn_q_a_norm.weight"), &[6]);
+            add(&format!("blk.{l}.attn_q_b.weight"), &[6, 32]);
+            add(&format!("blk.{l}.attn_kv.weight"), &[8, 16]);
+            add(&format!("blk.{l}.attn_kv_a_norm.weight"), &[16]);
+            add(&format!("blk.{l}.attn_output_a.weight"), &[16, 4, 2]);
+            add(&format!("blk.{l}.attn_output_b.weight"), &[8, 8]);
+            add(&format!("blk.{l}.hc_attn_fn.weight"), &[32, 24]);
+            add(&format!("blk.{l}.hc_attn_scale.weight"), &[3]);
+            add(&format!("blk.{l}.hc_attn_base.weight"), &[24]);
+            add(&format!("blk.{l}.hc_ffn_fn.weight"), &[32, 24]);
+            add(&format!("blk.{l}.hc_ffn_scale.weight"), &[3]);
+            add(&format!("blk.{l}.hc_ffn_base.weight"), &[24]);
+            add(&format!("blk.{l}.ffn_norm.weight"), &[8]);
+            add(&format!("blk.{l}.ffn_gate_inp.weight"), &[8, 4]);
+            add(&format!("blk.{l}.exp_probs_b.bias"), &[4]);
+            add(&format!("blk.{l}.ffn_gate_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_up_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_down_exps.weight"), &[8, 8, 4]);
+            add(&format!("blk.{l}.ffn_gate_shexp.weight"), &[8, 8]);
+            add(&format!("blk.{l}.ffn_up_shexp.weight"), &[8, 8]);
+            add(&format!("blk.{l}.ffn_down_shexp.weight"), &[8, 8]);
+        }
+        // Layer 0: kv_source + topk_source + cand_source
+        add("blk.0.attn_compressor_kv.weight", &[8, 16]);
+        add("blk.0.attn_compressor_gate.weight", &[8, 16]);
+        add("blk.0.attn_compressor_norm.weight", &[16]);
+        add("blk.0.indexer.attn_k.weight", &[16, 8]);
+        add("blk.0.indexer.k_norm.weight", &[8]);
+        add("blk.0.indexer.attn_q_b.weight", &[6, 16]);
+        add("blk.0.indexer.proj.weight", &[8, 2]);
+        // Layer 2: secondary topk_source consuming Layer 0 cand_blocks
+        add("blk.2.indexer.attn_q_b.weight", &[6, 16]);
+        add("blk.2.indexer.proj.weight", &[8, 2]);
+
+        let contract = ContractValidator::validate(ContractValidationInput {
+            meta: &meta,
+            raw_kv: &raw_kv,
+            tensor_index: &idx,
+            eog_tokens: &[1],
+            backend_quant_caps: QuantCapabilityMask::from_formats(QuantFormat::ALL),
+        })
+        .expect("3-layer deepseek41 contract");
+
+        let mut bank = InMemoryF32Weights::default();
+        for (i, t) in contract.tensors.iter().enumerate() {
+            let elems: usize = t.dims.iter().product::<u64>() as usize;
+            let data = if t.dims.len() == 1 && !t.name.contains("bias") && !t.name.contains("base")
+            {
+                vec![0.5_f32; elems]
+            } else {
+                det_data(900 + i as u64, elems, 0.15)
+            };
+            bank.data.push(data);
+            bank.dims.push(t.dims.iter().map(|&d| d as usize).collect());
+        }
+
+        let seq_len = 140usize;
+        let tokens: Vec<u32> = (0..seq_len).map(|i| ((i * 7 + 3) % 31 + 1) as u32).collect();
+
+        // Path A: Serial token-by-token decode across pos = 0..140 (crossing SWA=128!)
+        let mut state_serial = CpuTypedState::new(&contract, 160);
+        let mut scratch_serial = CpuTypedScratch::new(&contract, 160);
+        let mut serial_logits_by_pos: Vec<Vec<f32>> = Vec::with_capacity(seq_len);
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut logits = vec![0.0_f32; contract.vocab_size];
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut state_serial,
+                &mut scratch_serial,
+                tok,
+                pos,
+                &mut logits,
+                None,
+            )
+            .expect("serial forward");
+            // Bug #3 invariant: at pos=128 (swa_start=1), compressed row cp=0 ([0,1]) must NOT
+            // overlap raw SWA [1..=128], so last_topk is empty; at pos=129 (swa_start=2), cp=0
+            // becomes visible (0 + 2 <= 2)!
+            if pos == 128 {
+                if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
+                    assert!(
+                        kv0.last_topk.is_empty(),
+                        "pos=128 must not double-attend compressed row [0,1] overlapping swa_start=1"
+                    );
+                }
+            } else if pos == 129 {
+                if let LayerKvState::DeepSeek41(ref kv0) = state_serial.layers[0] {
+                    assert_eq!(kv0.last_topk, vec![0], "pos=129 must include compressed row 0");
+                }
+            }
+            serial_logits_by_pos.push(logits);
+        }
+
+        // Path B: Batched prefill in two chunks ([0..126], [126..140] crossing pos=128)
+        let mut state_batch = CpuTypedState::new(&contract, 160);
+        let mut scratch_batch = CpuTypedScratch::new(&contract, 160);
+        let mut hidden_chunk1 = vec![0.0_f32; 126 * contract.d_emb];
+        forward_dsv41_trunk_batch(
+            &contract,
+            &bank,
+            &mut state_batch,
+            &mut scratch_batch,
+            &tokens[..126],
+            0,
+            &mut hidden_chunk1,
+        )
+        .expect("batch chunk 1");
+
+        let mut hidden_chunk2 = vec![0.0_f32; 14 * contract.d_emb];
+        forward_dsv41_trunk_batch(
+            &contract,
+            &bank,
+            &mut state_batch,
+            &mut scratch_batch,
+            &tokens[126..140],
+            126,
+            &mut hidden_chunk2,
+        )
+        .expect("batch chunk 2");
+
+        // Compare logits for EVERY token across pos = 126..140 (including consumer layers 1 & 2!)
+        for ti in 0..14 {
+            let pos = 126 + ti;
+            let mut batch_logits = vec![0.0_f32; contract.vocab_size];
+            let h = &hidden_chunk2[ti * contract.d_emb..(ti + 1) * contract.d_emb];
+            weights_lm_head_single(&contract, &bank, &mut scratch_batch, h, &mut batch_logits);
+            let max_diff = batch_logits
+                .iter()
+                .zip(serial_logits_by_pos[pos].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "batched vs serial parity drift at pos={pos}: max_diff={max_diff}"
+            );
+        }
+
+        // Verify final token state matches serial state exactly
+        if let (LayerKvState::DeepSeek41(ref s0), LayerKvState::DeepSeek41(ref b0)) =
+            (&state_serial.layers[0], &state_batch.layers[0])
+        {
+            assert_eq!(s0.comp_len, b0.comp_len);
+            assert_eq!(s0.comp_pos, b0.comp_pos);
+            assert_eq!(s0.last_topk, b0.last_topk);
+            assert_eq!(s0.last_cand_blocks, b0.last_cand_blocks);
+        } else {
+            panic!("expected DeepSeek41 caches");
+        }
+
+        // Bug #2 regression: Speculative overshoot (pos 140, 141, 142 -> raw_len=143) followed by
+        // odd-position rollback to new_raw_len=139 (139 % 2 == 1) must match a clean serial run!
+        let extra_draft = [5u32, 9, 13];
+        let mut tmp_logits = vec![0.0_f32; contract.vocab_size];
+        for (k, &dtok) in extra_draft.iter().enumerate() {
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut state_batch,
+                &mut scratch_batch,
+                dtok,
+                140 + k,
+                &mut tmp_logits,
+                None,
+            )
+            .expect("draft overshoot");
+        }
+        state_batch
+            .try_rollback(&contract, 139)
+            .expect("odd rollback to 139 within ring depth must succeed");
+        if let LayerKvState::DeepSeek41(ref kv0) = state_batch.layers[0] {
+            assert_eq!(kv0.raw_len, 139);
+            assert_eq!(kv0.comp_len, 69);
+            assert_eq!(kv0.pending_first_pos, 138);
+            assert_eq!(kv0.pending_count, 1);
+        }
+
+        // Decode continuation [pos=139, 140, 141] from rolled-back state vs clean reference state
+        let cont_tokens = [tokens[139], 11u32, 17u32];
+        let mut ref_state = CpuTypedState::new(&contract, 160);
+        let mut ref_scratch = CpuTypedScratch::new(&contract, 160);
+        let mut ref_logits = vec![0.0_f32; contract.vocab_size];
+        for (pos, &tok) in tokens[..139].iter().enumerate() {
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut ref_state,
+                &mut ref_scratch,
+                tok,
+                pos,
+                &mut ref_logits,
+                None,
+            )
+            .expect("ref prefix");
+        }
+
+        for (step, &tok) in cont_tokens.iter().enumerate() {
+            let pos = 139 + step;
+            let mut rb_logits = vec![0.0_f32; contract.vocab_size];
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut state_batch,
+                &mut scratch_batch,
+                tok,
+                pos,
+                &mut rb_logits,
+                None,
+            )
+            .expect("post-rollback decode");
+            forward_token_typed(
+                &contract,
+                &bank,
+                &mut ref_state,
+                &mut ref_scratch,
+                tok,
+                pos,
+                &mut ref_logits,
+                None,
+            )
+            .expect("ref decode");
+
+            let diff = rb_logits
+                .iter()
+                .zip(ref_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                diff < 1e-5,
+                "post odd-rollback logits drifted at pos={pos}: max_diff={diff}"
+            );
+        }
+    }
+
+    fn weights_lm_head_single(
+        contract: &ValidatedModelContract,
+        bank: &InMemoryF32Weights,
+        scratch: &mut CpuTypedScratch,
+        hidden: &[f32],
+        logits_out: &mut [f32],
+    ) {
+        let d_emb = contract.d_emb;
+        apply_norm_kind_f32(
+            hidden,
+            contract.output_norm,
+            contract.output_norm_kind,
+            bank,
+            &mut scratch.norm_w[..d_emb],
+            &mut scratch.bias_tmp[..d_emb],
+            &mut scratch.normed[..d_emb],
+        )
+        .expect("output norm");
+        bank.matvec_2d(contract.lm_head, &scratch.normed[..d_emb], logits_out)
+            .expect("lm head");
+        logit_scale_softcap_f32(logits_out, contract.logit_scale, contract.final_logit_softcap);
     }
 }
