@@ -45,6 +45,14 @@ paper/
 # macOS Finder metadata
 .DS_Store
 
+# Windows Explorer metadata
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
 # MSBuild restore/build output: editors with C# tooling restore the fixture
 # .csproj files on open
 tests/fixtures/**/obj/

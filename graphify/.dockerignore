@@ -23,3 +23,10 @@ tests
 docs
 *.md
 !README.md
+.DS_Store
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN

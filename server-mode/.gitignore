@@ -7,3 +7,12 @@ benchmarks/
 *.tmp
 disabled-startup-backup.json
 run-ram-optimizer.cmd
+
+# OS noise
+.DS_Store
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
