@@ -318,15 +318,7 @@ impl TelemetryEngine {
             let status = str_field(&v, "status");
             let caller = str_field(&v, "caller").to_ascii_lowercase();
             let slot = v.get("slot").and_then(Value::as_u64).unwrap_or(0);
-            let prompt_tok = v.get("promptTokens").and_then(Value::as_u64).unwrap_or(0);
-            let comp_tok = v
-                .get("completionTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let net_saved_tok = v
-                .get("netCloudTokensSaved")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| prompt_tok.saturating_add(comp_tok));
+            let net_saved_tok = honest_net_cloud_tokens_saved(&v);
             let dur_ms = v.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
             let tps = v
                 .get("tokensPerSec")
@@ -785,6 +777,110 @@ fn str_field(v: &Value, key: &str) -> String {
         .to_string()
 }
 
+const NON_COUNTABLE_SAVINGS_MODES: &[&str] = &[
+    "prompt-translator",
+    "prompt_translator",
+    "route",
+    "routing",
+    "triage",
+    "triage-direct",
+    "triage_direct",
+    "triage-decision",
+    "triage_decision",
+    "hook-triage",
+    "hook_triage",
+    "classify",
+    "calibration",
+    "health-probe",
+    "health_probe",
+    "auto-route",
+    "auto_route",
+    "project_guide",
+    "project-guide",
+    "graphify-enrich",
+    "graphify_enrich",
+    "cues-enrich",
+    "cues_enrich",
+    "cues-sidecar",
+    "cues_sidecar",
+    "graphify-index",
+    "graphify_index",
+    "session-track",
+    "session_track",
+    "self-test",
+    "self_test",
+    "bench",
+    "eval-ab",
+    "eval_ab",
+];
+
+const NON_COUNTABLE_STATUS_PATTERNS: &[&str] = &[
+    "error", "fail", "fallback", "timeout", "cancel", "escalat", "oscillat", "stopped", "bypass",
+    "skipped",
+];
+
+fn json_i64(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|n| {
+        n.as_i64()
+            .or_else(|| n.as_u64().map(|u| u as i64))
+            .or_else(|| n.as_f64().map(|f| f as i64))
+    })
+}
+
+fn is_countable_telemetry_savings(v: &Value) -> bool {
+    if v.get("pluginOverhead").and_then(Value::as_bool).unwrap_or(false)
+        || v.get("synthetic").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return false;
+    }
+    if str_field(v, "model").eq_ignore_ascii_case("triage-direct") {
+        return false;
+    }
+    let mode = str_field(v, "mode").to_ascii_lowercase();
+    if NON_COUNTABLE_SAVINGS_MODES.contains(&mode.as_str()) {
+        return false;
+    }
+    let status = str_field(v, "status").to_ascii_lowercase();
+    if status.is_empty() {
+        return true;
+    }
+    !NON_COUNTABLE_STATUS_PATTERNS
+        .iter()
+        .any(|pat| status.contains(pat))
+}
+
+fn honest_net_cloud_tokens_saved(v: &Value) -> u64 {
+    if !is_countable_telemetry_savings(v) {
+        return 0;
+    }
+    if let Some(net) = json_i64(v, "netCloudTokensSaved") {
+        return net.max(0) as u64;
+    }
+    let prompt_tok = json_i64(v, "promptTokens").unwrap_or(0).max(0);
+    let comp_tok = json_i64(v, "completionTokens").unwrap_or(0).max(0);
+    let cached_kv = json_i64(v, "cachedKvTokens").unwrap_or(0).max(0);
+    let schema = json_i64(v, "schemaVersion").unwrap_or(1);
+    let has_v2 = schema >= 2
+        || v.get("uniqueContextTokens").is_some()
+        || v.get("returnedCloudTokens").is_some()
+        || v.get("rawPromptTokens").is_some()
+        || v.get("cachedKvTokens").is_some();
+    if has_v2 {
+        let unique_ctx = if let Some(u) = json_i64(v, "uniqueContextTokens") {
+            u.max(0)
+        } else if let Some(raw_p) = json_i64(v, "rawPromptTokens") {
+            (raw_p.max(0) - cached_kv).max(0)
+        } else {
+            (prompt_tok - cached_kv).max(0)
+        };
+        let returned = json_i64(v, "returnedCloudTokens")
+            .unwrap_or(comp_tok)
+            .max(0);
+        return (unique_ctx - returned).max(0) as u64;
+    }
+    (prompt_tok - comp_tok).max(0) as u64
+}
+
 fn short_path_tail(raw: &str) -> String {
     let clean = raw.replace('\\', "/");
     clean
@@ -961,5 +1057,50 @@ mod tests {
         assert_eq!(engine.chat_transcripts.len(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn honest_parser_savings_exclude_overhead_failures_and_prompt_plus_completion() {
+        let overhead = serde_json::json!({
+            "mode": "project_guide",
+            "model": "zero-llm-parser",
+            "status": "done",
+            "pluginOverhead": true,
+            "promptTokens": 2000,
+            "completionTokens": 200,
+            "netCloudTokensSaved": 1800
+        });
+        assert_eq!(honest_net_cloud_tokens_saved(&overhead), 0);
+
+        let failed = serde_json::json!({
+            "mode": "repomap",
+            "model": "zero-llm-parser",
+            "status": "error",
+            "promptTokens": 500,
+            "completionTokens": 100,
+            "netCloudTokensSaved": 400
+        });
+        assert_eq!(honest_net_cloud_tokens_saved(&failed), 0);
+
+        let missing_net = serde_json::json!({
+            "mode": "repomap",
+            "model": "zero-llm-parser",
+            "status": "ok",
+            "promptTokens": 500,
+            "completionTokens": 100
+        });
+        // Legacy fallback is prompt-completion, never prompt+completion.
+        assert_eq!(honest_net_cloud_tokens_saved(&missing_net), 400);
+
+        let genuine = serde_json::json!({
+            "mode": "repomap",
+            "model": "zero-llm-parser",
+            "status": "done",
+            "schemaVersion": 2,
+            "uniqueContextTokens": 4000,
+            "returnedCloudTokens": 400,
+            "netCloudTokensSaved": 3600
+        });
+        assert_eq!(honest_net_cloud_tokens_saved(&genuine), 3600);
     }
 }

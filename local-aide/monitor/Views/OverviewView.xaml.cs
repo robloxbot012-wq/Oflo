@@ -11,6 +11,7 @@ using System.Windows.Media;
 using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
 using LocalAideMonitor.Theming;
 
 namespace LocalAideMonitor.Views;
@@ -556,7 +557,7 @@ public partial class OverviewView : UserControl
                         try
                         {
                             var ev = JsonSerializer.Deserialize<TelemetryEvent>(line, TelemetryJsonOpts);
-                            if (ev == null || ev.Synthetic || !ev.AvoidedCloudUsd.HasValue || ev.AvoidedCloudUsd.Value <= 0m)
+                            if (ev == null || !TelemetryStore.IsCountableForSavings(ev) || !ev.AvoidedCloudUsd.HasValue || ev.AvoidedCloudUsd.Value <= 0m)
                                 continue;
                             if (DateTimeOffset.TryParse(ev.Ts, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto))
                             {

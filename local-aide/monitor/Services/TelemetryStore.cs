@@ -295,6 +295,12 @@ public sealed class TelemetryStore
                 _pricingService.StampTelemetryEvent(ev);
             }
 
+            if (!IsCountableForSavings(ev))
+            {
+                ev.NetCloudTokensSaved = 0;
+                ev.AvoidedCloudUsd = 0m;
+            }
+
             var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
             if (_seenKeys.Add(key))
             {
@@ -339,10 +345,54 @@ public sealed class TelemetryStore
         return line.TrimStart('\uFEFF');
     }
 
+    private static readonly HashSet<string> NonCountableSavingsModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "prompt-translator",
+        "prompt_translator",
+        "route",
+        "routing",
+        "triage",
+        "triage-direct",
+        "triage_direct",
+        "triage-decision",
+        "triage_decision",
+        "hook-triage",
+        "hook_triage",
+        "classify",
+        "calibration",
+        "health-probe",
+        "health_probe",
+        "auto-route",
+        "auto_route",
+        "project_guide",
+        "project-guide",
+        "graphify-enrich",
+        "graphify_enrich",
+        "cues-enrich",
+        "cues_enrich",
+        "cues-sidecar",
+        "cues_sidecar",
+        "graphify-index",
+        "graphify_index",
+        "session-track",
+        "session_track",
+        "self-test",
+        "self_test",
+        "bench",
+        "eval-ab",
+        "eval_ab",
+    };
+
     public static bool IsCountableForSavings(TelemetryEvent ev)
     {
         if (ev == null) return false;
-        if (ev.Synthetic) return false;
+        if (ev.Synthetic || ev.PluginOverhead) return false;
+        if (string.Equals((ev.Model ?? "").Trim(), "triage-direct", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var mode = (ev.Mode ?? "").Trim();
+        if (mode.Length > 0 && NonCountableSavingsModes.Contains(mode))
+            return false;
 
         var status = (ev.Status ?? "done").Trim();
         if (string.IsNullOrEmpty(status)) return true;
@@ -352,9 +402,11 @@ public sealed class TelemetryStore
             status.Contains("fallback", StringComparison.OrdinalIgnoreCase) ||
             status.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
             status.Contains("cancel", StringComparison.OrdinalIgnoreCase) ||
-            status.Equals("stopped", StringComparison.OrdinalIgnoreCase) ||
-            status.Equals("bypass", StringComparison.OrdinalIgnoreCase) ||
-            status.Equals("skipped", StringComparison.OrdinalIgnoreCase))
+            status.Contains("escalat", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("oscillat", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("stopped", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("bypass", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("skipped", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
