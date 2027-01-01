@@ -136,6 +136,18 @@ fn main() {
     }
 }
 
+fn parse_cli_port(raw: Option<String>, default: u16) -> Result<u16, String> {
+    match raw {
+        None => Ok(default),
+        Some(s) => s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("Invalid --port '{s}'. Expected 1..65535.")),
+    }
+}
+
 fn train_flag_val(args: &[String], flag: &str) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -350,9 +362,13 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
 
             if train_has_flag(rest, "--via-daemon") && !dry_run {
                 let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
-                let port = train_flag_val(rest, "--port")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+                let port = match parse_cli_port(train_flag_val(rest, "--port"), DEFAULT_CLUSTER_DAEMON_PORT) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                };
                 let client = OfloControlClient::new(Some(Arc::clone(&store)));
                 let req = ClusterTrainingPlanRequest {
                     base_model: Some(model),
@@ -786,9 +802,13 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
             }
             // Fall back to `:11438/oflo/cluster/train/status`
             let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
-            let port = train_flag_val(rest, "--port")
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let port = match parse_cli_port(train_flag_val(rest, "--port"), DEFAULT_CLUSTER_DAEMON_PORT) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
             let client = OfloControlClient::new(Some(Arc::clone(&store)));
             let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
             let res = client
@@ -831,9 +851,13 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
                 stopped_any = true;
             }
             let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
-            let port = train_flag_val(rest, "--port")
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let port = match parse_cli_port(train_flag_val(rest, "--port"), DEFAULT_CLUSTER_DAEMON_PORT) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
             let client = OfloControlClient::new(Some(Arc::clone(&store)));
             let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
             let res = client
@@ -957,7 +981,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::llm_client::{resolve_lan_endpoints, validate_lan_host, LlmRequest};
-    use crate::mcp::{read_next_message, run_mcp_loop, write_message, Framing};
+    use crate::mcp::{handle_jsonrpc_request, read_next_message, run_mcp_loop, write_message, Framing};
     use crate::switch_engine::{build_switch_plan, parse_switch_engine_args};
     use crate::zero_llm::{apply_text_patches, is_sensitive_write_path, TextPatch};
     use axum::{extract::State, routing::post, Json, Router};
@@ -2199,6 +2223,26 @@ mod tests {
         assert_eq!(first.1["id"], 99);
         assert!(read_next_message(&mut client_reader).await.unwrap().is_none());
         srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_invalid_json_returns_parse_error_instead_of_hanging() {
+        let body = "{not-json";
+        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut cur = tokio::io::BufReader::new(std::io::Cursor::new(frame.into_bytes()));
+        let msg = read_next_message(&mut cur).await.unwrap().unwrap();
+        assert_eq!(msg.0, Framing::ContentLength);
+        assert_eq!(msg.1["__ofloParseError"], true);
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(store, telemetry, llm);
+        let resp = handle_jsonrpc_request(&msg.1, &dispatcher).await.unwrap();
+        assert_eq!(resp["error"]["code"], -32700);
     }
 
     static SHARED_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

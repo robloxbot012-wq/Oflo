@@ -1430,13 +1430,13 @@ pub async fn handle_routing_post(
         cfg.routing.auto_escalate_on_failure = v;
     }
     if let Some(v) = body.get("maxLocalRetries").and_then(Value::as_u64) {
-        cfg.routing.max_local_retries = (v as u8).clamp(1, 5);
+        cfg.routing.max_local_retries = v.clamp(1, 5) as u8;
     }
     if let Some(v) = body.get("zeroLlmAlwaysOn").and_then(Value::as_bool) {
         cfg.routing.zero_llm_always_on = v;
     }
     if let Some(v) = body.get("safeKvPercent").and_then(Value::as_u64) {
-        cfg.routing.safe_kv_percent = (v as u8).clamp(50, 95);
+        cfg.routing.safe_kv_percent = v.clamp(50, 95) as u8;
     }
     match st.config_store.save(cfg, true) {
         Ok(res) => {
@@ -1774,8 +1774,19 @@ pub async fn handle_models_select(
     if let Some(cm) = req.context_mode {
         cfg.slots.context_mode = cm;
     }
-    if req.manual_context_tokens.is_some() {
-        cfg.slots.manual_context_tokens = req.manual_context_tokens;
+    if let Some(tokens) = req.manual_context_tokens {
+        if !(4096..=131_072).contains(&tokens) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("manualContextTokens must be 4096..131072, got {tokens}")
+                })),
+            )
+                .into_response();
+        }
+        cfg.slots.manual_context_tokens = Some(tokens);
+        cfg.slots.context_mode = crate::models::ContextWindowMode::Manual;
     }
 
     let role = cfg.effective_connectivity_role();

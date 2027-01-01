@@ -1138,6 +1138,38 @@ fn compute_prefix_hash(headers: &HeaderMap, messages: Option<&[Value]>) -> Optio
     None
 }
 
+fn parse_stream_flag(body: &Value) -> bool {
+    match body.get("stream") {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        Some(Value::Number(n)) => n.as_u64() == Some(1) || n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+fn coerce_stream_field(body: &mut Value) -> bool {
+    let want_stream = parse_stream_flag(body);
+    if let Some(obj) = body.as_object_mut() {
+        if obj.contains_key("stream") {
+            obj.insert("stream".to_string(), json!(want_stream));
+        }
+    }
+    want_stream
+}
+
+fn rewrite_raw_body_if_stream_coerced(original: &Value, coerced: &Value, raw_body: Bytes) -> Bytes {
+    let original_stream = original.get("stream");
+    let coerced_stream = coerced.get("stream");
+    if original_stream != coerced_stream {
+        Bytes::from(serde_json::to_vec(coerced).unwrap_or_else(|_| raw_body.to_vec()))
+    } else {
+        raw_body
+    }
+}
+
 fn resolve_lane(headers: &HeaderMap, max_tokens: u64) -> &'static str {
     let hdr = headers
         .get("x-aide-priority")
@@ -2381,11 +2413,13 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
             }),
         );
     }
-    let body: Value = match serde_json::from_slice(&raw_body) {
+    let mut body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let original_body = body.clone();
+    let want_stream = coerce_stream_field(&mut body);
+    let raw_body = rewrite_raw_body_if_stream_coerced(&original_body, &body, raw_body);
     let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {
@@ -2506,11 +2540,13 @@ async fn handle_openai_completions_inner(
         );
     }
 
-    let body: Value = match serde_json::from_slice(&raw_body) {
+    let mut body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
-    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let original_body = body.clone();
+    let want_stream = coerce_stream_field(&mut body);
+    let raw_body = rewrite_raw_body_if_stream_coerced(&original_body, &body, raw_body);
     let active_digest = state.effective_cache_digest();
     let cache_key = build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
     if let Some(ref ck) = cache_key {

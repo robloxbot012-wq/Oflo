@@ -83,6 +83,26 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn parse_optional_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
+    match flag_value(args, flag) {
+        None => Ok(default),
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid {flag} '{raw}'. Expected a non-negative integer.")),
+    }
+}
+
+fn parse_optional_u64_flag(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
+    match flag_value(args, flag) {
+        None => Ok(default),
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid {flag} '{raw}'. Expected a non-negative integer.")),
+    }
+}
+
 fn resolve_model_arg(model_arg: Option<&str>) -> MoEModelProfile {
     if let Some(raw) = model_arg.map(str::trim).filter(|s| !s.is_empty()) {
         let p = Path::new(raw);
@@ -451,21 +471,44 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
     match sub {
         "sim" | "plan" => {
             let model_arg = flag_value(rest, "--model");
-            let nodes_count = flag_value(rest, "--nodes")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(3);
-            let vram_gb = flag_value(rest, "--vram")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(24);
-            let ram_gb = flag_value(rest, "--ram")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(64);
-            let wifi_helpers = flag_value(rest, "--wifi-helpers")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let alpha = flag_value(rest, "--alpha")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.78);
+            let nodes_count = match parse_optional_usize_flag(rest, "--nodes", 3) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
+            let vram_gb = match parse_optional_u64_flag(rest, "--vram", 24) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
+            let ram_gb = match parse_optional_u64_flag(rest, "--ram", 64) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
+            let wifi_helpers = match parse_optional_usize_flag(rest, "--wifi-helpers", 1) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 2;
+                }
+            };
+            let alpha = match flag_value(rest, "--alpha") {
+                None => 0.78,
+                Some(raw) => match raw.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => {
+                        eprintln!("Invalid --alpha '{raw}'. Expected a finite number.");
+                        return 2;
+                    }
+                },
+            };
 
             let model = resolve_model_arg(model_arg.as_deref());
             let nodes = build_synthetic_topology(nodes_count, vram_gb, ram_gb, wifi_helpers);
@@ -618,9 +661,16 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
         }
         "status" | "start" | "stop" | "rebalance" => {
             let host = flag_value(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
-            let port = flag_value(rest, "--port")
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let port = match flag_value(rest, "--port") {
+                None => DEFAULT_CLUSTER_DAEMON_PORT,
+                Some(raw) => match raw.trim().parse::<u16>().ok().filter(|&p| p > 0) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("Invalid --port '{raw}'. Expected 1..65535.");
+                        return 2;
+                    }
+                },
+            };
             let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
             let client = OfloControlClient::new(Some(Arc::clone(&store)));
             let cfg_now = store.load();
@@ -747,11 +797,20 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     let as_json = has_flag(rest, "--json");
     let host_override = flag_value(rest, "--host");
-    let port_override = flag_value(rest, "--port").and_then(|s| s.parse::<u16>().ok());
+    let port_flag = flag_value(rest, "--port");
+    let port = match port_flag.as_ref() {
+        None => DEFAULT_CLUSTER_DAEMON_PORT,
+        Some(raw) => match raw.trim().parse::<u16>().ok().filter(|&p| p > 0) {
+            Some(p) => p,
+            None => {
+                eprintln!("Invalid --port '{raw}'. Expected 1..65535.");
+                return 2;
+            }
+        },
+    };
     let host = host_override
         .clone()
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = port_override.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
 
     let strategy = match flag_value(rest, "--strategy") {
         Some(raw) => match ClusterTrainSyncStrategy::parse_loose(&raw) {
@@ -851,7 +910,7 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                 }
             };
 
-            if !offline && (host_override.is_some() || port_override.is_some()) {
+            if !offline && (host_override.is_some() || port_flag.is_some()) {
                 let req = ClusterTrainingPlanRequest {
                     base_model: model_tag,
                     method,
@@ -1035,11 +1094,26 @@ pub async fn run_daemon_cli(args: &[String]) -> i32 {
 /// the authoritative `:11438` control plane with live GGUF catalog watcher and Win32 Job Object
 /// child process supervision.
 pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
-    let port = flag_value(args, "--port")
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
-    let explicit_bind: Option<IpAddr> = flag_value(args, "--bind")
-        .and_then(|s| s.parse::<IpAddr>().ok());
+    let port = match flag_value(args, "--port") {
+        None => DEFAULT_CLUSTER_DAEMON_PORT,
+        Some(raw) => match raw.trim().parse::<u16>().ok().filter(|&p| p > 0) {
+            Some(p) => p,
+            None => {
+                eprintln!("Invalid --port '{raw}'. Expected 1..65535.");
+                return 2;
+            }
+        },
+    };
+    let explicit_bind: Option<IpAddr> = match flag_value(args, "--bind") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                eprintln!("Invalid --bind '{raw}'. Expected an IP address.");
+                return 2;
+            }
+        },
+    };
     let state_dir = flag_value(args, "--state-dir")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(OfloConfigStore::default_state_dir);
@@ -1057,10 +1131,18 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     }
     let _ = store.ensure_host_auth_token();
 
-    if let Some(cap_gb) = flag_value(args, "--cache-cap-gb").and_then(|s| s.parse::<u64>().ok()) {
-        let mut cfg = store.load();
-        cfg.cluster.model_cache_cap_gb = cap_gb.max(1);
-        let _ = store.save(cfg, false);
+    if let Some(raw) = flag_value(args, "--cache-cap-gb") {
+        match raw.trim().parse::<u64>() {
+            Ok(cap_gb) => {
+                let mut cfg = store.load();
+                cfg.cluster.model_cache_cap_gb = cap_gb.max(1);
+                let _ = store.save(cfg, false);
+            }
+            Err(_) => {
+                eprintln!("Invalid --cache-cap-gb '{raw}'. Expected a positive integer.");
+                return 2;
+            }
+        }
     }
 
     if is_worker {

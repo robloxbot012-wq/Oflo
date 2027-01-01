@@ -595,24 +595,57 @@ public partial class UnifiedPromptControl : UserControl
     }
 
     private void PresetPing_Click(object sender, RoutedEventArgs e)
-        => _ = SendPromptAsync("Reply with OK and your model name in one short sentence.", 64, clearComposer: false);
+        => TryDispatchPrompt("Reply with OK and your model name in one short sentence.", 64, clearComposer: false);
     private void PresetCode_Click(object sender, RoutedEventArgs e)
-        => _ = SendPromptAsync("Write a concise Python FizzBuzz function for 1..20.", 256, clearComposer: false);
+        => TryDispatchPrompt("Write a concise Python FizzBuzz function for 1..20.", 256, clearComposer: false);
     private void PresetMath_Click(object sender, RoutedEventArgs e)
-        => _ = SendPromptAsync("What is 37 * 43? Show one short line of work.", 128, clearComposer: false);
+        => TryDispatchPrompt("What is 37 * 43? Show one short line of work.", 128, clearComposer: false);
 
     private void PromptBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
         {
             e.Handled = true;
-            if (_activeCts == null && _endpoint.CanSendPrompts)
-                _ = SendPromptAsync(PromptBox.Text, 1024, clearComposer: true);
+            TryDispatchPrompt(PromptBox.Text, 1024, clearComposer: true);
         }
     }
 
     private void SendBtn_Click(object sender, RoutedEventArgs e)
-        => _ = SendPromptAsync(PromptBox.Text, 1024, clearComposer: true);
+        => TryDispatchPrompt(PromptBox.Text, 1024, clearComposer: true);
+
+    private void TryDispatchPrompt(string rawPrompt, int maxTokens, bool clearComposer)
+    {
+        string prompt = (rawPrompt ?? "").Trim();
+        if (string.IsNullOrEmpty(prompt)) return;
+
+        if (_activeCts != null)
+        {
+            MetricsBadgeText.Text = "Already running";
+            return;
+        }
+
+        ResolveTargetFromConfig();
+        if (!_endpoint.CanSendPrompts)
+        {
+            if (_endpoint.BlockDiagnostic != null)
+            {
+                ShowDiagnostic(_endpoint.BlockDiagnostic, showSelfHeal: false);
+            }
+            else
+            {
+                ShowDiagnostic(
+                    new OfloPromptDiagnostic(
+                        "OFLO_ERR_ENGINE_UNAVAILABLE",
+                        "Local inference is not ready for prompts.",
+                        "Verify the control plane (:11438) and router (:11434) are running, then retry.",
+                        Retryable: true),
+                    showSelfHeal: true);
+            }
+            return;
+        }
+
+        _ = SendPromptAsync(prompt, maxTokens, clearComposer);
+    }
 
     private void StopBtn_Click(object sender, RoutedEventArgs e)
         => _activeCts?.Cancel();

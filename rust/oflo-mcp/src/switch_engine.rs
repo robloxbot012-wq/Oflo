@@ -53,32 +53,40 @@ pub fn parse_engine_args(
         match a {
             "--model" | "-m" => {
                 i += 1;
-                if i < args.len() {
-                    model_tag = args[i].trim().to_string();
+                if i >= args.len() {
+                    return Err(format!("Missing value for {a}"));
+                }
+                model_tag = args[i].trim().to_string();
+                if model_tag.is_empty() {
+                    return Err(format!("Missing value for {a}"));
                 }
             }
             "--slots" | "-s" => {
                 i += 1;
-                if i < args.len() {
-                    let raw = args[i].trim().to_ascii_lowercase();
-                    parse_slots_value(&raw, &mut slot_mode, &mut manual_slots)?;
+                if i >= args.len() {
+                    return Err(format!("Missing value for {a}"));
                 }
+                let raw = args[i].trim().to_ascii_lowercase();
+                parse_slots_value(&raw, &mut slot_mode, &mut manual_slots)?;
             }
             "--kv" => {
                 i += 1;
-                if i < args.len() {
-                    let v = args[i].trim().to_ascii_lowercase();
-                    if !v.is_empty() {
-                        kv_cache_type = Some(v);
-                    }
+                if i >= args.len() {
+                    return Err("Missing value for --kv".into());
                 }
+                let v = args[i].trim().to_ascii_lowercase();
+                if v.is_empty() {
+                    return Err("Missing value for --kv".into());
+                }
+                kv_cache_type = Some(v);
             }
             "--ctx" => {
                 i += 1;
-                if i < args.len() {
-                    let raw = args[i].trim().to_ascii_lowercase();
-                    parse_ctx_value(&raw, &mut context_mode, &mut manual_context_tokens)?;
+                if i >= args.len() {
+                    return Err("Missing value for --ctx".into());
                 }
+                let raw = args[i].trim().to_ascii_lowercase();
+                parse_ctx_value(&raw, &mut context_mode, &mut manual_context_tokens)?;
             }
             "--dry-run" => {
                 dry_run = true;
@@ -88,15 +96,16 @@ pub fn parse_engine_args(
             }
             "--engine" => {
                 i += 1;
-                if i < args.len() {
-                    let raw = args[i].trim().to_ascii_lowercase();
-                    if matches!(raw.as_str(), "oflo-engine" | "oflo-engine-v8" | "v8") {
-                        prefer_v8 = Some(true);
-                    } else {
-                        return Err(format!(
-                            "Unsupported --engine '{raw}'. Oflo uses pure native `oflo-engine`."
-                        ));
-                    }
+                if i >= args.len() {
+                    return Err("Missing value for --engine".into());
+                }
+                let raw = args[i].trim().to_ascii_lowercase();
+                if matches!(raw.as_str(), "oflo-engine" | "oflo-engine-v8" | "v8") {
+                    prefer_v8 = Some(true);
+                } else {
+                    return Err(format!(
+                        "Unsupported --engine '{raw}'. Oflo uses pure native `oflo-engine`."
+                    ));
                 }
             }
             other if other.starts_with("--engine=") => {
@@ -111,9 +120,10 @@ pub fn parse_engine_args(
             }
             "--strata" => {
                 i += 1;
-                if i < args.len() {
-                    strata_mode = Some(oflo_core::StrataMode::parse_loose(&args[i]));
+                if i >= args.len() {
+                    return Err("Missing value for --strata".into());
                 }
+                strata_mode = Some(oflo_core::StrataMode::parse_loose(&args[i]));
             }
             other if other.starts_with("--strata=") => {
                 strata_mode = Some(oflo_core::StrataMode::parse_loose(
@@ -122,24 +132,37 @@ pub fn parse_engine_args(
             }
             "--engine-dir" => {
                 i += 1;
-                if i < args.len() {
-                    engine_dir_override = Some(PathBuf::from(args[i].trim()));
+                if i >= args.len() || args[i].trim().is_empty() {
+                    return Err("Missing value for --engine-dir".into());
                 }
+                engine_dir_override = Some(PathBuf::from(args[i].trim()));
             }
             "--models-dir" => {
                 i += 1;
-                if i < args.len() {
-                    models_dir_override = Some(PathBuf::from(args[i].trim()));
+                if i >= args.len() || args[i].trim().is_empty() {
+                    return Err("Missing value for --models-dir".into());
                 }
+                models_dir_override = Some(PathBuf::from(args[i].trim()));
             }
             "--vram-mb" => {
                 i += 1;
-                if i < args.len() {
-                    vram_mb_override = args[i].trim().parse::<i64>().ok();
+                if i >= args.len() {
+                    return Err("Missing value for --vram-mb".into());
                 }
+                let raw = args[i].trim();
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid --vram-mb value '{raw}'"))?;
+                if parsed <= 0 {
+                    return Err(format!("--vram-mb must be > 0, got '{raw}'"));
+                }
+                vram_mb_override = Some(parsed);
             }
             other if other.starts_with("--model=") => {
                 model_tag = other["--model=".len()..].trim().to_string();
+                if model_tag.is_empty() {
+                    return Err("Missing value for --model".into());
+                }
             }
             other if other.starts_with("--slots=") => {
                 let raw = other["--slots=".len()..].trim().to_ascii_lowercase();
@@ -168,12 +191,24 @@ pub fn parse_engine_args(
                 }
             }
             other if other.starts_with("--vram-mb=") => {
-                vram_mb_override = other["--vram-mb=".len()..].trim().parse::<i64>().ok();
+                let raw = other["--vram-mb=".len()..].trim();
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid --vram-mb value '{raw}'"))?;
+                if parsed <= 0 {
+                    return Err(format!("--vram-mb must be > 0, got '{raw}'"));
+                }
+                vram_mb_override = Some(parsed);
             }
             other if !other.starts_with('-') && model_tag.is_empty() => {
                 model_tag = other.trim().to_string();
             }
-            _ => {}
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown flag '{other}'"));
+            }
+            other => {
+                return Err(format!("Unexpected argument '{other}'"));
+            }
         }
         i += 1;
     }
@@ -568,4 +603,40 @@ pub fn run_stop_engine_cli() -> i32 {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     if res.ok { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_engine_args_rejects_missing_and_invalid_flag_values() {
+        assert!(parse_switch_engine_args(&["--model".into()]).is_err());
+        assert!(parse_switch_engine_args(&["--model".into(), "m".into(), "--slots".into()]).is_err());
+        assert!(parse_switch_engine_args(&[
+            "--model".into(),
+            "m".into(),
+            "--vram-mb".into(),
+            "nope".into()
+        ])
+        .is_err());
+        assert!(parse_switch_engine_args(&[
+            "--model".into(),
+            "m".into(),
+            "--slot".into(),
+            "4".into()
+        ])
+        .is_err());
+        let ok = parse_switch_engine_args(&[
+            "--model".into(),
+            "m".into(),
+            "--slots".into(),
+            "4".into(),
+            "--vram-mb".into(),
+            "24576".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.manual_slots, Some(4));
+        assert_eq!(ok.vram_mb_override, Some(24576));
+    }
 }

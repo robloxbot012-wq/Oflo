@@ -2806,3 +2806,18 @@ async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn stream_flag_accepts_bool_string_and_numeric_truthy_values() {
+    assert!(!parse_stream_flag(&json!({})));
+    assert!(parse_stream_flag(&json!({ "stream": true })));
+    assert!(!parse_stream_flag(&json!({ "stream": false })));
+    assert!(parse_stream_flag(&json!({ "stream": "true" })));
+    assert!(parse_stream_flag(&json!({ "stream": "TRUE" })));
+    assert!(parse_stream_flag(&json!({ "stream": 1 })));
+    assert!(!parse_stream_flag(&json!({ "stream": "false" })));
+
+    let mut body = json!({ "stream": "true", "messages": [] });
+    assert!(coerce_stream_field(&mut body));
+    assert_eq!(body["stream"], json!(true));
+}
