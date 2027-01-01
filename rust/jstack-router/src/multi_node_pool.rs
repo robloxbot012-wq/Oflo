@@ -269,7 +269,21 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
             "backend baseUrl must start with http:// or https://: {trimmed}"
         ));
     }
-    Ok(trimmed.to_string())
+    let Ok(mut url) = reqwest::Url::parse(trimmed) else {
+        return Ok(trimmed.to_string());
+    };
+    if let Some(host) = url.host_str() {
+        let mapped = oflo_core::engine::connect_host_for_upstream(host);
+        if mapped != host {
+            if url.set_host(Some(&mapped)).is_err() {
+                return Ok(oflo_core::engine::format_upstream_http_base(
+                    &mapped,
+                    url.port_or_known_default().unwrap_or(80),
+                ));
+            }
+        }
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn sanitize_weight(w: f64) -> f64 {
@@ -849,7 +863,7 @@ impl MultiNodeSlotPool {
         let prefix_affinity = Arc::new(Mutex::new(PrefixAffinityTable::default()));
         let primary_spec = BackendSpec {
             node_id: "primary".to_string(),
-            base_url: format!("http://{engine_host}:{engine_port}"),
+            base_url: oflo_core::engine::format_upstream_http_base(engine_host, engine_port),
             max_slots: max_slots.max(1),
             weight: 1.0,
             auth_token: None,
@@ -2143,5 +2157,20 @@ mod tests {
         table.prune_node("worker-a");
         assert!(table.entries.values().all(|e| e.node_id == "worker-b"));
         assert!(!table.entries.is_empty());
+    }
+
+    #[test]
+    fn new_solo_and_normalize_remap_wildcard_bind_host_to_loopback() {
+        let pool = MultiNodeSlotPool::new_solo("0.0.0.0", 11436, 2);
+        let stats = pool.stats();
+        assert_eq!(stats.backends[0].base_url, "http://127.0.0.1:11436");
+        assert_eq!(
+            normalize_base_url("http://0.0.0.0:11436").unwrap(),
+            "http://127.0.0.1:11436"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:11436").unwrap(),
+            "http://127.0.0.1:11436"
+        );
     }
 }

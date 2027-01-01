@@ -24,6 +24,70 @@ pub const DEFAULT_ENGINE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ENGINE_PORT: u16 = 11436;
 pub const DEFAULT_ROUTER_HOST: &str = "0.0.0.0";
 pub const DEFAULT_ROUTER_PORT: u16 = 11434;
+
+/// Maps a listen/bind host (`0.0.0.0`, `::`, `localhost`) to a loopback address that
+/// clients can actually CONNECT to. Wildcard bind addresses are not valid TCP peers on
+/// Windows (`WSAEADDRNOTAVAIL`) and `localhost` can resolve to `::1` while the engine
+/// is bound on `127.0.0.1` only.
+pub fn connect_host_for_upstream(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed == "0.0.0.0"
+        || trimmed == "*"
+        || trimmed == "::"
+        || trimmed == "[::]"
+        || trimmed == "::1"
+        || trimmed == "[::1]"
+        || trimmed.eq_ignore_ascii_case("localhost")
+    {
+        DEFAULT_ENGINE_HOST.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds `http://host:port` for outbound model-server calls, remapping wildcard binds
+/// to loopback and bracketing IPv6 literals so `reqwest` can parse the URL.
+pub fn format_upstream_http_base(host: &str, port: u16) -> String {
+    let host = connect_host_for_upstream(host);
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+/// Pins jstack-router's model-server connection env so inherited `LOCAL_AIDE_*` values
+/// cannot retarget `:11434`/`:11436`, and so `LOCAL_AIDE_ENGINE_HOST` is always a
+/// connectable loopback address rather than a wildcard bind host.
+pub fn apply_jstack_router_connection_env(
+    cmd: &mut Command,
+    engine_config_path: impl AsRef<Path>,
+    router_host: &str,
+    router_port: u16,
+    engine_host: &str,
+    engine_port: u16,
+    daemon_epoch: u64,
+) {
+    cmd.env("LOCAL_AIDE_ENGINE_CONFIG", engine_config_path.as_ref())
+        .env("LOCAL_AIDE_ROUTER_HOST", router_host)
+        .env("LOCAL_AIDE_ROUTER_PORT", router_port.to_string())
+        .env(
+            "LOCAL_AIDE_ENGINE_HOST",
+            connect_host_for_upstream(engine_host),
+        )
+        .env("LOCAL_AIDE_ENGINE_PORT", engine_port.to_string())
+        .env("OFLO_DAEMON_EPOCH", daemon_epoch.max(1).to_string());
+}
+
+fn current_daemon_epoch() -> u64 {
+    env::var("OFLO_DAEMON_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1)
+}
+
 /// Default preference for native Oflo v8 (`oflo-engine[.exe]`) when staged.
 pub const DEFAULT_PREFER_V8_ENGINE: bool = true;
 
@@ -1363,7 +1427,10 @@ fn spawn_post_health_warmup(
     if cfg!(test) || env::var("OFLO_SKIP_WARMUP").ok().as_deref() == Some("1") {
         return;
     }
-    let url = format!("http://{probe_host}:{engine_port}/v1/chat/completions");
+    let url = format!(
+        "{}/v1/chat/completions",
+        format_upstream_http_base(probe_host, engine_port)
+    );
     let model = if model_tag.trim().is_empty() {
         "default".to_string()
     } else {
@@ -2137,13 +2204,16 @@ pub fn spawn_jstack_router_with_job(
         .map_err(|e| format!("Failed cloning router log handle: {e}"))?;
 
     let mut cmd = Command::new(router_exe);
-    cmd.env("LOCAL_AIDE_ENGINE_CONFIG", engine_config_path)
-        .env("LOCAL_AIDE_ROUTER_HOST", router_host)
-        .env("LOCAL_AIDE_ROUTER_PORT", router_port.to_string())
-        .env("LOCAL_AIDE_ENGINE_HOST", engine_host)
-        .env("LOCAL_AIDE_ENGINE_PORT", engine_port.to_string())
-        .env("OFLO_DAEMON_EPOCH", daemon_epoch.to_string())
-        .stdin(Stdio::null())
+    apply_jstack_router_connection_env(
+        &mut cmd,
+        engine_config_path,
+        router_host,
+        router_port,
+        engine_host,
+        engine_port,
+        daemon_epoch,
+    );
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
 
@@ -2295,7 +2365,10 @@ pub async fn start_engine_stack(
         &staged_model_path,
     )?;
 
-    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let engine_health_url = format!(
+        "{}/health",
+        format_upstream_http_base("127.0.0.1", plan.engine_port)
+    );
     let engine_healthy =
         match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
             .await
@@ -2359,9 +2432,16 @@ pub async fn start_engine_stack(
         .map_err(|e| format!("Failed cloning router log handle: {e}"))?;
 
     let mut r_cmd = Command::new(&router_bin);
+    apply_jstack_router_connection_env(
+        &mut r_cmd,
+        &plan.engine_config_path,
+        &plan.router_host,
+        plan.router_port,
+        &plan.engine_host,
+        plan.engine_port,
+        current_daemon_epoch(),
+    );
     r_cmd
-        .env("LOCAL_AIDE_ENGINE_CONFIG", &plan.engine_config_path)
-        .env("LOCAL_AIDE_ROUTER_HOST", &plan.router_host)
         .stdin(Stdio::null())
         .stdout(Stdio::from(r_stdout))
         .stderr(Stdio::from(r_stderr));
@@ -2380,7 +2460,10 @@ pub async fn start_engine_stack(
     let router_pid = r_child.id();
     let _ = resilience::write_pid_file(&router_pid_path, router_pid);
 
-    let router_health_url = format!("http://127.0.0.1:{}/router/health", plan.router_port);
+    let router_health_url = format!(
+        "{}/router/health",
+        format_upstream_http_base("127.0.0.1", plan.router_port)
+    );
     let router_healthy =
         match wait_for_health_or_exit(&router_health_url, Some(router_pid), Duration::from_secs(20))
             .await
@@ -2938,10 +3021,33 @@ async fn ensure_jstack_router_running_with_hold(
     let Ok(r_stderr) = r_stdout.try_clone() else {
         return;
     };
+    let cfg_val: Value = fs::read_to_string(config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_else(|| json!({}));
+    let engine_host = cfg_val
+        .get("engineHost")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ENGINE_HOST);
+    let engine_port = cfg_val
+        .get("enginePort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16)
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_ENGINE_PORT);
     let mut r_cmd = Command::new(&router_bin);
+    apply_jstack_router_connection_env(
+        &mut r_cmd,
+        config_path,
+        DEFAULT_ROUTER_HOST,
+        router_port,
+        engine_host,
+        engine_port,
+        current_daemon_epoch(),
+    );
     r_cmd
-        .env("LOCAL_AIDE_ENGINE_CONFIG", config_path)
-        .env("LOCAL_AIDE_ROUTER_HOST", DEFAULT_ROUTER_HOST)
         .stdin(Stdio::null())
         .stdout(Stdio::from(r_stdout))
         .stderr(Stdio::from(r_stderr));
@@ -2960,7 +3066,10 @@ async fn ensure_jstack_router_running_with_hold(
     hide_window(&mut r_cmd);
     if let Ok(child) = r_cmd.spawn() {
         let _ = wait_for_health_or_exit(
-            &format!("http://127.0.0.1:{router_port}/internal/cluster/pool-stats"),
+            &format!(
+                "{}/internal/cluster/pool-stats",
+                format_upstream_http_base("127.0.0.1", router_port)
+            ),
             Some(child.id()),
             Duration::from_secs(5),
         )
@@ -3048,11 +3157,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 let _ = stop_verifyd_if_running(&sd, crate::cluster::models::DEFAULT_VERIFYD_PORT);
                 let _ = stop_llama_server_only_on_port(&sd, engine_port);
                 let log_path = sd.join("llama-server-prod.log");
-                let probe_host = if engine_host == "0.0.0.0" || engine_host == "::" {
-                    "127.0.0.1"
-                } else {
-                    engine_host.as_str()
-                };
+                let probe_host = connect_host_for_upstream(&engine_host);
 
                 // Allow 1 automatic stock b13642 fallback if engine/strata/ fails on startup (DLL/ABI).
                 for attempt in 0..2u8 {
@@ -3090,7 +3195,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     )
                     .await;
                     match wait_for_health_or_exit(
-                        &format!("http://{probe_host}:{engine_port}/health"),
+                        &format!("{}/health", format_upstream_http_base(&probe_host, engine_port)),
                         Some(pid),
                         load_timeout,
                     )
@@ -3102,7 +3207,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                                 .and_then(Value::as_str)
                                 .unwrap_or("default");
                             let api_key = effective_cfg.get("apiKey").and_then(Value::as_str);
-                            spawn_post_health_warmup(probe_host, engine_port, warmup_model, api_key);
+                            spawn_post_health_warmup(&probe_host, engine_port, warmup_model, api_key);
                             return Ok(());
                         }
                         Ok(false) => {

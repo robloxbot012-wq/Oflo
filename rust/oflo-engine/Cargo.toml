@@ -16,10 +16,6 @@ path = "src/bin/oflo_engine.rs"
 name = "oflo-bench"
 path = "src/bin/oflo_bench.rs"
 
-[[bin]]
-name = "oflo-rpc"
-path = "src/bin/oflo_rpc.rs"
-
 [dependencies]
 oflo-bw = { path = "../oflo-bw" }
 oflo-core = { path = "../oflo-core" }
