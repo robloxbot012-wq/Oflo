@@ -78,6 +78,15 @@ public static class ControlPlaneRoleExtensions
         or ConnectivityRole.ClusterWorker;
 
     /// <summary>
+    /// True when <c>:11438</c> and <c>:11434</c> bind <c>0.0.0.0</c> with LAN accept-filtering.
+    /// Matches Rust <c>ConnectivityRole::binds_lan</c>. Standalone stays loopback-only.
+    /// </summary>
+    public static bool BindsLan(this ConnectivityRole role) => role is
+        ConnectivityRole.LanHost
+        or ConnectivityRole.ClusterServer
+        or ConnectivityRole.ClusterWorker;
+
+    /// <summary>
     /// Canonical visibility rule for Settings -> Server tab and the "This PC" / "Main Server" toggle.
     /// Visible across Standalone, LanHost, ClusterServer, and paired ClusterWorker.
     /// </summary>

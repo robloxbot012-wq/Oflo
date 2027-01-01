@@ -102,6 +102,9 @@ public partial class LocalView : UserControl
         ApplySubView();
     }
 
+    public void ConfigurePromptServices(OfloConfigStore? configStore, HttpClient? httpOverride = null)
+        => InferencePanel?.ConfigurePromptServices(configStore, httpOverride);
+
     public void ConfigureOflo(OfloConfigStore configStore, TrainingOrchestratorService orchestrator)
     {
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
@@ -109,6 +112,7 @@ public partial class LocalView : UserControl
 
         _ofloConfigStore = configStore;
         _trainingOrchestrator = orchestrator;
+        InferencePanel.ConfigurePromptServices(configStore);
         TrainingPanel.ConfigureOflo(configStore, orchestrator);
     }
 

@@ -606,6 +606,8 @@ public partial class App : System.Windows.Application
     {
         if (_clusterDaemonService == null) return;
         var role = Domain.ControlPlaneRoleExtensions.FromOfloConfig(cfg);
+        if (role.BindsLan())
+            _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
         if (Domain.ControlPlaneRoleExtensions.RunsLocalControlDaemon(role))
         {
             _ = Task.Run(() => _clusterDaemonService.EnsureDaemonForRoleAsync(cfg));

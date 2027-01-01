@@ -1961,7 +1961,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
         RefreshLocalNicReadout(saved.Cluster.TransportMode);
         RenderManualPeerIps(saved);
         RefreshClusterPairCard(saved, saved.Cluster);
-        if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
+        if (saved.Role == OfloRole.Host || saved.Role == OfloRole.Cluster)
         {
             _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
         }
@@ -2006,7 +2006,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             RenderManualPeerIps(saved);
             RefreshClusterPairCard(saved, saved.Cluster);
 
-            if (saved.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(saved))
+            if (saved.Role == OfloRole.Host || saved.Role == OfloRole.Cluster)
             {
                 _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
             }

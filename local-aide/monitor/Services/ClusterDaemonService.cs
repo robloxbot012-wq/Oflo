@@ -182,8 +182,13 @@ public sealed class ClusterDaemonService : IDisposable
 
         if (role == Domain.ConnectivityRole.ClusterWorker && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
         {
+            string joinIp = cfg.LanHost.Ip.Trim();
             args.Add("--join");
-            args.Add(cfg.LanHost.Ip.Trim());
+            args.Add(joinIp);
+            // Rust `--join IP` maps to http://IP:11438. Do not use this worker's local
+            // CoordinatorPort — that is the local daemon bind, not the remote coordinator.
+            args.Add("--coordinator-url");
+            args.Add($"http://{joinIp}:{ClusterConfigDto.DefaultCoordinatorPort}");
         }
 
         if (!string.IsNullOrWhiteSpace(token))
@@ -513,22 +518,43 @@ public sealed class ClusterDaemonService : IDisposable
                             draftModelTag = payload.DraftModelTag,
                             draftModelPath = payload.DraftModelPath
                         });
+                        // UI cluster APIs go through WPF :11435; WorkerAgent talks to Rust :11438.
+                        // Try stored pairing port plus both defaults. Never use this node's local DaemonPort.
+                        var remotePorts = new List<int>(3);
+                        void AddRemotePort(int candidate)
+                        {
+                            if (candidate is >= 1 and <= 65535 && !remotePorts.Contains(candidate))
+                                remotePorts.Add(candidate);
+                        }
+                        if (cfg.LanHost?.MonitorPort is >= 1 and <= 65535)
+                            AddRemotePort(cfg.LanHost.MonitorPort);
+                        AddRemotePort(LanStatsServer.DefaultPort);
+                        AddRemotePort(ClusterConfigDto.DefaultCoordinatorPort);
+
                         foreach (var remoteIp in remoteTargets)
                         {
-                            try
+                            bool pushedRemote = false;
+                            foreach (int remotePort in remotePorts)
                             {
-                                using var remoteCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                                remoteCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
-                                using var remoteReq = new HttpRequestMessage(HttpMethod.Post, $"http://{remoteIp}:{DaemonPort}/oflo/cluster/config")
+                                try
                                 {
-                                    Content = new StringContent(remotePayload, Encoding.UTF8, "application/json")
-                                };
-                                remoteReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken.Trim());
-                                using var remoteResp = await _http.SendAsync(remoteReq, remoteCts.Token).ConfigureAwait(false);
-                                if (remoteResp.IsSuccessStatusCode)
-                                    break;
+                                    using var remoteCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                    remoteCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                                    using var remoteReq = new HttpRequestMessage(HttpMethod.Post, $"http://{remoteIp}:{remotePort}/oflo/cluster/config")
+                                    {
+                                        Content = new StringContent(remotePayload, Encoding.UTF8, "application/json")
+                                    };
+                                    remoteReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken.Trim());
+                                    using var remoteResp = await _http.SendAsync(remoteReq, remoteCts.Token).ConfigureAwait(false);
+                                    if (remoteResp.IsSuccessStatusCode)
+                                    {
+                                        pushedRemote = true;
+                                        break;
+                                    }
+                                }
+                                catch { }
                             }
-                            catch { }
+                            if (pushedRemote) break;
                         }
                     }
                 }

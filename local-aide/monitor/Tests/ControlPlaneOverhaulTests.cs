@@ -103,6 +103,16 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
     }
 
     [Fact]
+    public void ConnectivityRole_BindsLan_MatchesRustLanRoles()
+    {
+        Assert.False(ConnectivityRole.Standalone.BindsLan());
+        Assert.True(ConnectivityRole.LanHost.BindsLan());
+        Assert.False(ConnectivityRole.LanClient.BindsLan());
+        Assert.True(ConnectivityRole.ClusterServer.BindsLan());
+        Assert.True(ConnectivityRole.ClusterWorker.BindsLan());
+    }
+
+    [Fact]
     public void SettingsSheet_ShouldShowServerTab_CoversStandaloneHostClusterServerAndPairedWorker()
     {
         var pairedBinding = new LanHostBinding("192.168.1.50", "MAIN-GPU", 11434, 11435, DateTimeOffset.UtcNow);
@@ -209,6 +219,53 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
         Assert.Equal("daemon", workerArgs[0]);
         Assert.Contains("cluster_worker", workerArgs);
         Assert.Contains("--join", workerArgs);
+        Assert.Contains("--coordinator-url", workerArgs);
+        Assert.Contains("http://192.168.1.50:11438", workerArgs);
+
+        var workerCustomLocalPort = ClusterDaemonService.BuildDaemonArguments(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    CoordinatorPort = 21438
+                },
+                LanHost = new LanHostBinding("192.168.1.50", "MAIN-GPU", 11434, 11435, DateTimeOffset.UtcNow)
+            }, 21438, "tok", stateDir, null);
+        Assert.Contains("http://192.168.1.50:11438", workerCustomLocalPort);
+        Assert.DoesNotContain("http://192.168.1.50:21438", workerCustomLocalPort);
+    }
+
+    [Fact]
+    public async Task OfloControlClient_GetModelsAndEnsureEngine_LocalRole_TargetsLoopbackCoordinator()
+    {
+        var seen = new List<Uri>();
+        using var http = new HttpClient(new DelegateHandler((req, _) =>
+        {
+            seen.Add(req.RequestUri!);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"ok\":true,\"models\":[],\"activeModelTag\":\"\",\"gpuVramTotalMb\":0,\"routerHealthy\":true}",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        }));
+
+        string stateDir = Path.Combine(_root, "local-ctrl-client");
+        var store = new OfloConfigStore(stateDir);
+        store.Save(OfloConfig.Default with { Role = OfloRole.Standalone }, projectCompatFiles: false);
+        using var client = new OfloControlClient(store, http);
+
+        var models = await client.GetModelsAsync();
+        Assert.True(models.Ok, models.Error);
+        Assert.Contains(seen, u => u.Host == "127.0.0.1" && u.Port == 11438 && u.AbsolutePath == "/oflo/models");
+
+        var ensure = await client.EnsureEngineAsync();
+        Assert.True(ensure.Ok, ensure.Error);
+        Assert.Contains(seen, u => u.Host == "127.0.0.1" && u.Port == 11438 && u.AbsolutePath == "/oflo/engine/ensure");
     }
 
     // ── 4. SSE Last-Event-ID Reconnect & StatsPoller ServerOnline Invariant ──
