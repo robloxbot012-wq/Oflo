@@ -1268,6 +1268,11 @@ pub async fn lan_address_policy_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // `/pair/claim` enforces its own LAN-permissive `LanAddressPolicy` so a Standalone node
+    // can still be paired on a private LAN before switching roles.
+    if req.uri().path() == "/pair/claim" {
+        return next.run(req).await;
+    }
     if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
         let cfg = st.config_store.load();
         let role = cfg.effective_connectivity_role();
@@ -1282,6 +1287,21 @@ pub async fn lan_address_policy_middleware(
             LanAddressPolicy::loopback_only()
         };
         if let Err(resp) = policy.check_http_peer(addr.ip()) {
+            let norm = lan_policy::normalize_ip(addr.ip());
+            if !role.binds_lan() && lan_policy::is_rfc1918_lan(norm) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": "remote_node_standalone_mode",
+                        "detail": format!(
+                            "This Oflo node is in {} (loopback-only) mode and does not accept LAN peers. Switch it to LAN Host or Cluster Server to enable LAN connectivity.",
+                            role.display_label()
+                        )
+                    })),
+                )
+                    .into_response();
+            }
             return resp;
         }
     }

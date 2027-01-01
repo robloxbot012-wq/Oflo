@@ -30,6 +30,7 @@ $portRules = @(
     @{ Name = 'Oflo Cluster Verifyd (11441)';          Port = '11441';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster Slot Guard (11442)';       Port = '11442';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster RPC Guard (50052)';        Port = '50052';       Proto = 'TCP' },
+    @{ Name = 'Oflo Cluster RPC Backend (50053)';      Port = '50053';       Proto = 'TCP' },
     @{ Name = 'Oflo Pipeline Training (29500-29520)';  Port = '29500-29520'; Proto = 'TCP' }
 )
 

@@ -116,8 +116,24 @@ pub fn cmd_status() -> i32 {
         })
         .unwrap_or(("127.0.0.1", 11438, "127.0.0.1", 11434, None));
 
-    let control_snapshot =
+    let mut control_snapshot =
         http_get_json_fast(control_host, control_port, "/oflo/control/snapshot", 250, bearer);
+    // Seamlessly upgrade legacy `:11435` monitor bindings to authoritative `:11438` control plane.
+    if control_snapshot.is_none() && control_port == 11435 {
+        control_snapshot =
+            http_get_json_fast(control_host, 11438, "/oflo/control/snapshot", 250, bearer);
+    }
+    // For roles that also run a local `:11438` daemon (e.g., ClusterWorker), fall back to
+    // local loopback `:11438` if the remote coordinator snapshot is unreachable so local control
+    // plane status is never misreported as offline.
+    let local_control_snapshot = if conn_role.runs_local_daemon()
+        && (control_snapshot.is_none() || control_host != "127.0.0.1")
+    {
+        http_get_json_fast("127.0.0.1", 11438, "/oflo/control/snapshot", 250, None)
+    } else {
+        None
+    };
+    let effective_snapshot = control_snapshot.or_else(|| local_control_snapshot.clone());
     let router_health =
         http_get_json_fast(router_host, router_port, "/v1/health", 250, bearer);
 
@@ -133,9 +149,11 @@ pub fn cmd_status() -> i32 {
         "routing": cfg.routing,
         "activeModel": cfg.active_model.tag,
         "slots": cfg.slots.resolved_count,
-        "controlOnline": control_snapshot.is_some(),
+        "controlOnline": effective_snapshot.is_some(),
+        "localControlOnline": local_control_snapshot.is_some()
+            || (control_host == "127.0.0.1" && effective_snapshot.is_some()),
         "routerHealthy": router_health.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false),
-        "controlSnapshot": control_snapshot,
+        "controlSnapshot": effective_snapshot,
         "routerHealth": router_health,
         "endpoints": endpoints.iter().map(|e| json!({
             "host": e.host,

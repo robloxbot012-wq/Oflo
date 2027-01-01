@@ -1502,18 +1502,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Out-of-L3 (>96 MiB 3D V-Cache) Zen 5 DDR5 throughput benchmark — run with --release -- --ignored --nocapture"]
     fn bench_w2_s07_out_of_l3_hybrid_moe_and_dense_split() {
         use std::time::Instant;
+
+        let full_bench = std::env::var("OFLO_RUN_FULL_BENCH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         let pool = SpinPool::global();
         let exec = HybridMoeExecutor::new(pool);
 
-        // 1. Out-of-L3 Qwen4-shaped cold MoE experts: 64 distinct Q4_K experts = 113.2 MiB (> 96 MiB L3!)
-        //    Cycling across 16 disjoint 4-expert cold sets guarantees every byte comes from DDR5!
-        let hidden = 2048usize;
-        let ffn = 512usize;
-        let n_experts = 64usize;
+        // 1. Cold MoE experts: full out-of-L3 (>113 MiB) when OFLO_RUN_FULL_BENCH=1,
+        //    or compact fast verification (8 experts) during standard `cargo test`.
+        let hidden = if full_bench { 2048usize } else { 512usize };
+        let ffn = if full_bench { 512usize } else { 256usize };
+        let n_experts = if full_bench { 64usize } else { 8usize };
         let group_e = 4usize;
 
         let g_template = repack_raw_gguf_to_tile128(
@@ -1541,7 +1544,9 @@ mod tests {
         let downs: Vec<Vec<u8>> = (0..n_experts).map(|_| d_template.clone()).collect();
         let total_pool_mib = (n_experts * expert_bytes) as f64 / (1024.0 * 1024.0);
 
-        for &batch_m in &[1usize, 4usize, 8usize] {
+        let batches: &[usize] = if full_bench { &[1, 4, 8] } else { &[1, 4] };
+        let passes = if full_bench { 4usize } else { 1usize };
+        for &batch_m in batches {
             let x_batch: Vec<f32> = (0..batch_m * hidden)
                 .map(|i| ((i as f32) * 0.013).sin())
                 .collect();
@@ -1573,7 +1578,6 @@ mod tests {
                 exec.execute_cold_experts(&x_batch, batch_m, hidden, ffn, &tasks, &mut out);
             }
 
-            let passes = 4usize;
             let t0 = Instant::now();
             for _ in 0..passes {
                 for g in 0..n_groups {
@@ -1598,21 +1602,24 @@ mod tests {
                     exec.execute_cold_experts(&x_batch, batch_m, hidden, ffn, &tasks, &mut out);
                 }
             }
-            let elapsed_s = t0.elapsed().as_secs_f64();
+            let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
             let total_layers = passes * n_groups;
             let us_per_layer = elapsed_s * 1e6 / (total_layers as f64);
             let physical_bytes = (passes * n_experts * expert_bytes) as f64;
             let physical_gbps = physical_bytes / elapsed_s / 1e9;
             let effective_gbps = (physical_bytes * batch_m as f64) / elapsed_s / 1e9;
-            eprintln!(
-                "[W2-S07 HybridMoe Out-of-L3 ({total_pool_mib:.1} MiB Q4_K, E=4/L, M={batch_m})] {us_per_layer:.1} us/layer | physical_ddr5={physical_gbps:.2} GB/s | effective_tok_bw={effective_gbps:.2} GB/s | checksum={:.4}",
-                out[0]
-            );
+            assert!(out.iter().all(|v| v.is_finite()), "MoE output must be finite");
+            if full_bench {
+                eprintln!(
+                    "[W2-S07 HybridMoe ({total_pool_mib:.1} MiB Q4_K, E=4/L, M={batch_m})] {us_per_layer:.1} us/layer | physical_dram={physical_gbps:.2} GB/s | effective_tok_bw={effective_gbps:.2} GB/s | checksum={:.4}",
+                    out[0]
+                );
+            }
         }
 
-        // 2. Out-of-L3 Split-Matrix Dense Column-Split (144 MiB Q4_K > 96 MiB L3)
-        let d_rows = 16384usize;
-        let d_cols = 16384usize;
+        // 2. Split-Matrix Dense Column-Split
+        let d_rows = if full_bench { 16384usize } else { 512usize };
+        let d_cols = if full_bench { 16384usize } else { 512usize };
         let strip_raw = make_raw_q4_k_matrix(OFLO_TILE_ROWS, d_cols, 77);
         let strip_tiled =
             repack_raw_gguf_to_tile128(&strip_raw, OFLO_TILE_ROWS, d_cols, QuantFormat::Q4K);
@@ -1642,7 +1649,7 @@ mod tests {
             WeightLayout::Tile128SoA,
             col_plan,
         );
-        let iters = 6usize;
+        let iters = if full_bench { 6usize } else { 1usize };
         let t0 = Instant::now();
         for _ in 0..iters {
             execute_dense_cpu_col_split(
@@ -1655,18 +1662,21 @@ mod tests {
                 col_plan,
             );
         }
-        let elapsed_s = t0.elapsed().as_secs_f64();
+        let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
         let cpu_bytes = (n_row_tiles * col_plan.cpu_strip_bytes) as f64;
         let cpu_gbps = (cpu_bytes * iters as f64) / elapsed_s / 1e9;
         let est_combined = profile.estimated_combined_gbps(dense_w.len(), col_plan.cpu_share_actual);
-        eprintln!(
-            "[W2-S07 DenseColSplit Out-of-L3 ({dense_mib:.1} MiB Q4_K, c*={:.3})] cpu_slice_bw={cpu_gbps:.2} GB/s | est_combined_ddr5_pcie={est_combined:.2} GB/s | y0={:.4}",
-            col_plan.cpu_share_actual, y_cpu[0]
-        );
+        assert!(y_cpu.iter().all(|v| v.is_finite()), "Dense col-split output must be finite");
+        if full_bench {
+            eprintln!(
+                "[W2-S07 DenseColSplit ({dense_mib:.1} MiB Q4_K, c*={:.3})] cpu_slice_bw={cpu_gbps:.2} GB/s | est_combined_dram_pcie={est_combined:.2} GB/s | y0={:.4}",
+                col_plan.cpu_share_actual, y_cpu[0]
+            );
+        }
 
-        // 3. Out-of-L3 F32 Row-Split (256 MiB > 96 MiB L3) verifying raw dual-channel DDR5 ceiling
-        let f_rows = 8192usize;
-        let f_cols = 8192usize;
+        // 3. F32 Row-Split
+        let f_rows = if full_bench { 8192usize } else { 256usize };
+        let f_cols = if full_bench { 8192usize } else { 256usize };
         let f_row_bytes = f_cols * 4;
         let f32_w = vec![0x3Cu8; f_rows * f_row_bytes];
         let row_plan = compute_optimal_dense_split(
@@ -1688,8 +1698,9 @@ mod tests {
             WeightLayout::RawGguf,
             row_plan,
         );
+        let row_iters = if full_bench { 4usize } else { 1usize };
         let t0 = Instant::now();
-        for _ in 0..4 {
+        for _ in 0..row_iters {
             execute_dense_cpu_split(
                 pool,
                 &f32_w,
@@ -1701,13 +1712,16 @@ mod tests {
                 row_plan,
             );
         }
-        let elapsed_s = t0.elapsed().as_secs_f64();
+        let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
         let f32_cpu_bytes = (row_plan.cpu_rows * f_row_bytes) as f64;
-        let f32_gbps = (f32_cpu_bytes * 4.0) / elapsed_s / 1e9;
-        eprintln!(
-            "[W2-S07 DenseRowSplit Out-of-L3 (256.0 MiB F32, cpu_rows={}/{})] cpu_ddr5_bw={f32_gbps:.2} GB/s | y0={:.4}",
-            row_plan.cpu_rows, f_rows, y_f32[0]
-        );
+        let f32_gbps = (f32_cpu_bytes * row_iters as f64) / elapsed_s / 1e9;
+        assert!(y_f32.iter().all(|v| v.is_finite()), "Dense row-split output must be finite");
+        if full_bench {
+            eprintln!(
+                "[W2-S07 DenseRowSplit (F32, cpu_rows={}/{})] cpu_dram_bw={f32_gbps:.2} GB/s | y0={:.4}",
+                row_plan.cpu_rows, f_rows, y_f32[0]
+            );
+        }
     }
 
     #[test]

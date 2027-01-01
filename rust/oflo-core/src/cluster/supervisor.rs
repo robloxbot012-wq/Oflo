@@ -9929,7 +9929,7 @@ async fn handle_node_join(
     let machine_name = pre_cfg.machine_name.clone();
     let _ = st.config_store.save(pre_cfg, false);
 
-    let monitor_port = req.monitor_port.unwrap_or(11435);
+    let monitor_port = req.monitor_port.unwrap_or(11438);
     let client = OfloControlClient::new(Some(Arc::clone(&st.config_store)));
     let claim = client
         .claim_cluster_pair(

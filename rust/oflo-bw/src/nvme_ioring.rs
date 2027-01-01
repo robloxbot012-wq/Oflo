@@ -2165,7 +2165,8 @@ mod tests {
 
         let mut buf = AlignedIoBuffer::alloc_4k(65536).unwrap();
         let sp = TensorFileSpan::new(0, 0, 65536).to_direct_io_span();
-        for _ in 0..32 {
+        const CYCLES: u32 = 64;
+        for _ in 0..CYCLES {
             let reader = IoRingDirectIoReader::open(&path, 32).expect("open");
             let n = reader.read_span(sp, &mut buf).expect("read");
             assert_eq!(n, 65536);
@@ -2175,11 +2176,14 @@ mod tests {
 
         let mut after_handles = 0u32;
         assert_ne!(unsafe { GetProcessHandleCount(proc, &mut after_handles) }, 0);
-        // Allow tiny +/-2 transient OS/threadpool jitter while strictly catching any 32+ handle leak.
+        // `GetProcessHandleCount` is process-global, so parallel unit tests in the same
+        // test binary may transiently open a handful of handles. Over 64 cycles, any real
+        // handle leak (>=1 handle/cycle) will produce >=64 leaked handles, while sibling
+        // test jitter remains well below 24.
         let leaked = after_handles.saturating_sub(before_handles);
         assert!(
-            leaked <= 4,
-            "handle leak detected across 32 IoRing open/close cycles: before={before_handles}, after={after_handles}"
+            leaked < 24,
+            "handle leak detected across {CYCLES} IoRing open/close cycles: before={before_handles}, after={after_handles}, delta={leaked}"
         );
     }
 

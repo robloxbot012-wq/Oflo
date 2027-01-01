@@ -22469,16 +22469,17 @@ mod tests {
         );
     }
 
-    /// Live RTX 5080 lossless speculative parity verification on real `Qwen4-35B-A3B`
+    /// Live GPU lossless speculative parity verification on a local GGUF model
     /// (`3` prompts x `16` tokens = `48` tokens): asserts `0/48` greedy divergence for
     /// `generate_tokens_mtp_sync(k=1)` and `generate_tokens_mtp_sync(k=2)` vs BOTH `m=1`
     /// (`generate_tokens_sync`) and pinned `benchmarks/baseline_b13642.json`, plus `0.0 MiB`
-    /// WDDM non-local spill. Run explicitly via:
-    /// `$env:OFLO_MTP_DRAFT_TOKENS='2'; cargo test --release -p oflo-engine -- live_rtx5080_qwen4_mtp_exact_parity --ignored --nocapture`
+    /// WDDM non-local spill. Activates automatically when `OFLO_TEST_MODEL_DIR` (or legacy
+    /// `OFLO_TEST_QWEN4_DIR`) is set; exits cleanly when no local model directory is provided.
     #[test]
-    #[ignore]
-    fn live_rtx5080_qwen4_mtp_exact_parity_against_baseline_and_m1() {
-        let Some(model_dir_str) = std::env::var_os("OFLO_TEST_QWEN4_DIR") else {
+    fn live_gpu_mtp_exact_parity_against_baseline_and_m1() {
+        let Some(model_dir_str) = std::env::var_os("OFLO_TEST_MODEL_DIR")
+            .or_else(|| std::env::var_os("OFLO_TEST_QWEN4_DIR"))
+        else {
             return;
         };
         let model_dir = Path::new(&model_dir_str);

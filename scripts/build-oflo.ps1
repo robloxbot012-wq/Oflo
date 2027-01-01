@@ -278,6 +278,13 @@ if ($stagedTrainingCluster) {
     [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir $localAideTc)
 }
 
+$firewallScriptSrc = Join-Path $RepoRoot 'scripts\ensure-oflo-firewall.ps1'
+if (Test-Path -LiteralPath $firewallScriptSrc) {
+    $distScriptsDir = Join-Path $DistDir 'scripts'
+    New-Item -ItemType Directory -Force -Path $distScriptsDir | Out-Null
+    Copy-Item -Force -LiteralPath $firewallScriptSrc -Destination (Join-Path $distScriptsDir 'ensure-oflo-firewall.ps1')
+}
+
 if (-not $SkipStartupRegistration) {
     if (Test-Path -LiteralPath $RegisterStartupScript) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File $RegisterStartupScript

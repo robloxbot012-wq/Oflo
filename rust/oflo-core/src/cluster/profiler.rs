@@ -988,8 +988,28 @@ pub fn probe_local_node_hardware(
     let (ram_total_mb, ram_free_mb, ram_bw_gbps, bw_provenance) = probe_ram_profile(run_benchmarks);
     // Always use cached QD=16 DirectIO drive profiles (24h TTL on disk; <0.05ms after first 5ms bench)
     // so primary server and cluster nodes report real measured NVMe throughput instead of 5200 MB/s catalog defaults.
-    let storage_drives = probe_fixed_storage_drives(true);
-    let selected_model_drive = storage_drives.first().map(|d| d.drive_root.clone());
+    let mut storage_drives = probe_fixed_storage_drives(true);
+    // Never select a nearly-full drive (<10 GiB free) as the active model drive when another
+    // drive has ample free space. Fall back to the drive with the most free space if all are <10 GiB.
+    const MIN_MODEL_DRIVE_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    let selected_idx = storage_drives
+        .iter()
+        .position(|d| d.free_bytes >= MIN_MODEL_DRIVE_FREE_BYTES)
+        .or_else(|| {
+            storage_drives
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, d)| d.free_bytes)
+                .map(|(i, _)| i)
+        });
+    if let Some(sel) = selected_idx {
+        for (idx, d) in storage_drives.iter_mut().enumerate() {
+            d.is_selected_fastest = idx == sel;
+        }
+    }
+    let selected_model_drive = selected_idx
+        .and_then(|i| storage_drives.get(i))
+        .map(|d| d.drive_root.clone());
 
     let ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic);
     let (lan_ip, link_class, link_speed_mbps) = if let Some(primary) = ifaces.first() {

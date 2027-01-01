@@ -35,8 +35,8 @@ pub const ENV_OFLO_MODEL_DIR: &str = "OFLO_MODEL_DIR";
 
 /// Default router inference port (`:11434`).
 pub const DEFAULT_NODE_ROUTER_PORT: u16 = 11434;
-/// Default monitor/control port (`:11435`).
-pub const DEFAULT_NODE_MONITOR_PORT: u16 = 11435;
+/// Default authoritative control plane port (`:11438`).
+pub const DEFAULT_NODE_MONITOR_PORT: u16 = 11438;
 /// Default UDP beacon fallback scan window.
 pub const DEFAULT_UDP_BEACON_TIMEOUT_MS: u64 = 1200;
 

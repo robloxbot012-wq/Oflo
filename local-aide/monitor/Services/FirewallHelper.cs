@@ -24,6 +24,7 @@ public static class FirewallHelper
         {
             string.IsNullOrWhiteSpace(exeDir) ? "" : Path.Combine(exeDir, "scripts", "ensure-oflo-firewall.ps1"),
             string.IsNullOrWhiteSpace(exeDir) ? "" : Path.Combine(exeDir, "ensure-oflo-firewall.ps1"),
+            string.IsNullOrWhiteSpace(exeDir) ? "" : Path.GetFullPath(Path.Combine(exeDir, "..", "scripts", "ensure-oflo-firewall.ps1")),
             Path.Combine(home, "local-aide", "scripts", "ensure-oflo-firewall.ps1"),
         };
         foreach (string c in candidates)

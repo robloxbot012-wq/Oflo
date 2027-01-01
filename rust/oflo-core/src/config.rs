@@ -1107,6 +1107,21 @@ impl OfloConfigStore {
         }
         cfg.model_dirs = clean_dirs;
 
+        // Deduplicate active_model.gguf_paths (case-insensitive on Windows) so multi-shard
+        // models never double-count shards and trigger false `incompleteShards` errors.
+        let mut clean_gguf_paths = Vec::new();
+        for p in &cfg.active_model.gguf_paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty()
+                && !clean_gguf_paths
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                clean_gguf_paths.push(trimmed.to_string());
+            }
+        }
+        cfg.active_model.gguf_paths = clean_gguf_paths;
+
         // Keep top-level network_link_mode <-> cluster.network_link_mode <-> cluster.transport_mode
         // strictly synchronized using `prev` change detection so Host, Client, and Cluster roles
         // never split-brain or overwrite an intentional mode switch.
@@ -1713,7 +1728,7 @@ pub fn build_lan_host_binding_with_policy(
         monitor_port: if monitor_port > 0 {
             monitor_port
         } else {
-            11435
+            11438
         },
         paired_at_utc: Utc::now(),
     })
