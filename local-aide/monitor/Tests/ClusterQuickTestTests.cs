@@ -758,6 +758,22 @@ public sealed class ClusterQuickTestTests : IDisposable
             lastPromptError: null);
         Assert.Contains("OFLO_ERR_ENGINE_UNAVAILABLE", banner);
         Assert.Contains("169.254.12.2", banner);
+
+        var reconnecting = WorkflowChatBody.FormatInferenceBannerMessage(
+            engineAvailable: true,
+            engineError: "",
+            connHealth: new ConnectionHealthSnapshot
+            {
+                State = ClusterConnectionState.Reconnecting,
+                ActiveServerIp = "192.168.1.50",
+                LastError = "Coordinator refused connection — ensure Oflo cluster daemon (:11438) is running"
+            },
+            endpoint: null,
+            lastPromptError: null);
+        Assert.Contains("OFLO_ERR_RPC_DISCONNECTED", reconnecting);
+        Assert.Contains("192.168.1.50", reconnecting);
+        Assert.Contains("cluster daemon (:11438)", reconnecting);
+        Assert.DoesNotContain("CONNECTED", reconnecting);
     }
 
     private static void WriteMinimalGguf(string path, string arch)

@@ -448,51 +448,47 @@ impl LanAddressPolicy {
     }
 
     pub fn check_http_peer(self, remote_ip: IpAddr) -> Result<(), axum::response::Response> {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use axum::Json;
         if self.permits_peer_ip(remote_ip) {
             Ok(())
         } else {
-            Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": "forbidden",
-                    "detail": "Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied)."
-                })),
-            )
-                .into_response())
+            Err(forbidden_peer_response(
+                "forbidden",
+                "Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied).",
+            ))
         }
     }
 }
 
-/// Checks standard private LAN + loopback boundary for HTTP endpoints (rejects `100.64.0.0/10` + WAN).
-pub fn check_lan_boundary(remote_ip: IpAddr) -> Result<(), axum::response::Response> {
+/// Structured 403 body for LAN/RPC peer policy denials (`errorCode` + `message` + legacy `detail`).
+fn forbidden_peer_response(error_key: &str, message: &str) -> axum::response::Response {
+    use crate::diagnostics::{OfloDiagnosticError, OfloErrorCode};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::Json;
+    let diag = OfloDiagnosticError::new(OfloErrorCode::ForbiddenPeer, error_key, message);
+    let mut body = diag.to_http_json();
+    body["detail"] = serde_json::Value::String(diag.message.clone());
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
+}
+
+/// Checks standard private LAN + loopback boundary for HTTP endpoints (rejects `100.64.0.0/10` + WAN).
+pub fn check_lan_boundary(remote_ip: IpAddr) -> Result<(), axum::response::Response> {
     if !is_trusted_lan_or_loopback(remote_ip) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false, "error": "forbidden" })),
-        )
-            .into_response());
+        return Err(forbidden_peer_response(
+            "forbidden",
+            "Peer IP rejected by Oflo LAN boundary (loopback and RFC1918 only; Tailscale/WAN denied).",
+        ));
     }
     Ok(())
 }
 
 /// Checks loopback-only boundary for local-only administrative endpoints.
 pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), axum::response::Response> {
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse;
-    use axum::Json;
     if !is_loopback(remote_ip) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false, "error": "loopback_only" })),
-        )
-            .into_response());
+        return Err(forbidden_peer_response(
+            "loopback_only",
+            "This endpoint accepts loopback peers only.",
+        ));
     }
     Ok(())
 }
@@ -1391,6 +1387,26 @@ mod tests {
             (LinkClass::Unknown, true)
         );
         assert_eq!(
+            classify_adapter_link_class(6, "Npcap Loopback Adapter", "Npcap Loopback Adapter"),
+            (LinkClass::Unknown, true)
+        );
+        assert_eq!(
+            classify_adapter_link_class(6, "Docker Host Network Adapter", "docker0"),
+            (LinkClass::Unknown, true)
+        );
+        assert_eq!(
+            classify_adapter_link_class(
+                1,
+                "ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter",
+                "Ethernet 3"
+            ),
+            (LinkClass::WiredEthernet, false)
+        );
+        assert_eq!(
+            classify_adapter_link_class(1, "Realtek USB GbE Family Controller RTL8153", "USB Ethernet"),
+            (LinkClass::WiredEthernet, false)
+        );
+        assert_eq!(
             classify_linux_sysfs_adapter("enp5s0", 1, false, 2500),
             (LinkClass::WiredEthernet, 2500, false)
         );
@@ -1737,5 +1753,62 @@ mod tests {
             ClusterTransportMode::Auto
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn forbidden_peer_responses_emit_structured_oflo_err_and_actionable_detail() {
+        let resp = LanAddressPolicy::private_lan_and_direct_ethernet()
+            .check_http_peer("8.8.8.8".parse().unwrap())
+            .expect_err("WAN IP must be rejected");
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read 403 body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json 403");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "forbidden");
+        assert_eq!(v["errorCode"], "OFLO_ERR_FORBIDDEN_PEER");
+        let message = v["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("LanAddressPolicy"),
+            "expected policy detail in message, got {message}"
+        );
+        assert_eq!(v["detail"], message);
+        assert!(v["hint"].as_str().unwrap_or_default().contains("RFC1918"));
+
+        let ts = LanAddressPolicy::private_lan_and_direct_ethernet()
+            .check_http_peer("100.64.12.5".parse().unwrap())
+            .expect_err("Tailscale CGNAT must be rejected");
+        assert_eq!(ts.status(), axum::http::StatusCode::FORBIDDEN);
+
+        assert!(LanAddressPolicy::private_lan_and_direct_ethernet()
+            .check_http_peer("192.168.1.10".parse().unwrap())
+            .is_ok());
+        assert!(LanAddressPolicy::private_lan_and_direct_ethernet()
+            .check_http_peer("127.0.0.1".parse().unwrap())
+            .is_ok());
+
+        let lan = check_lan_boundary("1.1.1.1".parse().unwrap()).expect_err("WAN");
+        let lan_bytes = axum::body::to_bytes(lan.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let lan_v: serde_json::Value = serde_json::from_slice(&lan_bytes).unwrap();
+        assert_eq!(lan_v["errorCode"], "OFLO_ERR_FORBIDDEN_PEER");
+        assert!(lan_v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("LAN boundary"));
+
+        let loopback = check_loopback_only("192.168.1.10".parse().unwrap()).expect_err("LAN");
+        let lb_bytes = axum::body::to_bytes(loopback.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let lb_v: serde_json::Value = serde_json::from_slice(&lb_bytes).unwrap();
+        assert_eq!(lb_v["error"], "loopback_only");
+        assert_eq!(lb_v["errorCode"], "OFLO_ERR_FORBIDDEN_PEER");
+        assert!(lb_v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("loopback"));
     }
 }

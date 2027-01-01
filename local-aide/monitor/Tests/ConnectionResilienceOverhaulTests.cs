@@ -32,6 +32,10 @@ public sealed class ConnectionResilienceOverhaulTests
         // USB-C / Thunderbolt Ethernet adapters sometimes surface as Unknown interface type on Windows.
         Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "Realtek USB GbE Family Controller", "Ethernet 2"));
         Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "Thunderbolt Networking", "Thunderbolt"));
+        Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter", "Ethernet 3"));
+        Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Unknown, "Realtek RTL8153", "USB"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Npcap Loopback Adapter", "Npcap Loopback Adapter"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Docker Host Network Adapter", "docker0"));
     }
 
     [Fact]
@@ -238,6 +242,64 @@ public sealed class ConnectionResilienceOverhaulTests
         });
         Assert.Contains("TOKEN REJECTED", authText);
         Assert.Equal("SignalDanger", authTone);
+
+        var (reText, reTone) = NetworkClusterSettingsPanel.FormatPairedServerBanner(cfg, new ConnectionHealthSnapshot
+        {
+            State = ClusterConnectionState.Reconnecting,
+            HostName = "MAIN-SERVER",
+            ActiveServerIp = "192.168.137.1",
+            ActiveMonitorPort = 11435,
+            LastError = "Coordinator refused connection — ensure Oflo cluster daemon (:11438) is running"
+        });
+        Assert.DoesNotContain("CONNECTED TO MAIN SERVER PC", reText);
+        Assert.Contains("RECONNECTING", reText);
+        Assert.Contains("cluster daemon (:11438)", reText);
+        Assert.Equal("SignalWarning", reTone);
+    }
+
+    [Fact]
+    public void ClusterPromptDiagnostics_ConnectionFailures_UseDetailAndDistinctCodes()
+    {
+        string lanPolicyBody =
+            "{\"ok\":false,\"error\":\"forbidden\",\"errorCode\":\"OFLO_ERR_FORBIDDEN_PEER\"," +
+            "\"message\":\"Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied).\"," +
+            "\"detail\":\"Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied).\"," +
+            "\"hint\":\"Connect over a private RFC1918 LAN.\"}";
+        var forbidden = ClusterPromptDiagnostics.ParseOrClassify(
+            403, lanPolicyBody, null, "http://192.168.1.50:11434", isRemote: true);
+        Assert.Equal("OFLO_ERR_FORBIDDEN_PEER", forbidden.ErrorCode);
+        Assert.Contains("LanAddressPolicy", forbidden.Summary);
+        Assert.DoesNotContain("(forbidden)", forbidden.Summary);
+
+        string detailOnly =
+            "{\"ok\":false,\"error\":\"forbidden\",\"detail\":\"Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied).\"}";
+        var detailFallback = ClusterPromptDiagnostics.ParseOrClassify(
+            403, detailOnly, null, "http://192.168.1.50:11434", isRemote: true);
+        Assert.Equal("OFLO_ERR_FORBIDDEN_PEER", detailFallback.ErrorCode);
+        Assert.Contains("LanAddressPolicy", detailFallback.Summary);
+
+        var refused = ClusterPromptDiagnostics.ParseOrClassify(
+            null,
+            null,
+            new System.Net.Http.HttpRequestException(
+                "Connection refused",
+                new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)),
+            "http://192.168.1.50:11434",
+            isRemote: true);
+        Assert.Equal("OFLO_ERR_RPC_DISCONNECTED", refused.ErrorCode);
+        Assert.Contains("Cannot reach inference endpoint", refused.Summary);
+        Assert.Contains("Connection refused", refused.Summary);
+
+        var localRefused = ClusterPromptDiagnostics.ParseOrClassify(
+            null,
+            null,
+            new System.Net.Http.HttpRequestException(
+                "Connection refused",
+                new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)),
+            "http://127.0.0.1:11434",
+            isRemote: false);
+        Assert.Equal("OFLO_ERR_ENGINE_UNAVAILABLE", localRefused.ErrorCode);
+        Assert.Contains("Cannot reach inference endpoint", localRefused.Summary);
     }
 
     [Fact]

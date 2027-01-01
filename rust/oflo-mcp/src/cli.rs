@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -442,11 +442,24 @@ fn http_get_json_fast(
     timeout_ms: u64,
     bearer: Option<&str>,
 ) -> Option<Value> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
-    let addr = *addrs.first()?;
-    let dur = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, dur).ok()?;
+    let dur = Duration::from_millis(timeout_ms.max(1));
+    let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut stream = if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), dur).ok()?
+    } else {
+        let mut addrs: Vec<SocketAddr> = (trimmed_host, port).to_socket_addrs().ok()?.collect();
+        // Prefer IPv4 so Windows/Linux `localhost` tries 127.0.0.1 before [::1]
+        // when the daemon is bound IPv4-only.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, dur) {
+                connected = Some(s);
+                break;
+            }
+        }
+        connected?
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(dur));
     let _ = stream.set_write_timeout(Some(dur));
@@ -3067,5 +3080,77 @@ pub async fn cmd_eval_ab(args: &[String]) -> i32 {
             );
             code
         }
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::http_get_json_fast;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn http_get_json_fast_prefers_ipv4_localhost_and_returns_none_on_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+                );
+            }
+        });
+
+        let via_ip = http_get_json_fast("127.0.0.1", port, "/ping", 250, None);
+        assert_eq!(
+            via_ip
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "IPv4 literal must connect to an IPv4-only listener"
+        );
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let handle2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+                );
+            }
+        });
+        let via_host = http_get_json_fast("localhost", port2, "/ping", 250, None);
+        assert_eq!(
+            via_host
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "localhost must prefer IPv4 when the daemon is bound 127.0.0.1-only"
+        );
+        let _ = handle.join();
+        let _ = handle2.join();
+
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let t0 = Instant::now();
+        assert!(
+            http_get_json_fast("127.0.0.1", dead_port, "/ping", 150, None).is_none(),
+            "connection refused must surface as None, not a hang"
+        );
+        assert!(
+            t0.elapsed().as_millis() < 800,
+            "refused connect must fail fast, took {:?}",
+            t0.elapsed()
+        );
     }
 }

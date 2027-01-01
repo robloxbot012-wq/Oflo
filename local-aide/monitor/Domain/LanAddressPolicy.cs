@@ -227,6 +227,8 @@ public static class LanAddressPolicy
             || combined.Contains("hyper-v")
             || combined.Contains("vethernet")
             || combined.Contains("wsl")
+            || combined.Contains("docker")
+            || combined.Contains("npcap")
             || combined.Contains("virtualbox")
             || combined.Contains("vmware");
         if (isVirtualNonPhysical)
@@ -240,7 +242,11 @@ public static class LanAddressPolicy
             || combined.Contains("ethernet")
             || combined.Contains("gbe")
             || combined.Contains("lan controller")
-            || combined.Contains("thunderbolt networking"))
+            || combined.Contains("thunderbolt")
+            || combined.Contains("usb gigabit")
+            || combined.Contains("usb 2.5g")
+            || combined.Contains("rtl815")
+            || combined.Contains("ax88179"))
         {
             return (ClusterLinkClass.WiredEthernet, false);
         }

@@ -194,6 +194,16 @@ mod tests {
                 matches!(err, ProtocolError::Io(ref io_e) if io_e.kind() == std::io::ErrorKind::PermissionDenied),
                 "expected PermissionDenied for {blocked_addr}, got {err:?}"
             );
+            assert_eq!(
+                err.diagnostic_code(),
+                "OFLO_ERR_FORBIDDEN_PEER",
+                "blocked peer {blocked_addr} must not be reported as RPC disconnect"
+            );
+            assert!(
+                err.remediation_hint().contains("Tailscale"),
+                "blocked peer hint must mention Tailscale policy, got {}",
+                err.remediation_hint()
+            );
         }
 
         // Server spawn must refuse Tailscale & public bind IPs immediately with PermissionDenied.

@@ -589,7 +589,7 @@ public static class ClusterPromptDiagnostics
 
             errorCode = ReadString(root, "errorCode") ?? ReadString(root, "error_code");
             hint = ReadString(root, "hint");
-            message = ReadString(root, "message");
+            message = ReadString(root, "message") ?? ReadString(root, "detail");
             errorKey = ReadString(root, "code");
             if (root.TryGetProperty("retryable", out var retEl) && (retEl.ValueKind == JsonValueKind.True || retEl.ValueKind == JsonValueKind.False))
                 retryable = retEl.GetBoolean();
@@ -600,13 +600,15 @@ public static class ClusterPromptDiagnostics
                 {
                     string errStr = (errEl.GetString() ?? "").Trim();
                     errorKey ??= errStr;
-                    message ??= errStr;
+                    // Keep a more specific `message`/`detail` (e.g. LanAddressPolicy 403) over the short error key.
+                    if (string.IsNullOrWhiteSpace(message))
+                        message = errStr;
                 }
                 else if (errEl.ValueKind == JsonValueKind.Object)
                 {
                     errorCode ??= ReadString(errEl, "errorCode") ?? ReadString(errEl, "error_code");
                     hint ??= ReadString(errEl, "hint");
-                    message ??= ReadString(errEl, "message");
+                    message ??= ReadString(errEl, "message") ?? ReadString(errEl, "detail");
                     errorKey ??= ReadString(errEl, "code") ?? ReadString(errEl, "type");
                 }
             }

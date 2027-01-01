@@ -410,20 +410,66 @@ const ENDPOINT_COOLDOWN_BASE_SEC: u64 = 2;
 const ENDPOINT_COOLDOWN_MAX_SEC: u64 = 15;
 const SELF_HEAL_REDISCOVERY_INTERVAL_SEC: u64 = 10;
 
+fn reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        let text = e.to_string();
+        if parts.last().map(|p: &String| p.as_str()) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        cur = e.source();
+    }
+    parts.join(" -> ")
+}
+
+fn io_kind_from_reqwest(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        if let Some(ioe) = e.downcast_ref::<std::io::Error>() {
+            return Some(ioe.kind());
+        }
+        cur = e.source();
+    }
+    None
+}
+
 pub fn classify_reqwest_error(err: &reqwest::Error) -> (ConnectionErrorKind, String) {
-    let raw = err.to_string();
+    let raw = reqwest_error_chain(err);
     let lower = raw.to_ascii_lowercase();
-    if err.is_timeout() || lower.contains("timed out") || lower.contains("timeout") {
+    let io_kind = io_kind_from_reqwest(err);
+    if err.is_timeout()
+        || matches!(io_kind, Some(std::io::ErrorKind::TimedOut))
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
         (
             ConnectionErrorKind::Timeout,
             format!("Coordinator connection timed out ({raw})"),
         )
-    } else if lower.contains("connection refused") || lower.contains("actively refused") {
+    } else if matches!(io_kind, Some(std::io::ErrorKind::ConnectionRefused))
+        || lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("os error 111")
+        || lower.contains("os error 10061")
+    {
         (
             ConnectionErrorKind::ConnectionRefused,
             format!("Coordinator refused connection — ensure Oflo cluster daemon (:11438) is running ({raw})"),
         )
     } else if err.is_connect()
+        || matches!(
+            io_kind,
+            Some(
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            )
+        )
         || lower.contains("unreachable")
         || lower.contains("no route")
         || lower.contains("network is down")

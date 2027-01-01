@@ -1990,3 +1990,67 @@ fn resolve_guard_link_class_handles_dual_homed_direct_ethernet_and_blocks_wifi_l
     assert_eq!(wifi_cls, LinkClass::Wifi);
     assert_eq!(wifi_allow, vec!["192.168.1.10".parse::<IpAddr>().unwrap()]);
 }
+
+#[tokio::test]
+async fn classify_reqwest_error_and_http_status_emit_actionable_connection_messages() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let dead_port = {
+        let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+    let err = reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{dead_port}/oflo/cluster/heartbeat"))
+        .send()
+        .await
+        .expect_err("closed port must fail");
+    let (kind, msg) = classify_reqwest_error(&err);
+    assert_eq!(
+        kind,
+        ConnectionErrorKind::ConnectionRefused,
+        "raw={err}; classified={msg}"
+    );
+    assert!(
+        msg.contains("refused") || msg.to_ascii_lowercase().contains("refused"),
+        "expected refused failure message, got {msg}"
+    );
+    assert!(
+        msg.contains("11438") || msg.contains("cluster daemon"),
+        "expected operator hint naming the cluster daemon, got {msg}"
+    );
+
+    let timed = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_millis(80))
+        .build()
+        .unwrap()
+        .get("http://192.0.2.1:9/") // TEST-NET-1, unroutable
+        .send()
+        .await
+        .expect_err("unroutable TEST-NET-1 must fail");
+    let (t_kind, t_msg) = classify_reqwest_error(&timed);
+    assert!(
+        matches!(
+            t_kind,
+            ConnectionErrorKind::Timeout | ConnectionErrorKind::NetworkUnreachable
+        ),
+        "expected timeout or unreachable for TEST-NET-1, got {t_kind:?} ({t_msg})"
+    );
+
+    let (k401, m401) = classify_http_status(StatusCode::UNAUTHORIZED);
+    assert_eq!(k401, ConnectionErrorKind::AuthRejected);
+    assert!(m401.contains("401"));
+    let (k403, m403) = classify_http_status(StatusCode::FORBIDDEN);
+    assert_eq!(k403, ConnectionErrorKind::ForbiddenPolicy);
+    assert!(m403.contains("403"));
+    let (k409, m409) = classify_http_status(StatusCode::CONFLICT);
+    assert_eq!(k409, ConnectionErrorKind::EpochConflict);
+    assert!(m409.contains("409"));
+    let (k500, m500) = classify_http_status(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(k500, ConnectionErrorKind::ServerError);
+    assert!(m500.contains("500"));
+}

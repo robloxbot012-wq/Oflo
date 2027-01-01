@@ -1619,6 +1619,9 @@ impl ProtocolError {
             Self::RemoteError(err) => err.code.diagnostic_code(),
             Self::Timeout { .. } => "OFLO_ERR_RPC_TIMEOUT",
             Self::Io(e) if e.kind() == io::ErrorKind::TimedOut => "OFLO_ERR_RPC_TIMEOUT",
+            Self::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                "OFLO_ERR_FORBIDDEN_PEER"
+            }
             Self::Io(_) => "OFLO_ERR_RPC_DISCONNECTED",
         }
     }
@@ -1642,9 +1645,23 @@ impl ProtocolError {
             Self::Timeout { .. } => {
                 "Remote oflo-rpc worker timed out; check LAN cable/link health and reconnect with a bumped epoch."
             }
-            Self::Io(_) => {
-                "TCP connection to oflo-rpc worker was reset or closed; reconnect with a bumped cluster_epoch."
-            }
+            Self::Io(e) => match e.kind() {
+                io::ErrorKind::TimedOut => {
+                    "Remote oflo-rpc worker timed out; check LAN cable/link health and reconnect with a bumped epoch."
+                }
+                io::ErrorKind::PermissionDenied => {
+                    "Connect oflo-rpc over loopback, RFC1918 LAN, or wired Ethernet Direct (169.254.0.0/16); Tailscale and public IPs are blocked."
+                }
+                io::ErrorKind::ConnectionRefused => {
+                    "oflo-rpc refused the TCP connection; ensure the worker is listening on the expected port and the peer IP is allowed."
+                }
+                io::ErrorKind::NotConnected => {
+                    "oflo-rpc socket is not connected; reconnect with a bumped cluster_epoch."
+                }
+                _ => {
+                    "TCP connection to oflo-rpc worker was reset or closed; reconnect with a bumped cluster_epoch."
+                }
+            },
         }
     }
 
@@ -3055,5 +3072,46 @@ mod tests {
         let decoded_resp: LoadPlanResponse =
             serde_json::from_str(&encoded_resp).expect("deserialize resp");
         assert_eq!(decoded_resp.contract_digest, digest);
+    }
+
+    #[test]
+    fn io_connection_failures_use_distinct_codes_and_hints() {
+        let refused = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert_eq!(refused.diagnostic_code(), "OFLO_ERR_RPC_DISCONNECTED");
+        assert!(refused.is_reconnectable());
+        assert!(
+            refused.remediation_hint().contains("refused"),
+            "refused hint must not claim the socket was reset: {}",
+            refused.remediation_hint()
+        );
+
+        let reset = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        ));
+        assert_eq!(reset.diagnostic_code(), "OFLO_ERR_RPC_DISCONNECTED");
+        assert!(reset.remediation_hint().contains("reset or closed"));
+
+        let timed = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ));
+        assert_eq!(timed.diagnostic_code(), "OFLO_ERR_RPC_TIMEOUT");
+        assert!(timed.remediation_hint().contains("timed out"));
+
+        let forbidden = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Tailscale / CGNAT IP 100.64.0.5 (100.64.0.0/10) is strictly forbidden for OFRP RPC",
+        ));
+        assert_eq!(forbidden.diagnostic_code(), "OFLO_ERR_FORBIDDEN_PEER");
+        assert!(!forbidden.is_reconnectable());
+        assert!(
+            forbidden.remediation_hint().contains("Tailscale"),
+            "permission-denied hint must mention Tailscale policy, got {}",
+            forbidden.remediation_hint()
+        );
     }
 }
