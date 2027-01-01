@@ -142,6 +142,10 @@ fn print_plan_human(geom: &StrataModelGeometry, plan: &StrataTopologyPlan) {
 }
 
 pub async fn run_strata_cli(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp strata <plan|bench|status> [--model <path|preset>] [--topology <server-solo|cluster-server24+host16|host-solo>] [--nvme <gen5|gen4|sata>] [--json]");
+        return 0;
+    }
     let sub = args.first().map(String::as_str).unwrap_or("plan");
     let rest = if args.is_empty() { args } else { &args[1..] };
     let as_json = has_flag(rest, "--json");

@@ -68,7 +68,7 @@ fn main() {
             std::process::exit(cli::cmd_disconnect(&args[1..]));
         }
         "status" => {
-            std::process::exit(cli::cmd_status());
+            std::process::exit(cli::cmd_status(&args[1..]));
         }
         "route" => {
             std::process::exit(cli::cmd_route(&args[1..]));
