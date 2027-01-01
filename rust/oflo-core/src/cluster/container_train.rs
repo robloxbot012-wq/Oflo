@@ -1848,13 +1848,7 @@ pub fn write_private_token_env_file(path: &Path, token: &str) -> std::io::Result
             "Cluster token must be at least 16 characters",
         ));
     }
-    write_atomic(path, &format!("OFLO_CLUSTER_TOKEN={clean}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::path_guard::write_owner_only_file(path, format!("OFLO_CLUSTER_TOKEN={clean}\n").as_bytes())
 }
 
 pub fn write_run_lock_atomic(state_dir: &Path, lock: &ContainerRunLock) -> std::io::Result<PathBuf> {

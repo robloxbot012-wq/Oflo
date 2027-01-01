@@ -485,7 +485,6 @@ pub fn emit_rewrite_input(ev: &NormalizedEvent, patch: HashMap<String, Value>, f
             json!({
                 "hookSpecificOutput": {
                     "hookEventName": native_event_name(&ev.event),
-                    "permissionDecision": "allow",
                     "updatedInput": Value::Object(merged)
                 }
             })
@@ -577,7 +576,6 @@ pub fn emit_allow_hint(ev: &NormalizedEvent, hint: &str) {
         HostId::Claude | HostId::Codex => json!({
             "hookSpecificOutput": {
                 "hookEventName": native_event_name(&ev.event),
-                "permissionDecision": "allow",
                 "additionalContext": hint
             }
         }),

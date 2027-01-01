@@ -21,6 +21,7 @@ pub mod lan_discovery;
 pub mod lan_pairing;
 pub mod lan_policy;
 pub mod models;
+pub mod path_guard;
 pub mod pricing;
 pub mod python_env;
 pub mod resilience;
@@ -96,6 +97,7 @@ pub use graph_cues::{
     GCUE_MAGIC, GCUE_VERSION,
 };
 pub use models::*;
+pub use path_guard::{is_sensitive_write_path, restrict_owner_only_file, write_owner_only_file};
 pub use pricing::ModelPricingService;
 pub use resilience::{
     cleanup_stale_pid_file, is_pid_alive, is_process_alive, probe_port_bindable,

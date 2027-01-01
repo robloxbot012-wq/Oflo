@@ -7,7 +7,7 @@ use crate::zero_llm::{
     apply_text_patches, assert_safe_git_ref, build_compact_diff_summary, build_kv_bounded_cue_hints,
     build_repo_map, cap_for_op, cap_output_bytes, cap_text_to_token_budget, deterministic_distill,
     extract_skeleton, extract_skeletons_batch, extract_str_arg, find_graphify_root, hide_window,
-    is_sensitive_write_path, parse_json_object_loose, read_file_bounded, read_project_guide_topic,
+    canonicalize_deepest_ancestor, is_sensitive_write_path, parse_json_object_loose, read_file_bounded, read_project_guide_topic,
     run_syntax_check, search_directory, select_files_for_investigation, strip_outer_code_fence,
     to_repo_rel_path, write_file_atomic, TextPatch, CAP_READ_SMART, CAP_REPOMAP, CAP_SKELETON,
 };
@@ -450,6 +450,36 @@ impl ToolDispatcher {
         for k in keys {
             self.escalation.record_local_failure(&chat_id, &k);
         }
+    }
+
+    fn confine_workspace_write_path(raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty path".into());
+        }
+        if is_sensitive_write_path(trimmed) {
+            return Err(format!("refused sensitive system/credential path: {trimmed}"));
+        }
+        let ws = PathBuf::from(Self::default_workspace());
+        let canon_ws = fs::canonicalize(&ws)
+            .map_err(|e| format!("invalid workspace {}: {e}", ws.display()))?;
+        let candidate = {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                p
+            } else {
+                canon_ws.join(p)
+            }
+        };
+        let resolved = canonicalize_deepest_ancestor(&candidate)
+            .ok_or_else(|| format!("unresolvable path: {trimmed}"))?;
+        if !resolved.starts_with(&canon_ws) {
+            return Err(format!("refused write outside workspace: {trimmed}"));
+        }
+        if is_sensitive_write_path(&resolved.to_string_lossy()) {
+            return Err(format!("refused sensitive system/credential path: {trimmed}"));
+        }
+        Ok(resolved)
     }
 
     fn default_workspace() -> String {
@@ -1627,12 +1657,13 @@ impl ToolDispatcher {
                 ));
                 continue;
             }
-            if is_sensitive_write_path(&file_path) {
-                error_summaries.push(format!("{file_path}: refused sensitive system/credential path"));
-                continue;
-            }
-
-            let abs_path = PathBuf::from(&file_path);
+            let abs_path = match Self::confine_workspace_write_path(&file_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    error_summaries.push(format!("{file_path}: {e}"));
+                    continue;
+                }
+            };
             if first_dir.is_empty() {
                 if let Some(p) = abs_path.parent() {
                     first_dir = p.to_string_lossy().into_owned();
@@ -2171,14 +2202,16 @@ impl ToolDispatcher {
                 op: "execute:write_file".into(),
             };
         }
-        if is_sensitive_write_path(&target_path) {
-            return ToolCallOutput {
-                is_error: true,
-                text: format!("local_write_file: refused sensitive system/credential path: {target_path}"),
-                op: "execute:write_file".into(),
-            };
-        }
-        let path = PathBuf::from(&target_path);
+        let path = match Self::confine_workspace_write_path(&target_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolCallOutput {
+                    is_error: true,
+                    text: format!("local_write_file: {e}"),
+                    op: "execute:write_file".into(),
+                };
+            }
+        };
         if !overwrite && path.exists() {
             return ToolCallOutput {
                 is_error: true,
@@ -2271,14 +2304,16 @@ impl ToolDispatcher {
                 op: "execute:edit_file".into(),
             };
         }
-        if is_sensitive_write_path(&target_path) {
-            return ToolCallOutput {
-                is_error: true,
-                text: format!("local_edit_file: refused sensitive system/credential path: {target_path}"),
-                op: "execute:edit_file".into(),
-            };
-        }
-        let path = PathBuf::from(&target_path);
+        let path = match Self::confine_workspace_write_path(&target_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolCallOutput {
+                    is_error: true,
+                    text: format!("local_edit_file: {e}"),
+                    op: "execute:edit_file".into(),
+                };
+            }
+        };
         if !path.is_file() {
             return ToolCallOutput {
                 is_error: true,

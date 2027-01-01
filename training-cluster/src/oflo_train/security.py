@@ -165,12 +165,44 @@ def write_token_env_file(path: str | Path, token: str, env_key: str = DEFAULT_TO
     validated = validate_token_format(token)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(f"{env_key}={validated}\n", encoding="utf-8")
+    payload = f"{env_key}={validated}\n".encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(out), flags, 0o600)
     try:
-        os.chmod(out, 0o600)
-    except OSError:
-        pass
+        os.write(fd, payload)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    if os.name != "nt":
+        mode = out.stat().st_mode & 0o777
+        if mode != 0o600:
+            out.unlink(missing_ok=True)
+            raise SecurityError(f"Failed to restrict token env-file permissions on {out}")
+    else:
+        _restrict_windows_owner_only(out)
     return out
+
+
+def _restrict_windows_owner_only(path: Path) -> None:
+    """Drop inherited ACEs and grant the current user read/write only."""
+    user = os.environ.get("USERNAME", "").strip()
+    if not user:
+        path.unlink(missing_ok=True)
+        raise SecurityError("USERNAME is unset; cannot apply owner-only ACL to token env-file")
+    import subprocess
+
+    proc = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        path.unlink(missing_ok=True)
+        raise SecurityError(f"Failed to restrict token env-file ACL on {path}")
 
 
 def compute_hmac(token: str, message: bytes) -> bytes:

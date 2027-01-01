@@ -130,6 +130,12 @@ fn launch_spec_enforces_fixed_ports_env_file_secret_and_outbound_only_n2_workers
     let token_file = tmp.path().join("cluster.env");
     let secret = "deadbeef0123456789abcdef01234567";
     write_private_token_env_file(&token_file, secret).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cluster token env-file must be owner-only");
+    }
 
     // Coordinator Docker NAT spec
     let coord_req = ContainerLaunchRequest {

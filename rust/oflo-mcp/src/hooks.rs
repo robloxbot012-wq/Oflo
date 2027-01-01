@@ -190,6 +190,9 @@ fn extract_file_path(input: &Value) -> String {
         "file_path",
         "filePath",
         "path",
+        "Path",
+        "file",
+        "target_file",
         "SearchPath",
     ] {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
@@ -580,10 +583,11 @@ fn format_hook_stdout(host: HookHost, decision: &HookDecision) -> Value {
     match decision {
         HookDecision::Allow => json!({ "decision": "allow" }),
         HookDecision::AllowWithHint(hint) => match host {
-            HookHost::Claude => json!({
+            // Allow is context-only so the host's own permission prompt still runs.
+            // Emitting permissionDecision:"allow" skips that prompt (and Codex rejects it).
+            HookHost::Claude | HookHost::Codex => json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
                     "additionalContext": hint
                 }
             }),
@@ -837,6 +841,17 @@ mod tests {
             evaluate_write_guard(&ev_auth, &store, &health),
             HookDecision::Allow
         );
+    }
+
+    #[test]
+    fn claude_allow_hint_does_not_emit_permission_decision_allow() {
+        let hint = format_hook_stdout(
+            HookHost::Claude,
+            &HookDecision::AllowWithHint("tip".into()),
+        );
+        let hso = hint.get("hookSpecificOutput").unwrap();
+        assert!(hso.get("permissionDecision").is_none());
+        assert_eq!(hso.get("additionalContext").and_then(Value::as_str), Some("tip"));
     }
 
     #[test]

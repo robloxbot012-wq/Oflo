@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -435,6 +436,8 @@ def test_token_generation_and_loading(tmp_path: Path, monkeypatch: pytest.Monkey
     # Env-file load (OFLO_CLUSTER_TOKEN and OFLO_TRAIN_TOKEN both accepted).
     env_file = write_token_env_file(tmp_path / "cluster.env", tok1)
     assert load_cluster_token(token_file=env_file) == tok1
+    if os.name != "nt":
+        assert (env_file.stat().st_mode & 0o777) == 0o600
 
     legacy_file = tmp_path / "legacy.env"
     legacy_file.write_text(f"OFLO_TRAIN_TOKEN={tok2}\n", encoding="utf-8")

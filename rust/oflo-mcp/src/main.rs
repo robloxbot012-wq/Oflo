@@ -1477,6 +1477,8 @@ mod tests {
         drop(probe);
 
         let tmp = TempDir::new().unwrap();
+        let prev_ws = std::env::var("WORKSPACE_FOLDER").ok();
+        std::env::set_var("WORKSPACE_FOLDER", tmp.path());
         let state_dir = tmp.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
         let target_file = tmp.path().join("src").join("helper.rs");
@@ -1545,6 +1547,10 @@ mod tests {
             !EscalationTracker::new(&state_off).file_path().exists(),
             "auto_escalate_on_failure=false must not record escalations"
         );
+        match prev_ws {
+            Some(v) => std::env::set_var("WORKSPACE_FOLDER", v),
+            None => std::env::remove_var("WORKSPACE_FOLDER"),
+        }
     }
 
     #[test]
@@ -2618,6 +2624,8 @@ mod tests {
         });
 
         let tmp = TempDir::new().unwrap();
+        let prev_ws = std::env::var("WORKSPACE_FOLDER").ok();
+        std::env::set_var("WORKSPACE_FOLDER", tmp.path());
         let state_dir = tmp.path().join("state");
         let repo_dir = tmp.path().join("repo");
         fs::create_dir_all(&state_dir).unwrap();
@@ -2697,6 +2705,10 @@ mod tests {
             );
         }
         srv.abort();
+        match prev_ws {
+            Some(v) => std::env::set_var("WORKSPACE_FOLDER", v),
+            None => std::env::remove_var("WORKSPACE_FOLDER"),
+        }
     }
 
     #[tokio::test]

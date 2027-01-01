@@ -624,58 +624,7 @@ pub(crate) fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
     Some(canon)
 }
 
-fn strip_win_verbatim(s: &str) -> &str {
-    s.strip_prefix(r"\\?\UNC\")
-        .or_else(|| s.strip_prefix(r"\\?\"))
-        .unwrap_or(s)
-}
-
-fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
-    if !raw.starts_with('/') || raw.starts_with("//") {
-        return None;
-    }
-    let mut segs: Vec<&str> = Vec::new();
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                segs.pop();
-            }
-            seg => segs.push(seg),
-        }
-    }
-    Some(format!("/{}", segs.join("/")))
-}
-
-pub fn is_sensitive_write_path(target_path: &str) -> bool {
-    static SENSITIVE_RX: OnceLock<Regex> = OnceLock::new();
-    let rx = SENSITIVE_RX.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.git[\\/]hooks)(?:[\\/]|$)|^[a-z]:[\\/]windows(?:[\\/]|$)|^/(?:etc|bin|sbin|usr|boot|sys|proc)(?:/|$)").unwrap()
-    });
-    let trimmed = target_path.trim();
-    if let Some(posix_norm) = normalize_posix_leading_slash(trimmed) {
-        if rx.is_match(&posix_norm) {
-            return true;
-        }
-    }
-    let abs = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(trimmed)
-    };
-    let lexical = normalize_path_lexical(&abs);
-    if rx.is_match(strip_win_verbatim(&lexical.to_string_lossy())) {
-        return true;
-    }
-    if let Some(canon) = canonicalize_deepest_ancestor(&lexical) {
-        if rx.is_match(strip_win_verbatim(&canon.to_string_lossy())) {
-            return true;
-        }
-    }
-    false
-}
+pub use oflo_core::is_sensitive_write_path;
 
 pub fn assert_safe_git_ref(name: &str, label: &str) -> Result<String, String> {
     let val = name.trim();

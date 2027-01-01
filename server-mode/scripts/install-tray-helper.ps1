@@ -141,6 +141,7 @@ if ($srcConfig) {
     Copy-Item -LiteralPath $srcConfig -Destination $destConfig -Force
 }
 
+Set-HardenedAcl -Path $InstallRoot -AllowUserExecute $true
 Set-HardenedAcl -Path $binDir -AllowUserExecute $true
 Set-HardenedAcl -Path $cfgDir -AllowUserExecute $false
 Set-HardenedAcl -Path $stateDir -AllowUserExecute $false

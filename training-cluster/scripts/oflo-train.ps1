@@ -473,10 +473,17 @@ function New-RestrictedTokenEnvFile {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($envFilePath, "OFLO_CLUSTER_TOKEN=$TokenValue`n", $utf8NoBom)
 
-    # Lock permissions strictly to the current user (remove inherited ACEs).
+    # Lock permissions strictly to the current user (remove inherited ACEs). Fail closed.
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $icaclsExe = Get-Command icacls.exe -ErrorAction SilentlyContinue
-    if ($null -ne $icaclsExe) {
-        $null = & $icaclsExe.Source $envFilePath /inheritance:r /grant:r "$($env:USERNAME):(R,W)" 2>$null
+    if ($null -eq $icaclsExe) {
+        Remove-Item -LiteralPath $envFilePath -Force -ErrorAction SilentlyContinue
+        throw "icacls.exe is required to restrict token env-file permissions"
+    }
+    & $icaclsExe.Source $envFilePath /inheritance:r /grant:r "${identity}:(R,W)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $envFilePath -Force -ErrorAction SilentlyContinue
+        throw "Failed to restrict token env-file permissions on $envFilePath"
     }
     return $envFilePath
 }
@@ -863,9 +870,16 @@ if ($NeedsToken) {
             New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             [System.IO.File]::WriteAllText($generatedPath, $ClusterToken + "`n", $utf8NoBom)
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
             $icaclsExe = Get-Command icacls.exe -ErrorAction SilentlyContinue
-            if ($null -ne $icaclsExe) {
-                $null = & $icaclsExe.Source $generatedPath /inheritance:r /grant:r "$($env:USERNAME):(R,W)" 2>$null
+            if ($null -eq $icaclsExe) {
+                Remove-Item -LiteralPath $generatedPath -Force -ErrorAction SilentlyContinue
+                throw "icacls.exe is required to restrict cluster token file permissions"
+            }
+            & $icaclsExe.Source $generatedPath /inheritance:r /grant:r "${identity}:(R,W)" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Remove-Item -LiteralPath $generatedPath -Force -ErrorAction SilentlyContinue
+                throw "Failed to restrict cluster token file permissions on $generatedPath"
             }
         }
         Write-Host "[oflo-train] Generated 256-bit cluster token at $generatedPath (pass --token-file to Workers; never pass on argv)"

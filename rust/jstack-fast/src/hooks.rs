@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 use memchr::memchr_iter;
 use oflo_core::{
     classify_swarm_brief, decide_route_v2, derive_escalation_key, is_destructive_or_force_git,
-    is_git_zero_llm_only, is_high_risk_path, is_routine_git_push_or_commit, write_atomic_file,
+    is_git_zero_llm_only, is_high_risk_path, is_routine_git_push_or_commit, is_sensitive_write_path,
+    write_atomic_file,
     CalibrationStore, EscalationTracker, GraphCueReader, HookAction, ModelCapabilityProfile,
     RouteDecision, RouteTarget, RoutingConfig, RoutingMode, RuntimeHealth, SwarmTaskClass,
     TaskClass, TaskTier, ToolCallContext,
@@ -1341,7 +1342,16 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
     let lower_tool = tool.to_ascii_lowercase();
 
     let mut fp = String::new();
-    for k in ["Path", "TargetFile", "path", "file_path", "target_file"] {
+    for k in [
+        "Path",
+        "TargetFile",
+        "path",
+        "file_path",
+        "filePath",
+        "AbsolutePath",
+        "file",
+        "target_file",
+    ] {
         if let Some(s) = ev.input.get(k).and_then(Value::as_str) {
             if !s.is_empty() {
                 fp = s.replace('\\', "/");
@@ -1367,6 +1377,13 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
             .and_then(Value::as_str)
             .unwrap_or("");
         let parsed = parse_apply_patch(patch_str);
+        if parsed.files.iter().any(|f| is_sensitive_write_path(f))
+            || (!fp.is_empty() && is_sensitive_write_path(&fp))
+        {
+            return HookOutcome::Deny(
+                "Blocked write to sensitive system or credential path.".into(),
+            );
+        }
         if !parsed.files.is_empty() {
             let all_exempt = parsed
                 .files
@@ -1385,6 +1402,11 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
             (fp.clone(), fast_count_lines(patch_str.as_bytes()), patch_str.len() as u64, paths)
         }
     } else {
+        if !fp.is_empty() && is_sensitive_write_path(&fp) {
+            return HookOutcome::Deny(format!(
+                "Blocked write to sensitive system or credential path: '{fp}'."
+            ));
+        }
         if !fp.is_empty() && (is_path_exempt_by_policy(&fp, true) || is_doc_or_config_ext(&fp)) {
             return HookOutcome::Allow;
         }
@@ -2803,6 +2825,18 @@ mod tests {
             "pre_tool",
         );
         assert_eq!(evaluate_write_guard(&ev_auth_write, &policy), HookOutcome::Allow);
+
+        // Credential/OS paths stay denied even for tiny writes in Medium mode.
+        let ev_ssh_write = parse_normalized_event(
+            &json!({
+                "conversationId": "med-chat-1",
+                "toolCall": { "name": "write_file", "args": { "Path": r"C:\Users\dev\.ssh\authorized_keys", "Content": "ssh-rsa AAAA\n" } }
+            })
+            .to_string(),
+            &["--host".into(), "antigravity".into()],
+            "pre_tool",
+        );
+        assert!(matches!(evaluate_write_guard(&ev_ssh_write, &policy), HookOutcome::Deny(_)));
 
         let _ = fs::remove_dir_all(&tmp);
     }
