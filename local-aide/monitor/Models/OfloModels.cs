@@ -165,12 +165,22 @@ public sealed record RoutingPolicyConfig
         switch (key)
         {
             case "low":
+            case "cloud":
+            case "cloud-first":
+            case "minimal":
                 normalized = "low";
                 return true;
             case "medium":
+            case "med":
+            case "balanced":
+            case "default":
+            case "recommended":
                 normalized = "medium";
                 return true;
             case "aggressive":
+            case "agg":
+            case "max":
+            case "local-first":
                 normalized = "aggressive";
                 return true;
             default:
@@ -180,15 +190,7 @@ public sealed record RoutingPolicyConfig
     }
 
     public static string NormalizeMode(string? raw)
-    {
-        string key = (raw ?? "").Trim().ToLowerInvariant();
-        return key switch
-        {
-            "low" => "low",
-            "aggressive" or "agg" => "aggressive",
-            _ => "medium"
-        };
-    }
+        => TryParseMode(raw, out string normalized) ? normalized : "medium";
 
     public static OffloadRoutingMode ParseEnum(string? raw) => NormalizeMode(raw) switch
     {

@@ -1139,6 +1139,11 @@ public sealed class ClusterUiAndProxyTests
         {
             Cluster = pairedDirect.Cluster with { TransportMode = ClusterTransportMode.EthernetSwitch }
         }));
+        Assert.False(OfloConfigStore.AllowsWiredLinkLocal(pairedDirect with
+        {
+            NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+            Cluster = pairedDirect.Cluster with { TransportMode = ClusterTransportMode.EthernetSwitch }
+        }));
 
         // Tailscale CGNAT 100.64.x.x -> ClientUnpaired (NEVER LocalEngine!)
         Assert.Equal(EngineTargetMode.ClientUnpaired, OfloConfigStore.ResolveEngineTargetMode(unpairedHost with

@@ -110,7 +110,12 @@ namespace LocalAideMonitor.Domain
 
                 case BasicMachineMode.ClientOrHost:
                 {
-                    bool contribute = contributeHardwareOverride ?? (cfg.Role == OfloRole.Cluster ? cfg.Cluster.ContributeHostHardware : false);
+                    // Preserve contribution only when already a Cluster Host. Switching
+                    // from Standalone, LAN Host, or Cluster Server must land as Client
+                    // unless the contribute toggle is used explicitly.
+                    bool alreadyClusterHost = cfg.Role == OfloRole.Cluster && !cfg.Cluster.EffectiveIsServer();
+                    bool contribute = contributeHardwareOverride
+                        ?? (alreadyClusterHost && cfg.Cluster.ContributeHostHardware);
                     return cfg with
                     {
                         Role = contribute ? OfloRole.Cluster : OfloRole.Client,

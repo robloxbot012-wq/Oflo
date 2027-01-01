@@ -106,6 +106,18 @@ public sealed class LiquidGlassAndSettingsTests
         Assert.Equal(OfloRole.Cluster, contribHost.Role);
         Assert.True(contribHost.Cluster.ContributeHostHardware);
         Assert.True(NetworkClusterViewState.Compute(contribHost, isAdvanced: true, hasPairedHost: true).ShowAdvancedRooflineSection);
+
+        // 6. Switching a Multi-Node Main Server to Client/Host must land as Client, not inherit
+        //    the Cluster Server default ContributeHostHardware=true.
+        var serverToClient = NetworkClusterViewState.ApplyMachineMode(serverCluster, BasicMachineMode.ClientOrHost);
+        Assert.Equal(OfloRole.Client, serverToClient.Role);
+        Assert.False(serverToClient.Cluster.Enabled);
+        Assert.False(serverToClient.Cluster.ContributeHostHardware);
+
+        // 7. Re-selecting Client/Host while already a contributing Cluster Host preserves Pool On.
+        var stillContrib = NetworkClusterViewState.ApplyMachineMode(contribHost, BasicMachineMode.ClientOrHost);
+        Assert.Equal(OfloRole.Cluster, stillContrib.Role);
+        Assert.True(stillContrib.Cluster.ContributeHostHardware);
     }
 
     [Fact]
