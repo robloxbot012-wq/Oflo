@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Idempotently ensures Windows Firewall allows Oflo & OfloNode LAN/Cluster traffic across ALL profiles (Private, Public, Domain)
+    Idempotently ensures Windows Firewall allows Oflo & OfloNode LAN/Cluster traffic on the Private profile only,
     scoped strictly to RFC1918 + RFC3927 link-local subnets, and removes any conflicting inbound Block rules for Oflo binaries.
 .PARAMETER CheckOnly
     Read-only check (no admin required). Exits 0 if all required rules are present and no conflicting Block rules exist; exits 2 otherwise.
@@ -26,8 +26,6 @@ $portRules = @(
     @{ Name = 'Oflo Engine (11436)';                   Port = '11436';       Proto = 'TCP' },
     @{ Name = 'Oflo LAN Discovery (11437 UDP)';        Port = '11437';       Proto = 'UDP' },
     @{ Name = 'Oflo Cluster Control Plane (11438)';    Port = '11438';       Proto = 'TCP' },
-    @{ Name = 'Oflo Cluster Helper Draft (11440)';     Port = '11440';       Proto = 'TCP' },
-    @{ Name = 'Oflo Cluster Verifyd (11441)';          Port = '11441';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster Slot Guard (11442)';       Port = '11442';       Proto = 'TCP' },
     @{ Name = 'Oflo Cluster RPC Guard (50052)';        Port = '50052';       Proto = 'TCP' },
     @{ Name = 'Oflo Pipeline Training (29500-29520)';  Port = '29500-29520'; Proto = 'TCP' }
@@ -60,7 +58,7 @@ function Get-ConflictingOfloBlockRules {
 function Get-OfloPortSquatters {
     $squatters = New-Object System.Collections.ArrayList
     $expectedOfloProcPattern = '^(jstack-router|oflo-engine|oflo-rpc|oflo-node|oflo-mcp|oflo-verifyd|oflo|oflonode|ollama|llama-server|rpc-server)$'
-    $tcpPorts = @(11434, 11435, 11436, 11438, 11440, 11441, 11442, 50052)
+    $tcpPorts = @(11434, 11435, 11436, 11438, 11442, 50052)
     $udpPorts = @(11437)
 
     $procNameCache = @{}
@@ -127,7 +125,7 @@ function Test-OfloFirewallReady {
     foreach ($pr in $portRules) {
         $existing = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $existing) { return $false }
-        if ($existing.Enabled -ne 'True' -or $existing.Action -ne 'Allow' -or $existing.Profile -ne 'Any') { return $false }
+        if ($existing.Enabled -ne 'True' -or $existing.Action -ne 'Allow' -or $existing.Profile -ne 'Private') { return $false }
     }
     $conflicts = Get-ConflictingOfloBlockRules
     if ($conflicts.Count -gt 0) { return $false }
@@ -201,7 +199,7 @@ foreach ($br in (Get-ConflictingOfloBlockRules)) {
     }
 }
 
-# 2. Ensure all RFC1918 + link-local Profile=Any inbound port rules (with self-healing recreate on partial/corrupt rule failure)
+# 2. Ensure all RFC1918 + link-local Profile=Private inbound port rules (with self-healing recreate on partial/corrupt rule failure)
 $recreatedRules = 0
 foreach ($pr in $portRules) {
     try {
@@ -214,12 +212,12 @@ foreach ($pr in $portRules) {
                 -Protocol $pr.Proto `
                 -LocalPort $pr.Port `
                 -RemoteAddress $clusterSubnets `
-                -Profile Any `
+                -Profile Private `
                 -Description "Oflo LAN/Cluster allow rule ($($pr.Proto)/$($pr.Port), RFC1918+link-local)" `
                 -ErrorAction Stop | Out-Null
         } else {
             try {
-                Set-NetFirewallRule -DisplayName $pr.Name -Enabled True -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                Set-NetFirewallRule -DisplayName $pr.Name -Enabled True -Profile Private -Action Allow -ErrorAction Stop | Out-Null
                 $existing | Get-NetFirewallAddressFilter -ErrorAction Stop | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction Stop | Out-Null
             } catch {
                 # Self-heal corrupt or mismatched existing rule by removing and recreating cleanly
@@ -231,7 +229,7 @@ foreach ($pr in $portRules) {
                     -Protocol $pr.Proto `
                     -LocalPort $pr.Port `
                     -RemoteAddress $clusterSubnets `
-                    -Profile Any `
+                    -Profile Private `
                     -Description "Oflo LAN/Cluster allow rule ($($pr.Proto)/$($pr.Port), RFC1918+link-local)" `
                     -ErrorAction Stop | Out-Null
                 $recreatedRules++
@@ -275,9 +273,9 @@ foreach ($pn in $progNames) {
     if (-not $foundExe) { continue }
     $existingPf = Get-NetFirewallRule -DisplayName $pn.Rule -ErrorAction SilentlyContinue
     if (-not $existingPf) {
-        New-NetFirewallRule -DisplayName $pn.Rule -Direction Inbound -Action Allow -Program $foundExe -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName $pn.Rule -Direction Inbound -Action Allow -Program $foundExe -RemoteAddress $clusterSubnets -Profile Private -ErrorAction SilentlyContinue | Out-Null
     } else {
-        Set-NetFirewallRule -DisplayName $pn.Rule -Enabled True -Program $foundExe -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        Set-NetFirewallRule -DisplayName $pn.Rule -Enabled True -Program $foundExe -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
         $existingPf | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
     }
 }

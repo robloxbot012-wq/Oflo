@@ -607,17 +607,14 @@ test("GitHub release dependency packager and install-dependencies.ps1 -CheckOnly
   const ids = new Set(report.dependencies.map((d) => d.id));
   for (const expectedId of [
     "oflo_exe",
-    "rust_bins",
+    "oflo_engine",
+    "oflo_rpc",
+    "jstack_router",
+    "oflo_mcp",
+    "oflo_verifyd",
     "server_mode",
-    "training_scripts",
-    "graphify_src",
+    "harnesses_json",
     "vcredist_x64",
-    "nodejs",
-    "git",
-    "ollama",
-    "llama_cpp",
-    "python312",
-    "training_venv",
   ]) {
     assert.ok(ids.has(expectedId), `Missing dependency id in check report: ${expectedId}`);
   }
