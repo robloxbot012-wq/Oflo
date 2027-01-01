@@ -741,6 +741,7 @@ Write-Host '=== 11. Self-Healing Diagnostics, Helper Task Parity & Firewall Veri
 $helperSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\install-tray-helper.ps1') -Raw
 Assert-True -Condition ($helperSrc -match "'Apply-ClusterAppliance'[^`r`n]*-ClusterAppliance") -Message 'install-tray-helper.ps1 passes -ClusterAppliance for Apply-ClusterAppliance task'
 Assert-True -Condition ($helperSrc -match "'Apply-Low'" -and $helperSrc -match "'Apply-Medium'" -and $helperSrc -match "'Apply-Aggressive'") -Message 'install-tray-helper.ps1 includes tier tasks in uninstall list'
+Assert-True -Condition ($helperSrc -match "'Sweep-Processes'") -Message 'install-tray-helper.ps1 registers Sweep-Processes helper task'
 
 $fwSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\configure-firewall.ps1') -Raw
 Assert-True -Condition ($fwSrc -match 'Get-ServerModePortSquatters') -Message 'configure-firewall.ps1 includes port squatter detection'
@@ -749,6 +750,7 @@ Assert-True -Condition ($fwSrc -match 'Set-NetFirewallRule -DisplayName \$ruleNa
 
 $svcSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\service-tuner.ps1') -Raw
 Assert-True -Condition ($svcSrc -match 'Stop-Service -Name \$svc\.Name -Force -ErrorAction Stop') -Message 'service-tuner.ps1 does not swallow Stop-Service failures'
+Assert-True -Condition ($svcSrc -match 'DependentServices') -Message 'service-tuner.ps1 records dependent services stopped by Stop-Service -Force'
 
 $tmpFwState = Join-Path $env:TEMP ("sm-fw-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $tmpFwState -Force | Out-Null

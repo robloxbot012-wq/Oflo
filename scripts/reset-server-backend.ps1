@@ -502,7 +502,8 @@ if (-not $SkipSystemHooks) {
     try { Import-Module ScheduledTasks -WhatIf:$false -ErrorAction SilentlyContinue } catch {}
 
     # 3a. Stop allowlisted Oflo backend processes
-    $directStopNames = @('Oflo', 'LocalAideMonitor', 'oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-mcp', 'oflo-verifyd')
+    # Never blanket-kill oflo-mcp.exe: IDE harnesses keep a stdio MCP server with no daemon/worker args.
+    $directStopNames = @('Oflo', 'LocalAideMonitor', 'oflo-engine', 'oflo-rpc', 'jstack-router', 'oflo-verifyd')
     foreach ($procName in $directStopNames) {
         $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
         foreach ($pr in $procs) {
@@ -535,6 +536,13 @@ if (-not $SkipSystemHooks) {
             }
         }
 
+        if ($wpName -eq 'oflo-mcp.exe') {
+            if ($wpCmd -match '\b(daemon|cluster-daemon|worker|agent-worker|switch-engine)\b') {
+                $shouldStop = $true
+                $reason = 'oflo-mcp backend worker/daemon'
+            }
+        }
+
         if ($shouldStop) {
             if ($PSCmdlet.ShouldProcess("$($wp.Name) (PID $wpId, $reason)", 'Stop process')) {
                 try {
@@ -552,7 +560,7 @@ if (-not $SkipSystemHooks) {
     $allTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
     foreach ($task in $allTasks) {
         $fullTaskPath = "$($task.TaskPath)$($task.TaskName)"
-        if ($fullTaskPath -match '^\\(LocalAide|Oflo|JStack)') {
+        if ($fullTaskPath -match '^\\(LocalAide|Oflo|JStack)' -or $task.TaskName -eq 'ServerModeRamGuard') {
             if ($PSCmdlet.ShouldProcess($fullTaskPath, 'Unregister scheduled task')) {
                 try {
                     Unregister-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Confirm:$false -ErrorAction Stop

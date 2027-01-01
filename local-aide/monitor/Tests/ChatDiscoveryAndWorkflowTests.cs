@@ -247,4 +247,15 @@ public sealed class ChatDiscoveryAndWorkflowTests
             try { Directory.Delete(tmp, true); } catch { }
         }
     }
+
+    [Fact]
+    public void LocalAgentStopService_KillsOnlyVerifiedAgentWorkers()
+    {
+        Assert.True(LocalAgentStopService.IsKillableLocalAgentProcess("oflo-mcp", @"C:\Oflo\oflo-mcp.exe agent-worker --job-file C:\state\agents\la-1.json"));
+        Assert.False(LocalAgentStopService.IsKillableLocalAgentProcess("oflo-mcp", @"C:\Oflo\oflo-mcp.exe"));
+        Assert.False(LocalAgentStopService.IsKillableLocalAgentProcess("oflo-mcp", @"C:\Oflo\oflo-mcp.exe daemon --port 11438"));
+        Assert.True(LocalAgentStopService.IsKillableLocalAgentProcess("node", @"node local-agent-runner.mjs --job-file job.json"));
+        Assert.False(LocalAgentStopService.IsKillableLocalAgentProcess("node", @"node C:\Program Files\cursor\resources\app\extensions\node_modules\..."));
+        Assert.False(LocalAgentStopService.IsKillableLocalAgentProcess("python", "python continuous_trainer.py"));
+    }
 }

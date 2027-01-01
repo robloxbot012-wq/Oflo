@@ -111,6 +111,19 @@ if ($Apply) {
                     continue
                 }
 
+                $dependentRunning = New-Object 'System.Collections.Generic.List[string]'
+                try {
+                    foreach ($dep in @($svc.DependentServices)) {
+                        if ($null -eq $dep) { continue }
+                        $depName = [string]$dep.Name
+                        if ([string]::IsNullOrWhiteSpace($depName)) { continue }
+                        if (Test-ProtectedService -ServiceName $depName -Config $cfg) { continue }
+                        if ($dep.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                            $dependentRunning.Add($depName)
+                        }
+                    }
+                } catch {}
+
                 try {
                     Stop-Service -Name $svc.Name -Force -ErrorAction Stop
                     if (-not $stoppedList.Contains([string]$svc.Name)) {
@@ -119,6 +132,15 @@ if ($Apply) {
                     }
                     $newlyStopped.Add([string]$svc.Name)
                     $changes++
+                    foreach ($depName in $dependentRunning) {
+                        if (-not $stoppedList.Contains([string]$depName)) {
+                            $stoppedList.Add([string]$depName)
+                            $baselineDirty = $true
+                        }
+                        if (-not $newlyStopped.Contains([string]$depName)) {
+                            $newlyStopped.Add([string]$depName)
+                        }
+                    }
                 } catch {
                     $warnings.Add("Could not runtime-stop service '$($svc.Name)': $_")
                 }
@@ -158,7 +180,11 @@ if ($Restore) {
             }
             foreach ($svcName in $toRestore) {
                 $svcKey = $svcName.ToLowerInvariant()
-                if (-not $svcByLower.ContainsKey($svcKey)) { continue }
+                if (-not $svcByLower.ContainsKey($svcKey)) {
+                    $warnings.Add("Could not find service '$svcName' during restore; leaving it queued.")
+                    $stillStopped.Add([string]$svcName)
+                    continue
+                }
                 $svcObj = $svcByLower[$svcKey]
 
                 if ($simOnly) {
@@ -176,6 +202,27 @@ if ($Restore) {
                 } catch {
                     $warnings.Add("Could not restart service '$svcName': $_")
                     $stillStopped.Add([string]$svcName)
+                }
+            }
+            if (-not $simOnly -and $stillStopped.Count -gt 0) {
+                $retry = @($stillStopped.ToArray())
+                $stillStopped.Clear()
+                foreach ($svcName in $retry) {
+                    try {
+                        $svcRetry = Get-Service -Name $svcName -ErrorAction Stop
+                        try {
+                            if ($svcRetry.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                                Start-Service -Name $svcName -ErrorAction Stop
+                            }
+                            $changes++
+                            $baselineDirty = $true
+                        } finally {
+                            $svcRetry.Dispose()
+                        }
+                    } catch {
+                        $warnings.Add("Could not restart service '$svcName' on retry: $_")
+                        $stillStopped.Add([string]$svcName)
+                    }
                 }
             }
         } finally {

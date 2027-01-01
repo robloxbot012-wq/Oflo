@@ -2813,8 +2813,9 @@ impl ToolDispatcher {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 hide_window(&mut cmd);
-                if cmd.spawn().is_ok() {
+                if let Ok(child) = cmd.spawn() {
                     spawned = true;
+                    record_spawned_agent_pid(&job_file, child.id());
                 }
             }
             if !spawned && runner_js.is_file() {
@@ -2826,7 +2827,9 @@ impl ToolDispatcher {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 hide_window(&mut cmd);
-                let _ = cmd.spawn();
+                if let Ok(child) = cmd.spawn() {
+                    record_spawned_agent_pid(&job_file, child.id());
+                }
             }
 
             launched.push(json!({
@@ -3176,6 +3179,30 @@ fn wants_deep_analysis(prompt: &str) -> bool {
     ]
     .iter()
     .any(|kw| low.contains(kw))
+}
+
+fn record_spawned_agent_pid(job_file: &Path, pid: u32) {
+    let Ok(raw) = fs::read_to_string(job_file) else {
+        return;
+    };
+    let Ok(mut state) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("pid".into(), json!(pid));
+        let host = env::var("COMPUTERNAME")
+            .or_else(|_| env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "localhost".to_string());
+        obj.entry("sourceHost".to_string()).or_insert(json!(host));
+        obj.insert(
+            "updatedAt".into(),
+            json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+    }
+    let _ = write_file_atomic(
+        job_file,
+        &(serde_json::to_string_pretty(&state).unwrap_or_default() + "\n"),
+    );
 }
 
 fn run_program(exe: &str, args: &[&str], cwd: Option<&Path>) -> Result<(i32, String, String), String> {

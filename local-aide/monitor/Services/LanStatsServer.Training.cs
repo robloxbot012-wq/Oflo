@@ -1256,6 +1256,15 @@ public sealed partial class LanStatsServer
                 try
                 {
                     using var proc = Process.GetProcessById(pid);
+                    string trainName = (proc.ProcessName ?? "").Trim();
+                    if (!trainName.Equals("python", StringComparison.OrdinalIgnoreCase)
+                        && !trainName.Equals("pythonw", StringComparison.OrdinalIgnoreCase)
+                        && !trainName.Equals("pwsh", StringComparison.OrdinalIgnoreCase)
+                        && !trainName.Equals("powershell", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SweepLingeringTrainingPython();
+                        return ("409 Conflict", JsonSerializer.Serialize(new { ok = false, error = $"Refusing to kill PID {pid} ({trainName}); not a training process." }));
+                    }
                     proc.Kill(entireProcessTree: true);
                 }
                 catch (ArgumentException) { }

@@ -188,25 +188,36 @@ New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWo
 New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
 Write-Host "Registered Windows Apps entry: Oflo v$DisplayVersion ($uninstallKey)"
 
-# 5. Add Private-profile LAN inbound firewall rules when elevated (used in GPU SERVER mode)
+# 5. Add LAN inbound firewall rules when elevated (used in GPU SERVER / cluster mode)
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$ensureFw = Join-Path $PSScriptRoot 'ensure-oflo-firewall.ps1'
 if ($isAdmin) {
-    $privateSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
-    $rules = @(
-        @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
-        @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
-        @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 }
-    )
-    foreach ($r in $rules) {
-        $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
-        if (-not $existingRule) {
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress $privateSubnets -Action Allow -Profile Private | Out-Null
-            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (RFC1918 + 169.254/16 on Private profile)."
-        } else {
-            Set-NetFirewallRule -DisplayName $r.Name -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
-            $existingRule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $privateSubnets -ErrorAction SilentlyContinue | Out-Null
+    if (Test-Path -LiteralPath $ensureFw) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ensureFw
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "ensure-oflo-firewall.ps1 exited with code $LASTEXITCODE."
+        }
+    } else {
+        $privateSubnets = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')
+        $rules = @(
+            @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
+            @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
+            @{ Name = 'Oflo Engine LAN TCP 11436'; Proto = 'TCP'; Port = 11436 },
+            @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 },
+            @{ Name = 'Oflo Cluster Control LAN TCP 11438'; Proto = 'TCP'; Port = 11438 },
+            @{ Name = 'Oflo Cluster RPC LAN TCP 50052'; Proto = 'TCP'; Port = 50052 }
+        )
+        foreach ($r in $rules) {
+            $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
+            if (-not $existingRule) {
+                New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress $privateSubnets -Action Allow -Profile Private | Out-Null
+                Write-Host "Added Windows Firewall inbound rule: $($r.Name) (RFC1918 + 169.254/16 on Private profile)."
+            } else {
+                Set-NetFirewallRule -DisplayName $r.Name -Profile Private -Action Allow -ErrorAction SilentlyContinue | Out-Null
+                $existingRule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $privateSubnets -ErrorAction SilentlyContinue | Out-Null
+            }
         }
     }
 } else {
-    Write-Host "Note: When running this PC as an Oflo GPU SERVER, run this script once as Administrator (or allow inbound TCP 11434/11435 and UDP 11437 on Private networks) so LAN Client PCs can connect."
+    Write-Host "Note: When running this PC as an Oflo GPU SERVER, run this script once as Administrator (or run scripts/ensure-oflo-firewall.ps1) so LAN Client PCs can connect on TCP 11434/11435/11436/11438/50052 and UDP 11437."
 }
