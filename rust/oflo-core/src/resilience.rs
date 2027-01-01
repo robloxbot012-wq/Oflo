@@ -13,6 +13,8 @@
 //! - [`CachedJsonFile`]: `(mtime, len)`-cached JSON file wrapper with backup recovery.
 //! - [`with_file_lock`] & [`is_pid_alive`]: cross-process advisory lockfile with PID-liveness-verified
 //!   stale lock reaping.
+//! - [`replace_file_atomic`]: Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` / Unix `rename`
+//!   that replaces `<target>` without pre-deleting it.
 
 use rand::Rng;
 use serde::de::DeserializeOwned;
@@ -324,6 +326,15 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
+}
+
+/// Atomically replaces `dst` with `src` without pre-deleting `dst`.
+///
+/// Windows uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` with bounded
+/// retry; Unix uses `fs::rename`. Callers MUST leave any existing destination in place until this
+/// succeeds so a crash cannot erase the previous good file.
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    atomic_replace_file(src, dst)
 }
 
 /// Atomically writes `content` to `path`, first rotating an existing valid `<target>` to
@@ -694,11 +705,16 @@ fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(lock_path).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pid=") {
-            if let Ok(pid) = rest.trim().parse::<u32>() {
-                if pid > 0 {
-                    return Some(pid);
-                }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = trimmed
+            .strip_prefix("pid=")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Ok(pid) = candidate.parse::<u32>() {
+            if pid > 0 {
+                return Some(pid);
             }
         }
     }
@@ -1422,6 +1438,28 @@ mod tests {
         assert!(!lock_path.exists(), "RAII LockGuard must remove lockfile on drop");
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn replace_file_atomic_overwrites_existing_destination() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dst = tmp.path().join("dst.bin");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dst, b"old-bytes").unwrap();
+        replace_file_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-bytes");
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn with_file_lock_parses_bare_numeric_pid_lockfiles() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("bare.lock");
+        fs::write(&lock_path, "4294967290\n").unwrap();
+        let ran = with_file_lock(&lock_path, || true);
+        assert!(ran);
+        assert!(!lock_path.exists());
     }
 
     #[test]

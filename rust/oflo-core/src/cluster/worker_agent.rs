@@ -223,15 +223,19 @@ pub fn try_stage_from_local_ollama_blobs(
                     continue;
                 }
             }
-            if dest_path.exists() {
-                let _ = fs::remove_file(dest_path);
-            }
-            if fs::hard_link(&cand, dest_path).is_ok() {
+            let tmp = dest_path.with_extension(format!(
+                "{}.tmp-{}",
+                dest_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("bin"),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let staged = fs::hard_link(&cand, &tmp).is_ok() || fs::copy(&cand, &tmp).is_ok();
+            if staged && crate::resilience::replace_file_atomic(&tmp, dest_path).is_ok() {
                 return Some(cand);
             }
-            if fs::copy(&cand, dest_path).is_ok() {
-                return Some(cand);
-            }
+            let _ = fs::remove_file(&tmp);
         }
     }
     None
@@ -1535,8 +1539,13 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
             .zip(fs::metadata(src).ok())
             .is_none_or(|(d, s)| d.len() != s.len());
         if needs_link {
-            let _ = fs::remove_file(&dst);
-            if fs::hard_link(src, &dst).is_err() && fs::copy(src, &dst).is_err() {
+            let tmp = dst.with_extension(format!(
+                "gguf.tmp-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let staged = fs::hard_link(src, &tmp).is_ok() || fs::copy(src, &tmp).is_ok();
+            if !staged || crate::resilience::replace_file_atomic(&tmp, &dst).is_err() {
+                let _ = fs::remove_file(&tmp);
                 return Some(split_shards[0].0.clone());
             }
         }

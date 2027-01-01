@@ -100,7 +100,8 @@ pub use pricing::ModelPricingService;
 pub use resilience::{
     cleanup_stale_pid_file, is_pid_alive, is_process_alive, probe_port_bindable,
     read_json_or_restore_backup, remediate_port_squatter, spawn_child_pipe_drainers,
-    write_atomic_file_safe, write_atomic_with_backup, write_pid_file, CachedJsonFile,
+    replace_file_atomic, write_atomic_file_safe, write_atomic_with_backup, write_pid_file,
+    CachedJsonFile,
     CircuitBreaker, CircuitState, CrashWatchdog, CrashWatchdogConfig, CrashWatchdogSnapshot,
     PidFileCleanupResult, PipeRingBuffer, PortRemediationOutcome, PortSquatterProcess,
     TrainingLockState, WatchdogDecision,

@@ -1,5 +1,5 @@
 use crate::models::OfloSecrets;
-use crate::resilience::{backup_path_for, strip_utf8_bom};
+use crate::resilience::{backup_path_for, strip_utf8_bom, write_atomic_file_safe};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -152,47 +152,13 @@ pub fn load_secrets_file(path: &Path) -> OfloSecrets {
     if backup.is_file() {
         if let Ok(bak_encrypted) = fs::read(&backup) {
             if let Some(parsed) = parse_secrets_bytes(&bak_encrypted) {
+                // Restore the primary so later readers do not keep hitting corrupt bytes.
+                let _ = write_atomic_file_safe(path, &bak_encrypted);
                 return parsed;
             }
         }
     }
     OfloSecrets::default()
-}
-
-#[cfg(windows)]
-fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-
-    for attempt in 0..4 {
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if attempt < 3 {
-            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1) as u64));
-        } else {
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::rename(src, dst)
 }
 
 pub fn save_secrets_file(path: &Path, secrets: &OfloSecrets) -> io::Result<()> {
@@ -202,41 +168,9 @@ pub fn save_secrets_file(path: &Path, secrets: &OfloSecrets) -> io::Result<()> {
     let plain = serde_json::to_vec(secrets)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let encrypted = protect_bytes(&plain)?;
-    let unique = format!(
-        "{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("oflo-secrets.bin"),
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp = path
-        .parent()
-        .map(|p| p.join(&unique))
-        .unwrap_or_else(|| std::path::PathBuf::from(&unique));
-    fs::write(&tmp, &encrypted)?;
-    if let Err(err) = atomic_replace_file(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
+    write_atomic_file_safe(path, &encrypted)?;
     let backup = backup_path_for(path);
-    let bak_tmp_name = format!(
-        "{}.{}.{}.tmp",
-        backup
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("oflo-secrets.bin.bak"),
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let bak_tmp = backup
-        .parent()
-        .map(|p| p.join(&bak_tmp_name))
-        .unwrap_or_else(|| std::path::PathBuf::from(&bak_tmp_name));
-    if fs::write(&bak_tmp, &encrypted).is_ok() && atomic_replace_file(&bak_tmp, &backup).is_err() {
-        let _ = fs::remove_file(&bak_tmp);
-    }
+    let _ = write_atomic_file_safe(&backup, &encrypted);
     Ok(())
 }
 
@@ -298,5 +232,9 @@ mod tests {
             recovered.extra_fields.get("futureSecret").and_then(|v| v.as_str()),
             Some("keep-me")
         );
+        // Recovery must also rewrite the primary so later raw readers see valid bytes.
+        let restored_primary = load_secrets_file(&path);
+        assert_eq!(restored_primary.paired_host_token, recovered.paired_host_token);
+        assert_ne!(fs::read(&path).unwrap(), b"corrupt-bytes");
     }
 }

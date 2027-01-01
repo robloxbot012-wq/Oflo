@@ -814,15 +814,13 @@ impl RoundState {
 }
 
 fn write_json_atomic(path: &Path, json: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("Failed renaming {}: {e}", path.display()))
+    crate::resilience::write_atomic_str_safe(path, json)
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::resilience::write_atomic_file_safe(path, bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
 fn extract_port_from_url(url: &str) -> Option<u16> {
@@ -2094,14 +2092,8 @@ impl TrainRoundCoordinator {
             format!("delta-{safe_id}.bin")
         };
         let file_path = round_dir.join(&file_name);
-        let tmp_path = round_dir.join(format!("{file_name}.tmp"));
-        fs::write(&tmp_path, payload_bytes)
+        write_bytes_atomic(&file_path, payload_bytes)
             .map_err(|e| RoundDeltaError::BadRequest(format!("Failed writing delta: {e}")))?;
-        if file_path.exists() {
-            let _ = fs::remove_file(&file_path);
-        }
-        fs::rename(&tmp_path, &file_path)
-            .map_err(|e| RoundDeltaError::BadRequest(format!("Failed committing delta: {e}")))?;
 
         let updated_ema_steps = meta.observed_steps_per_sec.map(|obs| {
             let mut ema = self
@@ -2463,12 +2455,8 @@ impl TrainRoundCoordinator {
         let round_dir = self.storage_dir.join(format!("round-{round}"));
         fs::create_dir_all(&round_dir).map_err(|e| format!("Failed creating checkpoint dir: {e}"))?;
         let cp_path = round_dir.join(format!("merged-round-{round}.bin"));
-        let tmp_path = round_dir.join(format!("merged-round-{round}.bin.tmp"));
-        fs::write(&tmp_path, bytes).map_err(|e| format!("Failed writing checkpoint: {e}"))?;
-        if cp_path.exists() {
-            let _ = fs::remove_file(&cp_path);
-        }
-        fs::rename(&tmp_path, &cp_path).map_err(|e| format!("Failed committing checkpoint: {e}"))?;
+        write_bytes_atomic(&cp_path, bytes)
+            .map_err(|e| format!("Failed writing checkpoint: {e}"))?;
         let existing_sidecar = self
             .checkpoints
             .lock()
@@ -2660,14 +2648,8 @@ impl TrainRoundCoordinator {
         let round_dir = self.storage_dir.join(format!("round-{round}"));
         fs::create_dir_all(&round_dir).map_err(|e| format!("Failed creating checkpoint dir: {e}"))?;
         let sidecar_path = round_dir.join(format!("merged-round-{round}.bin.zst"));
-        let tmp_path = round_dir.join(format!("merged-round-{round}.bin.zst.tmp"));
-        fs::write(&tmp_path, zstd_bytes)
+        write_bytes_atomic(&sidecar_path, zstd_bytes)
             .map_err(|e| format!("Failed writing checkpoint sidecar: {e}"))?;
-        if sidecar_path.exists() {
-            let _ = fs::remove_file(&sidecar_path);
-        }
-        fs::rename(&tmp_path, &sidecar_path)
-            .map_err(|e| format!("Failed committing checkpoint sidecar: {e}"))?;
 
         let mut canonical_raw_sha = raw_sha256
             .map(str::trim)
@@ -3817,5 +3799,22 @@ mod tests {
         let snap2 = coord.monotonic_guard_snapshot();
         assert_eq!(snap2.current_stack_sps, Some(14.5));
         assert_eq!(snap2.monotonic_speedup_pct, Some(45.0));
+    }
+
+    #[test]
+    fn checkpoint_overwrite_replaces_existing_file_without_dropping_it_first() {
+        let tmp = tempdir().unwrap();
+        let coord = TrainRoundCoordinator::new(tmp.path());
+        coord
+            .store_checkpoint(1, vec!["server-pc".into()], 10, b"ckpt-v1")
+            .unwrap();
+        let path = tmp.path().join("round-1").join("merged-round-1.bin");
+        assert_eq!(fs::read(&path).unwrap(), b"ckpt-v1");
+
+        coord
+            .store_checkpoint(1, vec!["server-pc".into()], 10, b"ckpt-v2-longer")
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ckpt-v2-longer");
+        assert!(path.is_file(), "overwrite must leave a readable checkpoint");
     }
 }

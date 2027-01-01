@@ -183,19 +183,7 @@ pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("bin")
-    ));
-    fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::resilience::write_atomic_file_safe(path, bytes)
 }
 
 #[allow(dead_code)]
@@ -4467,10 +4455,12 @@ impl ClusterSupervisorState {
                             serde_json::Value::String(gguf_lora_path.to_string_lossy().into_owned()),
                         );
                         obj.insert("loraScale".to_string(), serde_json::json!(1.0));
-                        let _ = fs::write(
-                            &engine_cfg_path,
-                            serde_json::to_string_pretty(&doc).unwrap_or_default(),
-                        );
+                        if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+                            let _ = crate::resilience::write_atomic_str_safe(
+                                &engine_cfg_path,
+                                &serialized,
+                            );
+                        }
                     }
                 }
             }
@@ -10705,10 +10695,12 @@ async fn handle_backend_training_supervisor_start(
         "coordinatorUrl": coordinator_url,
         "logPath": log_path.to_string_lossy(),
     });
-    let _ = fs::write(
-        state_dir.join("run-lock.json"),
-        serde_json::to_string_pretty(&lock_payload).unwrap_or_default(),
-    );
+    if let Ok(serialized) = serde_json::to_string_pretty(&lock_payload) {
+        let _ = crate::resilience::write_atomic_str_safe(
+            &state_dir.join("run-lock.json"),
+            &serialized,
+        );
+    }
 
     {
         let mut guard = st

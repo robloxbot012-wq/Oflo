@@ -291,7 +291,7 @@ impl ArtifactRelayStore {
                 .root_dir
                 .join(format!("{sha}.tmp-{}", uuid::Uuid::new_v4().simple()));
             fs::copy(src_path, &tmp).map_err(|e| format!("Failed copying artifact: {e}"))?;
-            fs::rename(&tmp, &dst).map_err(|e| {
+            crate::resilience::replace_file_atomic(&tmp, &dst).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
                 format!("Failed moving artifact into place: {e}")
             })?;
@@ -309,7 +309,7 @@ impl ArtifactRelayStore {
                 .root_dir
                 .join(format!("{sha}.tmp-{}", uuid::Uuid::new_v4().simple()));
             fs::write(&tmp, bytes).map_err(|e| format!("Failed writing artifact: {e}"))?;
-            fs::rename(&tmp, &dst).map_err(|e| {
+            crate::resilience::replace_file_atomic(&tmp, &dst).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
                 format!("Failed committing artifact: {e}")
             })?;
@@ -417,10 +417,7 @@ pub async fn download_and_verify_artifact(
         ));
     }
 
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
-    }
-    fs::rename(&tmp, dest_path).map_err(|e| {
+    crate::resilience::replace_file_atomic(&tmp, dest_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
     })?;

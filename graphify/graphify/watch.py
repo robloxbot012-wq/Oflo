@@ -170,7 +170,7 @@ def _write_build_config(
             config["gitignore"] = gitignore
         if code_only is not None:
             config["code_only"] = code_only
-        path.write_text(json.dumps(config), encoding="utf-8")
+        write_text_atomic(path, json.dumps(config))
     except OSError:
         pass
 
@@ -2991,9 +2991,7 @@ def _write_build_state(out: Path, state: dict, *, full_clean: bool) -> None:
         "html_present": (out / "graph.html").exists(),
     }
     try:
-        (out / _BUILD_STATE_NAME).write_text(
-            json.dumps(payload, sort_keys=True), encoding="utf-8"
-        )
+        write_text_atomic(out / _BUILD_STATE_NAME, json.dumps(payload, sort_keys=True))
     except OSError:
         pass
 
@@ -4167,21 +4165,15 @@ def _rebuild_code_inner(
                 _backup(out)
                 # Atomic replace via tmp file, matching the clustered path: a
                 # crash mid-write must not leave a truncated graph.json.
-                # os_replace_with_fallback, not a plain Path.replace (#2689):
-                # this function just read existing_graph a few lines up, and
-                # on a VMware HGFS shared folder a replace over a destination
-                # read earlier in the same process raises PermissionError
-                # even on the same drive.
-                graph_tmp = out / ".graph.tmp.json"
-                graph_tmp.write_text(candidate_graph_text, encoding="utf-8")
-                os_replace_with_fallback(graph_tmp, existing_graph)
+                write_text_atomic(existing_graph, candidate_graph_text)
 
             # Write the scan root only after the candidate graph is accepted,
             # so a refused shrink cannot mismatch graph and marker. See
             # _graphify_root_marker_value for why this isn't always the raw
             # caller-supplied value (#3375).
-            (out / ".graphify_root").write_text(
-                _graphify_root_marker_value(watch_path), encoding="utf-8"
+            write_text_atomic(
+                out / ".graphify_root",
+                _graphify_root_marker_value(watch_path),
             )
 
             try:
@@ -4486,8 +4478,9 @@ def _rebuild_code_inner(
 
         # See _graphify_root_marker_value for why this isn't always the raw
         # caller-supplied value (#3375).
-        (out / ".graphify_root").write_text(
-            _graphify_root_marker_value(watch_path), encoding="utf-8"
+        write_text_atomic(
+            out / ".graphify_root",
+            _graphify_root_marker_value(watch_path),
         )
 
         try:
