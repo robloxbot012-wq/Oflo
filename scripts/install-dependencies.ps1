@@ -200,6 +200,10 @@ $bundledChecks = @(
     @{ Id = "jstack_router"; Name = "Oflo LAN Router (jstack-router.exe)"; Paths = @((Join-Path $InstallRoot "rust\bin\jstack-router.exe"), (Join-Path $InstallRoot "jstack-router.exe")) },
     @{ Id = "oflo_mcp"; Name = "Oflo MCP Server (oflo-mcp.exe)"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-mcp.exe"), (Join-Path $InstallRoot "oflo-mcp.exe")) },
     @{ Id = "oflo_verifyd"; Name = "Oflo Lossless Verifier (oflo-verifyd.exe)"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-verifyd.exe"), (Join-Path $InstallRoot "oflo-verifyd.exe")) },
+    @{ Id = "jstack_fast"; Name = "Oflo Hook Runner (jstack-fast.exe)"; Paths = @((Join-Path $InstallRoot "rust\bin\jstack-fast.exe"), (Join-Path $InstallRoot "jstack-fast.exe")) },
+    @{ Id = "oflo_bench"; Name = "Oflo Benchmark Harness (oflo-bench.exe)"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-bench.exe"), (Join-Path $InstallRoot "oflo-bench.exe")) },
+    @{ Id = "graph_engine_dll"; Name = "Native Graph Engine (jstack_graph_engine.dll)"; Paths = @((Join-Path $InstallRoot "rust\bin\jstack_graph_engine.dll"), (Join-Path $InstallRoot "jstack_graph_engine.dll"), (Join-Path $InstallRoot "local-aide\monitor\rust-engine\target\release\jstack_graph_engine.dll")) },
+    @{ Id = "cuda_fatbins"; Name = "Multi-Arch CUDA Fatbins"; Paths = @((Join-Path $InstallRoot "rust\bin\fatbins"), (Join-Path $InstallRoot "fatbins"), (Join-Path $InstallRoot "cuda\build\fatbins"), (Join-Path $InstallRoot "cuda\fatbins")) },
     @{ Id = "server_mode"; Name = "GPU Server Mode Toolkit"; Paths = @((Join-Path $InstallRoot "server-mode\server-mode.ps1")) },
     @{ Id = "harnesses_json"; Name = "IDE Harness Registry (harnesses.json)"; Paths = @((Join-Path $InstallRoot "harnesses.json")) }
 )
@@ -381,4 +385,7 @@ if ($Json) {
     }
 }
 
+if ($missingCount -gt 0) {
+    exit 1
+}
 exit 0

@@ -1,4 +1,5 @@
 # Build & package outputs
+cuda/build/
 **/bin/
 !/bin/
 obj/

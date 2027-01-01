@@ -94,9 +94,9 @@ if (-not $SkipRustBuild) {
     }
 } else {
     Write-Host '[1/4] Skipping Rust build (-SkipRustBuild).' -ForegroundColor DarkGray
-    if (-not (Test-Path -LiteralPath $RustEngineDll)) {
-        Write-Warning "Native graph engine DLL not found at $RustEngineDll. WPF Oflo.exe will publish without embedded jstack_graph_engine.dll unless scripts/build-rust.ps1 is run."
-    }
+}
+if (-not (Test-Path -LiteralPath $RustEngineDll)) {
+    throw "Native graph engine DLL not found at $RustEngineDll. Run scripts/build-rust.ps1 first."
 }
 
 if (-not (Test-Path -LiteralPath $MonitorCsproj)) {

@@ -148,6 +148,9 @@ $graphDll = @(
     (Join-Path $RepoRoot "local-aide\monitor\rust-engine\target\release\jstack_graph_engine.dll"),
     (Join-Path $RepoRoot "local-aide\monitor\bin\Release\net6.0-windows\win-x64\jstack_graph_engine.dll")
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $graphDll) {
+    throw "jstack_graph_engine.dll not found. Run scripts\build-rust.ps1 first."
+}
 
 if (Test-Path -LiteralPath $OutputDir) { Remove-Item -LiteralPath $OutputDir -Recurse -Force }
 $stageOflo = Join-Path $OutputDir "_stage_oflo"
@@ -180,9 +183,7 @@ foreach ($rb in $requiredRustBins) {
     }
     [void](Copy-FileSafe $srcRb (Join-Path $stageOflo "rust\bin\$rb"))
 }
-if ($graphDll) {
-    [void](Copy-FileSafe $graphDll (Join-Path $stageOflo "rust\bin\jstack_graph_engine.dll"))
-}
+[void](Copy-FileSafe $graphDll (Join-Path $stageOflo "rust\bin\jstack_graph_engine.dll"))
 
 # Multi-arch CUDA fatbins (common, sm120, sm100, sm8x) if present
 $fatbinsSrcDir = @(

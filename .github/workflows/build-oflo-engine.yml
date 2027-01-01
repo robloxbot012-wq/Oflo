@@ -51,7 +51,9 @@ jobs:
         with:
           cuda: ${{ inputs.cuda_version || '12.9.1' }}
           method: "network"
-          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+          # CUDA 12.9 Windows installer exposes thrust_12.9, not cccl. An unknown
+          # sub-package name aborts immediately with exit 0xE0E00019.
+          sub-packages: '["nvcc", "cudart", "thrust", "cuobjdump"]'
 
       - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
         shell: pwsh
@@ -160,9 +162,16 @@ jobs:
 
       - name: Build Dual-Track Blackwell AOT Fatbins & Run sm120 SASS Purity Audit
         run: |
+          rm -rf cuda/build
           cmake -S cuda -B cuda/build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build cuda/build --target oflo_kernels
-          for fb in cuda/build/fatbins/sm120/*.fatbin; do
+          shopt -s nullglob
+          sm120_fatbins=(cuda/build/fatbins/sm120/*.fatbin)
+          if [ "${#sm120_fatbins[@]}" -eq 0 ]; then
+            echo "No sm120 fatbins produced under cuda/build/fatbins/sm120" >&2
+            exit 1
+          fi
+          for fb in "${sm120_fatbins[@]}"; do
             if cuobjdump --dump-sass "$fb" | grep -Eiq "tcgen05|UTCMMA|TMEM"; then
               echo "BLACKWELL PURITY VIOLATION in $fb" >&2
               exit 1
