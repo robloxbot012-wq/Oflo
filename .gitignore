@@ -17,6 +17,11 @@ local-aide/training-staging/reports/
 rust/target/
 local-aide/monitor/rust-engine/target/
 **/target/
+cuda/build/CMakeCache.txt
+cuda/build/CMakeFiles/
+cuda/build/.ninja_log
+cuda/build/build.ninja
+cuda/build/cmake_install.cmake
 *.exe
 *.dll
 *.pdb

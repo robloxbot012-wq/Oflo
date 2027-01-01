@@ -514,13 +514,14 @@ try {
     $rbHashAfter = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $rollbackStateDir)
     Assert-Equal -Actual $rbHashAfter -Expected $rbHashBefore -Message 'restore-server-mode.ps1 -DryRun preserves baseline-snapshot.json SHA-256 unchanged'
 
-    # 9g. Independent scripts/build-oflo-node.ps1 PowerShell 5.1 AST syntax validation
-    $buildNodeScript = Join-Path (Split-Path -Parent $repoRoot) 'scripts\build-oflo-node.ps1'
-    if (Test-Path -LiteralPath $buildNodeScript) {
+    # 9g. Independent scripts/build-oflo.ps1 PowerShell 5.1 AST syntax validation
+    $buildOfloScript = Join-Path (Split-Path -Parent $repoRoot) 'scripts\build-oflo.ps1'
+    Assert-True -Condition (Test-Path -LiteralPath $buildOfloScript) -Message 'scripts/build-oflo.ps1 exists at repo root'
+    if (Test-Path -LiteralPath $buildOfloScript) {
         $bnTokens = $null
         $bnErrors = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseFile($buildNodeScript, [ref]$bnTokens, [ref]$bnErrors)
-        Assert-Equal -Actual $bnErrors.Count -Expected 0 -Message 'AST parse clean: scripts/build-oflo-node.ps1 (PS 5.1)'
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($buildOfloScript, [ref]$bnTokens, [ref]$bnErrors)
+        Assert-Equal -Actual $bnErrors.Count -Expected 0 -Message 'AST parse clean: scripts/build-oflo.ps1 (PS 5.1)'
     }
 
     Write-Host '=== 10. S6 Fault-Injection: Atomic JSON, Lock Reclamation, Reconciler & Real CmdLine Protection ===' -ForegroundColor Cyan

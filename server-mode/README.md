@@ -46,7 +46,7 @@ Copy-Item .\server-mode.example.json .\server-mode.local.json
 ## Safety & Reversibility Guarantees
 
 - **Write-Once Immutable Baseline (`state/baseline-snapshot.json`):** Original power scheme GUID, raw registry service `Start` + `DelayedAutostart`, `RegistryValueKind`, Startup stubs (SHA-256 quarantined, never deleted), Defender delta exclusions, `MMAgent`, `SeLockMemoryPrivilege`, and `DeviceGuard` values are captured once and never overwritten by repeat runs.
-- **Strict Allowlist First:** Core OS, networking (`sshd`, `Tailscale`, `WireGuard*`, `SharedAccess`), display driver (`NVDisplay.ContainerLocalSystem`), AI engine (`llama-server`, `llama-router.mjs`), and custom protected processes/command lines can never be stopped or disabled.
+- **Strict Allowlist First:** Core OS, networking (`sshd`, `Tailscale`, `WireGuard*`, `SharedAccess`), display driver (`NVDisplay.ContainerLocalSystem`), AI engine (`oflo-engine`, `jstack-router`), and custom protected processes/command lines can never be stopped or disabled.
 - **Defender Stays ON:** Never disables Real-Time Protection; rejects root drives and generic interpreters (`node.exe`, `powershell.exe`, `python.exe`).
 - **Admin-ACL Tray Security Boundary:** `InstallHelper` deploys scripts into `C:\ProgramData\LocalAideServerMode\bin` (`Users: ReadAndExecute`) behind 5 argument-free action-pinned Scheduled Tasks (`\LocalAideServerMode\*`) with user-SID execute permissions.
 

@@ -296,7 +296,7 @@
       "weight": 0.1
     }
   ],
-  "switch_engine_script": "%USERPROFILE%\\local-aide\\engine\\switch-engine.mjs",
+  "switch_engine_script": "%USERPROFILE%\\local-aide\\bin\\oflo-mcp.exe",
   "target_modules": [
     "q_proj",
     "k_proj",

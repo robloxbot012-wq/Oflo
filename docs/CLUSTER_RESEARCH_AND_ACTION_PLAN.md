@@ -2,7 +2,7 @@
 
 **Heterogeneous Distributed MoE Hardware Pooling with Lossless Game-Netcode Speculative Rollback**
 
-- **Target Repository:** [Oflo](https://github.com/robloxbot012-wq/Oflo) (`rust/oflo-core`, `rust/oflo-verifyd`, `rust/oflo-node`, `rust/jstack-router`, `rust/oflo-mcp`, `local-aide/monitor`, `local-aide/oflo-node-ui`, `server-mode/`) `[measured]`
+- **Target Repository:** [Oflo](https://github.com/robloxbot012-wq/Oflo) (`rust/oflo-core`, `rust/oflo-verifyd`, `rust/oflo-engine`, `rust/jstack-router`, `rust/oflo-mcp`, `local-aide/monitor`, `server-mode/`) `[measured]`
 - **Evidence & Claim Discipline:** Every technical and numerical claim in this dossier carries an explicit provenance tag:
   - `[verified-paper]` — Directly grounded in published 2025–2026 peer-reviewed or arXiv literature (exact arXiv ID / venue cited).
   - `[verified-upstream]` — Verified directly against upstream open-source code, release artifacts, or GitHub issue trackers (`llama.cpp`, `ik_llama.cpp`, `vLLM`, `SGLang`, `exo`, `Parallax`, `KTransformers`, `prima.cpp`).
@@ -329,7 +329,7 @@ oflo-mcp worker --join 192.168.1.10
 | :--- | :--- | :--- |
 | **Rust Workspace (`oflo-core`, `oflo-verifyd`, `jstack-router`, `oflo-mcp`, `oflo-node`, `jstack-fast`)** | `$env:RUSTFLAGS="-D warnings"; cargo test --manifest-path rust\Cargo.toml --workspace` | **133 / 133 PASS, 0 warnings** (`oflo-core` 70, `jstack-fast` 20, `oflo-verifyd` 16, `jstack-router` 13, `oflo-mcp` 9, `oflo-node` 5) |
 | **Desktop WPF UI & Proxy Suite (`Oflo.Tests`)** | `dotnet test local-aide\monitor\Tests\Oflo.Tests.csproj -c Release --nologo` | **195 / 195 PASS** *(excl. known live-workstation timing flake `LiveLocalDiscovery_WarmCacheRefreshIsSub200Ms`)*; `Oflo.exe --self-test` **exit 0** |
-| **Dedicated Appliance UI Suite (`OfloNode.Tests`)** | `dotnet test local-aide\oflo-node-ui\Tests\OfloNode.Tests.csproj -c Release --nologo` | **17 / 17 PASS**; `OfloNode.exe --self-test` & `oflo-node.exe --self-test` **exit 0** |
+| **Dedicated Appliance UI Suite (`OfloNode.Tests`)** | retired in v8.2.1 (`local-aide/oflo-node-ui` removed; cluster roles unified in `Oflo.exe`) | historical measurement only |
 | **Server Mode `-ClusterAppliance` & Rollback Suite** | `powershell -NoProfile -ExecutionPolicy Bypass -File server-mode\tests\ServerMode.Tests.ps1` | **318 / 318 PASS** (protected `.exe` allowlist, Private-only firewall, `-DryRun` zero mutations, full rollback) |
 | **Node.js CLI Installer & Switch-Engine Suite** | `node --test test\offload-cli.test.mjs test\oflo-switch-engine.test.mjs` | **15 / 15 PASS** (`--node` appliance flags, dry-run safety, engine switch) |
 

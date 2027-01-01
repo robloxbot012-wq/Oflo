@@ -214,6 +214,7 @@ public sealed class EngineOrchestratorService : IDisposable
         if (!string.IsNullOrWhiteSpace(repoRoot))
         {
             candidates.Add(Path.Combine(repoRoot, "rust", "target", "release", "oflo-mcp.exe"));
+            candidates.Add(Path.Combine(repoRoot, "rust", "target", "debug", "oflo-mcp.exe"));
         }
 
         string? bestPath = null;
