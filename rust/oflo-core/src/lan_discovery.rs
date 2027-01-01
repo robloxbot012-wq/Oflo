@@ -45,9 +45,15 @@ fn disable_windows_udp_connreset(_sock: &Socket) {}
 /// Binds a shared IPv4 UDP listener on `0.0.0.0:<port>` with `SO_REUSEADDR` (and Windows
 /// `SIO_UDP_CONNRESET` disabled) so Rust daemons (`oflo-mcp` / `oflo-node`) and C# Monitor
 /// (`LanDiscoveryService`) can coexist peacefully on UDP `:11437` without blocking each other.
+///
+/// macOS/BSD: `SO_REUSEADDR` alone does **not** allow two UDP sockets to bind the same
+/// `0.0.0.0:port` (Windows and Linux `SO_REUSEADDR` does). `SO_REUSEPORT` is required there.
+/// Linux keeps `SO_REUSEADDR` only — `SO_REUSEPORT` would hash unicast datagrams to one socket.
 pub fn bind_shared_udp_listener(port: u16) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    #[cfg(target_os = "macos")]
+    sock.set_reuse_port(true)?;
     let _ = sock.set_broadcast(true);
     disable_windows_udp_connreset(&sock);
     sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
@@ -660,7 +666,7 @@ mod cluster_beacon_tests {
         let s1 = bind_shared_udp_listener(0).expect("first shared UDP bind");
         let port = s1.local_addr().unwrap().port();
         let s2 = bind_shared_udp_listener(port)
-            .expect("second shared UDP listener on same port must succeed with SO_REUSEADDR");
+            .expect("second shared UDP listener on same port must succeed with SO_REUSEADDR (SO_REUSEPORT on macOS)");
         assert_eq!(s2.local_addr().unwrap().port(), port);
     }
 
