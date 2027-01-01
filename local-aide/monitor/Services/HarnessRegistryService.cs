@@ -1191,33 +1191,44 @@ public sealed class HarnessRegistryService
     /// </summary>
     public (string Command, string[] Args) ResolveMcpCommandAndArgs(HarnessRegistryDocument doc)
     {
-        string? explicitBin = GetEnv("OFLO_MCP_BIN");
-        if (!string.IsNullOrWhiteSpace(explicitBin) && File.Exists(explicitBin.Trim()))
-            return (explicitBin.Trim(), Array.Empty<string>());
+        string? envMcp = OfloNativeBinaries.ResolveEnvMcpOverride();
+        if (!string.IsNullOrWhiteSpace(envMcp))
+            return (envMcp, Array.Empty<string>());
 
         string? explicitNode = GetEnv("OFLO_NODE_EXE");
         if (!string.IsNullOrWhiteSpace(explicitNode))
             return (explicitNode.Trim(), new[] { ResolveMcpScriptPath(doc) });
 
-        string binName = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName;
-        var binNames = new List<string> { binName };
-        if (binName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            binNames.Add(Path.GetFileNameWithoutExtension(binName));
-        else
-            binNames.Add(binName + ".exe");
+        string? resolvedMcp = OfloNativeBinaries.ResolveNewestExisting(
+            OfloNativeBinaries.EnumerateMcpCandidatePaths(
+                _configStore.ResolveRepoRoot(),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                AppContext.BaseDirectory));
+        if (!string.IsNullOrWhiteSpace(resolvedMcp))
+            return (resolvedMcp, Array.Empty<string>());
 
-        string repoRoot = _configStore.ResolveRepoRoot();
-        foreach (string name in binNames)
+        string binName = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName;
+        if (!OfloNativeBinaries.IsMcpBinaryName(binName))
         {
-            foreach (string candidate in new[]
+            var binNames = new List<string> { binName };
+            if (binName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                binNames.Add(Path.GetFileNameWithoutExtension(binName));
+            else
+                binNames.Add(binName + ".exe");
+
+            string repoRoot = _configStore.ResolveRepoRoot();
+            foreach (string name in binNames)
             {
-                Path.Combine(repoRoot, "rust", "bin", name),
-                Path.Combine(AppContext.BaseDirectory, name),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", name)
-            })
-            {
-                if (File.Exists(candidate))
-                    return (candidate, Array.Empty<string>());
+                foreach (string candidate in new[]
+                {
+                    Path.Combine(repoRoot, "rust", "bin", name),
+                    Path.Combine(AppContext.BaseDirectory, name),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", name)
+                })
+                {
+                    if (File.Exists(candidate))
+                        return (candidate, Array.Empty<string>());
+                }
             }
         }
 

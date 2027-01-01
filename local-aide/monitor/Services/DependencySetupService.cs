@@ -51,9 +51,9 @@ public static class DependencySetupService
             ? appBaseDirOverride!
             : AppContext.BaseDirectory;
 
-        // Core runtime check: ONLY native Rust binaries + fatbins/ + VC++ Redist (Python training venv is strictly opt-in!)
+        // Core runtime check: native Rust binaries + fatbins. VC++ Redist is Windows-only.
         bool hasRustCore = ValidateOfloEngineRuntimes(home, exeDir);
-        bool hasVcRedist = IsVcRedistPresent(exeDir, systemDirOverride);
+        bool hasVcRedist = !OfloNativeBinaries.RequiresVcRedist || IsVcRedistPresent(exeDir, systemDirOverride);
         return hasRustCore && hasVcRedist;
     }
 
@@ -111,13 +111,13 @@ public static class DependencySetupService
             try { full = Path.GetFullPath(dir); } catch { continue; }
             if (!Directory.Exists(full)) continue;
 
-            if (!hasEngine && File.Exists(Path.Combine(full, "oflo-engine.exe")))
+            if (!hasEngine && OfloNativeBinaries.FindInDirectory(full, OfloNativeBinaries.EngineStem) != null)
                 hasEngine = true;
-            if (!hasRpc && File.Exists(Path.Combine(full, "oflo-rpc.exe")))
+            if (!hasRpc && OfloNativeBinaries.FindInDirectory(full, OfloNativeBinaries.RpcStem) != null)
                 hasRpc = true;
-            if (!hasRouter && File.Exists(Path.Combine(full, "jstack-router.exe")))
+            if (!hasRouter && OfloNativeBinaries.FindInDirectory(full, OfloNativeBinaries.RouterStem) != null)
                 hasRouter = true;
-            if (!hasMcp && File.Exists(Path.Combine(full, "oflo-mcp.exe")))
+            if (!hasMcp && OfloNativeBinaries.FindInDirectory(full, OfloNativeBinaries.McpStem) != null)
                 hasMcp = true;
             if (!hasFatbins)
             {

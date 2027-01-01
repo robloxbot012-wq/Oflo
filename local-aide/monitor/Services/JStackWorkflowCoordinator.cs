@@ -458,10 +458,9 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return false;
         }
 
-        string lower = norm.ToLowerInvariant();
         foreach (string frag in UnsafeAutoGraphFragments)
         {
-            if (lower.Contains(frag, StringComparison.Ordinal))
+            if (OsPathFragments.ContainsWindowsStyleFragment(norm, frag))
                 return false;
         }
 

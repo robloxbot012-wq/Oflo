@@ -276,7 +276,8 @@ public partial class App : System.Windows.Application
             modelCatalog: _modelCatalog,
             engineOrchestrator: _engineOrchestrator,
             trainingAdvisorOverride: _trainingOrchestrator.ComputeRecommendationForConfig,
-            trainingApplyOverride: _trainingOrchestrator.ApplySelectionLocal);
+            trainingApplyOverride: _trainingOrchestrator.ApplySelectionLocal,
+            clusterDaemon: _clusterDaemonService);
 
         _ofloStore.ConfigChangedWithOrigin += (cfg, origin) =>
         {
@@ -745,6 +746,7 @@ public partial class App : System.Windows.Application
             var trainOrch = new TrainingOrchestratorService(ofloStore, () => 24.0);
             using var controlClient = new OfloControlClient(ofloStore);
             using var lanDisc = new LanDiscoveryService();
+            using var clusterDaemon = new ClusterDaemonService(ofloStore);
 
             var store = new TelemetryStore(stateDir);
             using var srv = new LanStatsServer(
@@ -827,7 +829,7 @@ public partial class App : System.Windows.Application
                 ThemeManager.Instance.ApplyThemeOverrideForTest(null);
 
                 using var poller = new StatsPoller(store, ofloStore, controlClient);
-                poller.ConfigureHostServices(pairingMgr, modelCatalog, engineOrch, trainOrch.ComputeRecommendationForConfig, trainOrch.ApplySelectionLocal);
+                poller.ConfigureHostServices(pairingMgr, modelCatalog, engineOrch, trainOrch.ComputeRecommendationForConfig, trainOrch.ApplySelectionLocal, clusterDaemon: clusterDaemon);
                 var settingsStore = new SettingsStore(stateDir);
                 var pricingService = new Domain.ModelPricingService(stateDir);
                 using var pricingCatalog = new LiteLlmPricingCatalogService(pricingService);
@@ -854,7 +856,8 @@ public partial class App : System.Windows.Application
                 var mw = new MainWindow(poller, settingsStore, cloudCoord, ghCollector, wfCoord);
                 mw.ConfigureOflo(
                     ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, modelCatalog, engineOrch, trainOrch,
-                    () => 24576, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
+                    () => 24576, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth,
+                    clusterDaemonService: clusterDaemon);
                 mw.NavigateTo(NavSection.Workflow);
                 mw.NavigateTo(NavSection.Overview);
                 mw.NavigateTo(NavSection.Local);

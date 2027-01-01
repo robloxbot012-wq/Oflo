@@ -146,7 +146,8 @@ public sealed partial class StatsPoller : IDisposable
         EngineOrchestratorService? engineOrchestrator = null,
         Func<OfloConfig, TrainingAdvisorRecommendation>? trainingAdvisorOverride = null,
         Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? trainingApplyOverride = null,
-        AutoUpdateService? autoUpdateService = null)
+        AutoUpdateService? autoUpdateService = null,
+        ClusterDaemonService? clusterDaemon = null)
     {
         if (pairingManager != null) _pairingManager = pairingManager;
         if (modelCatalog != null) _modelCatalog = modelCatalog;
@@ -154,6 +155,7 @@ public sealed partial class StatsPoller : IDisposable
         if (trainingAdvisorOverride != null) _trainingAdvisorOverride = trainingAdvisorOverride;
         if (trainingApplyOverride != null) _trainingApplyOverride = trainingApplyOverride;
         if (autoUpdateService != null) _autoUpdateService = autoUpdateService;
+        if (clusterDaemon != null) ClusterDaemon = clusterDaemon;
 
         ApplyHostServicesToServer(Volatile.Read(ref _hostServer));
     }

@@ -171,11 +171,10 @@ public static class WorkspacePathUtils
                 if (lineColon > 3) cleaned = cleaned[..lineColon];
                 if (cleaned.Length < 4) continue;
 
-                string lower = cleaned.ToLowerInvariant();
                 bool skip = false;
                 for (int i = 0; i < IgnoredInternalPathFragments.Length; i++)
                 {
-                    if (lower.Contains(IgnoredInternalPathFragments[i], StringComparison.Ordinal))
+                    if (OsPathFragments.ContainsWindowsStyleFragment(cleaned, IgnoredInternalPathFragments[i]))
                     {
                         skip = true;
                         break;

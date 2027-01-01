@@ -45,8 +45,8 @@ public partial class HarnessesSettingsPanel : UserControl
         UniversalMcpJsonBox.Text = snippet.McpJson;
 
         var (mcpCmd, _) = _registry.ResolveMcpCommandAndArgs(doc);
-        bool isNativeRustMcp = Path.GetFileName(mcpCmd).Equals("oflo-mcp.exe", StringComparison.OrdinalIgnoreCase);
-        McpTransportBadgeText.Text = isNativeRustMcp ? "oflo-mcp.exe" : "node MCP";
+        bool isNativeRustMcp = OfloNativeBinaries.IsMcpBinaryName(mcpCmd);
+        McpTransportBadgeText.Text = isNativeRustMcp ? Path.GetFileName(mcpCmd) : "node MCP";
         McpTransportBadgeText.SetResourceReference(TextBlock.ForegroundProperty, isNativeRustMcp ? "SignalLocal" : "TextSecondary");
         McpTransportBadge.ToolTip = mcpCmd;
 
