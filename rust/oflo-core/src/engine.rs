@@ -1585,6 +1585,7 @@ fn find_listening_llama_server_pids_on_port(port: u16) -> Vec<u32> {
     llama_pids
 }
 
+#[allow(clippy::ptr_arg)]
 fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec<String>) {
     if pid == 0 {
         return;
@@ -1627,6 +1628,7 @@ fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec
     }
     #[cfg(not(windows))]
     {
+        let _ = warnings;
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
@@ -1635,6 +1637,8 @@ fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec
 }
 
 pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> EngineStopResult {
+    #[cfg(not(windows))]
+    let _ = engine_port;
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_pids = Vec::new();
@@ -1757,6 +1761,8 @@ fn find_listening_pids_matching_image_on_port(port: u16, image_substr: &str) -> 
 /// Stops any running `oflo-verifyd` sidecar (by PID file + port listener) to release GPU VRAM
 /// cleanly before switching back to `llama-server` or starting cluster training.
 pub fn stop_verifyd_if_running(state_dir: &Path, verifyd_port: u16) -> EngineStopResult {
+    #[cfg(not(windows))]
+    let _ = verifyd_port;
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_pids = Vec::new();

@@ -2914,9 +2914,13 @@ pub use win_ioring::{capabilities, is_available, IoRingCapabilities, IoRingDirec
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use oflo_tensor::TensorFileSpan;
+    #[cfg(windows)]
     use std::fs::File;
+    #[cfg(windows)]
     use std::io::{Read, Seek, SeekFrom, Write};
+    #[cfg(windows)]
     use std::time::Instant;
 
     #[test]

@@ -20,7 +20,7 @@ use crate::reasoning::{
     ReasoningMode, ReasoningStreamParser,
 };
 use crate::sampler::SamplerConfig;
-use crate::spec_mtp::{SpecDecodeMetrics, MAX_MTP_K};
+use crate::spec_mtp::SpecDecodeMetrics;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request, State};
@@ -491,11 +491,11 @@ impl EngineTelemetry {
             b"oflo:spec_decode_num_accepted_tokens_total",
             spec.num_accepted_tokens_total,
         );
-        for pos in 0..MAX_MTP_K {
+        for (pos, &cnt) in spec.accepted_per_pos.iter().enumerate() {
             dst.extend_from_slice(b"oflo:spec_decode_num_accepted_tokens_per_pos_total{position=\"");
             push_u64_bytes(dst, pos as u64);
             dst.extend_from_slice(b"\"} ");
-            push_u64_bytes(dst, spec.accepted_per_pos[pos]);
+            push_u64_bytes(dst, cnt);
             dst.put_u8(b'\n');
         }
 
@@ -536,13 +536,13 @@ impl EngineTelemetry {
             b"llamacpp:spec_decode_num_accepted_tokens_total",
             spec.num_accepted_tokens_total,
         );
-        for pos in 0..MAX_MTP_K {
+        for (pos, &cnt) in spec.accepted_per_pos.iter().enumerate() {
             dst.extend_from_slice(
                 b"llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"",
             );
             push_u64_bytes(dst, pos as u64);
             dst.extend_from_slice(b"\"} ");
-            push_u64_bytes(dst, spec.accepted_per_pos[pos]);
+            push_u64_bytes(dst, cnt);
             dst.put_u8(b'\n');
         }
     }

@@ -412,6 +412,7 @@ fn resolve_cuda_host_register_api() -> Option<CudaHostRegisterApi> {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn align_up_pow2(value: usize, align: usize) -> Result<usize, TierError> {
     debug_assert!(align.is_power_of_two());

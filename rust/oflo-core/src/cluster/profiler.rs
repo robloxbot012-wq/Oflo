@@ -357,12 +357,14 @@ struct Aligned4kPage([u8; 4096]);
 /// Runs a safe, self-cleaning unbuffered DirectIO sequential + random-4K read micro-probe inside
 /// `dir`, returning `(seq_read_mbps, rand4k_iops)`.
 /// Persisted 24-hour per-drive QD=16 DirectIO benchmark cache (`<state_dir>/drive-bench-cache.json`).
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct DriveBenchDiskCache {
     entries: std::collections::BTreeMap<String, DriveBenchDiskEntry>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveBenchDiskEntry {
@@ -371,12 +373,15 @@ struct DriveBenchDiskEntry {
     measured_unix_sec: u64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const DRIVE_BENCH_TTL_SECS: u64 = 24 * 3600;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn drive_bench_cache_path() -> std::path::PathBuf {
     crate::config::OfloConfigStore::default_state_dir().join("drive-bench-cache.json")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn drive_bench_mem_cache(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, DriveBenchDiskEntry>> {
     use std::sync::{Mutex, OnceLock};
@@ -396,6 +401,7 @@ fn drive_bench_mem_cache(
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn lookup_cached_drive_bench(drive_root: &str) -> Option<(f64, f64)> {
     let key = drive_root.trim().to_ascii_uppercase();
     let now = std::time::SystemTime::now()
@@ -414,6 +420,7 @@ fn lookup_cached_drive_bench(drive_root: &str) -> Option<(f64, f64)> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn store_cached_drive_bench(drive_root: &str, seq_read_mbps: f64, rand4k_iops: f64) {
     let key = drive_root.trim().to_ascii_uppercase();
     let now = std::time::SystemTime::now()

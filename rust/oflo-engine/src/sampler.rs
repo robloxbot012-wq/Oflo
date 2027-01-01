@@ -3076,8 +3076,7 @@ fn sample_dense_unfiltered_online<R: Rng + ?Sized>(
     let mut win_tile = 0usize;
     let mut last_nz_tile = 0usize;
     let mut found = false;
-    for t in 0..num_tiles {
-        let w = scratch.tile_sums[t];
+    for (t, &w) in scratch.tile_sums[..num_tiles].iter().enumerate() {
         if w > 0.0 {
             last_nz_tile = t;
             if target < prefix + w {

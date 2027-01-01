@@ -3163,10 +3163,10 @@ fn execute_ffn<W: CpuTypedWeightReader>(
                 }
                 if gate == up && matches!(act_kind, FfnActivationKind::Gelu | FfnActivationKind::Silu) {
                     // Single-projection GELU/SiLU MLP (e.g., GPT-2/Falcon/BERT-style)
-                    for i in 0..ffn_dim {
-                        scratch.ffn_gate[i] = match act_kind {
-                            FfnActivationKind::Gelu => gelu_tanh_f32(scratch.ffn_gate[i]),
-                            _ => silu_f32(scratch.ffn_gate[i]),
+                    for g in &mut scratch.ffn_gate[..ffn_dim] {
+                        *g = match act_kind {
+                            FfnActivationKind::Gelu => gelu_tanh_f32(*g),
+                            _ => silu_f32(*g),
                         };
                     }
                 } else {

@@ -595,14 +595,14 @@ pub fn qwen3_moe_route_into(
     }
     if sum > 0.0 {
         let inv = 1.0_f64 / sum;
-        for i in 0..n_experts {
-            scratch.router_probs[i] = ((scratch.router_probs[i] as f64) * inv) as f32;
+        for p in &mut scratch.router_probs[..n_experts] {
+            *p = ((*p as f64) * inv) as f32;
         }
     }
 
     scratch.router_ranked.clear();
-    for i in 0..n_experts {
-        scratch.router_ranked.push((i, scratch.router_probs[i]));
+    for (i, &p) in scratch.router_probs[..n_experts].iter().enumerate() {
+        scratch.router_ranked.push((i, p));
     }
     scratch
         .router_ranked

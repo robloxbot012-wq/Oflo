@@ -206,8 +206,8 @@ impl SpecDecodeMetrics {
             .fetch_add(drafted as u64, Ordering::Relaxed);
         self.num_accepted_tokens_total
             .fetch_add(accepted as u64, Ordering::Relaxed);
-        for pos in 0..accepted.min(MAX_MTP_K) {
-            self.accepted_per_pos[pos].fetch_add(1, Ordering::Relaxed);
+        for slot in &self.accepted_per_pos[..accepted.min(MAX_MTP_K)] {
+            slot.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -348,8 +348,8 @@ impl AdaptiveMtpController {
         let k_clamped = k.min(MAX_MTP_K);
         let mut expected = 1.0_f64;
         let mut survive_prob = 1.0_f64;
-        for pos in 0..k_clamped {
-            survive_prob *= self.alpha_pos[pos].clamp(0.0, 1.0);
+        for &alpha in &self.alpha_pos[..k_clamped] {
+            survive_prob *= alpha.clamp(0.0, 1.0);
             expected += survive_prob;
         }
         expected
@@ -377,11 +377,11 @@ impl AdaptiveMtpController {
         let max_obs = drafted.min(MAX_MTP_K);
         // Position `pos < accepted` succeeded; position `pos == accepted` (if `< drafted`) failed.
         // Positions strictly beyond the first rejection are unobserved in sequential verification.
-        for pos in 0..max_obs {
+        for (pos, alpha) in self.alpha_pos[..max_obs].iter_mut().enumerate() {
             if pos < accepted {
-                self.alpha_pos[pos] = (1.0 - beta) * self.alpha_pos[pos] + beta * 1.0;
+                *alpha = (1.0 - beta) * *alpha + beta * 1.0;
             } else {
-                self.alpha_pos[pos] *= 1.0 - beta;
+                *alpha *= 1.0 - beta;
                 break;
             }
         }
