@@ -491,16 +491,22 @@ async fn github_device_flow_mock_and_payload_parser() {
 
     let start = auth.start_device_flow().await.expect("start device flow");
     assert_eq!(start.user_code, "ABCD-1234");
+    let start_dbg = format!("{start:?}");
+    assert!(start_dbg.contains("[redacted]"));
+    assert!(!start_dbg.contains("dev-code-123"));
     assert_eq!(auth.poll_device_flow(&start.device_code).await, DeviceFlowPollOutcome::Pending);
     let authed = auth.poll_device_flow(&start.device_code).await;
     assert_eq!(
         authed,
         DeviceFlowPollOutcome::Authorized {
-            access_token: "gho_mock_device_tok".into(),
             login: "oflo-dev".into(),
         }
     );
     assert_eq!(store.load_secrets().github_login, "oflo-dev");
+    assert_eq!(
+        store.load_secrets().github_access_token,
+        "gho_mock_device_tok"
+    );
 
     auth.sign_out().unwrap();
     assert!(store.load_secrets().github_access_token.is_empty());

@@ -5279,18 +5279,7 @@ pub fn check_cluster_auth(
         )
             .into_response());
     }
-    let provided = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim)
-        .or_else(|| {
-            headers
-                .get("x-local-aide-token")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        })
-        .unwrap_or("");
+    let provided = lan_policy::extract_bearer_token(headers).unwrap_or_default();
     if provided.is_empty() {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -5367,12 +5356,7 @@ fn guard_cluster_req_scoped(
             )
                 .into_response());
         }
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-            .map(str::trim)
-            .unwrap_or("");
+        let provided = lan_policy::extract_bearer_token(headers).unwrap_or_default();
         if provided.is_empty() {
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -5387,7 +5371,7 @@ fn guard_cluster_req_scoped(
             )
                 .into_response());
         }
-        if !state.pairing.validate_cluster_bearer_token(provided, true) {
+        if !state.pairing.validate_cluster_bearer_token(&provided, true) {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(

@@ -602,4 +602,31 @@ mod host_direct_ethernet_pairing_tests {
         );
         assert_eq!(ll_blocked.outcome, PairClaimOutcome::ForbiddenIp);
     }
+
+    #[test]
+    fn pairing_handshake_debug_does_not_print_pin_or_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+        let mgr = LanPairingManager::new(Arc::clone(&store));
+        let started = mgr.start_pairing(11434, 11435);
+        let pin = started.pin.clone();
+        assert!(!pin.is_empty());
+        let start_dbg = format!("{started:?}");
+        assert!(start_dbg.contains("[redacted]"));
+        assert!(!start_dbg.contains(&pin));
+
+        let claimed = mgr.claim_pin(
+            "192.168.1.50".parse().unwrap(),
+            &pin,
+            "Laptop",
+            11434,
+            11435,
+        );
+        assert_eq!(claimed.outcome, PairClaimOutcome::Success);
+        let token = claimed.response.as_ref().unwrap().token.clone();
+        assert!(!token.is_empty());
+        let claim_dbg = format!("{claimed:?}");
+        assert!(!claim_dbg.contains(&token));
+        assert!(!claim_dbg.contains(&pin));
+    }
 }

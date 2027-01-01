@@ -10,7 +10,7 @@
 use crate::protocol::{
     configure_ofrp_socket, flags, is_trusted_rpc_peer_ip, validate_rpc_bind_ip,
     CheckpointSsmPayload, ErrorPayload, HeartbeatPayload, KvRollbackPayload, LoadPlanRequest,
-    LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OfrpWireCodec, OpKind,
+    LoadPlanResponse, NegotiateCapsRequest, NegotiateCapsResponse, OpKind,
     PingPayload, ProtocolError, RpcErrorCode, RpcStageFrameHeader, OFRP_HEADER_BYTES,
     OFRP_MAX_PAYLOAD_BYTES, OFRP_PROTOCOL_VER, OFRP_SOCKET_BUF_BYTES,
 };
@@ -1541,14 +1541,23 @@ async fn handle_connection(
                 }
             }
             OpKind::NegotiateCaps => {
-                let req = serde_json::from_slice::<NegotiateCapsRequest>(req_payload).unwrap_or(
-                    NegotiateCapsRequest {
-                        client_protocol_ver: header.protocol_ver,
-                        requested_decode_codec: OfrpWireCodec::F32Exact,
-                        requested_prefill_codec: OfrpWireCodec::Bf16Exact,
-                        pipeline_depth: 2,
-                    },
-                );
+                let req = match serde_json::from_slice::<NegotiateCapsRequest>(req_payload) {
+                    Ok(req) => req,
+                    Err(_e) => {
+                        write_error_frame(
+                            &mut stream,
+                            &header,
+                            active_epoch,
+                            RpcErrorCode::InvalidRequest,
+                            "invalid NegotiateCaps JSON".to_string(),
+                            tx_buf,
+                            legacy_scratch,
+                            &metrics,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
                 let resp = NegotiateCapsResponse {
                     server_protocol_ver: OFRP_PROTOCOL_VER,
                     server_epoch: active_epoch,

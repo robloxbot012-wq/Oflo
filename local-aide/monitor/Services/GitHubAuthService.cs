@@ -19,7 +19,16 @@ public sealed record DeviceFlowStartResult(
     int ExpiresInSeconds,
     int IntervalSeconds,
     string Error = ""
-);
+)
+{
+    public override string ToString()
+    {
+        string device = string.IsNullOrWhiteSpace(DeviceCode) ? "empty" : "[redacted]";
+        return Ok
+            ? $"DeviceFlowStartResult {{ Ok = True, DeviceCode = {device}, UserCode = {UserCode}, VerificationUri = {VerificationUri}, ExpiresInSeconds = {ExpiresInSeconds}, IntervalSeconds = {IntervalSeconds} }}"
+            : $"DeviceFlowStartResult {{ Ok = False, Error = {Error} }}";
+    }
+}
 
 public enum DeviceFlowPollStatus
 {
@@ -282,7 +291,7 @@ public sealed class GitHubAuthService : IDisposable
             using var resp = await _http.SendAsync(req, ct);
             string body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
-                return new DeviceFlowStartResult(false, "", "", "", 0, 0, $"GitHub device code HTTP {(int)resp.StatusCode}: {body}");
+                return new DeviceFlowStartResult(false, "", "", "", 0, 0, $"GitHub device code HTTP {(int)resp.StatusCode}");
 
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
@@ -345,7 +354,7 @@ public sealed class GitHubAuthService : IDisposable
                 "slow_down" => new DeviceFlowPollResult(DeviceFlowPollStatus.SlowDown),
                 "expired_token" => new DeviceFlowPollResult(DeviceFlowPollStatus.Expired, "", "Device code expired."),
                 "access_denied" => new DeviceFlowPollResult(DeviceFlowPollStatus.Denied, "", "Authorization denied."),
-                _ => new DeviceFlowPollResult(DeviceFlowPollStatus.Error, "", string.IsNullOrWhiteSpace(errCode) ? body : errCode)
+                _ => new DeviceFlowPollResult(DeviceFlowPollStatus.Error, "", string.IsNullOrWhiteSpace(errCode) ? $"GitHub OAuth HTTP {(int)resp.StatusCode}" : errCode)
             };
         }
         catch (Exception ex)

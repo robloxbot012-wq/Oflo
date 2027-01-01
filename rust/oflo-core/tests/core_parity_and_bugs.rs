@@ -737,6 +737,13 @@ fn dpapi_round_trip_encrypts_all_secrets() {
 
     let restored = dpapi::load_secrets_file(&sec_path);
     assert_eq!(restored, secrets);
+
+    let dbg = format!("{secrets:?}");
+    assert!(dbg.contains("[redacted]"));
+    assert!(!dbg.contains("sk-ant-test-12345"));
+    assert!(!dbg.contains("gho_test_token_xyz"));
+    assert!(!dbg.contains(&"a".repeat(64)));
+    assert!(!dbg.contains(&"b".repeat(64)));
 }
 
 #[test]

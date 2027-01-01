@@ -1656,4 +1656,29 @@ mod tests {
 
         srv2.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn negotiate_caps_handshake_rejects_malformed_json() {
+        let (handle, _exec) = spawn_test_server(3, true).await;
+        let cfg = OfloRpcClientConfig::for_epoch(3);
+        let mut client = OfloRpcClient::connect_with_config(handle.local_addr, cfg)
+            .await
+            .expect("connect");
+
+        let mut hdr = RpcStageFrameHeader::new(OpKind::NegotiateCaps, 3);
+        hdr.payload_bytes = 4;
+        let err = client
+            .roundtrip_raw(&hdr, b"{{{{")
+            .await
+            .expect_err("malformed NegotiateCaps must fail closed");
+        match err {
+            ProtocolError::RemoteError(payload) => {
+                assert_eq!(payload.code, RpcErrorCode::InvalidRequest);
+                assert_eq!(payload.message, "invalid NegotiateCaps JSON");
+            }
+            other => panic!("expected RemoteError, got {other:?}"),
+        }
+
+        handle.shutdown().await;
+    }
 }

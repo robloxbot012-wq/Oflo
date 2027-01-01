@@ -1,6 +1,15 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+
+pub(crate) fn secret_debug_flag(value: &str) -> &'static str {
+    if value.trim().is_empty() {
+        "empty"
+    } else {
+        "[redacted]"
+    }
+}
 
 fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -883,7 +892,7 @@ pub struct ConfigSaveResult {
 // DPAPI Secrets
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfloSecrets {
     #[serde(default, alias = "HostAuthToken")]
@@ -912,6 +921,41 @@ pub struct OfloSecrets {
     pub hf_token: String,
     #[serde(default, flatten)]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for OfloSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfloSecrets")
+            .field("host_auth_token", &secret_debug_flag(&self.host_auth_token))
+            .field(
+                "paired_host_token",
+                &secret_debug_flag(&self.paired_host_token),
+            )
+            .field(
+                "anthropic_api_key",
+                &secret_debug_flag(&self.anthropic_api_key),
+            )
+            .field("openai_api_key", &secret_debug_flag(&self.openai_api_key))
+            .field("gemini_api_key", &secret_debug_flag(&self.gemini_api_key))
+            .field("xai_api_key", &secret_debug_flag(&self.xai_api_key))
+            .field(
+                "openrouter_api_key",
+                &secret_debug_flag(&self.openrouter_api_key),
+            )
+            .field(
+                "deepseek_api_key",
+                &secret_debug_flag(&self.deepseek_api_key),
+            )
+            .field(
+                "github_access_token",
+                &secret_debug_flag(&self.github_access_token),
+            )
+            .field("github_auth_mode", &self.github_auth_mode)
+            .field("github_login", &self.github_login)
+            .field("hf_token", &secret_debug_flag(&self.hf_token))
+            .field("extra_field_keys", &self.extra_fields.keys())
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -973,7 +1017,7 @@ pub struct PairedClientRecord {
     pub last_seen_utc: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivePinInfo {
     pub active: bool,
@@ -983,7 +1027,19 @@ pub struct ActivePinInfo {
     pub lan_ips: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for ActivePinInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivePinInfo")
+            .field("active", &self.active)
+            .field("pin", &secret_debug_flag(&self.pin))
+            .field("expires_at_utc", &self.expires_at_utc)
+            .field("remaining_attempts", &self.remaining_attempts)
+            .field("lan_ips", &self.lan_ips)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairStartResponse {
     pub pin: String,
@@ -994,7 +1050,20 @@ pub struct PairStartResponse {
     pub router_port: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for PairStartResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairStartResponse")
+            .field("pin", &secret_debug_flag(&self.pin))
+            .field("expires_at_utc", &self.expires_at_utc)
+            .field("lan_ips", &self.lan_ips)
+            .field("host_name", &self.host_name)
+            .field("monitor_port", &self.monitor_port)
+            .field("router_port", &self.router_port)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairClaimRequest {
     pub pin: String,
@@ -1002,7 +1071,16 @@ pub struct PairClaimRequest {
     pub client_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl fmt::Debug for PairClaimRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairClaimRequest")
+            .field("pin", &secret_debug_flag(&self.pin))
+            .field("client_name", &self.client_name)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairClaimResponse {
     pub token: String,
@@ -1014,6 +1092,21 @@ pub struct PairClaimResponse {
     pub monitor_port: u16,
     pub paired_at_utc: DateTime<Utc>,
     pub config: OfloConfig,
+}
+
+impl fmt::Debug for PairClaimResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairClaimResponse")
+            .field("token", &secret_debug_flag(&self.token))
+            .field("host_name", &self.host_name)
+            .field("lan_ip", &self.lan_ip)
+            .field("lan_ips", &self.lan_ips)
+            .field("router_port", &self.router_port)
+            .field("monitor_port", &self.monitor_port)
+            .field("paired_at_utc", &self.paired_at_utc)
+            .field("config", &"<omitted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

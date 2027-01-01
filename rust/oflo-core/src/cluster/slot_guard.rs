@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use futures_util::TryStreamExt;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Notify};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SlotGuardConfig {
     pub bind_addr: SocketAddr,
     pub backend_addr: SocketAddr,
@@ -57,6 +58,23 @@ impl SlotGuardConfig {
             }
         }
         out
+    }
+}
+
+impl fmt::Debug for SlotGuardConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotGuardConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("backend_addr", &self.backend_addr)
+            .field("coordinator_ip", &self.coordinator_ip)
+            .field("coordinator_ips", &self.coordinator_ips)
+            .field("coordinator_link_class", &self.coordinator_link_class)
+            .field(
+                "auth_token",
+                &crate::models::secret_debug_flag(&self.auth_token),
+            )
+            .field("lease_ttl", &self.lease_ttl)
+            .finish()
     }
 }
 
@@ -202,16 +220,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn check_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let exp = expected.trim();
-    if exp.is_empty() {
-        return true;
+    // Fail closed: an unconfigured / too-short host token must not skip handshake auth.
+    if exp.len() < 24 {
+        return false;
     }
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim)
-        .unwrap_or("");
-    !provided.is_empty() && constant_time_eq(provided.as_bytes(), exp.as_bytes())
+    let Some(provided) = lan_policy::extract_bearer_token(headers) else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), exp.as_bytes())
 }
 
 /// Normalizes IPv4-mapped IPv6 peer addresses (`::ffff:192.168.137.1` -> `192.168.137.1`)
@@ -546,6 +562,37 @@ mod tests {
         assert!(!guard.renew_lease(Duration::from_secs(5)));
         guard.shutdown().await;
         bt.abort();
+    }
+
+    #[test]
+    fn slot_guard_bearer_handshake_fails_closed_and_accepts_case_insensitive_scheme() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let expected = "secret-slot-token-1234567890123456";
+        let mut missing = HeaderMap::new();
+        assert!(!check_bearer(&missing, expected));
+        assert!(!check_bearer(&missing, ""));
+        assert!(!check_bearer(&missing, "short"));
+
+        missing.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer not-the-token-0000000000"),
+        );
+        assert!(!check_bearer(&missing, expected));
+
+        let mut ok = HeaderMap::new();
+        ok.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("BEARER  {expected}")).unwrap(),
+        );
+        assert!(check_bearer(&ok, expected));
+
+        let mut custom = HeaderMap::new();
+        custom.insert(
+            "x-local-aide-token",
+            HeaderValue::from_str(expected).unwrap(),
+        );
+        assert!(check_bearer(&custom, expected));
     }
 
     #[test]

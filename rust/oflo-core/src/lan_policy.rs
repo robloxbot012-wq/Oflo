@@ -497,20 +497,34 @@ pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), axum::response::Resp
     Ok(())
 }
 
+/// RFC 7235 / RFC 6750: `Authorization` scheme is case-insensitive, and one-or-more
+/// whitespace separates `Bearer` from the token. Returns the remainder (not yet trimmed).
+pub fn strip_bearer_scheme(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let (scheme, rest) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Extracts Bearer token from `Authorization: Bearer <tok>` or `X-Local-Aide-Token`.
+/// Never returns an empty string. Does not log or format the token value.
 pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        {
-            return Some(tok.trim().to_string());
+        if let Some(tok) = strip_bearer_scheme(auth) {
+            let tok = tok.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
         }
     }
     headers
         .get("x-local-aide-token")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Strict LAN boundary + loopback-or-Bearer-token check migrated out of legacy `lan_server.rs`.
@@ -1737,5 +1751,46 @@ mod tests {
             ClusterTransportMode::Auto
         )
         .is_none());
+    }
+
+    #[test]
+    fn bearer_handshake_is_case_insensitive_and_never_returns_empty() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        assert_eq!(strip_bearer_scheme("Bearer tok-1").map(str::trim), Some("tok-1"));
+        assert_eq!(strip_bearer_scheme("bearer tok-1").map(str::trim), Some("tok-1"));
+        assert_eq!(strip_bearer_scheme("BEARER  tok-1").map(str::trim), Some("tok-1"));
+        assert_eq!(strip_bearer_scheme("Token tok-1"), None);
+        assert_eq!(strip_bearer_scheme("Bearer"), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("BEARER  handshake-token-value"),
+        );
+        assert_eq!(
+            extract_bearer_token(&headers).as_deref(),
+            Some("handshake-token-value")
+        );
+
+        let mut empty = HeaderMap::new();
+        empty.insert("authorization", HeaderValue::from_static("Bearer   "));
+        assert!(extract_bearer_token(&empty).is_none());
+
+        let mut custom = HeaderMap::new();
+        custom.insert(
+            "x-local-aide-token",
+            HeaderValue::from_static("  custom-tok  "),
+        );
+        assert_eq!(extract_bearer_token(&custom).as_deref(), Some("custom-tok"));
+
+        let token = "abcdefghijklmnopqrstuvwx";
+        let lan_ip: IpAddr = "192.168.1.44".parse().unwrap();
+        let mut authed = HeaderMap::new();
+        authed.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("BEARER {token}")).unwrap(),
+        );
+        assert!(check_strict_oflo_auth(lan_ip, &authed, Some(token)).is_ok());
     }
 }

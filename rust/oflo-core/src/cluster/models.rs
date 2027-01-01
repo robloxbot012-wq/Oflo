@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
 
 fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -3199,7 +3200,7 @@ pub struct WorkerPhaseUpdateRequest {
     pub training_venv_ready: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouterBackendEntry {
     pub node_id: String,
@@ -3208,6 +3209,22 @@ pub struct RouterBackendEntry {
     pub weight: f64,
     pub auth_token: String,
     pub link_class: WireLinkClass,
+}
+
+impl fmt::Debug for RouterBackendEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouterBackendEntry")
+            .field("node_id", &self.node_id)
+            .field("base_url", &self.base_url)
+            .field("max_slots", &self.max_slots)
+            .field("weight", &self.weight)
+            .field(
+                "auth_token",
+                &crate::models::secret_debug_flag(&self.auth_token),
+            )
+            .field("link_class", &self.link_class)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

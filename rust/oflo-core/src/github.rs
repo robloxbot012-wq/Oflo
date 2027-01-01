@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceFlowStartResponse {
     pub device_code: String,
@@ -23,11 +23,28 @@ pub struct DeviceFlowStartResponse {
     pub interval: u64,
 }
 
+impl std::fmt::Debug for DeviceFlowStartResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceFlowStartResponse")
+            .field(
+                "device_code",
+                &crate::models::secret_debug_flag(&self.device_code),
+            )
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+/// Device-flow poll result. Authorized never carries the access token in-process
+/// (it is persisted to DPAPI secrets only) so Debug/logs cannot print it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceFlowPollOutcome {
     Pending,
     SlowDown,
-    Authorized { access_token: String, login: String },
+    Authorized { login: String },
     Expired,
     Denied,
     Error(String),
@@ -279,10 +296,7 @@ impl GitHubAuthService {
             sec.github_auth_mode = "device_flow".to_string();
             sec.github_login = login.clone();
             let _ = self.config_store.save_secrets(&sec);
-            return DeviceFlowPollOutcome::Authorized {
-                access_token: tok.to_string(),
-                login,
-            };
+            return DeviceFlowPollOutcome::Authorized { login };
         }
 
         match v.get("error").and_then(Value::as_str).unwrap_or("") {
