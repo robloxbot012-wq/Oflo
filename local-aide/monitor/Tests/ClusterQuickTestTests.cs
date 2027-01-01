@@ -89,6 +89,8 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.False(solo.IsRemote);
         Assert.Equal("http://127.0.0.1:11434", solo.PrimaryInferenceUrl);
         Assert.Contains("http://127.0.0.1:11436", solo.FallbackInferenceUrls);
+        Assert.Equal("http://127.0.0.1:11438", solo.MonitorBaseUrl);
+        Assert.Equal(11438, solo.MonitorPort);
         Assert.Equal("local-host-secret", solo.BearerToken);
 
         var host = ClusterPromptRouter.ResolveEndpoint(
@@ -96,6 +98,7 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.Equal("Host", host.RoleLabel);
         Assert.Equal("http://127.0.0.1:11434", host.PrimaryInferenceUrl);
         Assert.Contains("http://127.0.0.1:11436", host.FallbackInferenceUrls);
+        Assert.Equal("http://127.0.0.1:11438", host.MonitorBaseUrl);
 
         var clusterServer = ClusterPromptRouter.ResolveEndpoint(
             OfloConfig.Default with
@@ -108,6 +111,7 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.Equal("Cluster Server", clusterServer.RoleLabel);
         Assert.Equal("http://127.0.0.1:11434", clusterServer.PrimaryInferenceUrl);
         Assert.Contains("http://127.0.0.1:11436", clusterServer.FallbackInferenceUrls);
+        Assert.Equal("http://127.0.0.1:11438", clusterServer.MonitorBaseUrl);
 
         // Custom routerPort/enginePort from engine-config.json
         File.WriteAllText(
@@ -118,6 +122,25 @@ public sealed class ClusterQuickTestTests : IDisposable
             OfloConfig.Default with { Role = OfloRole.Host }, secrets, engineDir: engDir);
         Assert.Equal("http://127.0.0.1:12434", customPorts.PrimaryInferenceUrl);
         Assert.Contains("http://127.0.0.1:12436", customPorts.FallbackInferenceUrls);
+        Assert.Equal("http://127.0.0.1:11438", customPorts.MonitorBaseUrl);
+
+        var customCoord = ClusterPromptRouter.ResolveEndpoint(
+            OfloConfig.Default with
+            {
+                Role = OfloRole.Standalone,
+                Cluster = ClusterConfigDto.Default with { CoordinatorPort = 21438 }
+            },
+            secrets,
+            engineDir: engDir);
+        Assert.Equal("http://127.0.0.1:21438", customCoord.MonitorBaseUrl);
+        Assert.Equal(21438, customCoord.MonitorPort);
+        Assert.Equal(11438, ClusterPromptRouter.ResolveLocalControlPlanePort(OfloConfig.Default));
+        Assert.Equal(21438, ClusterPromptRouter.ResolveLocalControlPlanePort(OfloConfig.Default with
+        {
+            Cluster = ClusterConfigDto.Default with { CoordinatorPort = 21438 }
+        }));
+        Assert.Equal(new[] { 11438, 11435 }, NetworkClusterSettingsPanel.ResolveRemotePairingPorts(null));
+        Assert.Equal(new[] { 21435 }, NetworkClusterSettingsPanel.ResolveRemotePairingPorts(21435));
     }
 
     [Fact]

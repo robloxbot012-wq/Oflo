@@ -314,6 +314,7 @@ public static class ClusterPromptRouter
             localFallbacks.Add($"http://127.0.0.1:{localEnginePort}");
 
         string localBearer = (secrets?.HostAuthToken ?? "").Trim();
+        int localControlPort = ResolveLocalControlPlanePort(effectiveCfg);
         return new ClusterPromptEndpoint(
             TargetMode: EngineTargetMode.LocalEngine,
             RoleLabel: localRoleLabel,
@@ -321,12 +322,23 @@ public static class ClusterPromptRouter
             IsUnpaired: false,
             PrimaryInferenceUrl: $"http://127.0.0.1:{localRouterPort}",
             FallbackInferenceUrls: localFallbacks,
-            MonitorBaseUrl: $"http://127.0.0.1:{LanStatsServer.DefaultPort}",
+            MonitorBaseUrl: $"http://127.0.0.1:{localControlPort}",
             TargetHost: "127.0.0.1",
             RouterPort: localRouterPort,
-            MonitorPort: LanStatsServer.DefaultPort,
+            MonitorPort: localControlPort,
             BearerToken: localBearer,
             BlockDiagnostic: null);
+    }
+
+    /// <summary>
+    /// Local UI control-plane port: authoritative <c>oflo-mcp daemon :11438</c>, not WPF <c>:11435</c>.
+    /// Standalone no longer requires LanStatsServer to list models, probe snapshots, or self-heal.
+    /// </summary>
+    public static int ResolveLocalControlPlanePort(OfloConfig? cfg)
+    {
+        return cfg?.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+            ? cfg.Cluster.CoordinatorPort
+            : ClusterConfigDto.DefaultCoordinatorPort;
     }
 
     public static ClusterPromptEndpoint ResolveLiveEndpoint(OfloConfigStore? configStore)

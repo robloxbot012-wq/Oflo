@@ -626,11 +626,10 @@ public sealed class OfloControlClient : IDisposable
         string? bearerToken = null,
         CancellationToken ct = default)
     {
-        var raw = await SendJsonAsync<JsonElement>(
+        var raw = await SendControlOrRemoteJsonAsync<JsonElement>(
             HttpMethod.Get,
             "/oflo/models",
             bodyObj: null,
-            includeBearer: true,
             hostIpOverride: hostIp,
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
@@ -2269,11 +2268,10 @@ public sealed class OfloControlClient : IDisposable
         CancellationToken ct = default,
         bool runMicroProbe = true)
     {
-        return SendJsonAsync<OfloEngineEnsureResponse>(
+        return SendControlOrRemoteJsonAsync<OfloEngineEnsureResponse>(
             HttpMethod.Post,
             "/oflo/engine/ensure",
             bodyObj: new { runMicroProbe },
-            includeBearer: true,
             hostIpOverride: hostIpOverride,
             monitorPortOverride: monitorPortOverride,
             bearerTokenOverride: bearerTokenOverride,

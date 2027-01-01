@@ -219,11 +219,13 @@ public partial class MainWindow : Window
         UpdateSidebarRoleBadge(loadedCfg);
 
         CloudPanel.ConfigureOflo(configStore);
+        WorkflowPanel.ConfigurePromptServices(configStore);
         if (githubAuth != null)
         {
             GitHubPanel.ConfigureAuth(githubAuth);
         }
 
+        LocalPanel.ConfigurePromptServices(configStore);
         if (trainingOrchestrator != null)
         {
             LocalPanel.ConfigureOflo(configStore, trainingOrchestrator);

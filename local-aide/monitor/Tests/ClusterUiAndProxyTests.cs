@@ -2855,6 +2855,8 @@ public sealed class ClusterUiAndProxyTests
             Assert.Contains("--bind-lan", hostArgs);
             Assert.Contains("--join", hostArgs);
             Assert.Contains("192.168.137.1", hostArgs);
+            Assert.Contains("--coordinator-url", hostArgs);
+            Assert.Contains("http://192.168.137.1:11438", hostArgs);
 
             stubListener.Start();
             int stubPort = ((IPEndPoint)stubListener.LocalEndpoint).Port;

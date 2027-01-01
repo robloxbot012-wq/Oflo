@@ -594,7 +594,7 @@ public partial class NetworkClusterSettingsPanel
         var (allowDirect, isEth, _) = LanDiscoveryService.ResolveLinkPolicy(cur);
 
         LanAddressPolicy.ExtractIpAndOptionalPort(ClusterCoordIpBox.Text, out _, out int? parsedPort);
-        int targetPort = parsedPort ?? 11435;
+        int[] candidatePorts = ResolveRemotePairingPorts(parsedPort);
         if (!LanAddressPolicy.TryValidateClusterLanIp(ClusterCoordIpBox.Text, allowDirect, out string normIp, out string err))
         {
             SetPairFeedback(err, isError: true);
@@ -610,6 +610,7 @@ public partial class NetworkClusterSettingsPanel
 
         ClusterCoordIpBox.Text = normIp;
         ClusterJoinNowBtn.IsEnabled = false;
+        int targetPort = candidatePorts[0];
         SetPairFeedback($"Connecting to Main Server PC {normIp}:{targetPort}{(isEth ? " over Ethernet" : "")}...", isError: false);
         try
         {
@@ -617,23 +618,38 @@ public partial class NetworkClusterSettingsPanel
             try
             {
                 var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-                var apiRes = await client.ClaimPairAsync(
-                    normIp,
-                    pin,
-                    Environment.MachineName,
-                    targetPort,
-                    persistToStore: true,
-                    ct: CancellationToken.None,
-                    allowEthernetDirectLinkLocal: allowDirect,
-                    preserveClusterRole: cur.Role == OfloRole.Cluster);
-                if (!apiRes.Ok)
+                OfloApiResult<PairClaimResponse>? apiRes = null;
+                foreach (int port in candidatePorts)
                 {
-                    SetPairFeedback($"Connect failed ({normIp}:{targetPort}): {apiRes.Error}", isError: true);
+                    targetPort = port;
+                    SetPairFeedback($"Connecting to Main Server PC {normIp}:{targetPort}{(isEth ? " over Ethernet" : "")}...", isError: false);
+                    apiRes = await client.ClaimPairAsync(
+                        normIp,
+                        pin,
+                        Environment.MachineName,
+                        targetPort,
+                        persistToStore: true,
+                        ct: CancellationToken.None,
+                        allowEthernetDirectLinkLocal: allowDirect,
+                        preserveClusterRole: cur.Role == OfloRole.Cluster);
+                    if (apiRes.Ok)
+                        break;
+                }
+                if (apiRes == null || !apiRes.Ok)
+                {
+                    SetPairFeedback($"Connect failed ({normIp}:{targetPort}): {apiRes?.Error}", isError: true);
                     return;
                 }
 
                 ClusterCoordPinBox.Text = "";
                 var updated = _configStore.Load();
+                if (updated.Role == OfloRole.Host || updated.Role == OfloRole.Cluster)
+                    _ = FirewallHelper.EnsureClusterFirewallOnceAsync();
+                if (_daemonService != null)
+                {
+                    try { await _daemonService.EnsureDaemonForRoleAsync(updated); } catch { }
+                    try { await _daemonService.PushLocalConfigAsync(updated); } catch { }
+                }
                 var poller = App.Instance?.StatsPoller;
                 if (poller != null)
                 {
@@ -660,6 +676,19 @@ public partial class NetworkClusterSettingsPanel
         {
             ClusterJoinNowBtn.IsEnabled = true;
         }
+    }
+
+    /// <summary>
+    /// Pairing ports for Join: explicit <c>IP:port</c> wins; otherwise try rust <c>:11438</c>
+    /// then WPF <c>:11435</c> so post-unification coordinators still accept PIN claims.
+    /// </summary>
+    public static int[] ResolveRemotePairingPorts(int? parsedPort)
+    {
+        if (parsedPort is >= 1 and <= 65535)
+            return new[] { parsedPort.Value };
+        int daemon = ClusterConfigDto.DefaultCoordinatorPort;
+        int wpf = LanStatsServer.DefaultPort;
+        return daemon == wpf ? new[] { daemon } : new[] { daemon, wpf };
     }
 
     private void SetPairFeedback(string message, bool isError)
