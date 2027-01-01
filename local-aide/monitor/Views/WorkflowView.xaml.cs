@@ -65,6 +65,9 @@ public partial class WorkflowView : UserControl
         IReadOnlyList<ContributingGpuNodeDto>? contributingNodes = null,
         OfloConfig? cfg = null)
     {
+        if (cfg != null && !StatsPoller.IsClusterUiRelevant(cfg))
+            return "SOLO";
+
         if (status != null)
             return ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode);
 
@@ -86,16 +89,19 @@ public partial class WorkflowView : UserControl
         int totalSlots = 0,
         IReadOnlyList<ContributingGpuNodeDto>? contributingNodes = null)
     {
+        var cfg = App.Instance?.OfloConfigStore?.Load();
+        bool clusterUi = cfg == null || StatsPoller.IsClusterUiRelevant(cfg);
+        var uiStatus = clusterUi ? status : null;
+        var uiContrib = clusterUi ? contributingNodes : null;
         var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(
-            status,
+            uiStatus,
             localFallbackGpu,
             localMachineName,
             activeSlots,
             totalSlots,
-            fallbackContributingNodes: contributingNodes);
-        var cfg = App.Instance?.OfloConfigStore?.Load();
-        string modeBadge = ResolveClusterModeBadge(status, cards, contributingNodes, cfg);
-        double effectiveTps = status?.MeasuredTokPerSec is double mt && mt > 0.05
+            fallbackContributingNodes: uiContrib);
+        string modeBadge = ResolveClusterModeBadge(uiStatus, cards, uiContrib, cfg);
+        double effectiveTps = uiStatus?.MeasuredTokPerSec is double mt && mt > 0.05
             ? mt
             : (_lastLiveTps > 0.05 ? _lastLiveTps : 0.0);
         string summary = effectiveTps > 0.05

@@ -575,13 +575,15 @@ public partial class MainWindow : Window
                 else if (_activeSection == NavSection.Workflow)
                 {
                     WorkflowPanel.UpdateLiveStats(_lastLocalSnap);
+                    var sectionCfg = _ofloConfigStore?.Load();
+                    bool sectionClusterUi = StatsPoller.IsClusterUiRelevant(sectionCfg);
                     WorkflowPanel.UpdateClusterStatus(
-                        _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
+                        _poller.ResolveClusterStatusForUi(sectionCfg),
                         _lastLocalSnap.Gpu,
-                        _ofloConfigStore?.Load().MachineName,
+                        sectionCfg?.MachineName,
                         _lastLocalSnap.ActiveSlots,
                         _lastLocalSnap.MaxSlots,
-                        contributingNodes: _lastLocalSnap.ContributingNodes);
+                        contributingNodes: sectionClusterUi ? _lastLocalSnap.ContributingNodes : null);
                 }
             }
         }
@@ -762,13 +764,15 @@ public partial class MainWindow : Window
         if (_activeSection == NavSection.Workflow || ThemeManager.Instance.IsHeadlessCapture)
         {
             WorkflowPanel.UpdateLiveStats(s);
+            var liveCfg = _ofloConfigStore?.Load();
+            bool liveClusterUi = StatsPoller.IsClusterUiRelevant(liveCfg);
             WorkflowPanel.UpdateClusterStatus(
-                _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
+                _poller.ResolveClusterStatusForUi(liveCfg),
                 s.Gpu,
-                _ofloConfigStore?.Load().MachineName,
+                liveCfg?.MachineName,
                 s.ActiveSlots,
                 s.MaxSlots,
-                contributingNodes: s.ContributingNodes);
+                contributingNodes: liveClusterUi ? s.ContributingNodes : null);
         }
 
         if (s.ActiveSlots > 0)

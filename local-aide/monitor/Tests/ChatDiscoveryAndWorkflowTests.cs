@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
+using LocalAideMonitor.Views;
 using Xunit;
 
 namespace LocalAideMonitor.Tests;
@@ -111,6 +112,125 @@ public sealed class ChatDiscoveryAndWorkflowTests
         {
             try { Directory.Delete(tmp, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void StatsPoller_ReloadOfloConfig_ClearsEthernetPeerStatusWhenSwitchingToSolo()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"oflo-solo-peer-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfgStore = new OfloConfigStore(tmp);
+            var clusterCfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                LanHost = new LanHostBinding("192.168.137.1", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            };
+            cfgStore.Save(clusterCfg, projectCompatFiles: false);
+
+            using var poller = new StatsPoller(new TelemetryStore(tmp), cfgStore);
+            poller.LatestClusterStatus = new ClusterStatusSnapshot
+            {
+                DaemonOnline = true,
+                Active = true,
+                InferencePoolMode = ClusterInferencePoolMode.WiredRpc,
+                Peers = new List<ClusterPeerDto>
+                {
+                    new()
+                    {
+                        NodeId = "server-main",
+                        HostName = "ServerPC",
+                        Role = "server",
+                        IsCoordinator = true,
+                        Online = true,
+                        LanIp = "192.168.137.1",
+                        LinkClass = ClusterLinkClass.WiredEthernet
+                    }
+                }
+            };
+
+            Assert.True(StatsPoller.IsClusterUiRelevant(cfgStore.Load()));
+            Assert.NotNull(poller.ResolveClusterStatusForUi(cfgStore.Load()));
+
+            cfgStore.Save(clusterCfg with
+            {
+                Role = OfloRole.Standalone,
+                Cluster = clusterCfg.Cluster with { Enabled = false }
+            }, projectCompatFiles: false);
+            poller.ReloadOfloConfig();
+
+            var soloCfg = cfgStore.Load();
+            Assert.Equal(OfloRole.Standalone, soloCfg.Role);
+            Assert.False(StatsPoller.IsClusterUiRelevant(soloCfg));
+            Assert.Null(poller.LatestClusterStatus);
+            Assert.Null(poller.ResolveClusterStatusForUi(soloCfg));
+            Assert.Equal("SOLO", WorkflowView.ResolveClusterModeBadge(
+                poller.LatestClusterStatus,
+                cards: null,
+                contributingNodes: null,
+                cfg: soloCfg));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WorkflowView_ResolveClusterModeBadge_KeepsClusterPeerVisibleWhenUnpairedOrDisconnected()
+    {
+        var unpairedHost = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            LanHost = null,
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Host,
+                TransportMode = ClusterTransportMode.EthernetDirect
+            }
+        };
+        var disconnectedStatus = new ClusterStatusSnapshot
+        {
+            DaemonOnline = true,
+            Active = false,
+            InferencePoolMode = ClusterInferencePoolMode.Solo
+        };
+
+        Assert.True(StatsPoller.IsClusterUiRelevant(unpairedHost));
+        Assert.Equal(
+            "SOLO",
+            WorkflowView.ResolveClusterModeBadge(disconnectedStatus, cards: null, contributingNodes: null, cfg: unpairedHost));
+
+        var ethernetCards = WorkflowClusterGpuCard.BuildFromClusterStatus(
+            new ClusterStatusSnapshot
+            {
+                DaemonOnline = true,
+                Active = false,
+                IsCoordinator = false,
+                Peers = new List<ClusterPeerDto>
+                {
+                    new()
+                    {
+                        NodeId = "host-eth",
+                        HostName = "DESKTOP-HOST",
+                        LanIp = "192.168.137.2",
+                        LinkClass = ClusterLinkClass.WiredEthernet,
+                        ContributeHostHardware = true,
+                        VramTotalMb = 16384
+                    }
+                }
+            });
+        Assert.Single(ethernetCards);
+        Assert.Equal("ETH", ethernetCards[0].LinkBadge);
+        Assert.Contains("Waiting for Main Server", ethernetCards[0].PreciseActivity);
     }
 
     [Fact]
