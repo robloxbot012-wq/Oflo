@@ -1,0 +1,81 @@
+name: Publish Oflo Windows x64 Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v8.9.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-win-x64:
+    name: Build & Publish offload-win-x64.zip
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 6 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "6.0.x"
+
+      - name: Setup Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Setup NVIDIA CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.9.1"
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "thrust", "cuobjdump"]'
+          use-github-cache: false
+
+      - name: Build Blackwell CUDA AOT Fatbins
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File cuda/scripts/build-oflo-kernels.ps1 -Clean
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Rust Stack & Stage Oflo.exe
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-oflo.ps1 -StageOnly -SkipStartupRegistration
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Release ZIP & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-github-release.ps1 -Version $ver -OfloExePath .\dist-stage\Oflo.exe -OutputDir .\release-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $isPre = $tag -match '-'
+          $args = @('release', 'create', $tag,
+            '.\release-out\offload-win-x64.zip',
+            '.\release-out\SHA256SUMS.txt',
+            '.\release-out\install-dependencies.ps1',
+            '--title', "Oflo $tag",
+            '--generate-notes')
+          if ($isPre) { $args += '--prerelease' } else { $args += '--latest' }
+          gh @args
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $tag .\release-out\offload-win-x64.zip .\release-out\SHA256SUMS.txt .\release-out\install-dependencies.ps1 --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

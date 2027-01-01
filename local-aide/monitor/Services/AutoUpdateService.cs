@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.8.0";
+        return "8.9.0";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -805,6 +805,7 @@ public sealed class AutoUpdateService : IDisposable
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, atomUrl);
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
             string xml = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -843,6 +844,7 @@ public sealed class AutoUpdateService : IDisposable
             shaCts.CancelAfter(TimeSpan.FromSeconds(15));
             using var req = new HttpRequestMessage(HttpMethod.Get, asset.ChecksumsUrl);
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
             using var resp = await _http.SendAsync(req, shaCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return "";
             return await resp.Content.ReadAsStringAsync(shaCts.Token).ConfigureAwait(false);
@@ -1018,6 +1020,7 @@ public sealed class AutoUpdateService : IDisposable
             using var req = new HttpRequestMessage(HttpMethod.Get, requestUrl);
             req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
 
             using var resp = await _http.SendAsync(req, reqCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
@@ -2532,16 +2535,15 @@ if ($stagedExe) {{
     Write-ApplyLog ""ERROR: No Oflo.exe found under $extractDir""
 }}
 
-# 3. Stop running Oflo cluster sidecars (and jstack-router only when updated) and update all Rust binaries
+# 3. Stop running Oflo daemon/worker/engine/router sidecars BEFORE copying updated Rust binaries
 try {{
     Get-CimInstance Win32_Process -Filter ""Name='oflo-mcp.exe'"" -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.CommandLine -match '\b(cluster-daemon|worker)\b' }} |
+        Where-Object {{ $_.CommandLine -match '\b(daemon|cluster-daemon|worker)\b' }} |
         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
-    $stopRust = if ($stopRouterForUpdate) {{ @('jstack-router','oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }} else {{ @('oflo-engine','oflo-rpc','oflo-node','oflo-verifyd') }}
-    foreach ($pn in $stopRust) {{
+    foreach ($pn in @('jstack-router','oflo-engine','oflo-rpc','oflo-node','oflo-verifyd')) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 350
 }} catch {{ }}
 $rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-engine.exe','oflo-rpc.exe','oflo-bench.exe','jstack_graph_engine.dll')
 $rustBinDirs = New-Object System.Collections.Generic.List[string]
@@ -2617,9 +2619,14 @@ if ($fatbinsSrc) {{
 $harnesses = Get-ChildItem -LiteralPath $extractDir -Filter 'harnesses.json' -Recurse -File | Select-Object -First 1
 if ($harnesses) {{ [void](Copy-WithRetry $harnesses.FullName (Join-Path $primaryRoot 'harnesses.json')) }}
 
-foreach ($sn in @('build-oflo.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1','install-dependencies.ps1','package-github-release.ps1')) {{
+foreach ($sn in @('build-oflo.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1','install-dependencies.ps1','package-github-release.ps1','ensure-oflo-firewall.ps1')) {{
     $sf = Get-ChildItem -LiteralPath $extractDir -Filter $sn -Recurse -File | Select-Object -First 1
-    if ($sf) {{ [void](Copy-WithRetry $sf.FullName (Join-Path $primaryRoot (Join-Path 'scripts' $sn))) }}
+    if ($sf) {{
+        [void](Copy-WithRetry $sf.FullName (Join-Path $primaryRoot (Join-Path 'scripts' $sn)))
+        if ($sn -eq 'ensure-oflo-firewall.ps1') {{
+            [void](Copy-WithRetry $sf.FullName (Join-Path (Split-Path -Parent $primaryExe) (Join-Path 'scripts' $sn)))
+        }}
+    }}
 }}
 foreach ($rd in @('Install-Oflo-Dependencies.bat','DEPENDENCIES.md')) {{
     $rf = Get-ChildItem -LiteralPath $extractDir -Filter $rd -Recurse -File | Select-Object -First 1
@@ -2784,28 +2791,9 @@ try {{
     Write-ApplyLog ""WARNING: State verification/restore failed: $($_.Exception.Message)""
 }}
 
-# 5.7 Relaunch jstack-router.exe cleanly detached if it was running before the Rust update
-if ($routerWasRunning -and $routerNeedsUpdate) {{
-    $routerExeToRun = $installedRouterExe
-    if (-not (Test-Path -LiteralPath $routerExeToRun)) {{
-        $routerExeToRun = Join-Path (Join-Path $primaryRoot 'rust\bin') 'jstack-router.exe'
-    }}
-    if ((Test-Path -LiteralPath $routerExeToRun) -and -not (Get-Process -Name 'jstack-router' -ErrorAction SilentlyContinue)) {{
-        try {{
-            $rDir = Split-Path -Parent $routerExeToRun
-            $rCmd = '""' + $routerExeToRun + '""'
-            $rCim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $rCmd; CurrentDirectory = $rDir }}
-            if ($null -ne $rCim -and $rCim.ReturnValue -eq 0) {{
-                Write-ApplyLog ""Relaunched jstack-router.exe after Rust update (pid=$($rCim.ProcessId))""
-            }} else {{
-                Start-Process -FilePath $routerExeToRun -WorkingDirectory $rDir -WindowStyle Hidden -ErrorAction SilentlyContinue
-                Write-ApplyLog ""Relaunched jstack-router.exe via Start-Process""
-            }}
-        }} catch {{
-            try {{ Start-Process -FilePath $routerExeToRun -WorkingDirectory (Split-Path -Parent $routerExeToRun) -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{ }}
-        }}
-    }}
-}}
+# 5.7 Do NOT spawn a standalone orphan jstack-router.exe before Oflo.exe starts:
+# Oflo.exe launches the updated `oflo-mcp.exe daemon`, which cleanly supervises
+# `oflo-engine.exe :11436` + `jstack-router.exe :11434` inside its Win32 Job Object.
 
 # 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached + post-launch rollback guard
 function Launch-OfloExe([string]$exePath, [string]$workDir, [string]$argText) {{
