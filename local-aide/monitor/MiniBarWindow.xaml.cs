@@ -17,6 +17,7 @@ public partial class MiniBarWindow : Window
     private readonly Action _openDashboard;
     private readonly MiniBarDragController _dragController;
     private readonly SpringChannel _heightSpring;
+    private readonly StatsPoller _poller;
 
     private StatsSnapshot _lastStats = new();
     private CloudDashboardSnapshot _lastCloud = CloudDashboardSnapshot.Empty;
@@ -27,6 +28,7 @@ public partial class MiniBarWindow : Window
     {
         InitializeComponent();
         _openDashboard = openDashboard;
+        _poller = poller;
 
         Left = SystemParameters.WorkArea.Right - Width - 20;
         Top = SystemParameters.WorkArea.Bottom - Height - 20;
@@ -41,6 +43,7 @@ public partial class MiniBarWindow : Window
             _lastStats = snap;
             Render();
         }));
+        poller.ConnectionHealthChanged += _ => Dispatcher.BeginInvoke(new Action(Render));
 
         if (cloudCoord != null)
         {
@@ -82,13 +85,9 @@ public partial class MiniBarWindow : Window
 
     private void Render()
     {
-        var trainState = (_lastStats.TrainingStatus?.State ?? "idle").Trim().ToLowerInvariant();
-        bool isTraining = trainState == "running" || trainState == "evaluating";
-        bool hostReachable = StatsPoller.IsRemoteHostSnapshot(_lastStats);
-        string dotKey = (isTraining || _lastStats.ActiveLocked) ? "AccentPrimary"
-            : (_lastStats.PausedForQuery && _lastStats.ServerOnline ? "SignalWarning"
-            : (_lastStats.ServerOnline ? "SignalLocal"
-            : (hostReachable ? "SignalWarning" : "SignalDanger")));
+        var (_, sideTone) = CoordinatorConnectionUi.FormatSideServerStatus(
+            _lastStats, _poller.LatestConnectionHealth);
+        string dotKey = sideTone == "SignalCloud" ? "AccentPrimary" : sideTone;
         MiniDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, dotKey);
 
         var today = _lastCloud.ByWindow[TimeWindow.Today];

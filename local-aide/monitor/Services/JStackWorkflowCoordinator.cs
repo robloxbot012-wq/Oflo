@@ -717,7 +717,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             isClientUnpaired: isClientUnpaired,
             ownsLocalInference: ownsLocalForAlert,
             isStartingEngine: isStartingEngineForAlert,
-            remoteHostLabel: remoteHostForAlert);
+            remoteHostLabel: remoteHostForAlert,
+            connectionState: App.Instance?.StatsPoller?.LatestConnectionHealth?.State);
 
         var perChatMap = (rollup?.PerChat ?? new List<PerChatTelemetryDto>())
             .GroupBy(c => c.ChatId, StringComparer.OrdinalIgnoreCase)
@@ -1098,7 +1099,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         bool isClientUnpaired = false,
         bool ownsLocalInference = false,
         bool isStartingEngine = false,
-        string remoteHostLabel = "")
+        string remoteHostLabel = "",
+        ClusterConnectionState? connectionState = null)
     {
         if (string.Equals(trainState, "paused_rejections", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("REJECTION PAUSE", "Continuous LoRA paused after max rejections", "danger", 3);
@@ -1110,6 +1112,16 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             return new SupervisorAlertTrigger("LOCAL CB OPEN", $"Cooldown {sup.LocalAideCircuit.RemainingSec}s ({sup.LocalAideCircuit.LastError})", "danger", 3);
         if (isStartingEngine)
             return new SupervisorAlertTrigger("STARTING ENGINE", "Starting local inference engine...", "warning", 2);
+        if (!ownsLocalInference && connectionState == ClusterConnectionState.Reconnecting)
+        {
+            string reconnectTarget = string.IsNullOrWhiteSpace(remoteHostLabel) ? "Main Server" : remoteHostLabel.Trim();
+            return new SupervisorAlertTrigger("RECONNECTING", $"Reconnecting to {reconnectTarget} · trying backup routes...", "warning", 2);
+        }
+        if (!ownsLocalInference && connectionState == ClusterConnectionState.AuthRejected)
+        {
+            string authTarget = string.IsNullOrWhiteSpace(remoteHostLabel) ? "Main Server" : remoteHostLabel.Trim();
+            return new SupervisorAlertTrigger("RE-PAIR REQUIRED", $"Pairing token rejected by {authTarget} · re-pair in Settings → Network & Cluster", "danger", 3);
+        }
         if (!serverOnline && !isClientUnpaired)
         {
             if (ownsLocalInference)
