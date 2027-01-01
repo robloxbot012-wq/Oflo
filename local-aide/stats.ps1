@@ -4,7 +4,7 @@
     Honest Token-Savings Dashboard for Local-Aide (TelemetryRecordV2/V3 / state/telemetry.jsonl).
     Strips UTF-8 BOM, opens with FileShare.ReadWrite, computes honest netCloudTokensSaved
     broken down by tier (zero-llm, local-llm, cache-hit, legacy-v1), and excludes error,
-    fallback, and synthetic (LOCAL_AIDE_TEST=1) records.
+    fallback, plugin overhead, routing/triage modes, and synthetic (LOCAL_AIDE_TEST=1) records.
 #>
 [CmdletBinding()]
 param(
@@ -74,7 +74,7 @@ if (-not (Test-Path -LiteralPath $telemetryPath)) {
             netCloudTokensSaved = 0
             tiers = @{}
             modes = @{}
-            excluded = @{ errorsOrFallbacks = 0; synthetic = 0; parseErrors = 0 }
+            excluded = @{ errorsOrFallbacks = 0; synthetic = 0; pluginOverhead = 0; parseErrors = 0 }
         } | ConvertTo-Json -Depth 8)
     } else {
         Write-Host "No telemetry.jsonl found yet at $telemetryPath"
@@ -97,12 +97,21 @@ $totalCachedKv = 0L
 
 $excludedErrors = 0
 $excludedSynthetic = 0
+$excludedOverhead = 0
 $parseErrors = 0
 
 $byTier = [ordered]@{}
 $byMode = @{}
 
-$badStatuses = @('error', 'failed', 'fail', 'fallback', 'timeout', 'aborted', 'cancelled', 'canceled', 'skipped')
+$badStatusNeedles = @('error', 'fail', 'fallback', 'timeout', 'cancel', 'escalat', 'oscillat', 'stopped', 'bypass', 'skipped', 'abort')
+$overheadModes = @(
+    'prompt-translator', 'prompt_translator', 'route', 'routing', 'triage', 'triage-direct', 'triage_direct',
+    'triage-decision', 'triage_decision', 'hook-triage', 'hook_triage', 'classify', 'calibration',
+    'health-probe', 'health_probe', 'auto-route', 'auto_route', 'project_guide', 'project-guide',
+    'graphify-enrich', 'graphify_enrich', 'cues-enrich', 'cues_enrich', 'cues-sidecar', 'cues_sidecar',
+    'graphify-index', 'graphify_index', 'session-track', 'session_track', 'self-test', 'self_test',
+    'bench', 'eval-ab', 'eval_ab'
+)
 $zeroLlmModes = @('skeleton', 'repomap', 'read_smart', 'deterministic', 'graphify_query', 'exact_patch', 'apply_patch_exact')
 
 foreach ($rawLine in $lines) {
@@ -123,9 +132,19 @@ foreach ($rawLine in $lines) {
 
     $mode = [string](Get-PropValue $rec 'mode' 'unknown')
     $modeLow = $mode.Trim().ToLowerInvariant()
+    $modelLow = ([string](Get-PropValue $rec 'model' '')).Trim().ToLowerInvariant()
+    $pluginOverhead = [bool](Get-PropValue $rec 'pluginOverhead' $false)
+    if ($pluginOverhead -or ($overheadModes -contains $modeLow) -or ($modelLow -eq 'triage-direct')) {
+        $excludedOverhead++
+        continue
+    }
 
     $status = ([string](Get-PropValue $rec 'status' 'done')).Trim().ToLowerInvariant()
-    if ($badStatuses -contains $status) {
+    $isBadStatus = $false
+    foreach ($needle in $badStatusNeedles) {
+        if ($status.Contains($needle)) { $isBadStatus = $true; break }
+    }
+    if ($isBadStatus) {
         $excludedErrors++
         continue
     }
@@ -136,7 +155,8 @@ foreach ($rawLine in $lines) {
     $rawPromptTok = [long](Get-PropValue $rec 'rawPromptTokens' $promptTok)
     $cachedKvTok = [long](Get-PropValue $rec 'cachedKvTokens' 0L)
     $compTok = [long](Get-PropValue $rec 'completionTokens' 0L)
-    $returnedTok = [long](Get-PropValue $rec 'returnedCloudTokens' 0L)
+    $returnedProp = Get-PropValue $rec 'returnedCloudTokens' $null
+    $returnedTok = if ($null -ne $returnedProp) { [long]$returnedProp } else { $compTok }
 
     $uniqueProp = Get-PropValue $rec 'uniqueContextTokens' $null
     $uniqueTok = if ($null -ne $uniqueProp) {
@@ -146,11 +166,15 @@ foreach ($rawLine in $lines) {
     }
 
     $netProp = Get-PropValue $rec 'netCloudTokensSaved' $null
+    $hasV2 = ($schemaVer -ge 2) -or ($null -ne $uniqueProp) -or ($null -ne $returnedProp) -or ($null -ne (Get-PropValue $rec 'rawPromptTokens' $null)) -or ($null -ne (Get-PropValue $rec 'cachedKvTokens' $null))
     if ($null -ne $netProp) {
         $netSaved = [Math]::Max(0L, [long]$netProp)
         $v2Records++
+    } elseif ($hasV2) {
+        $netSaved = [Math]::Max(0L, $uniqueTok - $returnedTok)
+        $v2Records++
     } else {
-        $netSaved = [Math]::Max(0L, ($uniqueTok + $compTok) - $returnedTok)
+        $netSaved = [Math]::Max(0L, $promptTok - $compTok)
         $v1Records++
     }
 
@@ -267,6 +291,7 @@ if ($Json) {
         excluded            = [ordered]@{
             errorsOrFallbacks = $excludedErrors
             synthetic         = $excludedSynthetic
+            pluginOverhead    = $excludedOverhead
             parseErrors       = $parseErrors
         }
         circuitBreaker      = $cbSummary
@@ -279,9 +304,9 @@ if ($Json) {
 Write-Host "=== Local-Aide Honest Token-Savings Dashboard (Telemetry v2/v3) ==="
 Write-Host "Telemetry file    : $telemetryPath"
 Write-Host "Eligible calls    : $eligibleCalls (v2/v3: $v2Records, legacy v1: $v1Records | Cache hits: $cacheHits, $hitRate%)"
-Write-Host "Net cloud saved   : $totalNetSaved tokens (uniqueCtx: $totalUniqueCtx + out: $totalCompletion - returnedToCloud: $totalReturnedCloud)"
+Write-Host "Net cloud saved   : $totalNetSaved tokens (uniqueCtx: $totalUniqueCtx - returnedToCloud: $totalReturnedCloud)"
 Write-Host "Raw / KV cached   : rawPrompt=$totalRawPrompt, cachedKv=$totalCachedKv"
-Write-Host "Excluded records  : errors/fallbacks=$excludedErrors, synthetic=$excludedSynthetic, malformed=$parseErrors"
+Write-Host "Excluded records  : errors/fallbacks=$excludedErrors, overhead=$excludedOverhead, synthetic=$excludedSynthetic, malformed=$parseErrors"
 Write-Host ""
 Write-Host "Breakdown by tier:"
 foreach ($kv in ($byTier.GetEnumerator() | Sort-Object { $_.Value['netCloudTokensSaved'] } -Descending)) {

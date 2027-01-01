@@ -31,6 +31,7 @@ public sealed class TelemetryEvent
     [JsonPropertyName("returnedCloudTokens"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ReturnedCloudTokens { get; set; }
     [JsonPropertyName("netCloudTokensSaved"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? NetCloudTokensSaved { get; set; }
     [JsonPropertyName("synthetic")] public bool Synthetic { get; set; }
+    [JsonPropertyName("pluginOverhead")] public bool PluginOverhead { get; set; }
     [JsonPropertyName("resolvedInputPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedInputPer1M { get; set; }
     [JsonPropertyName("resolvedOutputPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedOutputPer1M { get; set; }
     [JsonPropertyName("resolvedCacheReadPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedCacheReadPer1M { get; set; }

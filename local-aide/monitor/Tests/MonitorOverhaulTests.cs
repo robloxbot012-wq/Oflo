@@ -116,6 +116,57 @@ public sealed class MonitorOverhaulTests
             Assert.Equal(10500L, snap.TodayTokensSaved);
             // Synthetic excluded from TotalCalls (j1..j5 = 5 real events)
             Assert.Equal(5, snap.TotalCalls);
+
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = nowIso,
+                JobId = "j7",
+                Mode = "project_guide",
+                Status = "done",
+                SchemaVersion = 3,
+                PluginOverhead = true,
+                UniqueContextTokens = 2000,
+                ReturnedCloudTokens = 100,
+                NetCloudTokensSaved = 1900
+            }, persistToDisk: true);
+
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = nowIso,
+                JobId = "j8",
+                Mode = "routing",
+                Status = "done",
+                SchemaVersion = 3,
+                UniqueContextTokens = 1500,
+                ReturnedCloudTokens = 50,
+                NetCloudTokensSaved = 1450
+            }, persistToDisk: true);
+
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = nowIso,
+                JobId = "j9",
+                Mode = "investigate",
+                Model = "triage-direct",
+                Status = "done",
+                SchemaVersion = 3,
+                NetCloudTokensSaved = 800
+            }, persistToDisk: true);
+
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = nowIso,
+                JobId = "j10",
+                Mode = "investigate",
+                Status = "escalated_to_cloud",
+                SchemaVersion = 3,
+                NetCloudTokensSaved = 700
+            }, persistToDisk: true);
+
+            snap = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            Assert.Equal(10500L, snap.TotalTokensSaved);
+            Assert.False(TelemetryStore.IsCountableForSavings(new TelemetryEvent { Mode = "project_guide", Status = "done", PluginOverhead = true, NetCloudTokensSaved = 1900 }));
+            Assert.Equal(0L, TelemetryStore.ComputeNetCloudTokensSaved(new TelemetryEvent { Mode = "routing", Status = "done", NetCloudTokensSaved = 1450 }));
             Assert.False(snap.QuietHours);
 
             // File written by RecordFinish must be UTF-8 without BOM
