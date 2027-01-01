@@ -1744,13 +1744,14 @@ impl ToolDispatcher {
             if enable_syntax {
                 let (ok, syn_err) = run_syntax_check(&abs_path);
                 if !ok {
-                    if file_exists {
-                        let _ = write_file_atomic(&abs_path, &original);
-                    } else {
-                        let _ = fs::remove_file(&abs_path);
-                    }
                     self.llm.finalize_deferred_telemetry(pending_llm, false);
-                    error_summaries.push(format!("{bn}: syntax-error (rolled back): {syn_err}"));
+                    match rollback_written_file(&abs_path, file_exists, &original) {
+                        Ok(()) => error_summaries
+                            .push(format!("{bn}: syntax-error (rolled back): {syn_err}")),
+                        Err(rb_err) => error_summaries.push(format!(
+                            "{bn}: syntax-error ({syn_err}); rollback failed: {rb_err}"
+                        )),
+                    }
                     continue;
                 }
             }
@@ -2417,14 +2418,20 @@ impl ToolDispatcher {
         if enable_syntax {
             let (syn_ok, syn_err) = run_syntax_check(&path);
             if !syn_ok {
-                let _ = write_file_atomic(&path, &original);
                 self.llm.finalize_deferred_telemetry(pending_telemetry, false);
                 self.record_calibration_outcome("execute:edit_file", args, &res, false);
                 self.record_oscillation_step("execute:edit_file", args, &original, Some("syntax_error"), 0);
                 self.record_local_failure("execute:edit_file", args);
+                let rollback = rollback_written_file(&path, true, &original);
+                let text = match rollback {
+                    Ok(()) => format!("local_edit_file: syntax-error (rolled back): {syn_err}"),
+                    Err(rb_err) => format!(
+                        "local_edit_file: syntax-error ({syn_err}); rollback failed: {rb_err}"
+                    ),
+                };
                 return ToolCallOutput {
                     is_error: true,
-                    text: format!("local_edit_file: syntax-error (rolled back): {syn_err}"),
+                    text,
                     op: "execute:edit_file".into(),
                 };
             }
@@ -2612,7 +2619,10 @@ impl ToolDispatcher {
                 if !allowed.is_empty() && !allowed.contains(&key) {
                     continue;
                 }
-                let orig = fs::read_to_string(&abs_edit).unwrap_or_default();
+                let orig = match fs::read_to_string(&abs_edit) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
                 let patched = apply_text_patches(
                     &orig,
                     &[TextPatch {
@@ -2629,7 +2639,18 @@ impl ToolDispatcher {
                 }
                 let (syn_ok, _) = run_syntax_check(&abs_edit);
                 if !syn_ok {
-                    let _ = write_file_atomic(&abs_edit, &orig);
+                    if write_file_atomic(&abs_edit, &orig).is_err() {
+                        self.llm.finalize_deferred_telemetry(pending_telemetry, false);
+                        self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
+                        self.record_local_failure("execute:test_fix_loop", args);
+                        return ToolCallOutput {
+                            is_error: true,
+                            text: format!(
+                                "FAIL after {iter} iteration(s): syntax rollback failed for {ep}"
+                            ),
+                            op: "execute:test_fix_loop".into(),
+                        };
+                    }
                     continue;
                 }
                 if !changed.iter().any(|c| c == ep) {
@@ -2728,7 +2749,14 @@ impl ToolDispatcher {
         }
 
         let agents_dir = self.store.state_dir().join("agents");
-        let _ = fs::create_dir_all(&agents_dir);
+        if let Err(e) = fs::create_dir_all(&agents_dir) {
+            self.record_local_failure("agent:start", args);
+            return ToolCallOutput {
+                is_error: true,
+                text: format!("local_agent(start): cannot create agents dir: {e}"),
+                op: "agent:start".into(),
+            };
+        }
         let caller_harness = detect_caller_platform("");
         let caller_model = detect_caller_model("", &caller_harness);
         let caller_chat_id = detect_caller_chat_id("", &caller_harness);
@@ -2797,10 +2825,13 @@ impl ToolDispatcher {
             }
 
             let job_file = agents_dir.join(format!("{job_id}.json"));
-            let _ = write_file_atomic(
-                &job_file,
-                &(serde_json::to_string_pretty(&state_obj).unwrap_or_default() + "\n"),
-            );
+            let job_json = match serde_json::to_string_pretty(&state_obj) {
+                Ok(text) => text + "\n",
+                Err(_) => continue,
+            };
+            if write_file_atomic(&job_file, &job_json).is_err() {
+                continue;
+            }
 
             // Spawn detached worker (prefer native oflo-mcp agent-worker, or fallback runner script)
             let mut spawned = false;
@@ -2826,7 +2857,13 @@ impl ToolDispatcher {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 hide_window(&mut cmd);
-                let _ = cmd.spawn();
+                if cmd.spawn().is_ok() {
+                    spawned = true;
+                }
+            }
+            if !spawned {
+                let _ = fs::remove_file(&job_file);
+                continue;
             }
 
             launched.push(json!({
@@ -2837,6 +2874,15 @@ impl ToolDispatcher {
                 "workspace": ws,
                 "maxSteps": max_steps
             }));
+        }
+
+        if launched.is_empty() {
+            self.record_local_failure("agent:start", args);
+            return ToolCallOutput {
+                is_error: true,
+                text: "local_agent(start): no workers could be launched".into(),
+                op: "agent:start".into(),
+            };
         }
 
         self.telemetry.touch_session_files(false);
@@ -3148,6 +3194,18 @@ fn str_array(val: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn rollback_written_file(path: &Path, file_existed: bool, original: &str) -> Result<(), String> {
+    if file_existed {
+        write_file_atomic(path, original).map_err(|e| e.to_string())
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 fn num_usize(val: Option<&Value>, fallback: usize) -> usize {

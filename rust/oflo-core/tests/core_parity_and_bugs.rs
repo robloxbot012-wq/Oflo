@@ -890,3 +890,22 @@ fn pricing_service_4_tier_future_models_cache_read_and_drift_free_stamping() {
         "Historical stamped event must NEVER drift retroactively!"
     );
 }
+
+#[test]
+fn config_save_fails_when_cross_process_lock_is_held() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock_path = state_dir.join("oflo-config.json.lock");
+    fs::write(&lock_path, b"held-by-other-process").unwrap();
+
+    let store = OfloConfigStore::new(&state_dir, None);
+    let err = store
+        .save(oflo_core::OfloConfig::default(), false)
+        .expect_err("save must fail closed when the config lock cannot be acquired");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        !state_dir.join("oflo-config.json").exists(),
+        "failed lock acquisition must not write a new config file"
+    );
+}

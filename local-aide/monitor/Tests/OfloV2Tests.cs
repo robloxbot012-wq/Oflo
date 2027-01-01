@@ -198,6 +198,45 @@ public sealed class OfloV2Tests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ControlClient_HfDownloadStart_DoesNotReportQueuedOnUnparseableBody()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(cts.Token);
+            using var stream = client.GetStream();
+            var buf = new byte[8192];
+            _ = await stream.ReadAsync(buf, cts.Token);
+            byte[] body = Encoding.UTF8.GetBytes("[\"not-an-object\"]");
+            string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(hdr), cts.Token);
+            await stream.WriteAsync(body, cts.Token);
+        });
+
+        try
+        {
+            var store = new OfloConfigStore(MakeSubdir("hf-ctrl-bad-body"));
+            using var ctrl = new OfloControlClient(store);
+            var start = await ctrl.StartHfDownloadAsync(
+                new HfDownloadRequest("bartowski/OLMoE-1B-7B-0924-Instruct-GGUF", Quant: "Q4_K_M"),
+                hostIp: "127.0.0.1",
+                monitorPort: port,
+                bearerToken: "t");
+            Assert.False(start.Ok);
+            Assert.Contains("parse", start.Error, StringComparison.OrdinalIgnoreCase);
+            await serverTask;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
     // -------------------------------------------------------------------------
     // BUG 4: Canonical SHA-256 idempotent ConfigVersion & Remote Host Merge
     // -------------------------------------------------------------------------

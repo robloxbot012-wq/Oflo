@@ -2201,6 +2201,14 @@ mod tests {
         srv.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn mcp_content_length_invalid_json_returns_invalid_data() {
+        let frame = b"Content-Length: 5\r\n\r\n{bad}";
+        let mut cur = tokio::io::BufReader::new(std::io::Cursor::new(&frame[..]));
+        let err = read_next_message(&mut cur).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     static SHARED_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]

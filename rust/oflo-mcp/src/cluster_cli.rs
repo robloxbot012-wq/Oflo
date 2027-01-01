@@ -1053,14 +1053,23 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         } else {
             sec.host_auth_token = tok;
         }
-        let _ = store.save_secrets(&sec);
+        if let Err(e) = store.save_secrets(&sec) {
+            eprintln!("Failed saving --token to secrets store: {e}");
+            return 1;
+        }
     }
-    let _ = store.ensure_host_auth_token();
+    if let Err(e) = store.ensure_host_auth_token() {
+        eprintln!("Failed ensuring host auth token: {e}");
+        return 1;
+    }
 
     if let Some(cap_gb) = flag_value(args, "--cache-cap-gb").and_then(|s| s.parse::<u64>().ok()) {
         let mut cfg = store.load();
         cfg.cluster.model_cache_cap_gb = cap_gb.max(1);
-        let _ = store.save(cfg, false);
+        if let Err(e) = store.save(cfg, false) {
+            eprintln!("Failed saving --cache-cap-gb to config: {e}");
+            return 1;
+        }
     }
 
     if is_worker {
@@ -1076,7 +1085,10 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             cfg.set_connectivity_role(ConnectivityRole::ClusterWorker);
             cfg.cluster.manual_peer_ips.retain(|ip| ip != &join_ip);
             cfg.cluster.manual_peer_ips.insert(0, join_ip);
-            let _ = store.save(cfg, false);
+            if let Err(e) = store.save(cfg, false) {
+                eprintln!("Failed saving --join peer IP to config: {e}");
+                return 1;
+            }
         }
     }
 

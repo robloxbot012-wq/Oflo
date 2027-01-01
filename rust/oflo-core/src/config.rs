@@ -366,7 +366,15 @@ impl OfloConfigStore {
         project_compat_files: bool,
     ) -> io::Result<ConfigSaveResult> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _xproc = acquire_cross_process_lock(&self.config_lock_path);
+        let _xproc = acquire_cross_process_lock(&self.config_lock_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out acquiring config lock {}",
+                    self.config_lock_path.display()
+                ),
+            )
+        })?;
         let prev = self.load_unlocked();
         let mut candidate = Self::sanitize(config, prev.as_ref());
         candidate.schema_version = 2;
