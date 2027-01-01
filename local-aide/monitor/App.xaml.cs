@@ -647,7 +647,7 @@ public partial class App : System.Windows.Application
                     _lanDiscovery.StartClientListener(() =>
                     {
                         var cur = _ofloStore.Load();
-                        return (OfloConfigStore.AllowsWiredLinkLocal(cur), OfloConfigStore.IsEthernetOnlyMode(cur));
+                        return LanDiscoveryService.ResolveLinkPolicy(cur);
                     });
                 }
             }

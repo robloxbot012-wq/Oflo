@@ -1377,6 +1377,21 @@ pub async fn handle_oflo_info(
     let lan_ips = lan_policy::filter_advertisable_peer_ips(&raw_ips, allow_ll);
     let gpu = profiler::query_nvidia_smi();
     let bound_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    // Match C# `LanStatsServer.BuildOfloHostInfo` so HTTP discovery can tell a
+    // Cluster coordinator from a worker without treating consumer Host PCs as servers.
+    let is_cluster = cfg.role == crate::models::OfloRole::Cluster;
+    let is_coordinator = !is_cluster || crate::config::is_cluster_server(&cfg);
+    let node_mode = if is_cluster {
+        if is_coordinator {
+            "server".to_string()
+        } else {
+            "host".to_string()
+        }
+    } else if cfg.role == crate::models::OfloRole::Host {
+        "server".to_string()
+    } else {
+        "client".to_string()
+    };
     let info = crate::models::OfloHostInfo {
         app: "Oflo".to_string(),
         host_name: live_os_machine_name(),
@@ -1390,6 +1405,8 @@ pub async fn handle_oflo_info(
         slots: cfg.slots.resolved_count,
         pairing_open: st.pairing.is_pairing_open(),
         config_version: cfg.config_version,
+        is_coordinator: Some(is_coordinator),
+        node_mode,
     };
     Json(info).into_response()
 }

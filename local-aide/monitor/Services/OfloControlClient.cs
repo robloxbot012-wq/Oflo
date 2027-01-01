@@ -433,7 +433,7 @@ public sealed class OfloControlClient : IDisposable
         if (!validIp)
             return OfloApiResult<PairClaimResponse>.Fail(403, ipError);
 
-        string cleanPin = (pin ?? "").Trim();
+        string cleanPin = new string((pin ?? "").Where(c => !char.IsWhiteSpace(c) && c != '-').ToArray());
         string effectiveClientName = string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName.Trim();
         var reqPayload = new PairClaimRequest(cleanPin, effectiveClientName);
 

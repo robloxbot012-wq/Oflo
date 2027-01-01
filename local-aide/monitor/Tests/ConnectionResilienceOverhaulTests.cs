@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -238,6 +239,58 @@ public sealed class ConnectionResilienceOverhaulTests
         });
         Assert.Contains("TOKEN REJECTED", authText);
         Assert.Equal("SignalDanger", authTone);
+    }
+
+    [Fact]
+    public void LanDiscovery_ClusterBeaconRoundTrip_AndDirectEthernetProbeReplyUsesBoundNic()
+    {
+        var pkt = new LanBeaconPacket(
+            Proto: LanDiscoveryService.BeaconProtocol,
+            HostName: "MAIN-SERVER",
+            LanIp: "169.254.10.1",
+            RouterPort: 11434,
+            MonitorPort: 11435,
+            GpuName: "RTX PRO 4000",
+            VramTotalMb: 24000,
+            ActiveModel: "qwen4",
+            Slots: 4,
+            PairingOpen: true,
+            ClusterCapable: true,
+            ClusterPort: 11438,
+            LinkClass: ClusterLinkClass.WiredEthernet);
+        byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
+        Assert.Contains("\"clusterCapable\":true", Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+        Assert.Contains("\"clusterPort\":11438", Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+
+        Assert.True(LanDiscoveryService.TryParseBeaconDatagram(
+            bytes, IPAddress.Parse("169.254.10.1"), DateTimeOffset.UtcNow, out var host, allowWiredLinkLocal: true));
+        Assert.NotNull(host);
+        Assert.True(host!.ClusterCapable);
+        Assert.Equal(11438, host.ClusterPort);
+        Assert.Equal(ClusterLinkClass.WiredEthernet, host.LinkClass);
+
+        Assert.True(LanDiscoveryService.ShouldSendProbeReplyViaBoundInterface("169.254.10.1"));
+        Assert.False(LanDiscoveryService.ShouldSendProbeReplyViaBoundInterface("192.168.137.1"));
+        Assert.False(LanDiscoveryService.ShouldSendProbeReplyViaBoundInterface("100.64.0.1"));
+    }
+
+    [Fact]
+    public void LanDiscovery_HttpInfoFilter_SkipsClusterWorkers_KeepsCoordinatorAndLegacyHost()
+    {
+        var coordinator = new OfloHostInfo(
+            App: "Oflo", HostName: "ServerPC", Role: OfloRole.Cluster,
+            LanIps: new[] { "192.168.137.1" }, RouterPort: 11434, MonitorPort: 11435,
+            GpuName: "RTX", VramTotalMb: 24000, ActiveModel: "qwen", Slots: 4,
+            PairingOpen: true, ConfigVersion: 1, IsCoordinator: true, NodeMode: "server");
+        var worker = coordinator with { HostName = "OfloNode", IsCoordinator: false, NodeMode: "host" };
+        var lanHost = coordinator with { Role = OfloRole.Host, IsCoordinator: true, NodeMode: "server" };
+        var legacyCluster = coordinator with { IsCoordinator: null, NodeMode: "" };
+
+        Assert.True(LanDiscoveryService.IsDiscoverableMainServer(coordinator));
+        Assert.False(LanDiscoveryService.IsDiscoverableMainServer(worker));
+        Assert.True(LanDiscoveryService.IsDiscoverableMainServer(lanHost));
+        Assert.True(LanDiscoveryService.IsDiscoverableMainServer(legacyCluster));
+        Assert.False(LanDiscoveryService.IsDiscoverableMainServer(null));
     }
 
     [Fact]
