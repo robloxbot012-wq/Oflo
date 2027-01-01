@@ -184,8 +184,12 @@ public sealed partial class StatsPoller
 
     private async Task RefreshLiveClusterStatusForPollAsync(StatsSnapshot snap, OfloConfig cfg)
     {
-        bool clusterRelevant = cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
-        if (!clusterRelevant) return;
+        bool clusterRelevant = IsClusterUiRelevant(cfg);
+        if (!clusterRelevant)
+        {
+            ClearClusterStatusIfSolo(cfg);
+            return;
+        }
 
         bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
         if (isClusterHost && RemoteStatsFetcherOverride != null)

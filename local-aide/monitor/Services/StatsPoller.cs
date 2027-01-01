@@ -454,6 +454,26 @@ public sealed partial class StatsPoller : IDisposable
     public string LastClusterDaemonError { get; private set; } = "";
     private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
 
+    /// <summary>
+    /// Cluster peer cards belong on Cluster machines. Solo / This PC Only must not keep
+    /// showing a previously Ethernet-connected peer; unpaired or disconnected Cluster
+    /// hosts still surface that peer so the user can reconnect.
+    /// </summary>
+    public static bool IsClusterUiRelevant(OfloConfig? cfg)
+        => cfg != null && (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true);
+
+    public ClusterStatusSnapshot? ResolveClusterStatusForUi(OfloConfig? cfg)
+        => IsClusterUiRelevant(cfg) ? (LatestClusterStatus ?? LatestLocalClusterStatus) : null;
+
+    private void ClearClusterStatusIfSolo(OfloConfig? cfg)
+    {
+        if (IsClusterUiRelevant(cfg)) return;
+        LatestClusterStatus = null;
+        LatestLocalClusterStatus = null;
+        LastClusterDaemonError = "";
+        _lastClusterStatusFetchUtc = DateTime.MinValue;
+    }
+
     private ClusterDaemonService? ResolveClusterDaemon() =>
         ClusterDaemon ?? App.Instance?.ClusterDaemonService;
 
@@ -1512,6 +1532,7 @@ public sealed partial class StatsPoller : IDisposable
         _lastServerRediscoveryUtc = DateTime.MinValue;
         RefreshRemoteConfigIfNeeded();
         var cfg = _ofloStore.Load();
+        ClearClusterStatusIfSolo(cfg);
         string reloadIdentity =
             $"{cfg.Role}|{cfg.LanHost?.Ip ?? ""}|{cfg.LanHost?.MonitorPort ?? 0}|{cfg.NetworkLinkMode}|{cfg.Cluster?.NodeMode}|{cfg.Cluster?.TransportMode}";
         bool topologyChanged = !string.Equals(_lastReloadIdentity, reloadIdentity, StringComparison.OrdinalIgnoreCase);
