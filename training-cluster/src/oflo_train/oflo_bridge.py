@@ -459,6 +459,19 @@ class RunLockError(RuntimeError):
     """Raised when ``run-lock.json`` is held by another live training process."""
 
 
+# In-process holders so a second RunLockManager cannot steal a live lock just
+# because both managers share the same PID. Leftover files from a previous run
+# in this PID (crash/restart) are still reclaimable.
+_HELD_RUN_LOCKS: Dict[str, str] = {}
+
+
+def _run_lock_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
 class RunLockManager:
     """Manages ``<state_dir>/run-lock.json`` using live ``--host-pid``."""
 
@@ -481,7 +494,13 @@ class RunLockManager:
 
     def acquire(self, *, force: bool = False) -> Dict[str, Any]:
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_key = _run_lock_key(self.lock_path)
         with file_lock(self.lock_path):
+            held_run = _HELD_RUN_LOCKS.get(lock_key)
+            if held_run and held_run != self.run_id and not force:
+                raise RunLockError(
+                    f"Active training run {held_run!r} holds {self.lock_path} in this process."
+                )
             if self.lock_path.is_file() and not force:
                 try:
                     existing = read_json(self.lock_path, default={})
@@ -492,7 +511,7 @@ class RunLockManager:
                     ex_run = str(existing.get("runId") or "")
                     ex_host_pid = int(existing.get("hostPid") or ex_pid)
                     ex_container_pid = int(existing.get("containerPid") or 0)
-                    is_self_pid = ex_pid == os.getpid()
+                    is_self_pid = ex_pid == os.getpid() or ex_pid == self.effective_pid
                     is_stale_container_pid1 = (
                         ex_pid == 1
                         and ex_host_pid == 1
@@ -521,6 +540,7 @@ class RunLockManager:
                 "updatedUtc": now,
             }
             atomic_write_json(self.lock_path, payload)
+            _HELD_RUN_LOCKS[lock_key] = self.run_id
             self._acquired = True
             return payload
 
@@ -538,6 +558,7 @@ class RunLockManager:
     def release(self) -> None:
         if not self._acquired:
             return
+        lock_key = _run_lock_key(self.lock_path)
         with file_lock(self.lock_path):
             if self.lock_path.is_file():
                 try:
@@ -549,6 +570,8 @@ class RunLockManager:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+            if _HELD_RUN_LOCKS.get(lock_key) == self.run_id:
+                _HELD_RUN_LOCKS.pop(lock_key, None)
         self._acquired = False
 
     def __enter__(self) -> "RunLockManager":

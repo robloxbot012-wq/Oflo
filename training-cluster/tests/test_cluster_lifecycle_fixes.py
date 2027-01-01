@@ -210,15 +210,33 @@ def test_register_node_seeds_heartbeat_for_dead_worker_eviction() -> None:
         hostname="worker-dead-early",
         role="worker",
         os_family="linux",
+        runtime_mode="native",
         devices=[
             DeviceDescriptor(
                 device_index=0,
                 backend="cpu",
-                name="test-cpu",
-                total_mem_mb=8192,
-                free_mem_mb=6144,
+                device_name="test-cpu",
+                device_uuid="cpu-test-0",
+                arch_tag="cpu",
+                mem_total_mb=8192,
+                mem_free_mb=6144,
+                supports_bf16=False,
+                mem_ceiling_ratio=0.80,
             )
         ],
+        ram_total_mb=8192,
+        ram_free_mb=6144,
+        advertised_endpoints=[
+            {
+                "ip": "127.0.0.1",
+                "port": 29500,
+                "link_class": "lan_ethernet",
+                "nic_name": "lo",
+                "link_speed_mbps": 1000.0,
+            }
+        ],
+        container_image_digest="dev",
+        torch_version="2.0",
     )
     ctrl_srv.register_node(cap)
     evicted = ctrl_srv.evict_dead_workers(now=time.monotonic() + 1.0)

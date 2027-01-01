@@ -541,6 +541,14 @@ class ClusterControlClient:
                         err_body = exc.read()
                     except Exception:
                         pass
+                    # urllib raises HTTPError for 304; checkpoint If-None-Match relies on it.
+                    if status == 304:
+                        resp_headers = {
+                            str(k): str(v) for k, v in (exc.headers.items() if exc.headers else [])
+                        }
+                        self._circuit_breaker.record_success()
+                        settled = True
+                        return status, resp_headers, err_body
                     parsed_err: Any = None
                     msg = exc.reason or f"HTTP {status}"
                     if err_body:

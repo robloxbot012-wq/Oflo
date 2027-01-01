@@ -272,12 +272,25 @@ def load_config(path: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+_WIN_PERCENT_ENV_RE = re.compile(r"%([^%]+)%")
+_WIN_DRIVE_PATH_RE = re.compile(r"^([A-Za-z]):[\\/]")
+
+
 def expand_config_path(raw: Any) -> str:
     """Expand environment variables like %USERPROFILE% and ~ in config paths."""
     s = str(raw or "").strip()
     if not s:
         return ""
     s = os.path.expandvars(s)
+    if "%" in s:
+        def _replace_percent_env(match: re.Match[str]) -> str:
+            key = match.group(1)
+            val = os.environ.get(key)
+            if val is None and key.upper() == "USERPROFILE":
+                val = os.environ.get("HOME") or os.path.expanduser("~")
+            return val if val is not None else match.group(0)
+
+        s = _WIN_PERCENT_ENV_RE.sub(_replace_percent_env, s)
     if s.startswith("~"):
         s = os.path.expanduser(s)
     return s
@@ -289,8 +302,16 @@ def safe_status_path(raw: Any, fallback: Optional[Path] = None) -> Path:
     expanded = expand_config_path(raw)
     if not expanded:
         return fb
-    p = Path(expanded)
     try:
+        drive_match = _WIN_DRIVE_PATH_RE.match(expanded)
+        if drive_match:
+            # pathlib on POSIX does not treat "Z:" as a drive, so detect the letter ourselves.
+            if os.name != "nt":
+                return fb
+            root = Path(drive_match.group(1) + ":\\")
+            if not root.exists():
+                return fb
+        p = Path(expanded)
         if p.drive:
             root = Path(p.drive + "\\")
             if not root.exists():

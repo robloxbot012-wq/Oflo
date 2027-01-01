@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import errno
 import hashlib
 import inspect
 import math
@@ -1457,6 +1458,71 @@ class _Win32DirectArenaFile:
             pass
 
 
+_LIBC_PREAD: Any = None
+_LIBC_PWRITE: Any = None
+
+
+def _load_posix_libc_io() -> bool:
+    """Bind libc pread/pwrite so O_DIRECT can use 4 KiB-aligned caller buffers."""
+    global _LIBC_PREAD, _LIBC_PWRITE
+    if _LIBC_PREAD is False or _LIBC_PWRITE is False:
+        return False
+    if callable(_LIBC_PREAD) and callable(_LIBC_PWRITE):
+        return True
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        pread = libc.pread
+        pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+        pread.restype = ctypes.c_ssize_t
+        pwrite = libc.pwrite
+        pwrite.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+        pwrite.restype = ctypes.c_ssize_t
+        _LIBC_PREAD = pread
+        _LIBC_PWRITE = pwrite
+        return True
+    except Exception:
+        _LIBC_PREAD = False
+        _LIBC_PWRITE = False
+        return False
+
+
+def _posix_pread_into_ptr(fd: int, ptr: int, nbytes: int, offset: int) -> int:
+    if _load_posix_libc_io():
+        got = 0
+        while got < nbytes:
+            n = int(_LIBC_PREAD(fd, ptr + got, nbytes - got, offset + got))
+            if n < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err))
+            if n == 0:
+                break
+            got += n
+        return got
+    data = os.pread(fd, nbytes, offset)
+    ctypes.memmove(ptr, data, len(data))
+    return len(data)
+
+
+def _posix_pwrite_from_ptr(fd: int, ptr: int, nbytes: int, offset: int) -> int:
+    if _load_posix_libc_io():
+        wrote = 0
+        while wrote < nbytes:
+            n = int(_LIBC_PWRITE(fd, ptr + wrote, nbytes - wrote, offset + wrote))
+            if n < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err))
+            if n == 0:
+                break
+            wrote += n
+        return wrote
+    buf = (ctypes.c_char * nbytes).from_address(ptr)
+    return int(os.pwrite(fd, bytes(buf), offset))
+
+
 class _PosixDirectArenaFile:
     """POSIX O_DIRECT + pread/pwrite direct arena file."""
 
@@ -1469,9 +1535,14 @@ class _PosixDirectArenaFile:
         path.parent.mkdir(parents=True, exist_ok=True)
         o_direct = getattr(os, "O_DIRECT", 0)
         flags = os.O_RDWR | os.O_CREAT
+        libc_ok = _load_posix_libc_io()
         try:
-            self._fd = os.open(str(path), flags | o_direct, 0o644)
-            self.direct_io = bool(o_direct)
+            if o_direct and libc_ok:
+                self._fd = os.open(str(path), flags | o_direct, 0o644)
+                self.direct_io = True
+            else:
+                self._fd = os.open(str(path), flags, 0o644)
+                self.direct_io = False
         except OSError:
             self._fd = os.open(str(path), flags, 0o644)
             self.direct_io = False
@@ -1481,15 +1552,12 @@ class _PosixDirectArenaFile:
 
     def read_batch_into_ptrs(self, items: Sequence[tuple[int, int, int]]) -> None:
         for offset, ptr, nbytes in items:
-            buf = (ctypes.c_char * nbytes).from_address(ptr)
-            data = os.pread(self._fd, nbytes, offset)
-            if len(data) != nbytes:
-                raise IOError(f"Short pread on {self.path}: {len(data)} != {nbytes}")
-            ctypes.memmove(buf, data, nbytes)
+            got = _posix_pread_into_ptr(self._fd, ptr, nbytes, offset)
+            if got != nbytes:
+                raise IOError(f"Short pread on {self.path}: {got} != {nbytes}")
 
     def write_from_ptr(self, offset: int, ptr: int, nbytes: int) -> None:
-        buf = (ctypes.c_char * nbytes).from_address(ptr)
-        written = os.pwrite(self._fd, bytes(buf), offset)
+        written = _posix_pwrite_from_ptr(self._fd, ptr, nbytes, offset)
         if written != nbytes:
             raise IOError(f"Short pwrite on {self.path}: {written} != {nbytes}")
 

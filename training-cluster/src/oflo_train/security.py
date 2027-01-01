@@ -357,12 +357,16 @@ def is_container_bridge_nic(nic_name: str | None) -> bool:
 
 def is_container_bridge_ip(ip_str: str, nic_name: str | None = None) -> bool:
     """Return True if an IP or interface belongs to a local container/hypervisor bridge."""
-    if is_container_bridge_nic(nic_name):
-        return True
     try:
         addr = ipaddress.ip_address(ip_str.strip())
     except ValueError:
+        addr = None
+    # Loopback is on the private allowlist; do not treat 127/8 as a container bridge
+    # just because the NIC is named lo / Loopback.
+    if isinstance(addr, ipaddress.IPv4Address) and addr.is_loopback:
         return False
+    if is_container_bridge_nic(nic_name):
+        return True
     if not isinstance(addr, ipaddress.IPv4Address):
         return False
     return any(addr in net for net in CONTAINER_BRIDGE_NETWORKS)

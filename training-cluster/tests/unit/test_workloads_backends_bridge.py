@@ -469,6 +469,7 @@ def test_trainer_backends_registry_gates_and_external_cli_diloco_sync(tmp_path: 
                         p.add_(0.1)
             return type("Out", (), {"training_loss": 0.75, "global_step": 3})()
 
+    pytest.importorskip("trl")
     trl_res = trl_be.run_round(
         TrainerRoundConfig(
             model_id_or_path="tiny",
