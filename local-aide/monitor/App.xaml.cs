@@ -866,7 +866,9 @@ public partial class App : System.Windows.Application
                 mw.OpenSettings("network");
                 mw.SelectSettingsTab("models");
                 mw.SelectSettingsTab("harnesses");
-                mw.SelectSettingsTab("training-server");
+                mw.SelectSettingsTab("training");
+                mw.SelectSettingsTab("server");
+                mw.SelectSettingsTab("quick-test");
                 mw.SelectSettingsTab("general");
                 mw.SettingsModal.SetAdvancedMode(true, persist: false);
                 mw.SelectSettingsTab("network");
@@ -1234,12 +1236,24 @@ public partial class App : System.Windows.Application
             await Task.Delay(200);
             await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "17-settings-harnesses-dark.png"));
 
-            // 18. Settings -> Training & Server (Basic, Dark Glass)
-            mw.SelectSettingsTab("training-server");
+            // 18. Settings -> Training (Basic, Dark Glass)
+            mw.SelectSettingsTab("training");
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18-settings-training-dark.png"));
+
+            // 18b. Settings -> Server (Basic, Dark Glass)
+            mw.SelectSettingsTab("server");
             mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "Discrete GPU (24 GB)", pairedClients: 1);
             mw.SnapSettingsAnimationsImmediate();
             await Task.Delay(250);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18-settings-training-server-dark.png"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18b-settings-server-dark.png"));
+
+            // 18c. Settings -> Quick Test (Dark Glass)
+            mw.SelectSettingsTab("quick-test");
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18c-settings-quick-test-dark.png"));
 
             // 19. Settings -> Network & Cluster (Light Glass)
             ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);

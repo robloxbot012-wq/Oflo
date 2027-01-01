@@ -224,6 +224,9 @@ public partial class MainWindow : Window
             GitHubPanel.ConfigureAuth(githubAuth);
         }
 
+        LocalPanel.ConfigurePromptServices(configStore);
+        WorkflowPanel.ConfigurePromptServices(configStore);
+
         if (trainingOrchestrator != null)
         {
             LocalPanel.ConfigureOflo(configStore, trainingOrchestrator);
@@ -295,7 +298,7 @@ public partial class MainWindow : Window
         CommandBindings.Add(new CommandBinding(EscapeCommand, (_, _) =>
         {
             if (SettingsOverlay.Visibility == Visibility.Visible)
-                SettingsOverlay.Dismiss();
+                SettingsOverlay.CancelAndDismiss();
         }));
     }
 
@@ -490,7 +493,10 @@ public partial class MainWindow : Window
         {
             switch (SettingsOverlay.ActiveTabKey)
             {
-                case "models": SettingsOverlay.EnginePanel.RefreshView(); break;
+                case "models":
+                    if (!SettingsOverlay.EnginePanel.HasPendingChanges)
+                        SettingsOverlay.EnginePanel.RefreshView();
+                    break;
                 case "network": SettingsOverlay.NetworkClusterPanel.RefreshView(); break;
                 case "harnesses": SettingsOverlay.HarnessesPanel.RefreshView(); break;
                 case "training": SettingsOverlay.TrainingPanel.RefreshFromConfig(); break;

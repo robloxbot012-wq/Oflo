@@ -433,6 +433,17 @@ public partial class SettingsSheet : UserControl
         Closed?.Invoke();
     }
 
+    public void CancelAndDismiss() => Cancel_Click(this, new RoutedEventArgs());
+
+    private bool TryBlockCloseForPendingEngineChanges()
+    {
+        if (!EngineTabPanel.HasPendingChanges) return false;
+        SelectTab("models");
+        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+        FeedbackText.Text = "Unsaved model or engine settings — click Apply Changes or Discard before closing.";
+        return true;
+    }
+
     private int GetVisibleSectionIndex(string key)
     {
         bool showServer = NavServerBtn == null || NavServerBtn.Visibility == Visibility.Visible;
@@ -915,6 +926,9 @@ public partial class SettingsSheet : UserControl
 
     private void SaveAndClose_Click(object sender, RoutedEventArgs e)
     {
+        if (TryBlockCloseForPendingEngineChanges())
+            return;
+
         TrainingTabPanel.TryCommitPendingLocalChanges();
         // EngineTabPanel uses an explicit Apply / Discard bar instead of silent close-to-save.
         ServerTabPanel.TryCommitPendingLocalChanges();
@@ -961,6 +975,8 @@ public partial class SettingsSheet : UserControl
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
+        if (EngineTabPanel.HasPendingChanges)
+            EngineTabPanel.RefreshView();
         ThemeManager.Instance.SetUserPreference(_originalThemePref);
         ThemeManager.Instance.SetReduceTransparency(_originalReduceTransparency);
         SetAdvancedMode(_originalAdvancedMode, persist: false);
