@@ -230,7 +230,7 @@ class EvalAndPromoteAuditTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 rep = json.loads((reports_dir / "latest.json").read_text(encoding="utf-8"))
                 self.assertEqual(rep["aa_gate_reason"], "incomplete_aa_result")
-                self.assertEqual(rep["decision"], "would_promote")
+                self.assertIn("rejected_aa_regression", rep["decision"])
 
     def test_baseline_only_and_disappeared_candidate_tag_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

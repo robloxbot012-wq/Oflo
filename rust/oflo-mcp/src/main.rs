@@ -1940,6 +1940,22 @@ mod tests {
         assert_eq!(eval["passGates"]["allQualityFloorsPass"], true);
         assert_eq!(eval["passGates"]["monotonicityPass"], true);
         assert_eq!(eval["pluginOverheadCreditedTokens"], 0);
+        let baseline = eval["allCloudBaselineQualityPct"].as_f64().unwrap();
+        assert!(
+            baseline > 0.0 && baseline < 100.0,
+            "all-cloud baseline must be the mean cloud_pass_prob, not a fabricated 100%"
+        );
+
+        let bad_max = execute_eval_ab_command(&["--max-cases".into(), "nope".into()]).await;
+        assert!(bad_max.is_err(), "invalid --max-cases must fail closed");
+        let missing_max = execute_eval_ab_command(&["--max-cases".into()]).await;
+        assert!(missing_max.is_err(), "missing --max-cases value must fail closed");
+        let unknown = execute_eval_ab_command(&["--liv".into()]).await;
+        assert!(unknown.is_err(), "unknown eval-ab flags must fail closed");
+        let capped = execute_eval_ab_command(&["--max-cases=3".into()])
+            .await
+            .unwrap();
+        assert_eq!(capped["totalCases"], 3);
 
         let bench = execute_bench_command(&[]).unwrap();
         assert_eq!(bench["routerInvariants"]["pass"], true);

@@ -2722,9 +2722,48 @@ fn load_eval_cases(dataset_path: Option<&Path>, max_cases: Option<usize>) -> Res
     };
 
     if let Some(cap) = max_cases {
-        cases.truncate(cap.max(1));
+        if cap == 0 {
+            return Err("--max-cases must be >= 1".into());
+        }
+        cases.truncate(cap);
     }
     Ok(cases)
+}
+
+fn live_expected_matches(response: &str, expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    let resp = response.trim();
+    if resp.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    let numeric_expected = expected
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+        && expected.chars().any(|c| c.is_ascii_digit());
+    if numeric_expected {
+        let exp_norm = expected.trim_start_matches('+');
+        let exp_val = exp_norm.parse::<f64>().ok();
+        for tok in resp.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))) {
+            if tok.is_empty() {
+                continue;
+            }
+            let t = tok.trim_start_matches('+');
+            if t == exp_norm {
+                return true;
+            }
+            if let (Some(want), Ok(got)) = (exp_val, t.parse::<f64>()) {
+                if got.is_finite() && (got - want).abs() < 1e-9 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    resp.to_ascii_lowercase()
+        .contains(&expected.to_ascii_lowercase())
 }
 
 fn evaluate_mode_offline(
@@ -2766,7 +2805,7 @@ fn evaluate_mode_offline(
         let (q_routed, tok_routed) = match dec.target {
             RouteTarget::LocalZeroLlm => {
                 local_zero_count += 1;
-                (c.cloud_pass_prob, ret_tok)
+                (c.cloud_pass_prob.clamp(0.0, 1.0), ret_tok)
             }
             RouteTarget::LocalGpu => {
                 local_gpu_count += 1;
@@ -2787,14 +2826,14 @@ fn evaluate_mode_offline(
             }
         };
 
-        baseline_quality_sum += c.cloud_pass_prob;
+        baseline_quality_sum += c.cloud_pass_prob.clamp(0.0, 1.0);
         routed_quality_sum += q_routed;
         baseline_cloud_tokens += full_cloud_tok;
         routed_cloud_tokens += tok_routed;
 
         let dom = per_domain.entry(c.domain.clone()).or_default();
         dom.count += 1;
-        dom.base_q += c.cloud_pass_prob;
+        dom.base_q += c.cloud_pass_prob.clamp(0.0, 1.0);
         dom.routed_q += q_routed;
         dom.base_tok += full_cloud_tok;
         dom.routed_tok += tok_routed;
@@ -2899,19 +2938,52 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
             }
             "--max-cases" => {
                 i += 1;
-                if i < args.len() {
-                    if let Ok(n) = args[i].trim().parse::<usize>() {
-                        max_cases = Some(n);
-                    }
+                if i >= args.len() {
+                    return Err((2, "Missing value for --max-cases".into()));
                 }
+                let raw = args[i].trim();
+                let n = raw.parse::<usize>().map_err(|_| {
+                    (2, format!("Invalid --max-cases value: {raw}"))
+                })?;
+                if n == 0 {
+                    return Err((2, "--max-cases must be >= 1".into()));
+                }
+                max_cases = Some(n);
+            }
+            other if other.starts_with("--max-cases=") => {
+                let raw = other["--max-cases=".len()..].trim();
+                let n = raw.parse::<usize>().map_err(|_| {
+                    (2, format!("Invalid --max-cases value: {raw}"))
+                })?;
+                if n == 0 {
+                    return Err((2, "--max-cases must be >= 1".into()));
+                }
+                max_cases = Some(n);
             }
             "--json" => {}
-            _ => {}
+            other => {
+                return Err((2, format!("Unknown eval-ab argument: {other}")));
+            }
         }
         i += 1;
     }
 
-    let cases = load_eval_cases(dataset_path.as_deref(), max_cases).map_err(|e| (2, e))?;
+    // Live eval must filter to cases that actually carry a prompt before applying
+    // --max-cases; otherwise `--max-cases 1` selects swe-01 (no live_prompt) and
+    // silently evaluates zero live tasks.
+    let cases = if live {
+        let mut loaded = load_eval_cases(dataset_path.as_deref(), None).map_err(|e| (2, e))?;
+        loaded.retain(|c| c.live_prompt.as_ref().map(|p| !p.trim().is_empty()).unwrap_or(false));
+        if loaded.is_empty() {
+            return Err((2, "Live eval found 0 cases with live_prompt".into()));
+        }
+        if let Some(cap) = max_cases {
+            loaded.truncate(cap);
+        }
+        loaded
+    } else {
+        load_eval_cases(dataset_path.as_deref(), max_cases).map_err(|e| (2, e))?
+    };
 
     if live {
         let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
@@ -2956,12 +3028,7 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
                 })
                 .await;
             let lat_ms = t0.elapsed().as_millis() as u64;
-            let ok = !res.is_error
-                && (expected.is_empty()
-                    || res
-                        .text
-                        .to_ascii_lowercase()
-                        .contains(&expected.to_ascii_lowercase()));
+            let ok = !res.is_error && live_expected_matches(&res.text, &expected);
             total_live += 1;
             if ok {
                 passed += 1;
@@ -2985,7 +3052,7 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
             0.0
         };
         return Ok(json!({
-            "ok": true,
+            "ok": total_live > 0 && passed == total_live,
             "mode": "live_eval",
             "liveLlmInvoked": true,
             "localEndpointOnline": true,
@@ -3015,6 +3082,19 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
         && medium["qualityFloorPass"].as_bool().unwrap_or(false)
         && aggressive["qualityFloorPass"].as_bool().unwrap_or(false);
 
+    let mut domains_covered: Vec<String> = cases.iter().map(|c| c.domain.clone()).collect();
+    domains_covered.sort();
+    domains_covered.dedup();
+    let baseline_quality_pct = if cases.is_empty() {
+        0.0
+    } else {
+        let sum: f64 = cases
+            .iter()
+            .map(|c| c.cloud_pass_prob.clamp(0.0, 1.0))
+            .sum();
+        round2((sum / cases.len() as f64) * 100.0)
+    };
+
     Ok(json!({
         "ok": all_quality_floors_pass && monotonicity_pass,
         "mode": "offline_deterministic_eval",
@@ -3023,18 +3103,11 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "bundled_6_domain_lab_suite".into()),
-        "domainsCovered": [
-            "swe_bench_verified",
-            "livecodebench_humaneval",
-            "bfcl_terminal_bench",
-            "math_gsm8k_aime",
-            "reasoning_gpqa_mmlu_bbh",
-            "long_context_niah_mrcr"
-        ],
+        "domainsCovered": domains_covered,
         "totalCases": cases.len(),
         "modelProfile": profile.model_id,
         "effectiveKvTokens": profile.effective_kv_tokens,
-        "allCloudBaselineQualityPct": 100.0,
+        "allCloudBaselineQualityPct": baseline_quality_pct,
         "pluginOverheadCreditedTokens": 0,
         "modes": {
             "low": low,
